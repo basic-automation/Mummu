@@ -1131,3 +1131,21 @@ mod tests {
         eprintln!("[mummu] policy: {}", device_label());
     }
 }
+
+/// A pool on the CPUs slower than the fastest ones (big.LITTLE / P+E
+/// machines), where cold experts run beside the hot ones; `None` when every
+/// core is alike.
+#[must_use]
+pub fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    let freq = |c: usize| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let ranked = cpus_ranked();
+    let top = freq(*ranked.first()?)?;
+    let slow = ranked.iter().filter(|&&c| freq(c).is_some_and(|f| f < top)).count();
+    (slow > 0)
+        .then(|| slow_pool(slow).ok().map(std::sync::Arc::new))
+        .flatten()
+}

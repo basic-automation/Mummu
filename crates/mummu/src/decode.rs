@@ -835,7 +835,6 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         }
         pending.push(next);
         tokio::task::yield_now().await;
-        crate::workingset::note_context(past + pending.len());
 
         let left = max_tokens - out.len();
         steps += 1;

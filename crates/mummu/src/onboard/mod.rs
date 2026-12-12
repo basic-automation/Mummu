@@ -53,7 +53,7 @@ impl Default for Options {
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3.
+/// qwen2, qwen3, lfm2.
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -70,6 +70,10 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
             let mut m = crate::models::qwen3::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             m.quantize_linears(opts.quant);
             ingest::qwen3(&m)
+        }
+        Some("lfm2") => {
+            let m = crate::models::lfm2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            ingest::lfm2(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };

@@ -9,6 +9,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub enum InitModel {
     /// Kokoro-82M from its `kokoro-v1_0.pth`.
     Kokoro(PathBuf),
+    /// A graph-runner language model from its GGUF (every family
+    /// [`crate::onboard::onboard_gguf`] onboards): its expert pool's knobs
+    /// (keep-fraction, lookahead, miss split, placement) are tuned.
+    Lm(PathBuf),
+}
+
+impl InitModel {
+    /// The id its tune is cached under.
+    fn weights_id(&self) -> String {
+        match self {
+            Self::Kokoro(p) => crate::models::kokoro::Kokoro::weights_id_of(p),
+            Self::Lm(p) => crate::auto::file_id(p),
+        }
+    }
+
+    /// The persisted entries a finished tune leaves.
+    fn tuned(&self, id: &str) -> bool {
+        let fp = crate::persist::cpu_fingerprint();
+        match self {
+            Self::Kokoro(_) => {
+                let key = format!("{id}-{fp}");
+                ["calib", "threads", "knobs-v5"].iter().all(|k| crate::persist::read(&format!("{k}-{key}")).is_some())
+            }
+            Self::Lm(_) => crate::persist::read(&format!("knobs-v7-graph-{id}-{fp}")).is_some(),
+        }
+    }
+
+    /// Load and tune (on the background thread).
+    fn tune(&self, pool: &Arc<rayon::ThreadPool>) -> Result<(), String> {
+        match self {
+            Self::Kokoro(p) => crate::models::kokoro::Kokoro::load_for_tune(p, Arc::clone(pool)).map_err(|e| e.to_string()),
+            Self::Lm(p) => pool.install(|| tune_lm(p)),
+        }
+    }
+}
+
+/// Onboard the GGUF at `path` on the host and tune its graph's pool.
+fn tune_lm(path: &std::path::Path) -> Result<(), String> {
+    let device = crate::backend::cpu_device();
+    let mut ob = crate::onboard::onboard_gguf(path, &device, crate::onboard::Options::default())?;
+    let tok = ob.tokenizer.ok_or("the GGUF carries no tokenizer")?;
+    let prompt = tok.encode(crate::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+    crate::auto::tune_graph(&mut ob.graph, &crate::auto::file_id(path), prompt, &device).map(|_| ())
 }
 
 /// What [`init`] returns: the background tune's progress.
@@ -54,12 +97,8 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let mut queued = Vec::new();
     for m in models {
-        let id = match &m {
-            InitModel::Kokoro(p) => crate::models::kokoro::Kokoro::weights_id_of(p),
-        };
-        let key = format!("{id}-{}", crate::persist::cpu_fingerprint());
-        let missing = ["calib", "threads", "knobs-v5"].iter().any(|k| crate::persist::read(&format!("{k}-{key}")).is_none());
-        if missing && !off {
+        let id = m.weights_id();
+        if !m.tuned(&id) && !off {
             crate::auto::background_queue(&id);
             queued.push((m, id));
         }
@@ -76,9 +115,7 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
             let pool = Arc::new(slow_pool());
             for (m, id) in queued {
                 let t = std::time::Instant::now();
-                let r = match &m {
-                    InitModel::Kokoro(p) => crate::models::kokoro::Kokoro::load_for_tune(p, Arc::clone(&pool)).map_err(|e| e.to_string()),
-                };
+                let r = m.tune(&pool);
                 match r {
                     Ok(()) => {
                         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {

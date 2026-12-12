@@ -67,13 +67,11 @@ pub struct PartFfn {
     pub remote: Option<Remote>,
 }
 
-/// The remote share of a partitioned FFN: its row of the tiered pool, and
-/// the working-set schedule that stages that row before it runs.
+/// The remote share of a partitioned FFN: its row of the tiered pool.
 #[derive(Clone)]
 pub struct Remote {
     pub pool: Arc<ExpertPool>,
     pub layer: usize,
-    pub plan: Option<Arc<crate::workingset::Plan>>,
 }
 
 /// A folded Hadamard basis's per-device constants (the source is the

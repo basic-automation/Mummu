@@ -885,7 +885,7 @@ mod tests {
     /// acceptable.
     #[test]
     fn pooled_olmoe_knobs_are_lossless_and_tunable() {
-        use crate::nn::{ExpertExec, StagedExpert};
+        use crate::nn::{DeviceExpert, ExpertExec};
         use crate::tier::{Precision, Tier};
         use std::sync::Arc;
         let device = crate::backend::cpu_device();
@@ -921,7 +921,7 @@ mod tests {
                             up: member(&bank.experts.up, e),
                             down: member(&bank.experts.down, e),
                         };
-                        Arc::new(StagedExpert::new(w, device.clone(), tier, 64)) as Arc<dyn ExpertExec>
+                        Arc::new(DeviceExpert::new(w, device.clone(), tier, 64)) as Arc<dyn ExpertExec>
                     })
                     .collect(),
             );
@@ -946,7 +946,7 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
         crate::persist::set_dir(tmp.clone());
-        let picks = pooled.auto_tune("toy", prompt.to_vec(), &device, 1 << 20).unwrap();
+        let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
         assert_eq!(picks.len(), 4, "top-k, prefetch, miss split, hot placement");
         let _ = std::fs::remove_dir_all(tmp);
     }
@@ -1867,7 +1867,7 @@ impl LoadedOlmoe {
     /// routed top-k (lossy), and for a staging pool lookahead prefetch, the
     /// miss split and hot placement onto `device` (lossless). A model
     /// without a pool has nothing to tune (its fused bank computes every
-    /// expert whatever k is). `hot_budget_bytes` bounds the hot tier.
+    /// expert whatever k is). The placement budget is decided from free memory.
     ///
     /// # Errors
     /// The sample fails.
@@ -1876,7 +1876,6 @@ impl LoadedOlmoe {
         id: &str,
         prompt: Vec<u32>,
         device: &Device,
-        hot_budget_bytes: u64,
     ) -> Result<Vec<usize>, String> {
         let Some(pool) = &self.pool else {
             return Ok(Vec::new());
@@ -1886,13 +1885,7 @@ impl LoadedOlmoe {
             model: self,
             sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
             device: device.clone(),
-            knobs: crate::auto::pooled_moe_knobs(
-                pool,
-                self.config.num_experts_per_tok,
-                device,
-                &id,
-                hot_budget_bytes,
-            ),
+            knobs: crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id),
             id,
         };
         crate::auto::tune_knobs(&mut m)

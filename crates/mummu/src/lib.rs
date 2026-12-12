@@ -60,10 +60,7 @@ mod gguf_iq_grids;
 pub mod hub;
 pub mod import;
 pub mod manage;
-/// The overlay floor: ring-streamed layers with a three-state per-layer
-/// planner (resident / host / stream) and a capacity theorem (SPEC 5).
 pub mod onboard;
-pub mod overlay;
 /// Synchronous-dataflow model of the decode step: priced DAG, the maximum
 /// cycle ratio, and the T* period floor (SPEC 2).
 ///
@@ -77,7 +74,6 @@ pub mod pack;
 pub mod persist;
 pub mod trace;
 pub mod partition;
-pub mod plan;
 pub mod prof;
 /// Structured load progress — what a progress bar reads instead of scraping
 /// the loader's once-per-15-seconds log line (SPEC: see the module header).
@@ -105,4 +101,3 @@ pub mod tokenizer;
 pub mod tune;
 pub mod vision;
 pub mod vram;
-pub mod workingset;

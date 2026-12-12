@@ -467,10 +467,6 @@ pub struct LoadedQwen35 {
     /// layer's `mlp` then holds only the *local* clusters and the pool adds
     /// the rest (exact when every cluster runs). `None` = plain dense.
     pub ffn_pool: Option<std::sync::Arc<crate::nn::ExpertPool>>,
-    /// P9 stage 4: the working-set schedule this model runs under, one entry
-    /// per trunk layer. `None` = every cluster is permanently resident (the
-    /// tier design), so there is nothing to stage.
-    pub ffn_plan: Option<std::sync::Arc<crate::workingset::Plan>>,
     /// The onboarded graph (plain checkpoints; built on first use).
     pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
@@ -654,7 +650,6 @@ pub fn load_from_gguf_quantized(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -1231,7 +1226,6 @@ pub fn load_from_pack_layered(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -1411,17 +1405,6 @@ impl LoadedQwen35 {
         self.graph = std::sync::OnceLock::new();
         self
     }
-
-    /// Run the FFN clusters as a **working set** under `plan`: each layer
-    /// stages what the next needs while it computes, and evicts behind
-    /// itself (P9 stage 4). Without a plan every cluster stays permanently
-    /// resident, which is the tier design.
-    #[must_use]
-    pub fn with_ffn_plan(mut self, plan: std::sync::Arc<crate::workingset::Plan>) -> Self {
-        self.ffn_plan = Some(plan);
-        self.graph = std::sync::OnceLock::new();
-        self
-    }
 }
 
 /// The level `choose` picks for `entry` when the pack stores it, else the
@@ -1577,7 +1560,6 @@ fn load_from_pack_inner(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_plan: None,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -1922,12 +1904,6 @@ impl LoadedQwen35 {
             .ffn_pool
             .as_ref()
             .filter(|p| !p.routed())?;
-        if let Some(plan) = &self.ffn_plan
-            && let Some(sched) = plan.layers.get(li)
-        {
-            let _s = crate::prof::scope("glue.sched");
-            pool.apply_schedule(li, sched, device);
-        }
         let [b, tt, hd] = h2.dims();
         let _s = crate::prof::scope("ffn.enqueue");
         if crate::nn::trace_layer() == Some(li) && tt == 1 {
@@ -1999,12 +1975,6 @@ impl LoadedQwen35 {
         ffn: Tensor<3>,
         device: &Device,
     ) -> Tensor<3> {
-        if let Some(plan) = &self.ffn_plan
-            && let Some(sched) = plan.layers.get(li)
-        {
-            let _s = crate::prof::scope("glue.sched");
-            pool.apply_schedule(li, sched, device);
-        }
         let [b, tt, hd] = ffn.dims();
         // The shared router (`ExpertPool::set_keep_fraction`, tuned by
         // `crate::auto`) or a measured tau: either needs the local energy.
@@ -2372,7 +2342,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         }
     }
@@ -2625,7 +2594,6 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
         let spec = toy_fold_spec(&cfg, &["blk.1.attn_k.weight", "blk.2.attn_gate.weight"]);
@@ -2660,7 +2628,6 @@ mod tests {
             config: cfg_folded,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -2688,7 +2655,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
         let c = step_logits(&bare, &ids, &device);
@@ -3032,7 +2998,6 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -3100,7 +3065,6 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
         let clamp = LoadedQwen35 {
@@ -3111,7 +3075,6 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -3383,7 +3346,6 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_plan: None,
             graph: std::sync::OnceLock::new(),
         };
         m.model.embed_tokens = m.model.embed_tokens.clone().to_device(&card);

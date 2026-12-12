@@ -564,8 +564,9 @@ pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(us
     )
 }
 
-/// Tune a partitioned dense model's FFN router (and lookahead prefetch,
-/// when its pool stages): the one call every model with a shared pool makes.
+/// Tune a model's shared expert pool: every knob [`pool_knobs`] offers for
+/// it, judged by the standard text judge on the model's own sample (the
+/// one call every causal LM with a pool makes).
 ///
 /// # Errors
 /// The sample fails.
@@ -576,24 +577,40 @@ pub fn tune_ffn_router<M: crate::models::CausalLm>(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
-    let mut m = LmKnobs {
-        model,
-        id,
-        sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
-        device: device.clone(),
-        knobs: {
-            let mut k = vec![ffn_router_knob(Arc::clone(&pool))];
-            if pool.stageable() {
-                k.push(prefetch_knob(pool));
-            }
-            k
-        },
-    };
+    let knobs = pool_knobs(&pool, None, device, &id);
+    let mut m = LmKnobs { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
     tune_knobs(&mut m)
 }
 
+/// Units per layer a converted dense FFN is clustered into before its
+/// keep-fraction is tuned (whole quant blocks; keep-all is unchanged).
+pub const GRAPH_CLUSTERS: usize = 32;
+
+/// Tune a graph-runner language model (every converted dense model: qwen2,
+/// qwen3, lfm2, …): its converted FFNs are clustered
+/// ([`crate::onboard::moe::partition`], persisted per weights id — keep-all
+/// still runs each layer whole, bit-identical), then every knob
+/// [`pool_knobs`] offers for the pool is tuned through the standard text
+/// judge. A graph without a converted pool has nothing to tune.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_graph(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
+    if pool.num_layers() > 0 && (0..pool.num_layers()).all(|l| pool.has_whole(l)) {
+        crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
+    }
+    let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
+    tune_ffn_router(&*graph, pool, format!("graph-{id}"), prompt, device)
+}
+
 /// Router-lookahead prefetch over `pool` (lossless; on only when faster):
-/// every pooled MoE and partitioned dense FFN offers it when its pool stages.
+/// every pool offers it when its units stage.
 #[must_use]
 pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
@@ -613,11 +630,26 @@ pub fn miss_split_knob(pool: Arc<crate::nn::ExpertPool>, device: burn::tensor::D
     )
 }
 
-/// Hot placement for a staging pool (lossless): the hottest units (persisted
-/// hotness under `id`, else the hits seen so far) stay staged on `device`
-/// within `budget_bytes`; off evicts them again.
+/// Bytes the fast placement tier on `device` may hold, decided from what
+/// the machine has free: a quarter of `MemAvailable` for host RAM, half the
+/// free VRAM for a GPU (when the driver says; else nothing).
 #[must_use]
-pub fn hot_stage_knob(
+pub fn placement_budget(device: &burn::tensor::Device) -> u64 {
+    if crate::backend::is_flex(device) {
+        mem_available_bytes().map_or(0, |b| b / 4)
+    } else {
+        crate::vram::memory().map_or(0, |m| m.free / 2)
+    }
+}
+
+/// Expert placement for any pool (lossless): on, the one planner
+/// ([`crate::nn::placement`]) places the hottest units (persisted hotness
+/// under `id`, else what has run so far) in a fast tier on `device` within
+/// `budget_bytes`, the rest stay home and run on the slow cores; the plan
+/// then follows the traffic after every request
+/// ([`crate::nn::ExpertPool::placement_step`]). Off: every unit home.
+#[must_use]
+pub fn placement_knob(
     pool: Arc<crate::nn::ExpertPool>,
     device: burn::tensor::Device,
     id: String,
@@ -626,23 +658,26 @@ pub fn hot_stage_knob(
     (
         Knob { name: "hot-placement".into(), settings: 2 },
         Box::new(move |s| {
-            let hits = if s == 0 { Vec::new() } else { hotness_for(&pool, &id) };
-            let one = (0..pool.num_layers())
-                .find(|&l| pool.row_len(l) > 0)
-                .map_or(0, |l| pool.get(l, 0).stage_bytes())
-                .max(1);
-            let n_hot = if s == 0 { 0 } else { usize::try_from(budget_bytes / one).unwrap_or(usize::MAX) };
-            let promote = |l: usize, e: usize| {
-                let x = pool.get(l, e);
-                x.stage(&device);
-                Some(x)
-            };
-            let demote = |l: usize, e: usize| {
-                let x = pool.get(l, e);
-                x.evict();
-                Some(x)
-            };
-            pool.place_hot(&hits, n_hot, &promote, &demote);
+            if s == 0 {
+                pool.detach_placement();
+                pool.set_cold_pool(None);
+                return;
+            }
+            // Seed the hotness from what ran so far (merged into what is
+            // persisted), so the first plan already reflects the traffic.
+            let _ = hotness_for(&pool, &id);
+            let devices = crate::nn::placement::fast_and_home(device.clone(), budget_bytes.max(1));
+            match crate::nn::placement::Placement::staged(&pool, devices, Some(id.clone())) {
+                Ok(p) => {
+                    pool.attach_placement(p);
+                    pool.set_cold_pool(crate::backend::slow_cores_pool());
+                }
+                Err(e) => {
+                    if trace_on() {
+                        eprintln!("mummu::auto: placement unavailable: {e}");
+                    }
+                }
+            }
         }),
     )
 }
@@ -654,24 +689,52 @@ fn hotness_for(pool: &crate::nn::ExpertPool, id: &str) -> Vec<u64> {
     if merged.iter().any(|h| *h > 0) { merged } else { pool.saved_hotness(id).unwrap_or(merged) }
 }
 
-/// Every auto knob a pooled routed MoE gets: the top-k cap (lossy), then,
-/// when the pool stages onto `device`, lookahead prefetch, the miss split
-/// and hot placement (lossless, on only when measured faster).
+/// Every auto knob a shared expert pool gets — the same set for every
+/// model, offered by what the pool can do:
+///
+/// - routed pools (`top_k` = the model's k): the top-k cap (lossy);
+/// - pools with more than one unit per layer on the dense path: the
+///   router's keep-fraction (lossy);
+/// - pools whose units stage (every expert kind that can be copied or read
+///   ahead): lookahead prefetch, the miss split onto `device` and expert
+///   placement (lossless, on only when measured faster).
+///
+/// Every lossy setting is judged by the model's own sample through the
+/// standard judge ([`Output::acceptable`]); nothing bypasses it.
+#[must_use]
+pub fn pool_knobs(
+    pool: &Arc<crate::nn::ExpertPool>,
+    top_k: Option<usize>,
+    device: &burn::tensor::Device,
+    id: &str,
+) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
+    let mut knobs = Vec::new();
+    match top_k {
+        Some(k) => knobs.push(moe_top_k_knob(Arc::clone(pool), k)),
+        None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => knobs.push(ffn_router_knob(Arc::clone(pool))),
+        None => {}
+    }
+    if pool.stageable() {
+        knobs.push(prefetch_knob(Arc::clone(pool)));
+        knobs.push(miss_split_knob(Arc::clone(pool), device.clone()));
+        // Placement: a host-side fast tier for units whose home is a bank,
+        // the accelerator for host-resident ones.
+        let fast = if crate::backend::is_flex(device) { crate::backend::cpu_device() } else { device.clone() };
+        let budget = placement_budget(&fast);
+        knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget));
+    }
+    knobs
+}
+
+/// [`pool_knobs`] for a pooled routed `MoE` of top-k `k`.
 #[must_use]
 pub fn pooled_moe_knobs(
     pool: &Arc<crate::nn::ExpertPool>,
     k: usize,
     device: &burn::tensor::Device,
     id: &str,
-    hot_budget_bytes: u64,
 ) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    let mut knobs = vec![moe_top_k_knob(Arc::clone(pool), k)];
-    if pool.stageable() {
-        knobs.push(prefetch_knob(Arc::clone(pool)));
-        knobs.push(miss_split_knob(Arc::clone(pool), device.clone()));
-        knobs.push(hot_stage_knob(Arc::clone(pool), device.clone(), id.to_string(), hot_budget_bytes));
-    }
-    knobs
+    pool_knobs(pool, Some(k), device, id)
 }
 
 /// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.

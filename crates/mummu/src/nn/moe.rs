@@ -536,6 +536,21 @@ pub trait ExpertExec: Send + Sync {
     }
     fn stage(&self, _device: &Device) {}
 
+    /// Does [`Self::stage`] stage in place (read-ahead of a file-backed
+    /// bank) rather than through a copy? Default: no.
+    fn stages_in_place(&self) -> bool {
+        false
+    }
+
+    /// A copy of this expert on `device` — same weights, same arithmetic —
+    /// that the pool serves in its place while staged
+    /// ([`ExpertPool::stage_unit`]). `None`: this kind cannot be copied
+    /// there. Every expert kind that can move implements this, so staging,
+    /// lookahead, the miss split and placement work for every model.
+    fn copy_to(&self, _device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        None
+    }
+
     /// Release a staged device copy (the working set's eviction). Default:
     /// nothing, for the same reason.
     fn evict(&self) {}
@@ -630,6 +645,26 @@ pub struct DeviceExpert {
     pub native_ok: std::sync::atomic::AtomicBool,
 }
 
+impl DeviceExpert {
+    /// `weights` resident on `device` at `tier`, holding `bytes`.
+    #[must_use]
+    pub const fn new(weights: ExpertWeights, device: Device, tier: crate::tier::Tier, bytes: u64) -> Self {
+        Self { weights, device, tier, bytes, native_ok: std::sync::atomic::AtomicBool::new(true) }
+    }
+}
+
+impl ExpertWeights {
+    /// These weights moved onto `device` (handles, no re-rounding).
+    #[must_use]
+    pub fn copied_to(&self, device: &Device) -> Self {
+        Self {
+            gate: burn::module::Param::from_tensor(self.gate.val().to_device(device)),
+            up: burn::module::Param::from_tensor(self.up.val().to_device(device)),
+            down: burn::module::Param::from_tensor(self.down.val().to_device(device)),
+        }
+    }
+}
+
 impl ExpertExec for DeviceExpert
 where
     ExpertWeights: Send + Sync,
@@ -637,6 +672,24 @@ where
 {
     fn tier(&self) -> crate::tier::Tier {
         self.tier
+    }
+
+    /// A host-resident expert can be brought to a device; one already on
+    /// an accelerator is where it runs fastest.
+    fn stageable(&self) -> bool {
+        crate::backend::is_flex(&self.device)
+    }
+
+    fn is_staged(&self) -> bool {
+        !crate::backend::is_flex(&self.device)
+    }
+
+    fn stage_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, self.bytes)))
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -721,183 +774,16 @@ fn is_wgpu(device: &Device) -> bool {
     super::linear::is_wgpu(device)
 }
 
-/// An expert whose weights live in **host RAM**, staged onto a device only
-/// while it computes (P9 stage 4 — see [`crate::workingset`]).
-///
-/// [`DeviceExpert`] pins its weights to one device for the process's life,
-/// which is what caps how much of a model can ever run on the fast one.
-/// This type inverts that: the host copy is authoritative, the device copy
-/// is a cache entry the scheduler creates and drops. That is what lets a
-/// model larger than VRAM still execute every layer on the GPU.
-///
-/// `resident` is the staged device copy. `None` means "not staged": `run`
-/// then computes on the host, which is the overflow path — never a stall,
-/// because the host already holds the bytes.
-pub struct StagedExpert {
-    /// The authoritative copy, always present, on the host device.
-    host: ExpertWeights,
-    /// The host device the weights live on (where overflow computes).
-    host_device: Device,
-    /// The staged device copy, when the scheduler has brought it in.
-    resident: std::sync::RwLock<Option<(Device, ExpertWeights)>>,
-    tier: crate::tier::Tier,
-    bytes: u64,
-}
-
-impl StagedExpert {
-    /// Hold `weights` in host RAM, unstaged.
-    #[must_use]
-    pub const fn new(
-        weights: ExpertWeights,
-        host_device: Device,
-        tier: crate::tier::Tier,
-        bytes: u64,
-    ) -> Self {
-        Self {
-            host: weights,
-            host_device,
-            resident: std::sync::RwLock::new(None),
-            tier,
-            bytes,
-        }
-    }
-
-    /// Stage onto `device` (the scheduler's prefetch). Idempotent: staging
-    /// onto the device it already sits on does nothing, so a redundant
-    /// prefetch costs a comparison rather than a transfer.
-    fn stage_on(&self, device: &Device) {
-        {
-            let held = self
-                .resident
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if held.as_ref().is_some_and(|(d, _)| d == device) {
-                return;
-            }
-        }
-        let staged = ExpertWeights {
-            gate: burn::module::Param::from_tensor(self.host.gate.val().to_device(device)),
-            up: burn::module::Param::from_tensor(self.host.up.val().to_device(device)),
-            down: burn::module::Param::from_tensor(self.host.down.val().to_device(device)),
-        };
-        *self
-            .resident
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((device.clone(), staged));
-    }
-
-    /// Drop the device copy (the scheduler's eviction), freeing its memory.
-    /// The host copy is untouched, so the expert stays runnable.
-    fn evict_copy(&self) {
-        *self
-            .resident
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    }
-
-    fn staged(&self) -> bool {
-        self.resident
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-    }
-}
-
-impl ExpertExec for StagedExpert {
-    fn tier(&self) -> crate::tier::Tier {
-        self.tier
-    }
-
-    fn resident_bytes(&self) -> u64 {
-        // Device bytes only: the host copy is the backing store, not part of
-        // the working set the planner budgets.
-        if self.staged() { self.bytes } else { 0 }
-    }
-
-    fn stage(&self, device: &Device) {
-        self.stage_on(device);
-    }
-
-    fn stageable(&self) -> bool {
-        true
-    }
-
-    fn stage_bytes(&self) -> u64 {
-        self.bytes
-    }
-
-    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
-        let xt = Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(x.to_vec(), [rows, hidden]),
-            (&self.host_device, crate::backend::float_dtype(&self.host_device)),
-        );
-        self.host
-            .gate_energy(xt)
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("gate energy read back")
-    }
-
-    fn evict(&self) {
-        self.evict_copy();
-    }
-
-    fn is_staged(&self) -> bool {
-        self.staged()
-    }
-
-    fn on_host(&self) -> bool {
-        !self.staged() && crate::backend::is_flex(&self.host_device)
-    }
-
-    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
-        let device = self
-            .resident
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map_or_else(|| self.host_device.clone(), |(d, _)| d.clone());
-        let xt = Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(x.to_vec(), [rows, hidden]),
-            (&device, crate::backend::float_dtype(&device)),
-        );
-        self.run_tensor(xt)
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("expert output read back")
-    }
-
-    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
-        let caller = x.device();
-        // Resolve where to compute and with which weights, then release the
-        // lock before the matmuls: the clones are handle clones, so a staged
-        // copy stays alive for this compute even if an eviction lands
-        // meanwhile.
-        let (device, w) = {
-            let held = self
-                .resident
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match held.as_ref() {
-                // Staged: compute on the device the scheduler put it on.
-                Some((d, w)) => (d.clone(), w.clone()),
-                // Not staged — the overflow path. Compute on the host rather
-                // than stall waiting for a transfer that was never issued.
-                None => (self.host_device.clone(), self.host.clone()),
-            }
-        };
-        let xt = crate::backend::move_to(x, &device);
-        crate::backend::move_to(w.swiglu(xt), &caller)
-    }
-}
-
 /// The tiered expert bank of one model: `[layer][expert]` executors,
 /// hot-swappable, with routing hit counters. Shared (`Arc`) between the
 /// model that runs it and the planner that re-tiers it.
 pub struct ExpertPool {
     slots: Vec<Vec<std::sync::RwLock<std::sync::Arc<dyn ExpertExec>>>>,
+    /// Per unit, a staged copy on another device (placement or lookahead),
+    /// served in place of the home executor while held.
+    pub(super) staged: Vec<Vec<std::sync::RwLock<Option<std::sync::Arc<dyn ExpertExec>>>>>,
+    /// The placement controller ([`super::placement`]), when one is attached.
+    pub(super) placement: std::sync::Mutex<Option<super::placement::Placement>>,
     hits: Vec<Vec<std::sync::atomic::AtomicU64>>,
     /// Output energy per executor (milli-units), for calibration hotness.
     energy: Vec<Vec<std::sync::atomic::AtomicU64>>,
@@ -960,7 +846,10 @@ impl ExpertPool {
             .map(|l| (0..l.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect())
             .collect();
         let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
+        let staged = slots.iter().map(|l| (0..l.len()).map(|_| std::sync::RwLock::new(None)).collect()).collect();
         Self {
+            staged,
+            placement: std::sync::Mutex::new(None),
             whole,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -1070,104 +959,86 @@ impl ExpertPool {
         layer * self.experts_per_layer() + expert
     }
 
+    /// The executor serving `(layer, expert)`: its staged copy when one is
+    /// held (see [`Self::stage_unit`]), else its home executor.
     pub fn get(&self, layer: usize, expert: usize) -> std::sync::Arc<dyn ExpertExec> {
-        self.slots[layer][expert]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        if let Some(c) = self.staged[layer][expert].read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            return std::sync::Arc::clone(c);
+        }
+        self.home(layer, expert)
+    }
+
+    /// Bytes of staged copies the pool holds (what placement and lookahead
+    /// add on top of each unit's home residency).
+    #[must_use]
+    pub fn staged_bytes(&self) -> u64 {
+        self.staged
+            .iter()
+            .flatten()
+            .filter_map(|c| c.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|x| x.stage_bytes()))
+            .sum()
     }
 
     /// Replace one expert's executor (the hot-swap). The old one is
     /// returned so the caller controls when its device memory is freed.
-    /// Apply one layer's working-set decisions: evict what the schedule
-    /// gave up, stage what it prefetched. Both are cheap in-place calls on
-    /// the executors — no slot swap, because a [`StagedExpert`] owns its
-    /// host copy and its device copy at once.
-    ///
-    /// Called for layer `L` *while layer `L` computes*, so the transfers
-    /// overlap compute rather than sitting on the critical path. Nothing
-    /// here blocks: a stage that has not landed by the time its layer runs
-    /// simply computes on the host (see [`StagedExpert::run_tensor`]).
-    pub fn apply_schedule(
-        &self,
-        layer: usize,
-        sched: &crate::workingset::LayerSchedule,
-        device: &Device,
-    ) {
-        // KV-elastic budget: fitted to the live context when a loan is
-        // registered (see `workingset::lend_kv_reserve`).
-        let fitted = crate::workingset::fit_to_loan(sched, || {
-            (0..self.row_len(layer))
-                .filter(|&e| self.get(layer, e).is_staged())
-                .map(|e| self.flat(layer, e))
-                .collect()
-        });
-        let sched = fitted.as_ref().unwrap_or(sched);
-        for &u in &sched.evict {
-            if let Some(e) = self.unit(layer, u) {
-                e.evict();
-            }
-        }
-        for &u in &sched.prefetch {
-            if let Some(e) = self.unit(layer, u) {
-                e.stage(device);
-            }
-        }
-    }
-
-    /// The executor for a flat unit id, if this pool holds it. Unit ids are
-    /// layer-major (`layer * experts_per_layer + index`), matching the
-    /// scheduler's numbering.
-    #[must_use]
-    pub fn unit(
-        &self,
-        layer: usize,
-        unit: crate::workingset::UnitId,
-    ) -> Option<std::sync::Arc<dyn ExpertExec>> {
-        let per = self.experts_per_layer();
-        let (l, i) = unit
-            .checked_div(per)
-            .map_or((layer, unit), |l| (l, unit % per));
-        // A unit id addresses its own layer; fall back to the caller's layer
-        // for pools whose rows are ragged (dense FFN groups).
-        let (l, i) = if self.slots.get(l).is_some_and(|r| i < r.len()) {
-            (l, i)
-        } else if self.slots.get(layer).is_some_and(|r| unit < r.len()) {
-            (layer, unit)
-        } else {
-            return None;
-        };
-        Some(
-            self.slots[l][i]
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
-        )
-    }
-
-    /// Device bytes the working set currently holds — what the scheduler
-    /// budgets against, counting only staged copies.
-    #[must_use]
-    pub fn staged_bytes(&self) -> u64 {
-        (0..self.num_layers())
-            .flat_map(|l| (0..self.row_len(l)).map(move |e| (l, e)))
-            .map(|(l, e)| {
-                let x = self.get(l, e);
-                if x.is_staged() { x.resident_bytes() } else { 0 }
-            })
-            .sum()
-    }
-
+    /// Any staged copy of the old one is dropped with it.
     pub fn swap(
         &self,
         layer: usize,
         expert: usize,
         next: std::sync::Arc<dyn ExpertExec>,
     ) -> std::sync::Arc<dyn ExpertExec> {
+        *self.staged[layer][expert].write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut slot = self.slots[layer][expert]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::mem::replace(&mut *slot, next)
+    }
+
+    /// The unit's home executor (ignoring any staged copy).
+    #[must_use]
+    pub fn home(&self, layer: usize, expert: usize) -> std::sync::Arc<dyn ExpertExec> {
+        self.slots[layer][expert]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Bring unit `(layer, expert)` onto `device`: one staging mechanism for
+    /// every expert kind. A unit that stages in place (a file-backed bank's
+    /// read-ahead) is told to; any other is copied there
+    /// ([`ExpertExec::copy_to`]) and the copy runs in its place until
+    /// [`Self::evict_unit`]. `keep`: placement (a lasting copy even for an
+    /// in-place stager, e.g. a bank dequantized into RAM) rather than a
+    /// transient lookahead. Returns the executor that now serves the unit.
+    pub fn stage_unit(&self, layer: usize, expert: usize, device: &Device, keep: bool) -> std::sync::Arc<dyn ExpertExec> {
+        let home = self.home(layer, expert);
+        let in_place = home.stages_in_place();
+        if in_place {
+            home.stage(device);
+        }
+        if !in_place || keep {
+            let cell = &self.staged[layer][expert];
+            let held = cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+            if !held && let Some(copy) = home.copy_to(device) {
+                *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(copy);
+            }
+        }
+        self.get(layer, expert)
+    }
+
+    /// Drop unit `(layer, expert)`'s staged copy (and any in-place stage).
+    pub fn evict_unit(&self, layer: usize, expert: usize) {
+        *self.staged[layer][expert].write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.home(layer, expert).evict();
+    }
+
+    /// Is unit `(layer, expert)` resident where it runs fastest (a staged
+    /// copy, or a home that needs no staging)?
+    #[must_use]
+    pub fn unit_staged(&self, layer: usize, expert: usize) -> bool {
+        self.staged[layer][expert].read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+            || self.home(layer, expert).is_staged()
     }
 
     /// Experts in `layer` (rows may be ragged — a dense model's remote
@@ -1758,6 +1629,11 @@ impl ExpertPool {
 
     /// Routing hits since the last call (token-rows served per expert),
     /// flat layer-major; resets the counters.
+    /// Count `n` routed rows on `(layer, e)` (what a run records).
+    pub fn hits_add(&self, layer: usize, e: usize, n: u64) {
+        self.hits[layer][e].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn take_hits(&self) -> Vec<u64> {
         self.hits
             .iter()
@@ -1809,14 +1685,14 @@ impl ExpertPool {
         let mut send = vec![false; active.len()];
         if split_dev.is_some() {
             let mut misses: Vec<usize> = (0..active.len())
-                .filter(|&i| execs[i].stageable() && !execs[i].is_staged())
+                .filter(|&i| execs[i].stageable() && !self.unit_staged(layer, active[i].0))
                 .collect();
             misses.sort_by_key(|&i| std::cmp::Reverse(active[i].1.0.len()));
             let n = miss_count(misses.len(), self.miss_fraction(layer));
             misses.into_iter().take(n).for_each(|i| send[i] = true);
         }
         let mut order: Vec<usize> = (0..active.len()).collect();
-        order.sort_by_key(|&i| !(execs[i].is_staged() || send[i]));
+        order.sort_by_key(|&i| !(self.unit_staged(layer, active[i].0) || send[i]));
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -1828,12 +1704,11 @@ impl ExpertPool {
             order
                 .par_iter()
                 .map(|&i| {
-                    let (rows, exec) = (&active[i].1.0, &execs[i]);
-                    if send[i]
-                        && let Some(dev) = &split_dev
-                    {
-                        exec.stage(dev);
-                    }
+                    let rows = &active[i].1.0;
+                    let exec = match (&split_dev, send[i]) {
+                        (Some(dev), true) => self.stage_unit(layer, active[i].0, dev, false),
+                        _ => std::sync::Arc::clone(&execs[i]),
+                    };
                     let gather = |rs: &[i32]| {
                         let mut x = Vec::with_capacity(rs.len() * h);
                         for &r in rs {
@@ -1861,7 +1736,7 @@ impl ExpertPool {
         let outputs: Vec<Vec<f32>> = slots.into_iter().map(|y| y.expect("every expert ran")).collect();
         for (i, (e, _)) in active.iter().enumerate() {
             if send[i] && !self.is_hot(layer, *e) {
-                execs[i].evict();
+                self.evict_unit(layer, *e);
             }
         }
         if split_dev.is_some() {
@@ -1992,40 +1867,12 @@ impl ExpertPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = pool;
     }
 
-    /// Hot/cold placement: the `n_hot` units with the most `hits` (flat,
-    /// layer-major, as [`Self::take_hits`] returns) go to the fast tier via
-    /// `promote`; every other unit currently hot goes back via `demote`.
-    /// `n_hot = 0` demotes all. Returns how many are hot.
-    pub fn place_hot(
-        &self,
-        hits: &[u64],
-        n_hot: usize,
-        promote: &dyn Fn(usize, usize) -> Option<std::sync::Arc<dyn ExpertExec>>,
-        demote: &dyn Fn(usize, usize) -> Option<std::sync::Arc<dyn ExpertExec>>,
-    ) -> usize {
-        let units: Vec<(usize, usize)> = (0..self.num_layers())
-            .flat_map(|l| (0..self.row_len(l)).map(move |e| (l, e)))
-            .collect();
-        let mut order: Vec<usize> = (0..units.len()).filter(|&i| hits.get(i).is_some_and(|h| *h > 0)).collect();
-        order.sort_by(|&a, &b| hits[b].cmp(&hits[a]).then(a.cmp(&b)));
-        let want: std::collections::HashSet<usize> = order.into_iter().take(n_hot).collect();
-        let mut placed = 0;
-        for (i, &(l, e)) in units.iter().enumerate() {
-            let flag = &self.hot[l][e];
-            let is = flag.load(std::sync::atomic::Ordering::Relaxed);
-            if want.contains(&i) {
-                if !is {
-                    let Some(x) = promote(l, e) else { continue };
-                    self.swap(l, e, x);
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                placed += 1;
-            } else if is && let Some(x) = demote(l, e) {
-                self.swap(l, e, x);
-                flag.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
+    /// Mark `(layer, e)` as placed in the fast tier (or not): lookahead and
+    /// the miss split leave placed units staged.
+    pub fn set_hot(&self, layer: usize, e: usize, hot: bool) {
+        if let Some(f) = self.hot.get(layer).and_then(|l| l.get(e)) {
+            f.store(hot, std::sync::atomic::Ordering::Relaxed);
         }
-        placed
     }
 
     /// Host-side routed experts: `members[e]` lists `(row, weight)` for
@@ -2149,15 +1996,14 @@ impl ExpertPool {
         let mut staged = 0;
         let mut newly = Vec::new();
         for &e in &order {
-            let x = self.get(layer, e);
-            if x.is_staged() {
+            if self.unit_staged(layer, e) {
                 continue;
             }
-            let b = x.stage_bytes().max(1);
+            let b = self.home(layer, e).stage_bytes().max(1);
             if used + b > budget_bytes && staged > 0 {
                 break;
             }
-            x.stage(device);
+            self.stage_unit(layer, e, device, false);
             newly.push(e);
             used += b;
             staged += 1;
@@ -2245,7 +2091,7 @@ impl ExpertPool {
     /// Does any executor stage (see [`ExpertExec::stageable`])?
     #[must_use]
     pub fn stageable(&self) -> bool {
-        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.get(l, e).stageable()))
+        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.home(l, e).stageable()))
     }
 
     /// Bytes one lookahead may stage.
@@ -2295,7 +2141,7 @@ impl ExpertPool {
             .remove(&layer);
         for e in staged.into_iter().flatten() {
             if !self.is_hot(layer, e) {
-                self.get(layer, e).evict();
+                self.evict_unit(layer, e);
             }
         }
     }
@@ -2479,215 +2325,6 @@ mod tests {
     /// eviction in the pool, the device budget is respected, and the layer
     /// still computes the right answer whether its experts were staged or
     /// overflowed to the host.
-    #[test]
-    fn a_schedule_drives_staging_and_the_answer_is_unchanged() {
-        use crate::tier::{Precision, Tier};
-        use crate::workingset::{Budget, LayerDemand, schedule};
-        use std::sync::Arc;
-        const UNIT_BYTES: u64 = 1_000;
-        let device = crate::backend::cpu_device();
-        let dense = moe(&device);
-        let split = |e: usize| -> ExpertWeights {
-            let slice = |bank: &Param<Tensor<3>>| -> Tensor<2> {
-                let [_, out, inp] = bank.val().dims();
-                bank.val()
-                    .narrow(0, e, 1)
-                    .reshape([out, inp])
-                    .swap_dims(0, 1)
-            };
-            ExpertWeights {
-                gate: Param::from_tensor(slice(&dense.experts.gate)),
-                up: Param::from_tensor(slice(&dense.experts.up)),
-                down: Param::from_tensor(slice(&dense.experts.down)),
-            }
-        };
-        let tier = Tier {
-            device: 0,
-            precision: Precision::F32,
-        };
-
-        // One layer holding every expert, each staged-capable.
-        let row: Vec<Arc<dyn ExpertExec>> = (0..EXPERTS)
-            .map(|e| {
-                Arc::new(StagedExpert::new(
-                    split(e),
-                    device.clone(),
-                    tier,
-                    UNIT_BYTES,
-                )) as Arc<dyn ExpertExec>
-            })
-            .collect();
-        let pool = ExpertPool::new(vec![row]);
-
-        // Nothing staged yet: the working set costs no device memory.
-        assert_eq!(
-            pool.staged_bytes(),
-            0,
-            "an unstaged pool holds no device bytes"
-        );
-
-        // A schedule over two passes of this layer, with room for half the
-        // experts — so it must both stage and evict.
-        let demands: Vec<LayerDemand> = (0..2)
-            .map(|l| LayerDemand {
-                layer: l,
-                units: (0..EXPERTS).collect(),
-            })
-            .collect();
-        let budget = Budget {
-            device_bytes: UNIT_BYTES * (EXPERTS as u64 / 2),
-            unit_bytes: UNIT_BYTES,
-            stage_bytes_per_sec: f64_from_u64(UNIT_BYTES) * 2.0 / 0.010,
-            layer_compute_secs: 0.010,
-        };
-        let plan = schedule(&demands, &budget);
-
-        // Apply the first layer's decisions, as the runtime would.
-        pool.apply_schedule(0, &plan.layers[0], &device);
-        let staged = pool.staged_bytes();
-        assert!(
-            staged <= budget.device_bytes,
-            "the working set must respect the device budget: {staged} > {}",
-            budget.device_bytes
-        );
-        assert!(staged > 0, "a prefetching schedule must stage something");
-
-        // The layer's answer must match the unpooled reference regardless of
-        // which experts happened to be staged.
-        let local = SparseMoePerExpert {
-            gate: dense.gate.clone(),
-            experts: (0..EXPERTS).map(split).collect(),
-        };
-        let x = input(3, 5.0, &device);
-        let want = local
-            .forward(x.clone(), TOP_K, true)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        let got = local
-            .forward_pooled(x, TOP_K, true, &pool, 0)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-            assert!(
-                (a - b).abs() < 1e-5,
-                "elem {i}: {a} vs {b} (staging changed the answer)"
-            );
-        }
-    }
-
-    /// P9 stage 4: staging must move WHERE an expert computes without
-    /// changing WHAT it computes. Same weights, same input, same answer —
-    /// staged, evicted, and re-staged.
-    #[test]
-    fn staging_and_eviction_never_change_the_result() {
-        use crate::tier::{Precision, Tier};
-        let device = crate::backend::cpu_device();
-        let dense = moe(&device);
-        let split = |e: usize| -> ExpertWeights {
-            let slice = |bank: &Param<Tensor<3>>| -> Tensor<2> {
-                let [_, out, inp] = bank.val().dims();
-                bank.val()
-                    .narrow(0, e, 1)
-                    .reshape([out, inp])
-                    .swap_dims(0, 1)
-            };
-            ExpertWeights {
-                gate: Param::from_tensor(slice(&dense.experts.gate)),
-                up: Param::from_tensor(slice(&dense.experts.up)),
-                down: Param::from_tensor(slice(&dense.experts.down)),
-            }
-        };
-        let tier = Tier {
-            device: 0,
-            precision: Precision::F32,
-        };
-        let staged = StagedExpert::new(split(0), device.clone(), tier, 0);
-        // A pinned reference on the same device, for comparison.
-        let pinned = DeviceExpert {
-            weights: split(0),
-            device: device.clone(),
-            tier,
-            bytes: 0,
-            native_ok: std::sync::atomic::AtomicBool::new(true),
-        };
-
-        let x = Tensor::<2>::from_data(
-            TensorData::new(
-                (0..HIDDEN)
-                    .map(|i| f32_from_usize(i).mul_add(0.25, -0.5))
-                    .collect::<Vec<f32>>(),
-                [1, HIDDEN],
-            ),
-            (&device, crate::backend::float_dtype(&device)),
-        );
-        let want = pinned
-            .run_tensor(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        // Unstaged (the overflow path: computes on the host).
-        assert!(
-            !staged.is_staged(),
-            "a fresh StagedExpert holds no device copy"
-        );
-        assert_eq!(
-            staged.resident_bytes(),
-            0,
-            "unstaged costs no device memory"
-        );
-        let overflow = staged
-            .run_tensor(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        // Staged, then evicted, then staged again.
-        staged.stage(&device);
-        assert!(staged.is_staged());
-        let hot = staged
-            .run_tensor(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        staged.stage(&device); // idempotent: no second transfer, same answer
-        let again = staged
-            .run_tensor(x.clone())
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-        staged.evict();
-        assert!(!staged.is_staged(), "eviction drops the device copy");
-        let after_evict = staged
-            .run_tensor(x)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
-
-        for (i, w) in want.iter().enumerate() {
-            for (label, got) in [
-                ("overflow", &overflow),
-                ("staged", &hot),
-                ("re-staged", &again),
-                ("after evict", &after_evict),
-            ] {
-                assert!(
-                    (w - got[i]).abs() < 1e-5,
-                    "{label} elem {i}: {} vs pinned {w}",
-                    got[i]
-                );
-            }
-        }
-    }
-
-    /// P9 stage 3b: the pooled path (experts behind `ExpertExec`, host
-    /// round trip, concurrent execution, host scatter-add) equals the
-    /// same-backend routed path — here with the pool holding Q8 experts
-    /// on the "GPU" tier and f32 ones on the "CPU" tier side by side, and
-    /// a hot-swap mid-way. The f32-tier experts must match exactly; the
-    /// Q8 ones within quantization noise.
     #[test]
     fn pooled_experts_match_local_and_hot_swap() {
         use crate::tier::{Precision, Tier};
@@ -3271,7 +2908,7 @@ mod tests {
         assert!(d1 <= 1.0, "decode GEMV vs dequantized path: {d1}");
     }
 
-    /// A one-layer pool of host-backed [`StagedExpert`]s over `moe`'s
+    /// A one-layer pool of host-backed [`DeviceExpert`]s over `moe`'s
     /// experts (two layers when `layers == 2`), plus the per-expert module.
     fn staged_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
         use crate::tier::{Precision, Tier};
@@ -3292,7 +2929,7 @@ mod tests {
         let rows: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers)
             .map(|_| {
                 (0..EXPERTS)
-                    .map(|e| Arc::new(StagedExpert::new(split(e), device.clone(), tier, 10)) as Arc<dyn ExpertExec>)
+                    .map(|e| Arc::new(DeviceExpert::new(split(e), device.clone(), tier, 10)) as Arc<dyn ExpertExec>)
                     .collect()
             })
             .collect();

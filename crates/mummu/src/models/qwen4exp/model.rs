@@ -743,9 +743,6 @@ fn assemble(
 /// Completeness is enforced both ways: an unknown file tensor is an error,
 /// and every required trunk tensor must arrive exactly once.
 ///
-/// The routed-expert f32 cache size comes from
-/// [`experts::CACHE_ENV`] (default [`experts::DEFAULT_CACHE_GB`] GiB).
-///
 /// # Errors
 ///
 /// An [`ImportError::Parse`] naming `first_shard` for: a split set that
@@ -854,7 +851,7 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         "every file tensor is accounted for"
     );
 
-    let experts = RoutedExperts::open(&f, config.num_layers + config.mtp_layers, experts::cache_bytes_from_env())
+    let experts = RoutedExperts::open(&f, config.num_layers + config.mtp_layers, 0)
         .map_err(parse)?;
     let ple = if config.ple_layers.is_empty() {
         None
@@ -887,102 +884,22 @@ impl LoadedQwen4exp {
     /// # Errors
     /// The sample fails.
     pub fn auto_tune(&self, id: String, prompt: Vec<u32>, device: &Device) -> Result<Vec<usize>, String> {
-        let store = std::sync::Arc::clone(&self.experts);
-        let pool = std::sync::Arc::clone(&self.pool);
-        let hot_pool = std::sync::Arc::clone(&self.pool);
-        // Hotness: routing hits from the runs before placement is first
-        // turned on (the exact sample and the top-k search), read once.
-        let hits: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-        let hot_id = id.clone();
-        let place = move |s: usize| {
-            let budget = hot_budget_bytes(store.dense_expert_bytes());
-            let n_hot = if s == 0 { 0 } else { budget / store.dense_expert_bytes().max(1) };
-            // Hotness persists with the choice, so a cached "on" places the
-            // same set on the next load without re-sampling.
-            let empty = Vec::new();
-            let h = if s == 0 {
-                &empty
-            } else {
-                hits.get_or_init(|| {
-                    let key = format!("hot2-{hot_id}-{}", crate::persist::cpu_fingerprint());
-                    let fresh = hot_pool.take_hits();
-                    if fresh.iter().any(|x| *x > 0) {
-                        if let Ok(j) = serde_json::to_string(&fresh) {
-                            crate::persist::write(&key, &j);
-                        }
-                        fresh
-                    } else {
-                        crate::persist::read(&key)
-                            .and_then(|j| serde_json::from_str(&j).ok())
-                            .unwrap_or(fresh)
-                    }
-                })
-            };
-            // The row's last unit is the shared expert (resident, not a bank).
-            let banked = store.n_experts();
-            let promote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
-                if e >= banked {
-                    return None;
-                }
-                experts::HotExpert::load(&store, l, e)
-                    .ok()
-                    .map(|x| std::sync::Arc::new(x) as std::sync::Arc<dyn crate::nn::ExpertExec>)
-            };
-            let demote = |l: usize, e: usize| -> Option<std::sync::Arc<dyn crate::nn::ExpertExec>> {
-                if e >= banked {
-                    return None;
-                }
-                Some(std::sync::Arc::new(experts::BankExpert {
-                    store: std::sync::Arc::clone(&store),
-                    layer: l,
-                    expert: e,
-                }))
-            };
-            hot_pool.place_hot(h, n_hot, &promote, &demote);
-            hot_pool.set_cold_pool(if s == 0 { None } else { slow_cores_pool() });
-        };
+        let id = format!("qwen4exp-{id}");
+        let knobs = crate::auto::pool_knobs(&self.pool, Some(self.config.expert_used_count), device, &id);
         let mut m = crate::auto::LmKnobs {
             model: self,
-            id: format!("qwen4exp-{id}"),
+            id,
             sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
             device: device.clone(),
-            knobs: vec![
-                crate::auto::moe_top_k_knob(pool, self.config.expert_used_count),
-                (crate::auto::Knob { name: "hot-placement".into(), settings: 2 }, Box::new(place)),
-                crate::auto::prefetch_knob(std::sync::Arc::clone(&self.pool)),
-            ],
+            knobs,
         };
         crate::auto::tune_knobs(&mut m)
     }
 }
 
-/// Bytes the hot expert tier may hold: a quarter of `MemAvailable` (at least
-/// one expert's worth when known), or [`experts::CACHE_ENV`] GiB when set
-/// (debug override).
-fn hot_budget_bytes(one: usize) -> usize {
-    if std::env::var(experts::CACHE_ENV).is_ok() {
-        return experts::cache_bytes_from_env();
-    }
-    crate::auto::mem_available_bytes()
-        .map_or(0, |b| usize::try_from(b / 4).unwrap_or(usize::MAX))
-        .max(one)
-}
 
 /// A pool over the CPUs slower than the fastest class (`None` when every
 /// CPU is equally fast or frequencies are unreadable).
-fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
-    let freq = |c: usize| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-    };
-    let ranked = crate::backend::cpus_ranked();
-    let top = freq(*ranked.first()?)?;
-    let slow = ranked.iter().filter(|&&c| freq(c).is_some_and(|f| f < top)).count();
-    (slow > 0)
-        .then(|| crate::backend::slow_pool(slow).ok().map(std::sync::Arc::new))
-        .flatten()
-}
 
 /// The hand-written forward the graph replaced — the parity reference
 /// (and the home of the teacher-forced / trace diagnostics).

@@ -74,6 +74,28 @@ impl ExpertExec for ClusterView {
         self.tier
     }
 
+    fn stageable(&self) -> bool {
+        true
+    }
+
+    fn is_staged(&self) -> bool {
+        false
+    }
+
+    fn stage_bytes(&self) -> u64 {
+        let [hidden, _] = self.whole.gate.val().dims();
+        4 * 3 * (hidden * self.idx.dims()[0]) as u64
+    }
+
+    /// The view's neurons materialised on `device` (dequantized once, the
+    /// arithmetic of [`Self::run_tensor`]).
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        let take = |p: &Param<Tensor<2>>, dim: usize| Param::from_tensor(Self::float(p).select(dim, self.idx.clone()).to_device(device));
+        let w = ExpertWeights { gate: take(&self.whole.gate, 1), up: take(&self.whole.up, 1), down: take(&self.whole.down, 0) };
+        let bytes = self.stage_bytes();
+        Some(Arc::new(crate::nn::DeviceExpert::new(w, device.clone(), self.tier, bytes)))
+    }
+
     fn resident_bytes(&self) -> u64 {
         0 // a view: the bytes belong to the layer's whole weights
     }
@@ -275,6 +297,23 @@ impl GeluMlp {
 impl ExpertExec for GeluMlp {
     fn tier(&self) -> crate::tier::Tier {
         crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 }
+    }
+
+    fn stageable(&self) -> bool {
+        true
+    }
+
+    fn is_staged(&self) -> bool {
+        false
+    }
+
+    fn stage_bytes(&self) -> u64 {
+        4 * (self.fc1.weight.val().dims().iter().product::<usize>() + self.fc2.weight.val().dims().iter().product::<usize>()) as u64
+    }
+
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        use burn::module::Module;
+        Some(Arc::new(Self { fc1: self.fc1.clone().to_device(device), fc2: self.fc2.clone().to_device(device) }))
     }
 
     fn resident_bytes(&self) -> u64 {

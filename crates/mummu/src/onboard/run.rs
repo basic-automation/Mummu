@@ -432,12 +432,6 @@ impl Graph {
                     let resid = (n.inputs.len() > 1).then(|| arg(1));
                     let [b, tt, h] = x.dims();
                     let xt = x.reshape([b * tt, h]);
-                    if let Some(r) = &p.remote
-                        && let Some(sched) = r.plan.as_ref().and_then(|plan| plan.layers.get(r.layer))
-                    {
-                        let _s = crate::prof::scope("glue.sched");
-                        r.pool.apply_schedule(r.layer, sched, nd);
-                    }
                     // ENQUEUE-FIRST (exact mode): the remote share goes to its
                     // devices before the local share runs, so they overlap;
                     // the join comes after. The routed (skip) path needs the

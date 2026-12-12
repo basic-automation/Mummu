@@ -361,7 +361,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
                 ffn: Ffn::Dense(l.mlp.clone()),
                 had: rot.as_ref().map(|r| Folds { rot: r.clone(), folds: c.hadamard.as_ref().expect("rot").layers[li] }),
                 device: Some(l.input_norm.gamma.val().device()),
-                remote: m.ffn_pool.as_ref().map(|p| Remote { pool: Arc::clone(p), layer: li, plan: m.ffn_plan.clone() }),
+                remote: m.ffn_pool.as_ref().map(|p| Remote { pool: Arc::clone(p), layer: li }),
             })
             .collect(),
         norm: m.model.norm.clone(),

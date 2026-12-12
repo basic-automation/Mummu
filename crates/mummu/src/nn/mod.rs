@@ -38,14 +38,14 @@ pub use linear::{linear, linear2, linear_from};
 pub use norm::{layer_norm_from, norm_last};
 pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
-pub mod moe_adapt;
+pub mod placement;
 pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
     SparseMoe, set_experts_only,
     coverage_route,
-    SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
+    SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{
     Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,

@@ -46,16 +46,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mummu_num::{narrow, trunc_usize};
+use mummu_num::narrow;
 use rayon::prelude::*;
 
 use crate::gguf::{self, GgmlType, GgufFile};
 
-/// Environment knob for the f32 expert cache ceiling, in GiB (fractions
-/// allowed; `0` disables the cache).
-pub const CACHE_ENV: &str = "MUMMU_QWEN4EXP_EXPERT_CACHE_GB";
-
-/// Cache ceiling when [`CACHE_ENV`] is unset or unparseable: OFF.
+/// The f32 expert LRU cache's ceiling: OFF. Hot experts are held in RAM
+/// by the pool's placement instead ([`crate::nn::placement`]), which auto
+/// turns on only where it measures faster.
 ///
 /// Measured on the real model (release, 15-token prompts + 24-token greedy,
 /// warm page cache, two sessions on 2026-09-16, co-tenant load 7-14): the
@@ -64,8 +62,7 @@ pub const CACHE_ENV: &str = "MUMMU_QWEN4EXP_EXPERT_CACHE_GB";
 /// logits, and raised peak RSS from 19.2 to 22.3 GiB. A miss dequantizes and
 /// stores the whole 19.7 MB expert, and ~100 cached experts churn against
 /// the hundreds a prompt routes to per layer, so hits are too rare to repay
-/// it. Opt back in with [`CACHE_ENV`] to measure a workload where they are
-/// not.
+/// it.
 pub const DEFAULT_CACHE_GB: f64 = 0.0;
 
 /// Floor on the selected-probability sum before renormalizing: llama.cpp's
@@ -712,19 +709,6 @@ impl ExpertCache {
     }
 }
 
-/// The cache ceiling from [`CACHE_ENV`] in bytes: GiB, fractional allowed,
-/// `0` disables; unset, unparseable, negative or non-finite values fall back
-/// to [`DEFAULT_CACHE_GB`].
-#[must_use]
-pub fn cache_bytes_from_env() -> usize {
-    let gb = std::env::var(CACHE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|g| g.is_finite() && *g >= 0.0)
-        .unwrap_or(DEFAULT_CACHE_GB);
-
-    trunc_usize(gb * f64::from(1u32 << 30))
-}
 
 /// The three banks of one block.
 #[derive(Debug)]
@@ -860,8 +844,7 @@ pub struct RoutedExperts {
 impl RoutedExperts {
     /// Locate `blk.L.ffn_{gate,up,down}_exps.weight` for `L in 0..n_layers`
     /// in a (possibly split) GGUF, holding ONE open handle per shard that
-    /// carries a bank. `cache_bytes = 0` disables the f32 cache; pass
-    /// [`cache_bytes_from_env`] for the operator's setting.
+    /// carries a bank. `cache_bytes = 0` disables the f32 cache.
     ///
     /// # Errors
     /// A missing bank (named), a non-3-D shape, inconsistent geometry across
@@ -1159,6 +1142,12 @@ pub struct BankExpert {
     pub expert: usize,
 }
 
+impl BankExpert {
+    fn file_backed(&self) -> bool {
+        self.store.layers.get(self.layer).is_some_and(|b| b.gate.location().is_some())
+    }
+}
+
 impl crate::nn::ExpertExec for BankExpert {
     fn tier(&self) -> crate::tier::Tier {
         crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 }
@@ -1175,10 +1164,29 @@ impl crate::nn::ExpertExec for BankExpert {
     /// for this expert's bytes on a background thread (lookahead prefetch),
     /// so the routed read that follows hits memory instead of the disk.
     fn stageable(&self) -> bool {
-        self.store.layers.get(self.layer).is_some_and(|b| b.gate.location().is_some())
+        true
+    }
+    /// A bank is never where it runs fastest: lookahead reads it ahead,
+    /// placement copies it into RAM.
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn stages_in_place(&self) -> bool {
+        self.file_backed()
+    }
+    /// Placement's fast tier: the expert dequantized into host RAM
+    /// ([`HotExpert`], bit-identical). Only the host runs it.
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn crate::nn::ExpertExec>> {
+        if !crate::backend::is_flex(device) {
+            return None;
+        }
+        HotExpert::load(&self.store, self.layer, self.expert).ok().map(|h| Arc::new(h) as Arc<dyn crate::nn::ExpertExec>)
+    }
+    fn stage_bytes(&self) -> u64 {
+        self.store.dense_expert_bytes() as u64
     }
     fn stage(&self, _device: &burn::tensor::Device) {
-        if !self.stageable() {
+        if !self.file_backed() {
             return;
         }
         let (store, layer, expert) = (Arc::clone(&self.store), self.layer, self.expert);
@@ -1736,23 +1744,6 @@ mod tests {
             small.expert_ffn(1, 7, &xs, 1).unwrap()
         );
         assert_eq!(small.cache_stats().unwrap().entries, 0);
-    }
-
-    #[test]
-    fn cache_env_parses_gib_and_zero_disables() {
-        // Parsing only (no env mutation: tests run in parallel threads).
-        let parse = |v: &str| {
-            v.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|g| g.is_finite() && *g >= 0.0)
-                .unwrap_or(DEFAULT_CACHE_GB)
-        };
-        assert_eq!(parse("0"), 0.0);
-        assert_eq!(parse(" 0.5 "), 0.5);
-        assert_eq!(parse("-1"), DEFAULT_CACHE_GB);
-        assert_eq!(parse("lots"), DEFAULT_CACHE_GB);
-        assert_eq!(DEFAULT_CACHE_GB, 0.0, "the measured default is off");
     }
 
     // ---- GGUF-backed banks ------------------------------------------------

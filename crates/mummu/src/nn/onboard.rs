@@ -182,6 +182,20 @@ impl ExpertExec for ConvExpert {
     fn tier(&self) -> Tier {
         host_tier()
     }
+    fn stageable(&self) -> bool {
+        self.conv.int8().is_none()
+    }
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        // The int8 form runs on the host kernel only.
+        if self.conv.int8().is_some() {
+            return None;
+        }
+        let conv = Conv::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), *self.conv.spec());
+        Some(Arc::new(Self { conv, inp: self.inp.as_ref().map(|i| i.clone().to_device(device)), out: self.out.clone(), halo: self.halo }))
+    }
     fn resident_bytes(&self) -> u64 {
         let (ci, co) = self.conv.channels();
         f32_bytes(co * ci / self.conv.spec().groups * self.conv.spec().kernel)
@@ -353,6 +367,17 @@ impl ExpertExec for ConvTExpert {
     fn tier(&self) -> Tier {
         host_tier()
     }
+    fn stageable(&self) -> bool {
+        true
+    }
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        let (stride, pad, out_pad, groups) = self.conv.shape();
+        let conv = ConvT::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), stride, pad, out_pad, groups);
+        Some(Arc::new(Self { conv, inp: self.inp.as_ref().map(|i| i.clone().to_device(device)), out: self.out.clone(), halo: self.halo }))
+    }
     fn resident_bytes(&self) -> u64 {
         f32_bytes(self.conv.weight().dims().iter().product())
     }
@@ -415,6 +440,16 @@ struct LinearExpert {
 impl ExpertExec for LinearExpert {
     fn tier(&self) -> Tier {
         host_tier()
+    }
+    fn stageable(&self) -> bool {
+        true
+    }
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        use burn::module::Module;
+        Some(Arc::new(Self { lin: self.lin.clone().to_device(device), out: self.out.clone() }))
     }
     fn resident_bytes(&self) -> u64 {
         f32_bytes(self.lin.weight.val().dims().iter().product())
@@ -482,6 +517,22 @@ struct LstmExpert {
 impl ExpertExec for LstmExpert {
     fn tier(&self) -> Tier {
         host_tier()
+    }
+    fn stageable(&self) -> bool {
+        true
+    }
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
+        Some(Arc::new(Self {
+            wih: self.wih.clone().to_device(device),
+            b: self.b.clone().to_device(device),
+            whh: self.whh.clone(),
+            h: self.h,
+            reverse: self.reverse,
+            out: self.out.clone(),
+        }))
     }
     fn resident_bytes(&self) -> u64 {
         f32_bytes(self.wih.dims().iter().product::<usize>() + self.whh.len() + 4 * self.h)
