@@ -272,36 +272,6 @@ pub trait Q4GemmOps: Backend {
 }
 
 #[backend_extension(Flex)]
-/// A few rows against a float weight on the host: `x [m, K]` f32 (m small:
-/// a speculative verify pass) times `w [K, N]` f32, streaming the weight
-/// ONCE for all rows. The general host GEMM packs its right-hand side per
-/// call, which costs about two plain GEMVs at m = 2..5; this costs about
-/// one. Only the Flex impl exists (callers gate on `backend::is_flex`).
-pub trait F32RowsOps: Backend {
-    /// Y = X · w.
-    fn f32_rows(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self>;
-}
-
-/// Most rows [`try_f32_rows`] takes; past it the GEMM's packing pays off.
-pub const F32_ROWS_MAX: usize = 8;
-
-/// `x [m, K] · w [K, N]` through [`F32RowsOps`] when `w` is f32 on the
-/// host and `2 <= m <= F32_ROWS_MAX`; `None` otherwise (m = 1 keeps the
-/// backend's GEMV, prefill keeps its GEMM).
-#[must_use]
-pub fn try_f32_rows(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
-    let m = x.dims()[0];
-    if !(2..=F32_ROWS_MAX).contains(&m) || w.dtype() != DType::F32 || x.dtype() != DType::F32 {
-        return None;
-    }
-    if !crate::backend::is_flex(&x.device()) || !crate::backend::is_flex(&w.device()) {
-        return None;
-    }
-    let y = <burn::backend::Dispatch as F32RowsOps>::f32_rows(x.clone().into_dispatch(), w.clone().into_dispatch());
-    Some(Tensor::from_dispatch(y))
-}
-
-#[backend_extension(Flex)]
 /// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
 ///
 /// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
@@ -1524,86 +1494,6 @@ mod flex_impl {
         }
     }
 
-    impl super::F32RowsOps for Flex {
-        fn f32_rows(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
-            use rayon::prelude::*;
-            let [k_len, n] = w.shape().dims::<2>();
-            let m = x.shape().dims::<2>()[0];
-            let xs = host_rows(&x);
-            assert_eq!(xs.len(), m * k_len, "activation batch shape");
-            let layout = w.layout();
-            let (sk, sn) = (layout.strides()[0], layout.strides()[1]);
-            let off = layout.start_offset();
-            let ws: &[f32] = w.storage::<f32>();
-            let mut out = vec![0f32; m * n];
-            if sn == 1 && sk >= 0 {
-                // Row-major [K, N]: each thread owns a column panel and
-                // walks K once, adding x[r, k] · w[k, panel] into m rows.
-                let sk = sk.unsigned_abs();
-                let cols = n.div_ceil(rayon::current_num_threads().max(1)).next_multiple_of(16).max(64);
-                let parts: Vec<(usize, Vec<f32>)> = (0..n.div_ceil(cols))
-                    .into_par_iter()
-                    .map(|t| {
-                        let c0 = t * cols;
-                        let cw = cols.min(n - c0);
-                        let mut acc = vec![0f32; m * cw];
-                        for k in 0..k_len {
-                            let row = &ws[off + k * sk + c0..off + k * sk + c0 + cw];
-                            for r in 0..m {
-                                let a = xs[r * k_len + k];
-                                for (o, &v) in acc[r * cw..(r + 1) * cw].iter_mut().zip(row) {
-                                    *o += a * v;
-                                }
-                            }
-                        }
-                        (c0, acc)
-                    })
-                    .collect();
-                for (c0, acc) in parts {
-                    let cw = acc.len() / m;
-                    for r in 0..m {
-                        out[r * n + c0..r * n + c0 + cw].copy_from_slice(&acc[r * cw..(r + 1) * cw]);
-                    }
-                }
-            } else if sk == 1 && sn >= 0 {
-                // A transposed view ([N, K] row-major): column c is a
-                // contiguous K-run; one dot product per (row, column).
-                let sn = sn.unsigned_abs();
-                let cols: Vec<Vec<f32>> = (0..n)
-                    .into_par_iter()
-                    .with_min_len(16)
-                    .map(|c| {
-                        let wc = &ws[off + c * sn..off + c * sn + k_len];
-                        (0..m)
-                            .map(|r| {
-                                let xr = &xs[r * k_len..(r + 1) * k_len];
-                                let mut lanes = [0f32; 16];
-                                let (xc, wcc) = (xr.chunks_exact(16), wc.chunks_exact(16));
-                                let (xt, wt) = (xc.remainder(), wcc.remainder());
-                                for (xa, wa) in xc.zip(wcc) {
-                                    for i in 0..16 {
-                                        lanes[i] += xa[i] * wa[i];
-                                    }
-                                }
-                                let tail: f32 = xt.iter().zip(wt).map(|(a, b)| a * b).sum();
-                                lanes.iter().sum::<f32>() + tail
-                            })
-                            .collect()
-                    })
-                    .collect();
-                for (c, ys) in cols.into_iter().enumerate() {
-                    for (r, y) in ys.into_iter().enumerate() {
-                        out[r * n + c] = y;
-                    }
-                }
-            } else {
-                let wc = w.to_contiguous();
-                return Self::f32_rows(x, wc);
-            }
-            FlexTensor::from_data(TensorData::new(out, [m, n]))
-        }
-    }
-
     impl Q4GemmOps for Flex {
         fn q4s_gemm(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self> {
             let shape = w.shape();
@@ -1768,25 +1658,6 @@ mod fusion_impl {
 
 #[cfg(test)]
 mod tests {
-    /// The few-rows f32 path equals the host matmul (to rounding), for a
-    /// row-major weight and for a transposed view of one.
-    #[test]
-    fn f32_rows_match_matmul_for_both_layouts() {
-        use burn::tensor::{Distribution, Tensor};
-        let device = crate::backend::cpu_device();
-        let w = Tensor::<2>::random([96, 200], Distribution::Default, &device);
-        let wt = Tensor::<2>::random([200, 96], Distribution::Default, &device).transpose();
-        for m in 2..=super::F32_ROWS_MAX {
-            let x = Tensor::<2>::random([m, 96], Distribution::Default, &device);
-            for w in [&w, &wt] {
-                let got = super::try_f32_rows(&x, w).expect("f32 rows on the host");
-                let want = x.clone().matmul(w.clone());
-                let d: f32 = (got - want).abs().max().into_scalar();
-                assert!(d < 1e-4, "m = {m}: max |diff| {d}");
-            }
-        }
-        assert!(super::try_f32_rows(&Tensor::<2>::zeros([1, 96], &device), &w).is_none(), "m = 1 keeps the GEMV");
-    }
 
     use super::*;
     use burn::tensor::{Distribution, Tensor, TensorData};
