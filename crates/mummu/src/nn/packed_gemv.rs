@@ -272,6 +272,57 @@ pub trait Q4GemmOps: Backend {
 }
 
 #[backend_extension(Flex)]
+/// The grouped expert op, host only: one call over the index ranges of a
+/// block-32 packed weight `w [K, N]` that a set of experts (views into the
+/// layer) selects. `ranges` are `[start, end)` pairs, ascending and disjoint;
+/// with `rows` false they pick columns (`x [m, K]` → `[m, Σ len]`), with
+/// `rows` true they pick input rows and `x [m, Σ len]` holds those inputs
+/// (→ `[m, N]`). Every output is one f32 sum over its selected terms — one
+/// final rounding, never a sum of per-expert partials.
+pub trait Q4RangeOps: Backend {
+    fn q4s_ranges(x: FloatTensor<Self>, w: QuantizedTensor<Self>, ranges: Vec<usize>, rows: bool) -> FloatTensor<Self>;
+}
+
+/// `x · w` restricted to index `ranges` of `w` (see [`Q4RangeOps`]): columns
+/// (`rows` false) or input rows (`rows` true; `x` then has one column per
+/// selected row). Any weight, any device: block-32 packed weights on the host
+/// read their packed bytes directly; others gather the ranges (a contiguous
+/// narrow each) and run one matmul.
+#[must_use]
+pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+    let [k_len, n] = w.dims();
+    let axis = usize::from(!rows);
+    let full = if rows { k_len } else { n };
+    // A float weight over all of it: the plain projection. A packed one
+    // always takes the range kernel, so a unit's columns are the same terms
+    // however many units share the call (the VNNI twin re-rounds).
+    if ranges.len() == 1 && ranges[0] == (0..full) && !matches!(w.dtype(), DType::QFloat(_)) {
+        return crate::nn::linear::project(x, w.clone());
+    }
+    if let DType::QFloat(scheme) = w.dtype()
+        && scheme_supported(&scheme)
+        && !is_kblock(&scheme)
+        && crate::backend::is_flex(&x.device())
+        && (rows || ranges.iter().all(|r| r.start % 32 == 0 && r.end % 32 == 0))
+    {
+        let flat: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
+        return Tensor::from_dispatch(<burn::backend::Dispatch as Q4RangeOps>::q4s_ranges(
+            x.into_dispatch(),
+            w.clone().into_dispatch(),
+            flat,
+            rows,
+        ));
+    }
+    let wf = match w.dtype() {
+        DType::QFloat(_) => w.clone().dequantize(),
+        _ => w.clone(),
+    };
+    let parts: Vec<Tensor<2>> = ranges.iter().map(|r| wf.clone().narrow(axis, r.start, r.len())).collect();
+    let wsel = if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, axis) };
+    x.matmul(wsel)
+}
+
+#[backend_extension(Flex)]
 /// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
 ///
 /// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
@@ -1131,7 +1182,7 @@ mod cube_impl {
 // ---------------------------------------------------------------------------
 
 mod flex_impl {
-    use super::{Q4GemmOps, Q4GemvOps};
+    use super::{Q4GemmOps, Q4GemvOps, Q4RangeOps};
     use burn::backend::tensor::{FloatTensor, QuantizedTensor};
     use burn::backend::{Flex, TensorMetadata};
     use burn::tensor::TensorData;
@@ -1375,6 +1426,77 @@ mod flex_impl {
                 out[id as usize] = v;
             }
             FlexTensor::from_data(TensorData::new(out, [1, n]))
+        }
+    }
+
+    impl Q4RangeOps for Flex {
+        fn q4s_ranges(x: FloatTensor<Self>, w: QuantizedTensor<Self>, ranges: Vec<usize>, rows: bool) -> FloatTensor<Self> {
+            use rayon::prelude::*;
+            let [k_len, n] = w.shape().dims::<2>();
+            let xs = host_rows(&x);
+            let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+            let scales: &[f32] = w.scales();
+            let nb = n / 32;
+            let ranges: Vec<std::ops::Range<usize>> = ranges.chunks(2).map(|p| p[0]..p[1]).collect();
+            let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+            if rows {
+                // Input rows `ranges`: every output column sums over the
+                // selected rows only, in index order.
+                let m = xs.len() / sel.max(1);
+                let ks: Vec<usize> = ranges.iter().flat_map(Clone::clone).collect();
+                let mut out = vec![0f32; m * n];
+                let chunk_blocks = nb.div_ceil(rayon::current_num_threads().max(1)).max(4);
+                for r in 0..m {
+                    let xr = &xs[r * sel..(r + 1) * sel];
+                    out[r * n..(r + 1) * n].par_chunks_mut(chunk_blocks * 32).enumerate().for_each(|(t, chunk)| {
+                        let b0 = t * chunk_blocks;
+                        let cb = chunk.len() / 32;
+                        for (kk, &k) in ks.iter().enumerate() {
+                            let xk = xr[kk];
+                            if xk == 0.0 {
+                                continue; // a masked-out neuron adds exactly nothing
+                            }
+                            let row = &wq[k * n + b0 * 32..k * n + (b0 + cb) * 32];
+                            let srow = &scales[k * nb + b0..k * nb + b0 + cb];
+                            for b in 0..cb {
+                                let xs_s = xk * srow[b];
+                                let (src, dst) = (&row[b * 32..b * 32 + 32], &mut chunk[b * 32..b * 32 + 32]);
+                                for j in 0..32 {
+                                    let prod = xs_s * f32::from(src[j]);
+                                    dst[j] += prod;
+                                }
+                            }
+                        }
+                    });
+                }
+                return FlexTensor::from_data(TensorData::new(out, [m, n]));
+            }
+            // Columns `ranges` (whole 32-blocks): one output per selected
+            // column, gathered into a dense `[m, sel]`.
+            let m = xs.len() / k_len;
+            let blocks: Vec<usize> = ranges.iter().flat_map(|r| r.start / 32..r.end / 32).collect();
+            let mut out = vec![0f32; m * sel];
+            let mut tmp = vec![0f32; blocks.len() * 32 * m]; // block-major
+            tmp.par_chunks_mut(32 * m).zip(blocks.par_iter()).for_each(|(dst, &b)| {
+                for r in 0..m {
+                    let xr = &xs[r * k_len..(r + 1) * k_len];
+                    let d = &mut dst[r * 32..(r + 1) * 32];
+                    for (k, &xk) in xr.iter().enumerate() {
+                        let xs_s = xk * scales[k * nb + b];
+                        let src = &wq[k * n + b * 32..k * n + b * 32 + 32];
+                        for j in 0..32 {
+                            let prod = xs_s * f32::from(src[j]);
+                            d[j] += prod;
+                        }
+                    }
+                }
+            });
+            for (i, blk) in tmp.chunks(32 * m).enumerate() {
+                for r in 0..m {
+                    out[r * sel + i * 32..r * sel + i * 32 + 32].copy_from_slice(&blk[r * 32..(r + 1) * 32]);
+                }
+            }
+            FlexTensor::from_data(TensorData::new(out, [m, sel]))
         }
     }
 
@@ -1849,6 +1971,33 @@ mod tests {
             "gemm vs stacked gemvs rel err {} (abs {diff})",
             diff / scale
         );
+    }
+
+    /// The grouped range op equals the dequantized weight's gathered
+    /// columns / rows times `x` (same terms, one rounding each).
+    #[test]
+    fn q4s_ranges_match_gathered_dequant() {
+        let _serial = FLEX_PATH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let (k, n) = (128, 192);
+        let wf = Tensor::<2>::random([k, n], Distribution::Uniform(-1.0, 1.0), &device);
+        let wq = crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, wf);
+        let deq = wq.clone().dequantize();
+        let ranges = [0..32, 64..128, 160..192];
+        for m in [1, 3] {
+            let x = Tensor::<2>::random([m, k], Distribution::Uniform(-1.0, 1.0), &device);
+            let got = project_ranges(x.clone(), &wq, &ranges, false);
+            let want = x.matmul(Tensor::cat(ranges.iter().map(|r| deq.clone().narrow(1, r.start, r.len())).collect(), 1));
+            let d = got.sub(want).abs().max().into_data().try_to_vec::<f32>().unwrap()[0];
+            assert!(d < 1e-4, "columns m={m}: {d}");
+            let rows = [0..10, 40..72, 100..128];
+            let sel: usize = rows.iter().map(std::ops::Range::len).sum();
+            let xs = Tensor::<2>::random([m, sel], Distribution::Uniform(-1.0, 1.0), &device);
+            let got = project_ranges(xs.clone(), &wq, &rows, true);
+            let want = xs.matmul(Tensor::cat(rows.iter().map(|r| deq.clone().narrow(0, r.start, r.len())).collect(), 0));
+            let d = got.sub(want).abs().max().into_data().try_to_vec::<f32>().unwrap()[0];
+            assert!(d < 1e-4, "rows m={m}: {d}");
+        }
     }
 
     /// The bounded head end to end through `try_q4s_head`: with k covering
