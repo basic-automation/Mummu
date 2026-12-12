@@ -25,12 +25,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use burn::nn::Linear;
-use burn::tensor::{Int, Tensor, TensorData};
+use burn::tensor::{Tensor, TensorData};
 
 use super::conv::{Conv, ConvT};
 use super::lstm::BiLstm;
 use super::moe::{ExpertExec, ExpertPool, SeqLayout, SeqState};
-use crate::flex::conv_i8::{CHUNK, LANE, Moments, Plan, QConv1d};
+use crate::flex::conv_i8::{LANE, Moments, Plan, QConv1d};
 use crate::tier::{Precision, Tier};
 
 /// Default experts per conv / projection layer.
@@ -44,35 +44,82 @@ pub fn split(units: usize, experts: usize) -> Vec<Range<usize>> {
     (0..n).map(|e| (e * units / n)..((e + 1) * units / n)).filter(|r| !r.is_empty()).collect()
 }
 
-/// The dense form of a layer: all its experts as one grouped executor, in
-/// the layer's [`SeqLayout`].
+/// Channel alignment of an ungrouped layer's experts: a GEMM's output
+/// column is the same bits whatever other columns share the call only when
+/// the columns sit at the same offset in the kernel's register tiles, so
+/// experts start on multiples of this (when the layer is wide enough).
+pub const ALIGN: usize = 32;
+
+/// [`split`] in whole [`ALIGN`]-channel blocks (the last may be short);
+/// plain [`split`] for a layer narrower than one block per expert.
+#[must_use]
+pub fn split_aligned(units: usize, experts: usize) -> Vec<Range<usize>> {
+    let blocks = units.div_ceil(ALIGN);
+    if blocks < experts.max(1) {
+        return split(units, experts);
+    }
+    split(blocks, experts).into_iter().map(|r| r.start * ALIGN..(r.end * ALIGN).min(units)).collect()
+}
+
+/// The grouped executor of a layer: any subset of its output channels
+/// (`ranges`, ascending, disjoint; the coalesced channels of the active
+/// experts) in ONE call over the layer's whole weights, in the layer's
+/// [`SeqLayout`]. All channels: the dense layer. Every expert is a view that
+/// runs this same executor over its own channels, so experts alone and
+/// grouped are the same arithmetic.
 pub trait Dense: Send + Sync {
-    fn dense(&self, x: Tensor<3>) -> Tensor<3>;
+    fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3>;
 }
 
 impl Dense for Conv {
-    fn dense(&self, x: Tensor<3>) -> Tensor<3> {
-        self.forward(x)
+    fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
+        self.forward_channels(x, ranges)
     }
 }
 
 impl Dense for ConvT {
-    fn dense(&self, x: Tensor<3>) -> Tensor<3> {
-        self.forward(x)
+    fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
+        self.forward_channels(x, ranges)
     }
 }
 
 impl Dense for Linear {
-    fn dense(&self, x: Tensor<3>) -> Tensor<3> {
-        super::linear(self, x)
+    fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
+        linear_channels(self, x, ranges)
     }
 }
 
 impl Dense for BiLstm {
-    fn dense(&self, x: Tensor<3>) -> Tensor<3> {
+    fn dense(&self, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
         let [_, t, c] = x.dims();
-        self.fwd(x.reshape([t, c])).unsqueeze::<3>()
+        let h = self.hidden();
+        let dirs = [0, 1].map(|d| ranges.iter().any(|r| r.start < (d + 1) * h && r.end > d * h));
+        for r in ranges {
+            assert!(r.start % h == 0 && r.end % h == 0, "LSTM channels: whole directions");
+        }
+        self.fwd_dirs(x.reshape([t, c]), dirs).unsqueeze::<3>()
     }
+}
+
+/// A projection's output columns `ranges` only, concatenated: one matmul
+/// over the gathered columns (narrow views of the layer's weight).
+fn linear_channels(l: &Linear, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
+    let out = l.weight.val().dims()[1];
+    if ranges.len() == 1 && ranges[0] == (0..out) {
+        return super::linear(l, x);
+    }
+    let [b, t, c] = x.dims();
+    let w = super::packed_gemv::project_ranges(x.reshape([b * t, c]), &l.weight.val(), ranges, false);
+    let y = match &l.bias {
+        Some(bias) => {
+            let bias = bias.val();
+            let parts: Vec<Tensor<1>> = ranges.iter().map(|r| bias.clone().narrow(0, r.start, r.len())).collect();
+            w + Tensor::cat(parts, 0).unsqueeze::<2>()
+        }
+        None => w,
+    };
+    let sel = y.dims()[1];
+    y.reshape([b, t, sel])
 }
 
 /// A layer on the expert path: the dense (grouped) form plus its experts in
@@ -92,7 +139,7 @@ impl<L: Dense> MoeLayer<L> {
 
     /// Through the expert path with carried `state`.
     pub fn forward_with(&self, x: Tensor<3>, state: &mut SeqState) -> Tensor<3> {
-        let grouped = |x: Tensor<3>| self.dense.dense(x);
+        let grouped = |x: Tensor<3>, r: &[Range<usize>]| self.dense.dense(x, r);
         self.pool.run_seq(0, x, self.layout, self.out_dim, Some(&grouped), state)
     }
 }
@@ -153,27 +200,17 @@ impl crate::auto::QuantSite for MoeLayer<Conv> {
     }
 }
 
-fn f32_bytes(n: usize) -> u64 {
-    4 * n as u64
-}
-
 const fn host_tier() -> Tier {
     Tier { device: 0, precision: Precision::F32 }
 }
 
-fn index(v: Range<usize>, device: &burn::tensor::Device) -> Tensor<1, Int> {
-    let idx: Vec<i64> = v.map(|i| i64::try_from(i).expect("channel fits i64")).collect();
-    let n = idx.len();
-    Tensor::<1, Int>::from_data(TensorData::new(idx, [n]), device)
-}
-
 // ------------------------------------------------------------------ conv
 
-/// Output channels `out` of a conv (whole groups when grouped), reading input
-/// channels `inp`.
+/// Output channels `out` of a conv (whole groups when grouped): a view of
+/// the layer's weights (shared tensors), run by the layer's own grouped
+/// executor over its channels.
 struct ConvExpert {
     conv: Conv,
-    inp: Option<Tensor<1, Int>>,
     out: Vec<usize>,
     halo: (usize, usize),
 }
@@ -194,11 +231,10 @@ impl ExpertExec for ConvExpert {
             return None;
         }
         let conv = Conv::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), *self.conv.spec());
-        Some(Arc::new(Self { conv, inp: self.inp.as_ref().map(|i| i.clone().to_device(device)), out: self.out.clone(), halo: self.halo }))
+        Some(Arc::new(Self { conv, out: self.out.clone(), halo: self.halo }))
     }
     fn resident_bytes(&self) -> u64 {
-        let (ci, co) = self.conv.channels();
-        f32_bytes(co * ci / self.conv.spec().groups * self.conv.spec().kernel)
+        0 // a view: the bytes belong to the layer
     }
     fn run(&self, _x: &[f32], _rows: usize, _hidden: usize) -> Vec<f32> {
         unimplemented!("conv expert: sequence form only (run_seq)")
@@ -210,16 +246,13 @@ impl ExpertExec for ConvExpert {
         self.halo
     }
     fn run_seq(&self, x: Tensor<3>, _e: usize, _s: &mut SeqState) -> Tensor<3> {
-        let x = match &self.inp {
-            Some(i) => x.select(1, i.clone()),
-            None => x,
-        };
-        self.conv.forward(x)
+        self.conv.forward_channels(x, &[self.out[0]..self.out[0] + self.out.len()])
     }
 }
 
 /// Output lane groups `groups` of a conv's int8 kernel: the int8 expert.
 struct QConvExpert {
+    conv: Conv,
     q: Arc<QConv1d>,
     mask: u64,
     out: Vec<usize>,
@@ -246,29 +279,7 @@ impl ExpertExec for QConvExpert {
         self.mask
     }
     fn run_seq(&self, x: Tensor<3>, _e: usize, _s: &mut SeqState) -> Tensor<3> {
-        let [b, ci, t] = x.dims();
-        assert_eq!(b, 1, "int8 conv expert: batch 1");
-        let device = x.device();
-        let h = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("conv readback");
-        let (xq, xs) = self.q.quantise_tm(t, |step, row| {
-            for (c, v) in row.iter_mut().enumerate().take(ci) {
-                *v = h[c * t + step];
-            }
-        });
-        let (n, cop) = (self.q.out_len(t), self.q.co_padded());
-        let masks = vec![self.mask; n.div_ceil(CHUNK)];
-        let plan = Plan { out_groups: Some(&masks), out_group: LANE, ..Plan::default() };
-        let mut y = vec![0.0f32; n * cop];
-        let _ = self.q.conv_plan(&xq, &xs, t, &mut y, false, &plan);
-        let o = self.out.len();
-        let mut v = vec![0.0f32; o * n];
-        for (i, &c) in self.out.iter().enumerate() {
-            for s in 0..n {
-                v[i * n + s] = y[s * cop + c];
-            }
-        }
-        Tensor::<1>::from_data(TensorData::new(v, [o * n]), (&device, crate::backend::float_dtype(&device)))
-            .reshape([1, o, n])
+        self.conv.forward_channels(x, &[self.out[0]..self.out[0] + self.out.len()])
     }
 }
 
@@ -283,30 +294,19 @@ fn conv_experts(c: &Conv, experts: usize) -> Vec<Arc<dyn ExpertExec>> {
             .map(|r| {
                 let mask = r.clone().fold(0u64, |m, g| m | 1 << g);
                 let out = (r.start * LANE..(r.end * LANE).min(co)).collect();
-                Arc::new(QConvExpert { q: q.clone(), mask, out, halo: spec.pads() }) as Arc<dyn ExpertExec>
+                Arc::new(QConvExpert { conv: c.shallow(), q: q.clone(), mask, out, halo: spec.pads() }) as Arc<dyn ExpertExec>
             })
             .collect();
     }
-    let (ci, co) = c.channels();
+    let co = c.channels().1;
     let g = spec.groups;
-    let (cig, cog) = (ci / g, co / g);
-    let (w, b) = (c.weight(), c.bias());
-    let device = w.device();
+    let cog = co / g;
     let units = if g > 1 { g } else { co };
-    split(units, experts)
+    if g > 1 { split(units, experts) } else { split_aligned(units, experts) }
         .into_iter()
         .map(|r| {
-            let (o, inp, gs) = if g > 1 {
-                (r.start * cog..r.end * cog, Some(index(r.start * cig..r.end * cig, &device)), r.len())
-            } else {
-                (r.clone(), None, 1)
-            };
-            let conv = Conv::new(
-                w.clone().narrow(0, o.start, o.len()),
-                b.clone().map(|b| b.narrow(0, o.start, o.len())),
-                spec.with_groups(gs),
-            );
-            Arc::new(ConvExpert { conv, inp, out: o.collect(), halo: spec.pads() }) as Arc<dyn ExpertExec>
+            let o = if g > 1 { r.start * cog..r.end * cog } else { r };
+            Arc::new(ConvExpert { conv: c.shallow(), out: o.collect(), halo: spec.pads() }) as Arc<dyn ExpertExec>
         })
         .collect()
 }
@@ -356,9 +356,10 @@ impl MoeLayer<Conv> {
 
 // --------------------------------------------------------- transposed conv
 
+/// Output channels `out` of a transposed conv: a view run by the layer's
+/// grouped executor.
 struct ConvTExpert {
     conv: ConvT,
-    inp: Option<Tensor<1, Int>>,
     out: Vec<usize>,
     halo: (usize, usize),
 }
@@ -376,10 +377,10 @@ impl ExpertExec for ConvTExpert {
     fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
         let (stride, pad, out_pad, groups) = self.conv.shape();
         let conv = ConvT::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), stride, pad, out_pad, groups);
-        Some(Arc::new(Self { conv, inp: self.inp.as_ref().map(|i| i.clone().to_device(device)), out: self.out.clone(), halo: self.halo }))
+        Some(Arc::new(Self { conv, out: self.out.clone(), halo: self.halo }))
     }
     fn resident_bytes(&self) -> u64 {
-        f32_bytes(self.conv.weight().dims().iter().product())
+        0 // a view: the bytes belong to the layer
     }
     fn run(&self, _x: &[f32], _rows: usize, _hidden: usize) -> Vec<f32> {
         unimplemented!("transposed-conv expert: sequence form only (run_seq)")
@@ -391,39 +392,23 @@ impl ExpertExec for ConvTExpert {
         self.halo
     }
     fn run_seq(&self, x: Tensor<3>, _e: usize, _s: &mut SeqState) -> Tensor<3> {
-        let x = match &self.inp {
-            Some(i) => x.select(1, i.clone()),
-            None => x,
-        };
-        self.conv.forward(x)
+        self.conv.forward_channels(x, &[self.out[0]..self.out[0] + self.out.len()])
     }
 }
 
 /// A transposed conv on the expert path.
 #[must_use]
 pub fn conv_t(c: ConvT, experts: usize) -> MoeLayer<ConvT> {
-    let (w, b) = (c.weight(), c.bias());
-    let (stride, pad, out_pad, g) = c.shape();
-    let [ci, cog, k] = w.dims();
-    let (cig, co) = (ci / g, cog * g);
-    let device = w.device();
+    let (stride, _, _, g) = c.shape();
+    let [_, cog, k] = c.weight().dims();
+    let co = cog * g;
     let halo = (k.div_ceil(stride), k.div_ceil(stride));
     let units = if g > 1 { g } else { co };
-    let e = split(units, experts)
+    let e = (if g > 1 { split(units, experts) } else { split_aligned(units, experts) })
         .into_iter()
         .map(|r| {
-            let (wr, o, inp, gs) = if g > 1 {
-                (
-                    w.clone().narrow(0, r.start * cig, r.len() * cig),
-                    r.start * cog..r.end * cog,
-                    Some(index(r.start * cig..r.end * cig, &device)),
-                    r.len(),
-                )
-            } else {
-                (w.clone().narrow(1, r.start, r.len()), r.clone(), None, 1)
-            };
-            let conv = ConvT::new(wr, b.clone().map(|b| b.narrow(0, o.start, o.len())), stride, pad, out_pad, gs);
-            Arc::new(ConvTExpert { conv, inp, out: o.collect(), halo }) as Arc<dyn ExpertExec>
+            let o = if g > 1 { r.start * cog..r.end * cog } else { r };
+            Arc::new(ConvTExpert { conv: c.shallow(), out: o.collect(), halo }) as Arc<dyn ExpertExec>
         })
         .collect();
     MoeLayer::new(c, e, SeqLayout::Channels, co)
@@ -431,10 +416,17 @@ pub fn conv_t(c: ConvT, experts: usize) -> MoeLayer<ConvT> {
 
 // -------------------------------------------------------------- projection
 
-/// Output columns `out` of a projection: the row FFN expert.
+/// Output columns `out` of a projection: a view of the layer (shared
+/// tensors), run by the layer's grouped executor.
 struct LinearExpert {
     lin: Linear,
     out: Vec<usize>,
+}
+
+impl LinearExpert {
+    fn cols(&self) -> [Range<usize>; 1] {
+        [self.out[0]..self.out[0] + self.out.len()]
+    }
 }
 
 impl ExpertExec for LinearExpert {
@@ -452,39 +444,31 @@ impl ExpertExec for LinearExpert {
         Some(Arc::new(Self { lin: self.lin.clone().to_device(device), out: self.out.clone() }))
     }
     fn resident_bytes(&self) -> u64 {
-        f32_bytes(self.lin.weight.val().dims().iter().product())
+        0 // a view: the bytes belong to the layer
     }
     fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
         let device = self.lin.weight.val().device();
         let x = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), &device);
-        super::linear2(&self.lin, x).into_data().convert::<f32>().try_into_vec::<f32>().expect("expert readback")
+        self.run_tensor(x).into_data().convert::<f32>().try_into_vec::<f32>().expect("expert readback")
     }
     fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
-        super::linear2(&self.lin, x)
+        linear_channels(&self.lin, x.unsqueeze::<3>(), &self.cols()).squeeze_dim::<2>(0)
     }
     fn out_channels(&self) -> &[usize] {
         &self.out
     }
     fn run_seq(&self, x: Tensor<3>, _e: usize, _s: &mut SeqState) -> Tensor<3> {
-        super::linear(&self.lin, x)
+        linear_channels(&self.lin, x, &self.cols())
     }
 }
 
 /// A projection on the expert path.
 #[must_use]
 pub fn linear(l: Linear, experts: usize) -> MoeLayer<Linear> {
-    let w = l.weight.val();
-    let out = w.dims()[1];
-    let b = l.bias.as_ref().map(burn::module::Param::val);
-    let e = split(out, experts)
+    let out = l.weight.val().dims()[1];
+    let e = split_aligned(out, experts)
         .into_iter()
-        .map(|r| {
-            let lin = super::linear_from(
-                w.clone().narrow(1, r.start, r.len()),
-                b.clone().map(|b| b.narrow(0, r.start, r.len())),
-            );
-            Arc::new(LinearExpert { lin, out: r.collect() }) as Arc<dyn ExpertExec>
-        })
+        .map(|r| Arc::new(LinearExpert { lin: l.clone(), out: r.collect() }) as Arc<dyn ExpertExec>)
         .collect();
     MoeLayer::new(l, e, SeqLayout::Rows, out)
 }
@@ -504,13 +488,11 @@ impl MoeLayer<Linear> {
 // ------------------------------------------------------------------- LSTM
 
 /// One direction of a bidirectional LSTM: a recurrent expert whose `(h, c)`
-/// carries across calls when the state does.
+/// carries across calls when the state does. A view of the layer (its
+/// weights are shared), run by the layer's own [`BiLstm::dir_from`].
 struct LstmExpert {
-    wih: Tensor<2>, // [in, 4H]
-    b: Tensor<1>,   // [4H]
-    whh: Vec<f32>,  // [H][4H]
-    h: usize,
-    reverse: bool,
+    lstm: Arc<BiLstm>,
+    dir: usize,
     out: Vec<usize>,
 }
 
@@ -518,24 +500,8 @@ impl ExpertExec for LstmExpert {
     fn tier(&self) -> Tier {
         host_tier()
     }
-    fn stageable(&self) -> bool {
-        true
-    }
-    fn is_staged(&self) -> bool {
-        false
-    }
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        Some(Arc::new(Self {
-            wih: self.wih.clone().to_device(device),
-            b: self.b.clone().to_device(device),
-            whh: self.whh.clone(),
-            h: self.h,
-            reverse: self.reverse,
-            out: self.out.clone(),
-        }))
-    }
     fn resident_bytes(&self) -> u64 {
-        f32_bytes(self.wih.dims().iter().product::<usize>() + self.whh.len() + 4 * self.h)
+        0 // a view: the bytes belong to the layer
     }
     fn run(&self, _x: &[f32], _rows: usize, _hidden: usize) -> Vec<f32> {
         unimplemented!("recurrent expert: sequence form only (run_seq)")
@@ -547,27 +513,11 @@ impl ExpertExec for LstmExpert {
         let [b, t, c] = x.dims();
         assert_eq!(b, 1, "LSTM expert: batch 1");
         let device = x.device();
-        let h4 = 4 * self.h;
-        let xw: Vec<f32> = (x.reshape([t, c]).matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>())
-            .into_data()
-            .convert::<f32>()
-            .try_into_vec::<f32>()
-            .expect("lstm readback");
-        let seq: Vec<f32> = if self.reverse {
-            (0..t).rev().flat_map(|s| xw[s * h4..(s + 1) * h4].iter().copied()).collect()
-        } else {
-            xw
-        };
         let init = state.take::<(Vec<f32>, Vec<f32>)>(e);
-        let (y, hc) = super::lstm::lstm_dir_from(&seq, &self.whh, self.h, init);
+        let (y, hc) = self.lstm.dir_from(x.reshape([t, c]), self.dir, init);
         state.put(e, hc);
-        let y: Vec<f32> = if self.reverse {
-            (0..t).rev().flat_map(|s| y[s * self.h..(s + 1) * self.h].iter().copied()).collect()
-        } else {
-            y
-        };
-        Tensor::<1>::from_data(TensorData::new(y, [t * self.h]), (&device, crate::backend::float_dtype(&device)))
-            .reshape([1, t, self.h])
+        let h = self.out.len();
+        Tensor::<1>::from_data(TensorData::new(y, [t * h]), (&device, crate::backend::float_dtype(&device))).reshape([1, t, h])
     }
 }
 
@@ -576,18 +526,10 @@ impl ExpertExec for LstmExpert {
 #[must_use]
 pub fn lstm(l: BiLstm) -> MoeLayer<BiLstm> {
     let (wih, b, whh, h) = l.parts();
-    let h4 = 4 * h;
+    // The experts' view: the same tensors and recurrent weights (shared).
+    let view = Arc::new(BiLstm::new_shared(wih, b, whh, h));
     let e = (0..2)
-        .map(|d| {
-            Arc::new(LstmExpert {
-                wih: wih.clone().narrow(1, d * h4, h4),
-                b: b.clone().narrow(0, d * h4, h4),
-                whh: whh[d * h * h4..(d + 1) * h * h4].to_vec(),
-                h,
-                reverse: d == 1,
-                out: (d * h..(d + 1) * h).collect(),
-            }) as Arc<dyn ExpertExec>
-        })
+        .map(|d| Arc::new(LstmExpert { lstm: Arc::clone(&view), dir: d, out: (d * h..(d + 1) * h).collect() }) as Arc<dyn ExpertExec>)
         .collect();
     MoeLayer::new(l, e, SeqLayout::Rows, 2 * h)
 }
@@ -624,21 +566,29 @@ mod tests {
         assert!(d < 1e-5, "experts vs dense: {d}");
     }
 
+    /// Bit-identical: the experts alone are the grouped arithmetic.
+    fn exact(a: Tensor<3>, b: Tensor<3>, what: &str) {
+        assert_eq!(a.dims(), b.dims());
+        let (a, b) = (a.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"), b.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"));
+        let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        assert!(bad == 0, "{what}: experts alone vs grouped differ in {bad} of {} values", a.len());
+    }
+
     /// Every expert run on its own and scattered = the dense layer; with
     /// experts dropped, their channels are zero and the rest unchanged.
     #[test]
     fn every_kind_is_dense_exact() {
-        let dev = Dev::default();
+        let dev = crate::backend::cpu_device(); // the host path (Kokoro)
         let ungrouped = |l: &dyn Fn(&mut SeqState) -> Tensor<3>| l(&mut SeqState::carrying());
         // conv: plain, dilated, grouped, depthwise
-        for (co, ci, g, dil) in [(12, 6, 1, 1), (8, 8, 1, 3), (8, 4, 2, 1), (6, 6, 6, 1)] {
+        for (co, ci, g, dil) in [(12, 6, 1, 1), (8, 8, 1, 3), (8, 4, 2, 1), (6, 6, 6, 1), (256, 192, 1, 1)] {
             let spec = ConvSpec::new(3).with_dilation(dil).with_groups(g).with_pad(Pad::Same);
             let c = Conv::new(rnd([co, ci / g, 3], 1, &dev), Some(rnd([co], 2, &dev)), spec);
             let x = rnd([1, ci, 17], 3, &dev);
             let dense = c.forward(x.clone());
             let m = conv(c, 3);
             close(m.forward(x.clone()), dense.clone());
-            close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+            exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, &format!("conv co{co} ci{ci} g{g} dil{dil}"));
         }
         // int8: experts are lane groups of the kernel; alone == grouped
         {
@@ -650,7 +600,7 @@ mod tests {
             m.quantise(None).expect("int8");
             assert!(m.int8().is_some());
             let dense = m.forward(x.clone());
-            close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+            exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, "int8 conv");
             // The host path: pre-quantised input, grouped vs experts alone.
             let q = m.int8_shared().expect("int8");
             let t = 150;
@@ -681,14 +631,14 @@ mod tests {
             let x = rnd([1, ci, 9], 6, &dev);
             let dense = c.forward(x.clone());
             let m = conv_t(c, 2);
-            close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+            exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, &format!("conv_t ci{ci} co{co} g{g}"));
         }
         // projection
         let l = super::super::linear_from(rnd([10, 7], 7, &dev), Some(rnd([7], 8, &dev)));
         let x = rnd([1, 5, 10], 9, &dev);
         let dense = super::super::linear(&l, x.clone());
         let m = linear(l, 3);
-        close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense);
+        exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, "linear");
         // LSTM: both directions, and state carried in two halves = one call
         let h = 4;
         let l = BiLstm::new(rnd([5, 8 * h], 10, &dev), rnd([8 * h], 11, &dev), {
@@ -699,7 +649,7 @@ mod tests {
         let [_, t, c] = x.dims();
         let dense = l.fwd(x.clone().reshape([t, c])).unsqueeze::<3>();
         let m = lstm(l);
-        close(ungrouped(&|s| m.forward_with(x.clone(), s)), dense.clone());
+        exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense.clone(), "lstm");
         let mut s = SeqState::carrying();
         let a = m.forward_with(x.clone().narrow(1, 0, 3), &mut s);
         let b = m.forward_with(x.narrow(1, 3, 3), &mut s);

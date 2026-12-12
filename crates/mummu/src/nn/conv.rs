@@ -539,6 +539,119 @@ impl Conv {
         run(x, &self.taps, self.bias.as_ref(), &self.spec, self.spec.pads())
     }
 
+    /// A copy sharing the weights (tensors are reference counted).
+    pub(crate) fn shallow(&self) -> Self {
+        Self {
+            spec: self.spec,
+            ci: self.ci,
+            co: self.co,
+            taps: match &self.taps {
+                Taps::Depthwise { taps, mult } => Taps::Depthwise { taps: taps.clone(), mult: *mult },
+                Taps::Dense { taps, groups } => Taps::Dense { taps: taps.clone(), groups: *groups },
+            },
+            bias: self.bias.clone(),
+            int8: self.int8.clone(),
+            calib: None,
+            amax: None,
+        }
+    }
+
+    /// Output channel `ranges` only (ascending, disjoint), concatenated:
+    /// `[b, ci, t]` → `[b, Σ len, n]`. The grouped executor of a subset of
+    /// the layer's experts: ONE kernel call over the layer's own weights
+    /// (views, no copies kept), every output channel the same arithmetic as
+    /// in [`Self::forward`]. Grouped convs take whole groups.
+    ///
+    /// # Panics
+    /// A range splits a group (grouped convs) or an int8 lane group.
+    pub fn forward_channels(&self, x: Tensor<3>, ranges: &[std::ops::Range<usize>]) -> Tensor<3> {
+        let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+        if ranges.len() == 1 && ranges[0] == (0..self.co) {
+            return self.forward(x);
+        }
+        let [b, ci, t] = x.dims();
+        let (device, dtype) = (x.device(), x.dtype());
+        if let Some(q) = &self.int8 {
+            use crate::flex::conv_i8::{CHUNK, LANE, Plan};
+            let mut mask = 0u64;
+            for r in ranges {
+                assert!(r.start % LANE == 0 && (r.end % LANE == 0 || r.end == self.co), "int8 channels: whole lane groups");
+                for g in r.start / LANE..r.end.div_ceil(LANE) {
+                    mask |= 1 << g;
+                }
+            }
+            let (n, cop) = (q.out_len(t), q.co_padded());
+            let masks = vec![mask; n.div_ceil(CHUNK)];
+            let plan = Plan { out_groups: Some(&masks), out_group: LANE, ..Plan::default() };
+            let h = host(x);
+            let mut v = Vec::with_capacity(b * sel * n);
+            for xb in h.chunks(ci * t) {
+                let (xq, xs) = q.quantise_tm(t, |step, row| {
+                    for (c, val) in row.iter_mut().enumerate().take(ci) {
+                        *val = xb[c * t + step];
+                    }
+                });
+                let mut y = vec![0.0f32; n * cop];
+                let _ = q.conv_plan(&xq, &xs, t, &mut y, false, &plan);
+                for c in ranges.iter().flat_map(Clone::clone) {
+                    v.extend((0..n).map(|s| y[s * cop + c]));
+                }
+            }
+            return Tensor::<1>::from_data(burn::tensor::TensorData::new(v, [b * sel * n]), (&device, dtype)).reshape([b, sel, n]);
+        }
+        let cat = |parts: Vec<Tensor<3>>, dim: usize| if parts.len() == 1 { parts.into_iter().next().expect("one") } else { Tensor::cat(parts, dim) };
+        let bias = self.bias.as_ref().map(|bv| {
+            let p: Vec<Tensor<1>> = ranges.iter().map(|r| bv.clone().narrow(0, r.start, r.len())).collect();
+            if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 0) }
+        });
+        let g = self.spec.groups;
+        let cog = self.co / g;
+        match &self.taps {
+            Taps::Depthwise { taps, mult } => {
+                // Per channel: elementwise, so a subset is the same math.
+                let inputs: Vec<Tensor<3>> = ranges
+                    .iter()
+                    .map(|r| {
+                        let (c0, c1) = (r.start / mult, (r.end - 1) / mult + 1);
+                        let xi = x.clone().narrow(1, c0, c1 - c0);
+                        let xi = if *mult > 1 { xi.unsqueeze_dim::<4>(2).repeat_dim(2, *mult).reshape([b, (c1 - c0) * mult, t]) } else { xi };
+                        xi.narrow(1, r.start - c0 * mult, r.len())
+                    })
+                    .collect();
+                let sub = Taps::Depthwise {
+                    taps: taps.iter().map(|w| cat(ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect(), 1)).collect(),
+                    mult: 1,
+                };
+                run(cat(inputs, 1), &sub, bias.as_ref(), &self.spec.with_groups(sel), self.spec.pads())
+            }
+            Taps::Dense { taps, groups } if *groups > 1 => {
+                let k = self.spec.kernel;
+                let cig = ci / groups;
+                let mut gs = Vec::new();
+                for r in ranges {
+                    assert!(r.start % cog == 0 && r.end % cog == 0, "grouped conv channels: whole groups");
+                    gs.extend(r.start / cog..r.end / cog);
+                }
+                let sub = Taps::Dense { taps: gs.iter().flat_map(|&gi| taps[gi * k..(gi + 1) * k].iter().cloned()).collect(), groups: gs.len() };
+                let xi = cat(gs.iter().map(|&gi| x.clone().narrow(1, gi * cig, cig)).collect(), 1);
+                run(xi, &sub, bias.as_ref(), &self.spec.with_groups(gs.len()), self.spec.pads())
+            }
+            Taps::Dense { taps, .. } => {
+                let sub = Taps::Dense {
+                    taps: taps
+                        .iter()
+                        .map(|w| {
+                            let p: Vec<Tensor<2>> = ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect();
+                            if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 1) }
+                        })
+                        .collect(),
+                    groups: 1,
+                };
+                run(x, &sub, bias.as_ref(), &self.spec, self.spec.pads())
+            }
+        }
+    }
+
     /// Input / output channels.
     #[must_use]
     pub const fn channels(&self) -> (usize, usize) {
@@ -729,6 +842,21 @@ impl ConvT {
         Self { inner, w: w_orig, b: b_orig, groups, co, k, stride, pad, out_pad }
     }
 
+    /// A copy sharing the weights (tensors are reference counted).
+    pub(crate) fn shallow(&self) -> Self {
+        Self {
+            inner: self.inner.shallow(),
+            w: self.w.clone(),
+            b: self.b.clone(),
+            groups: self.groups,
+            co: self.co,
+            k: self.k,
+            stride: self.stride,
+            pad: self.pad,
+            out_pad: self.out_pad,
+        }
+    }
+
     /// Output length for `t` input steps (PyTorch's formula, dilation 1).
     #[must_use]
     pub const fn out_len(&self, t: usize) -> usize {
@@ -755,13 +883,29 @@ impl ConvT {
 
     /// `[b, ci, t]` → `[b, co, out_len(t)]`.
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        self.forward_channels(x, &[0..self.co])
+    }
+
+    /// Output channel `ranges` only, concatenated (see
+    /// [`Conv::forward_channels`]): the polyphase rows `o·s..(o+1)·s` of
+    /// every selected channel `o`, in one call.
+    pub fn forward_channels(&self, x: Tensor<3>, ranges: &[std::ops::Range<usize>]) -> Tensor<3> {
         let [b, _, t] = x.dims();
         let (s, u) = (self.stride, self.inner.spec.kernel);
         let len = self.out_len(t);
         let m = (self.pad + len).div_ceil(s);
-        let z = run(x, &self.inner.taps, self.inner.bias.as_ref(), &self.inner.spec, (u - 1, m.saturating_sub(t)));
-        let z = z.narrow(2, 0, m); // [b, co·s, m]
-        z.reshape([b, self.co, s, m]).swap_dims(2, 3).reshape([b, self.co, m * s]).narrow(2, self.pad, len)
+        let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+        let z = if sel == self.co {
+            run(x, &self.inner.taps, self.inner.bias.as_ref(), &self.inner.spec, (u - 1, m.saturating_sub(t)))
+        } else {
+            let inner: Vec<std::ops::Range<usize>> = ranges.iter().map(|r| r.start * s..r.end * s).collect();
+            let x = pad_dim(x, 2, u - 1, m.saturating_sub(t));
+            let spec = ConvSpec { pad: Pad::Explicit(0, 0), ..self.inner.spec };
+            let sub = Conv { spec, ..self.inner.shallow() };
+            sub.forward_channels(x, &inner)
+        };
+        let z = z.narrow(2, 0, m); // [b, sel·s, m]
+        z.reshape([b, sel, s, m]).swap_dims(2, 3).reshape([b, sel, m * s]).narrow(2, self.pad, len)
     }
 }
 
