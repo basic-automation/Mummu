@@ -75,6 +75,22 @@ fn map() -> &'static Mutex<HashMap<(usize, usize), Entry>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn published() -> &'static Mutex<HashMap<u64, Arc<PackedQ4>>> {
+    static P: OnceLock<Mutex<HashMap<u64, Arc<PackedQ4>>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Hand a resolved twin across the backend-extension boundary under
+/// `token` (the op that resolves it can only return tensors).
+pub fn publish(token: u64, packed: Arc<PackedQ4>) {
+    published().lock().unwrap_or_else(PoisonError::into_inner).insert(token, packed);
+}
+
+/// Take the twin [`publish`]ed under `token`.
+pub fn take(token: u64) -> Option<Arc<PackedQ4>> {
+    published().lock().unwrap_or_else(PoisonError::into_inner).remove(&token)
+}
+
 /// Forget every registration (model unload / tests).
 pub fn clear() {
     map().lock().unwrap_or_else(PoisonError::into_inner).clear();

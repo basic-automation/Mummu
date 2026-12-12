@@ -735,6 +735,87 @@ pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chu
     });
 }
 
+/// Many independent GEMVs (`(weight, x)` jobs, e.g. the active experts of
+/// a routed layer) in ONE parallel region: every job's outputs are the bits
+/// [`gemv_q4n_auto`] gives them (per-job activation quantization and
+/// dispatch), but the pool is entered once instead of once per job.
+///
+/// # Panics
+/// A job's `x.len()` differs from its weight's `k`.
+#[must_use]
+pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
+    enum Prep {
+        Vnni(Q8Acts),
+        F32,
+    }
+    let preps: Vec<Prep> = jobs
+        .iter()
+        .map(|(w, x)| {
+            assert_eq!(x.len(), w.k, "activation length");
+            let acts = Q8Acts::quantize(x);
+            if acts.quality > quality_limit() || !vnni_available() {
+                log_fallback(w.k, w.n, acts.quality);
+                Prep::F32
+            } else {
+                Prep::Vnni(acts)
+            }
+        })
+        .collect();
+    let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(w, _)| vec![0.0f32; w.n]).collect();
+    let mut tasks: Vec<(usize, usize, &mut [f32])> = Vec::new();
+    for (j, o) in outs.iter_mut().enumerate() {
+        for (t, c) in o.chunks_mut(16).enumerate() {
+            tasks.push((j, t * 16, c));
+        }
+    }
+    tasks.into_par_iter().for_each(|(j, n0, chunk)| {
+        let (w, x) = jobs[j];
+        match &preps[j] {
+            Prep::Vnni(acts) => {
+                let mut combined = vec![0.0f32; w.groups()];
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    let rs = w.row_scales(n0 + i);
+                    for g in 0..combined.len() {
+                        combined[g] = rs[g].to_f32() * acts.scales[g];
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // SAFETY: Vnni only when vnni_available().
+                        *o = unsafe { row_dot_vnni(w.row_qs(n0 + i), &acts.qs, &combined) };
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let _ = (o, &combined);
+                        unreachable!("VNNI path off x86_64");
+                    }
+                }
+            }
+            Prep::F32 => {
+                let groups = w.groups();
+                let mut row = vec![0u8; w.k];
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    unpack_row(w.row_qs(n0 + i), &mut row);
+                    let rs = w.row_scales(n0 + i);
+                    let mut y = 0.0f32;
+                    for (grp, sg) in rs[..groups].iter().enumerate() {
+                        let scale = sg.to_f32();
+                        let mut acc = 0.0f32;
+                        for lane in 0..GROUP {
+                            let kk = grp * GROUP + lane;
+                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
+                            acc += prod;
+                        }
+                        let scaled = scale * acc;
+                        y += scaled;
+                    }
+                    *slot = y;
+                }
+            }
+        }
+    });
+    outs
+}
+
 /// [`row_dot_vnni`] over the listed chunks only (ascending; index `k/64` is
 /// the 32-wide tail). With every chunk listed it is the same instruction
 /// sequence, so the same bits.

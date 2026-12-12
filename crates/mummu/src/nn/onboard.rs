@@ -101,25 +101,20 @@ impl Dense for BiLstm {
     }
 }
 
-/// A projection's output columns `ranges` only, concatenated: one matmul
-/// over the gathered columns (narrow views of the layer's weight).
+/// A projection's output columns `ranges` only, concatenated: the whole
+/// projection, then its columns. A float GEMM's output column depends on
+/// the other columns sharing the call (its register tiling), so a narrower
+/// GEMM would not be the same bits (measured: Kokoro's projections run alone
+/// moved two sentences by 0.2-0.6 dB); the projections are small next to the
+/// convs, so the whole call costs little.
 fn linear_channels(l: &Linear, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
     let out = l.weight.val().dims()[1];
+    let y = super::linear(l, x);
     if ranges.len() == 1 && ranges[0] == (0..out) {
-        return super::linear(l, x);
+        return y;
     }
-    let [b, t, c] = x.dims();
-    let w = super::packed_gemv::project_ranges(x.reshape([b * t, c]), &l.weight.val(), ranges, false);
-    let y = match &l.bias {
-        Some(bias) => {
-            let bias = bias.val();
-            let parts: Vec<Tensor<1>> = ranges.iter().map(|r| bias.clone().narrow(0, r.start, r.len())).collect();
-            w + Tensor::cat(parts, 0).unsqueeze::<2>()
-        }
-        None => w,
-    };
-    let sel = y.dims()[1];
-    y.reshape([b, t, sel])
+    let parts: Vec<Tensor<3>> = ranges.iter().map(|r| y.clone().narrow(2, r.start, r.len())).collect();
+    if parts.len() == 1 { parts.into_iter().next().expect("one") } else { Tensor::cat(parts, 2) }
 }
 
 /// A layer on the expert path: the dense (grouped) form plus its experts in

@@ -326,6 +326,62 @@ pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usi
 }
 
 #[backend_extension(Flex)]
+/// Register the host VNNI twin of packed weight `w` built from the float
+/// values `f` it was quantized from; returns an empty `[0]` tensor.
+pub trait Q4RegisterOps: Backend {
+    fn q4s_register(w: QuantizedTensor<Self>, f: FloatTensor<Self>) -> FloatTensor<Self>;
+}
+
+/// At quantization time: build `w`'s VNNI twin from its float source `f`
+/// (one rounding), so the kernel never re-packs from the quantized grid (a
+/// second rounding; measured on qwen2.5-1.5B Q4: perplexity 16.4 → 17.4).
+/// A no-op where the twin path does not apply.
+pub fn register_twin(w: &Tensor<2>, f: &Tensor<2>) {
+    let DType::QFloat(scheme) = w.dtype() else { return };
+    if !scheme_supported(&scheme)
+        || is_kblock(&scheme)
+        || !matches!(scheme.value, QuantValue::Q4S)
+        || !crate::flex::registry::enabled()
+        || !crate::backend::is_flex(&w.device())
+        || !w.dims()[0].is_multiple_of(32)
+    {
+        return;
+    }
+    let _ = <burn::backend::Dispatch as Q4RegisterOps>::q4s_register(w.clone().into_dispatch(), f.clone().into_dispatch());
+}
+
+#[backend_extension(Flex)]
+/// Resolve the host VNNI twin of a packed weight (the representation
+/// [`Q4GemvOps`] multiplies by) and publish it under `token`
+/// ([`crate::flex::registry::take`]); returns an empty `[0]` tensor.
+pub trait Q4TwinOps: Backend {
+    fn q4s_twin(w: QuantizedTensor<Self>, token: usize) -> FloatTensor<Self>;
+}
+
+/// The host VNNI twin `project` would use for `w` (a block-32 packed weight
+/// on the host, twin path on), so a caller can run several projections in
+/// one call ([`crate::flex::kernels::gemv_q4n_auto_multi`]) with the same
+/// numerics. `None` when `project` would not use a twin.
+#[must_use]
+pub fn host_twin(w: &Tensor<2>) -> Option<std::sync::Arc<crate::flex::kernels::PackedQ4>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let DType::QFloat(scheme) = w.dtype() else { return None };
+    if !scheme_supported(&scheme)
+        || is_kblock(&scheme)
+        || !matches!(scheme.value, QuantValue::Q4S)
+        || !packed_gemv_enabled()
+        || !crate::flex::registry::enabled()
+        || !crate::backend::is_flex(&w.device())
+        || !w.dims()[0].is_multiple_of(32)
+    {
+        return None;
+    }
+    let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = <burn::backend::Dispatch as Q4TwinOps>::q4s_twin(w.clone().into_dispatch(), token);
+    crate::flex::registry::take(token as u64)
+}
+
+#[backend_extension(Flex)]
 /// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
 ///
 /// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
@@ -1185,7 +1241,7 @@ mod cube_impl {
 // ---------------------------------------------------------------------------
 
 mod flex_impl {
-    use super::{Q4GemmOps, Q4GemvOps, Q4RangeOps};
+    use super::{Q4GemmOps, Q4GemvOps, Q4RangeOps, Q4RegisterOps, Q4TwinOps};
     use burn::backend::tensor::{FloatTensor, QuantizedTensor};
     use burn::backend::{Flex, TensorMetadata};
     use burn::tensor::TensorData;
@@ -1429,6 +1485,31 @@ mod flex_impl {
                 out[id as usize] = v;
             }
             FlexTensor::from_data(TensorData::new(out, [1, n]))
+        }
+    }
+
+    impl Q4RegisterOps for Flex {
+        fn q4s_register(w: QuantizedTensor<Self>, f: FloatTensor<Self>) -> FloatTensor<Self> {
+            let [k_len, n] = w.shape().dims::<2>();
+            if twin_eligible(&w, k_len) {
+                let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+                let fv = host_rows(&f);
+                crate::flex::registry::register_from_f32(wq, &fv, k_len, n);
+            }
+            FlexTensor::from_data(TensorData::new(Vec::<f32>::new(), [0]))
+        }
+    }
+
+    impl Q4TwinOps for Flex {
+        fn q4s_twin(w: QuantizedTensor<Self>, token: usize) -> FloatTensor<Self> {
+            let [k_len, n] = w.shape().dims::<2>();
+            let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+            if twin_eligible(&w, k_len)
+                && let Some(p) = crate::flex::registry::resolve(wq, w.scales(), k_len, n)
+            {
+                crate::flex::registry::publish(token as u64, p);
+            }
+            FlexTensor::from_data(TensorData::new(Vec::<f32>::new(), [0]))
         }
     }
 

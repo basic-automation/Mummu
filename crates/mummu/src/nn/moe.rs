@@ -350,11 +350,73 @@ impl SparseMoePerExpert {
         }
     }
 
+    /// The decode step (one token) of [`Self::run_local`] with every active
+    /// expert in one call per stage: their `gate`/`up` GEMVs in one parallel
+    /// region, their `down` GEMVs in another
+    /// ([`crate::flex::kernels::gemv_q4n_auto_multi`]), the weighted sum in
+    /// expert order. Each expert's arithmetic is the loop's (same twin, same
+    /// activation quantization, same activation ops), so the result is the
+    /// same bits; only the many small calls are gone. `None` when not a
+    /// single host token over packed experts (or under the check hook).
+    fn run_local_grouped(&self, xt: &Tensor<2>, routing: &Routing) -> Option<Tensor<2>> {
+        let [bt, h] = xt.dims();
+        if bt != 1 || experts_only() || super::refarith::enabled() {
+            return None;
+        }
+        type Twins = [std::sync::Arc<crate::flex::kernels::PackedQ4>; 3];
+        let active: Vec<(usize, f32)> = routing
+            .per_expert
+            .iter()
+            .enumerate()
+            .filter(|(_, (rows, _))| !rows.is_empty())
+            .map(|(e, (_, w))| (e, w[0]))
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let twins: Vec<Twins> = active
+            .iter()
+            .map(|&(e, _)| {
+                let w = &self.experts[e];
+                let t = |p: &Param<Tensor<2>>| super::packed_gemv::host_twin(&p.val());
+                Some([t(&w.gate)?, t(&w.up)?, t(&w.down)?])
+            })
+            .collect::<Option<_>>()?;
+        let device = xt.device();
+        let x: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().ok()?;
+        let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
+            twins.iter().flat_map(|t| [(&*t[0], &x[..]), (&*t[1], &x[..])]).collect();
+        let gu = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+        let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&device, crate::backend::float_dtype(&device)));
+        // The loop's activation ops, on the same tensors.
+        let acts: Vec<Vec<f32>> = gu
+            .chunks(2)
+            .map(|p| {
+                activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
+            })
+            .collect();
+        let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
+            twins.iter().zip(&acts).map(|(t, a)| (&*t[2], &a[..])).collect();
+        let ys = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+        let mut out = vec![0f32; h];
+        for ((_, w), y) in active.iter().zip(&ys) {
+            for (d, &v) in out.iter_mut().zip(y) {
+                // Two roundings, as the loop's scale-then-scatter-add.
+                let scaled = v * w;
+                *d += scaled;
+            }
+        }
+        Some(Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [1, h]), (&device, crate::backend::float_dtype(&device))))
+    }
+
     /// Expert compute on this module's own (same-backend) experts: gather →
     /// three 2-D matmuls (never reshaping the possibly-packed weights) →
     /// scatter-add of the weighted outputs. `[bt, h]` → `[bt, h]`.
     #[must_use]
     pub fn run_local(&self, xt: &Tensor<2>, routing: &Routing) -> Tensor<2> {
+        if let Some(y) = self.run_local_grouped(xt, routing) {
+            return y;
+        }
         let [bt, h] = xt.dims();
         let ambient = xt.dtype();
         let device = xt.device();
@@ -831,6 +893,9 @@ pub struct ExpertPool {
     miss_device: std::sync::RwLock<Option<Device>>,
     /// Per layer, the AIMD controller over that share (per-mille).
     miss_ctl: std::sync::Mutex<std::collections::HashMap<usize, crate::adapt::Controller>>,
+    /// Per layer and kept-fraction quarter: measured ns of a partial
+    /// sequence layer gathered / whole-then-picked, and calls so far.
+    seq_cost: Vec<[[std::sync::atomic::AtomicU64; 3]; 4]>,
 }
 
 impl ExpertPool {
@@ -873,6 +938,7 @@ impl ExpertPool {
             transient: std::sync::Mutex::new(std::collections::HashMap::new()),
             miss_device: std::sync::RwLock::new(None),
             miss_ctl: std::sync::Mutex::new(std::collections::HashMap::new()),
+            seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             slots: slots
                 .into_iter()
                 .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
@@ -3039,6 +3105,34 @@ mod tests {
         assert!(d1 <= 1.0, "decode GEMV vs dequantized path: {d1}");
     }
 
+    /// The decode step with every routed expert in one call per stage is
+    /// the per-expert loop, bit for bit.
+    #[test]
+    fn routed_decode_grouped_is_the_loop() {
+        use crate::quant::{QuantPolicy, quantize_weight};
+        use burn::tensor::Distribution;
+        let device = crate::backend::cpu_device();
+        let (h, inter, n_exp) = (64usize, 128usize, 8usize);
+        let r = |a: usize, b: usize| Tensor::<2>::random([a, b], Distribution::Uniform(-0.5, 0.5), &device);
+        let q = |t: Tensor<2>| Param::from_tensor(quantize_weight(QuantPolicy::Q4, t));
+        let m = SparseMoePerExpert {
+            gate: crate::nn::linear_from(r(h, n_exp), None),
+            experts: (0..n_exp).map(|_| ExpertWeights { gate: q(r(h, inter)), up: q(r(h, inter)), down: q(r(inter, h)) }).collect(),
+        };
+        for seed in 0..4 {
+            let x = Tensor::<2>::random([1, h], Distribution::Uniform(-1.0, 1.0 + seed as f64), &device);
+            for k in [1, 4, 8] {
+                let routing = m.route(x.clone(), k, true);
+                assert!(m.run_local_grouped(&x, &routing).is_some(), "grouped path engages");
+                let g = vec2(m.run_local(&x, &routing));
+                set_experts_only(true);
+                let a = vec2(m.run_local(&x, &routing));
+                set_experts_only(false);
+                assert_eq!(g, a, "top-{k}");
+            }
+        }
+    }
+
     /// A one-layer pool of host-backed [`DeviceExpert`]s over `moe`'s
     /// experts (two layers when `layers == 2`), plus the per-expert module.
     fn staged_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
@@ -3321,6 +3415,7 @@ fn experts_only() -> bool {
     EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+
 impl ExpertPool {
     /// Run sequence layer `layer` on `x` (`layout`), output `out_dim`
     /// channels. `grouped` is the layer's grouped executor: any set of its
@@ -3351,9 +3446,10 @@ impl ExpertPool {
             self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         };
         let full = [0..out_dim];
+        let alone = experts_only();
         if keep >= 1.0
             && !state.carries()
-            && !experts_only()
+            && !alone
             && let Some(g) = grouped
         {
             (0..n).for_each(count);
@@ -3372,7 +3468,7 @@ impl ExpertPool {
         let device = x.device();
         // Where each output channel comes from in the computed block.
         let mut src = vec![usize::MAX; out_dim];
-        let (y, at) = if let Some(g) = grouped.filter(|_| !state.carries() && !experts_only()) {
+        let (y, at) = if let Some(g) = grouped.filter(|_| !state.carries() && !alone) {
             // One grouped call over the coalesced channels of every active
             // expert, ascending.
             let mut chans: Vec<usize> = active.iter().flat_map(|&e| execs[e].out_channels().iter().copied()).collect();
@@ -3388,6 +3484,13 @@ impl ExpertPool {
                 (None, 0)
             } else if ranges == full {
                 return g(x, &full);
+            } else if self.seq_dense_wins(layer, chans.len() * 4 / out_dim.max(1), || g(x.clone(), &ranges), || g(x.clone(), &full)) {
+                // The whole layer once, its kept channels picked: cheaper
+                // here than gathering them (measured).
+                for &c in &chans {
+                    src[c] = c;
+                }
+                (Some(g(x.clone(), &full)), out_dim)
             } else {
                 for (i, &c) in chans.iter().enumerate() {
                     src[c] = i;
@@ -3442,6 +3545,37 @@ impl ExpertPool {
         Tensor::cat(vec![y, zero], dim).select(dim, idx)
     }
 }
+
+impl ExpertPool {
+    /// For a partial sequence layer: is the whole-layer call (then picking
+    /// the kept channels) cheaper than the gathered call? Decided by
+    /// measurement per layer and kept-fraction quarter (`bucket`): each way
+    /// is timed on its first calls (`probe_gather` / `probe_dense` run the
+    /// call, the result dropped), then the faster one is used and the other
+    /// re-timed every [`SEQ_RETIME`] calls, so a change of machine load or
+    /// input length moves the choice. No threshold, no flag.
+    fn seq_dense_wins(&self, layer: usize, bucket: usize, probe_gather: impl Fn() -> Tensor<3>, probe_dense: impl Fn() -> Tensor<3>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cell = &self.seq_cost[layer][bucket.min(3)];
+        let time = |f: &dyn Fn() -> Tensor<3>| {
+            let t = std::time::Instant::now();
+            let _ = f().into_data();
+            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
+        };
+        let calls = cell[2].fetch_add(1, Relaxed);
+        let (g, d) = (cell[0].load(Relaxed), cell[1].load(Relaxed));
+        if g == 0 || (calls % SEQ_RETIME == 0 && d != 0 && d < g) {
+            cell[0].store(time(&probe_gather), Relaxed);
+        }
+        if d == 0 || (calls % SEQ_RETIME == 0 && g != 0 && g <= d) {
+            cell[1].store(time(&probe_dense), Relaxed);
+        }
+        cell[1].load(Relaxed) < cell[0].load(Relaxed)
+    }
+}
+
+/// Calls between re-timing the losing way of a partial sequence layer.
+const SEQ_RETIME: u64 = 64;
 
 impl ExpertPool {
     /// Int8 sequence layer `layer` on pre-quantised time-major input: the
