@@ -119,3 +119,6 @@ required-features = ["distill"]
 
 [[example]]
 name = "lstm-judge"
+
+[[example]]
+name = "router-eval"

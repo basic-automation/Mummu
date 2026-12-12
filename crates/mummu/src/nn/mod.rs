@@ -15,6 +15,7 @@ pub mod gdn;
 pub mod lstm;
 pub mod bidelta;
 pub mod tap;
+pub mod router;
 mod linear;
 mod mlp;
 mod moe;

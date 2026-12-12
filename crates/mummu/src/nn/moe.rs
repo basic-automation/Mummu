@@ -1375,6 +1375,7 @@ impl ExpertPool {
         // is nothing to gather — sum the groups as tensors and never touch
         // the host. This is the path a dense model takes, and it removes the
         // per-layer round trip that dominated the 27B's decode.
+        super::router::observe(self, layer, &execs, &xt);
         let keep = self.keep_fraction();
         if skip.is_none() && keep >= 1.0 {
             // Keep-all over a converted dense FFN: the whole layer, fused.
@@ -1407,13 +1408,18 @@ impl ExpertPool {
             .try_to_vec::<f32>()
             .expect("FFN input read back");
         // Which rows each executor runs: all, or the rows where it matters.
-        let rows_per_exec: Vec<Vec<i32>> = match skip {
+        let learned = super::router::get(self, layer).filter(|_| keep < 1.0);
+        let rows_per_exec: Vec<Vec<i32>> = match (learned, skip) {
+            // A learned router: predicted energies, same coverage rule.
+            (Some(r), skip) => coverage_route(&r.energies(&host, bt), skip.map_or(&[][..], |s| s.1), bt, keep),
+            (None, skip) => match skip {
             // The router alone (no measured tau): coverage over the remote
             // units, the local slab's share unknown (counted as zero).
             None => Self::skip_rows(&execs, &host, bt, h, 0.0, &[], keep),
             Some((tau, local_energy)) => {
                 Self::skip_rows(&execs, &host, bt, h, tau, local_energy, keep)
             }
+            },
         };
         // Sequential per executor (see `skip_rows`): threads here would each
         // open a CUDA stream and OOM the device over 64 layers.
