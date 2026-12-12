@@ -656,6 +656,26 @@ mod tests {
         assert!(worst <= 1e-5 * la.iter().flatten().fold(1f32, |m, v| m.max(v.abs())), "logits drift {worst}");
     }
 
+    /// The decoder graph's static step (cross-attention memory and causal
+    /// self-attention per slot, sliced positions gathered per slot) equals
+    /// its dynamic decode. Needs a checkpoint.
+    #[test]
+    fn decoder_static_step_matches_dynamic() {
+        let Some(dir) = crate::eval::whisper_dir() else {
+            eprintln!("skipped: no whisper checkpoint");
+            return;
+        };
+        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
+        let pcm: Vec<f32> = (0..SAMPLE_RATE as usize).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+        let memory = w.encode(&pcm);
+        let (_, dec) = w.onboarded();
+        let mut cache = dec.fresh_cache();
+        dec.set_memory(&mut cache, &memory);
+        let worst = crate::onboard::tests::static_parity(dec, cache, &[50258, 50259, 50359], &[50363, 400, 401, 402]);
+        eprintln!("whisper decoder static vs dynamic: {worst:e}");
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
+    }
+
     /// Transcribes a Kokoro clip of a Tang sentence. Needs the checkpoint
     /// (`MUMMU_WHISPER_DIR` or a known location, see [`crate::eval`]), a
     /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP`, and its text in a sidecar

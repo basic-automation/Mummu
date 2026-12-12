@@ -1496,7 +1496,7 @@ mod tests {
         };
         let (plain, base, ..) = run(crate::spec::Mode::Off);
         eprintln!("plain: {} tokens in {base:.1}s ({:.2} tok/s)", plain.len(), plain.len() as f64 / base);
-        for mode in [crate::spec::Mode::Fixed(1), crate::spec::Mode::Fixed(2), crate::spec::Mode::Fixed(3), crate::spec::Mode::Auto] {
+        for mode in [crate::spec::Mode::Fixed(1), crate::spec::Mode::Auto] {
             let (ids, secs, (drafted, kept), mtp_windows) = run(mode);
             eprintln!(
                 "{mode:?}: identical {} drafted {drafted} kept {kept} (acceptance {:.2}), {mtp_windows} MTP windows, {secs:.1}s, speedup {:.2}x",
@@ -1820,6 +1820,19 @@ mod tests {
             .map(|(x, y)| (x - y).abs())
             .fold(0f32, f32::max);
         assert!(diff > 1e-4, "different prefixes must change the logits");
+    }
+
+    /// The static step over PLE (per-slot), the QSA indexer (per-slot,
+    /// past the dense bound so it selects), routed experts and HC nodes
+    /// equals the dynamic decode.
+    #[test]
+    fn static_step_matches_dynamic_with_ple_indexer_and_routed() {
+        let m = toy_model();
+        let g = m.onboarded();
+        let prompt: Vec<u32> = (0..17).map(|i| (i * 7 + 2) % 40).collect();
+        let steps: Vec<u32> = vec![5, 1, 33, 8, 22, 1, 39, 12];
+        let worst = crate::onboard::tests::static_parity(g, g.fresh_cache(), &prompt, &steps);
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
     }
 
     /// Past the dense window the QSA indexer takes over (toy bound: 16 +

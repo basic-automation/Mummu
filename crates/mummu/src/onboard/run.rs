@@ -30,7 +30,7 @@ pub struct PleState {
 }
 
 impl NodeState {
-    fn fresh(kind: StateKind) -> Self {
+    pub(super) fn fresh(kind: StateKind) -> Self {
         match kind {
             StateKind::Kv => Self::Kv(None),
             StateKind::Delta => Self::Delta(DeltaState::empty()),
@@ -131,9 +131,32 @@ pub(super) enum Exec<'a> {
     Static {
         tokens: &'a Tensor<2, Int>,
         positions: &'a Tensor<1, Int>,
-        step: &'a crate::nn::static_kv::StepInputs,
+        steps: &'a super::static_step::StaticSteps,
         st: &'a mut super::static_step::GraphStatic,
+        /// A QSA indexer's kept-cell mask for the next attention node,
+        /// `[k, 1, 1, len]` (replaces the step's causal mask).
+        sparse: Option<Tensor<4>>,
     },
+}
+
+/// A 1-D or 2-D int tensor's values on the host (a per-slot node's token
+/// ids / positions).
+fn host_ints<const D: usize>(t: &Tensor<D, Int>) -> Vec<usize> {
+    t.clone()
+        .into_data()
+        .convert::<i64>()
+        .try_into_vec::<i64>()
+        .expect("ints read back")
+        .into_iter()
+        .map(|v| usize::try_from(v).expect("non-negative"))
+        .collect()
+}
+
+/// Run `f` on each slot's row of `x` (`[k, 1, d]`) with its index, and
+/// stack the rows back.
+fn per_slot(x: Tensor<3>, mut f: impl FnMut(usize, Tensor<3>) -> Tensor<3>) -> Tensor<3> {
+    let k = x.dims()[0];
+    Tensor::cat((0..k).map(|s| f(s, x.clone().narrow(0, s, 1))).collect(), 0)
 }
 
 /// What a run stops at.
@@ -277,7 +300,10 @@ impl Graph {
                         .reshape([1, t]);
                         e.forward(input)
                     }
-                    Exec::Static { tokens, .. } => e.forward((*tokens).clone()),
+                    Exec::Static { tokens, .. } => {
+                        let td = e.weight.val().device();
+                        e.forward(if tokens.device() == td { (*tokens).clone() } else { (*tokens).clone().to_device(&td) })
+                    }
                 },
                 Block::PosEmbed { pos, types } => {
                     let x = arg(0);
@@ -334,8 +360,32 @@ impl Graph {
                             lh.as_ref(),
                         )
                     }
-                    (AttnKind::Causal, Exec::Static { step, st, .. }) => {
-                        attn.forward_static(arg(0), *shape, step, st.kv_layer(*state))
+                    (AttnKind::Causal, Exec::Static { st, positions, .. }) if rope.is_none() => {
+                        // Unrotated causal attention keeps a per-slot cache.
+                        let pos = host_ints(*positions);
+                        per_slot(arg(0), |s, xs| {
+                            let NodeState::Kv(kv) = st.slot_state(*state, s) else { unreachable!("per-slot KV") };
+                            debug_assert_eq!(kv.as_ref().map_or(0, |(k, _)| k.dims()[2]), pos[s]);
+                            attn.forward_unrotated(xs, *shape, None, kv, None)
+                        })
+                    }
+                    (AttnKind::Causal, Exec::Static { steps, st, sparse, .. }) => {
+                        let (store, kv) = st.kv_layer(*state);
+                        let step = &steps.steps[store];
+                        let lh = had.as_ref().map(|h| h.on(nd));
+                        match sparse.take() {
+                            Some(mask) => {
+                                let step = crate::nn::static_kv::StepInputs {
+                                    cos: step.cos.clone(),
+                                    sin: step.sin.clone(),
+                                    write_rows: step.write_rows.clone(),
+                                    mask: mask.to_device(&step.mask.device()),
+                                    len: step.len,
+                                };
+                                attn.forward_static_folded(arg(0), *shape, &step, kv, lh.as_ref())
+                            }
+                            None => attn.forward_static_folded(arg(0), *shape, step, kv, lh.as_ref()),
+                        }
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
                     (AttnKind::Full, _) => attn.forward_unrotated(arg(0), *shape, None, &mut None, None),
@@ -345,7 +395,11 @@ impl Graph {
                         };
                         attn.forward_unrotated(arg(0), *shape, None, &mut None, Some(m))
                     }
-                    (AttnKind::Cross { .. }, Exec::Static { .. }) => unreachable!("static_ok refuses memory state"),
+                    (AttnKind::Cross { memory }, Exec::Static { st, .. }) => per_slot(arg(0), |s, xs| {
+                        let NodeState::Memory(Some(m)) = st.slot_state(*memory, s) else { panic!("cross-attention before set_memory") };
+                        let m = m.clone();
+                        attn.forward_unrotated(xs, *shape, None, &mut None, Some(&m))
+                    }),
                 },
                 Block::Delta { net, cfg, state, had } => match cx {
                     Exec::Dynamic { cache, .. } => {
@@ -353,14 +407,23 @@ impl Graph {
                         let lh = had.as_ref().map(|h| h.on(nd));
                         net.forward(arg(0), cfg, d, lh.as_ref())
                     }
-                    Exec::Static { st, .. } => net.forward_static(arg(0), cfg, st.delta(*state), None),
+                    Exec::Static { st, .. } => {
+                        let lh = had.as_ref().map(|h| h.on(nd));
+                        match st.delta(*state) {
+                            Ok(d) => net.forward_static(arg(0), cfg, d, lh.as_ref()),
+                            Err(h) => net.forward_static_host(arg(0), cfg, h, lh.as_ref()),
+                        }
+                    }
                 },
                 Block::ShortConv { conv, kernel, state } => match cx {
                     Exec::Dynamic { cache, .. } => {
                         let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         conv.forward(arg(0), *kernel, c)
                     }
-                    Exec::Static { .. } => unreachable!("static_ok refuses conv state"),
+                    Exec::Static { st, .. } => per_slot(arg(0), |s, xs| {
+                        let NodeState::Conv(c) = st.slot_state(*state, s) else { unreachable!("per-slot conv") };
+                        conv.forward(xs, *kernel, c)
+                    }),
                 },
                 Block::Ffn(p) => {
                     let x = arg(0);
@@ -473,18 +536,24 @@ impl Graph {
                 }
                 Block::Features => match cx {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
-                    Exec::Static { .. } => unreachable!("static_ok refuses feature graphs"),
+                    Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
                 },
                 Block::Conv(c) => c.forward(arg(0)),
                 Block::Transpose => arg(0).swap_dims(1, 2),
                 Block::PosSlice(table) => {
                     let x = arg(0);
                     let t = x.dims()[1];
-                    let past = match cx {
-                        Exec::Dynamic { past, .. } => *past,
-                        Exec::Static { .. } => unreachable!("static_ok refuses sliced positions"),
-                    };
-                    x + table.weight.val().slice([past..past + t]).unsqueeze_dim::<3>(0)
+                    match cx {
+                        Exec::Dynamic { past, .. } => x + table.weight.val().slice([*past..*past + t]).unsqueeze_dim::<3>(0),
+                        // Each slot's own position: a gather of the table.
+                        Exec::Static { positions, .. } => {
+                            let w = table.weight.val();
+                            let p = if positions.device() == w.device() { (*positions).clone() } else { (*positions).clone().to_device(&w.device()) };
+                            let rows = w.select(0, p);
+                            let [k, d] = rows.dims();
+                            x.clone() + rows.reshape([k, 1, d]).to_device(&x.device())
+                        }
+                    }
                 }
                 Block::HcExpand { streams } => {
                     let x = crate::nn::refarith::perturb_embedding(arg(0));
@@ -522,7 +591,20 @@ impl Graph {
                         }
                         y
                     }
-                    Exec::Static { .. } => unreachable!("static_ok refuses PLE state"),
+                    Exec::Static { st, tokens, .. } => {
+                        let ids = host_ints(*tokens);
+                        per_slot(arg(0), |s, xs| {
+                            let NodeState::Ple(ps) = st.slot_state(p.state, s) else { unreachable!("per-slot PLE") };
+                            let id = [u32::try_from(ids[s]).expect("token id fits u32")];
+                            let emb = p.input.table.embed_tensor(&p.input.hash, &ps.history, &id, nd).unwrap_or_else(|err| panic!("PLE rows: {err}"));
+                            let conv = ps.conv.get_or_insert_with(|| p.block.new_state(1));
+                            let y = p.block.forward(xs, emb, conv);
+                            if p.advance {
+                                p.input.hash.advance_history(&mut ps.history, &id);
+                            }
+                            y
+                        })
+                    }
                 },
                 Block::Indexer { indexer, state } => {
                     let x = arg(0);
@@ -531,7 +613,29 @@ impl Graph {
                             let NodeState::Index(st) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                             pos.sparse = indexer.select(&x, *past, st);
                         }
-                        Exec::Static { .. } => unreachable!("static_ok refuses indexer state"),
+                        Exec::Static { st, positions, steps, sparse, .. } => {
+                            let pos = host_ints(*positions);
+                            let len = steps.steps.first().map_or(0, |s| s.len);
+                            let k = pos.len();
+                            let mut rows = vec![crate::nn::qsa::DROPPED; k * len];
+                            let mut any = false;
+                            for (s, &p) in pos.iter().enumerate() {
+                                let NodeState::Index(ix) = st.slot_state(*state, s) else { unreachable!("per-slot indexer") };
+                                let row = &mut rows[s * len..(s + 1) * len];
+                                match indexer.select(&x.clone().narrow(0, s, 1), p, ix) {
+                                    None => row[..=p].fill(0.0),
+                                    Some(m) => {
+                                        any = true;
+                                        let m: Vec<f32> = m.into_data().convert::<f32>().try_into_vec::<f32>().expect("mask reads back");
+                                        row[..=p].copy_from_slice(&m);
+                                    }
+                                }
+                            }
+                            *sparse = any.then(|| {
+                                let dtype = crate::backend::float_dtype(nd);
+                                Tensor::<1>::from_data(TensorData::new(rows, [k * len]), (nd, dtype)).reshape([k, 1, 1, len])
+                            });
+                        }
                     }
                     x
                 }

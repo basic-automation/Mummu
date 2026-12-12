@@ -211,6 +211,8 @@ pub const MAX_WINDOW: usize = 8;
 const MIN_GAIN: f64 = 1.05;
 /// While off, re-measure with one draft every this many plain steps.
 const PROBE_EVERY: usize = 32;
+/// Verify passes measured before speculation may turn on.
+const MIN_SAMPLES: usize = 4;
 /// Weight of each new observation.
 const EMA: f64 = 0.1;
 
@@ -231,6 +233,11 @@ pub struct Window {
     /// Extra seconds per additional row.
     per_row: Option<f64>,
     since_probe: usize,
+    /// Verify passes measured (probes included).
+    samples: usize,
+    /// Auto: speculating now (only after a measured gain; off again on the
+    /// first measured loss).
+    on: bool,
     dirty: bool,
 }
 
@@ -248,6 +255,8 @@ impl Window {
             c1: None,
             per_row: None,
             since_probe: 0,
+            samples: 0,
+            on: false,
             dirty: false,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
@@ -257,6 +266,8 @@ impl Window {
                 w.rejected = r;
                 w.c1 = Some(c1);
                 w.per_row = Some(pr);
+                // A cached verdict: decided at the first step, no re-learning.
+                w.samples = MIN_SAMPLES;
             }
         }
         w
@@ -290,23 +301,26 @@ impl Window {
             Mode::Off => 0,
             Mode::Fixed(t) => t,
             Mode::Auto => {
-                if self.c1.is_none() || self.per_row.is_none() {
-                    // Unmeasured: draft to measure.
-                    4
+                // Off by default: plain decoding is never slowed. On only
+                // after enough samples measure a gain of at least MIN_GAIN.
+                let best = (1..=MAX_WINDOW)
+                    .filter_map(|t| Some((self.gain(t)?, t)))
+                    .fold((0.0, 0), |b, x| if x.0 > b.0 { x } else { b });
+                if !self.on && self.samples >= MIN_SAMPLES && best.0 >= MIN_GAIN {
+                    self.on = true;
+                } else if self.on && best.0 < MIN_GAIN {
+                    self.on = false;
+                }
+                if self.on {
+                    best.1
                 } else {
-                    let best = (1..=MAX_WINDOW)
-                        .filter_map(|t| Some((self.gain(t)?, t)))
-                        .fold((0.0, 0), |b, x| if x.0 > b.0 { x } else { b });
-                    if best.0 >= MIN_GAIN {
-                        best.1
+                    // A cheap probe: one draft every PROBE_EVERY steps.
+                    self.since_probe += 1;
+                    if self.since_probe >= PROBE_EVERY {
+                        self.since_probe = 0;
+                        1
                     } else {
-                        self.since_probe += 1;
-                        if self.since_probe >= PROBE_EVERY {
-                            self.since_probe = 0;
-                            2
-                        } else {
-                            0
-                        }
+                        0
                     }
                 }
             }
@@ -328,6 +342,18 @@ impl Window {
         let decay = 1.0 - EMA;
         self.accepted = self.accepted * decay + kept as f64;
         self.rejected = self.rejected * decay + f64::from(u8::from(kept < drafted));
+        self.samples += 1;
+        // The first measured loss turns speculation off: this pass emitted
+        // kept + 1 tokens in `secs`, plain would have cost c1 per token.
+        if self.on
+            && let Some(c1) = self.c1
+            && secs > c1 * (kept + 1) as f64
+        {
+            self.on = false;
+            self.since_probe = 0;
+            // Re-learn from fresh probes before turning on again.
+            self.samples = 0;
+        }
         if let Some(c1) = self.c1
             && rows > 1
         {
@@ -369,7 +395,7 @@ mod tests {
     #[test]
     fn the_window_turns_off_when_drafts_are_rejected_and_on_when_they_pay() {
         let mut w = Window::new(Mode::Auto, None);
-        assert_eq!(w.next(100), 4, "unmeasured: draft to measure");
+        assert_eq!(w.next(100), 0, "unmeasured: off (probes only)");
         // A pass of 5 rows costs about as much as one (weight-read bound),
         // and drafts are always accepted: speculate wide.
         for _ in 0..50 {
@@ -387,5 +413,15 @@ mod tests {
         }
         let ts: Vec<usize> = (0..PROBE_EVERY).map(|_| w.next(100)).collect();
         assert_eq!(ts.iter().filter(|&&t| t > 0).count(), 1, "off, one probe: {ts:?}");
+        assert!(ts.iter().all(|&t| t <= 1), "a probe is one draft: {ts:?}");
+        // On, then one losing pass: off at once.
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(5, 4, 4, 0.011);
+        }
+        assert!(w.next(100) > 0);
+        w.observe_verify(5, 4, 0, 0.050);
+        assert_eq!(w.next(100), 0, "the first measured loss turns it off");
     }
 }
