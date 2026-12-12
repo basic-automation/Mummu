@@ -28,11 +28,11 @@ pub struct BiDelta {
 }
 
 /// The `DeltaNet` shape for an LSTM of `input` features and `hidden` units
-/// per direction: `hidden / d_state` heads of `d_state` (64, or `hidden`
-/// when smaller).
+/// per direction: `hidden / d_state` heads of `d_state` (128, or `hidden`
+/// when not a multiple).
 #[must_use]
 pub fn config(input: usize, hidden: usize) -> GatedDeltaNetConfig {
-    let ds = if hidden % 64 == 0 { 64 } else { hidden };
+    let ds = if hidden % 128 == 0 { 128 } else { hidden };
     GatedDeltaNetConfig {
         hidden_size: input,
         conv_kernel: 4,
@@ -75,9 +75,13 @@ impl BiDelta {
             let col = |gate: usize, j: usize, r: usize| wih[r * 8 * h + d * 4 * h + gate * h + j];
             let kd = cfg.key_dim();
             let cd = cfg.conv_dim();
-            // qkv: q | k random, v ← g gate.
+            // qkv: q ← o gate, k ← i gate, v ← g gate (key_dim = H).
             let mut qkv = randn(input * cd, 0x51D0 + d as u64, (1.0 / input as f32).sqrt());
             for r in 0..input {
+                for j in 0..h.min(kd) {
+                    qkv[r * cd + j] = col(3, j, r);
+                    qkv[r * cd + kd + j] = col(0, j, r);
+                }
                 for j in 0..h {
                     qkv[r * cd + 2 * kd + j] = col(2, j, r);
                 }

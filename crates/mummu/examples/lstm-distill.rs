@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use burn::module::AutodiffModule;
 use burn::tensor::{Tensor, TensorData};
-use mummu::distill::{FitConfig, LstmStudent, Student, fit_layer, record};
+use mummu::distill::{FitConfig, LstmStudent, Student, fit_layer, record_many};
 use mummu::models::kokoro::{Kokoro, read_voice};
 
 struct Rng(u64);
@@ -70,17 +70,30 @@ fn main() {
     let model = Kokoro::load(Path::new(&a[1]), &dev).expect("load");
     let voice = read_voice(Path::new(&a[2])).expect("voice");
     let mut rng = Rng(0x5EED);
-    let sents = sentences(n_sent, &mut rng);
+    // `MUMMU_DISTILL_TEXT=file.tsv` (`text<TAB>ids`, real phonemised
+    // sentences): the first SENTENCES lines; otherwise synthetic ones.
+    let sents = match std::env::var("MUMMU_DISTILL_TEXT") {
+        Ok(p) => std::fs::read_to_string(p)
+            .expect("text")
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(_, i)| i.split_whitespace().filter_map(|v| v.parse().ok()).collect::<Vec<u32>>())
+            .take(n_sent)
+            .collect(),
+        Err(_) => sentences(n_sent, &mut rng),
+    };
     let mut out: Vec<(String, Vec<f32>, Vec<usize>)> = Vec::new();
-    for (name, lstm) in model.lstms() {
-        let t0 = Instant::now();
-        let pairs = record(lstm, || {
-            for ids in &sents {
-                let style = Kokoro::style_row(&voice, ids.len()).to_vec();
-                model.synth(ids, &style, 1.0, None).expect("synth");
-            }
-        });
-        eprintln!("{name}: {} pairs recorded ({:.0}s)", pairs.len(), t0.elapsed().as_secs_f64());
+    let lstms = model.lstms();
+    let t0 = Instant::now();
+    let ids: Vec<usize> = lstms.iter().map(|(_, l)| mummu::nn::tap::id(*l)).collect();
+    let mut all = record_many(&ids, || {
+        for ids in &sents {
+            let style = Kokoro::style_row(&voice, ids.len()).to_vec();
+            model.synth(ids, &style, 1.0, None).expect("synth");
+        }
+    });
+    eprintln!("recorded {} sentences ({:.0}s)", sents.len(), t0.elapsed().as_secs_f64());
+    for ((name, lstm), pairs) in lstms.into_iter().zip(all.drain(..)) {
         let student = LstmStudent::from_lstm(lstm, &ad);
         let cfg = FitConfig { steps, ..FitConfig::default() };
         let (student, fit) = fit_layer(student, &pairs, &ad, &cfg, None);

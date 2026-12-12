@@ -35,6 +35,15 @@ pub fn record<T>(layer: &T, drive: impl FnOnce()) -> Vec<Pair> {
     crate::nn::tap::take(id)
 }
 
+/// [`record`] for several layers in one pass of `drive`.
+pub fn record_many(ids: &[usize], drive: impl FnOnce()) -> Vec<Vec<Pair>> {
+    for &id in ids {
+        crate::nn::tap::watch(id);
+    }
+    drive();
+    ids.iter().map(|&id| crate::nn::tap::take(id)).collect()
+}
+
 /// Training settings for [`fit_layer`].
 #[derive(Clone, Debug)]
 pub struct FitConfig {

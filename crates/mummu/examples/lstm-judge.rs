@@ -31,6 +31,24 @@ fn main() {
     for l in include_str!("../src/models/kokoro-sample-ids.txt").lines().take(4) {
         items.push((String::new(), l.split_whitespace().filter_map(|v| v.parse().ok()).collect()));
     }
+    // Warm both paths (kernel compilation and autotune) before timing.
+    {
+        let style = Kokoro::style_row(&voice, items[0].1.len()).to_vec();
+        for on in [false, true, false, true] {
+            mummu::nn::bidelta::install(&lstms, on.then_some(&t), &dev).expect("install");
+            model.synth(&items[0].1, &style, 1.0, None).expect("warm");
+        }
+    }
+    // `MUMMU_JUDGE_EXTRA=file.tsv:N`: also judge the last N lines (held
+    // out of training) of a phonemised text file.
+    if let Ok(spec) = std::env::var("MUMMU_JUDGE_EXTRA") {
+        let (path, n) = spec.rsplit_once(':').expect("file:N");
+        let lines: Vec<String> = std::fs::read_to_string(path).expect("extra").lines().map(String::from).collect();
+        for l in lines.iter().rev().take(n.parse().expect("N")) {
+            let (t, i) = l.split_once('\t').expect("tsv");
+            items.push((t.to_string(), i.split_whitespace().filter_map(|v| v.parse().ok()).collect()));
+        }
+    }
     let (mut tl, mut td) = (0.0f64, 0.0f64);
     let (mut sum_b, mut sum_s, mut worst, mut fails) = ([0.0f64; 3], [0.0f64; 3], 0.0f64, 0usize);
     let mut n = 0usize;
@@ -58,7 +76,7 @@ fn main() {
         n += 1;
         println!(
             "{}{i}\tWER {:.3}->{:.3}\tCER {:.3}->{:.3}\tNLL {:.3}->{:.3}\tdist {d:.2}\t{:?} | {:?}",
-            if i < n_hard { "hard" } else { "sample" },
+            if i < n_hard { "hard" } else if i < n_hard + 4 { "sample" } else { "heldout" },
             b.wer, s.wer, b.cer, s.cer, b.nll, s.nll, b.heard, s.heard
         );
     }
