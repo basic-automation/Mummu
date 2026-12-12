@@ -270,6 +270,9 @@ pub struct Knob {
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
+/// Prefix of the persisted knob picks (bump when their meaning changes).
+pub const KNOBS_KEY: &str = "knobs-v7";
+
 fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
@@ -280,41 +283,85 @@ fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
     Ok((t.elapsed().as_secs_f64(), o))
 }
 
+/// A race is decided after one pair when the two times differ by at least
+/// this share (five times [`KNOB_SPEED_MARGIN`]): a second pair, whose
+/// only role is to absorb drift between trials, has never reversed a gap
+/// that wide.
+pub const RACE_CLEAR_GAP: f64 = 5.0 * KNOB_SPEED_MARGIN;
+
 /// Best-of-two times of settings `a` and `b` of `knob`, interleaved
 /// (a, b, a, b): load on a shared machine drifts between trials, so each
-/// pair sees the same conditions.
+/// pair sees the same conditions. Sequential: when the first pair already
+/// differs by [`RACE_CLEAR_GAP`], the second is not run.
 fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize) -> Result<(f64, f64), String> {
     let (mut ta, mut tb) = (f64::MAX, f64::MAX);
-    for _ in 0..2 {
+    for pair in 0..2 {
         m.set_knob(knob, a);
         ta = ta.min(timed(m)?.0);
         m.set_knob(knob, b);
         tb = tb.min(timed(m)?.0);
+        if pair == 0 && (ta - tb).abs() >= ta.max(tb) * RACE_CLEAR_GAP {
+            break;
+        }
     }
     Ok((ta, tb))
+}
+
+/// How [`search_knob`] orders its two checks per setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JudgeOrder {
+    /// Judge, then race only an acceptable setting (cheap judges: text).
+    JudgeFirst,
+    /// Race first and judge only a setting that wins — plus, in order, the
+    /// milder ones skipped before it, so an unacceptable milder setting still
+    /// ends the family exactly where judging first would have. Same picks;
+    /// no judge is run for a setting that could never be picked. Chosen
+    /// when one judgement costs more than a race (speech judged by ASR).
+    RaceFirst,
+}
+
+impl JudgeOrder {
+    /// The cheaper order, from one sample run's and one judgement's cost.
+    #[must_use]
+    pub fn for_costs(run_s: f64, judge_s: f64) -> Self {
+        // A race is up to four runs; judging first saves races only for
+        // settings that fail, racing first saves judgements for all that
+        // do not win.
+        if judge_s > 2.0 * run_s { Self::RaceFirst } else { Self::JudgeFirst }
+    }
 }
 
 /// Search one knob with every other knob where it is: returns the chosen
 /// setting (left applied). `base` is the full-precision output.
 ///
-/// Settings are tried mildest first. Each is judged first (one run, which
-/// also warms it); an unacceptable one ends the search (more aggressive
-/// only gets worse). An acceptable one is raced against the incumbent and
-/// becomes it when [`KNOB_SPEED_MARGIN`] faster. If the mildest setting is
-/// not faster at all, the family is skipped.
-
+/// Settings are tried mildest first. An unacceptable one ends the search
+/// (more aggressive only gets worse). An acceptable one is raced against
+/// the incumbent and becomes it when [`KNOB_SPEED_MARGIN`] faster. If the
+/// mildest setting is not faster at all, the family is skipped. `order`
+/// only changes which check runs first ([`JudgeOrder`]), never the pick.
 ///
 /// # Errors
 /// The sample fails.
 pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: &Output) -> Result<usize, String> {
+    search_knob_ordered(m, knob, settings, base, JudgeOrder::JudgeFirst)
+}
+
+/// [`search_knob`] with an explicit [`JudgeOrder`].
+///
+/// # Errors
+/// The sample fails.
+pub fn search_knob_ordered<M: AutoModel>(
+    m: &mut M,
+    knob: usize,
+    settings: usize,
+    base: &Output,
+    order: JudgeOrder,
+) -> Result<usize, String> {
     let trace = trace_on();
     let mut cur = 0;
-    // Past this, the family is done (each setting only gets worse).
-    let mut judged_out = false;
+    // Race-first: outputs of settings raced but not yet judged, in order.
+    let mut pending: Vec<(usize, Output)> = Vec::new();
     for s in 1..settings {
-        if judged_out {
-            continue;
-        }
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
                 eprintln!("mummu::auto: knob {knob} {}: unavailable ({e})", m.describe_knob(knob, s));
@@ -323,29 +370,42 @@ pub fn search_knob<M: AutoModel>(m: &mut M, knob: usize, settings: usize, base: 
         }
         m.set_knob(knob, s);
         let (_, out) = timed(m)?;
-        let d = out.distance(base);
-        if d > 1.0 {
-            if trace {
+        let unacceptable = |m: &M, s: usize, out: &Output| {
+            let d = out.distance(base);
+            if d > 1.0 && trace {
                 eprintln!("mummu::auto: knob {knob} {}: distance {d:.3} (not acceptable)", m.describe_knob(knob, s));
             }
-            judged_out = true;
-            continue;
+            d > 1.0
+        };
+        if order == JudgeOrder::JudgeFirst && unacceptable(m, s, &out) {
+            break;
         }
         let (tc, t) = race(m, knob, cur, s)?;
         if trace {
             eprintln!(
-                "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms, {}",
+                "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms",
                 m.describe_knob(knob, s),
                 t * 1e3,
                 m.describe_knob(knob, cur),
                 tc * 1e3,
-                format!("distance {d:.3}")
             );
         }
         if t < tc * (1.0 - KNOB_SPEED_MARGIN) {
+            if order == JudgeOrder::RaceFirst {
+                pending.push((s, out));
+                // Judge the skipped milder settings first, then this one:
+                // the first unacceptable one ends the family.
+                if let Some(bad) = pending.iter().position(|(ps, po)| unacceptable(m, *ps, po)) {
+                    let _ = bad;
+                    break;
+                }
+                pending.clear();
+            }
             cur = s;
         } else if s == 1 && t >= tc {
-            judged_out = true; // the mildest step buys nothing: skip the family
+            break; // the mildest step buys nothing: skip the family
+        } else if order == JudgeOrder::RaceFirst {
+            pending.push((s, out));
         }
     }
     m.set_knob(knob, cur);
@@ -370,15 +430,19 @@ struct KnobCache {
 /// # Errors
 /// The sample fails.
 pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
-    tune_knobs_with(m, None)
+    tune_knobs_with(m, None, None)
 }
 
 /// [`tune_knobs`]; with `quant` (the int8 groups [`tune`] kept on), the
 /// full-precision reference is taken with every [`QuantSite`] released.
-fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>) -> Result<Vec<usize>, String> {
+///
+/// `reference`: a full-precision sample output already taken this tune
+/// (calibration's), reused as the reference instead of running it again —
+/// the same output, and the judge's memo of its transcripts carries over.
+fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: Option<Output>) -> Result<Vec<usize>, String> {
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let trace = trace_on();
-    let key = format!("knobs-v7-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
+    let key = format!("{KNOBS_KEY}-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let cached = if off {
         None
@@ -416,19 +480,31 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>) -> Result<Ve
     let t0 = std::time::Instant::now();
     (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
     // Full-precision reference: the quality bar every knob is judged by.
-    let base = match quant {
-        Some(on) => {
+    let base = match (quant, reference) {
+        (_, Some(base)) => base,
+        (Some(on), None) => {
             m.quant_sites().into_iter().for_each(|(_, s)| s.release());
             let base = m.run_sample()?;
             apply(m, on)?;
             base
         }
-        None => m.run_sample()?,
+        (None, None) => m.run_sample()?,
     };
     let busy = machine_busy(all);
+    // One sample run's and one judgement's cost decide the check order
+    // (the self-judgement also warms the judge's memo of the reference).
+    let t = std::time::Instant::now();
+    let _ = m.run_sample()?;
+    let run_s = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let _ = base.distance(&base);
+    let order = JudgeOrder::for_costs(run_s, t.elapsed().as_secs_f64());
+    if trace {
+        eprintln!("mummu::auto: sample {run_s:.2} s, judge {:.2} s -> {order:?}", t.elapsed().as_secs_f64());
+    }
     let mut picks = Vec::with_capacity(knobs.len());
     for (i, k) in knobs.iter().enumerate() {
-        let s = search_knob(m, i, k.settings, &base)?;
+        let s = search_knob_ordered(m, i, k.settings, &base, order)?;
         if trace {
             eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
         }
@@ -586,7 +662,7 @@ pub fn tune_ffn_router<M: crate::models::CausalLm>(
 /// the weights tuned under `id` (`None`: not tuned here yet).
 #[must_use]
 pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
-    let key = format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint());
     let c: KnobCache = serde_json::from_str(&crate::persist::read(&key)?).ok()?;
     c.picks.iter().find(|(n, _)| n == knob).map(|(_, s)| *s)
 }
@@ -595,7 +671,7 @@ pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
 /// this machine?
 #[must_use]
 pub fn knobs_cached(id: &str) -> bool {
-    crate::persist::read(&format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
+    crate::persist::read(&format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
 }
 
 /// Units per layer a converted dense FFN is clustered into before its
@@ -874,7 +950,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let ckey = format!("calib-{key}");
     let tkey = format!("threads-{key}");
-    let kkey = format!("knobs-v7-{key}");
+    let kkey = format!("{KNOBS_KEY}-{key}");
     let bg = BG_POOL.with(|p| p.borrow().clone());
     if bg.is_none() && background_pending(&m.weights_id()) {
         let cached = |k: &str| crate::persist::read(k).is_some();
@@ -892,7 +968,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     if let Some(p) = &bg {
         m.set_pool(Some(Arc::clone(p)));
     }
-    let on = calibrate(m, &ckey)?;
+    let (on, reference) = calibrate_with_reference(m, &ckey)?;
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     // "n" or "n busy": a tune taken while the machine was loaded is
@@ -920,7 +996,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     if bg.is_none() {
         m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
     }
-    tune_knobs_with(m, Some(&on))?;
+    tune_knobs_with(m, Some(&on), reference)?;
     Ok(Tuned::Done)
 }
 
@@ -952,9 +1028,15 @@ fn apply<M: AutoModel>(m: &mut M, on: &[bool]) -> Result<(), String> {
 /// longer acceptable drop (back to full precision) the group whose int8
 /// costs the most, until it is. Cached with the calibration.
 fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<Vec<bool>, String> {
+    calibrate_with_reference(m, key).map(|(on, _)| on)
+}
+
+/// [`calibrate`], also returning the full-precision sample output a fresh
+/// calibration ran (`None` from the cache), for [`tune_knobs_with`].
+fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<bool>, Option<Output>), String> {
     let n = m.quant_sites().len();
     if n == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     if let Some(c) = crate::persist::read(key)
         .and_then(|s| serde_json::from_str::<Calib>(&s).ok())
@@ -964,7 +1046,7 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<Vec<bool>, String> {
             s.quantise(a)?;
         }
         apply(m, &c.on)?;
-        return Ok(c.on);
+        return Ok((c.on, None));
     }
     m.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
     let base = m.run_sample()?; // full precision while recording
@@ -1007,7 +1089,7 @@ fn calibrate<M: AutoModel>(m: &mut M, key: &str) -> Result<Vec<bool>, String> {
     if let Ok(j) = serde_json::to_string(&Calib { amax, on: on.clone() }) {
         crate::persist::write(key, &j);
     }
-    Ok(on)
+    Ok((on, Some(base)))
 }
 
 /// Is the machine loaded enough to skew timings (1-minute load average
@@ -1040,9 +1122,14 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
     cands.sort_unstable();
     cands.dedup();
     let mut best = (f64::MAX, all);
+    // One warm-up for the model (its caches and kernels are the same under
+    // every pool), not one per candidate: a fresh pool only needs its
+    // threads started, which an empty broadcast does before timing.
+    m.run_sample()?;
     for n in cands {
-        m.set_pool(Some(Arc::new(pool_of(ranked, n)?)));
-        m.run_sample()?; // warm
+        let pool = Arc::new(pool_of(ranked, n)?);
+        pool.broadcast(|_| ());
+        m.set_pool(Some(pool));
         let t = std::time::Instant::now();
         m.run_sample()?;
         let dt = t.elapsed().as_secs_f64();
