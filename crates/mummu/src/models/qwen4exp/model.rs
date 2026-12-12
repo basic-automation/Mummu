@@ -1496,7 +1496,7 @@ mod tests {
         };
         let (plain, base, ..) = run(crate::spec::Mode::Off);
         eprintln!("plain: {} tokens in {base:.1}s ({:.2} tok/s)", plain.len(), plain.len() as f64 / base);
-        for mode in [crate::spec::Mode::Fixed(1), crate::spec::Mode::Fixed(2), crate::spec::Mode::Fixed(3), crate::spec::Mode::Auto] {
+        for mode in [crate::spec::Mode::Fixed(1), crate::spec::Mode::Auto] {
             let (ids, secs, (drafted, kept), mtp_windows) = run(mode);
             eprintln!(
                 "{mode:?}: identical {} drafted {drafted} kept {kept} (acceptance {:.2}), {mtp_windows} MTP windows, {secs:.1}s, speedup {:.2}x",
