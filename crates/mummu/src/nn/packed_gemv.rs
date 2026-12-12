@@ -291,6 +291,9 @@ pub trait Q4RangeOps: Backend {
 #[must_use]
 pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
     let [k_len, n] = w.dims();
+    // The reference-arithmetic input treatment the whole projection applies
+    // (columns see the whole input; a row subset is not one).
+    let x = if rows { x } else { crate::nn::refarith::linear_input2(x, k_len, n) };
     let axis = usize::from(!rows);
     let full = if rows { k_len } else { n };
     // A float weight over all of it: the plain projection. A packed one
@@ -1439,6 +1442,35 @@ mod flex_impl {
             let nb = n / 32;
             let ranges: Vec<std::ops::Range<usize>> = ranges.chunks(2).map(|p| p[0]..p[1]).collect();
             let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+            // The VNNI twin, when the whole layer would use it: the selected
+            // outputs (columns) or inputs (rows) through the same kernel and
+            // activation quantization as the whole-layer call, row by row.
+            if twin_eligible(&w, k_len)
+                && let Some(packed) = crate::flex::registry::resolve(wq, scales, k_len, n)
+            {
+                let idx: Vec<usize> = ranges.iter().flat_map(Clone::clone).collect();
+                if rows {
+                    let m = xs.len() / sel.max(1);
+                    let mut chunks: Vec<usize> = idx.iter().map(|&k| k / 64).collect();
+                    chunks.dedup();
+                    let mut out = vec![0f32; m * n];
+                    let mut full = vec![0f32; k_len];
+                    for r in 0..m {
+                        full.fill(0.0);
+                        for (i, &k) in idx.iter().enumerate() {
+                            full[k] = xs[r * sel + i];
+                        }
+                        crate::flex::kernels::gemv_q4n_auto_sparse(&packed, &full, None, Some(&chunks), &mut out[r * n..(r + 1) * n]);
+                    }
+                    return FlexTensor::from_data(TensorData::new(out, [m, n]));
+                }
+                let m = xs.len() / k_len;
+                let mut out = vec![0f32; m * sel];
+                for r in 0..m {
+                    crate::flex::kernels::gemv_q4n_auto_sparse(&packed, &xs[r * k_len..(r + 1) * k_len], Some(&idx), None, &mut out[r * sel..(r + 1) * sel]);
+                }
+                return FlexTensor::from_data(TensorData::new(out, [m, sel]));
+            }
             if rows {
                 // Input rows `ranges`: every output column sums over the
                 // selected rows only, in index order.
@@ -1973,30 +2005,43 @@ mod tests {
         );
     }
 
-    /// The grouped range op equals the dequantized weight's gathered
-    /// columns / rows times `x` (same terms, one rounding each).
+    /// The grouped range op gives each selected output the same bits the
+    /// whole-layer projection gives it (same kernel, same activation
+    /// quantization), per row: columns are the whole call's columns, and
+    /// selected input rows equal the whole call on an input that is zero
+    /// elsewhere.
     #[test]
-    fn q4s_ranges_match_gathered_dequant() {
+    fn q4s_ranges_have_whole_layer_numerics() {
         let _serial = FLEX_PATH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = crate::backend::cpu_device();
         let (k, n) = (128, 192);
         let wf = Tensor::<2>::random([k, n], Distribution::Uniform(-1.0, 1.0), &device);
         let wq = crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, wf);
-        let deq = wq.clone().dequantize();
-        let ranges = [0..32, 64..128, 160..192];
+        let bits = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
         for m in [1, 3] {
             let x = Tensor::<2>::random([m, k], Distribution::Uniform(-1.0, 1.0), &device);
-            let got = project_ranges(x.clone(), &wq, &ranges, false);
-            let want = x.matmul(Tensor::cat(ranges.iter().map(|r| deq.clone().narrow(1, r.start, r.len())).collect(), 1));
-            let d = got.sub(want).abs().max().into_data().try_to_vec::<f32>().unwrap()[0];
-            assert!(d < 1e-4, "columns m={m}: {d}");
-            let rows = [0..10, 40..72, 100..128];
+            let ranges = [0..32, 64..128, 160..192];
+            let got = bits(project_ranges(x.clone(), &wq, &ranges, false));
+            for r in 0..m {
+                let whole = bits(crate::nn::linear::project(x.clone().slice([r..r + 1, 0..k]), wq.clone()));
+                let want: Vec<f32> = ranges.iter().flat_map(|rg| whole[rg.clone()].to_vec()).collect();
+                let sel = want.len();
+                assert_eq!(&got[r * sel..(r + 1) * sel], &want[..], "columns m={m} row {r}");
+            }
+            let rows = [0..32, 64..96];
             let sel: usize = rows.iter().map(std::ops::Range::len).sum();
             let xs = Tensor::<2>::random([m, sel], Distribution::Uniform(-1.0, 1.0), &device);
-            let got = project_ranges(xs.clone(), &wq, &rows, true);
-            let want = xs.matmul(Tensor::cat(rows.iter().map(|r| deq.clone().narrow(0, r.start, r.len())).collect(), 0));
-            let d = got.sub(want).abs().max().into_data().try_to_vec::<f32>().unwrap()[0];
-            assert!(d < 1e-4, "rows m={m}: {d}");
+            let got = bits(project_ranges(xs.clone(), &wq, &rows, true));
+            let xh = bits(xs);
+            for r in 0..m {
+                let mut full = vec![0f32; k];
+                for (i, kk) in rows.iter().flat_map(Clone::clone).enumerate() {
+                    full[kk] = xh[r * sel + i];
+                }
+                let xf = Tensor::<2>::from_data(burn::tensor::TensorData::new(full, [1, k]), &device);
+                let want = bits(crate::nn::linear::project(xf, wq.clone()));
+                assert_eq!(&got[r * n..(r + 1) * n], &want[..], "rows m={m} row {r}");
+            }
         }
     }
 

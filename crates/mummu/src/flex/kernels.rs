@@ -660,6 +660,135 @@ unsafe fn row_dot_vnni(qs: &[u8], qx: &[i8], combined: &[f32]) -> f32 {
     }
 }
 
+/// [`gemv_q4n_auto`] restricted to output rows `rows` (all when `None`) and
+/// to the 64-wide K chunks `chunks` (all when `None`; `x` is zero outside
+/// them). Every computed output is the same bits [`gemv_q4n_auto`] gives it
+/// for this `x`: the activations are quantized from the whole vector, the
+/// dispatch is the same, and a skipped chunk is one whose activations are all
+/// zero — it would add exactly nothing. This is what lets a subset of a
+/// layer's experts (output columns of `gate`/`up`, input rows of `down`) run
+/// in one call with the numerics of the whole layer. `out.len()` is the
+/// number of selected rows.
+///
+/// # Panics
+/// If `x.len() != w.k`, or `out` does not match the selected rows.
+pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chunks: Option<&[usize]>, out: &mut [f32]) {
+    assert_eq!(x.len(), w.k, "activation length");
+    assert_eq!(out.len(), rows.map_or(w.n, <[usize]>::len), "output length");
+    let all: Vec<usize>;
+    let chunks = if let Some(c) = chunks {
+        c
+    } else {
+        all = (0..w.k.div_ceil(CHUNK)).collect();
+        &all
+    };
+    let row_of = |i: usize| rows.map_or(i, |r| r[i]);
+    let acts = Q8Acts::quantize(x);
+    if acts.quality > quality_limit() || !vnni_available() {
+        log_fallback(w.k, w.n, acts.quality);
+        let groups = w.groups();
+        out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
+            let mut row = vec![0u8; w.k];
+            for (idx, slot) in chunk.iter_mut().enumerate() {
+                let n = row_of(task * 16 + idx);
+                unpack_row(w.row_qs(n), &mut row);
+                let rs = w.row_scales(n);
+                let mut y = 0.0f32;
+                for &c in chunks {
+                    for grp in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
+                        let scale = rs[grp].to_f32();
+                        let mut acc = 0.0f32;
+                        for lane in 0..GROUP {
+                            let kk = grp * GROUP + lane;
+                            // As `gemv_q4n_f32`, term for term.
+                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
+                            acc += prod;
+                        }
+                        let scaled = scale * acc;
+                        y += scaled;
+                    }
+                }
+                *slot = y;
+            }
+        });
+        return;
+    }
+    out.par_chunks_mut(16).enumerate().for_each(|(t, chunk)| {
+        let mut combined = vec![0.0f32; w.groups()];
+        for (i, o) in chunk.iter_mut().enumerate() {
+            let n = row_of(t * 16 + i);
+            let rs = w.row_scales(n);
+            for g in 0..combined.len() {
+                combined[g] = rs[g].to_f32() * acts.scales[g];
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: vnni_available() checked above; shapes as gemv_q4n_vnni.
+                *o = unsafe { row_dot_vnni_chunks(w.row_qs(n), &acts.qs, &combined, chunks) };
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (o, &combined);
+                unreachable!("VNNI path off x86_64");
+            }
+        }
+    });
+}
+
+/// [`row_dot_vnni`] over the listed chunks only (ascending; index `k/64` is
+/// the 32-wide tail). With every chunk listed it is the same instruction
+/// sequence, so the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
+unsafe fn row_dot_vnni_chunks(qs: &[u8], qx: &[i8], combined: &[f32], chunks: &[usize]) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_set1_ps, _mm256_srli_epi16,
+        _mm512_castps256_ps512, _mm512_castsi256_si512, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32,
+        _mm512_fmadd_ps, _mm512_insertf32x8, _mm512_inserti64x4, _mm512_loadu_si512,
+        _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512,
+        _mm512_sub_epi32,
+    };
+    let k = qx.len();
+    let full = k / CHUNK;
+    unsafe {
+        let lo_mask = _mm256_set1_epi8(0x0F);
+        let eights = _mm512_set1_epi8(8);
+        let zero = _mm512_setzero_si512();
+        let mut accf = _mm512_setzero_ps();
+        let mut tail = false;
+        for &c in chunks {
+            if c >= full {
+                tail = true;
+                continue;
+            }
+            let w = _mm256_loadu_si256(qs.as_ptr().add(c * GROUP).cast());
+            let lo = _mm256_and_si256(w, lo_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), lo_mask);
+            let q = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let xa = _mm512_loadu_si512(qx.as_ptr().add(c * CHUNK).cast());
+            let dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, q, xa), _mm512_dpbusd_epi32(zero, eights, xa));
+            let s0 = _mm256_set1_ps(*combined.get_unchecked(2 * c));
+            let s1 = _mm256_set1_ps(*combined.get_unchecked(2 * c + 1));
+            let sc = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
+            accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, accf);
+        }
+        let mut y = _mm512_reduce_add_ps(accf);
+        if tail && !k.is_multiple_of(CHUNK) {
+            let base = full * CHUNK;
+            let ob = full * GROUP;
+            let mut dot = 0i32;
+            for j in 0..GROUP / 2 {
+                let b = *qs.get_unchecked(ob + j);
+                dot += (i32::from(b & 0x0F) - 8) * i32::from(*qx.get_unchecked(base + j));
+                dot += (i32::from(b >> 4) - 8) * i32::from(*qx.get_unchecked(base + GROUP / 2 + j));
+            }
+            let t = *combined.get_unchecked(2 * full) * f32_from_i32(dot);
+            y += t;
+        }
+        y
+    }
+}
+
 /// The same integer math, scalar — the portable path and the reference the
 /// SIMD path is tested against (identical dots; the f32 fold order differs,
 /// so tests compare at ~1e-5 relative, not bitwise).

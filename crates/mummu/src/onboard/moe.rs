@@ -385,7 +385,13 @@ mod tests {
             for rows in [1, 4] {
                 let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
                 let whole = pool.run_dense(0, x.clone(), None).expect("whole");
-                assert_eq!(whole.into_data(), w.swiglu(x.clone()).into_data(), "keep-all is the whole layer");
+                assert_eq!(whole.clone().into_data(), w.swiglu(x.clone()).into_data(), "keep-all is the whole layer");
+                if rows == 1 {
+                    // Every unit kept through the grouped path: the whole
+                    // layer's numerics, bit for bit (decode).
+                    let all = pool.run_dense(0, x.clone(), Some((0.0, &[]))).expect("grouped all");
+                    assert_eq!(all.into_data(), whole.into_data(), "q4 {q4}: grouped with every unit vs keep-all");
+                }
                 for keep in [0.75, 0.5, 0.25] {
                     pool.set_keep_fraction(keep);
                     let _ = pool.take_dense_rows();
