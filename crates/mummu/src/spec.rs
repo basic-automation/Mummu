@@ -216,8 +216,15 @@ const MIN_SAMPLES: usize = 4;
 /// Weight of each new observation.
 const EMA: f64 = 0.1;
 
-/// The adaptive window: measured per-token acceptance `alpha` and a linear
-/// per-pass cost `c(rows) = c1 + per_row * (rows - 1)`; the window is the
+/// Window sizes a probe cycles through while speculation is off, so the
+/// cost of more than one pass shape is measured.
+const PROBE_WINDOWS: [usize; 3] = [1, 2, 4];
+
+/// The adaptive window: measured per-token acceptance `alpha` and the
+/// measured per-pass cost `c(rows)` of each pass shape seen (a verify pass
+/// is rarely linear in its rows: on a host the first extra row can cost
+/// most of a step and the rest little); shapes not yet measured are
+/// interpolated, or extrapolated along `c1 + per_row * (rows - 1)`. The window is the
 /// `T` maximising expected tokens per second,
 /// `(1 - alpha^(T+1)) / (1 - alpha) / c(T + 1)`, against plain decoding's
 /// `1 / c1` — and 0 (off) when no `T` gains [`MIN_GAIN`].
@@ -230,9 +237,13 @@ pub struct Window {
     rejected: f64,
     /// Seconds for a one-row pass.
     c1: Option<f64>,
-    /// Extra seconds per additional row.
+    /// Extra seconds per additional row (the linear fallback).
     per_row: Option<f64>,
+    /// Measured seconds of a pass over `rows` tokens, by `rows`.
+    rows_cost: [Option<f64>; MAX_WINDOW + 2],
     since_probe: usize,
+    /// Probes taken (cycles [`PROBE_WINDOWS`]).
+    probes: usize,
     /// Verify passes measured (probes included).
     samples: usize,
     /// Auto: speculating now (only after a measured gain; off again on the
@@ -254,18 +265,23 @@ impl Window {
             rejected: 1.0,
             c1: None,
             per_row: None,
+            rows_cost: [None; MAX_WINDOW + 2],
             since_probe: 0,
+            probes: 0,
             samples: 0,
             on: false,
             dirty: false,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
             let f: Vec<f64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if let [a, r, c1, pr] = f[..] {
+            if let [a, r, c1, pr, ref rest @ ..] = f[..] {
                 w.accepted = a;
                 w.rejected = r;
                 w.c1 = Some(c1);
                 w.per_row = Some(pr);
+                for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
+                    *slot = (c > 0.0).then_some(c);
+                }
                 // A cached verdict: decided at the first step, no re-learning.
                 w.samples = MIN_SAMPLES;
             }
@@ -279,12 +295,34 @@ impl Window {
         self.accepted / (self.accepted + self.rejected).max(1e-9)
     }
 
+    /// Seconds for a pass over `rows` tokens: measured, else interpolated
+    /// between the nearest measured shapes, else the linear fallback.
+    fn cost(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1?;
+        if rows <= 1 {
+            return Some(c1);
+        }
+        if let Some(c) = self.rows_cost.get(rows).copied().flatten() {
+            return Some(c);
+        }
+        let at = |r: usize| if r == 1 { Some(c1) } else { self.rows_cost.get(r).copied().flatten() };
+        let lo = (1..rows).rev().find_map(|r| Some((r, at(r)?)))?;
+        if let Some(hi) = (rows + 1..self.rows_cost.len()).find_map(|r| Some((r, at(r)?))) {
+            let f = (rows - lo.0) as f64 / (hi.0 - lo.0) as f64;
+            return Some(lo.1 + f * (hi.1 - lo.1));
+        }
+        // Past every measured shape: continue the average slope from c1 to
+        // the widest measured shape (at least what the narrower rows cost on
+        // average), or the linear fallback when only c1 is known.
+        let slope = if lo.0 > 1 { (lo.1 - c1) / (lo.0 - 1) as f64 } else { self.per_row?.max(0.0) };
+        Some(lo.1 + slope * (rows - lo.0) as f64)
+    }
+
     fn gain(&self, t: usize) -> Option<f64> {
-        let (c1, pr) = (self.c1?, self.per_row?);
+        let c1 = self.c1?;
         let a = self.alpha().min(0.999);
         let tokens = (1.0 - a.powi(i32::try_from(t).ok()? + 1)) / (1.0 - a);
-        let cost = c1 + pr.max(0.0) * t as f64;
-        Some(tokens / cost * c1)
+        Some(tokens / self.cost(t + 1)? * c1)
     }
 
     /// The best expected speed-up over plain decoding across windows, once
@@ -318,7 +356,8 @@ impl Window {
                     self.since_probe += 1;
                     if self.since_probe >= PROBE_EVERY {
                         self.since_probe = 0;
-                        1
+                        self.probes += 1;
+                        PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()]
                     } else {
                         0
                     }
@@ -360,6 +399,9 @@ impl Window {
             let pr = (secs - c1) / (rows - 1) as f64;
             self.per_row = Some(self.per_row.map_or(pr, |p| p + EMA * (pr - p)));
         }
+        if let Some(c) = self.rows_cost.get_mut(rows) {
+            *c = Some(c.map_or(secs, |c| c + EMA * (secs - c)));
+        }
         self.dirty = true;
     }
 
@@ -369,7 +411,8 @@ impl Window {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
-            crate::persist::write(k, &format!("{} {} {c1} {pr}", self.accepted, self.rejected));
+            let rows: Vec<String> = self.rows_cost[2..].iter().map(|c| c.unwrap_or(-1.0).to_string()).collect();
+            crate::persist::write(k, &format!("{} {} {c1} {pr} {}", self.accepted, self.rejected, rows.join(" ")));
         }
     }
 }
@@ -413,7 +456,7 @@ mod tests {
         }
         let ts: Vec<usize> = (0..PROBE_EVERY).map(|_| w.next(100)).collect();
         assert_eq!(ts.iter().filter(|&&t| t > 0).count(), 1, "off, one probe: {ts:?}");
-        assert!(ts.iter().all(|&t| t <= 1), "a probe is one draft: {ts:?}");
+        assert!(ts.iter().all(|&t| t <= 1), "the first probe is one draft: {ts:?}");
         // On, then one losing pass: off at once.
         let mut w = Window::new(Mode::Auto, None);
         for _ in 0..50 {
@@ -423,5 +466,16 @@ mod tests {
         assert!(w.next(100) > 0);
         w.observe_verify(5, 4, 0, 0.050);
         assert_eq!(w.next(100), 0, "the first measured loss turns it off");
+        // A step-shaped cost (the first extra row costs most of a step, the
+        // rest little): measured per shape, wide windows win where a line
+        // through the first extra row would say off.
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(2, 1, 1, 0.019);
+            w.observe_verify(5, 4, 4, 0.020);
+        }
+        assert!(w.score().is_some_and(|s| s > 2.0), "score {:?}", w.score());
+        assert!(w.next(100) >= 4, "wide window at a step-shaped cost: {}", w.next(100));
     }
 }
