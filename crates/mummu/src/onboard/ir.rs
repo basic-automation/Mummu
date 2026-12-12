@@ -431,7 +431,7 @@ pub struct Graph {
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
-    /// A drafting-only copy of the head (Q8 on the host), made on first
+    /// A drafting-only copy of the head (Q4 on the host), made on first
     /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
     /// has no such copy. Never used for an output token.
     pub draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,

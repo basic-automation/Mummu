@@ -753,8 +753,8 @@ impl Graph {
         }
     }
 
-    /// The head's weight `[hidden, vocab]` quantized to Q8 for drafting:
-    /// a quarter of the f32 bytes per drafted token, for a proposal the
+    /// The head's weight `[hidden, vocab]` quantized to Q4 (packed, VNNI GEMV) for drafting:
+    /// an eighth of the f32 bytes per drafted token, for a proposal the
     /// trunk verifies exactly anyway. Made once per graph, on the host
     /// only (`None` elsewhere, or for a tied or already-quantized head).
     pub fn draft_head(&self) -> Option<Tensor<2>> {
@@ -765,7 +765,7 @@ impl Graph {
                     _ => None,
                 })?;
                 (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
-                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, w))
+                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
             })
             .clone()
     }

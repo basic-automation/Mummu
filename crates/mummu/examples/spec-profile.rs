@@ -95,6 +95,7 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
         let n = h.dims()[0];
         let row = h.narrow(0, n - 1, 1);
         d.observe(history.len() - 1, row.clone());
+        mummu::prof::reset();
         for w in 1..=3usize {
             let mut ts = Vec::new();
             for _ in 0..reps {
@@ -104,6 +105,20 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
                 ts.push(t0.elapsed().as_secs_f64());
                 assert_eq!(out.len(), w);
                 d.observe(history.len() - 1, row.clone());
+            }
+            if w == 3 && mummu::prof::enabled() {
+                let mut lines: Vec<(f64, String)> = mummu::prof::folded()
+                    .lines()
+                    .filter_map(|l| {
+                        let (p, n) = l.rsplit_once(' ')?;
+                        Some((n.parse::<f64>().ok()? / 1e3, p.to_string()))
+                    })
+                    .collect();
+                lines.sort_by(|a, b| b.0.total_cmp(&a.0));
+                println!("propose scopes (all windows, total ms):");
+                for (ms, p) in lines.iter().take(10) {
+                    println!("  {ms:9.1}  {p}");
+                }
             }
             println!("MTP propose {w}: min {:.1} ms median {:.1} ms", ts.iter().copied().fold(f64::INFINITY, f64::min) * 1e3, median(ts) * 1e3);
         }

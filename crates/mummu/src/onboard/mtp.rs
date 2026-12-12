@@ -10,7 +10,7 @@
 //! last of which yields draft 1, then drafts on with the MTP block's own
 //! residual as the next `h`, on a snapshot that is thrown away afterwards.
 //!
-//! Draft logits come from a Q8 copy of the head ([`Graph::draft_head`]):
+//! Draft logits come from a Q4 copy of the head ([`Graph::draft_head`]):
 //! a proposal only has to be likely, since the trunk verifies it exactly.
 
 use burn::nn::Embedding;
@@ -58,7 +58,7 @@ impl<'a> MtpDrafter<'a> {
     }
 
     /// The draft logits `[1, vocab]` for the last row of `x`, advancing
-    /// `cache`: through the graph's Q8 drafting head when it has one
+    /// `cache`: through the graph's Q4 drafting head when it has one
     /// ([`Graph::draft_head`]), else its own head.
     fn draft_logits(graph: &Graph, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &burn::tensor::Device) -> Tensor<2> {
         let Some(wq) = graph.draft_head() else {
