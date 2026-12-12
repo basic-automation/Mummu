@@ -1,0 +1,137 @@
+//! Speculative-decoding cost profile: one plain decode step, a verify
+//! forward of 2..=5 rows, the rewind (truncate or snapshot + restore) and
+//! the drafter, all at the same position after a real prefill.
+//!
+//! `cargo run --release -p mummu --example spec-profile -- <gguf> [qwen2|qwen4]`
+//! (`MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
+
+use std::time::Instant;
+
+use mummu::models::CausalLm;
+use mummu::spec::SpecCache;
+
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    v[v.len() / 2]
+}
+
+fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, reps: usize) {
+    let mut cache = m.new_cache();
+    let logits = m.forward(prompt, 0, &mut cache, device);
+    let _ = logits.into_data();
+    let past = prompt.len();
+    let mut drafter = m.mtp_drafter();
+    if let Some(d) = drafter.as_mut()
+        && let Some(h) = m.last_hidden(&cache)
+    {
+        d.observe(0, h);
+    }
+    let trunc = cache.can_truncate();
+    println!("prompt {past} tokens; rewind by {}", if trunc { "truncate" } else { "snapshot" });
+    // Warm.
+    for _ in 0..2 {
+        let s = cache.snapshot();
+        let _ = m.forward(&[prompt[past - 1]], past, &mut cache, device).into_data();
+        cache = s;
+    }
+    let ids: Vec<u32> = (0..5).map(|i| prompt[(past - 1 + i * 7) % past]).collect();
+    // Interleaved (every k each rep) and summarised by the minimum: other
+    // processes on the machine only ever add time.
+    let mut ts = vec![Vec::new(); 6];
+    let mut snap_t = Vec::new();
+    let mut restore_t = Vec::new();
+    let mut scopes: Vec<std::collections::BTreeMap<String, f64>> = vec![Default::default(); 6];
+    for _ in 0..reps {
+        for k in 1..=5usize {
+            let t0 = Instant::now();
+            let s = cache.snapshot();
+            snap_t.push(t0.elapsed().as_secs_f64());
+            mummu::prof::reset();
+            let t0 = Instant::now();
+            let r = if k == 1 { m.forward(&ids[..1], past, &mut cache, device) } else { m.forward_rows(&ids[..k], past, &mut cache, device) };
+            let _ = r.into_data();
+            ts[k].push(t0.elapsed().as_secs_f64());
+            for l in mummu::prof::folded().lines() {
+                if let Some((p, n)) = l.rsplit_once(' ')
+                    && let Ok(us) = n.parse::<f64>()
+                {
+                    let p = p.rsplit_once(" (").map_or(p, |x| x.0);
+                    *scopes[k].entry(p.to_string()).or_default() += us / 1e3 / reps as f64;
+                }
+            }
+            let t0 = Instant::now();
+            if trunc {
+                cache.truncate_to(past);
+            } else {
+                cache = s;
+            }
+            restore_t.push(t0.elapsed().as_secs_f64());
+        }
+    }
+    let min = |v: &[f64]| v.iter().copied().fold(f64::INFINITY, f64::min);
+    let base = min(&ts[1]);
+    for k in 1..=5 {
+        let t = min(&ts[k]);
+        println!("forward {k} rows: min {:7.1} ms ({:.2} steps)  median {:7.1} ms", t * 1e3, t / base, median(ts[k].clone()) * 1e3);
+    }
+    if mummu::prof::enabled() {
+        let mut keys: Vec<&String> = scopes[2].keys().chain(scopes[1].keys()).collect();
+        keys.sort();
+        keys.dedup();
+        let mut rows: Vec<(f64, &String)> = keys.into_iter().map(|p| (scopes[2].get(p).copied().unwrap_or(0.0) - scopes[1].get(p).copied().unwrap_or(0.0), p)).collect();
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!("mean self ms per scope: 1 row | 2 rows | 5 rows  (sorted by 2-row growth)");
+        for (_, p) in rows.iter().take(14) {
+            let g = |k: usize| scopes[k].get(*p).copied().unwrap_or(0.0);
+            println!("  {:8.1} {:8.1} {:8.1}  {p}", g(1), g(2), g(5));
+        }
+    }
+    println!("snapshot: {:.3} ms  restore: {:.3} ms", min(&snap_t) * 1e3, min(&restore_t) * 1e3);
+    if let Some(d) = drafter.as_mut() {
+        // Each proposal feeds one new trunk row (as in decoding), then drafts.
+        let mut history = prompt.to_vec();
+        let _ = d.propose(&history, 1);
+        let h = m.last_hidden(&cache).expect("MTP model has hidden rows");
+        let n = h.dims()[0];
+        let row = h.narrow(0, n - 1, 1);
+        d.observe(history.len() - 1, row.clone());
+        for w in 1..=3usize {
+            let mut ts = Vec::new();
+            for _ in 0..reps {
+                history.push(prompt[history.len() % past]);
+                let t0 = Instant::now();
+                let out = d.propose(&history, w);
+                ts.push(t0.elapsed().as_secs_f64());
+                assert_eq!(out.len(), w);
+                d.observe(history.len() - 1, row.clone());
+            }
+            println!("MTP propose {w}: min {:.1} ms median {:.1} ms", ts.iter().copied().fold(f64::INFINITY, f64::min) * 1e3, median(ts) * 1e3);
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let path = std::path::PathBuf::from(&args[1]);
+    let kind = args.get(2).map_or("qwen2", String::as_str);
+    let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    if std::env::var_os("MUMMU_PROFILE").is_some() {
+        mummu::prof::set_enabled(true);
+    }
+    let device = mummu::backend::cpu_device();
+    match kind {
+        "qwen4" => {
+            let m = mummu::models::qwen4exp::load_from_gguf(&path, &device).expect("load");
+            let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
+            profile(&m, &prompt, &device, reps);
+        }
+        _ => {
+            let m = mummu::models::qwen2::load_from_gguf(&path, &device).expect("load");
+            let f = mummu::gguf::GgufFile::open(&path).expect("gguf");
+            let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer");
+            let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n";
+            let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
+            profile(&m, &prompt, &device, reps);
+        }
+    }
+}
