@@ -683,12 +683,40 @@ pub(crate) fn linear_weight(
     let &[out, inp] = shape else {
         return Err(format!("linear weight must be 2-D, got {shape:?}"));
     };
-    let w = device_tensor::<2>(values, [out, inp], device).swap_dims(0, 1);
-    Ok(if policy.eligible(&[inp, out]) {
-        crate::quant::quantize_weight(policy, w)
-    } else {
-        w
-    })
+    Ok(packed_or_float(&values, out, inp, policy, device))
+}
+
+/// A GGUF-layout `[out, in]` weight as burn's `[in, out]`: packed at
+/// `policy` when eligible — transposed and block-quantized on the host
+/// (the same quantizer as [`KeepQuantized`]; no f32 copy on the device) —
+/// else float.
+pub(crate) fn packed_or_float(
+    values: &[f32],
+    out: usize,
+    inp: usize,
+    policy: crate::quant::QuantPolicy,
+    device: &burn::tensor::Device,
+) -> burn::tensor::Tensor<2> {
+    use crate::quant::SchemeExt;
+    let precision = match policy {
+        crate::quant::QuantPolicy::Q8 => Some(crate::pack::Precision::Q8),
+        crate::quant::QuantPolicy::Q4 => Some(crate::pack::Precision::Q4),
+        _ => None,
+    };
+    match (precision, policy.scheme()) {
+        (Some(p), Some(scheme)) if policy.eligible(&[inp, out]) => {
+            let mut t = vec![0f32; values.len()];
+            for (o, row) in values.chunks_exact(inp).enumerate() {
+                for (i, v) in row.iter().enumerate() {
+                    t[i * out + o] = *v;
+                }
+            }
+            let (q, sc) = crate::pack::quantize_blocks(&t, out, p);
+            let data = crate::pack::quantized_tensor_data(&q, &sc, [inp, out], scheme);
+            burn::tensor::Tensor::from_data(data, (device, burn::tensor::DType::QFloat(scheme)))
+        }
+        _ => device_tensor::<2>(values.to_vec(), [out, inp], device).swap_dims(0, 1),
+    }
 }
 
 

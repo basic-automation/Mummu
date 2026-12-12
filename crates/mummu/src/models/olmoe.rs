@@ -1289,16 +1289,9 @@ fn assign_gguf_bank(
         .mlp
         .experts_mut()
         .ok_or("expert bank assigned to a fused layer")?;
-    let dtype = crate::backend::float_dtype(device);
     for expert in 0..e {
-        let member = values[expert * stride..(expert + 1) * stride].to_vec();
-        let w = Tensor::<2>::from_data(TensorData::new(member, [out, inp]), (device, dtype))
-            .swap_dims(0, 1); // [in, out]
-        let w = if policy.eligible(&[inp, out]) {
-            crate::quant::quantize_weight(policy, w)
-        } else {
-            w
-        };
+        let member = &values[expert * stride..(expert + 1) * stride];
+        let w = crate::import::packed_or_float(member, out, inp, policy, device); // [in, out]
         let slot = &mut experts[expert];
         match bank_field {
             "gate" => slot.gate = Param::from_tensor(w),
