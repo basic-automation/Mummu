@@ -48,7 +48,7 @@ pub use moe::{
     SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
+    F32RowsOps, Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_f32_rows, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{apply_rope, rope_tables, rotate_half};
 

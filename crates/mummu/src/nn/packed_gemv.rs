@@ -272,6 +272,36 @@ pub trait Q4GemmOps: Backend {
 }
 
 #[backend_extension(Flex)]
+/// A few rows against a float weight on the host: `x [m, K]` f32 (m small:
+/// a speculative verify pass) times `w [K, N]` f32, streaming the weight
+/// ONCE for all rows. The general host GEMM packs its right-hand side per
+/// call, which costs about two plain GEMVs at m = 2..5; this costs about
+/// one. Only the Flex impl exists (callers gate on `backend::is_flex`).
+pub trait F32RowsOps: Backend {
+    /// Y = X · w.
+    fn f32_rows(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self>;
+}
+
+/// Most rows [`try_f32_rows`] takes; past it the GEMM's packing pays off.
+pub const F32_ROWS_MAX: usize = 8;
+
+/// `x [m, K] · w [K, N]` through [`F32RowsOps`] when `w` is f32 on the
+/// host and `2 <= m <= F32_ROWS_MAX`; `None` otherwise (m = 1 keeps the
+/// backend's GEMV, prefill keeps its GEMM).
+#[must_use]
+pub fn try_f32_rows(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
+    let m = x.dims()[0];
+    if !(2..=F32_ROWS_MAX).contains(&m) || w.dtype() != DType::F32 || x.dtype() != DType::F32 {
+        return None;
+    }
+    if !crate::backend::is_flex(&x.device()) || !crate::backend::is_flex(&w.device()) {
+        return None;
+    }
+    let y = <burn::backend::Dispatch as F32RowsOps>::f32_rows(x.clone().into_dispatch(), w.clone().into_dispatch());
+    Some(Tensor::from_dispatch(y))
+}
+
+#[backend_extension(Flex)]
 /// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
 ///
 /// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
@@ -1202,6 +1232,122 @@ mod flex_impl {
         });
     }
 
+    #[cfg(test)]
+    mod tests {
+        /// Row-batched i8 loops equal the per-row GEMVs bit for bit, at
+        /// every m (including past one [`super::I8_ROWS`] block).
+        #[test]
+        fn batched_i8_rows_equal_per_row_gemv() {
+            let (k, n) = (256usize, 384usize);
+            let wq: Vec<i8> = (0..k * n).map(|i| ((i * 7919 % 255) as i32 - 127) as i8).collect();
+            let s_col: Vec<f32> = (0..k * n / 32).map(|i| 0.01 + (i % 13) as f32 * 1e-3).collect();
+            let s_kb: Vec<f32> = (0..k / super::super::KBLOCK * n).map(|i| 0.02 + (i % 11) as f32 * 1e-3).collect();
+            for m in [1usize, 2, 3, 5, 8, 11] {
+                let xs: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 97) as f32 - 48.0) * 0.013).collect();
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows(&xs, m, &wq, &s_col, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv(&xs[r * k..(r + 1) * k], &wq, &s_col, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "per-column scales, m = {m}");
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows_kblock(&xs, m, &wq, &s_kb, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv_kblock(&xs[r * k..(r + 1) * k], &wq, &s_kb, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "k-block scales, m = {m}");
+            }
+        }
+    }
+
+    /// Rows the batched i8 loops below carry per pass over the weights.
+    const I8_ROWS: usize = 8;
+
+    /// [`i8_gemv`] over `m` rows at once: each weight byte is read once per
+    /// [`I8_ROWS`] rows instead of once per row (a speculative verify pass,
+    /// a short prefill chunk). Per element the arithmetic is the same
+    /// expression in the same k order, so every row is bit-identical to
+    /// its own [`i8_gemv`].
+    fn i8_gemm_rows(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let blocks = n / 32;
+        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4);
+        let nchunks = blocks.div_ceil(chunk_blocks);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let b0 = t * chunk_blocks;
+                    let nb = chunk_blocks.min(blocks - b0);
+                    let w = nb * 32;
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + w];
+                        let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
+                        for b in 0..nb {
+                            let src = &row[b * 32..b * 32 + 32];
+                            for r in 0..mr {
+                                let xs_s = xs[(r0 + r) * k_len + k] * srow[b];
+                                let dst = &mut acc[r * w + b * 32..r * w + b * 32 + 32];
+                                for j in 0..32 {
+                                    let prod = xs_s * f32::from(src[j]);
+                                    dst[j] += prod;
+                                }
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * chunk_blocks * 32;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
+    /// [`i8_gemv_kblock`] over `m` rows at once (see [`i8_gemm_rows`]).
+    fn i8_gemm_rows_kblock(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let cols = n.div_ceil(rayon::current_num_threads().max(1)).max(128);
+        let nchunks = n.div_ceil(cols);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let c0 = t * cols;
+                    let w = cols.min(n - c0);
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + c0..k * n + c0 + w];
+                        let srow = &scales[(k / super::KBLOCK) * n + c0..(k / super::KBLOCK) * n + c0 + w];
+                        for r in 0..mr {
+                            let xk = xs[(r0 + r) * k_len + k];
+                            let dst = &mut acc[r * w..(r + 1) * w];
+                            for j in 0..w {
+                                let prod = xk * (srow[j] * f32::from(row[j]));
+                                dst[j] += prod;
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * cols;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
     /// The activation row(s) as a host slice, borrowing when contiguous.
     fn host_rows(x: &FloatTensor<Flex>) -> Vec<f32> {
         x.as_slice::<f32>().map_or_else(
@@ -1378,6 +1524,86 @@ mod flex_impl {
         }
     }
 
+    impl super::F32RowsOps for Flex {
+        fn f32_rows(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+            use rayon::prelude::*;
+            let [k_len, n] = w.shape().dims::<2>();
+            let m = x.shape().dims::<2>()[0];
+            let xs = host_rows(&x);
+            assert_eq!(xs.len(), m * k_len, "activation batch shape");
+            let layout = w.layout();
+            let (sk, sn) = (layout.strides()[0], layout.strides()[1]);
+            let off = layout.start_offset();
+            let ws: &[f32] = w.storage::<f32>();
+            let mut out = vec![0f32; m * n];
+            if sn == 1 && sk >= 0 {
+                // Row-major [K, N]: each thread owns a column panel and
+                // walks K once, adding x[r, k] · w[k, panel] into m rows.
+                let sk = sk.unsigned_abs();
+                let cols = n.div_ceil(rayon::current_num_threads().max(1)).next_multiple_of(16).max(64);
+                let parts: Vec<(usize, Vec<f32>)> = (0..n.div_ceil(cols))
+                    .into_par_iter()
+                    .map(|t| {
+                        let c0 = t * cols;
+                        let cw = cols.min(n - c0);
+                        let mut acc = vec![0f32; m * cw];
+                        for k in 0..k_len {
+                            let row = &ws[off + k * sk + c0..off + k * sk + c0 + cw];
+                            for r in 0..m {
+                                let a = xs[r * k_len + k];
+                                for (o, &v) in acc[r * cw..(r + 1) * cw].iter_mut().zip(row) {
+                                    *o += a * v;
+                                }
+                            }
+                        }
+                        (c0, acc)
+                    })
+                    .collect();
+                for (c0, acc) in parts {
+                    let cw = acc.len() / m;
+                    for r in 0..m {
+                        out[r * n + c0..r * n + c0 + cw].copy_from_slice(&acc[r * cw..(r + 1) * cw]);
+                    }
+                }
+            } else if sk == 1 && sn >= 0 {
+                // A transposed view ([N, K] row-major): column c is a
+                // contiguous K-run; one dot product per (row, column).
+                let sn = sn.unsigned_abs();
+                let cols: Vec<Vec<f32>> = (0..n)
+                    .into_par_iter()
+                    .with_min_len(16)
+                    .map(|c| {
+                        let wc = &ws[off + c * sn..off + c * sn + k_len];
+                        (0..m)
+                            .map(|r| {
+                                let xr = &xs[r * k_len..(r + 1) * k_len];
+                                let mut lanes = [0f32; 16];
+                                let (xc, wcc) = (xr.chunks_exact(16), wc.chunks_exact(16));
+                                let (xt, wt) = (xc.remainder(), wcc.remainder());
+                                for (xa, wa) in xc.zip(wcc) {
+                                    for i in 0..16 {
+                                        lanes[i] += xa[i] * wa[i];
+                                    }
+                                }
+                                let tail: f32 = xt.iter().zip(wt).map(|(a, b)| a * b).sum();
+                                lanes.iter().sum::<f32>() + tail
+                            })
+                            .collect()
+                    })
+                    .collect();
+                for (c, ys) in cols.into_iter().enumerate() {
+                    for (r, y) in ys.into_iter().enumerate() {
+                        out[r * n + c] = y;
+                    }
+                }
+            } else {
+                let wc = w.to_contiguous();
+                return Self::f32_rows(x, wc);
+            }
+            FlexTensor::from_data(TensorData::new(out, [m, n]))
+        }
+    }
+
     impl Q4GemmOps for Flex {
         fn q4s_gemm(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self> {
             let shape = w.shape();
@@ -1407,29 +1633,23 @@ mod flex_impl {
                 );
                 return FlexTensor::from_data(TensorData::new(out, [m, n]));
             }
-            // Non-Q4S (or twin disabled): the i8 loop per row. Correct, and
-            // still one op instead of m dispatches.
+            // Non-Q4S (or twin disabled): the i8 loops, one op for all rows.
             let kblock = matches!(
                 w.dtype(),
                 burn::tensor::DType::QFloat(scheme) if super::is_kblock(&scheme)
             );
+            // The weight streams once per I8_ROWS rows, not once per row.
             let mut out = vec![0f32; m * n];
-            for r in 0..m {
-                let (xr, orow) = (
-                    &xs[r * k_len..(r + 1) * k_len],
-                    &mut out[r * n..(r + 1) * n],
-                );
-                if kblock {
-                    i8_gemv_kblock(xr, wq, scales, k_len, n, orow);
-                } else {
-                    i8_gemv(xr, wq, scales, k_len, n, orow);
-                }
+            if kblock {
+                i8_gemm_rows_kblock(&xs, m, wq, scales, k_len, n, &mut out);
+            } else {
+                i8_gemm_rows(&xs, m, wq, scales, k_len, n, &mut out);
             }
             crate::flex::insitu::record(
                 k_len,
                 n,
                 m,
-                (k_len * n + scales.len() * 4) * m,
+                (k_len * n + scales.len() * 4) * m.div_ceil(I8_ROWS),
                 started.elapsed(),
             );
             FlexTensor::from_data(TensorData::new(out, [m, n]))
@@ -1548,6 +1768,26 @@ mod fusion_impl {
 
 #[cfg(test)]
 mod tests {
+    /// The few-rows f32 path equals the host matmul (to rounding), for a
+    /// row-major weight and for a transposed view of one.
+    #[test]
+    fn f32_rows_match_matmul_for_both_layouts() {
+        use burn::tensor::{Distribution, Tensor};
+        let device = crate::backend::cpu_device();
+        let w = Tensor::<2>::random([96, 200], Distribution::Default, &device);
+        let wt = Tensor::<2>::random([200, 96], Distribution::Default, &device).transpose();
+        for m in 2..=super::F32_ROWS_MAX {
+            let x = Tensor::<2>::random([m, 96], Distribution::Default, &device);
+            for w in [&w, &wt] {
+                let got = super::try_f32_rows(&x, w).expect("f32 rows on the host");
+                let want = x.clone().matmul(w.clone());
+                let d: f32 = (got - want).abs().max().into_scalar();
+                assert!(d < 1e-4, "m = {m}: max |diff| {d}");
+            }
+        }
+        assert!(super::try_f32_rows(&Tensor::<2>::zeros([1, 96], &device), &w).is_none(), "m = 1 keeps the GEMV");
+    }
+
     use super::*;
     use burn::tensor::{Distribution, Tensor, TensorData};
     use mummu_num::f32_from_u64;
