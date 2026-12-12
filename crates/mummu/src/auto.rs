@@ -617,6 +617,17 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    // A routed MoE's own pool (OLMoE, …): the same knobs with its top-k.
+    let routed = graph.nodes.iter().find_map(|n| match &n.block {
+        crate::onboard::ir::Block::Moe { top_k, pool: Some((p, _)), .. } => Some((Arc::clone(p), *top_k)),
+        _ => None,
+    });
+    if let Some((pool, k)) = routed {
+        let id = format!("graph-{id}");
+        let knobs = pooled_moe_knobs(&pool, k, device, &id);
+        let mut m = LmKnobs { model: &*graph, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
+        return tune_knobs(&mut m);
+    }
     let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
     if pool.num_layers() > 0 && (0..pool.num_layers()).all(|l| pool.has_whole(l)) {
         crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);

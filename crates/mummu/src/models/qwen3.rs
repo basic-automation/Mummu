@@ -532,7 +532,7 @@ impl LoadedQwen3 {
         self.graph = std::sync::OnceLock::new();
         let q = |l: &mut Linear| {
             let w = l.weight.val();
-            if policy.eligible(&w.dims()) {
+            if policy.eligible(&w.dims()) && !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
                 l.weight = burn::module::Param::from_tensor(crate::quant::quantize_weight(policy, w));
             }
         };

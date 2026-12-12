@@ -1146,30 +1146,105 @@ mod flex_impl {
     /// k-inner loop is written so LLVM vectorizes the i8-widen + FMA.
     fn i8_gemv(xs: &[f32], wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
         use rayon::prelude::*;
+        // Columns per register tile: two blocks, one 64-byte line of i8.
+        const TILE: usize = 64;
         let blocks = n / 32;
-        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4);
+        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4).next_multiple_of(2);
         out.par_chunks_mut(chunk_blocks * 32)
             .enumerate()
             .for_each(|(t, chunk)| {
-                let b0 = t * chunk_blocks;
-                let nb = chunk.len() / 32;
+                let c0 = t * chunk_blocks * 32;
+                // Each tile accumulates in registers over every k (the
+                // weight column tile streams once, the output is written
+                // once). Per element the arithmetic is unchanged — the
+                // product `x[k]·scale` times the value, added in k order —
+                // so the result is bit-identical to the plain loop and to
+                // the dequantize-then-matmul reference's per-k rounding.
+                for (ti, tile) in chunk.chunks_mut(TILE).enumerate() {
+                    let w = tile.len();
+                    let col = c0 + ti * TILE;
+                    let mut acc = [0f32; TILE];
+                    for k in 0..k_len {
+                        let xk = xs[k];
+                        let row = &wq[k * n + col..k * n + col + w];
+                        let srow = &scales[k * blocks + col / 32..];
+                        for (b, (src, dst)) in row.chunks_exact(32).zip(acc.chunks_exact_mut(32)).enumerate() {
+                            let xs_s = xk * srow[b];
+                            for j in 0..32 {
+                                dst[j] += xs_s * f32::from(src[j]);
+                            }
+                        }
+                    }
+                    tile.copy_from_slice(&acc[..w]);
+                }
+            });
+    }
+
+    /// [`i8_gemv`] for `m` rows at once: each thread owns a column range,
+    /// and per (row tile × column tile) the accumulators stay in registers
+    /// while k runs, so the weight streams once per row tile instead of once
+    /// per row (block-32 Q8 prefill: 250-430 ms per row-by-row projection at
+    /// m = 97 on [1536, 8960], `examples/q8-cpu-probe.rs`). Per element the
+    /// arithmetic and its k order are [`i8_gemv`]'s: bit-identical rows.
+    fn i8_gemm(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        const TILE: usize = 64;
+        const ROWS: usize = 4;
+        let blocks = n / 32;
+        let tiles = n.div_ceil(TILE);
+        // One task per column tile; each writes its own columns of `out`.
+        let out_ptr = out.as_mut_ptr() as usize;
+        (0..tiles).into_par_iter().for_each(|t| {
+            let col = t * TILE;
+            let w = TILE.min(n - col);
+            for r0 in (0..m).step_by(ROWS) {
+                let rows = ROWS.min(m - r0);
+                let mut acc = [[0f32; TILE]; ROWS];
+                let mut xr = [0f32; ROWS];
                 for k in 0..k_len {
-                    let xk = xs[k];
-                    let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + nb * 32];
-                    let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
-                    for b in 0..nb {
-                        let xs_s = xk * srow[b];
-                        let src = &row[b * 32..b * 32 + 32];
-                        let dst = &mut chunk[b * 32..b * 32 + 32];
-                        for j in 0..32 {
-                            // Two roundings on purpose: matches the
-                            // dequantize-then-matmul reference bit for bit.
-                            let prod = xs_s * f32::from(src[j]);
-                            dst[j] += prod;
+                    let base = k * n + col;
+                    let sb = k * blocks + col / 32;
+                    for (r, v) in xr.iter_mut().enumerate().take(rows) {
+                        *v = xs[(r0 + r) * k_len + k];
+                    }
+                    if w == TILE {
+                        // Full tile: fixed sizes, so the loops vectorize.
+                        let src: &[i8; TILE] = wq[base..base + TILE].try_into().expect("tile");
+                        let mut wf = [0f32; TILE];
+                        for j in 0..TILE {
+                            wf[j] = f32::from(src[j]);
+                        }
+                        let (s0, s1) = (scales[sb], scales[sb + 1]);
+                        for r in 0..ROWS {
+                            let (a0, a1) = (xr[r] * s0, xr[r] * s1);
+                            let (lo, hi) = acc[r].split_at_mut(32);
+                            for j in 0..32 {
+                                lo[j] += a0 * wf[j];
+                                hi[j] += a1 * wf[32 + j];
+                            }
+                        }
+                    } else {
+                        for b in 0..w / 32 {
+                            let s0 = scales[sb + b];
+                            for r in 0..rows {
+                                let a0 = xr[r] * s0;
+                                for j in 0..32 {
+                                    acc[r][b * 32 + j] += a0 * f32::from(wq[base + b * 32 + j]);
+                                }
+                            }
                         }
                     }
                 }
-            });
+                for r in 0..rows {
+                    // SAFETY: tasks write disjoint column ranges of `out`,
+                    // which outlives the parallel loop.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((out_ptr as *mut f32).add((r0 + r) * n + col), w)
+                    };
+                    dst.copy_from_slice(&acc[r][..w]);
+                }
+            }
+        });
     }
 
     /// The i8-slab GEMV for the K-axis ternary layout (`super::is_kblock`):
@@ -1414,6 +1489,11 @@ mod flex_impl {
                 burn::tensor::DType::QFloat(scheme) if super::is_kblock(&scheme)
             );
             let mut out = vec![0f32; m * n];
+            if !kblock {
+                i8_gemm(&xs, m, wq, scales, k_len, n, &mut out);
+                crate::flex::insitu::record(k_len, n, m, k_len * n + scales.len() * 4, started.elapsed());
+                return FlexTensor::from_data(TensorData::new(out, [m, n]));
+            }
             for r in 0..m {
                 let (xr, orow) = (
                     &xs[r * k_len..(r + 1) * k_len],

@@ -40,20 +40,21 @@ pub struct Onboarded {
 /// Options of [`onboard_gguf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Re-quantize the linear weights at load (Q4 = the packed GEMV/GEMM
-    /// path); `Off` keeps the loader's f32.
+    /// Re-quantize float linear weights after load; `Off` (the default)
+    /// keeps what the loader produced — a quantized GGUF's linears already
+    /// packed ([`crate::import::load_policy`]), a float one's float.
     pub quant: crate::quant::QuantPolicy,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { quant: crate::quant::QuantPolicy::Q4 }
+        Self { quant: crate::quant::QuantPolicy::Off }
     }
 }
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3, lfm2.
+/// qwen2, qwen3, lfm2, olmoe.
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -74,6 +75,13 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
         Some("lfm2") => {
             let m = crate::models::lfm2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::lfm2(&m)
+        }
+        Some("olmoe") => {
+            // Per-expert experts at the load policy (a quantized source keeps
+            // them packed), so the routed MoE reads the packed blocks.
+            let policy = crate::import::load_policy(&f);
+            let m = crate::models::olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?.pooled();
+            ingest::olmoe(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };
