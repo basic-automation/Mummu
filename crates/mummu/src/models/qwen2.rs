@@ -443,6 +443,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
         .with_key_remapping(r"(post_attention_layernorm)\.weight$", "$1.gamma")
         .with_key_remapping(r"^norm\.weight$", "norm.gamma");
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device);
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen2 {
         model,

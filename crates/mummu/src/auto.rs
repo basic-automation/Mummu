@@ -698,9 +698,13 @@ pub fn tune_graph(
         crate::onboard::ir::Block::Moe { top_k, pool: Some((p, _)), .. } => Some((Arc::clone(p), *top_k)),
         _ => None,
     });
+    // The native k-quant sites' precision (native / f32 / Q8), first: the
+    // pool knobs then race on the weights that will actually run.
+    let precision = || crate::nn::kquant::precision_knob(id).into_iter().map(|(k, f)| (k, f as Box<dyn Fn(usize)>));
     if let Some((pool, k)) = routed {
-        let id = format!("graph-{id}");
-        let knobs = pooled_moe_knobs(&pool, k, device, &id);
+        let gid = format!("graph-{id}");
+        let knobs = precision().chain(pooled_moe_knobs(&pool, k, device, &gid)).collect();
+        let id = gid;
         let mut m = LmKnobs { model: &*graph, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
         return tune_knobs(&mut m);
     }
@@ -708,8 +712,18 @@ pub fn tune_graph(
     if pool.num_layers() > 0 && (0..pool.num_layers()).all(|l| pool.has_whole(l)) {
         crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
     }
-    let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
-    tune_ffn_router(&*graph, pool, format!("graph-{id}"), prompt, device)
+    let Some(pool) = crate::onboard::moe::pool(graph) else {
+        let knobs: Vec<_> = precision().collect();
+        if knobs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut m = LmKnobs { model: &*graph, id: format!("graph-{id}"), sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
+        return tune_knobs(&mut m);
+    };
+    let gid = format!("graph-{id}");
+    let knobs = precision().chain(pool_knobs(&pool, None, device, &gid)).collect();
+    let mut m = LmKnobs { model: &*graph, id: gid, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
+    tune_knobs(&mut m)
 }
 
 /// Router-lookahead prefetch over `pool` (lossless; on only when faster):

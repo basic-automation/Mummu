@@ -455,6 +455,81 @@ pub fn load_policy(f: &GgufFile) -> crate::quant::QuantPolicy {
     }
 }
 
+/// Hand every `Linear` weight of `model` whose GGUF source is a native
+/// k-quant ([`crate::nn::kquant::Kind`]) to the native kernels: the file's
+/// own blocks, registered under the param's id in group `group` (the
+/// weights id the precision knob is tuned under). `map` is the loader's
+/// GGUF→HF name map; module paths match HF names without the `model.`
+/// prefix, then through `rename` (the loader's own key remaps). A no-op off the host or inside [`with_float_load`].
+pub fn nativize<M: Module>(
+    model: M,
+    f: &GgufFile,
+    map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>,
+    rename: &dyn Fn(String) -> String,
+    group: &str,
+    device: &burn::tensor::Device,
+) -> M {
+    use crate::nn::kquant;
+    if FLOAT_LOAD.with(std::cell::Cell::get) || !kquant::supported(device) {
+        return model;
+    }
+    let table: std::collections::HashMap<String, &GgufTensorInfo> = f
+        .tensors
+        .iter()
+        .filter(|t| t.dims.len() == 2 && kquant::Kind::of(t.dtype).is_some())
+        .filter_map(|t| {
+            let hf = match map(t)? {
+                GgufMap::Rename(n) | GgufMap::Reshape(n, _) => n,
+                _ => return None,
+            };
+            Some((rename(hf.strip_prefix("model.").unwrap_or(&hf).to_string()), t))
+        })
+        .collect();
+    struct Nat<'a> {
+        path: Vec<String>,
+        linear: Vec<bool>,
+        table: std::collections::HashMap<String, &'a GgufTensorInfo>,
+        f: &'a GgufFile,
+        group: &'a str,
+        device: &'a burn::tensor::Device,
+    }
+    impl burn::module::ModuleMapper for Nat<'_> {
+        fn enter_module(&mut self, name: &str, container_type: &str) {
+            self.path.push(name.to_string());
+            self.linear.push(container_type == "Struct:Linear");
+        }
+        fn exit_module(&mut self, _: &str, _: &str) {
+            self.path.pop();
+            self.linear.pop();
+        }
+        fn map_float<const D: usize>(&mut self, param: burn::module::Param<burn::tensor::Tensor<D>>) -> burn::module::Param<burn::tensor::Tensor<D>> {
+            // `enter_module` names a field with its CONTAINER's type, so a
+            // Linear's `weight` arrives as ("weight", "Struct:Linear").
+            let under_linear = self.linear.last().copied().unwrap_or(false);
+            if D != 2 || !under_linear || self.path.last().map(String::as_str) != Some("weight") {
+                return param;
+            }
+            let key = self.path.join(".");
+            let Some(t) = self.table.get(&key) else { return param };
+            let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
+            let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
+            let Ok(bytes) = self.f.read_tensor_raw(&t.name) else { return param };
+            let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
+            if param.val().dims().as_slice() != [inp, out] {
+                return param;
+            }
+            let (id, tensor, mapper) = param.consume();
+            let shape = tensor.shape();
+            drop(tensor);
+            let _ = crate::nn::kquant::register(id, w, self.device, self.group);
+            let ph = burn::tensor::Tensor::<D>::zeros([1; D], (self.device, crate::backend::float_dtype(self.device))).expand(shape);
+            burn::module::Param::from_mapped_value(id, ph, mapper)
+        }
+    }
+    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), table, f, group, device };
+    model.map(&mut nat)
+}
+
 thread_local! {
     static FLOAT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -473,16 +548,38 @@ pub fn with_float_load<T>(f: impl FnOnce() -> T) -> T {
 /// format of [`load_policy`] as the store materializes them (one tensor's
 /// f32 at a time). Chained after the layout and dtype adapters, so it sees
 /// burn's `[in, out]` weight.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct KeepQuantized {
     policy: crate::quant::QuantPolicy,
+    /// HF names (no `model.` prefix) [`nativize`] will take over: loaded as
+    /// zero blocks without reading the source (replaced right after load).
+    native: std::sync::Arc<std::collections::HashSet<String>>,
 }
 
 impl KeepQuantized {
     /// The adapter for a GGUF source ([`load_policy`]).
     #[must_use]
     pub fn for_source(f: &GgufFile) -> Self {
-        Self { policy: load_policy(f) }
+        Self { policy: load_policy(f), native: std::sync::Arc::default() }
+    }
+
+    /// [`Self::for_source`], skipping the tensors [`nativize`] will hold.
+    #[must_use]
+    pub fn with_native(f: &GgufFile, map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>, device: &burn::tensor::Device) -> Self {
+        let mut k = Self::for_source(f);
+        if !FLOAT_LOAD.with(std::cell::Cell::get) && crate::nn::kquant::supported(device) {
+            k.native = std::sync::Arc::new(
+                f.tensors
+                    .iter()
+                    .filter(|t| t.dims.len() == 2 && crate::nn::kquant::Kind::of(t.dtype).is_some())
+                    .filter_map(|t| match map(t)? {
+                        GgufMap::Rename(n) | GgufMap::Reshape(n, _) => Some(n.strip_prefix("model.").unwrap_or(&n).to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        k
     }
 }
 
@@ -508,6 +605,7 @@ impl ModuleAdapter for KeepQuantized {
         }
         let Some(scheme) = self.policy.scheme() else { return tensor };
         let name = tensor.name.clone();
+        let native = self.native.contains(name.strip_prefix("model.").unwrap_or(&name));
         let shape = tensor.shape.clone();
         let cols = dims[1];
         burn::store::bridge::map_data(
@@ -516,6 +614,10 @@ impl ModuleAdapter for KeepQuantized {
             burn::tensor::DType::QFloat(scheme),
             shape.clone(),
             move |d| {
+                if native {
+                    let n = shape.iter().product::<usize>();
+                    return crate::pack::quantized_tensor_data(&vec![0i8; n], &vec![0f32; n / 32], shape.clone(), scheme);
+                }
                 let v = d.convert::<f32>().try_into_vec::<f32>().expect("float weight reads as f32");
                 let (q, s) = crate::pack::quantize_blocks(&v, cols, precision);
                 crate::pack::quantized_tensor_data(&q, &s, shape.clone(), scheme)
@@ -524,7 +626,7 @@ impl ModuleAdapter for KeepQuantized {
     }
 
     fn clone_box(&self) -> Box<dyn ModuleAdapter> {
-        Box::new(*self)
+        Box::new(self.clone())
     }
 }
 
@@ -578,7 +680,7 @@ pub fn gguf_store(
     let target_float = crate::backend::float_dtype(device);
     let adapter = PyTorchToBurnAdapter
         .chain(FloatCastAdapter::to(target_float))
-        .chain(KeepQuantized::for_source(f));
+        .chain(KeepQuantized::with_native(f, map, device));
 
     match sink.resolve(total_f32_bytes) {
         DequantSink::Memory => {

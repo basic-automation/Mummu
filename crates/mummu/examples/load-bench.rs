@@ -2,7 +2,7 @@
 //! and the kept-quantized vs f32-dequantized comparison.
 //!
 //! ```text
-//! load-bench run  <model.gguf> <out.bin> [packed|f32|q4]   # one load, timings, logits
+//! load-bench run  <model.gguf> <out.bin> [packed|f32|q4|q8|f32k]   # one load, timings, logits
 //! load-bench diff <a.bin> <b.bin>                       # argmax per step, max|Δ|
 //! ```
 //!
@@ -60,6 +60,17 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
         })?,
         _ => load()?,
     };
+    // `q8`/`f32k`: the native load switched by its precision knob (block-32
+    // Q8 re-pack / f32 dequantized from the same blocks).
+    let setting = match mode {
+        "q8" => Some(2),
+        "f32k" => Some(1),
+        _ => None,
+    };
+    if let Some(s) = setting {
+        let (_, set) = mummu::nn::kquant::precision_knob(&mummu::auto::file_id(path.as_ref())).ok_or("no native sites")?;
+        set(s);
+    }
     let load_s = t0.elapsed().as_secs_f64();
     let rss_load = vm_hwm_mib();
     let tok = ob.tokenizer.ok_or("no tokenizer")?;
@@ -70,7 +81,7 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
     // Warm once (kernel caches, thread pools), then time.
     {
         let mut c = g.new_cache();
-        let _ = host(g.forward(&prompt[..8.min(prompt.len())], 0, &mut c, &device));
+        let _ = host(g.forward(&prompt, 0, &mut c, &device));
     }
     let mut cache = g.new_cache();
     let t = Instant::now();
