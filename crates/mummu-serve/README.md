@@ -63,11 +63,6 @@ Every option is optional; `temperature: 0` is exact greedy. Roles are
 | `MUMMU_BACKEND`    | unset (auto)   | `cuda` \| `wgpu` \| `cpu`; auto = wgpu probe |
 | `MUMMU_FORCE_CPU`  | unset          | `1` forces the CPU backend (wins over all)  |
 | `MUMMU_QUANT`      | unset (off)    | starting quant policy `q8` \| `q4` for the fit planner (qwen35 + OLMoE GGUFs); the planner escalates from here to fit |
-| `MUMMU_PACK`       | unset (on)     | `off` skips the one-time `.mummu` pack import and serves GGUFs through the streaming re-quantizing loader |
-| `MUMMU_PACK_PRECISIONS` | unset (`q4,q8,f16,f32`) | stored levels for the pack import |
-| `MUMMU_TIERS`      | unset (on)     | MoE packs and partitioned dense packs: `off` keeps every expert / FFN cluster on the main backend at the planned level; `cpu` tiers onto the CPU only |
-| `MUMMU_FFN_SKIP_TOLERANCE` | unset (exact) | dense packs: allow per-token FFN cluster skipping up to this measured max \|Δ log-prob\| (needs the pack's skip table from `pack-calibrate`) |
-| `MUMMU_FFN_SKIP_TAU` | unset (exact) | dense packs: force a skip threshold directly (logged as unmeasured when the table lacks it) |
 
 Auto policy is mummu's runtime probe: GPU (wgpu — Vulkan/DX12/Metal, no CUDA
 toolchain) when a hardware adapter is present, else CPU (burn-flex). The
@@ -98,9 +93,10 @@ slab on the main backend at the planned level, the rest on the other
 devices at theirs (`tiers: N FFN clusters on cpu @ Q8 …`). Every cluster
 always runs, so this is the same model. **Skipping** clusters per token
 (gate-energy router, training-free) is a separate, opt-in, *measured*
-trade: `pack-calibrate` writes a skip table (tau → max |Δ log-prob|,
-argmax agreement, clusters kept) into the manifest, and the server picks a
-tau only under `MUMMU_FFN_SKIP_TOLERANCE`.
+trade that `mummu::auto` makes: the pool's keep-fraction is a knob judged
+on the model's own sample by the standard text judge and kept only when it
+is measurably faster (`pack-calibrate` still writes its skip table for
+analysis). Packing, expert tiers and the disk cache are likewise automatic.
 
 **Tiered experts (P9 stage 3b).** For an MoE pack the experts are not all
 loaded onto one backend at one level: `mummu::tier::plan_tiers` places each

@@ -582,6 +582,22 @@ pub fn tune_ffn_router<M: crate::models::CausalLm>(
     tune_knobs(&mut m)
 }
 
+/// The setting auto chose (and cached on this machine) for knob `knob` of
+/// the weights tuned under `id` (`None`: not tuned here yet).
+#[must_use]
+pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
+    let key = format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint());
+    let c: KnobCache = serde_json::from_str(&crate::persist::read(&key)?).ok()?;
+    c.picks.iter().find(|(n, _)| n == knob).map(|(_, s)| *s)
+}
+
+/// Has [`tune_knobs`] cached a choice for the weights tuned under `id` on
+/// this machine?
+#[must_use]
+pub fn knobs_cached(id: &str) -> bool {
+    crate::persist::read(&format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
+}
+
 /// Units per layer a converted dense FFN is clustered into before its
 /// keep-fraction is tuned (whole quant blocks; keep-all is unchanged).
 pub const GRAPH_CLUSTERS: usize = 32;

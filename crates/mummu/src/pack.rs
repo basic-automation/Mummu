@@ -98,8 +98,7 @@ impl Precision {
         }
     }
 
-    /// Parse `q2,q4,q8,f16,f32` lists (the `MUMMU_PACK_PRECISIONS`
-    /// convention).
+    /// Parse `q2,q4,q8,f16,f32` lists (tool arguments).
     ///
     /// # Errors
     ///

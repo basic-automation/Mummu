@@ -59,8 +59,9 @@ install, no firewall rule as long as the bind stays on loopback.
 | `MUMMU_FORCE_CPU`       | unset              | `1` pins the CPU backend (wins over all)                 |
 
 Everything else in [mummu-serve's README](../mummu-serve/README.md#configuration)
-— `MUMMU_QUANT`, `MUMMU_PACK`, `MUMMU_TIERS`, the FFN
-skip knobs — applies unchanged; the app reads none of them itself.
+— `MUMMU_QUANT` and the rest — applies unchanged; the app reads none of
+them itself. Expert placement, packing, caches and FFN skipping are
+decided by `mummu::auto`, not by variables.
 
 `MUMMU_ADDR` / `MUMMU_OLLAMA_ADDR` are honored as fallbacks so a host that
 already exports the headless server's variables keeps working, but the

@@ -32,7 +32,7 @@ impl InitModel {
                 let key = format!("{id}-{fp}");
                 ["calib", "threads", "knobs-v5"].iter().all(|k| crate::persist::read(&format!("{k}-{key}")).is_some())
             }
-            Self::Lm(_) => crate::persist::read(&format!("knobs-v7-graph-{id}-{fp}")).is_some(),
+            Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")),
         }
     }
 

@@ -220,6 +220,17 @@ impl Placement {
     }
 }
 
+/// Tier a dense FFN's clusters across devices one by one (rather than
+/// placing whole layers)? Only when the FFN is **selective** — its pool runs
+/// a tuned keep-fraction below 1 (or is routed): a dense layer touches every
+/// cluster each token, so splitting it adds a device crossing and saves
+/// nothing (measured 24.7 s/token clustered against 4.8 whole-layer on the
+/// 27B). The serve-side placement asks this instead of a flag.
+#[must_use]
+pub const fn cluster_tiers(selective: bool) -> bool {
+    selective
+}
+
 /// The two-tier staged plan every pool can use: `fast` (a device copies go
 /// to, within `budget_bytes`) over the units' homes.
 #[must_use]
