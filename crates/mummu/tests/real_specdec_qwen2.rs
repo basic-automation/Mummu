@@ -20,46 +20,54 @@ fn real_qwen2_speculative_decode_is_exact_and_reports_speedup() {
     let m = mummu::models::qwen2::load_from_gguf(&path, &device).expect("load");
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer");
-    // Text the answer repeats (a quote to restate): what prompt lookup drafts from.
-    let text = "<|im_start|>user\nRepeat this list exactly, then say done:\n\
-        apples, bananas, cherries, dates, elderberries, figs, grapes, honeydew, \
-        kiwis, lemons, mangoes, nectarines, oranges, papayas<|im_end|>\n<|im_start|>assistant\n";
-    let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
+    // A prompt whose answer repeats its input (what prompt lookup drafts
+    // from) and plain prose (where it mostly cannot).
+    let prompts = [
+        ("repetitive", "<|im_start|>user\nRepeat this list exactly, then say done:\n\
+            apples, bananas, cherries, dates, elderberries, figs, grapes, honeydew, \
+            kiwis, lemons, mangoes, nectarines, oranges, papayas<|im_end|>\n<|im_start|>assistant\n"),
+        ("prose", "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n"),
+    ];
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let max = 48;
-    let run = |mode: Mode| {
-        let t = std::time::Instant::now();
-        let g = rt
-            .block_on(speculative_loop(
-                &m,
-                &prompt,
-                max,
-                &SamplerOptions::greedy(),
-                &device,
-                |_| ControlFlow::Continue(()),
-                mode,
-            ))
-            .expect("generate");
-        (g.ids, t.elapsed().as_secs_f64())
-    };
-    let _ = run(Mode::Off); // warm
-    let (plain, t_plain) = run(Mode::Off);
-    let _ = take_spec_stats();
-    eprintln!("greedy: {:?}", tok.decode(&plain, true).unwrap_or_default());
-    eprintln!("plain: {} tok in {:.2}s = {:.2} tok/s", plain.len(), t_plain, plain.len() as f64 / t_plain);
-    for w in [2usize, 4, 6] {
-        let (ids, t) = run(Mode::Fixed(w));
-        let (drafted, kept) = take_spec_stats();
-        assert_eq!(ids, plain, "window {w}: speculative greedy must equal plain greedy");
-        eprintln!(
-            "window {w}: {:.2} tok/s, speed-up {:.2}x, acceptance {kept}/{drafted} = {:.0}%",
-            ids.len() as f64 / t,
-            t_plain / t,
-            100.0 * kept as f64 / drafted.max(1) as f64
-        );
+    let modes = [Mode::Off, Mode::Fixed(2), Mode::Fixed(4), Mode::Fixed(6), Mode::Auto];
+    let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    for (name, text) in prompts {
+        let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
+        let run = |mode: Mode| {
+            let t = std::time::Instant::now();
+            let g = rt
+                .block_on(speculative_loop(&m, &prompt, max, &SamplerOptions::greedy(), &device, |_| ControlFlow::Continue(()), mode))
+                .expect("generate");
+            (g.ids, t.elapsed().as_secs_f64())
+        };
+        let _ = run(Mode::Off); // warm
+        let _ = take_spec_stats();
+        let mut best = vec![f64::INFINITY; modes.len()];
+        let mut stats = vec![(0usize, 0usize); modes.len()];
+        let mut plain: Option<Vec<u32>> = None;
+        // Interleaved reps, minimum per mode: other processes only add time.
+        for _ in 0..reps {
+            for (i, &mode) in modes.iter().enumerate() {
+                let (ids, t) = run(mode);
+                let (d, k) = take_spec_stats();
+                match &plain {
+                    None => plain = Some(ids),
+                    Some(p) => assert_eq!(&ids, p, "{name} {mode:?}: speculative greedy must equal plain greedy"),
+                }
+                best[i] = best[i].min(t);
+                stats[i] = (stats[i].0 + d, stats[i].1 + k);
+            }
+        }
+        let n = plain.as_ref().map_or(0, Vec::len) as f64;
+        for (i, mode) in modes.iter().enumerate() {
+            let (d, k) = stats[i];
+            eprintln!(
+                "{name} {mode:?}: {:.2} tok/s, speed-up {:.2}x, acceptance {k}/{d} = {:.0}%",
+                n / best[i],
+                best[0] / best[i],
+                100.0 * k as f64 / d.max(1) as f64
+            );
+        }
     }
-    let (ids, t) = run(Mode::Auto);
-    let (drafted, kept) = take_spec_stats();
-    assert_eq!(ids, plain, "auto: speculative greedy must equal plain greedy");
-    eprintln!("auto: {:.2} tok/s, speed-up {:.2}x, acceptance {kept}/{drafted}", ids.len() as f64 / t, t_plain / t);
 }
