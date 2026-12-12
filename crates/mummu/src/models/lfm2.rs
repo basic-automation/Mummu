@@ -735,6 +735,19 @@ mod tests {
         }
     }
 
+    /// Short conv (per-slot state) in the static step: the same logits as
+    /// the dynamic decode.
+    #[test]
+    fn static_step_matches_dynamic_with_short_conv() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let m = LoadedLfm2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None, graph: std::sync::OnceLock::new() };
+        let g = m.onboarded();
+        assert!(!g.static_capturable(&device), "per-slot conv state is not capturable");
+        let worst = crate::onboard::tests::static_parity(g, g.fresh_cache(), &[3, 14, 15, 9, 26], &[42, 5, 17, 2]);
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
+    }
+
     /// A 3-layer toy hybrid: conv, attention, conv.
     fn toy_config() -> Lfm2Config {
         Lfm2Config {

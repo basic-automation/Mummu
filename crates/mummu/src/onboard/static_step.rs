@@ -1,13 +1,23 @@
 //! Static-shape decode for any graph: the runner's per-node state in fixed,
-//! preallocated buffers (attention KV in one [`StaticKv`], each device-side
-//! `DeltaNet` in a [`DeltaStatic`]), so a decode step can be captured once
-//! per bucket and replayed ([`crate::capture`], [`crate::batch`]). The step
-//! is the same node walk as the dynamic forward.
+//! preallocated buffers, so a decode step can be captured once per bucket
+//! and replayed ([`crate::capture`], [`crate::batch`]). The step is the same
+//! node walk as the dynamic forward, and EVERY node has a static form:
 //!
-//! Whether a model uses it is measured, not assumed: [`tune`] times the
-//! captured step against the dynamic one on the model's own greedy decode,
-//! requires identical tokens, and persists the verdict per weights ×
-//! machine; [`Graph::static_on`] carries it.
+//! - attention KV: one [`StaticKv`] per device that holds attention nodes;
+//! - device `DeltaNet`: a [`DeltaStatic`]; the fused host step: a
+//!   [`DeltaHost`] (host memory: steppable, not capturable);
+//! - short conv, PLE, cross-attention memory, QSA indexer: the dynamic
+//!   state kept per slot, each slot's row run on its own (op by op: not
+//!   capturable);
+//! - stateless nodes (routed / native `MoE`, remote FFN shares, rotations,
+//!   folds, sliced positions, …) run batched over the slots, reading
+//!   positions from the step's own inputs.
+//!
+//! [`Graph::static_capturable`] says when a step touches nothing but device
+//! tensors. Whether a model uses the static step is measured, not assumed:
+//! [`tune`] times the captured step against the dynamic one on the model's
+//! own greedy decode, requires identical tokens, and persists the verdict
+//! per weights × machine; [`Graph::static_on`] carries it.
 
 use std::sync::atomic::Ordering;
 
@@ -16,62 +26,111 @@ use burn::tensor::{Device, Int, Tensor};
 use super::ir::{AttnKind, Block, Graph, Modality, StateKind};
 use super::run::{Exec, NodeState, Until};
 use crate::capture::{StaticDecode, StaticState};
-use crate::nn::gdn::DeltaStatic;
-use crate::nn::static_kv::{StaticKv, StaticKvConfig};
+use crate::nn::gdn::{DeltaHost, DeltaStatic};
+use crate::nn::static_kv::{StaticKv, StaticKvConfig, StepInputs};
 
 /// Where one graph state lives in a [`GraphStatic`].
 #[derive(Debug, Clone, Copy)]
 enum Idx {
-    Kv(usize),
+    /// Layer `at` of KV store `store`.
+    Kv { store: usize, at: usize },
     Delta(usize),
+    Host(usize),
+    /// Per-slot dynamic state, entry `j` of [`GraphStatic::per_slot`].
+    PerSlot(usize),
 }
 
 /// The fixed-shape state of a graph's decode.
 pub struct GraphStatic {
-    kv: Option<StaticKv>,
+    kv: Vec<(Device, StaticKv)>,
     delta: Vec<DeltaStatic>,
+    host: Vec<DeltaHost>,
+    /// `per_slot[j][slot]`.
+    per_slot: Vec<Vec<NodeState>>,
+    /// Kinds of `per_slot` entries (for fresh slots).
+    per_slot_kind: Vec<StateKind>,
     /// Per graph state index.
     index: Vec<Idx>,
     shape: (usize, usize),
 }
 
-impl GraphStatic {
-    pub(super) fn kv_layer(&mut self, state: usize) -> &mut crate::nn::LayerKv {
-        let Idx::Kv(l) = self.index[state] else { unreachable!("a KV node's state is KV") };
-        self.kv.as_mut().expect("a graph with attention has a KV store").layer_mut(l)
-    }
-
-    pub(super) fn delta(&mut self, state: usize) -> &mut DeltaStatic {
-        let Idx::Delta(d) = self.index[state] else { unreachable!("a DeltaNet node's state is DeltaNet") };
-        &mut self.delta[d]
-    }
+/// The per-step inputs of every KV store (built once per step).
+pub(super) struct StaticSteps {
+    pub(super) steps: Vec<StepInputs>,
 }
 
 impl GraphStatic {
+    pub(super) fn kv_layer(&mut self, state: usize) -> (usize, &mut crate::nn::LayerKv) {
+        let Idx::Kv { store, at } = self.index[state] else { unreachable!("a KV node's state is KV") };
+        (store, self.kv[store].1.layer_mut(at))
+    }
+
+    pub(super) fn delta(&mut self, state: usize) -> Result<&mut DeltaStatic, &mut DeltaHost> {
+        match self.index[state] {
+            Idx::Delta(d) => Ok(&mut self.delta[d]),
+            Idx::Host(h) => Err(&mut self.host[h]),
+            _ => unreachable!("a DeltaNet node's state is DeltaNet"),
+        }
+    }
+
+    /// Slot `slot`'s dynamic state of graph state `state`.
+    pub(super) fn slot_state(&mut self, state: usize, slot: usize) -> &mut NodeState {
+        let Idx::PerSlot(j) = self.index[state] else { unreachable!("a per-slot node's state is per-slot") };
+        &mut self.per_slot[j][slot]
+    }
+
     /// The key bucket a step whose furthest slot is at `max_pos` attends.
     #[must_use]
     pub fn kv_bucket(&self, max_pos: usize) -> usize {
-        self.kv.as_ref().map_or(max_pos, |kv| kv.bucket_for(max_pos))
+        self.kv.first().map_or(max_pos, |(_, kv)| kv.bucket_for(max_pos))
     }
 }
 
-impl StaticState for GraphStatic {
-    /// Copies of every `DeltaNet` state: a recurrence advances whenever the
-    /// step runs, unlike the KV writes (assignments).
-    type Mark = Vec<(Tensor<3>, Tensor<4>)>;
+fn snapshot_node(s: &NodeState) -> NodeState {
+    match s {
+        NodeState::Kv(kv) => NodeState::Kv(kv.clone()),
+        NodeState::Conv(c) => NodeState::Conv(c.clone()),
+        NodeState::Ple(p) => NodeState::Ple(p.clone()),
+        NodeState::Memory(m) => NodeState::Memory(m.clone()),
+        NodeState::Index(i) => NodeState::Index(i.clone()),
+        NodeState::Delta(_) => unreachable!("DeltaNet state is never per-slot"),
+    }
+}
 
-    fn mark(&self) -> Self::Mark {
-        self.delta
-            .iter()
-            .map(|d| (crate::nn::static_kv::copy_of(&d.conv), crate::nn::static_kv::copy_of(&d.state)))
-            .collect()
+/// What [`GraphStatic::mark`] copies: everything that advances in place.
+pub struct GraphMark {
+    delta: Vec<(Tensor<3>, Tensor<4>)>,
+    host: Vec<(Vec<f32>, Vec<f32>)>,
+    per_slot: Vec<Vec<NodeState>>,
+}
+
+impl StaticState for GraphStatic {
+    /// Copies of every recurrent state: a recurrence advances whenever the
+    /// step runs, unlike the KV writes (assignments).
+    type Mark = GraphMark;
+
+    fn mark(&self) -> GraphMark {
+        GraphMark {
+            delta: self
+                .delta
+                .iter()
+                .map(|d| (crate::nn::static_kv::copy_of(&d.conv), crate::nn::static_kv::copy_of(&d.state)))
+                .collect(),
+            host: self.host.iter().map(|h| (h.conv.clone(), h.state.clone())).collect(),
+            per_slot: self.per_slot.iter().map(|v| v.iter().map(snapshot_node).collect()).collect(),
+        }
     }
 
-    fn rewind(&mut self, mark: Self::Mark) {
-        for (d, (conv, state)) in self.delta.iter_mut().zip(mark) {
+    fn rewind(&mut self, mark: GraphMark) {
+        for (d, (conv, state)) in self.delta.iter_mut().zip(mark.delta) {
             crate::nn::static_kv::overwrite(&mut d.conv, conv);
             crate::nn::static_kv::overwrite(&mut d.state, state);
         }
+        for (h, (conv, state)) in self.host.iter_mut().zip(mark.host) {
+            h.conv.copy_from_slice(&conv);
+            h.state.copy_from_slice(&state);
+        }
+        self.per_slot = mark.per_slot;
     }
 
     fn shape(&self) -> (usize, usize) {
@@ -80,7 +139,7 @@ impl StaticState for GraphStatic {
 
     fn resize(&mut self, slots: usize, max_ctx: usize) {
         let old = self.shape.0;
-        if let Some(kv) = &mut self.kv {
+        for (_, kv) in &mut self.kv {
             kv.resize(slots, max_ctx);
         }
         self.shape = (slots, max_ctx.max(self.shape.1));
@@ -96,28 +155,51 @@ impl StaticState for GraphStatic {
             d.state = Tensor::<4>::zeros([slots, h, k, v], (&d.state.device(), d.state.dtype()))
                 .slice_assign([0..kept, 0..h, 0..k, 0..v], d.state.clone().narrow(0, 0, kept));
         }
+        for h in &mut self.host {
+            h.resize(slots);
+        }
+        for (v, kind) in self.per_slot.iter_mut().zip(&self.per_slot_kind) {
+            v.truncate(slots);
+            v.resize_with(slots, || NodeState::fresh(*kind));
+        }
     }
 
     fn move_slot(&mut self, from: usize, to: usize) {
-        if let Some(kv) = &mut self.kv {
+        for (_, kv) in &mut self.kv {
             kv.move_slot(from, to);
         }
         for d in &mut self.delta {
             crate::nn::static_kv::move_row(&mut d.conv, from, to);
             crate::nn::static_kv::move_row(&mut d.state, from, to);
         }
+        for h in &mut self.host {
+            h.move_slot(from, to);
+        }
+        for v in &mut self.per_slot {
+            let s = snapshot_node(&v[from]);
+            v[to] = s;
+        }
     }
 }
 
+/// The device a node runs on.
+fn node_device<'a>(n: &'a super::ir::Node, device: &'a Device) -> &'a Device {
+    n.device.as_ref().unwrap_or(device)
+}
+
+/// Whether the fused host `DeltaNet` step serves `device`.
+fn host_delta(device: &Device) -> bool {
+    crate::flex::gdn::enabled() && crate::backend::is_flex(device)
+}
+
 impl Graph {
-    /// The shared KV store's shape: every causal attention node must agree
-    /// on heads and `RoPE` (one [`StaticKv`] serves them all). `None` when
-    /// they disagree; `Some(None)` when there is no attention.
+    /// The shared KV shape: every causal attention node must agree on heads
+    /// and `RoPE` (one [`StaticKvConfig`] per store). `None` when they
+    /// disagree; `Some(None)` when there is no attention.
     fn static_kv_shape(&self) -> Option<Option<(usize, usize, usize, f32)>> {
         let mut shape = None;
         for n in &self.nodes {
-            if let Block::Attn { kind: AttnKind::Causal, shape: s, rope, .. } = &n.block {
-                let r = (*rope)?;
+            if let Block::Attn { kind: AttnKind::Causal, shape: s, rope: Some(r), .. } = &n.block {
                 let this = (s.num_kv_heads, s.head_dim, r.dim, r.theta);
                 match shape {
                     None => shape = Some(this),
@@ -129,41 +211,78 @@ impl Graph {
         Some(shape)
     }
 
-    fn kv_config(&self, slots: usize, max_ctx: usize) -> Option<StaticKvConfig> {
-        let (kv_heads, head_dim, rope_dim, rope_theta) = self.static_kv_shape()??;
-        let layers = self.state.iter().filter(|k| **k == StateKind::Kv).count();
-        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope_dim, rope_theta })
+    /// Per KV store: its device and the graph states (layers) it holds.
+    fn kv_stores(&self, device: &Device) -> Vec<(Device, Vec<usize>)> {
+        let mut stores: Vec<(Device, Vec<usize>)> = Vec::new();
+        for n in &self.nodes {
+            if let Block::Attn { kind: AttnKind::Causal, state, rope: Some(_), .. } = &n.block {
+                let d = node_device(n, device).clone();
+                match stores.iter_mut().find(|(sd, _)| *sd == d) {
+                    Some((_, v)) => v.push(*state),
+                    None => stores.push((d, vec![*state])),
+                }
+            }
+        }
+        stores
     }
 
-    /// Can this graph take the static step on `device`? A causal LM whose
-    /// state is attention KV and device-side `DeltaNet` only (a short conv
-    /// and the fused host `DeltaNet` step have no static form yet), with
-    /// uniform attention, every weight on `device`, FFN at keep-all
-    /// (a lossy router reads back), and the auto verdict ([`Self::static_on`])
-    /// not off.
+    /// The device of the node owning state `state`.
+    fn state_device(&self, state: usize, device: &Device) -> Device {
+        self.nodes
+            .iter()
+            .find(|n| n.block.state().is_some_and(|(s, _)| s == state))
+            .map_or_else(|| device.clone(), |n| node_device(n, device).clone())
+    }
+
+    /// Does this graph have a static form on `device`? Every node does; a
+    /// graph does when it decodes token ids (a causal LM fed features has
+    /// no token step) and its attention shares one KV shape.
     #[must_use]
-    pub fn static_ok(&self, device: &Device) -> bool {
-        let host_delta = crate::flex::gdn::enabled() && crate::backend::is_flex(device);
+    pub fn static_form_ok(&self, _device: &Device) -> bool {
         self.modality == Modality::CausalLm
-            && self.static_on.load(Ordering::Relaxed)
             && !crate::nn::refarith::enabled()
             && self.static_kv_shape().is_some()
+            && !self.nodes.iter().any(|n| matches!(n.block, Block::Features))
+    }
+
+    /// [`Self::static_form_ok`] and the auto verdict ([`Self::static_on`]).
+    #[must_use]
+    pub fn static_ok(&self, device: &Device) -> bool {
+        self.static_on.load(Ordering::Relaxed) && self.static_form_ok(device)
+    }
+
+    /// Whether the static step touches nothing but tensors on `device`
+    /// (capturable): one device, no host state, no per-slot or host-routed
+    /// node.
+    #[must_use]
+    pub fn static_capturable(&self, device: &Device) -> bool {
+        self.static_form_ok(device)
+            && self.nodes.iter().all(|n| node_device(n, device) == device)
+            && self.nodes.iter().all(|n| !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }))
             && self.state.iter().all(|k| match k {
                 StateKind::Kv => true,
-                StateKind::Delta => !host_delta,
+                StateKind::Delta => !host_delta(device),
                 StateKind::Conv | StateKind::Ple | StateKind::Memory | StateKind::Index => false,
             })
-            && self.nodes.iter().all(|n| n.device.as_ref().is_none_or(|d| d == device))
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Moe { .. } | Block::Routed(_) | Block::PosSlice(_) | Block::Features => false,
-                // Keep-all runs the whole layer as tensors (capturable); a
-                // lossy keep-fraction routes on the host.
+                Block::Moe { .. } | Block::Routed(_) | Block::PosSlice(_) => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && p.remote.is_none(),
-                // Folded bases and multi-device placement: dynamic only.
-                Block::Attn { had: Some(_), .. } | Block::Delta { had: Some(_), .. } | Block::Rotate { .. } => false,
                 _ => true,
             })
+    }
+
+    /// Whether a one-sequence step reads its logits through the bounded
+    /// host head.
+    #[must_use]
+    pub fn static_bounded_head(&self) -> bool {
+        crate::flex::head::enabled()
+            && self.nodes.iter().any(|n| matches!(&n.block, Block::Head(super::ir::Head::Linear(l)) if crate::backend::is_flex(&l.weight.val().device())))
+    }
+
+    fn kv_config(&self, slots: usize, max_ctx: usize, layers: usize) -> Option<StaticKvConfig> {
+        let (kv_heads, head_dim, rope_dim, rope_theta) = self.static_kv_shape()??;
+        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope_dim, rope_theta })
     }
 
     fn delta_dims(&self) -> Vec<([usize; 2], [usize; 3])> {
@@ -176,17 +295,27 @@ impl Graph {
         out
     }
 
-    /// Bytes [`Self::new_static`] allocates.
+    /// Bytes [`Self::new_static`] allocates on `device` (a split graph's
+    /// state is on several devices; asked for each, they add up).
     #[must_use]
     pub fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        let kv = self.kv_config(slots, max_ctx).map_or(0, |c| StaticKv::bytes(c, device));
-        let width = crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64;
-        let delta: u64 = self
-            .delta_dims()
+        let kv: u64 = self
+            .kv_stores(device)
             .iter()
-            .zip(&self.state)
-            .filter(|(_, k)| **k == StateKind::Delta)
-            .map(|(([c, t], [h, k, v]), _)| (slots * (c * t + h * k * v)) as u64 * width)
+            .filter(|(d, _)| d == device)
+            .filter_map(|(d, layers)| Some(StaticKv::bytes(self.kv_config(slots, max_ctx, layers.len())?, d)))
+            .sum();
+        let dims = self.delta_dims();
+        let delta: u64 = self
+            .state
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| **k == StateKind::Delta && self.state_device(*i, device) == *device)
+            .map(|(i, _)| {
+                let ([c, t], [h, k, v]) = dims[i];
+                let width = if host_delta(device) { 4 } else { crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64 };
+                (slots * (c * t + h * k * v)) as u64 * width
+            })
             .sum();
         kv + delta
     }
@@ -194,28 +323,52 @@ impl Graph {
     /// A zeroed static state for `slots` sequences of `max_ctx` positions.
     #[must_use]
     pub fn new_static(&self, slots: usize, max_ctx: usize, device: &Device) -> GraphStatic {
-        let kv = self.kv_config(slots, max_ctx).map(|c| StaticKv::new(c, device));
+        let stores = self.kv_stores(device);
+        let mut index = vec![Idx::PerSlot(usize::MAX); self.state.len()];
+        let mut kv = Vec::new();
+        for (si, (d, layers)) in stores.into_iter().enumerate() {
+            for (at, &s) in layers.iter().enumerate() {
+                index[s] = Idx::Kv { store: si, at };
+            }
+            let cfg = self.kv_config(slots, max_ctx, layers.len()).expect("static_form_ok: one KV shape");
+            kv.push((d.clone(), StaticKv::new(cfg, &d)));
+        }
         let dims = self.delta_dims();
-        let dtype = crate::backend::float_dtype(device);
-        let (mut index, mut delta, mut layer) = (Vec::new(), Vec::new(), 0);
+        let (mut delta, mut host, mut per_slot, mut per_slot_kind) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, k) in self.state.iter().enumerate() {
             match k {
-                StateKind::Kv => {
-                    index.push(Idx::Kv(layer));
-                    layer += 1;
-                }
+                StateKind::Kv if matches!(index[i], Idx::Kv { .. }) => {}
                 StateKind::Delta => {
-                    let ([c, t], [h, kk, v]) = dims[i];
-                    index.push(Idx::Delta(delta.len()));
-                    delta.push(DeltaStatic {
-                        conv: Tensor::<3>::zeros([slots, c, t], (device, dtype)),
-                        state: Tensor::<4>::zeros([slots, h, kk, v], (device, dtype)),
-                    });
+                    let dev = self.state_device(i, device);
+                    if host_delta(&dev) {
+                        let net = self
+                            .nodes
+                            .iter()
+                            .find_map(|n| match &n.block {
+                                Block::Delta { net, cfg, state, .. } if *state == i => Some(std::sync::Arc::new(net.fused_middle(cfg))),
+                                _ => None,
+                            })
+                            .expect("a DeltaNet state has its node");
+                        index[i] = Idx::Host(host.len());
+                        host.push(DeltaHost::new(net, slots));
+                    } else {
+                        let ([c, t], [h, kk, v]) = dims[i];
+                        let dtype = crate::backend::float_dtype(&dev);
+                        index[i] = Idx::Delta(delta.len());
+                        delta.push(DeltaStatic {
+                            conv: Tensor::<3>::zeros([slots, c, t], (&dev, dtype)),
+                            state: Tensor::<4>::zeros([slots, h, kk, v], (&dev, dtype)),
+                        });
+                    }
                 }
-                StateKind::Conv | StateKind::Ple | StateKind::Memory | StateKind::Index => unreachable!("static_ok refuses conv, PLE and indexer state"),
+                kind => {
+                    index[i] = Idx::PerSlot(per_slot.len());
+                    per_slot.push((0..slots).map(|_| NodeState::fresh(*kind)).collect());
+                    per_slot_kind.push(*kind);
+                }
             }
         }
-        GraphStatic { kv, delta, index, shape: (slots, max_ctx) }
+        GraphStatic { kv, delta, host, per_slot, per_slot_kind, index, shape: (slots, max_ctx) }
     }
 
     /// One static decode step for the state's first `k` slots (see
@@ -229,9 +382,18 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
-        let step = st.kv.as_ref().expect("a static graph has attention").step_inputs(positions, len);
+        let steps = StaticSteps {
+            steps: st
+                .kv
+                .iter()
+                .map(|(d, kv)| {
+                    let p = if positions.device() == *d { positions.clone() } else { positions.clone().to_device(d) };
+                    kv.step_inputs(&p, len)
+                })
+                .collect(),
+        };
         let device = tokens.device();
-        let mut cx = Exec::Static { tokens, positions, step: &step, st };
+        let mut cx = Exec::Static { tokens, positions, steps: &steps, st, sparse: None };
         self.walk(&mut cx, &device, &Until::Logits).expect("a causal-LM graph ends in a Head")
     }
 
@@ -239,23 +401,41 @@ impl Graph {
     ///
     /// # Panics
     /// A KV entry that was never prefilled, or a `DeltaNet` state without
-    /// device tensors.
+    /// any prefilled form.
     pub fn seed_static_states(&self, st: &mut GraphStatic, slot: usize, states: &[NodeState]) {
+        let host_vec = |t: &Tensor<3>| -> Vec<f32> { t.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("state reads back") };
+        let host_vec4 = |t: &Tensor<4>| -> Vec<f32> { t.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("state reads back") };
         for (i, s) in states.iter().enumerate() {
             match (st.index[i], s) {
-                (Idx::Kv(l), NodeState::Kv(kv)) => {
+                (Idx::Kv { store, at }, NodeState::Kv(kv)) => {
                     let (k, v) = kv.as_ref().expect("seed_static: a prefilled cache");
-                    st.kv.as_mut().expect("KV store").seed(l, slot, k.clone(), v.clone());
+                    st.kv[store].1.seed(at, slot, k.clone(), v.clone());
+                }
+                (Idx::Host(h), NodeState::Delta(ds)) => {
+                    let conv = ds.host_conv.clone().or_else(|| ds.conv.as_ref().map(host_vec));
+                    let memory = ds.host_state.clone().or_else(|| ds.state.as_ref().map(host_vec4));
+                    let (Some(conv), Some(memory)) = (conv, memory) else { panic!("seed_static: DeltaNet state {i} was never prefilled") };
+                    st.host[h].seed(slot, &conv, &memory);
                 }
                 (Idx::Delta(d), NodeState::Delta(ds)) => {
                     let dst = &mut st.delta[d];
-                    let conv = ds.conv.clone().expect("seed_static: a prefilled DeltaNet conv window");
-                    let state = ds.state.clone().expect("seed_static: a prefilled DeltaNet memory");
+                    let dev = dst.conv.device();
                     let [_, c, t] = dst.conv.dims();
-                    dst.conv = dst.conv.clone().slice_assign([slot..slot + 1, 0..c, 0..t], conv);
                     let [_, h, k, v] = dst.state.dims();
+                    let conv = ds.conv.clone().or_else(|| {
+                        ds.host_conv.as_ref().map(|hc| Tensor::<1>::from_data(burn::tensor::TensorData::new(hc.clone(), [c * t]), &dev).reshape([1, c, t]))
+                    });
+                    let state = ds.state.clone().or_else(|| {
+                        ds.host_state.as_ref().map(|hs| Tensor::<1>::from_data(burn::tensor::TensorData::new(hs.clone(), [h * k * v]), &dev).reshape([1, h, k, v]))
+                    });
+                    let (Some(conv), Some(state)) = (conv, state) else { panic!("seed_static: DeltaNet state {i} was never prefilled") };
+                    let (cd, sd) = (dst.conv.dtype(), dst.state.dtype());
+                    let conv = conv.to_device(&dev).cast(cd);
+                    let state = state.to_device(&dev).cast(sd);
+                    dst.conv = dst.conv.clone().slice_assign([slot..slot + 1, 0..c, 0..t], conv);
                     dst.state = dst.state.clone().slice_assign([slot..slot + 1, 0..h, 0..k, 0..v], state);
                 }
+                (Idx::PerSlot(j), s) => st.per_slot[j][slot] = snapshot_node(s),
                 _ => unreachable!("static index matches the graph's state kinds"),
             }
         }
@@ -267,6 +447,12 @@ impl StaticDecode for Graph {
 
     fn static_supported(&self, device: &Device) -> bool {
         self.static_ok(device)
+    }
+    fn static_capturable(&self, device: &Device) -> bool {
+        Graph::static_capturable(self, device)
+    }
+    fn static_bounded_head(&self) -> bool {
+        Graph::static_bounded_head(self)
     }
     fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
         Self::static_bytes(self, slots, max_ctx, device)

@@ -419,6 +419,7 @@ impl Qwen35Hadamard {
 
 /// The shared linear path ([`crate::nn::linear`]); kept as names for the
 /// qwen35-family call sites.
+#[cfg(test)]
 pub(crate) use crate::nn::linear2 as qlinear2;
 
 /// A bias-free `Linear` — every qwen35 projection is one ([`crate::nn::linear`]
@@ -2085,470 +2086,45 @@ impl LoadedQwen35 {
     }
 }
 
-/// Where a layer's static state lives in [`Qwen35Static`].
-#[derive(Debug, Clone, Copy)]
-enum StaticSlot {
-    /// Attention: layer `at` of KV store `store`.
-    Kv { store: usize, at: usize },
-    /// A `DeltaNet` layer's tensors.
-    Delta(usize),
-    /// A host `DeltaNet` layer's fused twins.
-    Host(usize),
-}
-
-/// What [`LoadedQwen35`]'s static step runs over (see [`crate::capture`]).
-///
-/// The attention layers' preallocated KV — one store per device that holds
-/// attention layers — and every `DeltaNet` layer's state, on the device its
-/// layer is on.
-pub struct Qwen35Static {
-    kv: Vec<(Device, crate::nn::static_kv::StaticKv)>,
-    delta: Vec<DeltaStatic>,
-    host: Vec<DeltaHost>,
-    index: Vec<StaticSlot>,
-    /// Slots and positions (see [`crate::capture::StaticState::shape`]).
-    shape: (usize, usize),
-}
-
-impl crate::capture::StaticState for Qwen35Static {
-    /// Copies of every `DeltaNet` state: the recurrence advances whenever
-    /// the step runs, unlike the KV writes.
-    type Mark = (Vec<(Tensor<3>, Tensor<4>)>, Vec<(Vec<f32>, Vec<f32>)>);
-
-    fn mark(&self) -> Self::Mark {
-        (
-            self.delta
-                .iter()
-                .map(|d| {
-                    (
-                        crate::nn::static_kv::copy_of(&d.conv),
-                        crate::nn::static_kv::copy_of(&d.state),
-                    )
-                })
-                .collect(),
-            self.host
-                .iter()
-                .map(|h| (h.conv.clone(), h.state.clone()))
-                .collect(),
-        )
-    }
-
-    fn rewind(&mut self, (delta, host): Self::Mark) {
-        for (d, (conv, state)) in self.delta.iter_mut().zip(delta) {
-            crate::nn::static_kv::overwrite(&mut d.conv, conv);
-            crate::nn::static_kv::overwrite(&mut d.state, state);
-        }
-        for (h, (conv, state)) in self.host.iter_mut().zip(host) {
-            h.conv.copy_from_slice(&conv);
-            h.state.copy_from_slice(&state);
-        }
-    }
-
-    fn shape(&self) -> (usize, usize) {
-        self.shape
-    }
-
-    /// Only attention grows with the context; a `DeltaNet` state is the
-    /// same size at any length, and only changes its slot count.
-    fn resize(&mut self, slots: usize, max_ctx: usize) {
-        let old = self.shape.0;
-        for (_, kv) in &mut self.kv {
-            kv.resize(slots, max_ctx);
-        }
-        self.shape = (slots, max_ctx.max(self.shape.1));
-        if slots == old {
-            return;
-        }
-        let kept = slots.min(old);
-        for d in &mut self.delta {
-            let [_, channels, taps] = d.conv.dims();
-            let fresh =
-                Tensor::<3>::zeros([slots, channels, taps], (&d.conv.device(), d.conv.dtype()));
-            d.conv = fresh.slice_assign(
-                [0..kept, 0..channels, 0..taps],
-                d.conv.clone().narrow(0, 0, kept),
-            );
-            let [_, heads, keys, values] = d.state.dims();
-            let fresh = Tensor::<4>::zeros(
-                [slots, heads, keys, values],
-                (&d.state.device(), d.state.dtype()),
-            );
-            d.state = fresh.slice_assign(
-                [0..kept, 0..heads, 0..keys, 0..values],
-                d.state.clone().narrow(0, 0, kept),
-            );
-        }
-        for h in &mut self.host {
-            h.resize(slots);
-        }
-    }
-
-    fn move_slot(&mut self, from: usize, to: usize) {
-        for (_, kv) in &mut self.kv {
-            kv.move_slot(from, to);
-        }
-        for d in &mut self.delta {
-            crate::nn::static_kv::move_row(&mut d.conv, from, to);
-            crate::nn::static_kv::move_row(&mut d.state, from, to);
-        }
-        for h in &mut self.host {
-            h.move_slot(from, to);
-        }
-    }
-}
-
-impl LoadedQwen35 {
-    /// Every device the model's weights are on — table, layers, final norm
-    /// and head — passes `ok`.
-    fn placed_on(&self, ok: impl Fn(&Device) -> bool) -> bool {
-        ok(&self.model.embed_tokens.weight.val().device())
-            && ok(&self.model.norm.gamma.val().device())
-            && self
-                .model
-                .layers
-                .iter()
-                .all(|l| ok(&l.input_norm.gamma.val().device()))
-            && self
-                .model
-                .lm_head
-                .as_ref()
-                .is_none_or(|h| ok(&h.weight.val().device()))
-    }
-
-    /// The device layer `l` runs on.
-    fn device_of_layer(&self, l: usize) -> Device {
-        self.model.layers[l].input_norm.gamma.val().device()
-    }
-}
-
-/// Whether a `DeltaNet` layer on `device` keeps the fused host step's twins
-/// as its static state ([`DeltaHost`]) rather than tensors.
-fn host_fused(device: &Device) -> bool {
-    crate::backend::is_flex(device) && crate::flex::gdn::enabled()
-}
-
-/// `t` on `device`, moved only when it is elsewhere.
-fn on_device<const D: usize, K: burn::tensor::kind::Basic>(
-    t: &Tensor<D, K>,
-    device: &Device,
-) -> Tensor<D, K> {
-    if t.device() == *device {
-        t.clone()
-    } else {
-        t.clone().to_device(device)
-    }
-}
-
+/// The static step is the onboarded graph's ([`crate::onboard::static_step`]):
+/// folds, split devices, the fused host `DeltaNet` step and the bounded head
+/// are graph nodes' static forms. This adapter maps the per-layer cache onto
+/// the graph's state. Like the dynamic path it is the plain forward (no
+/// `static_on` tuning gate), so a supported model always may take it.
 impl crate::capture::StaticDecode for LoadedQwen35 {
-    type State = Qwen35Static;
+    type State = crate::onboard::static_step::GraphStatic;
 
-    /// When every weight is on `device` or on the host, and the model runs
-    /// the plain forward: a remote FFN pool and the reference-arithmetic
-    /// diagnostic stay on the dynamic path. A split model's step moves the
-    /// activations where its layers change device, as the dynamic forward
-    /// does, and its host `DeltaNet` layers run the fused host step.
     fn static_supported(&self, device: &Device) -> bool {
-        self.placed_on(|d| d == device || crate::backend::is_flex(d))
-            && self.ffn_pool.is_none()
-            && !crate::nn::refarith::enabled()
+        self.onboarded().static_form_ok(device)
     }
 
-    /// Only a model wholly on `device` whose step touches nothing but
-    /// tensors there: no layer on the host, and no fused host step (its
-    /// state is host memory a graph cannot record).
     fn static_capturable(&self, device: &Device) -> bool {
-        self.placed_on(|d| d == device)
-            && self.ffn_pool.is_none()
-            && !crate::nn::refarith::enabled()
-            && !host_fused(device)
+        self.onboarded().static_capturable(device)
     }
 
-    /// A separate head on the host takes the bounded head for one sequence
-    /// (see `forward_static`), as `head_logits` does.
     fn static_bounded_head(&self) -> bool {
-        crate::flex::head::enabled()
-            && self
-                .model
-                .lm_head
-                .as_ref()
-                .is_some_and(|h| crate::backend::is_flex(&h.weight.val().device()))
+        self.onboarded().static_bounded_head()
     }
 
-    /// The state's bytes on `device` only: what a caller planning that
-    /// device's memory charges. A split model's state is on both of its
-    /// devices; asked for each, the two add up to the whole.
     fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        let cfg = &self.config;
-        let here: Vec<usize> = (0..cfg.num_layers)
-            .filter(|&l| self.device_of_layer(l) == *device)
-            .collect();
-        let attn = here.iter().filter(|&&l| cfg.is_attention(l)).count();
-        let kv = if attn == 0 {
-            0
-        } else {
-            crate::nn::static_kv::StaticKv::bytes(
-                crate::nn::static_kv::StaticKvConfig {
-                    slots,
-                    max_ctx,
-                    layers: attn,
-                    kv_heads: cfg.num_key_value_heads,
-                    head_dim: cfg.head_dim,
-                    rope_dim: cfg.rope_dim,
-                    rope_theta: cfg.rope_theta,
-                },
-                device,
-            )
-        };
-        let per_slot =
-            cfg.conv_dim() * (cfg.conv_kernel - 1) + cfg.n_v_heads * cfg.d_state * cfg.d_state;
-        let width = if host_fused(device) {
-            4
-        } else {
-            crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device))
-        };
-        let delta = [here.len() - attn, slots, per_slot, width]
-            .into_iter()
-            .fold(1usize, usize::saturating_mul);
-        kv.saturating_add(delta as u64)
+        self.onboarded().static_bytes(slots, max_ctx, device)
     }
 
-    fn static_state(&self, slots: usize, max_ctx: usize, _device: &Device) -> Qwen35Static {
-        let cfg = &self.config;
-        let mut index = Vec::with_capacity(cfg.num_layers);
-        let mut stores: Vec<(Device, usize)> = Vec::new();
-        let (mut delta, mut host) = (Vec::new(), Vec::new());
-        for li in 0..cfg.num_layers {
-            let dev = self.device_of_layer(li);
-            if cfg.is_attention(li) {
-                let store = stores
-                    .iter()
-                    .position(|(d, _)| *d == dev)
-                    .unwrap_or_else(|| {
-                        stores.push((dev.clone(), 0));
-                        stores.len() - 1
-                    });
-                index.push(StaticSlot::Kv {
-                    store,
-                    at: stores[store].1,
-                });
-                stores[store].1 += 1;
-            } else if host_fused(&dev) {
-                let layer = self.model.layers[li]
-                    .linear_attn
-                    .as_ref()
-                    .expect("a DeltaNet layer");
-                index.push(StaticSlot::Host(host.len()));
-                host.push(DeltaHost::new(
-                    std::sync::Arc::new(layer.fused_middle(&cfg.gdn())),
-                    slots,
-                ));
-            } else {
-                let dtype = crate::backend::float_dtype(&dev);
-                index.push(StaticSlot::Delta(delta.len()));
-                delta.push(DeltaStatic {
-                    conv: Tensor::<3>::zeros(
-                        [slots, cfg.conv_dim(), cfg.conv_kernel - 1],
-                        (&dev, dtype),
-                    ),
-                    state: Tensor::<4>::zeros(
-                        [slots, cfg.n_v_heads, cfg.d_state, cfg.d_state],
-                        (&dev, dtype),
-                    ),
-                });
-            }
-        }
-        let kv = stores
-            .into_iter()
-            .map(|(dev, layers)| {
-                let store = crate::nn::static_kv::StaticKv::new(
-                    crate::nn::static_kv::StaticKvConfig {
-                        slots,
-                        max_ctx,
-                        layers,
-                        kv_heads: cfg.num_key_value_heads,
-                        head_dim: cfg.head_dim,
-                        rope_dim: cfg.rope_dim,
-                        rope_theta: cfg.rope_theta,
-                    },
-                    &dev,
-                );
-                (dev, store)
-            })
-            .collect();
-        Qwen35Static {
-            kv,
-            delta,
-            host,
-            index,
-            shape: (slots, max_ctx),
-        }
+    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
+        self.onboarded().new_static(slots, max_ctx, device)
     }
 
     fn trained_context(&self) -> Option<usize> {
         None
     }
 
-    fn forward_static(
-        &self,
-        tokens: &Tensor<2, Int>,
-        positions: &Tensor<1, Int>,
-        state: &mut Qwen35Static,
-        len: usize,
-    ) -> Tensor<2> {
-        let cfg = &self.config;
-        let [slots, one] = tokens.dims();
-        assert_eq!(one, 1, "forward_static: one token per slot");
-        // Each KV store's rows, rope and mask, on its own device.
-        let steps: Vec<_> = state
-            .kv
-            .iter()
-            .map(|(dev, kv)| kv.step_inputs(&on_device(positions, dev), len))
-            .collect();
-        let table = self.model.embed_tokens.weight.val().device();
-        let mut x = self.model.embed_tokens.forward(on_device(tokens, &table)); // [slots, 1, hidden]
-        if let Some(had) = &cfg.hadamard
-            && had.embed_inverse
-        {
-            x = had.runtime.on(&table).inverse(x);
-        }
-        for (li, layer) in self.model.layers.iter().enumerate() {
-            // A split model crosses where the assignment changes, as the
-            // dynamic forward does; one device never moves anything.
-            let dev = self.device_of_layer(li);
-            if x.device() != dev {
-                x = x.to_device(&dev);
-            }
-            let lh = cfg.hadamard.as_ref().map(|had| LayerHadamard {
-                consts: had.runtime.on(&dev),
-                folds: had.layers[li],
-            });
-            let h = layer.input_norm.forward(x.clone());
-            let h = match (state.index[li], &layer.self_attn, &layer.linear_attn) {
-                (StaticSlot::Kv { store, at }, Some(attn), None) => attn.forward_static_folded(
-                    h,
-                    cfg.head_shape(),
-                    &steps[store],
-                    state.kv[store].1.layer_mut(at),
-                    lh.as_ref(),
-                ),
-                (StaticSlot::Delta(at), None, Some(delta)) => {
-                    delta.forward_static(h, &cfg.gdn(), &mut state.delta[at], lh.as_ref())
-                }
-                (StaticSlot::Host(at), None, Some(delta)) => {
-                    delta.forward_static_host(h, &cfg.gdn(), &mut state.host[at], lh.as_ref())
-                }
-                _ => unreachable!("qwen35 static step: a layer's state does not match its mixer"),
-            };
-            x = x.add(h);
-            let h2 = layer.post_attn_norm.forward(x.clone());
-            let (_, ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
-            x = x.add(ffn);
-        }
-        // `head_logits` for every slot's one position.
-        let out = self.model.norm.gamma.val().device();
-        if x.device() != out {
-            x = x.to_device(&out);
-        }
-        let last = self.model.norm.forward(x).reshape([slots, cfg.hidden_size]);
-        let last = match &cfg.hadamard {
-            Some(had) if had.head => had.runtime.on(&out).forward(last),
-            _ => last,
-        };
-        if let Some(projection) = &self.model.lm_head {
-            // One sequence whose pick's k is known takes the bounded host
-            // head, as the ordinary path's `head_logits` does.
-            let bounded = (slots == 1 && crate::flex::head::request_k_active())
-                .then(|| crate::nn::try_q4s_head(&last, &projection.weight.val()))
-                .flatten();
-            bounded.unwrap_or_else(|| qlinear2(projection, last))
-        } else {
-            // Tied: where the table is, moving only the logits.
-            let weight = self.model.embed_tokens.weight.val();
-            if table == out {
-                last.matmul(weight.swap_dims(0, 1))
-            } else {
-                last.to_device(&table)
-                    .matmul(weight.swap_dims(0, 1))
-                    .to_device(&out)
-            }
-        }
+    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, state: &mut Self::State, len: usize) -> Tensor<2> {
+        self.onboarded().step_static(tokens, positions, state, len)
     }
 
-    fn seed_static(&self, state: &mut Qwen35Static, slot: usize, cache: &Self::Cache) {
-        let cfg = &self.config;
-        let host_vec = |t: &Tensor<3>| -> Vec<f32> {
-            t.clone()
-                .into_data()
-                .convert::<f32>()
-                .try_into_vec::<f32>()
-                .expect("a DeltaNet state reads back as f32")
-        };
-        for (li, entry) in cache.iter().enumerate() {
-            match (state.index[li], entry) {
-                (StaticSlot::Kv { store, at }, Qwen35Kv::Attn(Some((k, v)))) => {
-                    state.kv[store].1.seed(at, slot, k.clone(), v.clone());
-                }
-                (StaticSlot::Host(at), Qwen35Kv::Delta(d)) => {
-                    let conv = d
-                        .host_conv
-                        .clone()
-                        .or_else(|| d.conv.as_ref().map(host_vec));
-                    let memory = d.host_state.clone().or_else(|| {
-                        d.state.as_ref().map(|t| {
-                            t.clone()
-                                .into_data()
-                                .convert::<f32>()
-                                .try_into_vec::<f32>()
-                                .expect("a DeltaNet state reads back as f32")
-                        })
-                    });
-                    let (Some(conv), Some(memory)) = (conv, memory) else {
-                        panic!("seed_static: DeltaNet layer {li} was never prefilled");
-                    };
-                    state.host[at].seed(slot, &conv, &memory);
-                }
-                (StaticSlot::Delta(at), Qwen35Kv::Delta(d)) => {
-                    let st = &mut state.delta[at];
-                    let device = st.conv.device();
-                    let kk1 = cfg.conv_kernel - 1;
-                    let (hv, ds, conv_dim) = (cfg.n_v_heads, cfg.d_state, cfg.conv_dim());
-                    // The fused host path keeps the state as host twins.
-                    let conv = d.conv.clone().or_else(|| {
-                        d.host_conv.as_ref().map(|hc| {
-                            Tensor::<1>::from_data(
-                                TensorData::new(hc.clone(), [conv_dim * kk1]),
-                                &device,
-                            )
-                            .reshape([1, conv_dim, kk1])
-                        })
-                    });
-                    let memory = d.state.clone().or_else(|| {
-                        d.host_state.as_ref().map(|hs| {
-                            Tensor::<1>::from_data(
-                                TensorData::new(hs.clone(), [hv * ds * ds]),
-                                &device,
-                            )
-                            .reshape([1, hv, ds, ds])
-                        })
-                    });
-                    let (Some(conv), Some(memory)) = (conv, memory) else {
-                        panic!("seed_static: DeltaNet layer {li} was never prefilled");
-                    };
-                    let (conv, memory) = (on_device(&conv, &device), on_device(&memory, &device));
-                    let (cd, sd) = (st.conv.dtype(), st.state.dtype());
-                    st.conv.inplace(|c| {
-                        c.slice_assign([slot..slot + 1, 0..conv_dim, 0..kk1], conv.cast(cd))
-                    });
-                    st.state.inplace(|s| {
-                        s.slice_assign([slot..slot + 1, 0..hv, 0..ds, 0..ds], memory.cast(sd))
-                    });
-                }
-                (_, Qwen35Kv::Attn(None)) => {
-                    panic!("seed_static: layer {li} was never prefilled")
-                }
-                _ => panic!("seed_static: layer {li}'s cache does not match its block"),
-            }
-        }
+    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
+        let states: Vec<crate::onboard::NodeState> = crate::spec::SpecCache::snapshot(cache).into_iter().map(hybrid_into).collect();
+        self.onboarded().seed_static_states(state, slot, &states);
     }
 }
 

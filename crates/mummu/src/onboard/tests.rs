@@ -262,37 +262,54 @@ fn qwen3_graph_embedding_matches_the_reference_trunk() {
     }
 }
 
-/// The static step's logits equal the dynamic forward's: prefill, seed
-/// slot 0, then several steps both ways.
+/// Static-vs-dynamic parity for any graph: prefill `prompt` into `cache`
+/// (already holding whatever the graph needs, e.g. a cross-attention
+/// memory), seed slot 0 of a 2-slot static state (slot 1 too, stepping both
+/// with the same tokens), then step `steps` both ways. Asserts identical
+/// argmax per step and every slot; returns the worst |Δlogit|.
+pub(crate) fn static_parity(g: &super::Graph, mut cache: super::GraphCache, prompt: &[u32], steps: &[u32]) -> f32 {
+    use burn::tensor::{Int, TensorData};
+    use crate::models::CausalLm as _;
+    let device = crate::backend::cpu_device();
+    assert!(g.static_form_ok(&device), "the graph has a static form");
+    let _ = g.forward(prompt, 0, &mut cache, &device);
+    let mut st = g.new_static(2, 64, &device);
+    g.seed_static_states(&mut st, 0, &cache.states);
+    g.seed_static_states(&mut st, 1, &cache.states);
+    let mut worst = 0f32;
+    let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0;
+    for (i, &tok) in steps.iter().enumerate() {
+        let pos = prompt.len() + i;
+        let want = host(g.forward(&[tok], pos, &mut cache, &device));
+        let int = |v: Vec<i32>, n: usize| Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)));
+        let t = i32::try_from(tok).unwrap();
+        let p = i32::try_from(pos).unwrap();
+        let tokens = int(vec![t, t], 2).reshape([2, 1]);
+        let positions = int(vec![p, p], 2);
+        let len = st.kv_bucket(pos + 1);
+        let got = host(g.step_static(&tokens, &positions, &mut st, len));
+        let v = want.len();
+        for slot in 0..2 {
+            let row = &got[slot * v..(slot + 1) * v];
+            let max = want.iter().zip(row).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            worst = worst.max(max);
+            assert_eq!(am(&want), am(row), "step {i} slot {slot}: argmax differs");
+        }
+    }
+    worst
+}
+
+/// The static step's logits equal the dynamic forward's: prefill, seed,
+/// then several steps both ways.
 #[test]
 fn static_step_logits_equal_the_dynamic_forward() {
-    use burn::tensor::{Int, TensorData};
     let device = crate::backend::cpu_device();
     let m = crate::models::qwen2::toy_for_tests(32, &device);
     let g = super::ingest::qwen2(&m);
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(g.static_ok(&device));
-    let prompt = [3u32, 14, 15, 9, 26];
-    let mut cache = g.new_cache();
-    let _ = g.forward(&prompt, 0, &mut cache, &device);
-    let mut st = g.new_static(1, 64, &device);
-    g.seed_static_states(&mut st, 0, &cache.states);
-    let mut worst = 0f32;
-    for (i, tok) in [42u32, 7, 1, 33].into_iter().enumerate() {
-        let pos = prompt.len() + i;
-        let want = host(g.forward(&[tok], pos, &mut cache, &device));
-        let int = |v: Vec<i32>, n: usize| {
-            Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)))
-        };
-        let tokens = int(vec![i32::try_from(tok).unwrap()], 1).reshape([1, 1]);
-        let positions = int(vec![i32::try_from(pos).unwrap()], 1);
-        let len = st.kv_bucket(pos + 1);
-        let got = host(g.step_static(&tokens, &positions, &mut st, len));
-        let max = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        worst = worst.max(max);
-        let am = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0;
-        assert_eq!(am(&want), am(&got), "step {i}: argmax differs");
-    }
+    assert!(g.static_capturable(&device), "plain attention + FFN capture");
+    let worst = static_parity(&g, g.fresh_cache(), &[3, 14, 15, 9, 26], &[42, 7, 1, 33]);
     eprintln!("static vs dynamic: worst |Δlogit| {worst:e}");
     assert!(worst < 1e-4, "static logits drift {worst}");
 }

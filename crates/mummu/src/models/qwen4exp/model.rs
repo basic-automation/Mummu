@@ -1822,6 +1822,19 @@ mod tests {
         assert!(diff > 1e-4, "different prefixes must change the logits");
     }
 
+    /// The static step over PLE (per-slot), the QSA indexer (per-slot,
+    /// past the dense bound so it selects), routed experts and HC nodes
+    /// equals the dynamic decode.
+    #[test]
+    fn static_step_matches_dynamic_with_ple_indexer_and_routed() {
+        let m = toy_model();
+        let g = m.onboarded();
+        let prompt: Vec<u32> = (0..17).map(|i| (i * 7 + 2) % 40).collect();
+        let steps: Vec<u32> = vec![5, 1, 33, 8, 22, 1, 39, 12];
+        let worst = crate::onboard::tests::static_parity(g, g.fresh_cache(), &prompt, &steps);
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
+    }
+
     /// Past the dense window the QSA indexer takes over (toy bound: 16 +
     /// 4 - 1 = 19 tokens): finite logits, and chunked prefill + decode
     /// (indexer key cache carried) equals a one-shot prefill.
