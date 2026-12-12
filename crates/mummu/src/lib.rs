@@ -43,6 +43,8 @@ pub mod capture;
 pub mod chat;
 pub mod constrain;
 pub mod decode;
+#[cfg(feature = "distill")]
+pub mod distill;
 pub mod diskcache;
 /// Sentence embeddings over every embedder in the zoo, conventions read from
 /// the checkpoint's sentence-transformers files.

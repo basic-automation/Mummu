@@ -49,7 +49,7 @@ jinja-template = ["dep:hf-chat-template"]
 flamegraph = ["dep:inferno"]
 # burn autodiff for the offline vocoder pruning / distillation tool
 # (`examples/vocoder-distill.rs`). Off by default: inference never needs it.
-distill = ["burn/autodiff"]
+distill = ["burn/autodiff", "burn/optim"]
 
 [dependencies]
 inferno = { version = "0.12", optional = true, default-features = false }
@@ -112,3 +112,10 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 [[example]]
 name = "vocoder-distill"
 required-features = ["distill"]
+
+[[example]]
+name = "lstm-distill"
+required-features = ["distill"]
+
+[[example]]
+name = "lstm-judge"

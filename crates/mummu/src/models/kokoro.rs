@@ -2299,3 +2299,19 @@ mod tests {
         assert_eq!(Kokoro::style_row(&v, 99)[0], 2.0);
     }
 }
+
+impl Kokoro {
+    /// Every LSTM by its checkpoint name: the duration encoder's, the
+    /// duration head's, the shared F0/N one and the text encoder's. What
+    /// layer-wise distillation ([`crate::nn::tap`]) taps and replaces.
+    #[must_use]
+    pub fn lstms(&self) -> Vec<(String, &BiLstm)> {
+        let p = &self.predictor;
+        let mut v: Vec<(String, &BiLstm)> =
+            p.dur_lstms.iter().enumerate().map(|(l, x)| (format!("predictor.text_encoder.lstms.{}", 2 * l), &**x)).collect();
+        v.push(("predictor.lstm".into(), &*p.lstm));
+        v.push(("predictor.shared".into(), &*p.shared));
+        v.push(("text_encoder.lstm".into(), &*self.text_encoder.lstm));
+        v
+    }
+}

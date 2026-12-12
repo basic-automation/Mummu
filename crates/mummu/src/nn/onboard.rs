@@ -93,7 +93,9 @@ impl<L: Dense> MoeLayer<L> {
     /// Through the expert path with carried `state`.
     pub fn forward_with(&self, x: Tensor<3>, state: &mut SeqState) -> Tensor<3> {
         let grouped = |x: Tensor<3>| self.dense.dense(x);
-        self.pool.run_seq(0, x, self.layout, self.out_dim, Some(&grouped), state)
+        super::tap::run(super::tap::id(&self.dense), x, |x| {
+            self.pool.run_seq(0, x, self.layout, self.out_dim, Some(&grouped), state)
+        })
     }
 }
 

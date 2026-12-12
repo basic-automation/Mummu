@@ -13,6 +13,8 @@ pub mod ple;
 pub mod qsa;
 pub mod gdn;
 pub mod lstm;
+pub mod bidelta;
+pub mod tap;
 mod linear;
 mod mlp;
 mod moe;

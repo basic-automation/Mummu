@@ -110,6 +110,9 @@ pub struct BiLstm {
     /// The reduced form in use (None: exact). Behind a lock so a knob can
     /// switch it on a shared model.
     reduced: RwLock<Option<Arc<Reduced>>>,
+    /// A distilled stand-in (e.g. a bidirectional `DeltaNet`,
+    /// [`super::bidelta::BiDelta`]) that replaces the recurrence when set.
+    replacement: RwLock<Option<Arc<dyn Fn(Tensor<2>) -> Tensor<2> + Send + Sync>>>,
 }
 
 impl BiLstm {
@@ -117,7 +120,7 @@ impl BiLstm {
     /// `whh`: host `[2][H][4H]`.
     #[must_use]
     pub fn new(wih: Tensor<2>, b: Tensor<1>, whh: Vec<f32>, h: usize) -> Self {
-        Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None) }
+        Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None), replacement: RwLock::new(None) }
     }
 
     /// The exact layer's weights: input projection `[in, 8H]` (forward |
@@ -213,9 +216,31 @@ impl BiLstm {
         }));
     }
 
+    /// Replace the recurrence by `f` (`[T, in]` → `[T, 2H]`), or restore
+    /// it (`None`).
+    pub fn set_replacement(&self, f: Option<Arc<dyn Fn(Tensor<2>) -> Tensor<2> + Send + Sync>>) {
+        *self.replacement.write().expect("lstm lock") = f;
+    }
+
+    /// Whether a replacement is active.
+    #[must_use]
+    pub fn replaced(&self) -> bool {
+        self.replacement.read().expect("lstm lock").is_some()
+    }
+
     /// `x`: `[T, in]` → `[T, 2H]` (forward | reverse).
     #[must_use]
     pub fn fwd(&self, x: Tensor<2>) -> Tensor<2> {
+        let rep = self.replacement.read().expect("lstm lock").clone();
+        super::tap::run(super::tap::id(self), x, |x| match rep {
+            Some(f) => f(x),
+            None => self.fwd_lstm(x),
+        })
+    }
+
+    /// The LSTM itself (exact or reduced), ignoring any replacement.
+    #[must_use]
+    pub fn fwd_lstm(&self, x: Tensor<2>) -> Tensor<2> {
         let t = x.dims()[0];
         let device = x.device();
         let hh = self.h;
