@@ -737,6 +737,39 @@ impl Graph {
         }
     }
 
+    /// [`Self::forward_embeds`] up to the head: the head's input rows
+    /// `[t, hidden]` (after any norm or mix that feeds it).
+    ///
+    /// # Panics
+    /// The graph has no head.
+    pub fn head_input(&self, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<2> {
+        let ids = vec![0u32; x.dims()[1]];
+        match self.run_from(&ids, Some(x), past, cache, device, &Until::Hidden) {
+            Err(h) => {
+                let [b, t, d] = h.dims();
+                h.reshape([b * t, d])
+            }
+            Ok(_) => unreachable!("Until::Hidden never returns logits"),
+        }
+    }
+
+    /// The head's weight `[hidden, vocab]` quantized to Q8 for drafting:
+    /// a quarter of the f32 bytes per drafted token, for a proposal the
+    /// trunk verifies exactly anyway. Made once per graph, on the host
+    /// only (`None` elsewhere, or for a tied or already-quantized head).
+    pub fn draft_head(&self) -> Option<Tensor<2>> {
+        self.draft_head
+            .get_or_init(|| {
+                let w = self.nodes.iter().find_map(|n| match &n.block {
+                    Block::Head(Head::Linear(l)) => Some(l.weight.val()),
+                    _ => None,
+                })?;
+                (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
+                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, w))
+            })
+            .clone()
+    }
+
     pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {
         match self.run(ids, past, cache, device, &Until::Hidden) {
             Err(h) => h,
