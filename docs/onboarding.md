@@ -96,7 +96,12 @@ removed from the runtime.
 
 ### 7. Let auto tune it
 Nothing model-specific to do: `auto` sees the new model's quant sites, expert
-pools and knobs, and tunes them like any other.
+pools and knobs, and tunes them like any other. Every pool gets the same knob
+set from `auto::pool_knobs` (top-k or keep-fraction, lookahead prefetch, the
+miss split, expert placement), judged by the standard text or speech judge.
+A graph-runner language model is tuned by `auto::tune_graph`;
+`mummu::init` tunes every registered model kind (`InitModel::Kokoro`,
+`InitModel::Lm`) in the background.
 
 ## Generalising a feature
 
@@ -108,7 +113,7 @@ A feature is generalised when any model can use it without new code. Ask:
   attention is a cross-attention kind any decoder can use.
 - **Where does it live?**
   - **Graph node:** a computation, for example hyper-connections, PLE, QSA, expand, STFT.
-  - **Pool feature:** how experts are stored or run, for example int8 experts, remote tiers, remote/local overlap, Hadamard folds.
+  - **Pool feature:** how experts are stored, placed or run, for example int8 experts, tiers and placement, staging (`ExpertExec::copy_to`), lookahead, the miss split, remote/local overlap, Hadamard folds.
   - **Runner feature:** how the graph executes, for example static decode, device placement, streaming windows, thread pools, profiling and tracing.
   - **Decode feature:** generation strategy, for example speculative drafters (n-gram, MTP).
 - **Does auto decide when it's used?** If it trades speed against anything,
@@ -119,14 +124,19 @@ A feature is generalised when any model can use it without new code. Ask:
 | Came from | Feature | Now shared as |
 |---|---|---|
 | qwen35 | Hadamard folds | node property; folded keep-all path in the pool |
-| qwen35 | remote FFN pool, working-set plan | `ExpertPool` tiers |
+| qwen35 | remote FFN pool | `ExpertPool` tiers; cluster vs whole-layer granularity is the planner's call (`placement::cluster_tiers`) |
 | qwen35 | remote/local FFN overlap | pool feature for every tiered MoE |
-| qwen35 | `ffn_skip_tau` | the pool's keep-fraction |
+| qwen35 | host-staged clusters (`StagedExpert`) | pool staging (`ExpertPool::stage_unit`, `ExpertExec::copy_to`) for every expert kind |
+| qwen35 | `ffn_skip_tau` | the pool's keep-fraction, an auto knob for every pool with more than one unit per layer (`auto::pool_knobs`) |
+| olmoe | tier planning (`tier::plan_tiers`) | one placement planner for every pool (`nn::placement`) |
+| olmoe | per-request re-tier (`moe_adapt`) | the pool's placement controller (`ExpertPool::placement_step`) |
+| qwen4exp | hot/cold placement (f32 hot experts, cold on slow cores) | placement's fast tier + `set_cold_pool`, the `hot-placement` knob for every pool |
+| qwen4exp | file-backed bank read-ahead | in-place staging (`stages_in_place`), lookahead for every pool |
 | qwen35 | layers split across devices | per-node device placement |
 | qwen35 | lookahead verify, pool/residual/layer traces | runner diagnostics under `MUMMU_TRACE` |
 | qwen35 | head-skipping `forward_advance` | every graph model |
 | qwen3 | embedding pooling, static cache | `onboard::pool`, `static_step` |
-| olmoe | next-router prefetch | pool feature |
+| olmoe | next-router prefetch | pool feature, offered for every staging pool |
 | qwen4exp | hyper-connections, per-layer n-gram embeddings | `nn/hyper.rs`, `nn/ple.rs` |
 | qwen4exp | sparse-attention indexer | `nn/qsa.rs` node |
 | qwen4exp | MTP layer | a draft source for speculative decoding, for any model with MTP layers |
@@ -140,7 +150,9 @@ A feature is generalised when any model can use it without new code. Ask:
 
 ## Rules of thumb
 
-- **No user flags.** Debug output goes through the single `MUMMU_TRACE=<list>`. Tuning can be disabled with `MUMMU_AUTO=off|trace`.
-- **Caches and downloads go under Mummu's managed dirs**, `persist::models_dir()`. Hosted weights are verified by sha256.
+- **No user flags.** Debug output goes through the single `MUMMU_TRACE=<list>`. Tuning can be disabled with `MUMMU_AUTO=off|trace`. Placement, packing, caches and skipping have no variables: the planner and auto decide them.
+- **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. A server asks the planner; it does not decide placement itself.
+- **Every expert kind stages.** A new `ExpertExec` implements `copy_to` (or `stages_in_place`), so lookahead, the miss split and placement work for it without new code.
+- **Caches and downloads go under Mummu's managed dirs**, `persist::dir()` / `persist::models_dir()`, sized from free space (`diskcache::managed`, the pack beside the model). Hosted weights are verified by sha256.
 - **The default path is never slower than the plain one.** A feature that loses on a machine is switched off there by auto.
 - **When in doubt, it's general.**
