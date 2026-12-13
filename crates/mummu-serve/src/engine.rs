@@ -1409,6 +1409,7 @@ fn tier_used_bytes(backend: BackendChoice) -> u64 {
 fn tier_devices(
     main: BackendChoice,
     trunk_bytes: u64,
+    pack: &mummu::pack::Pack,
 ) -> Vec<(BackendChoice, mummu::tier::TierDevice)> {
     use mummu::tier::{DeviceClass, Precision, TierDevice};
     let budget = |b: BackendChoice| {
@@ -1424,68 +1425,14 @@ fn tier_devices(
             _ => raw.saturating_sub(placement::nonweight_estimate()),
         }
     };
-    // `speed` ranks devices for this workload. Measured on the reference box
-    // for the decode shape `[1,5120]x[5120,6144]`, WARM and averaged over 20
-    // iterations (`examples/{qmatmul-probe,cpu-matmul-probe}.rs`):
-    //
-    //   CUDA native q_matmul   0.08 ms        CPU (flex)   4.72 ms
-    //
-    // The GPU is ~59x faster, so it ranks first and `plan_tiers` fills it
-    // before spilling to the CPU.
-    //
-    // History worth keeping, because it cost a wrong decision: an earlier
-    // reading of 96 ms put the GPU ~25x SLOWER and this function ranked the
-    // CPU first on that basis — which sent 1984 of 2048 FFN clusters to the
-    // CPU while 5.2 GiB of VRAM sat idle. That 96 ms was a COLD autotune
-    // cache, i.e. autotune running inside the timing loop, not throughput.
-    // Warm every probe before believing a number.
-    //
-    // `MUMMU_TIER_SPEED=cpu-first` restores the old ordering for a host whose
-    // GPU genuinely is slower (no working native quantized matmul, so every
-    // matmul pays a dequantize — see `nn::compute_weight`).
-    // Three tiers now, ranked from the same decode-shape measurement
-    // (`examples/device-throughput.rs`, 2026-08-23, warm, real pack weight):
-    //
-    //   dGPU 1.59 ms | iGPU 14.15 ms | CPU 13.82 ms (f32)
-    //
-    // The iGPU is level with the CPU, not above it — its value is that it is
-    // an ADDITIONAL worker: run concurrently, it held 14.3 ms while the CPU
-    // ran flat out, so there is no measurable contention for the memory
-    // controller between them. It ranks just above the CPU so overflow
-    // spreads onto it first and the CPU takes what is left, rather than one
-    // device carrying everything while the other idles.
-    // MEASURED throughput, not an ordinal rank. Scheduler A divides work in
-    // proportion to these numbers, so an invented ordering becomes an
-    // invented split: ranking the iGPU 2 against the CPU's 1 — when the two
-    // are level — handed it 457 clusters against the CPU's 64 and made it the
-    // makespan, at which point extra VRAM on the discrete card bought nothing
-    // because the quota, not memory, was binding.
-    //
-    // From `examples/device-throughput.rs` (warm, real pack weight, decode
-    // shape), inverted into work per second and scaled to keep integer
-    // granularity:
-    //
-    //   dGPU  1.59 ms -> 629    iGPU 14.15 ms -> 71    CPU 13.82 ms -> 72
-    //
-    // Re-measure after any change to kernels, dtypes or hardware; these are
-    // facts about this box, not constants of the universe.
-    let decode_speed = |backend: BackendChoice| -> u32 {
-        let cpu_first = std::env::var("MUMMU_TIER_SPEED")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("cpu-first"));
-        // The discrete card, whichever driver reaches it, is the third rate.
-        let measured = if backend == BackendChoice::Cpu {
-            72
-        } else if backend == BackendChoice::IntegratedGpu {
-            71
-        } else {
-            629
-        };
-        // The override exists for a host whose GPU genuinely is the slow one;
-        // invert the ordering without pretending to know its ratios.
-        if cpu_first { 700 - measured } else { measured }
-    };
+    // `speed` is MEASURED throughput, not an ordinal rank: the planner
+    // divides work in proportion to these numbers, so an invented ordering
+    // becomes an invented split (ranking an iGPU 2 against a level CPU's 1
+    // once handed it 457 clusters against 64 and made it the makespan).
+    // Each device is timed on the pack's own decode-shape projection
+    // (`device_speed`, warm, amortized, best of three), so a host whose
+    // GPU is the slow one ranks it last without anyone saying so.
+    let decode_speed = |backend: BackendChoice| -> u32 { device_speed(backend, pack) };
     let mut out = vec![(
         BackendChoice::Cpu,
         TierDevice {
@@ -1575,6 +1522,27 @@ fn tier_devices(
         }
     }
     out
+}
+
+/// A device's measured decode throughput for the planner: projections per
+/// second (×1000 per ms) of the pack's probe projection on `backend`, at the
+/// first stored level of `[F16, Q8, Q4]` (the f32 rung widens F16). Timed
+/// once per (device, projection shape) per process; a device that cannot
+/// run the probe rates 1, so the planner only spills onto it last.
+fn device_speed(backend: BackendChoice, pack: &mummu::pack::Pack) -> u32 {
+    use mummu::pack::Precision;
+    static SPEEDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let shape = pack.entry("blk.0.ffn_gate.weight").map(|e| format!("{:?}", e.shape)).unwrap_or_default();
+    let key = format!("{}/{shape}", label_of(backend));
+    if let Some(&(_, s)) = SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
+        return s;
+    }
+    let device = device_of(backend);
+    let ms = [Precision::F16, Precision::Q8, Precision::Q4].into_iter().find_map(|p| probe_projection_ms(pack, &device, p));
+    let speed = ms.filter(|m| m.is_finite() && *m > 0.0).map_or(1, |m| (1000.0 / m).round().clamp(1.0, f64::from(u32::MAX)) as u32);
+    eprintln!("[mummu-serve] tier speed {}: {speed} ({})", label_of(backend), ms.map_or_else(|| "no probe".into(), |m| format!("{m:.3} ms/projection")));
+    SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, speed));
+    speed
 }
 
 /// One `OLMoE` expert from the pack onto `backend`'s device at `tier`.
@@ -1863,7 +1831,7 @@ fn build_partitioned_qwen35(
         cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30),
         main,
     );
-    let mut devices = tier_devices(main, trunk);
+    let mut devices = tier_devices(main, trunk, &pack);
     cap_ladders_at_source(&mut devices, &pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let main_idx = devices
@@ -2160,7 +2128,7 @@ fn build_tiered_experts(
         .sum();
     let host_need = cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30);
     ensure_host_room(host_need, main);
-    let mut devices = tier_devices(main, trunk);
+    let mut devices = tier_devices(main, trunk, &pack);
     cap_ladders_at_source(&mut devices, &pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let devices = devices;
@@ -3244,18 +3212,22 @@ fn estimate_resident_bytes(f: &GgufFile, policy: mummu::quant::QuantPolicy) -> u
 /// mummu is IDLE.
 const HOST_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Default low-water mark for host RAM. Below this the watcher evicts the CPU
-/// slot rather than waiting for a request to discover the shortage.
-/// `MUMMU_HOST_FLOOR_GB` overrides.
-const HOST_FLOOR_BYTES: u64 = 8 << 30;
-
-/// The host low-water mark, from `MUMMU_HOST_FLOOR_GB` or the default.
+/// The host low-water mark: the RAM the host budget never plans into
+/// ([`backend_budget_gross`] spends at most 85 % of `MemAvailable`), as a
+/// share of total RAM. Below it the watcher evicts the CPU slot rather than
+/// waiting for a request to discover the shortage.
 fn host_floor_bytes() -> u64 {
-    std::env::var("MUMMU_HOST_FLOOR_GB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(HOST_FLOOR_BYTES, |gb| gb << 30)
+    host_floor_of(mummu::backend::inventory().cpu.total_ram_bytes)
 }
+
+/// [`host_floor_bytes`] for a host of `total` bytes (the budget's 16 GiB
+/// fallback when unknown).
+fn host_floor_of(total: Option<u64>) -> u64 {
+    total.unwrap_or(16 << 30) / 100 * (100 - HOST_BUDGET_PERCENT)
+}
+
+/// The share of `MemAvailable` the host budget plans into.
+const HOST_BUDGET_PERCENT: u64 = 85;
 
 /// Start the live placement watch: layers and their precisions follow the
 /// card while the server idles (see `placement`).
@@ -3294,7 +3266,7 @@ pub fn spawn_host_pressure_watch() {
     }
     let floor = host_floor_bytes();
     eprintln!(
-        "[mummu-serve] host-pressure watch: every {}s, floor {} GiB (MUMMU_HOST_FLOOR_GB)",
+        "[mummu-serve] host-pressure watch: every {}s, floor {} GiB (the host budget's headroom)",
         HOST_WATCH_INTERVAL.as_secs(),
         floor >> 30
     );
@@ -3431,7 +3403,7 @@ fn backend_budget_gross(backend: BackendChoice) -> u64 {
             .map_or(INTEGRATED_GPU_BUDGET, |gb| gb << 30),
         BackendChoice::Cpu => {
             let total = inv.cpu.total_ram_bytes.map(|b| b / 4 * 3);
-            let available = mem_available_bytes().map(|b| b / 100 * 85);
+            let available = mem_available_bytes().map(|b| b / 100 * HOST_BUDGET_PERCENT);
             let ram = match (total, available) {
                 (Some(t), Some(a)) => t.min(a),
                 (Some(t), None) => t,
@@ -5015,26 +4987,11 @@ const fn cfg_27b_for_tests() -> qwen35::Qwen35Config {
 mod host_watch_tests {
     use super::*;
 
-    /// Keep env mutation from racing the other tests in this binary.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn the_floor_defaults_and_is_overridable_in_gib() {
-        let _g = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: single-threaded within this test, serialized by ENV_LOCK.
-        unsafe { std::env::remove_var("MUMMU_HOST_FLOOR_GB") };
-        assert_eq!(host_floor_bytes(), HOST_FLOOR_BYTES, "default floor");
-
-        unsafe { std::env::set_var("MUMMU_HOST_FLOOR_GB", "16") };
-        assert_eq!(host_floor_bytes(), 16 << 30, "override is read as GiB");
-
-        // Garbage must not silently become a floor of zero — that would
-        // disable the watcher exactly when someone tried to configure it.
-        unsafe { std::env::set_var("MUMMU_HOST_FLOOR_GB", "not-a-number") };
-        assert_eq!(host_floor_bytes(), HOST_FLOOR_BYTES, "bad value falls back");
-        unsafe { std::env::remove_var("MUMMU_HOST_FLOOR_GB") };
+    fn the_floor_is_the_host_budgets_headroom() {
+        assert_eq!(host_floor_of(Some(100 << 30)), (100 << 30) / 100 * 15);
+        assert_eq!(host_floor_of(None), (16 << 30) / 100 * 15, "unknown RAM: the budget's fallback");
+        assert!(host_floor_bytes() > 0);
     }
 
     #[test]
