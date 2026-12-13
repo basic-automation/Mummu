@@ -1603,7 +1603,7 @@ impl ExpertPool {
                 v.sort_by_key(|r| r.start);
                 v
             };
-            let gp = activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), &all, false));
+            let gp = activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, &all, false));
             let width = gp.dims()[1];
             let whole = (width == inter).then(|| gp.clone());
             let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
@@ -1705,22 +1705,22 @@ impl ExpertPool {
         let gate_over = |cols: &[std::ops::Range<usize>]| match &whole_gate {
             Some(g) if cols.len() == 1 && cols[0] == (0..inter) => g.clone(),
             Some(g) => Tensor::cat(cols.iter().map(|r| g.clone().narrow(1, r.start, r.len())).collect(), 1),
-            None => activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), cols, false)),
+            None => activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, cols, false)),
         };
         let gather = || {
             let gsel = gate_over(&ranges);
-            let up = super::packed_gemv::project_ranges(xt.clone(), &w.up.val(), &ranges, false);
+            let up = super::packed_gemv::project_ranges_param(xt.clone(), &w.up, &ranges, false);
             let mut act = gsel.mul(up);
             if partial_rows {
                 act = act.mul(mask_over(&ranges));
             }
-            super::packed_gemv::project_ranges(act, &w.down.val(), &ranges, true)
+            super::packed_gemv::project_ranges_param(act, &w.down, &ranges, true)
         };
         let dense = || {
-            use super::linear::project;
-            let g = whole_gate.clone().unwrap_or_else(|| activation::silu(project(xt.clone(), w.gate.val())));
-            let act = g.mul(project(xt.clone(), w.up.val()));
-            project(act.mul(mask_over(&[0..inter])), w.down.val())
+            use super::linear::project_param;
+            let g = whole_gate.clone().unwrap_or_else(|| activation::silu(project_param(xt.clone(), &w.gate)));
+            let act = g.mul(project_param(xt.clone(), &w.up));
+            project_param(act.mul(mask_over(&[0..inter])), &w.down)
         };
         let force = |t: Tensor<2>| {
             let _ = t.into_data();

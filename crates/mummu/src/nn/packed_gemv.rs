@@ -325,6 +325,18 @@ pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usi
     x.matmul(wsel)
 }
 
+/// [`project_ranges`] against a `Param`: a native k-quant site
+/// ([`super::kquant`]) runs its own kernels over the ranges
+/// ([`super::kquant::Site::forward_ranges`]; its param value is only a
+/// shape placeholder), any other weight [`project_ranges`].
+#[must_use]
+pub fn project_ranges_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+    match super::kquant::site(&p.id) {
+        Some(site) => site.forward_ranges(x, ranges, rows),
+        None => project_ranges(x, &p.val(), ranges, rows),
+    }
+}
+
 #[backend_extension(Flex)]
 /// Register the host VNNI twin of packed weight `w` built from the float
 /// values `f` it was quantized from; returns an empty `[0]` tensor.

@@ -593,6 +593,41 @@ impl Site {
         }
     }
 
+    /// [`Self::forward`] restricted to index `ranges` of the weight (the
+    /// grouped expert op's contract, [`super::packed_gemv::project_ranges`]):
+    /// output columns (`rows` false) or input rows (`rows` true; `x` holds
+    /// one column per selected row). Through the site's own kernels at its
+    /// precision, never re-quantized: columns are the whole projection's
+    /// columns; a row subset is the whole projection over an input that is
+    /// zero off the selected rows (the same sum). It streams the whole
+    /// weight, so it is never faster than keep-all; auto's timed choice
+    /// sees that and keeps the layer whole.
+    #[must_use]
+    pub fn forward_ranges(&self, x: Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+        let full = if rows { self.w.inp } else { self.w.out };
+        if ranges.len() == 1 && ranges[0] == (0..full) {
+            return self.forward(x);
+        }
+        let device = x.device();
+        let dtype = crate::backend::float_dtype(&device);
+        if rows {
+            let [m, width] = x.dims();
+            let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+            let mut full_x = vec![0f32; m * self.w.inp];
+            for r in 0..m {
+                let mut at = 0;
+                for rg in ranges {
+                    full_x[r * self.w.inp + rg.start..r * self.w.inp + rg.end].copy_from_slice(&xs[r * width + at..r * width + at + rg.len()]);
+                    at += rg.len();
+                }
+            }
+            return self.forward(Tensor::from_data(TensorData::new(full_x, [m, self.w.inp]), (&device, dtype)));
+        }
+        let y = self.forward(x);
+        let parts: Vec<Tensor<2>> = ranges.iter().map(|r| y.clone().narrow(1, r.start, r.len())).collect();
+        if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, 1) }
+    }
+
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
         let [m, _] = x.dims();
         let device = x.device();
@@ -790,5 +825,40 @@ mod tests {
         for (a, b) in native.iter().zip(&f) {
             assert!((a - b).abs() <= 0.05 * b.abs().max(1.0), "{a} vs {b}");
         }
+    }
+
+    /// The grouped range op on a native site: columns are the whole
+    /// projection's columns; a row subset equals the projection of an input
+    /// zeroed off those rows; the param's placeholder is never read.
+    #[test]
+    fn range_op_on_a_native_site() {
+        let device = crate::backend::cpu_device();
+        let (out, inp, m) = (96, 512, 3);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "test-ranges");
+        let s = site(&p.id).expect("site");
+        let mut r = 9u64;
+        let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        let whole = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let cols = [0..32, 64..96];
+        let y = crate::nn::project_ranges_param(x, &p, &cols, false).into_data().try_to_vec::<f32>().expect("f32");
+        for row in 0..m {
+            let want: Vec<f32> = cols.iter().flat_map(|c| whole[row * out + c.start..row * out + c.end].to_vec()).collect();
+            assert_eq!(&y[row * 64..(row + 1) * 64], &want[..]);
+        }
+        let rows = [0..256, 384..512];
+        let sub: Vec<f32> = (0..m).flat_map(|row| rows.iter().flat_map(|rg| xs[row * inp + rg.start..row * inp + rg.end].to_vec()).collect::<Vec<_>>()).collect();
+        let mut zeroed = vec![0f32; m * inp];
+        for row in 0..m {
+            for rg in &rows {
+                zeroed[row * inp + rg.start..row * inp + rg.end].copy_from_slice(&xs[row * inp + rg.start..row * inp + rg.end]);
+            }
+        }
+        let xr = Tensor::<2>::from_data(TensorData::new(sub, [m, 384]), &device);
+        let got = crate::nn::project_ranges_param(xr, &p, &rows, true).into_data().try_to_vec::<f32>().expect("f32");
+        let want = s.forward(Tensor::<2>::from_data(TensorData::new(zeroed, [m, inp]), &device)).into_data().try_to_vec::<f32>().expect("f32");
+        assert_eq!(got, want);
+        assert!(got.iter().any(|v| *v != 0.0), "not the placeholder");
     }
 }

@@ -79,7 +79,7 @@ impl ClusterView {
     /// through the layer's own (possibly packed) blocks — the same kernel
     /// and terms the pool's grouped path uses for these columns.
     fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
-        burn::tensor::activation::silu(crate::nn::project_ranges(x, &self.whole.gate.val(), &self.ranges, false))
+        burn::tensor::activation::silu(crate::nn::project_ranges_param(x, &self.whole.gate, &self.ranges, false))
     }
 }
 
@@ -129,9 +129,9 @@ impl ExpertExec for ClusterView {
     }
 
     fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
-        let up = crate::nn::project_ranges(x.clone(), &self.whole.up.val(), &self.ranges, false);
+        let up = crate::nn::project_ranges_param(x.clone(), &self.whole.up, &self.ranges, false);
         let act = self.gate_act(x).mul(up);
-        crate::nn::project_ranges(act, &self.whole.down.val(), &self.ranges, true)
+        crate::nn::project_ranges_param(act, &self.whole.down, &self.ranges, true)
     }
 
     fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
@@ -141,7 +141,7 @@ impl ExpertExec for ClusterView {
         // router reads it (same columns, same order, same scale).
         let probe = crate::nn::moe::probe_ranges(&self.ranges, self.stride.load(std::sync::atomic::Ordering::Relaxed));
         let scale = crate::nn::moe::probe_scale(&self.ranges, &probe);
-        let g = burn::tensor::activation::silu(crate::nn::project_ranges(xt, &self.whole.gate.val(), &probe, false));
+        let g = burn::tensor::activation::silu(crate::nn::project_ranges_param(xt, &self.whole.gate, &probe, false));
         let g = g.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
         let w = g.len() / rows.max(1);
         (0..rows).map(|r| g[r * w..(r + 1) * w].iter().map(|x| x * x).sum::<f32>() * scale).collect()
