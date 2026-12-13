@@ -43,7 +43,7 @@ pub mod packed_gemv;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
-    SparseMoe, set_experts_only,
+    SparseMoe, route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };

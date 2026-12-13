@@ -660,6 +660,10 @@ pub trait ExpertExec: Send + Sync {
     /// ([`ExpertPool::set_whole`]), ascending: what the grouped path gathers
     /// to run every active expert of a layer in one call. `None` for an
     /// expert that holds weights of its own (or a staged copy).
+    /// The pool's router gate sample stride, for a unit that computes its
+    /// own gate energy ([`ExpertPool::set_probe_stride`]).
+    fn set_probe_stride(&self, _stride: usize) {}
+
     fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
         None
     }
@@ -869,6 +873,8 @@ pub struct ExpertPool {
     /// whose gate energy covers this share of the row's total run, the rest
     /// are skipped. `1.0` = every unit runs (the exact path).
     keep: std::sync::atomic::AtomicU32,
+    /// The router's gate sample stride ([`probe_ranges`]): 1 = whole gate.
+    probe_stride: std::sync::atomic::AtomicUsize,
     /// Cap on a routed MoE's top-k (0 = the model's own k).
     k_cap: std::sync::atomic::AtomicUsize,
     /// Hot/cold placement: `hot[layer][e]` marks units in the fast tier.
@@ -925,6 +931,7 @@ impl ExpertPool {
             placement: std::sync::Mutex::new(None),
             whole,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+            probe_stride: std::sync::atomic::AtomicUsize::new(1),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
             hot,
             cold_pool: std::sync::RwLock::new(None),
@@ -1581,37 +1588,52 @@ impl ExpertPool {
         // The router reads a sample of each unit's gate ([`probe_ranges`]),
         // not the whole gate projection: the same per-column kernel a unit
         // run alone reads ([`probe_energy`]), so both see the same energies.
-        let probes: Vec<Vec<std::ops::Range<usize>>> = views.iter().map(|v| probe_ranges(v)).collect();
-        let all: Vec<std::ops::Range<usize>> = {
-            let mut v: Vec<_> = probes.iter().flatten().cloned().collect();
-            v.sort_by_key(|r| r.start);
-            v
+        let energies_at = |stride: usize| -> Vec<Vec<f32>> {
+            let probes: Vec<Vec<std::ops::Range<usize>>> = views.iter().map(|v| probe_ranges(v, stride)).collect();
+            let all: Vec<std::ops::Range<usize>> = {
+                let mut v: Vec<_> = probes.iter().flatten().cloned().collect();
+                v.sort_by_key(|r| r.start);
+                v
+            };
+            let gp = activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), &all, false));
+            let width = gp.dims()[1];
+            let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
+            let mut col = std::collections::HashMap::new();
+            let mut at = 0;
+            for r in &all {
+                col.insert(r.start, at);
+                at += r.len();
+            }
+            // Per unit and row: the sampled gate energy, scaled to the unit.
+            views
+                .iter()
+                .zip(&probes)
+                .map(|(v, p)| {
+                    let scale = probe_scale(v, p);
+                    (0..bt)
+                        .map(|r| {
+                            let row = &gh[r * width..(r + 1) * width];
+                            let e: f32 = p.iter().flat_map(|rg| row[col[&rg.start]..col[&rg.start] + rg.len()].iter()).map(|x| x * x).sum();
+                            e * scale
+                        })
+                        .collect()
+                })
+                .collect()
         };
-        let gp = activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), &all, false));
-        let width = gp.dims()[1];
-        let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
-        let mut col = std::collections::HashMap::new();
-        let mut at = 0;
-        for r in &all {
-            col.insert(r.start, at);
-            at += r.len();
-        }
-        // Per unit and row: the sampled gate energy, scaled to the unit.
-        let energies: Vec<Vec<f32>> = views
-            .iter()
-            .zip(&probes)
-            .map(|(v, p)| {
-                let scale = probe_scale(v, p);
-                (0..bt)
-                    .map(|r| {
-                        let row = &gh[r * width..(r + 1) * width];
-                        let e: f32 = p.iter().flat_map(|rg| row[col[&rg.start]..col[&rg.start] + rg.len()].iter()).map(|x| x * x).sum();
-                        e * scale
-                    })
-                    .collect()
-            })
-            .collect();
+        let stride = self.probe_stride();
+        let energies = energies_at(stride);
         let rows_per_exec = Self::rows_from_energies(&energies, bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
+        if route_check() && stride > 1 {
+            // Check hook: the units the whole gate would pick on this input.
+            let exact = Self::rows_from_energies(&energies_at(1), bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
+            for (a, b) in rows_per_exec.iter().zip(&exact) {
+                let both = a.iter().filter(|r| b.contains(r)).count() as u64;
+                let c = &ROUTE_AGREE;
+                c[0].fetch_add(both, std::sync::atomic::Ordering::Relaxed);
+                c[1].fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                c[2].fetch_add(a.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         // The active units, their ranges coalesced (adjacent views merge).
         let mut active: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
         for (e, v) in views.iter().enumerate() {
@@ -2052,6 +2074,25 @@ impl ExpertPool {
     #[must_use]
     pub fn keep_fraction(&self) -> f32 {
         f32::from_bits(self.keep.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The router's gate sample stride (1: the whole gate).
+    #[must_use]
+    pub fn probe_stride(&self) -> usize {
+        self.probe_stride.load(std::sync::atomic::Ordering::Relaxed).max(1)
+    }
+
+    /// Set the router's gate sample stride (every `stride`-th 32-neuron
+    /// block of each unit's gate estimates its energy): what
+    /// [`crate::auto`]'s router-sample knob turns. Units read it too, so a
+    /// unit run alone routes the same.
+    pub fn set_probe_stride(&self, stride: usize) {
+        self.probe_stride.store(stride.max(1), std::sync::atomic::Ordering::Relaxed);
+        for l in 0..self.num_layers() {
+            for e in 0..self.row_len(l) {
+                self.get(l, e).set_probe_stride(stride.max(1));
+            }
+        }
     }
 
     /// Set the router's keep-fraction (clamped to `(0, 1]`): what
@@ -3435,12 +3476,14 @@ impl SeqState {
 }
 
 /// The router's sample of a unit's neurons (`view`, 32-aligned ranges):
-/// every 4th 32-neuron block, in the view's order, at least one. A quarter
-/// of the gate projection estimates each unit's gate energy
+/// every `stride`-th 32-neuron block, in the view's order, at least one.
+/// `1/stride` of the gate projection estimates each unit's gate energy
 /// ([`probe_scale`] scales it back), so routing costs a fraction of the
-/// layer and partial keep scales with the kept fraction.
+/// layer. Stride 1 is the whole gate (the exact router); the stride is an
+/// auto knob ([`ExpertPool::set_probe_stride`]), judged and timed.
 #[must_use]
-pub(crate) fn probe_ranges(view: &[std::ops::Range<usize>]) -> Vec<std::ops::Range<usize>> {
+pub(crate) fn probe_ranges(view: &[std::ops::Range<usize>], stride: usize) -> Vec<std::ops::Range<usize>> {
+    let stride = stride.max(1);
     const BLOCK: usize = 32;
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let mut i = 0;
@@ -3448,7 +3491,7 @@ pub(crate) fn probe_ranges(view: &[std::ops::Range<usize>]) -> Vec<std::ops::Ran
         let mut s = r.start;
         while s < r.end {
             let e = (s + BLOCK).min(r.end);
-            if i % 4 == 0 {
+            if i % stride == 0 {
                 match out.last_mut() {
                     Some(l) if l.end == s => l.end = e,
                     _ => out.push(s..e),
@@ -3467,6 +3510,33 @@ pub(crate) fn probe_scale(view: &[std::ops::Range<usize>], probe: &[std::ops::Ra
     let n: usize = view.iter().map(std::ops::Range::len).sum();
     let p: usize = probe.iter().map(std::ops::Range::len).sum();
     n as f32 / p.max(1) as f32
+}
+
+static ROUTE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROUTE_AGREE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn route_check() -> bool {
+    ROUTE_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Check hook, not a setting: while on, every sampled-gate routing decision
+/// is compared with the whole gate's on the same input. Turning it on
+/// clears the tally.
+#[doc(hidden)]
+pub fn set_route_check(on: bool) {
+    for c in &ROUTE_AGREE {
+        c.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    ROUTE_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The route check's tally: (unit-row picks both made, picks the whole gate
+/// made, picks the sample made).
+#[doc(hidden)]
+#[must_use]
+pub fn route_check_tally() -> (u64, u64, u64) {
+    let l = |i: usize| ROUTE_AGREE[i].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
 }
 
 static EXPERTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

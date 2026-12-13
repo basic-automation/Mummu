@@ -41,6 +41,8 @@ pub struct ClusterView {
     idx: Tensor<1, Int>,
     /// The same neurons as contiguous ranges (what the grouped path gathers).
     ranges: Vec<std::ops::Range<usize>>,
+    /// The pool's router gate sample stride.
+    stride: std::sync::atomic::AtomicUsize,
     tier: crate::tier::Tier,
 }
 
@@ -60,7 +62,7 @@ impl ClusterView {
                 _ => ranges.push(j..j + 1),
             }
         }
-        Self { whole: whole.clone(), idx, ranges, tier: crate::tier::Tier { device: 0, precision } }
+        Self { whole: whole.clone(), idx, ranges, stride: std::sync::atomic::AtomicUsize::new(1), tier: crate::tier::Tier { device: 0, precision } }
     }
 
     /// A projection's weight, float (a quantized one is read through its
@@ -116,6 +118,10 @@ impl ExpertExec for ClusterView {
         Some(&self.ranges)
     }
 
+    fn set_probe_stride(&self, stride: usize) {
+        self.stride.store(stride, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
         let device = self.idx.device();
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
@@ -133,7 +139,7 @@ impl ExpertExec for ClusterView {
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
         // The router's sample of this unit's gate, as the pool's grouped
         // router reads it (same columns, same order, same scale).
-        let probe = crate::nn::moe::probe_ranges(&self.ranges);
+        let probe = crate::nn::moe::probe_ranges(&self.ranges, self.stride.load(std::sync::atomic::Ordering::Relaxed));
         let scale = crate::nn::moe::probe_scale(&self.ranges, &probe);
         let g = burn::tensor::activation::silu(crate::nn::project_ranges(xt, &self.whole.gate.val(), &probe, false));
         let g = g.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
@@ -264,6 +270,7 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
         .collect();
     let pool = pool_of_folded(&layers, &views, &folds);
     pool.set_keep_fraction(old.keep_fraction());
+    pool.set_probe_stride(old.probe_stride());
     for (l, &ni) in ffns.iter().enumerate() {
         let Block::Ffn(old) = &g.nodes[ni].block else { unreachable!("ffn_nodes") };
         let remote = old.remote.clone();

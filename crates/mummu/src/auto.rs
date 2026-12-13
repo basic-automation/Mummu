@@ -378,7 +378,7 @@ pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
 fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>) -> Result<Vec<usize>, String> {
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let trace = trace_on();
-    let key = format!("knobs-v7-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
+    let key = format!("knobs-v8-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let cached = if off {
         None
@@ -555,6 +555,20 @@ pub const LM_SAMPLE_STEPS: usize = 49;
 /// Keep-fractions the FFN router knob steps through (setting 0 exact).
 pub const FFN_KEEP_STEPS: [f32; 7] = [1.0, 0.97, 0.94, 0.9, 0.85, 0.8, 0.7];
 
+/// Gate sample strides the FFN router-sample knob steps through (setting 0
+/// the whole gate, exact routing): the router estimates each unit's gate
+/// energy from `1/stride` of its gate ([`crate::nn::ExpertPool::set_probe_stride`]).
+pub const FFN_PROBE_STEPS: [usize; 4] = [1, 2, 4, 8];
+
+/// The FFN router's gate-sample knob over `pool` (views of whole layers).
+#[must_use]
+pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len() },
+        Box::new(move |s| pool.set_probe_stride(FFN_PROBE_STEPS[s.min(FFN_PROBE_STEPS.len() - 1)])),
+    )
+}
+
 /// The shared FFN-router knob over `pool`.
 #[must_use]
 pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
@@ -586,7 +600,7 @@ pub fn tune_ffn_router<M: crate::models::CausalLm>(
 /// the weights tuned under `id` (`None`: not tuned here yet).
 #[must_use]
 pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
-    let key = format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("knobs-v8-{id}-{}", crate::persist::cpu_fingerprint());
     let c: KnobCache = serde_json::from_str(&crate::persist::read(&key)?).ok()?;
     c.picks.iter().find(|(n, _)| n == knob).map(|(_, s)| *s)
 }
@@ -595,7 +609,7 @@ pub fn cached_pick(id: &str, knob: &str) -> Option<usize> {
 /// this machine?
 #[must_use]
 pub fn knobs_cached(id: &str) -> bool {
-    crate::persist::read(&format!("knobs-v7-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
+    crate::persist::read(&format!("knobs-v8-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
 }
 
 /// Units per layer a converted dense FFN is clustered into before its
@@ -727,7 +741,12 @@ pub fn pool_knobs(
     let mut knobs = Vec::new();
     match top_k {
         Some(k) => knobs.push(moe_top_k_knob(Arc::clone(pool), k)),
-        None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => knobs.push(ffn_router_knob(Arc::clone(pool))),
+        None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => {
+            knobs.push(ffn_router_knob(Arc::clone(pool)));
+            if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1 && pool.get(l, 0).view_ranges().is_some()) {
+                knobs.push(ffn_probe_knob(Arc::clone(pool)));
+            }
+        }
         None => {}
     }
     if pool.stageable() {
@@ -863,7 +882,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
     let ckey = format!("calib-{key}");
     let tkey = format!("threads-{key}");
-    let kkey = format!("knobs-v7-{key}");
+    let kkey = format!("knobs-v8-{key}");
     let bg = BG_POOL.with(|p| p.borrow().clone());
     if bg.is_none() && background_pending(&m.weights_id()) {
         let cached = |k: &str| crate::persist::read(k).is_some();
