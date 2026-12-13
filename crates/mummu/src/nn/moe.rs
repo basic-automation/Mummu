@@ -901,7 +901,7 @@ pub struct ExpertPool {
     miss_ctl: std::sync::Mutex<std::collections::HashMap<usize, crate::adapt::Controller>>,
     /// Per layer and kept-fraction quarter: measured ns of a partial
     /// sequence layer gathered / whole-then-picked, and calls so far.
-    seq_cost: Vec<[[std::sync::atomic::AtomicU64; 4]; 8]>,
+    seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
 }
 
 impl ExpertPool {
@@ -1720,8 +1720,20 @@ impl ExpertPool {
         let force = |t: Tensor<2>| {
             let _ = t.into_data();
         };
-        let way = self.fastest(layer, sel * 4 / inter.max(1) + if bt > 1 { 4 } else { 0 }, &[&|| force(gather()), &|| force(dense())]);
-        Some(if way == 0 { gather() } else { dense() })
+        // Third: the whole layer unmasked (keep-all). Partial keep is a
+        // speed setting, so where it cannot beat keep-all the layer runs
+        // keep-all: never slower, and exact.
+        let keep_all = || w.swiglu(xt.clone());
+        let way = self.fastest(
+            layer,
+            sel * 4 / inter.max(1) + if bt > 1 { 4 } else { 0 },
+            &[&|| force(gather()), &|| force(dense()), &|| force(keep_all())],
+        );
+        Some(match way {
+            0 => gather(),
+            1 => dense(),
+            _ => keep_all(),
+        })
     }
 
     /// Per unit, the rows it runs from its gate `energies` (`[unit][row]`):
@@ -3208,6 +3220,7 @@ mod tests {
         for seed in 0..4 {
             let x = Tensor::<2>::random([1, h], Distribution::Uniform(-1.0, 1.0 + seed as f64), &device);
             for k in [1, 4, 8] {
+                let _hook = experts_only_lock();
                 let routing = m.route(x.clone(), k, true);
                 assert!(m.run_local_grouped(&x, &routing).is_some(), "grouped path engages");
                 let g = vec2(m.run_local(&x, &routing));
@@ -3561,6 +3574,14 @@ pub fn set_experts_only(on: bool) {
     EXPERTS_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tests that flip [`set_experts_only`] hold this, so a parallel test's
+/// grouped run never sees the hook on (or its alone run off).
+#[cfg(test)]
+pub(crate) fn experts_only_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn experts_only() -> bool {
     EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -3682,12 +3703,21 @@ impl ExpertPool {
                 let way = self.fastest(
                     layer,
                     chans.len() * 4 / out_dim.max(1),
-                    &[&|| force(gather()), &|| force(dense()), &|| force(per_expert(&mut SeqState::new()))],
+                    &[
+                        &|| force(gather()),
+                        &|| force(dense()),
+                        &|| force(per_expert(&mut SeqState::new())),
+                        &|| {
+                            let _ = g(x.clone(), &full).into_data();
+                        },
+                    ],
                 );
                 match way {
                     0 => gather(),
                     1 => dense(),
-                    _ => per_expert(state),
+                    2 => per_expert(state),
+                    // Keep-all: partial keep never runs slower than it.
+                    _ => return g(x, &full),
                 }
             }
         } else {
@@ -3721,7 +3751,7 @@ impl ExpertPool {
 }
 
 impl ExpertPool {
-    /// For a partial layer: which of the equivalent `ways` (at most 3) is
+    /// For a partial layer: which of the `ways` (at most 4) is
     /// fastest, decided by measurement per layer and `bucket` (kept quarter,
     /// plus 4 for multi-row calls): each way is timed on its first calls
     /// (the probe forces its result, which is dropped), then the fastest is
@@ -3730,8 +3760,8 @@ impl ExpertPool {
     fn fastest(&self, layer: usize, bucket: usize, ways: &[&dyn Fn()]) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let cell = &self.seq_cost[layer][bucket.min(7)];
-        let calls = cell[3].fetch_add(1, Relaxed);
-        let best = |cell: &[std::sync::atomic::AtomicU64; 4]| {
+        let calls = cell[4].fetch_add(1, Relaxed);
+        let best = |cell: &[std::sync::atomic::AtomicU64; 5]| {
             (0..ways.len()).min_by_key(|&w| cell[w].load(Relaxed)).unwrap_or(0)
         };
         let winner = best(cell);
@@ -3836,10 +3866,17 @@ impl ExpertPool {
                         let _ = q.conv_plan(xq, xs, t, &mut o, accumulate, plan);
                     },
                     &|| alone(&mut out.to_vec()),
+                    &|| {
+                        let mut o = out.to_vec();
+                        let _ = q.conv_plan(xq, xs, t, &mut o, accumulate, &Plan { out_groups: None, ..*plan });
+                    },
                 ],
             );
-            if way == 0 {
-                return q.conv_plan(xq, xs, t, out, accumulate, plan);
+            match way {
+                0 => return q.conv_plan(xq, xs, t, out, accumulate, plan),
+                1 => {}
+                // Keep-all: every lane group (partial keep never slower).
+                _ => return q.conv_plan(xq, xs, t, out, accumulate, &Plan { out_groups: None, ..*plan }),
             }
         }
         alone(out);

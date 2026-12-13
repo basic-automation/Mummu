@@ -609,6 +609,7 @@ mod tests {
             for acc in [false, true] {
                 let base: Vec<f32> = (0..t * cop).map(|i| (i % 7) as f32 * 0.1).collect();
                 let (mut a, mut b) = (base.clone(), base.clone());
+                let _hook = crate::nn::moe::experts_only_lock();
                 let pa = m.run_int8(&q, &xq, &xs, t, &mut a, acc, &Plan::default());
                 crate::nn::set_experts_only(true);
                 let pb = m.run_int8(&q, &xq, &xs, t, &mut b, acc, &Plan::default());

@@ -720,11 +720,16 @@ pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chu
     }
     out.par_chunks_mut(16).enumerate().for_each(|(t, chunk)| {
         let mut combined = vec![0.0f32; w.groups()];
+        let groups = combined.len();
         for (i, o) in chunk.iter_mut().enumerate() {
             let n = row_of(t * 16 + i);
             let rs = w.row_scales(n);
-            for g in 0..combined.len() {
-                combined[g] = rs[g].to_f32() * acts.scales[g];
+            // Only the read chunks' scales (`2c`, `2c + 1`; `2c` alone is
+            // the tail group).
+            for &c in chunks {
+                for g in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
+                    combined[g] = rs[g].to_f32() * acts.scales[g];
+                }
             }
             #[cfg(target_arch = "x86_64")]
             {

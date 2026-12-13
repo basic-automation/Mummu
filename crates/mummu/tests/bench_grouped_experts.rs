@@ -124,3 +124,43 @@ fn vocoder_layers() {
         });
     }
 }
+
+/// The range kernel's per-neuron cost against the whole-layer GEMV (qwen2
+/// FFN shapes): columns (up, 1536 → 8960) and input rows (down, 8960 →
+/// 1536) at 1/4 of the neurons in 32-neuron clusters.
+#[test]
+#[ignore = "timing"]
+fn range_kernel_per_neuron_cost() {
+    use mummu::flex::kernels::{PackedQ4, gemv_q4n_auto, gemv_q4n_auto_sparse};
+    let (h, inter) = (1536usize, 8960usize);
+    let rnd = |n: usize| (0..n).map(|i| ((i * 2654435761) % 1000) as f32 / 500.0 - 1.0).collect::<Vec<f32>>();
+    let up = PackedQ4::from_f32(&rnd(h * inter), h, inter);
+    let down = PackedQ4::from_f32(&rnd(inter * h), inter, h);
+    let x = rnd(h);
+    let a = rnd(inter);
+    // Every 4th 32-neuron cluster.
+    let idx: Vec<usize> = (0..inter).filter(|j| (j / 32) % 4 == 0).collect();
+    let mut chunks: Vec<usize> = idx.iter().map(|k| k / 64).collect();
+    chunks.dedup();
+    let mut sparse_a = vec![0f32; inter];
+    for &k in &idx {
+        sparse_a[k] = a[k];
+    }
+    let t = |f: &mut dyn FnMut()| {
+        f();
+        let s = Instant::now();
+        for _ in 0..200 {
+            f();
+        }
+        s.elapsed().as_secs_f64() * 1e6 / 200.0
+    };
+    let mut o1 = vec![0f32; inter];
+    let mut o2 = vec![0f32; idx.len()];
+    let full_up = t(&mut || gemv_q4n_auto(&up, &x, &mut o1));
+    let part_up = t(&mut || gemv_q4n_auto_sparse(&up, &x, Some(&idx), None, &mut o2));
+    let mut o3 = vec![0f32; h];
+    let full_down = t(&mut || gemv_q4n_auto(&down, &a, &mut o3));
+    let part_down = t(&mut || gemv_q4n_auto_sparse(&down, &sparse_a, None, Some(&chunks), &mut o3));
+    println!("up   full {full_up:.1} us   1/4 columns {part_up:.1} us   ratio {:.2}", part_up / full_up);
+    println!("down full {full_down:.1} us   1/4 rows    {part_down:.1} us   ratio {:.2}", part_down / full_down);
+}
