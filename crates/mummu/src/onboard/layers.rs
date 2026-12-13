@@ -322,12 +322,20 @@ impl MoeLayer<Conv> {
     }
 
     /// Experts again from the dense layer (after its weights or int8 form
-    /// changed), keeping the pool's keep fraction.
+    /// changed), hot-swapped into the same pool, so whoever holds the pool
+    /// (its knobs, placement) keeps it.
     fn rebuild(&mut self) {
         let n = self.pool.row_len(0);
-        let keep = self.pool.keep_fraction();
-        self.pool = Arc::new(ExpertPool::new(vec![conv_experts(&self.dense, n)]));
-        self.pool.set_keep_fraction(keep);
+        let experts = conv_experts(&self.dense, n);
+        if experts.len() == n {
+            for (e, x) in experts.into_iter().enumerate() {
+                drop(self.pool.swap(0, e, x));
+            }
+        } else {
+            let keep = self.pool.keep_fraction();
+            self.pool = Arc::new(ExpertPool::new(vec![experts]));
+            self.pool.set_keep_fraction(keep);
+        }
     }
 
     /// The host int8 path through the expert pool: pre-quantised time-major

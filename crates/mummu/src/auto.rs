@@ -873,6 +873,37 @@ pub fn pool_knobs(
     knobs
 }
 
+/// [`pool_knobs`] for a model whose layers each have their own pool (a
+/// model onboarded layer by layer, e.g. Kokoro): the same knob set, each
+/// knob setting every pool that offers it at once (one knob per name, not
+/// one per layer). `id` keys each pool's persisted state (`{id}-p{i}`).
+#[must_use]
+pub fn joint_pool_knobs(
+    pools: &[Arc<crate::nn::ExpertPool>],
+    device: &burn::tensor::Device,
+    id: &str,
+) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
+    let mut joint: Vec<(Knob, Vec<(usize, Box<dyn Fn(usize)>)>)> = Vec::new();
+    for (i, pool) in pools.iter().enumerate() {
+        for (k, f) in pool_knobs(pool, None, device, &format!("{id}-p{i}")) {
+            match joint.iter_mut().find(|(j, _)| j.name == k.name) {
+                Some((j, fs)) => {
+                    j.settings = j.settings.max(k.settings);
+                    fs.push((k.settings, f));
+                }
+                None => joint.push((k.clone(), vec![(k.settings, f)])),
+            }
+        }
+    }
+    joint
+        .into_iter()
+        .map(|(k, fs)| {
+            let set: Box<dyn Fn(usize)> = Box::new(move |s| fs.iter().for_each(|(n, f)| f(s.min(n - 1))));
+            (k, set)
+        })
+        .collect()
+}
+
 /// [`pool_knobs`] for a pooled routed `MoE` of top-k `k`.
 #[must_use]
 pub fn pooled_moe_knobs(

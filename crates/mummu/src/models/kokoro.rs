@@ -80,6 +80,15 @@ type Res<T> = Result<T, KokoroError>;
 struct Weights {
     map: HashMap<String, (Vec<usize>, Vec<f32>)>,
     device: Device,
+    /// Every layer's expert pool, as loaded: the shared pool knobs tune them.
+    pools: Vec<std::sync::Arc<crate::nn::ExpertPool>>,
+}
+
+impl Weights {
+    fn pooled<L>(&mut self, l: onboard::MoeLayer<L>) -> onboard::MoeLayer<L> {
+        self.pools.push(std::sync::Arc::clone(l.pool()));
+        l
+    }
 }
 
 impl Weights {
@@ -102,6 +111,7 @@ impl Weights {
         Ok(Self {
             map,
             device: device.clone(),
+            pools: Vec::new(),
         })
     }
 
@@ -182,7 +192,8 @@ impl Weights {
 fn load_lin(w: &mut Weights, p: &str) -> Res<Lin> {
     let b = format!("{p}.bias");
     let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-    Ok(onboard::linear(linear_from(w.mat_t(&format!("{p}.weight"))?, bias), onboard::EXPERTS))
+    let l = onboard::linear(linear_from(w.mat_t(&format!("{p}.weight"))?, bias), onboard::EXPERTS);
+    Ok(w.pooled(l))
 }
 
 /// Every Kokoro layer runs on the shared expert path ([`onboard`]).
@@ -210,7 +221,8 @@ impl ConvLoad for Conv {
             .with_stride(stride)
             .with_dilation(dil)
             .with_pad(crate::nn::conv::Pad::Explicit(pad, pad));
-        Ok(onboard::conv(crate::nn::conv::Conv::new(wt, bias, spec), onboard::EXPERTS))
+        let l = onboard::conv(crate::nn::conv::Conv::new(wt, bias, spec), onboard::EXPERTS);
+        Ok(w.pooled(l))
     }
 
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
@@ -227,7 +239,8 @@ impl ConvTLoad for ConvT {
     fn load(w: &mut Weights, p: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Res<Self> {
         let b = format!("{p}.bias");
         let bias = if w.has(&b) { Some(w.t1(&b)?) } else { None };
-        Ok(onboard::conv_t(crate::nn::conv::ConvT::new(w.conv_w(p)?, bias, stride, pad, pad_out, groups), onboard::EXPERTS))
+        let l = onboard::conv_t(crate::nn::conv::ConvT::new(w.conv_w(p)?, bias, stride, pad, pad_out, groups), onboard::EXPERTS);
+        Ok(w.pooled(l))
     }
 
     fn fwd(&self, x: Tensor<3>) -> Tensor<3> {
@@ -309,7 +322,8 @@ fn load_lstm(w: &mut Weights, p: &str) -> Res<Lstm> {
     );
     let h = hf.dims()[0];
     let whh = Tensor::stack::<3>(vec![hf, hr], 0);
-    Ok(onboard::lstm(BiLstm::new(Tensor::cat(vec![f, r], 1), b, readback(whh)?, h)))
+    let l = onboard::lstm(BiLstm::new(Tensor::cat(vec![f, r], 1), b, readback(whh)?, h));
+    Ok(w.pooled(l))
 }
 
 /// StyleTTS2 `AdainResBlk1d`.
@@ -885,8 +899,6 @@ struct Generator {
 
 /// Frame-gate levels: the fraction of calibration frames below the threshold.
 const GATE_QUANTILES: [f32; 5] = [0.02, 0.05, 0.1, 0.2, 0.3];
-/// Channel-expert levels: fraction of routed experts dropped per chunk.
-const MOE_DROP: [f32; 6] = [0.0, 0.125, 0.25, 0.5, 0.75, 1.0];
 /// Magnitude-threshold levels: input-group sparsity target.
 const TEAL_SPARSITY: [f32; 6] = [0.0, 0.02, 0.05, 0.1, 0.2, 0.3];
 /// LSTM unit-pruning levels: fraction of hidden units kept.
@@ -900,7 +912,6 @@ const LSTM_RANK: [f32; 4] = [0.0, 0.75, 0.5, 0.25];
 struct KnobLevels {
     gate: AtomicUsize,
     branch: AtomicUsize,
-    moe: AtomicUsize,
     teal: AtomicUsize,
     lstm_keep: AtomicUsize,
     lstm_rank: AtomicUsize,
@@ -1026,7 +1037,10 @@ impl Generator {
             .then(|| self.gate_levels.get(gate - 1))
             .flatten()
             .and_then(|&threshold| FrameGate { threshold }.plan(energy, t));
-        let moe_drop = MOE_DROP[KnobLevels::get(&kl.moe).min(MOE_DROP.len() - 1)];
+        // The channel-expert drop is the vocoder pools' keep-fraction (the
+        // shared `ffn-keep` pool knob): the int8 host path routes its
+        // calibrated channel experts per chunk at the same fraction.
+        let moe_drop = self.resblocks.first().map_or(0.0, |r| 1.0 - r.convs1[0].pool().keep_fraction());
         let teal = TEAL_SPARSITY[KnobLevels::get(&kl.teal).min(TEAL_SPARSITY.len() - 1)];
         let energy = if energy.is_empty() {
             Vec::new()
@@ -1236,6 +1250,8 @@ pub struct Kokoro {
     /// Whether [`crate::auto::tune`] finished or is deferred to
     /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]).
     tuned: crate::auto::Tuned,
+    /// Every layer's expert pool (the shared pool knobs tune them).
+    pools: Vec<std::sync::Arc<crate::nn::ExpertPool>>,
 }
 
 /// What the lines of `kokoro-sample-ids.txt` say, in order.
@@ -1311,8 +1327,15 @@ impl crate::auto::AutoModel for Kokoro {
         self.pool.set(pool);
     }
 
+    /// Kokoro's own knobs, then the shared pool knobs over every layer's
+    /// pool ([`crate::auto::joint_pool_knobs`]), judged by the speech judge
+    /// like every other.
     fn knobs(&self) -> Vec<crate::auto::Knob> {
-        self.level_knobs().iter().map(|k| crate::auto::Knob { name: k.name.into(), settings: k.count }).collect()
+        self.level_knobs()
+            .iter()
+            .map(|k| crate::auto::Knob { name: k.name.into(), settings: k.count })
+            .chain(self.pool_knobs().into_iter().map(|(k, _)| k))
+            .collect()
     }
 
     fn set_knob(&mut self, knob: usize, setting: usize) {
@@ -1324,8 +1347,11 @@ impl crate::auto::AutoModel for Kokoro {
                 setting = 0;
             }
         }
+        let levels = self.level_knobs().len();
         if let Some(k) = self.level_knobs().get(knob) {
             k.set(setting);
+        } else if let Some((_, f)) = self.pool_knobs().get(knob - levels) {
+            f(setting);
         }
     }
 
@@ -1337,7 +1363,11 @@ impl crate::auto::AutoModel for Kokoro {
     }
 
     fn describe_knob(&self, knob: usize, setting: usize) -> String {
-        self.level_knobs().get(knob).map_or_else(String::new, |k| (k.desc)(setting))
+        let levels = self.level_knobs();
+        match levels.get(knob) {
+            Some(k) => (k.desc)(setting),
+            None => self.pool_knobs().get(knob - levels.len()).map_or_else(String::new, |(k, _)| format!("{} {setting}", k.name)),
+        }
     }
 
     fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {
@@ -1392,6 +1422,11 @@ impl LevelKnob<'_> {
 }
 
 impl Kokoro {
+    /// The shared pool knobs over every layer's pool.
+    fn pool_knobs(&self) -> Vec<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
+        crate::auto::joint_pool_knobs(&self.pools, &self.device, &format!("kokoro-{}", self.id))
+    }
+
     /// The lossy knobs, in tuning order.
     fn level_knobs(&self) -> Vec<LevelKnob<'_>> {
         let k = &self.knob;
@@ -1423,14 +1458,6 @@ impl Kokoro {
                 level: &k.branch,
                 count: BRANCH_LEVELS.len(),
                 desc: Box::new(|l| BRANCH_LEVELS[l].into()),
-                on_set: None,
-                floor: 0,
-            },
-            LevelKnob {
-                name: "kokoro.vocoder.conv_experts",
-                level: &k.moe,
-                count: if g.resblocks.iter().any(|r| r.moe.iter().any(Option::is_some)) { MOE_DROP.len() } else { 1 },
-                desc: Box::new(|l| format!("drop {:.0} % of routed channel experts per chunk", MOE_DROP[l] * 100.0)),
                 on_set: None,
                 floor: 0,
             },
@@ -1527,7 +1554,7 @@ impl Kokoro {
     /// Knobs off, recorders on.
     fn begin_knob_calibration(&mut self) -> Res<()> {
         self.set_vocoder_variant(false)?;
-        for k in [&self.knob.gate, &self.knob.branch, &self.knob.moe, &self.knob.teal, &self.knob.lstm_keep, &self.knob.lstm_rank] {
+        for k in [&self.knob.gate, &self.knob.branch, &self.knob.teal, &self.knob.lstm_keep, &self.knob.lstm_rank] {
             k.store(0, Ordering::Relaxed);
         }
         for l in [&self.predictor.shared, &self.text_encoder.lstm] {
@@ -1648,6 +1675,7 @@ impl Kokoro {
             variant: false,
             post: true,
             tuned: crate::auto::Tuned::Done,
+            pools: Vec::new(),
         };
         // Unused by inference: ALBERT's pooler, InstanceNorm running stats.
         w.map.retain(|k, _| !k.starts_with("bert.pooler"));
@@ -1661,6 +1689,7 @@ impl Kokoro {
             )));
         }
         let mut m = m;
+        m.pools = std::mem::take(&mut w.pools);
         m.id = crate::auto::file_id(pth);
         let cpu = crate::backend::is_flex(device);
         m.tuned = crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
