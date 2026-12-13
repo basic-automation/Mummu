@@ -91,13 +91,12 @@ impl Output {
                 n(b).saturating_sub(n(a)) as f64 / TASK_MAX_DROP as f64
             }
             (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => {
-                let am = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
-                let n = a.len() / vocab;
-                let agree = (0..n)
-                    .filter(|i| am(&a[i * vocab..(i + 1) * vocab]) == am(&b[i * vocab..(i + 1) * vocab]))
-                    .count();
-                // 98 % top-1 agreement is the bar.
-                (1.0 - agree as f64 / n.max(1) as f64) / 0.02
+                // Graded, not exact text: the teacher-forced next-token
+                // divergence from the reference, per token. A flipped
+                // near-tie top-1 costs what it costs in probability, not the
+                // whole budget (one flip in 50 rows used to score 1.0).
+                let (kl, agree) = logits_divergence(a, b, *vocab);
+                (kl / LOGITS_KL_LIMIT).max((1.0 - agree) / LOGITS_AGREE_SLACK)
             }
             (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
                 let n = a.len() / dim;
@@ -116,6 +115,42 @@ impl Output {
             _ => f64::INFINITY,
         }
     }
+}
+
+/// The text judge's divergence budget: mean KL(reference ‖ candidate) in
+/// nats per teacher-forced token. Set from measured noise (the sample
+/// below, 2026-12-13): near-lossless changes measure 0.0003 (Q8 linears of
+/// Qwen3.5-2B, BF16 and Q8_0 sources) to 0.0057 (a Q4_K_M file's native
+/// k-quant kernels vs f32 or block-32 Q8, qwen2.5-1.5B and LFM2.5-1.2B),
+/// with 1-2 near-tie top-1 flips in 50 rows. A real loss (Q4 linears of the
+/// same 2B) measures 0.15. The budget is about twice the worst near-lossless
+/// reading and 15x under the lossy one.
+pub const LOGITS_KL_LIMIT: f64 = 0.01;
+
+/// Top-1 agreement may fall this far below 1 before it alone rejects
+/// (near-lossless settings measured 0.96-0.98; Q4 linears 0.80-0.84).
+pub const LOGITS_AGREE_SLACK: f64 = 0.10;
+
+/// Teacher-forced next-token divergence of `cand` from `base` (rows of
+/// `vocab` logits over the same token sequence): the mean KL(base ‖ cand)
+/// per row in nats, and the share of rows whose top-1 token agrees.
+#[must_use]
+pub fn logits_divergence(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
+    let n = (base.len() / vocab.max(1)).min(cand.len() / vocab.max(1));
+    let log_softmax = |r: &[f32]| -> Vec<f64> {
+        let m = r.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let z = r.iter().map(|&v| (f64::from(v) - m).exp()).sum::<f64>().ln() + m;
+        r.iter().map(|&v| f64::from(v) - z).collect()
+    };
+    let am = |r: &[f32]| r.iter().enumerate().fold((0, f32::MIN), |m, (i, v)| if *v > m.1 { (i, *v) } else { m }).0;
+    let (mut kl, mut agree) = (0.0f64, 0usize);
+    for i in 0..n {
+        let (a, b) = (&cand[i * vocab..(i + 1) * vocab], &base[i * vocab..(i + 1) * vocab]);
+        let (la, lb) = (log_softmax(a), log_softmax(b));
+        kl += lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0);
+        agree += usize::from(am(a) == am(b));
+    }
+    (kl / n.max(1) as f64, agree as f64 / n.max(1) as f64)
 }
 
 /// Worst normalised distance over `(optimised, full precision, text)`
@@ -626,7 +661,7 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
 /// the kind of output a reader sees.
 pub const LM_SAMPLE_TEXT: &str = "The water cycle describes how water moves between the oceans, the air and the land. Explain it simply, step by step:";
 
-/// Greedy continuation length of an LM sample (50 logits rows with the
+/// prompt's), judged by their divergence from the reference ([`LOGITS_KL_LIMIT`]).
 /// prompt's: one disagreement is the 98 % bar).
 pub const LM_SAMPLE_STEPS: usize = 49;
 
