@@ -3283,14 +3283,18 @@ mod tests {
         let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([5, HIDDEN]));
         pool.set_miss_split(Some(device.clone()));
         assert_eq!(pool.miss_fraction(0), 0.0);
-        for _ in 0..4 {
+        for i in 0..4 {
             let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([5, HIDDEN]));
             for (a, b) in want.iter().zip(&got) {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
+            // The first observation always counts as an improvement: grown.
+            // (Later ones are timed: a slower run may fall back to the best
+            // share, which can be 0, so only the first is deterministic.)
+            if i == 0 {
+                assert!(pool.miss_fraction(0) > 0.0);
+            }
         }
-        // The first observation always counts as an improvement: grown.
-        assert!(pool.miss_fraction(0) > 0.0);
         // Sent experts went back after the layer (none are hot).
         assert_eq!(pool.staged_bytes(), 0);
         assert_eq!(miss_count(7, 0.3), 2);
