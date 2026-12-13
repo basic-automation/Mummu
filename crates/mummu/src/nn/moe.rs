@@ -3271,6 +3271,11 @@ mod tests {
 
     #[test]
     fn miss_split_never_changes_the_result_and_the_controller_moves() {
+        // The flex switches (VNNI twin, bounded head) and the experts-only
+        // hook are process-wide; tests that flip them hold these locks, so
+        // a flip never lands between this test's two runs.
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hook = crate::nn::moe::experts_only_lock();
         let device = crate::backend::cpu_device();
         let (pool, local) = staged_pool(&device, 1);
         assert!(pool.stageable());
