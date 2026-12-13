@@ -1588,7 +1588,10 @@ impl ExpertPool {
         // The router reads a sample of each unit's gate ([`probe_ranges`]),
         // not the whole gate projection: the same per-column kernel a unit
         // run alone reads ([`probe_energy`]), so both see the same energies.
-        let energies_at = |stride: usize| -> Vec<Vec<f32>> {
+        let inter = w.gate.val().dims()[1];
+        // Per unit and row: the sampled gate energy; with it, the activated
+        // gate itself when the sample is the whole gate (reused below).
+        let energies_at = |stride: usize| -> (Vec<Vec<f32>>, Option<Tensor<2>>) {
             let probes: Vec<Vec<std::ops::Range<usize>>> = views.iter().map(|v| probe_ranges(v, stride)).collect();
             let all: Vec<std::ops::Range<usize>> = {
                 let mut v: Vec<_> = probes.iter().flatten().cloned().collect();
@@ -1597,6 +1600,7 @@ impl ExpertPool {
             };
             let gp = activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), &all, false));
             let width = gp.dims()[1];
+            let whole = (width == inter).then(|| gp.clone());
             let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
             let mut col = std::collections::HashMap::new();
             let mut at = 0;
@@ -1605,7 +1609,7 @@ impl ExpertPool {
                 at += r.len();
             }
             // Per unit and row: the sampled gate energy, scaled to the unit.
-            views
+            let energies = views
                 .iter()
                 .zip(&probes)
                 .map(|(v, p)| {
@@ -1618,14 +1622,15 @@ impl ExpertPool {
                         })
                         .collect()
                 })
-                .collect()
+                .collect();
+            (energies, whole)
         };
         let stride = self.probe_stride();
-        let energies = energies_at(stride);
+        let (energies, whole_gate) = energies_at(stride);
         let rows_per_exec = Self::rows_from_energies(&energies, bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
         if route_check() && stride > 1 {
             // Check hook: the units the whole gate would pick on this input.
-            let exact = Self::rows_from_energies(&energies_at(1), bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
+            let exact = Self::rows_from_energies(&energies_at(1).0, bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
             for (a, b) in rows_per_exec.iter().zip(&exact) {
                 let both = a.iter().filter(|r| b.contains(r)).count() as u64;
                 let c = &ROUTE_AGREE;
@@ -1690,8 +1695,15 @@ impl ExpertPool {
         // the whole layer with the skipped neurons masked (cheaper when the
         // rows together keep most of it, or when the gathered kernel is
         // slower per row than the whole-layer GEMM). Fastest by measurement.
+        // The activated gate over `cols`: picked from the router's whole gate
+        // when it read all of it, else computed for just those neurons.
+        let gate_over = |cols: &[std::ops::Range<usize>]| match &whole_gate {
+            Some(g) if cols.len() == 1 && cols[0] == (0..inter) => g.clone(),
+            Some(g) => Tensor::cat(cols.iter().map(|r| g.clone().narrow(1, r.start, r.len())).collect(), 1),
+            None => activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), cols, false)),
+        };
         let gather = || {
-            let gsel = activation::silu(super::packed_gemv::project_ranges(xt.clone(), &w.gate.val(), &ranges, false));
+            let gsel = gate_over(&ranges);
             let up = super::packed_gemv::project_ranges(xt.clone(), &w.up.val(), &ranges, false);
             let mut act = gsel.mul(up);
             if partial_rows {
@@ -1701,11 +1713,10 @@ impl ExpertPool {
         };
         let dense = || {
             use super::linear::project;
-            let inter = w.gate.val().dims()[1];
-            let act = activation::silu(project(xt.clone(), w.gate.val())).mul(project(xt.clone(), w.up.val()));
+            let g = whole_gate.clone().unwrap_or_else(|| activation::silu(project(xt.clone(), w.gate.val())));
+            let act = g.mul(project(xt.clone(), w.up.val()));
             project(act.mul(mask_over(&[0..inter])), w.down.val())
         };
-        let inter = w.gate.val().dims()[1];
         let force = |t: Tensor<2>| {
             let _ = t.into_data();
         };
@@ -3727,9 +3738,17 @@ impl ExpertPool {
         for (w, f) in ways.iter().enumerate() {
             let c = cell[w].load(Relaxed);
             if c == 0 || (calls % SEQ_RETIME == 0 && w != winner) {
-                let t = std::time::Instant::now();
-                f();
-                cell[w].store(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1), Relaxed);
+                // Best of two: one noisy run on a shared machine must not
+                // settle the choice.
+                let ns = (0..2)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        f();
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
+                    })
+                    .min()
+                    .unwrap_or(1);
+                cell[w].store(ns, Relaxed);
             }
         }
         best(cell)
@@ -3772,26 +3791,58 @@ impl ExpertPool {
                 self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if !experts_only() || masks.iter().any(|&m| m == 0) {
+        if masks.iter().any(|&m| m == 0) {
             return q.conv_plan(xq, xs, t, out, accumulate, plan);
         }
         let (rows, cop, co) = (q.out_len(t), q.co_padded(), q.co());
         let chunks = rows.div_ceil(CHUNK);
-        let base = out.to_vec();
-        for &m in &masks {
-            let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
-            let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
-            let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
-            let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
-            for r in 0..rows {
-                for g in 0..cop.div_ceil(LANE) {
-                    if m >> g & 1 == 1 {
-                        let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
-                        out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+        // Each expert alone over its own lane groups, owning them in `out`.
+        let alone = |out: &mut [f32]| {
+            let base = out.to_vec();
+            for &m in &masks {
+                let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
+                if em.iter().all(|&g| g == 0) {
+                    continue; // inactive everywhere: nothing to run
+                }
+                let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
+                let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
+                let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
+                for r in 0..rows {
+                    for g in 0..cop.div_ceil(LANE) {
+                        if m >> g & 1 == 1 {
+                            let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
+                            out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+                        }
                     }
                 }
             }
+        };
+        if !experts_only() {
+            let Some(groups) = plan.out_groups else {
+                return q.conv_plan(xq, xs, t, out, accumulate, plan);
+            };
+            // Partial: one grouped call over the kept lane groups, or each
+            // kept expert alone (many small calls can beat one call over
+            // scattered lanes), the faster by measurement.
+            let lanes = cop.div_ceil(LANE).max(1);
+            let kept: usize = groups.iter().map(|g| g.count_ones() as usize).sum();
+            let bucket = kept * 4 / (lanes * groups.len()).max(1);
+            let way = self.fastest(
+                layer,
+                bucket,
+                &[
+                    &|| {
+                        let mut o = out.to_vec();
+                        let _ = q.conv_plan(xq, xs, t, &mut o, accumulate, plan);
+                    },
+                    &|| alone(&mut out.to_vec()),
+                ],
+            );
+            if way == 0 {
+                return q.conv_plan(xq, xs, t, out, accumulate, plan);
+            }
         }
+        alone(out);
         let parts = (0..chunks)
             .filter(|&b| accumulate || plan.run.is_none_or(|r| r[b]))
             .map(|b| {

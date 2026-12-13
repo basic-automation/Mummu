@@ -437,8 +437,13 @@ impl Q8Acts {
             }
             // Two roundings on purpose: this statistic feeds the dispatch
             // gate, which must not move by an ulp.
-            let group_err = f64::from(scale) * 0.5 * f64_from_usize(GROUP);
-            err_budget += group_err;
+            // An all-zero group quantizes exactly (no error): masked or
+            // gathered activations must not push the batch off the
+            // integer path.
+            if amax > 0.0 {
+                let group_err = f64::from(scale) * 0.5 * f64_from_usize(GROUP);
+                err_budget += group_err;
+            }
         }
         let quality = if l1 > 0.0 {
             narrow(err_budget / l1)

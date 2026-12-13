@@ -43,17 +43,22 @@ fn qwen2_ffn_layers() {
     let pool = mummu::onboard::moe::pool(&ob.graph).expect("pool");
     let h = pool.whole_weights(0).expect("whole").down.val().dims()[1];
     let layers = pool.num_layers();
-    println!("qwen2.5-1.5B Q4: {layers} FFN layers, {} units each; per-layer mean", pool.experts_per_layer());
+    println!("qwen2.5-1.5B Q4: {layers} FFN layers, {} units each; sum over all layers", pool.experts_per_layer());
     for rows in [1, 16] {
         let x = Tensor::<2>::random([rows, h], Distribution::Uniform(-1.0, 1.0), &device);
         for keep in KEEPS {
             pool.set_keep_fraction(keep);
-            both(&format!("qwen2 ffn rows {rows}"), keep, 2, || {
-                for l in 0..layers {
-                    let _ = pool.run_dense(l, x.clone(), None).expect("ffn").into_data();
-                }
-            });
+            // The router's gate sample (an auto knob): whole gate and 1/4.
+            for stride in if keep < 1.0 { &[1usize, 4][..] } else { &[1][..] } {
+                pool.set_probe_stride(*stride);
+                both(&format!("qwen2 ffn rows {rows} gate 1/{stride}"), keep, 3, || {
+                    for l in 0..layers {
+                        let _ = pool.run_dense(l, x.clone(), None).expect("ffn").into_data();
+                    }
+                });
+            }
         }
+        pool.set_probe_stride(1);
     }
     pool.set_keep_fraction(1.0);
 }
