@@ -1,0 +1,77 @@
+//! Keep-all gate on real weights: prefill + 8 greedy steps, every step's
+//! logits. Written to `$MUMMU_GATE_OUT/<model>.f32`; when
+//! `$MUMMU_GATE_REF/<model>.f32` exists (the same test run on the base
+//! commit), the logits must be the same bits. Also, for packed OLMoE, the
+//! grouped routed decode must be the per-expert loop's bits.
+//!
+//! ```text
+//! MUMMU_OLMOE_GGUF=… MUMMU_QWEN35_GGUF=… MUMMU_LFM2_GGUF=… \
+//! MUMMU_GATE_OUT=dir [MUMMU_GATE_REF=dir] \
+//!   cargo test --release -p mummu --test real_keep_all_gate -- --ignored --nocapture --test-threads 1
+//! ```
+
+use std::path::PathBuf;
+
+use mummu::models::CausalLm;
+
+const PROMPT: [u32; 12] = [785, 3974, 13876, 38835, 34208, 916, 279, 15678, 5562, 13, 576, 3974];
+
+fn run<M: CausalLm>(m: &M) -> Vec<f32> {
+    let device = mummu::backend::cpu_device();
+    let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+    let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0 as u32;
+    let mut c = m.new_cache();
+    let mut all = host(m.forward(&PROMPT, 0, &mut c, &device));
+    let vocab = all.len();
+    for i in 0..8 {
+        let next = argmax(&all[all.len() - vocab..]);
+        all.extend(host(m.forward(&[next], PROMPT.len() + i, &mut c, &device)));
+    }
+    all
+}
+
+fn gate(name: &str, logits: &[f32]) {
+    let Some(out) = std::env::var_os("MUMMU_GATE_OUT").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&out).unwrap();
+    let bytes: Vec<u8> = logits.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(out.join(format!("{name}.f32")), &bytes).unwrap();
+    if let Some(r) = std::env::var_os("MUMMU_GATE_REF").map(PathBuf::from)
+        && let Ok(want) = std::fs::read(r.join(format!("{name}.f32")))
+    {
+        let want: Vec<f32> = want.chunks(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let d = logits.iter().zip(&want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        let same = logits.len() == want.len() && logits.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits());
+        println!("{name}: keep-all vs base commit: max|Δ| {d:e}, bit-identical {same}");
+        assert!(same, "{name}: keep-all moved (max|Δ| {d:e})");
+    } else {
+        println!("{name}: logits written ({} values)", logits.len());
+    }
+}
+
+fn path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).map(PathBuf::from).filter(|p| p.exists())
+}
+
+#[test]
+#[ignore = "needs real weights"]
+fn keep_all_on_real_weights() {
+    let device = mummu::backend::cpu_device();
+    if let Some(p) = path("MUMMU_LFM2_GGUF") {
+        gate("lfm2", &run(&mummu::models::lfm2::load_from_gguf(&p, &device).expect("lfm2")));
+    }
+    if let Some(p) = path("MUMMU_QWEN35_GGUF") {
+        gate("qwen35", &run(&mummu::models::qwen35::load_from_gguf(&p, &device).expect("qwen35")));
+    }
+    if let Some(p) = path("MUMMU_OLMOE_GGUF") {
+        gate("olmoe", &run(&mummu::models::olmoe::load_from_gguf(&p, &device).expect("olmoe")));
+        // Packed experts: the grouped routed decode vs the per-expert loop.
+        let q = mummu::models::olmoe::load_from_gguf_quantized(&p, &device, mummu::quant::QuantPolicy::Q4).expect("olmoe q4");
+        let grouped = run(&q);
+        mummu::nn::set_experts_only(true);
+        let alone = run(&q);
+        mummu::nn::set_experts_only(false);
+        let same = grouped.iter().zip(&alone).all(|(a, b)| a.to_bits() == b.to_bits());
+        println!("olmoe q4: grouped routed decode vs per-expert loop: bit-identical {same}");
+        assert!(same, "olmoe q4: grouped routed decode moved");
+    }
+}
