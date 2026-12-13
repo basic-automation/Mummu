@@ -2014,7 +2014,7 @@ mod tests {
 
     /// Serializes the flex-path tests: `force_disable` is process-global and
     /// they set it in opposite directions.
-    static FLEX_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::flex::registry::TEST_LOCK as FLEX_PATH_LOCK;
 
     /// Restores the packed host path on drop, so a failing assert cannot
     /// leave the process with the fast path disabled for other tests.

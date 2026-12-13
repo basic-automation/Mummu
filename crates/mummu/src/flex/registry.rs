@@ -47,6 +47,11 @@ pub fn enabled() -> bool {
 
 static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Serializes tests that flip [`force_disable`] with tests that need the
+/// twin path on (one process runs them in parallel).
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Programmatic kill switch (stronger than the env): tests of the baseline
 /// i8 path flip it on around their measurement, and an operator hook can
 /// too. Not a per-thread toggle — callers serialize.

@@ -565,7 +565,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedLfm2, Import
         &|n| n.replace("self_attn.out_proj.", "self_attn.o_proj.").replace("feed_forward.w1.", "feed_forward.gate_proj.").replace("feed_forward.w2.", "feed_forward.down_proj.").replace("feed_forward.w3.", "feed_forward.up_proj."),
         &crate::auto::file_id(path),
         device,
-    );
+    )?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedLfm2 {
         model,

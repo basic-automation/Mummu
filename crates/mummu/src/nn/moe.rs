@@ -3212,6 +3212,9 @@ mod tests {
     /// the per-expert loop, bit for bit.
     #[test]
     fn routed_decode_grouped_is_the_loop() {
+        // The grouped path needs the VNNI twin on: hold off the tests that
+        // force it off.
+        let _twin = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::quant::{QuantPolicy, quantize_weight};
         use burn::tensor::Distribution;
         let device = crate::backend::cpu_device();

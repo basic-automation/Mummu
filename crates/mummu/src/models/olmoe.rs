@@ -440,7 +440,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
     load_checked(&mut model, &mut store, path)?;
     // The store skipped the k-quant linears (attention, head): the native
     // kernels take them over here, from the file's own blocks.
-    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device);
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
     Ok(LoadedOlmoe {
         model,
         config,
