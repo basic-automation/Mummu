@@ -8,6 +8,7 @@
 mod attention;
 pub mod conv;
 pub mod conv_moe;
+pub mod expand;
 pub mod hyper;
 pub mod ple;
 pub mod qsa;
@@ -17,7 +18,7 @@ mod linear;
 mod mlp;
 pub(crate) mod moe;
 mod norm;
-pub mod onboard;
+
 pub mod stft;
 pub mod stream;
 mod rope;

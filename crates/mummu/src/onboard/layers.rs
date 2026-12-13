@@ -1,4 +1,4 @@
-//! **Onboarding to the expert path.** Any model's conv, transposed conv,
+//! **Layer onboarding** (conv, transposed conv, LSTM, projection) onto the expert path. Any model's conv, transposed conv,
 //! bidirectional LSTM or projection becomes a sequence MoE layer
 //! ([`MoeLayer`]) on the shared [`ExpertPool`]: its output channels are split
 //! into experts ([`ExpertExec`]s with a time halo or carried state), and the
@@ -27,9 +27,9 @@ use std::sync::Arc;
 use burn::nn::Linear;
 use burn::tensor::{Tensor, TensorData};
 
-use super::conv::{Conv, ConvT};
-use super::lstm::BiLstm;
-use super::moe::{ExpertExec, ExpertPool, SeqLayout, SeqState};
+use crate::nn::conv::{Conv, ConvT};
+use crate::nn::lstm::BiLstm;
+use crate::nn::moe::{ExpertExec, ExpertPool, SeqLayout, SeqState};
 use crate::flex::conv_i8::{LANE, Moments, Plan, QConv1d};
 use crate::tier::{Precision, Tier};
 
@@ -109,7 +109,7 @@ impl Dense for BiLstm {
 /// convs, so the whole call costs little.
 fn linear_channels(l: &Linear, x: Tensor<3>, ranges: &[Range<usize>]) -> Tensor<3> {
     let out = l.weight.val().dims()[1];
-    let y = super::linear(l, x);
+    let y = crate::nn::linear(l, x);
     if ranges.len() == 1 && ranges[0] == (0..out) {
         return y;
     }
@@ -630,9 +630,9 @@ mod tests {
             exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, &format!("conv_t ci{ci} co{co} g{g}"));
         }
         // projection
-        let l = super::super::linear_from(rnd([10, 7], 7, &dev), Some(rnd([7], 8, &dev)));
+        let l = crate::nn::linear_from(rnd([10, 7], 7, &dev), Some(rnd([7], 8, &dev)));
         let x = rnd([1, 5, 10], 9, &dev);
-        let dense = super::super::linear(&l, x.clone());
+        let dense = crate::nn::linear(&l, x.clone());
         let m = linear(l, 3);
         exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense, "linear");
         // LSTM: both directions, and state carried in two halves = one call

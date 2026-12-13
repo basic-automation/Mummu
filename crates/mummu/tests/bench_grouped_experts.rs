@@ -98,11 +98,11 @@ fn vocoder_layers() {
     let dev = mummu::backend::cpu_device();
     let r = |s: [usize; 3]| Tensor::<3>::random(s, Distribution::Uniform(-0.1, 0.1), &dev);
     let b = |n: usize| Tensor::<1>::random([n], Distribution::Uniform(-0.1, 0.1), &dev);
-    let cases: Vec<(&str, mummu::nn::onboard::MoeLayer<Conv>, Tensor<3>)> = vec![
-        ("conv 512x512 k7 t600", mummu::nn::onboard::conv(Conv::new(r([512, 512, 7]), Some(b(512)), ConvSpec::new(7).with_pad(Pad::Same)), 8), r([1, 512, 600])),
-        ("conv 256x256 k11 d3 t3000", mummu::nn::onboard::conv(Conv::new(r([256, 256, 11]), Some(b(256)), ConvSpec::new(11).with_dilation(3).with_pad(Pad::Same)), 8), r([1, 256, 3000])),
+    let cases: Vec<(&str, mummu::onboard::layers::MoeLayer<Conv>, Tensor<3>)> = vec![
+        ("conv 512x512 k7 t600", mummu::onboard::layers::conv(Conv::new(r([512, 512, 7]), Some(b(512)), ConvSpec::new(7).with_pad(Pad::Same)), 8), r([1, 512, 600])),
+        ("conv 256x256 k11 d3 t3000", mummu::onboard::layers::conv(Conv::new(r([256, 256, 11]), Some(b(256)), ConvSpec::new(11).with_dilation(3).with_pad(Pad::Same)), 8), r([1, 256, 3000])),
         ("int8 conv 256x256 k7 t3000", {
-            let mut m = mummu::nn::onboard::conv(Conv::new(r([256, 256, 7]), Some(b(256)), ConvSpec::new(7).with_pad(Pad::Same)), 8);
+            let mut m = mummu::onboard::layers::conv(Conv::new(r([256, 256, 7]), Some(b(256)), ConvSpec::new(7).with_pad(Pad::Same)), 8);
             m.quantise(None).expect("int8");
             m
         }, r([1, 256, 3000])),
@@ -115,7 +115,7 @@ fn vocoder_layers() {
             });
         }
     }
-    let ct = mummu::nn::onboard::conv_t(ConvT::new(r([512, 256, 20]), Some(b(256)), 10, 5, 0, 1), 8);
+    let ct = mummu::onboard::layers::conv_t(ConvT::new(r([512, 256, 20]), Some(b(256)), 10, 5, 0, 1), 8);
     let x = r([1, 512, 300]);
     for keep in KEEPS {
         ct.pool().set_keep_fraction(keep);

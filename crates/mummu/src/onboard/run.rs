@@ -564,6 +564,12 @@ impl Graph {
                     let inject = mix.narrow(2, w - streams, *streams);
                     crate::nn::hyper::hc_combine(res, out, inject, *streams)
                 }
+                Block::Expand { min } => {
+                    let (x, lengths) = (arg(0), arg(1));
+                    assert_eq!(x.dims()[0], 1, "expand: batch 1");
+                    let lengths: Vec<f32> = lengths.into_data().convert::<f32>().try_to_vec::<f32>().expect("expand lengths readback");
+                    x.clone().select(1, crate::nn::expand::index_tensor(&x, &crate::nn::expand::counts_from(&lengths, *min)))
+                }
                 Block::Narrow { start, len } => arg(0).narrow(2, *start, *len),
                 Block::LogitSpan => {
                     let x = arg(0);

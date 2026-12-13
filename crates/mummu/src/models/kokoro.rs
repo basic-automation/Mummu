@@ -13,8 +13,8 @@
 //! 2. **Duration encoder**: 3 × (BiLSTM → `AdaLayerNorm`), style concatenated
 //!    on every step; a BiLSTM + linear head gives 50 sigmoid bins per token,
 //!    summed and divided by speed, rounded half-to-even, clamped ≥ 1.
-//! 3. The alignment is a hard repeat of each token's column (`select` with
-//!    host-built indices — the same as `d @ pred_aln_trg`).
+//! 3. The alignment is a hard repeat of each token's column: the shared
+//!    expand op ([`crate::nn::expand`], the graph's `Block::Expand`).
 //! 4. **F0 / energy**: shared BiLSTM → 3 `AdainResBlk1d` each (one upsamples
 //!    ×2) → 1×1 conv.
 //! 5. **Text encoder**: embedding → 3 × (conv5, `LayerNorm`, leaky 0.2) → BiLSTM.
@@ -44,9 +44,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use burn::nn::{LayerNorm, Linear};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
-use crate::nn::{
-    HeadShape, layer_norm_from, linear_from, norm_last, onboard,
-};
+use crate::nn::{HeadShape, layer_norm_from, linear_from, norm_last};
+use crate::onboard::layers as onboard;
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -1780,19 +1779,12 @@ impl Kokoro {
         let d = x; // [n, 640]
         let logits = p.dur_proj.fwd2(p.lstm.fwd(d.clone())); // [n, 50]
         let dur = activation::sigmoid(logits).sum_dim(1).div_scalar(speed);
-        let durations: Vec<u32> = readback(dur)?
-            .into_iter()
-            .map(|v| v.round_ties_even().max(1.0) as u32)
-            .collect();
+        let durations = crate::nn::expand::counts_from(&readback(dur)?, 1);
         let t1 = std::time::Instant::now();
 
-        // 3. Hard alignment.
-        let frames: usize = durations.iter().map(|&d| d as usize).sum();
-        let mut idx = Vec::with_capacity(frames);
-        for (i, &d) in durations.iter().enumerate() {
-            idx.extend(std::iter::repeat_n(i as i32, d as usize));
-        }
-        let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [frames]), (dev, idt));
+        // 3. Hard alignment: the shared expand (repeat rows by counts).
+        let idx = crate::nn::expand::index_tensor(&d, &durations);
+        let frames = idx.dims()[0];
 
         // 4. F0 / energy.
         let en = d.select(0, idx.clone()); // [F, 640]

@@ -13,10 +13,13 @@
 //!    (speculative rollback included).
 //! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
 //!    expert pool is the only FFN path (keep-all exact).
+//! 5. [`layers`] — every conv, transposed conv, LSTM and projection
+//!    converted to experts the same way (Kokoro's layers, any model's).
 
 pub mod diag;
 pub mod ingest;
 pub mod ir;
+pub mod layers;
 pub mod moe;
 pub mod mtp;
 pub mod pool;
