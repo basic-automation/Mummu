@@ -412,6 +412,8 @@ mod tests {
     /// layer, and the same FFN as the unsplit layer to rounding.
     #[test]
     fn a_far_tier_is_the_remote_share_in_the_same_row() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hook = crate::nn::moe::experts_only_lock();
         let dev = crate::backend::cpu_device();
         let (hidden, inter, near) = (64, 256, 128);
         let full = mlp(hidden, inter, false, &dev);
@@ -443,6 +445,11 @@ mod tests {
     /// stays the whole layer.
     #[test]
     fn grouped_partial_keep_matches_units_alone() {
+        // The experts-only hook is process-wide, the keep-all asserts
+        // below are bit-exact, and the q4 path reads the flex switches:
+        // hold both locks for the whole test.
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hook = crate::nn::moe::experts_only_lock();
         let dev = crate::backend::cpu_device();
         let (hidden, inter) = (64, 512);
         for q4 in [false, true] {
@@ -462,7 +469,6 @@ mod tests {
                 }
                 for keep in [0.75, 0.5, 0.25] {
                     pool.set_keep_fraction(keep);
-                    let _hook = crate::nn::moe::experts_only_lock();
                     let _ = pool.take_dense_rows();
                     let g = pool.run_dense(0, x.clone(), None).expect("grouped");
                     let (kept, offered) = pool.take_dense_rows();
