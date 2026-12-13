@@ -39,6 +39,10 @@ pub struct ClusterView {
     whole: ExpertWeights,
     /// Neuron indices (ascending), on the weights' device.
     idx: Tensor<1, Int>,
+    /// The same neurons as contiguous ranges (what the grouped path gathers).
+    ranges: Vec<std::ops::Range<usize>>,
+    /// The pool's router gate sample stride.
+    stride: std::sync::atomic::AtomicUsize,
     tier: crate::tier::Tier,
 }
 
@@ -51,7 +55,14 @@ impl ClusterView {
             DType::QFloat(_) => crate::pack::Precision::Q4,
             _ => crate::pack::Precision::F32,
         };
-        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision } }
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for &j in neurons {
+            match ranges.last_mut() {
+                Some(r) if r.end == j => r.end += 1,
+                _ => ranges.push(j..j + 1),
+            }
+        }
+        Self { whole: whole.clone(), idx, ranges, stride: std::sync::atomic::AtomicUsize::new(1), tier: crate::tier::Tier { device: 0, precision } }
     }
 
     /// A projection's weight, float (a quantized one is read through its
@@ -64,8 +75,11 @@ impl ClusterView {
         }
     }
 
+    /// The view's gate activations: its columns of the layer's `gate`, read
+    /// through the layer's own (possibly packed) blocks — the same kernel
+    /// and terms the pool's grouped path uses for these columns.
     fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
-        burn::tensor::activation::silu(x.matmul(Self::float(&self.whole.gate).select(1, self.idx.clone())))
+        burn::tensor::activation::silu(crate::nn::project_ranges(x, &self.whole.gate.val(), &self.ranges, false))
     }
 }
 
@@ -100,6 +114,14 @@ impl ExpertExec for ClusterView {
         0 // a view: the bytes belong to the layer's whole weights
     }
 
+    fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
+        Some(&self.ranges)
+    }
+
+    fn set_probe_stride(&self, stride: usize) {
+        self.stride.store(stride, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
         let device = self.idx.device();
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
@@ -107,22 +129,22 @@ impl ExpertExec for ClusterView {
     }
 
     fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
-        let up = x.clone().matmul(Self::float(&self.whole.up).select(1, self.idx.clone()));
+        let up = crate::nn::project_ranges(x.clone(), &self.whole.up.val(), &self.ranges, false);
         let act = self.gate_act(x).mul(up);
-        act.matmul(Self::float(&self.whole.down).select(0, self.idx.clone()))
+        crate::nn::project_ranges(act, &self.whole.down.val(), &self.ranges, true)
     }
 
     fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
         let device = self.idx.device();
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
-        self.gate_act(xt)
-            .powf_scalar(2.0)
-            .sum_dim(1)
-            .reshape([rows])
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("gate energy reads back")
+        // The router's sample of this unit's gate, as the pool's grouped
+        // router reads it (same columns, same order, same scale).
+        let probe = crate::nn::moe::probe_ranges(&self.ranges, self.stride.load(std::sync::atomic::Ordering::Relaxed));
+        let scale = crate::nn::moe::probe_scale(&self.ranges, &probe);
+        let g = burn::tensor::activation::silu(crate::nn::project_ranges(xt, &self.whole.gate.val(), &probe, false));
+        let g = g.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
+        let w = g.len() / rows.max(1);
+        (0..rows).map(|r| g[r * w..(r + 1) * w].iter().map(|x| x * x).sum::<f32>() * scale).collect()
     }
 }
 
@@ -248,6 +270,7 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
         .collect();
     let pool = pool_of_folded(&layers, &views, &folds);
     pool.set_keep_fraction(old.keep_fraction());
+    pool.set_probe_stride(old.probe_stride());
     for (l, &ni) in ffns.iter().enumerate() {
         let Block::Ffn(old) = &g.nodes[ni].block else { unreachable!("ffn_nodes") };
         let remote = old.remote.clone();
@@ -342,4 +365,62 @@ pub fn convert_gelu(mlps: Vec<GeluMlp>) -> Vec<PartFfn> {
     let n = mlps.len();
     let pool = Arc::new(ExpertPool::new(mlps.into_iter().map(|m| vec![Arc::new(m) as Arc<dyn ExpertExec>]).collect()));
     (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::Distribution;
+
+    fn mlp(hidden: usize, inter: usize, q4: bool, dev: &burn::tensor::Device) -> ExpertWeights {
+        let w = |a: usize, b: usize| {
+            let t = Tensor::<2>::random([a, b], Distribution::Uniform(-0.5, 0.5), dev);
+            Param::from_tensor(if q4 { crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, t) } else { t })
+        };
+        ExpertWeights { gate: w(hidden, inter), up: w(hidden, inter), down: w(inter, hidden) }
+    }
+
+    /// A partial keep runs every kept unit of a layer in one grouped call;
+    /// it agrees with the units run one by one (which sum per-unit partials,
+    /// so only to rounding), keeps fewer units as keep drops, and keep-all
+    /// stays the whole layer.
+    #[test]
+    fn grouped_partial_keep_matches_units_alone() {
+        let dev = crate::backend::cpu_device();
+        let (hidden, inter) = (64, 512);
+        for q4 in [false, true] {
+            let w = mlp(hidden, inter, q4, &dev);
+            // 16 views of 32 neurons, interleaved so coalescing matters.
+            let views: Vec<Vec<usize>> = (0..16).map(|u| ((u % 2) * 8 + u / 2) * 32).map(|s| (s..s + 32).collect()).collect();
+            let pool = pool_of_folded(std::slice::from_ref(&w), &[views], &[None]);
+            for rows in [1, 4] {
+                let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
+                let whole = pool.run_dense(0, x.clone(), None).expect("whole");
+                assert_eq!(whole.clone().into_data(), w.swiglu(x.clone()).into_data(), "keep-all is the whole layer");
+                if rows == 1 {
+                    // Every unit kept through the grouped path: the whole
+                    // layer's numerics, bit for bit (decode).
+                    let all = pool.run_dense(0, x.clone(), Some((0.0, &[]))).expect("grouped all");
+                    assert_eq!(all.into_data(), whole.into_data(), "q4 {q4}: grouped with every unit vs keep-all");
+                }
+                for keep in [0.75, 0.5, 0.25] {
+                    pool.set_keep_fraction(keep);
+                    let _hook = crate::nn::moe::experts_only_lock();
+                    let _ = pool.take_dense_rows();
+                    let g = pool.run_dense(0, x.clone(), None).expect("grouped");
+                    let (kept, offered) = pool.take_dense_rows();
+                    assert!(kept < offered, "keep {keep}: {kept} of {offered}");
+                    crate::nn::set_experts_only(true);
+                    let a = pool.run_dense(0, x.clone(), None).expect("alone");
+                    crate::nn::set_experts_only(false);
+                    let scale = a.clone().abs().max().into_data().convert::<f32>().try_to_vec::<f32>().unwrap()[0].max(1e-3);
+                    let d = (g.clone() - a).abs().max().into_data().convert::<f32>().try_to_vec::<f32>().unwrap()[0];
+                    // Or the layer measured keep-all faster and ran it whole.
+                    let whole = (g - w.swiglu(x.clone())).abs().max().into_data().convert::<f32>().try_to_vec::<f32>().unwrap()[0];
+                    assert!(d / scale < 1e-4 || whole == 0.0, "q4 {q4} rows {rows} keep {keep}: {d}");
+                }
+                pool.set_keep_fraction(1.0);
+            }
+        }
+    }
 }

@@ -191,11 +191,9 @@ fn kokoro_matches_pytorch_fp32() {
 
 /// Every layer runs on the shared expert path; with every expert active the
 /// pool runs each layer's grouped executor. Here the same model runs again
-/// with each expert on its own ([`mummu::nn::set_experts_only`]). Split
-/// GEMMs sum in another order, so the two are not bit-identical (and int8
-/// rounding amplifies that); the gate is that the experts alone are as close
-/// to the PyTorch reference as the grouped run: same durations, SNR against
-/// the golden audio within 1 dB, before the output stage.
+/// with each expert on its own ([`mummu::nn::set_experts_only`]). Experts
+/// are views run by the layer's own grouped executor, so the two are the
+/// same samples, bit for bit.
 #[test]
 #[ignore = "needs kokoro-v1_0.pth + golden files"]
 fn kokoro_experts_alone_match_grouped() {
@@ -225,6 +223,6 @@ fn kokoro_experts_alone_match_grouped() {
         assert_eq!(a.durations, b.durations, "sentence {i}: durations");
         let (sa, sb, sab) = (snr(&a.pcm, &want), snr(&b.pcm, &want), snr(&b.pcm, &a.pcm));
         println!("sentence {i}: vs reference: grouped {sa:.1} dB, experts alone {sb:.1} dB; experts vs grouped {sab:.1} dB");
-        assert!((sa - sb).abs() <= 1.0, "sentence {i}: experts alone {sb:.1} dB vs grouped {sa:.1} dB");
+        assert!(a.pcm == b.pcm, "sentence {i}: experts alone ({sb:.1} dB) vs grouped ({sa:.1} dB) are not the same samples");
     }
 }

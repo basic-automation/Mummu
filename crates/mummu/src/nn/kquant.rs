@@ -596,7 +596,7 @@ impl Site {
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
         let [m, _] = x.dims();
         let device = x.device();
-        let xs = x.into_data().convert::<f32>().into_vec::<f32>().expect("f32 activations");
+        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
         let y = self.w.matmul(&xs, m);
         Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
     }
@@ -604,7 +604,7 @@ impl Site {
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
         let [m, _] = x.dims();
         let device = x.device();
-        let xs = x.into_data().convert::<f32>().into_vec::<f32>().expect("f32 activations");
+        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
         let y = self.w.matmul_dequant(&xs, m);
         Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
     }
@@ -753,12 +753,12 @@ mod tests {
             let mut r = 5u64;
             let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
             let x = Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device);
-            let xv = x.clone().into_data().to_vec::<f32>().expect("f32");
+            let xv = x.clone().into_data().try_to_vec::<f32>().expect("f32");
             let wf = s.w.dequantize_in_out();
             let want: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| xv[(k / out) * inp + i] * wf[i * out + k % out]).sum()).collect();
             let norm: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| (xv[(k / out) * inp + i] * wf[i * out + k % out]).abs()).sum()).collect();
-            let int = s.integer(x.clone()).into_data().to_vec::<f32>().expect("f32");
-            let deq = s.dequantized(x).into_data().to_vec::<f32>().expect("f32");
+            let int = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+            let deq = s.dequantized(x).into_data().try_to_vec::<f32>().expect("f32");
             for k in 0..m * out {
                 // f32 activations: the file's weights exactly, f32 rounding only.
                 assert!((deq[k] - want[k]).abs() <= 1e-5 * norm[k], "{kind:?} {k}: {} vs {}", deq[k], want[k]);
@@ -778,12 +778,12 @@ mod tests {
         let x = Tensor::<2>::ones([2, inp], &device);
         let lin = crate::nn::linear_from(p.val(), None);
         let lin = burn::nn::Linear { weight: p.clone(), bias: lin.bias };
-        let native = crate::nn::linear2(&lin, x.clone()).into_data().to_vec::<f32>().expect("f32");
+        let native = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
         let (_, set) = precision_knob("test-group-switch").expect("knob");
         set(1);
-        let f = crate::nn::linear2(&lin, x.clone()).into_data().to_vec::<f32>().expect("f32");
+        let f = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
         set(0);
-        let back = crate::nn::linear2(&lin, x).into_data().to_vec::<f32>().expect("f32");
+        let back = crate::nn::linear2(&lin, x).into_data().try_to_vec::<f32>().expect("f32");
         for (a, b) in native.iter().zip(&back) {
             assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} vs {b}");
         }

@@ -15,7 +15,7 @@ pub mod gdn;
 pub mod lstm;
 mod linear;
 mod mlp;
-mod moe;
+pub(crate) mod moe;
 mod norm;
 pub mod onboard;
 pub mod stft;
@@ -44,12 +44,12 @@ pub mod kquant;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
-    SparseMoe, set_experts_only,
+    SparseMoe, route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, Q4RangeOps, packed_gemv_enabled, project_ranges, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{apply_rope, rope_tables, rotate_half};
 

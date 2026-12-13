@@ -101,8 +101,9 @@ pub struct LstmCalib {
 pub struct BiLstm {
     wih: Tensor<2>, // [in, 8H]: forward 4H | reverse 4H
     b: Tensor<1>,   // [8H]: b_ih + b_hh, both directions
-    /// Recurrent weights on the host, row-major `[2][H][4H]`.
-    whh: Vec<f32>,
+    /// Recurrent weights on the host, row-major `[2][H][4H]` (shared with
+    /// the layer's direction experts, which are views into it).
+    whh: Arc<[f32]>,
     h: usize,
     calib: Option<Mutex<Stats>>,
     /// Calibrated unit statistics.
@@ -117,14 +118,20 @@ impl BiLstm {
     /// `whh`: host `[2][H][4H]`.
     #[must_use]
     pub fn new(wih: Tensor<2>, b: Tensor<1>, whh: Vec<f32>, h: usize) -> Self {
+        Self { wih, b, whh: whh.into(), h, calib: None, stats: None, reduced: RwLock::new(None) }
+    }
+
+    /// [`Self::new`] over recurrent weights shared with another layer value.
+    #[must_use]
+    pub fn new_shared(wih: Tensor<2>, b: Tensor<1>, whh: Arc<[f32]>, h: usize) -> Self {
         Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None) }
     }
 
     /// The exact layer's weights: input projection `[in, 8H]` (forward |
     /// reverse), bias `[8H]`, host recurrent weights `[2][H][4H]`, `H`.
     #[must_use]
-    pub fn parts(&self) -> (Tensor<2>, Tensor<1>, &[f32], usize) {
-        (self.wih.clone(), self.b.clone(), &self.whh, self.h)
+    pub fn parts(&self) -> (Tensor<2>, Tensor<1>, Arc<[f32]>, usize) {
+        (self.wih.clone(), self.b.clone(), Arc::clone(&self.whh), self.h)
     }
 
     /// Hidden units per direction.
@@ -213,6 +220,42 @@ impl BiLstm {
         }));
     }
 
+    /// Direction `d` of the exact layer from state `init`: `x [T, in]` →
+    /// `[T][H]` in step order, plus the final state. The one arithmetic both
+    /// the grouped layer ([`Self::fwd_dirs`]) and a direction expert run.
+    #[must_use]
+    pub fn dir_from(&self, x: Tensor<2>, d: usize, init: Option<(Vec<f32>, Vec<f32>)>) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
+        let (t, hh) = (x.dims()[0], self.h);
+        let h4 = 4 * hh;
+        let xw = host(x.matmul(self.wih.clone().narrow(1, d * h4, h4)) + self.b.clone().narrow(0, d * h4, h4).unsqueeze::<2>());
+        let seq: Vec<f32> = if d == 1 { (0..t).rev().flat_map(|s| xw[s * h4..(s + 1) * h4].iter().copied()).collect() } else { xw };
+        let (y, hc) = lstm_dir_from(&seq, &self.whh[d * hh * h4..(d + 1) * hh * h4], hh, init);
+        let y = if d == 1 { (0..t).rev().flat_map(|s| y[s * hh..(s + 1) * hh].iter().copied()).collect() } else { y };
+        (y, hc)
+    }
+
+    /// The directions `dirs` (forward, reverse) only, concatenated:
+    /// `[T, in]` → `[T, H · count]`. Both on a reduced layer: [`Self::fwd`].
+    /// Otherwise each direction is [`Self::dir_from`], the two in parallel.
+    #[must_use]
+    pub fn fwd_dirs(&self, x: Tensor<2>, dirs: [bool; 2]) -> Tensor<2> {
+        if dirs == [true, true] && (self.reduced.read().expect("lstm lock").is_some() || self.calib.is_some()) {
+            return self.fwd(x);
+        }
+        let (t, hh, device) = (x.dims()[0], self.h, x.device());
+        let run = |d: usize| dirs[d].then(|| self.dir_from(x.clone(), d, None).0);
+        let (f, r) = rayon::join(|| run(0), || run(1));
+        let parts: Vec<Vec<f32>> = [f, r].into_iter().flatten().collect();
+        let w = parts.len() * hh;
+        let mut out = vec![0.0f32; t * w];
+        for (i, p) in parts.iter().enumerate() {
+            for step in 0..t {
+                out[step * w + i * hh..step * w + (i + 1) * hh].copy_from_slice(&p[step * hh..(step + 1) * hh]);
+            }
+        }
+        upload(out, [t, w], &device)
+    }
+
     /// `x`: `[T, in]` → `[T, 2H]` (forward | reverse).
     #[must_use]
     pub fn fwd(&self, x: Tensor<2>) -> Tensor<2> {
@@ -226,9 +269,9 @@ impl BiLstm {
                     Some((q, b)) => x.matmul(q.clone()).matmul(b.clone()),
                     None => x.matmul(r.wih.clone()),
                 };
-                (r.keep[0].len(), host(p + r.b.clone().unsqueeze::<2>()), &r.whh)
+                (r.keep[0].len(), host(p + r.b.clone().unsqueeze::<2>()), &r.whh[..])
             }
-            None => (hh, host(x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>()), &self.whh),
+            None => (hh, host(x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>()), &self.whh[..]),
         };
         let k4 = 4 * k;
         let dir = |d: usize| {
