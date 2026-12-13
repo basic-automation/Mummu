@@ -433,11 +433,14 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
     // The scratch guard (Some only when the payload went to disk, which at
     // OLMoE's size it always does) must outlive `load_checked`: the store
     // reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, !config.tie_word_embeddings, Experts::Fused, device);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    // The store skipped the k-quant linears (attention, head): the native
+    // kernels take them over here, from the file's own blocks.
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device);
     Ok(LoadedOlmoe {
         model,
         config,
@@ -1872,11 +1875,7 @@ impl LoadedOlmoe {
                     .map(|w| {
                         let g = w.gate.val();
                         let device = g.device();
-                        let precision = match g.dtype() {
-                            burn::tensor::DType::QFloat(s) if s.value == burn::tensor::quantization::QuantValue::Q8S => crate::pack::Precision::Q8,
-                            burn::tensor::DType::QFloat(_) => crate::pack::Precision::Q4,
-                            _ => crate::pack::Precision::F32,
-                        };
+                        let precision = crate::nn::kquant::precision_of(&w.gate);
                         let [h, i] = g.dims();
                         let bytes = (3 * h * i) as u64 * match precision {
                             crate::pack::Precision::F32 => 4,

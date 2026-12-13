@@ -51,9 +51,14 @@ impl ClusterView {
         let device = whole.gate.val().device();
         let v: Vec<i32> = neurons.iter().map(|&j| i32::try_from(j).expect("neuron index fits i32")).collect();
         let idx = Tensor::<1, Int>::from_data(TensorData::new(v, [neurons.len()]), (&device, crate::backend::int_dtype(&device)));
-        let precision = match whole.gate.val().dtype() {
-            DType::QFloat(_) => crate::pack::Precision::Q4,
-            _ => crate::pack::Precision::F32,
+        // A native k-quant weight's value is a shape placeholder: its
+        // site knows the real tier.
+        let precision = match crate::nn::kquant::site(&whole.gate.id) {
+            Some(s) => s.precision(),
+            None => match whole.gate.val().dtype() {
+                DType::QFloat(_) => crate::pack::Precision::Q4,
+                _ => crate::pack::Precision::F32,
+            },
         };
         let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
         for &j in neurons {

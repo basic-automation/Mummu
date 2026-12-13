@@ -429,7 +429,7 @@ pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<crate::onboa
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
     let mut model = build_with_head(&config, device, false);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
@@ -491,7 +491,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen3, Impor
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
     // The scratch guard (Some only when the payload went to disk) must
     // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, device);
     let mut store = install_remaps(base);

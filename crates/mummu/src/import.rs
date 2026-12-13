@@ -630,6 +630,18 @@ impl ModuleAdapter for KeepQuantized {
     }
 }
 
+/// Does a [`gguf_store`] caller hand its k-quant linears to [`nativize`]
+/// after the load? Only then are they skipped (loaded as zero blocks) by
+/// the store: a loader that never nativizes must say [`Native::None`], or
+/// its native-eligible weights would stay zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Native {
+    /// The loader calls [`nativize`] on the loaded model.
+    Nativized,
+    /// Every weight comes from the store.
+    None,
+}
+
 /// Dequantize `f` to f32 safetensors and return the store every GGUF loader
 /// then adds its own key remaps to, plus the scratch guard (if any) that must
 /// stay alive until the load finishes.
@@ -671,6 +683,7 @@ pub fn gguf_store(
     map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>,
     sink: DequantSink,
     device: &burn::tensor::Device,
+    native: Native,
 ) -> Result<(SafetensorsStore, Option<ScratchFile>), ImportError> {
     let parse = |reason: String| ImportError::Parse {
         file: f.path.clone(),
@@ -680,7 +693,12 @@ pub fn gguf_store(
     let target_float = crate::backend::float_dtype(device);
     let adapter = PyTorchToBurnAdapter
         .chain(FloatCastAdapter::to(target_float))
-        .chain(KeepQuantized::with_native(f, map, device));
+        .chain(match native {
+            // The caller runs [`nativize`] after the load: those weights
+            // load as zero blocks and are replaced there.
+            Native::Nativized => KeepQuantized::with_native(f, map, device),
+            Native::None => KeepQuantized::for_source(f),
+        });
 
     match sink.resolve(total_f32_bytes) {
         DequantSink::Memory => {

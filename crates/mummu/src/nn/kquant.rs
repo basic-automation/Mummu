@@ -593,6 +593,22 @@ impl Site {
         }
     }
 
+    /// The storage tier this site runs at, for labels and byte budgets:
+    /// native Q4_K/Q5_K as Q4, Q6_K/Q8_0 as Q8; the f32 and Q8 settings as
+    /// themselves.
+    #[must_use]
+    pub fn precision(&self) -> crate::pack::Precision {
+        use crate::pack::Precision as P;
+        match self.mode.load(Ordering::Relaxed) {
+            F32 => P::F32,
+            Q8 => P::Q8,
+            _ => match self.w.kind {
+                Kind::Q4K | Kind::Q5K => P::Q4,
+                Kind::Q6K | Kind::Q80 => P::Q8,
+            },
+        }
+    }
+
     /// [`Self::forward`] restricted to index `ranges` of the weight (the
     /// grouped expert op's contract, [`super::packed_gemv::project_ranges`]):
     /// output columns (`rows` false) or input rows (`rows` true; `x` holds
@@ -678,6 +694,22 @@ impl Site {
             *alt = None;
         }
         self.mode.store(mode, Ordering::Relaxed);
+    }
+}
+
+/// The storage tier of weight `p`: its native site's
+/// ([`Site::precision`]), else from its dtype (Q8S → Q8, any other packed
+/// → Q4, float → F32).
+#[must_use]
+pub fn precision_of(p: &Param<Tensor<2>>) -> crate::pack::Precision {
+    use burn::tensor::{DType, quantization::QuantValue};
+    if let Some(s) = site(&p.id) {
+        return s.precision();
+    }
+    match p.val().dtype() {
+        DType::QFloat(s) if s.value == QuantValue::Q8S => crate::pack::Precision::Q8,
+        DType::QFloat(_) => crate::pack::Precision::Q4,
+        _ => crate::pack::Precision::F32,
     }
 }
 

@@ -542,7 +542,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedLfm2, Import
     let config = Lfm2Config::from_gguf(&f).map_err(parse)?;
     // The scratch guard (Some only when the payload went to disk) must
     // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, device);
     let mut store = base

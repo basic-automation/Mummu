@@ -35,6 +35,21 @@ fn run<M: CausalLm>(m: &M) -> Vec<f32> {
     all
 }
 
+/// [`run`] teacher-forced along the greedy tokens of `reference` (its
+/// logits rows), so each row compares the same inputs.
+fn run_forced<M: CausalLm>(m: &M, reference: &[f32], vocab: usize) -> Vec<f32> {
+    let device = mummu::backend::cpu_device();
+    let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+    let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0 as u32;
+    let mut c = m.new_cache();
+    let mut all = host(m.forward(&PROMPT, 0, &mut c, &device));
+    for i in 0..8 {
+        let next = argmax(&reference[i * vocab..(i + 1) * vocab]);
+        all.extend(host(m.forward(&[next], PROMPT.len() + i, &mut c, &device)));
+    }
+    all
+}
+
 fn gate(name: &str, logits: &[f32]) {
     let Some(out) = std::env::var_os("MUMMU_GATE_OUT").map(PathBuf::from) else { return };
     std::fs::create_dir_all(&out).unwrap();
@@ -53,13 +68,14 @@ fn gate(name: &str, logits: &[f32]) {
     }
 }
 
-/// Argmax agreement of every logits row (prefill + 8 steps: 9 rows) of
-/// `native` with `f32`.
-fn agreement(name: &str, f32: &[f32], native: &[f32], vocab: usize) {
+/// Argmax agreement of every logits row (prefill + 8 teacher-forced steps:
+/// 9 rows) of `native` with `f32`; returns the count.
+fn agreement(name: &str, f32: &[f32], native: &[f32], vocab: usize) -> usize {
     let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0;
     let rows = f32.len().min(native.len()) / vocab;
     let same = (0..rows).filter(|r| argmax(&f32[r * vocab..(r + 1) * vocab]) == argmax(&native[r * vocab..(r + 1) * vocab])).count();
-    println!("{name}: native load vs f32: argmax identical {same}/{rows} rows");
+    println!("{name}: native load vs f32 (teacher-forced): argmax identical {same}/{rows} rows");
+    same
 }
 
 fn path(var: &str) -> Option<PathBuf> {
@@ -75,21 +91,25 @@ fn keep_all_on_real_weights() {
         let f = run(&mummu::import::with_float_load(load));
         gate("lfm2", &f);
         let m = load();
-        agreement("lfm2", &f, &run(&m), f.len() / 9);
+        agreement("lfm2", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
     }
     if let Some(p) = path("MUMMU_QWEN35_GGUF") {
         let load = || mummu::models::qwen35::load_from_gguf(&p, &device).expect("qwen35");
         let f = run(&mummu::import::with_float_load(load));
         gate("qwen35", &f);
         let m = load();
-        agreement("qwen35", &f, &run(&m), f.len() / 9);
+        agreement("qwen35", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
     }
     if let Some(p) = path("MUMMU_OLMOE_GGUF") {
         let load = || mummu::models::olmoe::load_from_gguf(&p, &device).expect("olmoe");
         let f = run(&mummu::import::with_float_load(load));
         gate("olmoe", &f);
         let m = load();
-        agreement("olmoe", &f, &run(&m), f.len() / 9);
+        // Regression: the native load once left OLMoE's attention and head
+        // as the store's zero blocks (0/9). k-quant rounding may flip a
+        // close call, not most rows.
+        let same = agreement("olmoe", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
+        assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
         // Packed experts: the grouped routed decode vs the per-expert loop.
         let q = mummu::models::olmoe::load_from_gguf_quantized(&p, &device, mummu::quant::QuantPolicy::Q4).expect("olmoe q4");
         let grouped = run(&q);
