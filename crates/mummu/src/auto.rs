@@ -547,6 +547,22 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
         picks.push(s);
     }
+    // Each knob was judged with the earlier picks set, but small losses
+    // add up and a judged sample is noisy near the bar: the combination
+    // itself must pass. While it does not, the latest non-zero pick goes
+    // back to exact.
+    while picks.iter().any(|&s| s > 0) {
+        let d = m.run_sample()?.distance(&base);
+        if d <= 1.0 {
+            break;
+        }
+        let i = picks.iter().rposition(|&s| s > 0).expect("a non-zero pick");
+        if trace {
+            eprintln!("mummu::auto: combined picks at distance {d:.3}: knob {} back to {}", knobs[i].name, m.describe_knob(i, 0));
+        }
+        picks[i] = 0;
+        m.set_knob(i, 0);
+    }
     if trace {
         eprintln!("mummu::auto: knobs tuned in {:.1} s{}", t0.elapsed().as_secs_f64(), if busy { " (busy: provisional)" } else { "" });
     }
@@ -734,11 +750,25 @@ pub const GRAPH_CLUSTERS: usize = 32;
 /// ([`crate::onboard::moe::partition`], persisted per weights id — keep-all
 /// still runs each layer whole, bit-identical), then every knob
 /// [`pool_knobs`] offers for the pool is tuned through the standard text
-/// judge. A graph without a converted pool has nothing to tune.
+/// judge, then speculation's lossy acceptance
+/// ([`crate::spec::tune_acceptance`]). A graph without a converted pool has
+/// no knobs to tune.
 ///
 /// # Errors
 /// The sample fails.
 pub fn tune_graph(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
+    // Then speculation's lossy acceptance, on the weights as tuned.
+    crate::spec::tune_acceptance(&*graph, &prompt, device)?;
+    Ok(picks)
+}
+
+fn tune_graph_knobs(
     graph: &mut crate::onboard::Graph,
     id: &str,
     prompt: Vec<u32>,
@@ -833,22 +863,39 @@ pub fn placement_knob(
     id: String,
     budget_bytes: u64,
 ) -> (Knob, Box<dyn Fn(usize)>) {
+    let (k, f) = placement_knob_on(pool, vec![(device, budget_bytes)], id);
+    (k, Box::new(move |s| f(s)))
+}
+
+/// [`placement_knob`] with one setting per fast tier: setting `i + 1`
+/// places the hottest units on `tiers[i]`'s device within its budget
+/// (e.g. host RAM, then the GPU of a model running on the host).
+#[must_use]
+pub fn placement_knob_on(
+    pool: Arc<crate::nn::ExpertPool>,
+    tiers: Vec<(burn::tensor::Device, u64)>,
+    id: String,
+) -> (Knob, Arc<dyn Fn(usize)>) {
     (
-        Knob { name: "hot-placement".into(), settings: 2 },
-        Box::new(move |s| {
-            if s == 0 {
-                pool.detach_placement();
-                pool.set_cold_pool(None);
-                return;
-            }
+        Knob { name: "hot-placement".into(), settings: tiers.len() + 1 },
+        Arc::new(move |s| {
+            pool.detach_placement();
+            pool.set_cold_pool(None);
+            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else { return };
             // Seed the hotness from what ran so far (merged into what is
             // persisted), so the first plan already reflects the traffic.
             let _ = hotness_for(&pool, &id);
-            let devices = crate::nn::placement::fast_and_home(device.clone(), budget_bytes.max(1));
+            let host_tier = crate::backend::is_flex(&device);
+            let devices = crate::nn::placement::fast_and_home(device, budget_bytes.max(1));
             match crate::nn::placement::Placement::staged(&pool, devices, Some(id.clone())) {
                 Ok(p) => {
                     pool.attach_placement(p);
-                    pool.set_cold_pool(crate::backend::slow_cores_pool());
+                    // Host-tier hot units hold the fast cores, so the cold
+                    // ones go to the slow cores; with the hot ones on a GPU
+                    // every core is free for the cold ones.
+                    if host_tier {
+                        pool.set_cold_pool(crate::backend::slow_cores_pool());
+                    }
                 }
                 Err(e) => {
                     if trace_on() {
@@ -899,14 +946,44 @@ pub fn pool_knobs(
     }
     if pool.stageable() {
         knobs.push(prefetch_knob(Arc::clone(pool)));
-        knobs.push(miss_split_knob(Arc::clone(pool), device.clone()));
+        // A model running on the host still has the machine's GPU: the
+        // miss split and a placement tier may use it (judged by speed like
+        // every other setting).
+        let accel = accelerator(device);
+        knobs.push(miss_split_knob(Arc::clone(pool), accel.clone().unwrap_or_else(|| device.clone())));
         // Placement: a host-side fast tier for units whose home is a bank,
         // the accelerator for host-resident ones.
         let fast = if crate::backend::is_flex(device) { crate::backend::cpu_device() } else { device.clone() };
         let budget = placement_budget(&fast);
-        knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget));
+        match accel {
+            // Two knobs (each tier raced on its own against what is set),
+            // one placement: the GPU tier wins when both are on.
+            Some(gpu) => {
+                let gpu_budget = placement_budget(&gpu);
+                let tiers = vec![(fast, budget), (gpu, gpu_budget)];
+                let on = Arc::new(std::sync::Mutex::new([false; 2]));
+                let (_, place) = placement_knob_on(Arc::clone(pool), tiers, id.to_string());
+                for (i, name) in ["hot-placement", "gpu-placement"].into_iter().enumerate() {
+                    let (on, set) = (Arc::clone(&on), Arc::clone(&place));
+                    let set: Box<dyn Fn(usize)> = Box::new(move |s| {
+                        let mut g = on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        g[i] = s == 1;
+                        set(if g[1] { 2 } else { usize::from(g[0]) });
+                    });
+                    knobs.push((Knob { name: name.into(), settings: 2 }, set));
+                }
+            }
+            None => knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget)),
+        }
     }
     knobs
+}
+
+/// The GPU a model running on the host may also use (`None`: the run
+/// device is already an accelerator, or the machine has none).
+#[must_use]
+pub fn accelerator(device: &burn::tensor::Device) -> Option<burn::tensor::Device> {
+    (crate::backend::is_flex(device) && crate::backend::use_gpu()).then(crate::backend::gpu_device)
 }
 
 /// [`pool_knobs`] for a model whose layers each have their own pool (a

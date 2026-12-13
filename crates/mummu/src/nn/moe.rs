@@ -730,6 +730,17 @@ impl DeviceExpert {
 }
 
 impl ExpertWeights {
+    /// Bytes a staged copy holds when any weight is held natively (a
+    /// k-quant site, dequantized to f32 by [`Self::copied_to`]); `None`:
+    /// the copy keeps the tensors' own storage.
+    #[must_use]
+    pub fn staged_bytes(&self) -> Option<u64> {
+        let ws = [&self.gate, &self.up, &self.down];
+        ws.iter().any(|p| super::kquant::site(&p.id).is_some()).then(|| {
+            ws.iter().map(|p| p.val().dims().iter().product::<usize>() as u64 * 4).sum()
+        })
+    }
+
     /// These weights moved onto `device` (handles, no re-rounding).
     #[must_use]
     pub fn copied_to(&self, device: &Device) -> Self {
@@ -760,12 +771,16 @@ where
         !crate::backend::is_flex(&self.device)
     }
 
+    /// A copy holds the weights as [`ExpertWeights::copied_to`] makes them:
+    /// a natively held (k-quant) weight is dequantized to f32 there, four
+    /// bytes a parameter, not its file bytes.
     fn stage_bytes(&self) -> u64 {
-        self.bytes
+        self.weights.staged_bytes().unwrap_or(self.bytes)
     }
 
     fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
-        Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, self.bytes)))
+        let bytes = self.weights.staged_bytes().unwrap_or(self.bytes);
+        Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, bytes)))
     }
 
     fn resident_bytes(&self) -> u64 {

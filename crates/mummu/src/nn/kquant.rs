@@ -730,22 +730,38 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
     if sites.is_empty() {
         return None;
     }
+    // Only the settings that fit are offered, so a race never times a
+    // setting that silently stayed native.
+    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
     Some((
-        crate::auto::Knob { name: "weights-precision".into(), settings: 3 },
+        crate::auto::Knob { name: "weights-precision".into(), settings: modes.len() },
         Box::new(move |s| {
-            let mode = match s {
-                1 if precision_fits(&sites, F32) => F32,
-                2 if precision_fits(&sites, Q8) => Q8,
-                _ => NATIVE,
-            };
+            let mode = modes.get(s).copied().unwrap_or(NATIVE);
             sites.iter().for_each(|site| site.set_mode(mode));
         }),
     ))
 }
 
+/// The [`precision_knob`] setting that runs `group` at `mode` ([`F32`],
+/// [`Q8`]); `None`: it does not fit in memory here.
+#[must_use]
+pub fn precision_setting(group: &str, mode: u8) -> Option<usize> {
+    let sites: Vec<Arc<Site>> = registry().read().ok()?.values().filter(|s| s.group == group).cloned().collect();
+    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
+    modes.iter().position(|&m| m == mode)
+}
+
 fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
     let need: u64 = sites.iter().map(|s| s.extra_bytes(mode)).sum();
     crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
+}
+
+/// The precision `group`'s native sites run at now (`None`: no sites) —
+/// what a [`precision_knob`] setting actually got: one whose extra bytes
+/// do not fit leaves the sites native.
+#[must_use]
+pub fn group_precision(group: &str) -> Option<crate::pack::Precision> {
+    registry().read().ok()?.values().find(|s| s.group == group).map(|s| s.precision())
 }
 
 /// Bytes held natively under `group`.

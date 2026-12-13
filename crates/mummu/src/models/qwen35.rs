@@ -552,9 +552,9 @@ fn build_routed(cfg: &Qwen35Config, device: &Device, untied_head: bool, routed: 
 }
 
 /// GGUF (llama.cpp `qwen35` / `qwen35moe` arch) names → this port's
-/// parameter paths. `trunk_layers` gates the `NextN`/MTP blocks: a dense
-/// checkpoint skips them; a routed one (`routed`) maps them to
-/// `model.mtp.{i}.*` and leaves its expert banks to the pool
+/// parameter paths. Blocks from `trunk_layers` on are the `NextN`/MTP
+/// blocks, mapped to `model.mtp.{i}.*` (dense or routed); a routed file
+/// (`routed`) leaves its expert banks to the pool
 /// ([`routed_experts`]).
 fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bool) -> Option<GgufMap> {
     match info.name.as_str() {
@@ -572,9 +572,6 @@ fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bo
         return Some(GgufMap::Skip); // read by the expert pool
     }
     if layer >= trunk_layers {
-        if !routed {
-            return Some(GgufMap::Skip); // the NextN/MTP draft block
-        }
         let i = layer - trunk_layers;
         let mapped = match field {
             "nextn.eh_proj.weight" => "eh_proj.weight".to_string(),
@@ -675,14 +672,19 @@ pub fn load_from_gguf_quantized(
     let untied = f.tensor("output.weight").is_some();
     let trunk = config.num_layers;
     let routed = routed_header(&f);
-    let mtp = if routed.is_some() { mtp_layers(&f) } else { 0 };
+    // NextN blocks load for dense and routed files alike: either drafts
+    // through the shared MTP graph.
+    let mtp = mtp_layers(&f);
     let mut model = build_routed(&config, device, untied, routed.map(|r| r.0), mtp);
 
     // The pack-less path: every tensor is read and quantized straight out of
     // the GGUF, which on a spinning array is the slowest load there is. Bytes
     // come from the tensors' own on-disk sizes, so the rate reported is the
     // disk's, not the f32 expansion's.
-    let expected = expected_tensor_count(&config, untied) + routed.map_or(0, |_| 2 * trunk + 17 * mtp);
+    // A dense NextN block: its own tensors, whatever the converter kept
+    // (each must still map, or the load fails on the name).
+    let dense_mtp = f.tensors.iter().filter(|t| t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, _)| l.parse::<usize>().ok()).is_some_and(|l| l >= trunk)).count();
+    let expected = expected_tensor_count(&config, untied) + routed.map_or(dense_mtp, |_| 2 * trunk + 17 * mtp);
     crate::progress::begin(
         crate::progress::Phase::Loading,
         expected as u64,
@@ -2614,6 +2616,34 @@ mod tests {
         assert!(drafted > 0, "speculation ran");
         let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7 };
         crate::decode::spec_check::identical(g, &seeded, 24);
+    }
+
+    /// A dense checkpoint's `NextN` block drafts through the same shared
+    /// MTP graph (its FFN converted like the trunk's), and speculation
+    /// over it emits exactly the plain tokens.
+    #[test]
+    fn dense_mtp_speculation_equals_plain() {
+        let cfg = toy_config();
+        let device = crate::backend::cpu_device();
+        let m = LoadedQwen35 {
+            model: build_routed(&cfg, &device, false, None, 1),
+            config: cfg,
+            tokenizer_config: None,
+            ffn_pool: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let g = m.onboarded();
+        assert!(g.mtp.is_some(), "a dense NextN block becomes the graph's MTP graph");
+        let mut cache = g.new_cache();
+        let prompt = [3u32, 17, 42, 9];
+        let _ = g.forward(&prompt, 0, &mut cache, &device);
+        let mut d = g.mtp_drafter().expect("an MTP drafter");
+        d.observe(0, g.last_hidden(&cache).expect("tapped rows"));
+        assert_eq!(d.propose(&prompt, 3).len(), 3);
+        drop(d);
+        let (drafted, _) = crate::decode::spec_check::greedy_identical(g, 24);
+        assert!(drafted > 0, "speculation ran");
     }
 
     /// The graph forward (every FFN converted to experts, keep-all) is

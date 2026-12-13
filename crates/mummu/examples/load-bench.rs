@@ -2,9 +2,17 @@
 //! and the kept-quantized vs f32-dequantized comparison.
 //!
 //! ```text
-//! load-bench run  <model.gguf> <out.bin> [packed|f32|q4|q8|f32k]   # one load, timings, logits
+//! load-bench run  <model.gguf> <out.bin> [packed|f32|q4|q8|f32k|auto]   # one load, timings, logits
 //! load-bench diff <a.bin> <b.bin>                       # argmax per step, max|Δ|
 //! ```
+//!
+//! Every non-native mode also prints the graded text judge's score
+//! ([`mummu::auto::Output::distance`] of the standard LM sample against the
+//! native load's, ≤ 1 acceptable). `auto` lets [`mummu::auto::tune_graph`]
+//! pick every knob (precision, top-k, prefetch, miss split, placement —
+//! `MUMMU_AUTO=trace` shows each race and judgement) and benches the pick.
+//! A precision whose extra bytes do not fit stays native; that is reported
+//! as such, never as the mode's result.
 //!
 //! `run` prints load seconds, peak RSS (VmHWM), prefill and decode tok/s
 //! (16 greedy decode steps after a fixed prompt) and writes every logits
@@ -67,14 +75,34 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
         "f32k" => Some(1),
         _ => None,
     };
-    if let Some(s) = setting {
-        let (_, set) = mummu::nn::kquant::precision_knob(&mummu::auto::file_id(path.as_ref())).ok_or("no native sites")?;
-        set(s);
-    }
     let load_s = t0.elapsed().as_secs_f64();
-    let rss_load = vm_hwm_mib();
     let tok = ob.tokenizer.ok_or("no tokenizer")?;
-    let g = ob.graph;
+    let mut g = ob.graph;
+    let id = mummu::auto::file_id(path.as_ref());
+    // The judge's reference: the standard LM sample at the native load.
+    let sample_prompt: Vec<u32> = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+    let sample = mummu::auto::LmSample::new(sample_prompt.clone(), mummu::auto::LM_SAMPLE_STEPS);
+    let reference = (setting.is_some() || mode == "auto").then(|| sample.run(&g, &device)).transpose()?;
+    if let Some(s) = setting {
+        let m = if s == 2 { mummu::nn::kquant::Q8 } else { mummu::nn::kquant::F32 };
+        let Some(i) = mummu::nn::kquant::precision_setting(&id, m) else {
+            println!("mode={mode}: does not fit in memory (its extra bytes exceed half of MemAvailable); the sites stay native — no {mode} result");
+            return Ok(());
+        };
+        let (_, set) = mummu::nn::kquant::precision_knob(&id).ok_or("no native sites")?;
+        set(i);
+        println!("mode={mode}: sites now {:?}", mummu::nn::kquant::group_precision(&id));
+    }
+    if mode == "auto" {
+        let t = Instant::now();
+        let picks = mummu::auto::tune_graph(&mut g, &id, sample_prompt, &device)?;
+        println!("auto picks {picks:?} in {:.1} s; precision now {:?}", t.elapsed().as_secs_f64(), mummu::nn::kquant::group_precision(&id));
+    }
+    if let Some(r) = &reference {
+        let out = sample.run(&g, &device)?;
+        println!("judge: distance {:.3} vs native (≤ 1 acceptable)", out.distance(r));
+    }
+    let rss_load = vm_hwm_mib();
     let text = mummu::auto::LM_SAMPLE_TEXT.repeat(4);
     let prompt: Vec<u32> = tok.encode(text.as_str(), false).map_err(|e| e.to_string())?.get_ids().to_vec();
     let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits");
@@ -96,8 +124,10 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
     let decode_s = t.elapsed().as_secs_f64();
     let greedy: Vec<u32> = rows.iter().map(|r| u32::try_from(argmax(r)).expect("id")).collect();
     println!("greedy: {:?}", tok.decode(&greedy, false).unwrap_or_default());
+    let load_avg = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
     println!(
-        "mode={mode} load_s={load_s:.2} hwm_after_load_mib={rss_load:.0} hwm_mib={:.0} peak_anon_mib={:.0} prompt={} prefill_tok_s={:.1} decode_tok_s={:.2}",
+        "load avg {} | mode={mode} load_s={load_s:.2} hwm_after_load_mib={rss_load:.0} hwm_mib={:.0} peak_anon_mib={:.0} prompt={} prefill_tok_s={:.1} decode_tok_s={:.2}",
+        load_avg.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
         vm_hwm_mib(),
         anon.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1024.0,
         prompt.len(),
@@ -146,6 +176,6 @@ fn main() -> Result<(), String> {
             diff(&a[2], &a[3]);
             Ok(())
         }
-        _ => Err("usage: load-bench run <gguf> <out> [packed|f32] | diff <a> <b>".into()),
+        _ => Err("usage: load-bench run <gguf> <out> [packed|f32|q4|q8|f32k|auto] | diff <a> <b>".into()),
     }
 }

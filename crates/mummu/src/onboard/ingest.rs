@@ -432,7 +432,8 @@ fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwe
 
 /// A qwen35 checkpoint's first `NextN` block as an MTP graph: features
 /// `[embed(tok) | h]` → [`Block::MtpInput`] → the trunk-shaped attention
-/// layer (routed FFN on pool row `num_layers`) → its head norm →
+/// layer (routed FFN on pool row `num_layers`, or its own converted dense
+/// FFN) → its head norm →
 /// [`Block::Tap`] (the next draft step's `h`) → the shared head. `None`
 /// without `NextN` blocks.
 #[must_use]
@@ -440,7 +441,6 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
     use super::ir::MtpInput;
     let c = &m.config;
     let mtp = m.model.mtp.first()?;
-    let x = m.experts.as_ref()?;
     let l = &mtp.layer;
     let li = c.num_layers;
     let e = c.hidden_size;
@@ -470,9 +470,19 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
     );
     g.push(Block::Add, &[X, H], X, Origin::Exact);
     g.push(Block::RmsNorm(l.post_attn_norm.clone()), &[X], H, Origin::Exact);
-    let mut r = qwen35_routed(m, x, l, li);
-    r.next_router = None;
-    g.push(Block::Routed(r), &[H], H, Origin::Exact);
+    match m.experts.as_ref() {
+        Some(x) => {
+            let mut r = qwen35_routed(m, x, l, li);
+            r.next_router = None;
+            g.push(Block::Routed(r), &[H], H, Origin::Exact);
+        }
+        // A dense NextN block: its FFN converted like every dense FFN
+        // (keep-all, exact).
+        None => {
+            let part = super::moe::convert_tiered(std::slice::from_ref(&l.mlp), &[None], &[Vec::new()]).pop().expect("one part");
+            g.push(Block::Ffn(part), &[H], H, Origin::Partitioned { score: 1.0 });
+        }
+    }
     g.push(Block::Add, &[X, H], X, Origin::Exact);
     g.push(Block::RmsNorm(mtp.head_norm.clone()), &[X], X, Origin::Exact);
     g.push(Block::Tap, &[X], X, Origin::Exact);

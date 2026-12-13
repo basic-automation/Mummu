@@ -950,7 +950,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
         crate::persist::set_dir(tmp.clone());
         let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
-        assert_eq!(picks.len(), 4, "top-k, prefetch, miss split, hot placement");
+        let gpu = usize::from(crate::auto::accelerator(&device).is_some());
+        assert_eq!(picks.len(), 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
         let _ = std::fs::remove_dir_all(tmp);
     }
 

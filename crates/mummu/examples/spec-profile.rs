@@ -162,45 +162,110 @@ fn main() {
     }
 }
 
-/// Plain vs speculative (MTP / n-gram auto, then fixed windows 2..=4),
-/// interleaved, greedy and seeded: tok/s, acceptance, and whether the
-/// tokens match.
+fn load_avg() -> String {
+    std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+}
+
+/// Plain vs speculative (MTP / n-gram auto, fixed windows 2..=4, and k=2
+/// under each lossy acceptance — greedy only; seeded runs stay exact),
+/// greedy and seeded, every run interleaved
+/// with every other (best of two): tok/s, acceptance, the lossy
+/// judge's regret per token, and whether the tokens match plain.
 fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, tok: &tokenizers::Tokenizer) {
     use mummu::decode::SamplerOptions;
     use mummu::spec::Mode;
     let n = 64;
+    let reps = 2;
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
-    let run = |mode: Mode, opts: &SamplerOptions| {
+    let run = |mode: Mode, accept: usize, opts: &SamplerOptions| {
         let _ = mummu::decode::take_spec_stats();
         let _ = mummu::decode::take_mtp_windows();
+        let _ = mummu::decode::take_spec_regret();
         let t = Instant::now();
         let g = rt
-            .block_on(mummu::decode::speculative_loop(m, prompt, n, opts, device, |_| std::ops::ControlFlow::Continue(()), mode))
+            .block_on(mummu::decode::speculative_loop_with(m, prompt, n, opts, device, |_| std::ops::ControlFlow::Continue(()), mode, Some(accept)))
             .expect("generate");
-        (g.ids, t.elapsed().as_secs_f64(), mummu::decode::take_spec_stats(), mummu::decode::take_mtp_windows())
+        (g.ids, t.elapsed().as_secs_f64(), mummu::decode::take_spec_stats(), mummu::decode::take_mtp_windows(), mummu::decode::take_spec_regret())
     };
+    // The sampler's own cost on a real row (one per plain seeded token).
+    {
+        let mut c = m.new_cache();
+        let row = m.forward(prompt, 0, &mut c, device).into_data().convert::<f32>().try_into_vec::<f32>().expect("row");
+        let opts = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
+        let t = Instant::now();
+        for i in 0..200u64 {
+            let _ = mummu::decode::sample_id(&row, &opts, &mut mummu::decode::Pcg32::new(i));
+        }
+        println!("sample_id over {} logits: {:.3} ms", row.len(), t.elapsed().as_secs_f64() / 200.0 * 1e3);
+    }
     let seeded = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
-    for (label, opts) in [("greedy", SamplerOptions::greedy()), ("seeded", seeded)] {
-        let modes = [("plain", Mode::Off), ("auto", Mode::Auto), ("k=2", Mode::Fixed(2)), ("k=3", Mode::Fixed(3)), ("k=4", Mode::Fixed(4))];
-        let mut best = vec![f64::INFINITY; modes.len()];
-        let mut info = vec![(Vec::new(), (0, 0), 0); modes.len()];
-        for _ in 0..2 {
-            for (i, (_, mode)) in modes.iter().enumerate() {
-                let (ids, s, st, w) = run(*mode, &opts);
-                best[i] = best[i].min(s);
-                info[i] = (ids, st, w);
+    let mut modes: Vec<(String, Mode, usize)> = vec![("plain".into(), Mode::Off, 0), ("auto".into(), Mode::Auto, 0)];
+    for k in 2..=4 {
+        modes.push((format!("k={k}"), Mode::Fixed(k), 0));
+    }
+    for (s, r) in mummu::spec::ACCEPT_STEPS.iter().enumerate().skip(1) {
+        modes.push((format!("k=2 lossy {r}"), Mode::Fixed(2), s));
+    }
+    let labels = [("greedy", SamplerOptions::greedy()), ("seeded", seeded)];
+    let cells = labels.len() * modes.len();
+    let mut best = vec![f64::INFINITY; cells];
+    let mut info = vec![(Vec::new(), (0, 0), 0, 0.0); cells];
+    let mut loads = Vec::new();
+    for _ in 0..reps {
+        loads.push(load_avg());
+        // Greedy and seeded back to back for each mode: the pairs see the
+        // same machine load.
+        for (mi, (_, mode, acc)) in modes.iter().enumerate() {
+            for (li, (_, opts)) in labels.iter().enumerate() {
+                let (ids, s, st, w, r) = run(*mode, *acc, opts);
+                let c = li * modes.len() + mi;
+                best[c] = best[c].min(s);
+                info[c] = (ids, st, w, r);
             }
         }
-        let plain = info[0].0.clone();
+    }
+    loads.push(load_avg());
+    println!("load avg per rep: {}", loads.join(" | "));
+    if mummu::prof::enabled() {
+        // One more interleaved pass, profiled: where each mode's time goes.
+        for (name, mode, acc) in modes.iter().take(4) {
+            mummu::prof::reset();
+            let (ids, s, ..) = run(*mode, *acc, &labels[0].1);
+            // Inclusive ms per top-level scope (folded lines are self µs).
+            let mut by: std::collections::BTreeMap<String, f64> = Default::default();
+            for l in mummu::prof::folded().lines() {
+                if let Some((p, n)) = l.rsplit_once(' ')
+                    && let Ok(us) = n.parse::<f64>()
+                {
+                    let p = p.rsplit_once(" (").map_or(p, |x| x.0);
+                    let head = p.split(';').next().unwrap_or(p);
+                    *by.entry(head.to_string()).or_default() += us / 1e3;
+                }
+            }
+            let mut top: Vec<(f64, String)> = by.into_iter().map(|(p, ms)| (ms, p)).collect();
+            top.sort_by(|a, b| b.0.total_cmp(&a.0));
+            println!("greedy {name}: {} tokens in {:.0} ms; inclusive ms per top-level scope:", ids.len(), s * 1e3);
+            for (ms, p) in top.iter().take(8) {
+                println!("    {ms:8.1}  {p}");
+            }
+        }
+    }
+    for (li, (label, _)) in labels.iter().enumerate() {
+        let c0 = li * modes.len();
+        let plain = info[c0].0.clone();
         println!("{label}: {:?}", tok.decode(&plain, false).unwrap_or_default());
-        for (i, (name, _)) in modes.iter().enumerate() {
-            let (ids, (d, k), w) = &info[i];
+        for (mi, (name, _, _)) in modes.iter().enumerate() {
+            let c = c0 + mi;
+            let (ids, (d, k), w, r) = &info[c];
             let acc = if *d > 0 { *k as f64 / *d as f64 } else { 0.0 };
+            let same = ids.iter().zip(&plain).take_while(|(a, b)| a == b).count();
             println!(
-                "  {label} {name:5}: {:.2} tok/s ({:.2}x plain)  drafted {d} kept {k} ({:.0}%) mtp windows {w}  same tokens as plain: {}",
-                ids.len() as f64 / best[i],
-                best[0] / best[i] * (ids.len() as f64 / plain.len() as f64),
+                "  {label} {name:13}: {:.2} tok/s ({:.2}x plain)  drafted {d} kept {k} ({:.0}%) mtp windows {w}  regret {:.4} nats/token (judge {:.2})  same as plain: {} (first {same} tokens)",
+                ids.len() as f64 / best[c],
+                (ids.len() as f64 / best[c]) / (plain.len() as f64 / best[c0]),
                 acc * 100.0,
+                r / ids.len().max(1) as f64,
+                r / ids.len().max(1) as f64 / mummu::auto::LOGITS_KL_LIMIT,
                 *ids == plain
             );
         }

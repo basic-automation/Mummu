@@ -142,6 +142,9 @@ A feature is generalised when any model can use it without new code. Ask:
 | qwen4exp | MTP layer | a draft source for speculative decoding, for any model with MTP layers |
 | qwen35moe | MTP graph per model | `Graph::mtp`: any graph carrying an MTP graph drafts through it (`CausalLm for Graph`: `last_hidden` from its `Tap`, `mtp_drafter`) — no model wrapper needed |
 | qwen35moe | routed experts kept in the file's k-quant blocks | `DeviceExpert` over `nn::kquant` sites, tuned by the `weights-precision` knob; routed + shared experts in one pool (`moe::with_shared`), `Block::Routed` seen by `auto::tune_graph` |
+| qwen35moe | the machine's GPU beside a host-run model | `auto::accelerator`: every stageable pool's miss split runs there and a `gpu-placement` knob offers it as a placement tier (raced like `hot-placement`; a native k-quant unit stages as f32, budgeted at f32 bytes) |
+| qwen35moe | speculation that is as good, not identical | lossy acceptance (`spec::ACCEPT_STEPS`, `Picker::accept`) for every drafter; `spec::tune_acceptance` races each setting and judges its per-token log-probability shortfall against the text judge's KL budget; run by `tune_graph` |
+| qwen35moe | NextN on routed files only | dense `qwen35` files load their NextN block too; its FFN converts like any dense FFN into the same `Graph::mtp` |
 | whisper | cross-attention, conv stem | attention kind; shared conv nodes |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |
 | kokoro | streaming windows | `nn::stream` |
@@ -156,5 +159,6 @@ A feature is generalised when any model can use it without new code. Ask:
 - **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. A server asks the planner; it does not decide placement itself.
 - **Every expert kind stages.** A new `ExpertExec` implements `copy_to` (or `stages_in_place`), so lookahead, the miss split and placement work for it without new code.
 - **Caches and downloads go under Mummu's managed dirs**, `persist::dir()` / `persist::models_dir()`, sized from free space (`diskcache::managed`, the pack beside the model). Hosted weights are verified by sha256.
+- **Auto judges the combination.** Each knob is judged with the earlier picks set, and the final set is judged once more; while it misses the bar, the latest lossy pick goes back to exact.
 - **The default path is never slower than the plain one.** A feature that loses on a machine is switched off there by auto.
 - **When in doubt, it's general.**

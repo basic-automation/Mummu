@@ -479,3 +479,92 @@ mod tests {
         assert!(w.next(100) >= 4, "wide window at a step-shaped cost: {}", w.next(100));
     }
 }
+
+/// Lossy speculative acceptance settings (setting 0 exact): a draft is
+/// kept while it is the plain pick or its probability is at least this
+/// share of the plain pick's ([`crate::decode::Picker::accept`]).
+pub const ACCEPT_STEPS: [f32; 5] = [1.0, 0.9, 0.7, 0.5, 0.3];
+
+/// Tokens each acceptance setting is raced over.
+const ACCEPT_TUNE_TOKENS: usize = 48;
+
+fn accept_key(spec_key: &str) -> String {
+    format!("{spec_key}-accept")
+}
+
+/// The acceptance setting [`tune_acceptance`] cached under the model's
+/// spec key (0, exact, when none).
+#[must_use]
+pub fn accept_pick(spec_key: &str) -> usize {
+    crate::persist::read(&accept_key(spec_key)).and_then(|v| v.trim().parse().ok()).map_or(0, |s: usize| s.min(ACCEPT_STEPS.len() - 1))
+}
+
+/// Auto's choice of lossy acceptance for `m` on this machine — speculation
+/// must be as good or better than plain decoding, not identical. Each
+/// setting (mildest first) generates greedily from `prompt` with a fixed
+/// two-token window, raced against the current pick, and is judged by the
+/// text judge's budget: the mean log-probability given up per generated
+/// token (`ln p(pick) − ln p(kept draft)`, 0 for exact) must stay within
+/// [`crate::auto::LOGITS_KL_LIMIT`]. The fastest acceptable setting is
+/// cached (read by [`crate::decode::speculative_loop`] in
+/// [`Mode::Auto`]); `MUMMU_AUTO=off` keeps exact.
+///
+/// # Errors
+/// A generation fails.
+pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32], device: &burn::tensor::Device) -> Result<usize, String> {
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        return Ok(0);
+    }
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let mut cache = m.new_cache();
+    let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
+    let key = accept_key(&crate::decode::spec_key::<M>(vocab, device));
+    if let Some(v) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()) {
+        return Ok(v.min(ACCEPT_STEPS.len() - 1));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+    let opts = crate::decode::SamplerOptions::greedy();
+    let run = |s: usize| -> Result<(f64, f64), String> {
+        let _ = crate::decode::take_spec_regret();
+        let t = std::time::Instant::now();
+        let g = rt.block_on(crate::decode::speculative_loop_with(
+            m,
+            prompt,
+            ACCEPT_TUNE_TOKENS,
+            &opts,
+            device,
+            |_| std::ops::ControlFlow::Continue(()),
+            Mode::Fixed(2),
+            Some(s),
+        ))?;
+        let n = g.ids.len().max(1) as f64;
+        Ok((n / t.elapsed().as_secs_f64(), crate::decode::take_spec_regret() / n))
+    };
+    let _ = run(0)?; // warm
+    let mut cur = 0;
+    for s in 1..ACCEPT_STEPS.len() {
+        // Interleaved, best of two each: other load only ever slows a run.
+        let (mut ts, mut tc, mut regret) = (0f64, 0f64, 0f64);
+        for _ in 0..2 {
+            let (r, g) = run(s)?;
+            ts = ts.max(r);
+            regret = regret.max(g);
+            tc = tc.max(run(cur)?.0);
+        }
+        let d = regret / crate::auto::LOGITS_KL_LIMIT;
+        if trace {
+            eprintln!("mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, judge distance {d:.3}", ACCEPT_STEPS[s], ACCEPT_STEPS[cur]);
+        }
+        if d > 1.0 {
+            break;
+        }
+        if ts > tc * (1.0 + crate::auto::KNOB_SPEED_MARGIN) {
+            cur = s;
+        }
+    }
+    if trace {
+        eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[cur]);
+    }
+    crate::persist::write(&key, &cur.to_string());
+    Ok(cur)
+}
