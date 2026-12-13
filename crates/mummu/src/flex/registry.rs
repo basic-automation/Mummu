@@ -59,20 +59,50 @@ pub fn force_disable(v: bool) {
     FORCE_OFF.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A registered packed twin plus the verification sample of the slab it
-/// shadows.
+/// A registered packed twin plus a fingerprint of the slab (and scales) it
+/// shadows. The map is keyed by the slab's address, which the allocator
+/// reuses once a weight is freed (a model unloaded, a second model
+/// loaded): the fingerprint is what stops a new weight at a reused address
+/// from running the dead one's twin. It samples the whole slab, not just
+/// its ends — ends alone matched across different weights often enough to
+/// decode wrong tokens.
 struct Entry {
-    tag: [u8; 16],
+    tag: u64,
+    /// The scales' fingerprint: set by the first [`resolve`] when the twin
+    /// was registered at load without them (the weight is live then, so
+    /// its address cannot have been reused yet).
+    scales: Option<u64>,
     packed: Arc<PackedQ4>,
 }
 
-fn tag_of(slab: &[u8]) -> [u8; 16] {
-    let mut tag = [0u8; 16];
-    let take = slab.len().min(8);
-    tag[..take].copy_from_slice(&slab[..take]);
-    let tail = slab.len().saturating_sub(8);
-    tag[8..8 + slab.len().min(8)].copy_from_slice(&slab[tail..]);
-    tag
+/// Strided samples a fingerprint reads (plus both ends): a few hundred
+/// loads against a GEMV that streams the whole weight.
+const SAMPLES: usize = 256;
+
+fn mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100_0000_01b3).rotate_left(23)
+}
+
+fn tag_of(slab: &[u8]) -> u64 {
+    let mut h = mix(0xcbf2_9ce4_8422_2325, slab.len() as u64);
+    let ends = slab.iter().take(8).chain(slab.iter().rev().take(8));
+    for &b in ends {
+        h = mix(h, u64::from(b));
+    }
+    let step = (slab.len() / SAMPLES).max(1);
+    for (i, &b) in slab.iter().step_by(step).enumerate() {
+        h = mix(h, (i as u64) << 8 | u64::from(b));
+    }
+    h
+}
+
+fn scales_tag(scales: &[f32]) -> u64 {
+    let mut h = mix(0x8422_2325_cbf2_9ce4, scales.len() as u64);
+    let step = (scales.len() / SAMPLES).max(1);
+    for &v in scales.iter().step_by(step).chain(scales.last()) {
+        h = mix(h, u64::from(v.to_bits()));
+    }
+    h
 }
 
 fn map() -> &'static Mutex<HashMap<(usize, usize), Entry>> {
@@ -115,6 +145,7 @@ pub fn insert(values_i8: &[i8], packed: Arc<PackedQ4>) {
     let key = (slab.as_ptr() as usize, slab.len());
     let entry = Entry {
         tag: tag_of(slab),
+        scales: None,
         packed,
     };
     let mut m = map().lock().unwrap_or_else(PoisonError::into_inner);
@@ -138,10 +169,12 @@ pub fn resolve(values_i8: &[i8], scales: &[f32], k: usize, n: usize) -> Option<A
     let slab = bytes_of(values_i8);
     let key = (slab.as_ptr() as usize, slab.len());
     let tag = tag_of(slab);
+    let stag = scales_tag(scales);
     {
-        let m = map().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(e) = m.get(&key)
+        let mut m = map().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = m.get_mut(&key)
             && e.tag == tag
+            && *e.scales.get_or_insert(stag) == stag
         {
             return Some(Arc::clone(&e.packed));
         }
@@ -155,6 +188,7 @@ pub fn resolve(values_i8: &[i8], scales: &[f32], k: usize, n: usize) -> Option<A
         key,
         Entry {
             tag,
+            scales: Some(stag),
             packed: Arc::clone(&packed),
         },
     );
@@ -214,6 +248,32 @@ mod tests {
         // so at minimum the API must return a twin matching the new slab.)
         let deq = rebuilt.dequantize();
         assert_eq!(deq.len(), k * n);
+        clear();
+    }
+
+    /// A new weight at a freed weight's address (same length, same first
+    /// and last 8 bytes — the old check) must not run the dead weight's
+    /// twin; nor may a weight whose values match but whose scales differ.
+    #[test]
+    fn a_reused_address_with_matching_ends_is_repacked() {
+        let _serial = REGISTRY_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        clear();
+        let (k, n) = (64usize, 32usize);
+        let vals: Vec<f32> = (0..k * n).map(|i| (f32_from_usize(i) * 0.13).sin()).collect();
+        let (mut qi8, scales) = crate::pack::quantize_blocks(&vals, n, crate::pack::Precision::Q4);
+        let (ptr, len) = (qi8.as_ptr(), qi8.len());
+        let old = resolve(&qi8, &scales, k, n).expect("built").dequantize();
+        // The middle changes in place: same address, same ends.
+        let mid = len / 2;
+        qi8[mid] = if qi8[mid] == 1 { -1 } else { 1 };
+        assert_eq!((qi8.as_ptr(), qi8.len()), (ptr, len), "same slab address");
+        let new = resolve(&qi8, &scales, k, n).expect("rebuilt").dequantize();
+        assert_eq!(new, PackedQ4::from_q4s_slab(&qi8, &scales, k, n).dequantize(), "the twin of the new values");
+        assert_ne!(new, old, "not the dead weight's twin");
+        // Same values, other scales (a reused scales buffer).
+        let doubled: Vec<f32> = scales.iter().map(|s| s * 2.0).collect();
+        let rescaled = resolve(&qi8, &doubled, k, n).expect("rebuilt").dequantize();
+        assert_eq!(rescaled, PackedQ4::from_q4s_slab(&qi8, &doubled, k, n).dequantize(), "the twin of the new scales");
         clear();
     }
 
