@@ -908,7 +908,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
             continue;
         }
-        let (kept, follow) = picker.verify(rows, p, &draft).await?;
+        let (kept, follow) = picker.verify(rows, p, &draft, past + p).await?;
         SPEC_STATS.with(|c| {
             let (d, k) = c.get();
             c.set((d + draft.len(), k + kept));
@@ -949,7 +949,6 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
 /// EOS handling: a pick may BE the EOS id, which the caller does not emit.
 pub struct Picker {
     opts: SamplerOptions,
-    rng: Pcg32,
 }
 
 impl Picker {
@@ -959,10 +958,17 @@ impl Picker {
     #[must_use]
     pub fn new(opts: &SamplerOptions) -> Self {
         opts.validate();
-        Self {
-            opts: opts.clone(),
-            rng: Pcg32::new(opts.seed),
-        }
+        Self { opts: opts.clone() }
+    }
+
+    /// The draw for the token at position `at`: a function of the seed and
+    /// the position only, never of how many draws came before. A seeded
+    /// sequence therefore samples the same tokens whichever way it is
+    /// decoded — alone or in a batch, with speculative drafts verified or
+    /// one token at a time (a verify draws exactly what the plain step at
+    /// that position would).
+    fn rng_at(&self, at: usize) -> Pcg32 {
+        Pcg32::new(self.opts.seed ^ (at as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
     /// Whether picks are greedy (an argmax) rather than sampled.
@@ -1015,7 +1021,7 @@ impl Picker {
                     argmax_of(logits).await?
                 } else {
                     let v = read_logits(logits).await?;
-                    sample_id(&v, &self.opts, &mut self.rng)
+                    sample_id(&v, &self.opts, &mut self.rng_at(past))
                 }
             }
             Some(c) => {
@@ -1044,7 +1050,7 @@ impl Picker {
                     // Sampling already reads the vocabulary back, so masking
                     // inside the top-k is the whole added cost.
                     let v = read_logits(logits).await?;
-                    sample_id_filtered(&v, &self.opts, &mut self.rng, legal)
+                    sample_id_filtered(&v, &self.opts, &mut self.rng_at(past), legal)
                         .or_else(|| best_allowed(&v, legal))
                         .ok_or_else(|| no_legal_token(past))?
                 }
@@ -1060,9 +1066,10 @@ impl Picker {
     /// correction at the first rejection, else the bonus after the last).
     ///
     /// Greedy: a draft is kept while it is the row's argmax (one on-device
-    /// argmax over every row, one small readback). Sampled: kept with
-    /// probability `p(draft)` under the exact sampler distribution; a
-    /// rejection samples that distribution with the draft removed.
+    /// argmax over every row, one small readback). Sampled: kept while it is
+    /// the token the plain step would sample at its position (`past` is
+    /// draft\[0\]'s), so each is kept with probability `p(draft)` and the
+    /// tokens equal one-at-a-time decoding with the same seed.
     ///
     /// # Errors
     ///
@@ -1076,6 +1083,7 @@ impl Picker {
         rows: Tensor<2>,
         p: usize,
         draft: &[u32],
+        past: usize,
     ) -> Result<(usize, u32), String> {
         let [n, vocab] = rows.dims();
         assert!(p >= 1 && n == p + draft.len(), "verify: {n} rows for {p} + {} tokens", draft.len());
@@ -1095,22 +1103,19 @@ impl Picker {
             return Ok((kept, ids[kept]));
         }
         let v = read_logits(rows).await?;
+        // Sampled: replay the plain step's draw at each drafted position and
+        // keep the draft while it is what that step would have sampled. The
+        // same tokens as decoding one at a time (so as a batch), and each
+        // draft kept with probability p(draft) — the exact sampler.
+        let at = |i: usize| self.rng_at(past + i);
         for (i, &d) in draft.iter().enumerate() {
-            let row = &v[i * vocab..(i + 1) * vocab];
-            let (idx, probs) = nucleus(row, &self.opts, |_| true).expect("unfiltered nucleus is never empty");
-            let mass: f32 = probs.iter().sum();
-            let pd = idx.iter().position(|&c| c == d).map_or(0.0, |j| probs[j] / mass);
-            if self.rng.next_f32() < pd {
-                continue;
+            let pick = sample_id(&v[i * vocab..(i + 1) * vocab], &self.opts, &mut at(i));
+            if pick != d {
+                return Ok((i, pick));
             }
-            // Rejected: sample p with the draft's mass removed.
-            let (rest_idx, rest_p): (Vec<u32>, Vec<f32>) =
-                idx.iter().zip(&probs).filter(|(c, _)| **c != d).map(|(c, q)| (*c, *q)).unzip();
-            let follow = if rest_idx.is_empty() { d } else { draw(&rest_idx, &rest_p, &mut self.rng) };
-            return Ok((i, follow));
         }
         let t = draft.len();
-        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut self.rng);
+        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut at(t));
         Ok((t, follow))
     }
 }
@@ -1150,6 +1155,12 @@ pub(crate) mod spec_check {
     /// repeats (so prompt lookup drafts). Returns (drafted, kept) so the
     /// caller can see both rollback and acceptance ran.
     pub(crate) fn greedy_identical<M: CausalLm>(m: &M, max_tokens: usize) -> (usize, usize) {
+        identical(m, &SamplerOptions::greedy(), max_tokens)
+    }
+
+    /// [`greedy_identical`] for any sampler: with a seed, the speculative
+    /// driver must sample exactly the tokens the plain loop does.
+    pub(crate) fn identical<M: CausalLm>(m: &M, opts: &SamplerOptions, max_tokens: usize) -> (usize, usize) {
         let device = crate::backend::cpu_device();
         let prompt: Vec<u32> = vec![3, 4, 5, 6, 7, 3, 4, 5, 6, 7, 3, 4];
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -1160,7 +1171,7 @@ pub(crate) mod spec_check {
                     |ids, past, _| Some(m.forward(ids, past, &mut cache, &device)),
                     &prompt,
                     max_tokens,
-                    &SamplerOptions::greedy(),
+                    opts,
                     |id| m.is_eos(id),
                     |_| ControlFlow::Continue(()),
                     None,
@@ -1175,13 +1186,13 @@ pub(crate) mod spec_check {
                     m,
                     &prompt,
                     max_tokens,
-                    &SamplerOptions::greedy(),
+                    opts,
                     &device,
                     |_| ControlFlow::Continue(()),
                     crate::spec::Mode::Fixed(t),
                 ))
                 .unwrap();
-            assert_eq!(spec, plain, "window {t}: speculative greedy must equal plain greedy");
+            assert_eq!(spec, plain, "window {t}: speculative must equal plain decoding ({opts:?})");
         }
         SPEC_STATS.with(std::cell::Cell::get)
     }
@@ -1607,6 +1618,23 @@ mod tests {
         eprintln!("qwen3 toy: drafted {drafted}, kept {kept}");
     }
 
+    /// A seeded sampled sequence decodes the same tokens with speculative
+    /// drafts verified as one token at a time: each draw is the position's,
+    /// not the stream's next (what kept a batch and a lone `generate` apart).
+    #[test]
+    fn speculative_seeded_sampling_equals_plain_sampling() {
+        let device = crate::backend::cpu_device();
+        let mut drafted = 0;
+        // Random toys: a few of them repeat enough for drafts to change
+        // which draw lands where.
+        for seed in 0..64 {
+            let m = crate::models::qwen3::toy_for_tests(&device);
+            let opts = SamplerOptions { temperature: 0.9, top_p: 0.95, top_k: 20, seed };
+            drafted += spec_check::identical(&m, &opts, 24).0;
+        }
+        assert!(drafted > 0, "prompt lookup must have drafted");
+    }
+
     #[tokio::test]
     async fn speculative_sampling_keeps_the_sampler_distribution() {
         // Row 0 predicts the draft's slot; row 1 the bonus. Draft = id 1.
@@ -1629,7 +1657,7 @@ mod tests {
                 &device,
             )
             .reshape([2, 4]);
-            let (kept, follow) = picker.verify(rows, 1, &[1]).await.unwrap();
+            let (kept, follow) = picker.verify(rows, 1, &[1], 0).await.unwrap();
             let first = if kept == 1 { 1 } else { follow };
             hits[first as usize] += 1;
         }
@@ -1650,8 +1678,8 @@ mod tests {
         }
         let rows = || Tensor::<1>::from_floats(v.as_slice(), &device).reshape([5, 8]);
         let mut picker = Picker::new(&SamplerOptions::greedy());
-        assert_eq!(picker.verify(rows(), 2, &[5, 6, 3]).await.unwrap(), (2, 2));
-        assert_eq!(picker.verify(rows(), 2, &[5, 6, 2]).await.unwrap(), (3, 7));
-        assert_eq!(picker.verify(rows(), 2, &[4, 6, 2]).await.unwrap(), (0, 5));
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 3], 0).await.unwrap(), (2, 2));
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 2], 0).await.unwrap(), (3, 7));
+        assert_eq!(picker.verify(rows(), 2, &[4, 6, 2], 0).await.unwrap(), (0, 5));
     }
 }

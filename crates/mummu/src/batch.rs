@@ -890,18 +890,18 @@ mod tests {
         }
     }
 
-    /// A sampled sequence draws the same tokens in a batch as alone: its RNG
-    /// and options are its own, and the greedy row beside it does not touch
-    /// them.
+    /// A sampled sequence draws the same tokens in a batch as alone: its
+    /// draws are its own (keyed by seed and position, so `generate`'s
+    /// speculative drafts do not shift them), and the greedy row beside it
+    /// does not touch them. Over several random toys: one that repeats
+    /// itself is what makes the lone decode draft.
     #[test]
     fn seeded_sampling_in_a_batch_matches_alone() {
-        // The flex switches (VNNI twin, bounded head) and the experts-only
-        // hook are process-wide; tests that flip them hold these locks, so
-        // a flip never lands between this test's two runs.
+        // Test-only process switches (the VNNI twin, the experts-only
+        // hook): held so a parallel test's flip never lands mid-compare.
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _hook = crate::nn::moe::experts_only_lock();
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_for_tests(&device);
         let sampled = SamplerOptions {
             temperature: 0.9,
             top_p: 0.95,
@@ -911,15 +911,19 @@ mod tests {
         let prompt: &[u32] = &[3, 14, 15, 9];
         let mut plan = [planned(0, prompt, 16), planned(1, &[5, 6], 12)];
         plan[0].opts = sampled.clone();
-        let got = run(&model, &device, 2, StepMode::Captured, &plan);
-        let alone = pollster::block_on(
-            model.generate(prompt, 16, &sampled, &device, |_| ControlFlow::Continue(())),
-        )
-        .expect("decodes");
-        assert_eq!(got[0], alone);
-        assert_eq!(
-            got[1],
-            greedy_decode(&model, &[5, 6], 12, &device, StepMode::Dynamic)
-        );
+        for toy in 0..16 {
+            let model = crate::models::qwen3::toy_for_tests(&device);
+            let got = run(&model, &device, 2, StepMode::Captured, &plan);
+            let alone = pollster::block_on(
+                model.generate(prompt, 16, &sampled, &device, |_| ControlFlow::Continue(())),
+            )
+            .expect("decodes");
+            assert_eq!(got[0], alone, "toy {toy}");
+            assert_eq!(
+                got[1],
+                greedy_decode(&model, &[5, 6], 12, &device, StepMode::Dynamic),
+                "toy {toy}"
+            );
+        }
     }
 }
