@@ -41,7 +41,8 @@ fn vnni_twin_cost_on_qwen2() {
     let device = mummu::backend::cpu_device();
     let f = mummu::gguf::GgufFile::open(path.as_ref()).unwrap();
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).unwrap();
-    let mut ids = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+    let text = format!("{0} {0} {0} {0}", mummu::auto::LM_SAMPLE_TEXT);
+    let mut ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
     ids.truncate(65); // 64 teacher-forced steps
     let reference = mummu::onboard::onboard_gguf(path.as_ref(), &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Off }).unwrap().graph;
     let q4 = mummu::onboard::onboard_gguf(path.as_ref(), &device, mummu::onboard::Options::default()).unwrap().graph;
