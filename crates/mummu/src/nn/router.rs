@@ -26,6 +26,9 @@ pub struct LearnedRouter {
     pub n: usize,
     pub w: Vec<f32>,
     pub b: Vec<f32>,
+    /// Each unit's calibrated mean output `[n][h]` (mean-fill recovery).
+    #[serde(default)]
+    pub mean: Vec<f32>,
 }
 
 impl LearnedRouter {
@@ -61,6 +64,8 @@ struct Accum {
     xtx: Vec<f64>,
     xty: Vec<f64>,
     rows: usize,
+    /// Σ of each unit's output rows, `[n][h]` (the mean-fill recovery).
+    out_sum: Vec<f64>,
 }
 
 type Key = (usize, usize);
@@ -118,7 +123,7 @@ pub fn observe(pool: &ExpertPool, layer: usize, execs: &[Arc<dyn ExpertExec>], x
     let n = e.len();
     let mut g = CALIB.lock().expect("router calib");
     let Some(m) = g.as_mut() else { return };
-    let a = m.entry(pool_key(pool, layer)).or_insert_with(|| Accum { h, n, xtx: vec![0.0; (h + 1) * (h + 1)], xty: vec![0.0; (h + 1) * n], rows: 0 });
+    let a = m.entry(pool_key(pool, layer)).or_insert_with(|| Accum { h, n, xtx: vec![0.0; (h + 1) * (h + 1)], xty: vec![0.0; (h + 1) * n], rows: 0, out_sum: vec![0.0; n * h] });
     let d = h + 1;
     // Rows as f64 with the bias column; targets √E.
     let xs: Vec<f64> = (0..rows).flat_map(|r| host[r * h..(r + 1) * h].iter().map(|&v| f64::from(v)).chain([1.0])).collect();
@@ -139,11 +144,22 @@ pub fn observe(pool: &ExpertPool, layer: usize, execs: &[Arc<dyn ExpertExec>], x
             }
         }
     });
+    // Each unit's output (what skipping it loses), summed over rows.
+    let outs: Vec<Vec<f32>> = execs.iter().map(|ex| ex.run(&host, rows, h)).collect();
+    for (u, y) in outs.iter().enumerate() {
+        let dst = &mut a.out_sum[u * h..(u + 1) * h];
+        for row in y.chunks(h) {
+            for (d, &v) in dst.iter_mut().zip(row) {
+                *d += f64::from(v);
+            }
+        }
+    }
     a.rows += rows;
 }
 
 /// Stop calibrating and fit one router per observed layer of `pool` (ridge
-/// `λ` relative to the mean diagonal). Layers never observed get `None`.
+/// `λ` relative to the mean diagonal), with each layer's mean-fill
+/// ([`Fill`]). Layers never observed get `None`.
 #[must_use]
 pub fn fit(pool: &ExpertPool, layers: usize, lambda: f64) -> Vec<Option<LearnedRouter>> {
     CALIBRATING.store(false, Ordering::Relaxed);
@@ -152,9 +168,53 @@ pub fn fit(pool: &ExpertPool, layers: usize, lambda: f64) -> Vec<Option<LearnedR
     (0..layers)
         .map(|l| {
             let a = g.as_mut()?.remove(&(me, l))?;
-            Some(solve(a, lambda))
+            let mean: Vec<f32> = a.out_sum.iter().map(|v| (v / a.rows.max(1) as f64) as f32).collect();
+            let mut r = solve(a, lambda);
+            r.mean = mean;
+            Some(r)
         })
         .collect()
+}
+
+/// Layers whose skipped units are filled with their calibrated mean output
+/// (the recovery for lossy keep): `(pool, layer)` → `[n][h]` means.
+static FILLS: RwLock<Option<HashMap<Key, Arc<Vec<f32>>>>> = RwLock::new(None);
+static ANY_FILL: AtomicBool = AtomicBool::new(false);
+
+/// Turn mean-fill on (from `routers`' means) or off for every layer of `pool`.
+pub fn set_fill(pool: &ExpertPool, routers: Option<&[Option<LearnedRouter>]>) {
+    let mut g = FILLS.write().expect("fill lock");
+    let m = g.get_or_insert_with(HashMap::new);
+    let me = std::ptr::from_ref(pool) as usize;
+    m.retain(|k, _| k.0 != me);
+    for (l, r) in routers.into_iter().flatten().enumerate() {
+        if let Some(r) = r.as_ref().filter(|r| !r.mean.is_empty()) {
+            m.insert((me, l), Arc::new(r.mean.clone()));
+        }
+    }
+    ANY_FILL.store(!m.is_empty(), Ordering::Relaxed);
+}
+
+/// The pool's hook after a lossy layer: add each skipped unit's mean output
+/// to the rows it skipped (`out` `[rows][h]`).
+pub fn fill(pool: &ExpertPool, layer: usize, kept: &[Vec<i32>], rows: usize, h: usize, out: &mut [f32]) {
+    if !ANY_FILL.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(mean) = FILLS.read().ok().and_then(|g| g.as_ref()?.get(&pool_key(pool, layer)).cloned()) else { return };
+    let mut ran = vec![false; rows];
+    for (u, k) in kept.iter().enumerate() {
+        ran.iter_mut().for_each(|v| *v = false);
+        for &r in k {
+            ran[r as usize] = true;
+        }
+        let m = &mean[u * h..(u + 1) * h];
+        for (r, _) in ran.iter().enumerate().filter(|(_, v)| !**v) {
+            for (d, &v) in out[r * h..(r + 1) * h].iter_mut().zip(m) {
+                *d += v;
+            }
+        }
+    }
 }
 
 /// Ridge solve by Cholesky: `(XᵀX + λI) W = XᵀY`.
@@ -205,7 +265,7 @@ fn solve(mut a: Accum, lambda: f64) -> LearnedRouter {
         }
         b[u] = y[h] as f32;
     }
-    LearnedRouter { h, n, w, b }
+    LearnedRouter { h, n, w, b, mean: Vec::new() }
 }
 
 /// Store fitted routers under `id` (the weights' cache id) in Mummu's cache.
@@ -230,7 +290,7 @@ mod tests {
     fn ridge_recovers_linear_magnitude() {
         let (h, n, rows) = (5, 3, 200);
         let wt: Vec<f32> = (0..h * n).map(|i| ((i * 7 % 11) as f32 - 5.0) / 5.0).collect();
-        let mut a = Accum { h, n, xtx: vec![0.0; (h + 1) * (h + 1)], xty: vec![0.0; (h + 1) * n], rows: 0 };
+        let mut a = Accum { h, n, xtx: vec![0.0; (h + 1) * (h + 1)], xty: vec![0.0; (h + 1) * n], rows: 0, out_sum: vec![] };
         let d = h + 1;
         for r in 0..rows {
             let x: Vec<f64> = (0..h).map(|k| (((r * 31 + k * 17) % 23) as f64 - 11.0) / 7.0).chain([1.0]).collect();

@@ -1462,6 +1462,7 @@ impl ExpertPool {
             self.dense_rows[0].fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.dense_rows[1].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        super::router::fill(self, layer, &rows_per_exec, bt, h, &mut out);
         self.score_ran(layer, &|e| rows_per_exec.get(e).is_some_and(|r| !r.is_empty()));
         self.release_transient(layer);
         Some(Tensor::<2>::from_data(

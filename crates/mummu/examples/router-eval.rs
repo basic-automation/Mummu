@@ -12,6 +12,10 @@ use std::time::Instant;
 use mummu::models::CausalLm;
 use mummu::nn::router;
 
+/// Plain English prose for perplexity (written for this example): the
+/// default eval text for every model.
+const EVAL_PROSE: &str = "On the morning of the harvest fair, the village woke early. Bakers carried trays of bread across the square while children ran between the stalls, asking what everything cost and buying almost nothing. An old farmer set out baskets of apples and pears, and told anyone who stopped that the summer had been too dry, but that the fruit was sweeter for it. By noon the square was full. A band played near the fountain, and people who had not spoken all year stood together and talked about the weather, the price of feed, and whose daughter was getting married in the spring. In the afternoon the judges walked slowly along the tables, tasting jam and cheese and pie, and writing small notes in a book that nobody else was allowed to read. When the prizes were announced, the farmer with the apples won nothing, and he laughed and said he had expected as much. As the light faded, families packed up their tables and walked home along the river, tired and happy, already planning what they would bring next year.";
+
 fn nll<M: CausalLm>(m: &M, ids: &[u32], dev: &burn::tensor::Device) -> f64 {
     let mut c = m.new_cache();
     let mut sum = 0f64;
@@ -40,8 +44,8 @@ fn main() {
     let pool = mummu::onboard::moe::pool(g).expect("pool");
     let text = |i: usize, d: &str| a.get(i).map_or_else(|| d.to_string(), |p| std::fs::read_to_string(p).expect("text"));
     let calib = text(2, include_str!("../../../README.md"));
-    let eval = text(3, include_str!("../../../docs/onboarding.md"));
-    let enc = |s: &str, n: usize| tok.encode(s, false).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
+    let eval = text(3, EVAL_PROSE);
+    let enc = |s: &str, n: usize| tok.encode(s, true).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
     let (cids, eids) = (enc(&calib, 512), enc(&eval, 128));
     pool.set_keep_fraction(1.0);
     let t0 = Instant::now();
@@ -58,7 +62,7 @@ fn main() {
     };
     // Bounded workload: EVAL tokens of perplexity + the probes, 7 settings.
     // Estimate up front from one 8-token decode per setting.
-    let settings: Vec<(f32, bool)> = [1.0f32, 0.75, 0.5, 0.25].iter().flat_map(|&k| [(k, false), (k, true)]).filter(|&(k, l)| !(k >= 1.0 && l)).collect();
+    let settings: Vec<(f32, bool)> = [1.0f32, 0.75, 0.5, 0.25].iter().flat_map(|&k| [(k, false), (k, true), (k, false)]).filter(|&(k, l)| !(k >= 1.0 && l)).collect();
     let mut est = 0f64;
     for &(keep, learned) in &settings {
         router::set(&pool, learned.then(|| routers.clone()));
@@ -70,18 +74,20 @@ fn main() {
         est += per_tok * (eids.len() as f64 + 20.0 * 24.0);
     }
     eprintln!("estimated eval time: {:.0} min ({} settings, {} ppl tokens + probes)", est / 60.0, settings.len(), eids.len());
+    // (router, mean-fill recovery): energy, learned, energy + fill.
     for keep in [1.0f32, 0.75, 0.5, 0.25] {
-        for learned in [false, true] {
-            if keep >= 1.0 && learned {
+        for (learned, filled) in [(false, false), (true, false), (false, true)] {
+            if keep >= 1.0 && (learned || filled) {
                 continue;
             }
             router::set(&pool, learned.then(|| routers.clone()));
+            router::set_fill(&pool, filled.then_some(&routers[..]));
             pool.set_keep_fraction(keep);
             let t = Instant::now();
             let n = nll(g, &eids, &dev);
             let dt = t.elapsed().as_secs_f64();
             let p = score(mummu::eval::run_probes(g, tok, &dev).expect("probes"));
-            println!("keep {keep:.2} {:8}: ppl {:.3} probes {p} eval time {dt:.1}s", if learned { "learned" } else { "energy" }, n.exp());
+            println!("keep {keep:.2} {:11}: ppl {:.3} probes {p} eval time {dt:.1}s", match (learned, filled) { (true, _) => "learned", (_, true) => "energy+fill", _ => "energy" }, n.exp());
         }
     }
 }
