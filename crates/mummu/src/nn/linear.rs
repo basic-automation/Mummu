@@ -26,7 +26,7 @@ pub fn linear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
 pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
     let y = match super::kquant::site(&lin.weight.id) {
         Some(site) => site.forward(x),
-        None => project(x, lin.weight.val()),
+        None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
     };
     match &lin.bias {
         Some(b) => y + b.val().unsqueeze_dim(0),
@@ -50,7 +50,7 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
 pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
     match super::kquant::site(&p.id) {
         Some(site) => site.forward(x),
-        None => project(x, p.val()),
+        None => project(x, super::precision::converted(&p.id).unwrap_or_else(|| p.val())),
     }
 }
 

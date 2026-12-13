@@ -444,6 +444,32 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Register every float linear of the graph (projections, attention,
+    /// `DeltaNet`, short-conv projections, the head, the converted FFNs'
+    /// whole weights) with the load-time precision knob under `group`
+    /// ([`crate::nn::precision`]).
+    pub fn register_float_linears(&self, group: &str) {
+        use crate::nn::precision::register_module as reg;
+        let mut pools: Vec<Arc<ExpertPool>> = Vec::new();
+        for n in &self.nodes {
+            match &n.block {
+                Block::Linear(l) | Block::Head(Head::Linear(l)) => reg(l, group),
+                Block::Attn { attn, .. } => reg(attn, group),
+                Block::Delta { net, .. } => reg(net, group),
+                Block::ShortConv { conv, .. } => reg(&conv.in_proj, group),
+                Block::Ffn(p) if !pools.iter().any(|q| Arc::ptr_eq(q, &p.pool)) => pools.push(Arc::clone(&p.pool)),
+                _ => {}
+            }
+        }
+        for pool in pools {
+            for l in 0..pool.num_layers() {
+                if let Some(w) = pool.whole_weights(l) {
+                    reg(&w, group);
+                }
+            }
+        }
+    }
+
     /// An empty graph.
     #[must_use]
     pub fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {

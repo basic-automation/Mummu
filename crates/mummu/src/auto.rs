@@ -716,7 +716,16 @@ pub fn tune_graph(
     });
     // The native k-quant sites' precision (native / f32 / Q8), first: the
     // pool knobs then race on the weights that will actually run.
-    let precision = || crate::nn::kquant::precision_knob(id).into_iter().map(|(k, f)| (k, f as Box<dyn Fn(usize)>));
+    // Float linears (an f32 / bf16 checkpoint's) may go to Q8 or Q4 at
+    // load, judged like any lossy knob.
+    graph.register_float_linears(&format!("graph-{id}"));
+    let float_group = format!("graph-{id}");
+    let precision = || {
+        crate::nn::kquant::precision_knob(id)
+            .into_iter()
+            .chain(crate::nn::precision::precision_knob(&float_group))
+            .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
+    };
     if let Some((pool, k)) = routed {
         let gid = format!("graph-{id}");
         let knobs = precision().chain(pooled_moe_knobs(&pool, k, device, &gid)).collect();

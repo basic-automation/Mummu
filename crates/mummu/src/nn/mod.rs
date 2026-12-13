@@ -11,6 +11,7 @@ pub mod conv_moe;
 pub mod expand;
 pub mod hyper;
 pub mod ple;
+pub mod precision;
 pub mod qsa;
 pub mod gdn;
 pub mod lstm;

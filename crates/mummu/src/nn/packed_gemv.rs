@@ -333,7 +333,7 @@ pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usi
 pub fn project_ranges_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
     match super::kquant::site(&p.id) {
         Some(site) => site.forward_ranges(x, ranges, rows),
-        None => project_ranges(x, &p.val(), ranges, rows),
+        None => project_ranges(x, &super::precision::converted(&p.id).unwrap_or_else(|| p.val()), ranges, rows),
     }
 }
 
