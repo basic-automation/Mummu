@@ -267,7 +267,7 @@ impl Graph {
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
                 Block::Moe { .. } | Block::Routed(_) | Block::PosSlice(_) | Block::Expand { .. } => false,
-                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && p.remote.is_none(),
+                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,
             })
     }

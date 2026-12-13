@@ -692,8 +692,11 @@ fn load_any(
                     // A partitioned pack's FFN clusters run through the shared
                     // pool: let `auto` choose the router's keep-fraction by
                     // sample quality and measured speed (exact unless both pass).
+                    // The pool is the graph's: the remote clusters are its
+                    // rows' far tier.
                     if let AnyLm::Qwen35(m) = &lm
-                        && let Some(pool) = m.ffn_pool.clone()
+                        && m.ffn_pool.is_some()
+                        && let Some(pool) = mummu::onboard::moe::pool(m.onboarded())
                         && pool.keep_fraction() >= 1.0
                         && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
                         && let Err(e) = mummu::auto::tune_ffn_router(
@@ -4637,8 +4640,8 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
     }
 }
 
-/// The expert pools `lm` runs on: its routed / remote pool and the
-/// graph's converted FFN pool.
+/// The expert pools `lm` runs on: its routed pool and the graph's FFN
+/// pool (a qwen35 pack's remote clusters are that pool's far tier).
 fn pools_of(lm: &AnyLm) -> Vec<std::sync::Arc<mummu::nn::ExpertPool>> {
     let graph = match lm {
         AnyLm::Qwen2(m) => m.graph.get(),
@@ -4649,7 +4652,6 @@ fn pools_of(lm: &AnyLm) -> Vec<std::sync::Arc<mummu::nn::ExpertPool>> {
     };
     let own = match lm {
         AnyLm::Olmoe(m) => m.pool.clone(),
-        AnyLm::Qwen35(m) => m.ffn_pool.clone(),
         _ => None,
     };
     let mut out: Vec<_> = own.into_iter().chain(graph.and_then(mummu::onboard::moe::pool)).collect();

@@ -871,6 +871,11 @@ pub struct ExpertPool {
     /// FFN (same weights, same summation order), no routing. `None` for
     /// pools of separately stored experts.
     whole: Vec<std::sync::RwLock<Option<(ExpertWeights, Option<super::hadamard::LayerHadamard>)>>>,
+    /// Per layer, how many leading units the whole weights cover (the near
+    /// tier); the units after them are the far tier: clusters held on other
+    /// devices (a partitioned pack's remote share), run beside the whole
+    /// layer and summed onto it.
+    near: Vec<std::sync::atomic::AtomicUsize>,
     /// The router's keep-fraction (f32 bits): per row, the remote units
     /// whose gate energy covers this share of the row's total run, the rest
     /// are skipped. `1.0` = every unit runs (the exact path).
@@ -927,11 +932,13 @@ impl ExpertPool {
             .map(|l| (0..l.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect())
             .collect();
         let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
+        let near = slots.iter().map(|l| std::sync::atomic::AtomicUsize::new(l.len())).collect();
         let staged = slots.iter().map(|l| (0..l.len()).map(|_| std::sync::RwLock::new(None)).collect()).collect();
         Self {
             staged,
             placement: std::sync::Mutex::new(None),
             whole,
+            near,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             probe_stride: std::sync::atomic::AtomicUsize::new(1),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -959,6 +966,31 @@ impl ExpertPool {
                 std::sync::atomic::AtomicU64::new(0),
             ],
         }
+    }
+
+    /// Units of `layer` the whole weights cover (the near tier; the rest
+    /// are the far tier).
+    #[must_use]
+    pub fn near(&self, layer: usize) -> usize {
+        self.near[layer].load(std::sync::atomic::Ordering::Relaxed).min(self.row_len(layer))
+    }
+
+    /// Mark the first `n` units of `layer` as the near tier (what its whole
+    /// weights cover).
+    pub fn set_near(&self, layer: usize, n: usize) {
+        self.near[layer].store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Does `layer` have far-tier units?
+    #[must_use]
+    pub fn has_far(&self, layer: usize) -> bool {
+        self.near(layer) < self.row_len(layer)
+    }
+
+    /// The far-tier units of `layer`.
+    #[must_use]
+    pub fn far_units(&self, layer: usize) -> Vec<std::sync::Arc<dyn ExpertExec>> {
+        (self.near(layer)..self.row_len(layer)).map(|e| self.home(layer, e)).collect()
     }
 
     /// Give `layer` its whole `SwiGLU` weights (its units being views into
@@ -994,6 +1026,29 @@ impl ExpertPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|(w, _)| w.clone())
+    }
+
+    /// The near tier of `layer` at keep-all: its whole weights, fused
+    /// (`None` without whole weights).
+    #[must_use]
+    pub fn run_near(&self, layer: usize, xt: Tensor<2>) -> Option<Tensor<2>> {
+        let guard = self.whole[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (w, had) = guard.as_ref()?;
+        let _s = crate::prof::scope("dense.whole");
+        Some(match had {
+            None => w.swiglu(xt),
+            Some(h) => {
+                use super::hadamard::Fold;
+                use super::linear::project_param as project;
+                let f = h.folds;
+                let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
+                let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
+                let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
+                let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
+                project(act, &w.down)
+            }
+        })
     }
 
     /// Does `layer` run fused at keep-all?
@@ -1333,6 +1388,17 @@ impl ExpertPool {
     /// panic if an executor's partial does not read back as f32, or if an
     /// executor's native matmul fails again after the one-shot downgrade.
     pub fn run_dense_pending(&self, layer: usize, xt: &Tensor<2>) -> Option<PendingRemote> {
+        self.run_units_pending(layer, xt, 0)
+    }
+
+    /// The far tier of `layer` (units `near..`) at keep-all, enqueued as
+    /// [`Self::run_dense_pending`] does: what overlaps the near tier's whole
+    /// layer. `None` without far units or while the router skips.
+    pub fn far_pending(&self, layer: usize, xt: &Tensor<2>) -> Option<PendingRemote> {
+        (self.has_far(layer) && !self.routed()).then(|| self.run_units_pending(layer, xt, self.near(layer))).flatten()
+    }
+
+    fn run_units_pending(&self, layer: usize, xt: &Tensor<2>, from: usize) -> Option<PendingRemote> {
         // Every cluster runs: a staged prediction for this layer was used.
         // The previous layer has resolved by now, so its lookahead staging
         // can go (this layer's stays until the next call).
@@ -1341,12 +1407,12 @@ impl ExpertPool {
             self.release_transient(prev);
         }
         let n = self.row_len(layer);
-        if n == 0 {
+        if n <= from {
             return None;
         }
         let [bt, _h] = xt.dims();
         let execs: Vec<std::sync::Arc<dyn ExpertExec>> =
-            (0..n).map(|e| self.get(layer, e)).collect();
+            (from..n).map(|e| self.get(layer, e)).collect();
 
         let mut by_device: Vec<(String, Vec<std::sync::Arc<dyn ExpertExec>>)> = Vec::new();
         for exec in &execs {
@@ -1357,7 +1423,7 @@ impl ExpertPool {
             }
         }
         for (e, _) in execs.iter().enumerate() {
-            self.hits[layer][e].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
+            self.hits[layer][from + e].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         }
         self.dense_rows[0].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         self.dense_rows[1].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1459,6 +1525,20 @@ impl ExpertPool {
         // the host. This is the path a dense model takes, and it removes the
         // per-layer round trip that dominated the 27B's decode.
         let keep = self.keep_fraction();
+        if skip.is_none() && keep >= 1.0 && self.has_far(layer) && self.has_whole(layer) {
+            // Keep-all with a far tier: the far units go to their devices
+            // first, the near tier's whole layer runs meanwhile, and the
+            // far share is summed onto it.
+            let far = self.far_pending(layer, &xt);
+            let near = self.run_near(layer, xt)?;
+            return Some(match far.and_then(PendingRemote::resolve) {
+                Some(more) => {
+                    let d = near.device();
+                    near.add(more.to_device(&d))
+                }
+                None => near,
+            });
+        }
         if skip.is_none() && keep >= 1.0 {
             // Keep-all over a converted dense FFN: the whole layer, fused.
             if let Some((w, had)) = self.whole[layer]

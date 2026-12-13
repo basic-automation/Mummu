@@ -432,78 +432,57 @@ impl Graph {
                     let resid = (n.inputs.len() > 1).then(|| arg(1));
                     let [b, tt, h] = x.dims();
                     let xt = x.reshape([b * tt, h]);
-                    // ENQUEUE-FIRST (exact mode): the remote share goes to its
-                    // devices before the local share runs, so they overlap;
-                    // the join comes after. The routed (skip) path needs the
-                    // local share's gate energy first and stays sequential.
-                    let pending = p.remote.as_ref().filter(|r| !r.pool.routed()).and_then(|r| {
+                    // ENQUEUE-FIRST (keep-all): the far tier goes to its
+                    // devices before the near tier's whole layer runs, so
+                    // they overlap; the join comes after. With the router
+                    // skipping, the pool routes every unit of the row.
+                    let pending = {
                         let _s = crate::prof::scope("ffn.enqueue");
-                        if crate::nn::trace_layer() == Some(r.layer) && tt == 1 {
+                        if crate::nn::trace_layer() == Some(p.layer) && tt == 1 && p.pool.has_far(p.layer) {
                             eprintln!("[tl] enqueue {}", crate::nn::trace_us());
                         }
-                        let pending = r.pool.run_dense_pending(r.layer, &xt);
-                        r.pool.lookahead_dense(r.layer, &xt, nd);
-                        pending
-                    });
+                        p.pool.far_pending(p.layer, &xt)
+                    };
                     p.pool.lookahead_dense(p.layer, &xt, nd);
-                    let local = p.pool.run_dense(p.layer, xt.clone(), None).expect("a converted FFN has experts");
-                    let remote = match (&p.remote, pending) {
-                        (_, Some(pending)) => {
-                            if super::diag::lookahead_verify()
-                                && let Some(resid) = &resid
-                                && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
-                                && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
-                            {
-                                // RADIAL LOOKAHEAD: the next layer's trunk on
-                                // the local prefix, on scratch state, while
-                                // the remote share drains.
-                                let _s = crate::prof::scope("spec.trunk");
-                                let mut snap = cache.snapshot();
-                                let mut spec_slots = slots.to_vec();
-                                spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
-                                for (k, &s) in n.inputs.iter().enumerate() {
-                                    if spec_slots[s].is_none() {
-                                        spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
-                                    }
-                                }
-                                let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
-                                let mut sd = Diag::default();
-                                let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
-                                if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
-                                    diag.spec = Some((next, spec));
-                                }
+                    match pending {
+                    None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
+                    Some(pending) => {
+                    let local = p.pool.run_near(p.layer, xt.clone()).expect("a far tier sits beside whole weights");
+                    if super::diag::lookahead_verify()
+                        && let Some(resid) = &resid
+                        && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
+                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
+                    {
+                        // RADIAL LOOKAHEAD: the next layer's trunk on the
+                        // near prefix, on scratch state, while the far tier
+                        // drains.
+                        let _s = crate::prof::scope("spec.trunk");
+                        let mut snap = cache.snapshot();
+                        let mut spec_slots = slots.to_vec();
+                        spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
+                        for (k, &s) in n.inputs.iter().enumerate() {
+                            if spec_slots[s].is_none() {
+                                spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
                             }
-                            let _s = crate::prof::scope("glue.merge");
-                            let tl = p.remote.as_ref().is_some_and(|r| crate::nn::trace_layer() == Some(r.layer)) && tt == 1;
-                            if tl {
-                                eprintln!("[tl] join-start {}", crate::nn::trace_us());
-                            }
-                            let r = pending.resolve();
-                            if tl {
-                                eprintln!("[tl] join-done {}", crate::nn::trace_us());
-                            }
-                            r
                         }
-                        (Some(r), None) => {
-                            let _s = crate::prof::scope("ffn.remote");
-                            r.pool.lookahead_dense(r.layer, &xt, nd);
-                            // The local share's gate energy: what the shared
-                            // router's coverage counts as already done.
-                            let energy: Vec<f32> = if r.pool.routed() {
-                                let host: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN input read back");
-                                (0..p.pool.row_len(p.layer)).fold(vec![0f32; b * tt], |mut acc, e| {
-                                    for (a, v) in acc.iter_mut().zip(p.pool.get(p.layer, e).gate_energy(&host, b * tt, h)) {
-                                        *a += v;
-                                    }
-                                    acc
-                                })
-                            } else {
-                                Vec::new()
-                            };
-                            let skip = r.pool.routed().then_some((0.0, energy.as_slice()));
-                            r.pool.run_dense(r.layer, xt, skip)
+                        let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
+                        let mut sd = Diag::default();
+                        let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
+                        if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
+                            diag.spec = Some((next, spec));
                         }
-                        (None, None) => None,
+                    }
+                    let remote = {
+                        let _s = crate::prof::scope("glue.merge");
+                        let tl = crate::nn::trace_layer() == Some(p.layer) && tt == 1;
+                        if tl {
+                            eprintln!("[tl] join-start {}", crate::nn::trace_us());
+                        }
+                        let r = pending.resolve();
+                        if tl {
+                            eprintln!("[tl] join-done {}", crate::nn::trace_us());
+                        }
+                        r
                     };
                     let mut y = local;
                     if let Some(more) = remote {
@@ -514,11 +493,13 @@ impl Graph {
                             && let Some(resid) = &resid
                         {
                             let a = resid.clone().to_device(&yd).add(y.clone().reshape([b, tt, h]));
-                            super::diag::residual_probe_report(p.remote.as_ref().map_or(p.layer, |r| r.layer), a, &more.clone().reshape([b, tt, h]));
+                            super::diag::residual_probe_report(p.layer, a, &more.clone().reshape([b, tt, h]));
                         }
                         y = y.add(more);
                     }
                     y.reshape([b, tt, h])
+                    }
+                    }
                 }
                 Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
                     // The next MoE's router, for the pool's lookahead prefetch.

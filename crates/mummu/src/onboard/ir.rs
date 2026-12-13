@@ -57,20 +57,12 @@ pub enum AttnKind {
     Cross { memory: usize },
 }
 
-/// The dense→experts split of an FFN node (see [`super::moe`]).
+/// The dense→experts split of an FFN node (see [`super::moe`]): its row of
+/// the shared pool. A partitioned pack's remote clusters are the row's far
+/// tier ([`ExpertPool::has_far`]), run beside the near tier's whole layer.
 pub struct PartFfn {
     pub pool: Arc<ExpertPool>,
     /// This FFN's row in `pool`.
-    pub layer: usize,
-    /// More of the same FFN held elsewhere: a partitioned pack's remote
-    /// clusters (other tiers / devices), summed onto the local part.
-    pub remote: Option<Remote>,
-}
-
-/// The remote share of a partitioned FFN: its row of the tiered pool.
-#[derive(Clone)]
-pub struct Remote {
-    pub pool: Arc<ExpertPool>,
     pub layer: usize,
 }
 

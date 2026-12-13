@@ -161,15 +161,29 @@ fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
     }
 }
 
-fn pool_of_folded(layers: &[ExpertWeights], views: &[Vec<Vec<usize>>], folds: &[Option<LayerHadamard>]) -> Arc<ExpertPool> {
+/// One pool over `layers`: per layer its views (the near tier, covered by
+/// the whole weights) then its `far` units (clusters held elsewhere).
+fn pool_of_folded(
+    layers: &[ExpertWeights],
+    views: &[Vec<Vec<usize>>],
+    folds: &[Option<LayerHadamard>],
+    far: &[Vec<Arc<dyn ExpertExec>>],
+) -> Arc<ExpertPool> {
     let slots = layers
         .iter()
         .zip(views)
-        .map(|(w, v)| v.iter().map(|n| Arc::new(ClusterView::new(w, n)) as Arc<dyn ExpertExec>).collect())
+        .enumerate()
+        .map(|(l, (w, v))| {
+            v.iter()
+                .map(|n| Arc::new(ClusterView::new(w, n)) as Arc<dyn ExpertExec>)
+                .chain(far.get(l).into_iter().flatten().cloned())
+                .collect()
+        })
         .collect();
     let pool = Arc::new(ExpertPool::new(slots));
     for (l, w) in layers.iter().enumerate() {
         pool.set_whole_folded(l, w.clone(), folds[l].clone());
+        pool.set_near(l, views[l].len());
     }
     pool
 }
@@ -188,10 +202,18 @@ pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
 /// mixes every neuron, so no subset is a valid expert).
 #[must_use]
 pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Vec<PartFfn> {
+    convert_tiered(mlps, folds, &[])
+}
+
+/// [`convert_folded`] with each FFN's clusters held on other devices
+/// (`far[layer]`, e.g. a partitioned pack's remote share) joined to its row
+/// as the far tier: one pool, one row per FFN.
+#[must_use]
+pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: &[Vec<Arc<dyn ExpertExec>>]) -> Vec<PartFfn> {
     let layers: Vec<ExpertWeights> = mlps.iter().map(whole_of).collect();
     let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
-    let pool = pool_of_folded(&layers, &views, folds);
-    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
+    let pool = pool_of_folded(&layers, &views, folds, far);
+    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
 }
 
 /// The pool of `g`'s FFNs (all FFN nodes share one).
@@ -273,13 +295,12 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
             None => clusters(id, l, w, want),
         })
         .collect();
-    let pool = pool_of_folded(&layers, &views, &folds);
+    let far: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers.len()).map(|l| old.far_units(l)).collect();
+    let pool = pool_of_folded(&layers, &views, &folds, &far);
     pool.set_keep_fraction(old.keep_fraction());
     pool.set_probe_stride(old.probe_stride());
     for (l, &ni) in ffns.iter().enumerate() {
-        let Block::Ffn(old) = &g.nodes[ni].block else { unreachable!("ffn_nodes") };
-        let remote = old.remote.clone();
-        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l, remote });
+        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
     }
 }
 
@@ -369,7 +390,7 @@ impl ExpertExec for GeluMlp {
 pub fn convert_gelu(mlps: Vec<GeluMlp>) -> Vec<PartFfn> {
     let n = mlps.len();
     let pool = Arc::new(ExpertPool::new(mlps.into_iter().map(|m| vec![Arc::new(m) as Arc<dyn ExpertExec>]).collect()));
-    (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer, remote: None }).collect()
+    (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
 }
 
 #[cfg(test)]
@@ -385,6 +406,37 @@ mod tests {
         ExpertWeights { gate: w(hidden, inter), up: w(hidden, inter), down: w(inter, hidden) }
     }
 
+    /// A far tier (clusters held elsewhere) joins the FFN's own row: at
+    /// keep-all the row is the near tier's whole layer plus the far units'
+    /// sum, bit for bit what a separate remote pool added onto the local
+    /// layer, and the same FFN as the unsplit layer to rounding.
+    #[test]
+    fn a_far_tier_is_the_remote_share_in_the_same_row() {
+        let dev = crate::backend::cpu_device();
+        let (hidden, inter, near) = (64, 256, 128);
+        let full = mlp(hidden, inter, false, &dev);
+        let cols = |p: &Param<Tensor<2>>, r: std::ops::Range<usize>, dim: usize| Param::from_tensor(p.val().narrow(dim, r.start, r.len()));
+        let local = ExpertWeights { gate: cols(&full.gate, 0..near, 1), up: cols(&full.up, 0..near, 1), down: cols(&full.down, 0..near, 0) };
+        let far: Vec<Arc<dyn ExpertExec>> = [near..near + 64, near + 64..inter]
+            .into_iter()
+            .map(|r| {
+                let w = ExpertWeights { gate: cols(&full.gate, r.clone(), 1), up: cols(&full.up, r.clone(), 1), down: cols(&full.down, r, 0) };
+                Arc::new(crate::nn::DeviceExpert::new(w, dev.clone(), crate::tier::Tier { device: 1, precision: crate::pack::Precision::F32 }, 0)) as Arc<dyn ExpertExec>
+            })
+            .collect();
+        let remote = ExpertPool::new(vec![far.clone()]);
+        let pool = pool_of_folded(std::slice::from_ref(&local), &[vec![(0..near).collect()]], &[None], &[far]);
+        assert_eq!((pool.near(0), pool.row_len(0), pool.has_far(0)), (1, 3, true));
+        for rows in [1, 3] {
+            let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
+            let got = pool.run_dense(0, x.clone(), None).expect("tiered row");
+            let want = local.swiglu(x.clone()).add(remote.run_dense_pending(0, &x).and_then(crate::nn::moe::PendingRemote::resolve).expect("remote share"));
+            assert_eq!(got.clone().into_data(), want.into_data(), "rows {rows}: near + far is the old local + remote");
+            let d: f32 = (got - full.swiglu(x)).abs().max().into_scalar();
+            assert!(d < 1e-4, "rows {rows}: tiered vs unsplit {d}");
+        }
+    }
+
     /// A partial keep runs every kept unit of a layer in one grouped call;
     /// it agrees with the units run one by one (which sum per-unit partials,
     /// so only to rounding), keeps fewer units as keep drops, and keep-all
@@ -397,7 +449,7 @@ mod tests {
             let w = mlp(hidden, inter, q4, &dev);
             // 16 views of 32 neurons, interleaved so coalescing matters.
             let views: Vec<Vec<usize>> = (0..16).map(|u| ((u % 2) * 8 + u / 2) * 32).map(|s| (s..s + 32).collect()).collect();
-            let pool = pool_of_folded(std::slice::from_ref(&w), &[views], &[None]);
+            let pool = pool_of_folded(std::slice::from_ref(&w), &[views], &[None], &[]);
             for rows in [1, 4] {
                 let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
                 let whole = pool.run_dense(0, x.clone(), None).expect("whole");

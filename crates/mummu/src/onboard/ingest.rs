@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use burn::nn::{Embedding, Linear, RmsNorm};
 
-use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Remote, Rope, Rot, StateKind, Tag};
+use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Rope, Rot, StateKind, Tag};
 use crate::models::qwen2::LoadedQwen2;
 use crate::models::minilm::LoadedMiniLm;
 use crate::models::qwen3::{LoadedQwen3, Qwen3, Qwen3Config};
@@ -37,8 +37,9 @@ struct PreNormLayer {
     had: Option<Folds>,
     /// Where the layer's weights live (`None` = the run's device).
     device: Option<burn::tensor::Device>,
-    /// A partitioned FFN's remote share.
-    remote: Option<Remote>,
+    /// A partitioned FFN's remote share: its row of the remote clusters,
+    /// joined to the FFN's pool row as the far tier.
+    remote: Option<(Arc<ExpertPool>, usize)>,
 }
 
 /// The FFN of a pre-norm layer.
@@ -100,7 +101,13 @@ impl PreNormDecoder {
                 l.had.as_ref().map(|h| h.on(&m.gate_proj.weight.val().device()))
             })
             .collect();
-        let mut parts = super::moe::convert_folded(&mlps, &folds).into_iter();
+        let far: Vec<Vec<Arc<dyn crate::nn::ExpertExec>>> = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, Ffn::Dense(_)))
+            .map(|l| l.remote.as_ref().map_or_else(Vec::new, |(p, r)| (0..p.row_len(*r)).map(|e| p.home(*r, e)).collect()))
+            .collect();
+        let mut parts = super::moe::convert_tiered(&mlps, &folds, &far).into_iter();
         for (li, l) in self.layers.into_iter().enumerate() {
             let first = g.nodes.len();
             g.push(Block::RmsNorm(l.attn_norm), &[X], H, Origin::Exact);
@@ -123,10 +130,9 @@ impl PreNormDecoder {
             g.push(Block::RmsNorm(l.ffn_norm), &[X], H, Origin::Exact);
             match l.ffn {
                 Ffn::Dense(_) => {
-                    let mut part = parts.next().expect("one part per dense FFN");
-                    part.remote = l.remote;
-                    // A remote share also reads the residual (probe, lookahead verify).
-                    let inputs: &[usize] = if part.remote.is_some() { &[H, X] } else { &[H] };
+                    let part = parts.next().expect("one part per dense FFN");
+                    // A far tier also reads the residual (probe, lookahead verify).
+                    let inputs: &[usize] = if part.pool.has_far(part.layer) { &[H, X] } else { &[H] };
                     let f = g.push(Block::Ffn(part), inputs, H, Origin::Partitioned { score: 1.0 });
                     g.tag(f, Tag::new(format!("ffn_out-{li}")));
                 }
@@ -361,7 +367,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
                 ffn: Ffn::Dense(l.mlp.clone()),
                 had: rot.as_ref().map(|r| Folds { rot: r.clone(), folds: c.hadamard.as_ref().expect("rot").layers[li] }),
                 device: Some(l.input_norm.gamma.val().device()),
-                remote: m.ffn_pool.as_ref().map(|p| Remote { pool: Arc::clone(p), layer: li }),
+                remote: m.ffn_pool.as_ref().map(|p| (Arc::clone(p), li)),
             })
             .collect(),
         norm: m.model.norm.clone(),
