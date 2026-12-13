@@ -1385,6 +1385,7 @@ impl ExpertPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
             {
+                let _s = crate::prof::scope("dense.whole");
                 return Some(match had {
                     None => w.swiglu(xt),
                     Some(h) => {
@@ -1400,8 +1401,10 @@ impl ExpertPool {
                     }
                 });
             }
+            let _s = crate::prof::scope("dense.exact");
             return self.run_dense_exact(layer, &execs, &xt);
         }
+        let _s = crate::prof::scope("dense.skip");
 
         let host: Vec<f32> = xt
             .into_data()

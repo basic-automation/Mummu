@@ -9,6 +9,9 @@
 //! a proposal first feeds every row whose next token is now committed, the
 //! last of which yields draft 1, then drafts on with the MTP block's own
 //! residual as the next `h`, on a snapshot that is thrown away afterwards.
+//!
+//! Draft logits come from a Q4 copy of the head ([`Graph::draft_head`]):
+//! a proposal only has to be likely, since the trunk verifies it exactly.
 
 use burn::nn::Embedding;
 use burn::tensor::{Int, Tensor, TensorData};
@@ -52,6 +55,20 @@ impl<'a> MtpDrafter<'a> {
         let v = logits.into_data().convert::<f32>().try_to_vec::<f32>().expect("MTP logits read back");
         let (i, _) = v.iter().enumerate().fold((0, f32::NEG_INFINITY), |b, (i, &x)| if x > b.1 { (i, x) } else { b });
         u32::try_from(i).expect("vocab fits u32")
+    }
+
+    /// The draft logits `[1, vocab]` for the last row of `x`, advancing
+    /// `cache`: through the graph's Q4 drafting head when it has one
+    /// ([`Graph::draft_head`]), else its own head.
+    fn draft_logits(graph: &Graph, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &burn::tensor::Device) -> Tensor<2> {
+        let Some(wq) = graph.draft_head() else {
+            return graph.forward_embeds(x, past, cache, device, true).expect("logits asked");
+        };
+        let h = graph.head_input(x, past, cache, device);
+        let n = h.dims()[0];
+        let h = h.narrow(0, n - 1, 1);
+        let _s = crate::prof::scope("mtp.draft_head");
+        crate::nn::try_q4s_gemv(&h, &wq).unwrap_or_else(|| h.matmul(wq.dequantize()))
     }
 
     /// The tap's last row `[1, d]`.
@@ -105,7 +122,7 @@ impl Drafter for MtpDrafter<'_> {
         self.buf = (rest > 0).then(|| buf.narrow(0, n, rest));
         let device = self.embed.weight.val().device();
         let x = self.features(&history[self.fed + 1..=self.fed + n], h);
-        let logits = self.graph.forward_embeds(x, self.fed, &mut self.cache, &device, true).expect("logits asked");
+        let logits = Self::draft_logits(self.graph, x, self.fed, &mut self.cache, &device);
         self.fed += n;
         let mut out = vec![Self::argmax(logits)];
         // Further drafts run on a scratch copy of the MTP cache.
@@ -114,7 +131,7 @@ impl Drafter for MtpDrafter<'_> {
         let mut past = self.fed;
         while out.len() < max {
             let x = self.features(&[*out.last().expect("one draft")], h);
-            let logits = self.graph.forward_embeds(x, past, &mut scratch, &device, true).expect("logits asked");
+            let logits = Self::draft_logits(self.graph, x, past, &mut scratch, &device);
             past += 1;
             let t = scratch.tap.clone().expect("tap");
             let d = t.dims()[2];

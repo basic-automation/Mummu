@@ -2935,6 +2935,32 @@ mod tests {
         assert_steps_close(&tensor, &fused);
     }
 
+    /// A verify-sized forward (several rows at once) through the fused host
+    /// step equals that many single-token steps: every row's logits, and
+    /// the state the next step reads.
+    #[test]
+    fn fused_gdn_rows_equal_single_steps() {
+        let _serial = FUSED_TOGGLE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let p = ORACLE_PREFIX.len();
+        let mut one = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut one, &device);
+        let mut singles: Vec<Vec<f32>> = ORACLE_DECODE.iter().enumerate().map(|(i, &id)| v(m.forward(&[id], p + i, &mut one, &device))).collect();
+        let mut rows = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut rows, &device);
+        let all = v(m.forward_rows(&ORACLE_DECODE, p, &mut rows, &device));
+        let vocab = all.len() / ORACLE_DECODE.len();
+        let mut batched: Vec<Vec<f32>> = all.chunks(vocab).map(<[f32]>::to_vec).collect();
+        let next = p + ORACLE_DECODE.len();
+        singles.push(v(m.forward(&[7], next, &mut one, &device)));
+        batched.push(v(m.forward(&[7], next, &mut rows, &device)));
+        assert_steps_close(&singles, &batched);
+    }
+
     /// The oracle's token script: a 3-token tensor-path prefill, then four
     /// single-token decode steps carrying the conv ring and the recurrent
     /// state from one step to the next.

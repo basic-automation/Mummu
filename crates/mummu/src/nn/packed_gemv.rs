@@ -1277,6 +1277,122 @@ mod flex_impl {
         });
     }
 
+    #[cfg(test)]
+    mod tests {
+        /// Row-batched i8 loops equal the per-row GEMVs bit for bit, at
+        /// every m (including past one [`super::I8_ROWS`] block).
+        #[test]
+        fn batched_i8_rows_equal_per_row_gemv() {
+            let (k, n) = (256usize, 384usize);
+            let wq: Vec<i8> = (0..k * n).map(|i| ((i * 7919 % 255) as i32 - 127) as i8).collect();
+            let s_col: Vec<f32> = (0..k * n / 32).map(|i| 0.01 + (i % 13) as f32 * 1e-3).collect();
+            let s_kb: Vec<f32> = (0..k / super::super::KBLOCK * n).map(|i| 0.02 + (i % 11) as f32 * 1e-3).collect();
+            for m in [1usize, 2, 3, 5, 8, 11] {
+                let xs: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 97) as f32 - 48.0) * 0.013).collect();
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows(&xs, m, &wq, &s_col, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv(&xs[r * k..(r + 1) * k], &wq, &s_col, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "per-column scales, m = {m}");
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows_kblock(&xs, m, &wq, &s_kb, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv_kblock(&xs[r * k..(r + 1) * k], &wq, &s_kb, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "k-block scales, m = {m}");
+            }
+        }
+    }
+
+    /// Rows the batched i8 loops below carry per pass over the weights.
+    const I8_ROWS: usize = 8;
+
+    /// [`i8_gemv`] over `m` rows at once: each weight byte is read once per
+    /// [`I8_ROWS`] rows instead of once per row (a speculative verify pass,
+    /// a short prefill chunk). Per element the arithmetic is the same
+    /// expression in the same k order, so every row is bit-identical to
+    /// its own [`i8_gemv`].
+    fn i8_gemm_rows(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let blocks = n / 32;
+        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4);
+        let nchunks = blocks.div_ceil(chunk_blocks);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let b0 = t * chunk_blocks;
+                    let nb = chunk_blocks.min(blocks - b0);
+                    let w = nb * 32;
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + w];
+                        let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
+                        for b in 0..nb {
+                            let src = &row[b * 32..b * 32 + 32];
+                            for r in 0..mr {
+                                let xs_s = xs[(r0 + r) * k_len + k] * srow[b];
+                                let dst = &mut acc[r * w + b * 32..r * w + b * 32 + 32];
+                                for j in 0..32 {
+                                    let prod = xs_s * f32::from(src[j]);
+                                    dst[j] += prod;
+                                }
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * chunk_blocks * 32;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
+    /// [`i8_gemv_kblock`] over `m` rows at once (see [`i8_gemm_rows`]).
+    fn i8_gemm_rows_kblock(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let cols = n.div_ceil(rayon::current_num_threads().max(1)).max(128);
+        let nchunks = n.div_ceil(cols);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let c0 = t * cols;
+                    let w = cols.min(n - c0);
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + c0..k * n + c0 + w];
+                        let srow = &scales[(k / super::KBLOCK) * n + c0..(k / super::KBLOCK) * n + c0 + w];
+                        for r in 0..mr {
+                            let xk = xs[(r0 + r) * k_len + k];
+                            let dst = &mut acc[r * w..(r + 1) * w];
+                            for j in 0..w {
+                                let prod = xk * (srow[j] * f32::from(row[j]));
+                                dst[j] += prod;
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * cols;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
     /// The activation row(s) as a host slice, borrowing when contiguous.
     fn host_rows(x: &FloatTensor<Flex>) -> Vec<f32> {
         x.as_slice::<f32>().map_or_else(
@@ -1482,34 +1598,30 @@ mod flex_impl {
                 );
                 return FlexTensor::from_data(TensorData::new(out, [m, n]));
             }
-            // Non-Q4S (or twin disabled): the i8 loop per row. Correct, and
-            // still one op instead of m dispatches.
+            // Non-Q4S (or twin disabled): the i8 loops, one op for all rows.
             let kblock = matches!(
                 w.dtype(),
                 burn::tensor::DType::QFloat(scheme) if super::is_kblock(&scheme)
             );
+            // The weight streams once per I8_ROWS rows, not once per row.
             let mut out = vec![0f32; m * n];
-            if !kblock {
+            if kblock {
+                i8_gemm_rows_kblock(&xs, m, wq, scales, k_len, n, &mut out);
+            } else if m > I8_ROWS {
+                // Prefill-sized: the register-tiled host GEMM streams the
+                // weight once for the whole batch.
                 i8_gemm(&xs, m, wq, scales, k_len, n, &mut out);
                 crate::flex::insitu::record(k_len, n, m, k_len * n + scales.len() * 4, started.elapsed());
                 return FlexTensor::from_data(TensorData::new(out, [m, n]));
-            }
-            for r in 0..m {
-                let (xr, orow) = (
-                    &xs[r * k_len..(r + 1) * k_len],
-                    &mut out[r * n..(r + 1) * n],
-                );
-                if kblock {
-                    i8_gemv_kblock(xr, wq, scales, k_len, n, orow);
-                } else {
-                    i8_gemv(xr, wq, scales, k_len, n, orow);
-                }
+            } else {
+                // Verify-sized: one weight pass per I8_ROWS block.
+                i8_gemm_rows(&xs, m, wq, scales, k_len, n, &mut out);
             }
             crate::flex::insitu::record(
                 k_len,
                 n,
                 m,
-                (k_len * n + scales.len() * 4) * m,
+                (k_len * n + scales.len() * 4) * m.div_ceil(I8_ROWS),
                 started.elapsed(),
             );
             FlexTensor::from_data(TensorData::new(out, [m, n]))
@@ -1628,6 +1740,7 @@ mod fusion_impl {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use burn::tensor::{Distribution, Tensor, TensorData};
     use mummu_num::f32_from_u64;
