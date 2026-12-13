@@ -1,5 +1,5 @@
 //! Learned router vs the energy-coverage router on an onboarded LM:
-//! `router-eval MODEL.gguf [CALIB.txt] [EVAL.txt]`.
+//! `router-eval MODEL.gguf [CALIB.txt] [EVAL.txt] [CLUSTERS]` (32 clusters per layer by default).
 //!
 //! Calibrates the learned routers ([`mummu::nn::router`]) on CALIB text
 //! (keep-all), then at keep fractions 1, 0.75, 0.5, 0.25 reports held-out
@@ -30,7 +30,11 @@ fn main() {
     // SAFETY: single-threaded, before other threads read the env.
     unsafe { std::env::set_var("MUMMU_AUTO", "off") };
     let dev = mummu::backend::cpu_device();
-    let ob = mummu::onboard::onboard_gguf(Path::new(&a[1]), &dev, mummu::onboard::Options::default()).expect("onboard");
+    let mut ob = mummu::onboard::onboard_gguf(Path::new(&a[1]), &dev, mummu::onboard::Options::default()).expect("onboard");
+    // Cluster every FFN (what a lossy keep fraction routes over).
+    let want: usize = a.get(4).map_or(32, |v| v.parse().expect("clusters"));
+    let id = format!("router-eval-{}", Path::new(&a[1]).file_name().and_then(|f| f.to_str()).unwrap_or("model"));
+    mummu::onboard::moe::partition(&mut ob.graph, &id, want);
     let tok = ob.tokenizer.as_ref().expect("tokenizer");
     let g = &ob.graph;
     let pool = mummu::onboard::moe::pool(g).expect("pool");
@@ -38,7 +42,7 @@ fn main() {
     let calib = text(2, include_str!("../../../README.md"));
     let eval = text(3, include_str!("../../../docs/onboarding.md"));
     let enc = |s: &str, n: usize| tok.encode(s, false).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
-    let (cids, eids) = (enc(&calib, 512), enc(&eval, 256));
+    let (cids, eids) = (enc(&calib, 512), enc(&eval, 128));
     pool.set_keep_fraction(1.0);
     let t0 = Instant::now();
     router::begin_calibration();
@@ -52,6 +56,20 @@ fn main() {
         mummu::auto::Output::Task { correct } => format!("{}/{}", correct.iter().filter(|c| **c).count(), correct.len()),
         _ => "?".into(),
     };
+    // Bounded workload: EVAL tokens of perplexity + the probes, 7 settings.
+    // Estimate up front from one 8-token decode per setting.
+    let settings: Vec<(f32, bool)> = [1.0f32, 0.75, 0.5, 0.25].iter().flat_map(|&k| [(k, false), (k, true)]).filter(|&(k, l)| !(k >= 1.0 && l)).collect();
+    let mut est = 0f64;
+    for &(keep, learned) in &settings {
+        router::set(&pool, learned.then(|| routers.clone()));
+        pool.set_keep_fraction(keep);
+        let t = Instant::now();
+        let _ = nll(g, &eids[..9], &dev);
+        let per_tok = t.elapsed().as_secs_f64() / 8.0;
+        // perplexity tokens + probes (~20 prompts × ~24 tokens).
+        est += per_tok * (eids.len() as f64 + 20.0 * 24.0);
+    }
+    eprintln!("estimated eval time: {:.0} min ({} settings, {} ppl tokens + probes)", est / 60.0, settings.len(), eids.len());
     for keep in [1.0f32, 0.75, 0.5, 0.25] {
         for learned in [false, true] {
             if keep >= 1.0 && learned {

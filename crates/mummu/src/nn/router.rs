@@ -120,26 +120,25 @@ pub fn observe(pool: &ExpertPool, layer: usize, execs: &[Arc<dyn ExpertExec>], x
     let Some(m) = g.as_mut() else { return };
     let a = m.entry(pool_key(pool, layer)).or_insert_with(|| Accum { h, n, xtx: vec![0.0; (h + 1) * (h + 1)], xty: vec![0.0; (h + 1) * n], rows: 0 });
     let d = h + 1;
-    let mut row = vec![0f64; d];
-    for r in 0..rows {
-        for k in 0..h {
-            row[k] = f64::from(host[r * h + k]);
-        }
-        row[h] = 1.0;
-        for i in 0..d {
-            let ri = row[i];
+    // Rows as f64 with the bias column; targets √E.
+    let xs: Vec<f64> = (0..rows).flat_map(|r| host[r * h..(r + 1) * h].iter().map(|&v| f64::from(v)).chain([1.0])).collect();
+    let ys: Vec<f64> = (0..rows).flat_map(|r| e.iter().map(move |u| f64::from(u[r].max(0.0).sqrt()))).collect();
+    // XᵀX and XᵀY, one output row `i` per task (rayon).
+    use rayon::prelude::*;
+    a.xtx.par_chunks_mut(d).zip(a.xty.par_chunks_mut(n)).enumerate().for_each(|(i, (xrow, yrow))| {
+        for r in 0..rows {
+            let ri = xs[r * d + i];
             if ri == 0.0 {
                 continue;
             }
-            let dst = &mut a.xtx[i * d..(i + 1) * d];
-            for (o, rj) in dst.iter_mut().zip(&row) {
+            for (o, rj) in xrow.iter_mut().zip(&xs[r * d..(r + 1) * d]) {
                 *o += ri * rj;
             }
-            for u in 0..n {
-                a.xty[i * n + u] += ri * f64::from(e[u][r].max(0.0).sqrt());
+            for (o, y) in yrow.iter_mut().zip(&ys[r * n..(r + 1) * n]) {
+                *o += ri * y;
             }
         }
-    }
+    });
     a.rows += rows;
 }
 

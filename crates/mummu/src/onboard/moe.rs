@@ -40,6 +40,10 @@ pub struct ClusterView {
     /// Neuron indices (ascending), on the weights' device.
     idx: Tensor<1, Int>,
     tier: crate::tier::Tier,
+    /// The view's float `(gate, up, down)` slices, materialised on first
+    /// lossy use: a quantized layer is dequantized once, not on every
+    /// call (it was per cluster, per layer, per token).
+    slices: std::sync::OnceLock<(Tensor<2>, Tensor<2>, Tensor<2>)>,
 }
 
 impl ClusterView {
@@ -51,7 +55,7 @@ impl ClusterView {
             DType::QFloat(_) => crate::pack::Precision::Q4,
             _ => crate::pack::Precision::F32,
         };
-        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision } }
+        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision }, slices: std::sync::OnceLock::new() }
     }
 
     /// A projection's weight, float (a quantized one is read through its
@@ -64,8 +68,18 @@ impl ClusterView {
         }
     }
 
+    fn slices(&self) -> &(Tensor<2>, Tensor<2>, Tensor<2>) {
+        self.slices.get_or_init(|| {
+            (
+                Self::float(&self.whole.gate).select(1, self.idx.clone()),
+                Self::float(&self.whole.up).select(1, self.idx.clone()),
+                Self::float(&self.whole.down).select(0, self.idx.clone()),
+            )
+        })
+    }
+
     fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
-        burn::tensor::activation::silu(x.matmul(Self::float(&self.whole.gate).select(1, self.idx.clone())))
+        burn::tensor::activation::silu(x.matmul(self.slices().0.clone()))
     }
 }
 
@@ -97,7 +111,9 @@ impl ExpertExec for ClusterView {
     }
 
     fn resident_bytes(&self) -> u64 {
-        0 // a view: the bytes belong to the layer's whole weights
+        // A view: the bytes belong to the layer's whole weights, until a
+        // lossy run materialises its float slices.
+        if self.slices.get().is_some() { self.stage_bytes() } else { 0 }
     }
 
     fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
@@ -107,9 +123,9 @@ impl ExpertExec for ClusterView {
     }
 
     fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
-        let up = x.clone().matmul(Self::float(&self.whole.up).select(1, self.idx.clone()));
+        let up = x.clone().matmul(self.slices().1.clone());
         let act = self.gate_act(x).mul(up);
-        act.matmul(Self::float(&self.whole.down).select(0, self.idx.clone()))
+        act.matmul(self.slices().2.clone())
     }
 
     fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
