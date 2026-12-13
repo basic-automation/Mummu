@@ -2,7 +2,9 @@
 //! forward of 2..=5 rows, the rewind (truncate or snapshot + restore) and
 //! the drafter, all at the same position after a real prefill.
 //!
-//! `cargo run --release -p mummu --example spec-profile -- <gguf> [qwen2|qwen4]`
+//! `cargo run --release -p mummu --example spec-profile -- <gguf> [qwen2|qwen4|graph]`
+//! (`graph`: any GGUF on the onboarded graph path, MTP drafting through
+//! its MTP graph when it has one, plus end-to-end speculative vs plain.)
 //! (`MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
 
 use std::time::Instant;
@@ -140,6 +142,15 @@ fn main() {
             let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
             profile(&m, &prompt, &device, reps);
         }
+        "graph" => {
+            let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
+            let tok = ob.tokenizer.expect("tokenizer");
+            let g = ob.graph;
+            let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
+            profile(&g, &prompt, &device, reps);
+            end_to_end(&g, &prompt, &device, &tok);
+        }
         _ => {
             let m = mummu::models::qwen2::load_from_gguf(&path, &device).expect("load");
             let f = mummu::gguf::GgufFile::open(&path).expect("gguf");
@@ -147,6 +158,51 @@ fn main() {
             let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n";
             let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
             profile(&m, &prompt, &device, reps);
+        }
+    }
+}
+
+/// Plain vs speculative (MTP / n-gram auto, then fixed windows 2..=4),
+/// interleaved, greedy and seeded: tok/s, acceptance, and whether the
+/// tokens match.
+fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, tok: &tokenizers::Tokenizer) {
+    use mummu::decode::SamplerOptions;
+    use mummu::spec::Mode;
+    let n = 64;
+    let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
+    let run = |mode: Mode, opts: &SamplerOptions| {
+        let _ = mummu::decode::take_spec_stats();
+        let _ = mummu::decode::take_mtp_windows();
+        let t = Instant::now();
+        let g = rt
+            .block_on(mummu::decode::speculative_loop(m, prompt, n, opts, device, |_| std::ops::ControlFlow::Continue(()), mode))
+            .expect("generate");
+        (g.ids, t.elapsed().as_secs_f64(), mummu::decode::take_spec_stats(), mummu::decode::take_mtp_windows())
+    };
+    let seeded = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
+    for (label, opts) in [("greedy", SamplerOptions::greedy()), ("seeded", seeded)] {
+        let modes = [("plain", Mode::Off), ("auto", Mode::Auto), ("k=2", Mode::Fixed(2)), ("k=3", Mode::Fixed(3)), ("k=4", Mode::Fixed(4))];
+        let mut best = vec![f64::INFINITY; modes.len()];
+        let mut info = vec![(Vec::new(), (0, 0), 0); modes.len()];
+        for _ in 0..2 {
+            for (i, (_, mode)) in modes.iter().enumerate() {
+                let (ids, s, st, w) = run(*mode, &opts);
+                best[i] = best[i].min(s);
+                info[i] = (ids, st, w);
+            }
+        }
+        let plain = info[0].0.clone();
+        println!("{label}: {:?}", tok.decode(&plain, false).unwrap_or_default());
+        for (i, (name, _)) in modes.iter().enumerate() {
+            let (ids, (d, k), w) = &info[i];
+            let acc = if *d > 0 { *k as f64 / *d as f64 } else { 0.0 };
+            println!(
+                "  {label} {name:5}: {:.2} tok/s ({:.2}x plain)  drafted {d} kept {k} ({:.0}%) mtp windows {w}  same tokens as plain: {}",
+                ids.len() as f64 / best[i],
+                best[0] / best[i] * (ids.len() as f64 / plain.len() as f64),
+                acc * 100.0,
+                *ids == plain
+            );
         }
     }
 }

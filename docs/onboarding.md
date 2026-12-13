@@ -76,7 +76,7 @@ Before the model's old code is deleted, the graph must match it:
   speech.
 
 Results recorded so far: qwen2.5-1.5B, OLMoE-1B-7B, Qwen3.5-2B, LFM2.5-1.2B and
-Qwen4 35B were all bit-identical (max|Δ| = 0). Whisper-tiny.en gave the same
+Qwen4 35B were all bit-identical (max|Δ| = 0). Qwen3.6-35B-A3B (`qwen35moe`) had no private path to compare against (it was onboarded straight onto the graph); it is checked by coherent generation, native vs Q8 agreement, and speculative = plain on the toy model. Whisper-tiny.en gave the same
 transcript, with differences of about 2e-5. Kokoro was bit-identical at
 keep-all.
 
@@ -140,6 +140,8 @@ A feature is generalised when any model can use it without new code. Ask:
 | qwen4exp | hyper-connections, per-layer n-gram embeddings | `nn/hyper.rs`, `nn/ple.rs` |
 | qwen4exp | sparse-attention indexer | `nn/qsa.rs` node |
 | qwen4exp | MTP layer | a draft source for speculative decoding, for any model with MTP layers |
+| qwen35moe | MTP graph per model | `Graph::mtp`: any graph carrying an MTP graph drafts through it (`CausalLm for Graph`: `last_hidden` from its `Tap`, `mtp_drafter`) — no model wrapper needed |
+| qwen35moe | routed experts kept in the file's k-quant blocks | `DeviceExpert` over `nn::kquant` sites, tuned by the `weights-precision` knob; routed + shared experts in one pool (`moe::with_shared`), `Block::Routed` seen by `auto::tune_graph` |
 | whisper | cross-attention, conv stem | attention kind; shared conv nodes |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |
 | kokoro | streaming windows | `nn::stream` |
