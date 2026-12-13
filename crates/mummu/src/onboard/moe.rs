@@ -131,10 +131,14 @@ impl ExpertExec for ClusterView {
     fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
         let device = self.idx.device();
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
-        let g = self.gate_act(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
+        // The router's sample of this unit's gate, as the pool's grouped
+        // router reads it (same columns, same order, same scale).
+        let probe = crate::nn::moe::probe_ranges(&self.ranges);
+        let scale = crate::nn::moe::probe_scale(&self.ranges, &probe);
+        let g = burn::tensor::activation::silu(crate::nn::project_ranges(xt, &self.whole.gate.val(), &probe, false));
+        let g = g.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
         let w = g.len() / rows.max(1);
-        // The same sum, in the same order, as the pool's grouped router.
-        (0..rows).map(|r| g[r * w..(r + 1) * w].iter().map(|x| x * x).sum()).collect()
+        (0..rows).map(|r| g[r * w..(r + 1) * w].iter().map(|x| x * x).sum::<f32>() * scale).collect()
     }
 }
 

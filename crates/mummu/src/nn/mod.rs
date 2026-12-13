@@ -15,7 +15,7 @@ pub mod gdn;
 pub mod lstm;
 mod linear;
 mod mlp;
-mod moe;
+pub(crate) mod moe;
 mod norm;
 pub mod onboard;
 pub mod stft;
