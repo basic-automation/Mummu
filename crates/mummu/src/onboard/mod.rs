@@ -57,7 +57,7 @@ impl Default for Options {
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3, lfm2, olmoe.
+/// qwen2, qwen3, lfm2, olmoe, qwen35.
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -85,6 +85,10 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
             let policy = crate::import::load_policy(&f);
             let m = crate::models::olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?.pooled();
             ingest::olmoe(&m)
+        }
+        Some("qwen35") => {
+            let m = crate::models::qwen35::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            ingest::qwen35(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };

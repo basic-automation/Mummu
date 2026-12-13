@@ -737,7 +737,17 @@ fn auto_graph(lm: &mut AnyLm, path: &Path, tokenizer: &Tokenizer, device: &Devic
             m.onboarded();
             m.graph.get_mut()
         }
-        AnyLm::Olmoe(_) | AnyLm::Qwen35(_) => return, // tuned by their own pools
+        // qwen35 runs its own placed path; its onboarded graph is tuned in
+        // the background so the planner can take the per-cluster path at
+        // the next load when a keep-fraction below 1 passes the judge
+        // (`cluster_granular`).
+        AnyLm::Qwen35(_) => {
+            if !mummu::auto::knobs_cached(&format!("graph-{}", mummu::auto::file_id(path))) {
+                drop(mummu::init(None, vec![mummu::InitModel::Lm(path.to_path_buf())]));
+            }
+            return;
+        }
+        AnyLm::Olmoe(_) => return, // tuned by its own pool
     };
     let Some(graph) = graph else { return };
     let id = mummu::auto::file_id(path);
@@ -1594,7 +1604,9 @@ fn load_ffn_group_on(
 /// selective FFN — since a dense one touches every cluster each token.
 fn cluster_granular(path: &Path) -> bool {
     let id = mummu::auto::file_id(path);
-    let selective = [format!("qwen35-{id}"), format!("graph-qwen35-{id}")]
+    // `graph-{id}`: the background tune of the onboarded graph
+    // (`mummu::init`'s `InitModel::Lm`), the same judge as every model's.
+    let selective = [format!("qwen35-{id}"), format!("graph-qwen35-{id}"), format!("graph-{id}")]
         .iter()
         .any(|k| mummu::auto::cached_pick(k, "ffn-keep").is_some_and(|s| s > 0));
     mummu::nn::placement::cluster_tiers(selective)
