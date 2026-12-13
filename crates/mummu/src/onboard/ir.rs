@@ -433,6 +433,10 @@ pub struct Graph {
     /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
     /// has no such copy. Never used for an output token.
     pub draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,
+    /// The checkpoint's multi-token-prediction graph, when it has one: the
+    /// graph then drafts through it ([`super::mtp::MtpDrafter`]) from the
+    /// rows its [`Block::Tap`] records.
+    pub mtp: Option<Arc<Graph>>,
 }
 
 impl Graph {
@@ -476,6 +480,7 @@ impl Graph {
             max_positions: None,
             static_on: Arc::new(AtomicBool::new(false)),
             draft_head: Arc::default(),
+            mtp: None,
         }
     }
 

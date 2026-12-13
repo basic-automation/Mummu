@@ -94,6 +94,8 @@ fn run(path: &str, out: &str, mode: &str) -> Result<(), String> {
         rows.push(host(g.forward(&[next], prompt.len() + i, &mut cache, &device)));
     }
     let decode_s = t.elapsed().as_secs_f64();
+    let greedy: Vec<u32> = rows.iter().map(|r| u32::try_from(argmax(r)).expect("id")).collect();
+    println!("greedy: {:?}", tok.decode(&greedy, false).unwrap_or_default());
     println!(
         "mode={mode} load_s={load_s:.2} hwm_after_load_mib={rss_load:.0} hwm_mib={:.0} peak_anon_mib={:.0} prompt={} prefill_tok_s={:.1} decode_tok_s={:.2}",
         vm_hwm_mib(),

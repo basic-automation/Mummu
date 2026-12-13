@@ -748,7 +748,8 @@ impl Graph {
         self.draft_head
             .get_or_init(|| {
                 let w = self.nodes.iter().find_map(|n| match &n.block {
-                    Block::Head(Head::Linear(l)) => Some(l.weight.val()),
+                    // A native k-quant head is already the small form.
+                    Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
                     _ => None,
                 })?;
                 (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
@@ -851,6 +852,24 @@ impl CausalLm for Graph {
 
     fn is_eos(&self, id: u32) -> bool {
         self.eos.contains(&id)
+    }
+
+    /// The trunk rows the [`Block::Tap`] recorded, when this graph drafts
+    /// through an MTP graph.
+    fn last_hidden(&self, cache: &GraphCache) -> Option<Tensor<2>> {
+        self.mtp.as_ref()?;
+        let t = cache.tap.clone()?;
+        let [_, n, d] = t.dims();
+        Some(t.reshape([n, d]))
+    }
+
+    fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
+        let mtp = self.mtp.as_deref()?;
+        let embed = self.nodes.iter().find_map(|n| match &n.block {
+            Block::Embed(e) => Some(e.clone()),
+            _ => None,
+        })?;
+        Some(Box::new(super::mtp::MtpDrafter::new(mtp, embed)))
     }
 }
 

@@ -571,6 +571,12 @@ thread_local! {
     static FLOAT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Is this thread inside [`with_float_load`]?
+#[must_use]
+pub fn float_load() -> bool {
+    FLOAT_LOAD.with(std::cell::Cell::get)
+}
+
 /// Run `f` with GGUF loads on this thread dequantizing to float (the
 /// reference the kept-quantized path is compared against in parity tests
 /// and benches; never a runtime setting).

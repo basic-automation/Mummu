@@ -49,6 +49,9 @@ enum Ffn {
     /// A checkpoint's own `MoE` (router + experts), its expert compute in
     /// the model's [`crate::nn::ExpertPool`] row when it has one.
     Moe { ffn: MoeFfn, top_k: usize, norm_topk_prob: bool, pool: Option<(Arc<ExpertPool>, usize)> },
+    /// A routed mixture whose routed and shared experts are one row of a
+    /// shared pool ([`Block::Routed`]).
+    Routed(super::ir::RoutedFfn),
 }
 
 /// A pre-norm GQA + `SwiGLU` decoder (the Qwen2/Qwen3/Llama family).
@@ -72,6 +75,11 @@ struct PreNormDecoder {
     head_rot: Option<Rot>,
     /// Where the final norm and head live.
     head_device: Option<burn::tensor::Device>,
+    /// Record the last block's output for an MTP drafter ([`Block::Tap`]).
+    tap: bool,
+    /// Only the head's rows go through the final norm and head
+    /// ([`Block::LogitSpan`]).
+    logit_span: bool,
 }
 
 impl PreNormDecoder {
@@ -89,7 +97,7 @@ impl PreNormDecoder {
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Dense(m) => Some(m.clone()),
-                Ffn::Moe { .. } => None,
+                Ffn::Moe { .. } | Ffn::Routed(_) => None,
             })
             .collect();
         let folds: Vec<Option<crate::nn::hadamard::LayerHadamard>> = self
@@ -140,6 +148,10 @@ impl PreNormDecoder {
                     let f = g.push(Block::Moe { ffn, top_k, norm_topk_prob, pool }, &[H], H, Origin::Exact);
                     g.tag(f, Tag::new(format!("ffn_out-{li}")));
                 }
+                Ffn::Routed(r) => {
+                    let f = g.push(Block::Routed(r), &[H], H, Origin::Exact);
+                    g.tag(f, Tag::new(format!("ffn_out-{li}")));
+                }
             }
             let a = g.push(Block::Add, &[X, H], X, Origin::Exact);
             g.tag(a, Tag::new(format!("l_out-{li}")));
@@ -149,6 +161,13 @@ impl PreNormDecoder {
         }
         let tail = g.nodes.len();
         g.push(Block::RmsNorm(self.norm), &[X], X, Origin::Exact);
+        if self.tap {
+            // The MTP drafter's `h`: the final-normed hidden state.
+            g.push(Block::Tap, &[X], X, Origin::Exact);
+        }
+        if self.logit_span {
+            g.push(Block::LogitSpan, &[X], X, Origin::Exact);
+        }
         if let Some(rot) = self.head_rot {
             g.push(Block::Rotate { rot, inverse: false }, &[X], X, Origin::Exact);
         }
@@ -199,6 +218,8 @@ pub fn qwen2(m: &LoadedQwen2) -> Graph {
         embed_rot: None,
         head_rot: None,
         head_device: None,
+        tap: false,
+        logit_span: false,
     }
     .into_graph()
 }
@@ -245,6 +266,8 @@ pub fn qwen3_stack(model: &Qwen3, c: &Qwen3Config, lm: bool) -> Graph {
         embed_rot: None,
         head_rot: None,
         head_device: None,
+        tap: false,
+        logit_span: false,
     }
     .into_graph()
 }
@@ -335,6 +358,8 @@ pub fn lfm2(m: &crate::models::lfm2::LoadedLfm2) -> Graph {
         embed_rot: None,
         head_rot: None,
         head_device: None,
+        tap: false,
+        logit_span: false,
     }
     .into_graph()
 }
@@ -349,7 +374,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
         let h = Arc::clone(h);
         Rot(Arc::new(move |d: &burn::tensor::Device| h.runtime.on(d)))
     });
-    PreNormDecoder {
+    let mut g = PreNormDecoder {
         embed: m.model.embed_tokens.clone(),
         layers: m
             .model
@@ -364,7 +389,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
                     _ => unreachable!("a qwen35 layer has exactly one mixer"),
                 },
                 ffn_norm: l.post_attn_norm.clone(),
-                ffn: Ffn::Dense(l.mlp.clone()),
+                ffn: m.experts.as_ref().map_or_else(|| Ffn::Dense(l.mlp.clone()), |x| Ffn::Routed(qwen35_routed(m, x, l, li))),
                 had: rot.as_ref().map(|r| Folds { rot: r.clone(), folds: c.hadamard.as_ref().expect("rot").layers[li] }),
                 device: Some(l.input_norm.gamma.val().device()),
                 remote: m.ffn_pool.as_ref().map(|p| (Arc::clone(p), li)),
@@ -382,8 +407,81 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
         embed_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.embed_inverse)),
         head_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.head)),
         head_device: Some(m.model.norm.gamma.val().device()),
+        tap: !m.model.mtp.is_empty(),
+        logit_span: m.experts.is_some(),
     }
-    .into_graph()
+    .into_graph();
+    g.mtp = qwen35_mtp(m).map(Arc::new);
+    g
+}
+
+/// Layer `li`'s routed FFN (`l` is that layer, trunk or MTP): its router's
+/// top-k over the pool row, plus the gated shared expert.
+fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwen35::Qwen35Experts, l: &crate::models::qwen35::Qwen35Layer, li: usize) -> super::ir::RoutedFfn {
+    super::ir::RoutedFfn {
+        router: l.router.clone().expect("a routed layer has a router"),
+        n_experts: x.n_experts,
+        top_k: x.top_k,
+        route: crate::models::qwen4exp::experts::route_members,
+        pool: Arc::clone(&x.pool),
+        layer: li,
+        shared_gate: l.shared_gate.clone(),
+        next_router: m.model.layers.get(li + 1).and_then(|n| n.router.clone()),
+    }
+}
+
+/// A qwen35 checkpoint's first `NextN` block as an MTP graph: features
+/// `[embed(tok) | h]` → [`Block::MtpInput`] → the trunk-shaped attention
+/// layer (routed FFN on pool row `num_layers`) → its head norm →
+/// [`Block::Tap`] (the next draft step's `h`) → the shared head. `None`
+/// without `NextN` blocks.
+#[must_use]
+pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
+    use super::ir::MtpInput;
+    let c = &m.config;
+    let mtp = m.model.mtp.first()?;
+    let x = m.experts.as_ref()?;
+    let l = &mtp.layer;
+    let li = c.num_layers;
+    let e = c.hidden_size;
+    let mut g = Graph::new(Modality::CausalLm, e, c.vocab_size, c.eos_token_id.to_vec());
+    g.push(Block::Features, &[], X, Origin::Exact);
+    g.push(
+        Block::MtpInput(MtpInput { eh_proj: mtp.eh_proj.clone(), enorm: mtp.enorm.clone(), hnorm: mtp.hnorm.clone(), streams: 1, hidden: e }),
+        &[X],
+        X,
+        Origin::Exact,
+    );
+    g.push(Block::RmsNorm(l.input_norm.clone()), &[X], H, Origin::Exact);
+    let state = g.new_state(StateKind::Kv);
+    g.push(
+        Block::Attn {
+            attn: l.self_attn.clone().expect("a NextN block is attention"),
+            kind: AttnKind::Causal,
+            shape: c.head_shape(),
+            rope: Some(Rope { dim: c.rope_dim, theta: c.rope_theta }),
+            output_gate: true,
+            state,
+            had: None,
+        },
+        &[H],
+        H,
+        Origin::Exact,
+    );
+    g.push(Block::Add, &[X, H], X, Origin::Exact);
+    g.push(Block::RmsNorm(l.post_attn_norm.clone()), &[X], H, Origin::Exact);
+    let mut r = qwen35_routed(m, x, l, li);
+    r.next_router = None;
+    g.push(Block::Routed(r), &[H], H, Origin::Exact);
+    g.push(Block::Add, &[X, H], X, Origin::Exact);
+    g.push(Block::RmsNorm(mtp.head_norm.clone()), &[X], X, Origin::Exact);
+    g.push(Block::Tap, &[X], X, Origin::Exact);
+    g.push(Block::LogitSpan, &[X], X, Origin::Exact);
+    // No embedding node here: a tied head reads the table as a linear.
+    let head = m.model.lm_head.clone().unwrap_or_else(|| crate::nn::linear_from(m.model.embed_tokens.weight.val().transpose(), None));
+    g.push(Block::Head(Head::Linear(head)), &[X], X, Origin::Exact);
+    g.finalize().expect("the qwen35 MTP graph is well-formed");
+    Some(g)
 }
 
 /// An `OLMoE` checkpoint (GQA with q/k norm + a softmax top-k `MoE`) as a
@@ -430,6 +528,8 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
         embed_rot: None,
         head_rot: None,
         head_device: None,
+        tap: false,
+        logit_span: false,
     }
     .into_graph()
 }

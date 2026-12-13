@@ -744,9 +744,10 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
-    // A routed MoE's own pool (OLMoE, …): the same knobs with its top-k.
+    // A routed MoE's own pool (OLMoE, qwen35moe, …): the same knobs with its top-k.
     let routed = graph.nodes.iter().find_map(|n| match &n.block {
         crate::onboard::ir::Block::Moe { top_k, pool: Some((p, _)), .. } => Some((Arc::clone(p), *top_k)),
+        crate::onboard::ir::Block::Routed(r) => Some((Arc::clone(&r.pool), r.top_k)),
         _ => None,
     });
     // The native k-quant sites' precision (native / f32 / Q8), first: the
