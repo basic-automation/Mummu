@@ -433,6 +433,7 @@ pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<crate::onboa
     let mut model = build_with_head(&config, device, false);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device);
     Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
 }
 
@@ -495,6 +496,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen3, Impor
     let mut model = build(&config, device);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device);
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen3 {
         model,
@@ -532,7 +534,7 @@ impl LoadedQwen3 {
         self.graph = std::sync::OnceLock::new();
         let q = |l: &mut Linear| {
             let w = l.weight.val();
-            if policy.eligible(&w.dims()) {
+            if policy.eligible(&w.dims()) && !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
                 l.weight = burn::module::Param::from_tensor(crate::quant::quantize_weight(policy, w));
             }
         };

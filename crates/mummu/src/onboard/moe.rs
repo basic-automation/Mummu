@@ -57,7 +57,7 @@ impl ClusterView {
     /// A projection's weight, float (a quantized one is read through its
     /// own blocks: dequantized, never re-rounded).
     fn float(p: &Param<Tensor<2>>) -> Tensor<2> {
-        let t = p.val();
+        let t = crate::nn::kquant::value(p);
         match t.dtype() {
             DType::QFloat(_) => t.dequantize(),
             _ => t,
@@ -188,8 +188,8 @@ fn host(t: Tensor<2>) -> Vec<f32> {
 /// k-means over whole [`CLUSTER_BLOCK`]-neuron blocks (each block's feature
 /// is its neurons' mean `gate ‖ up` vector). Returns neuron lists.
 fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<usize>> {
-    let gate = host(w.gate.val());
-    let up = host(w.up.val());
+    let gate = host(crate::nn::kquant::value(&w.gate));
+    let up = host(crate::nn::kquant::value(&w.up));
     let inter = w.gate.val().dims()[1];
     let hidden = gate.len() / inter;
     let blocks = inter / CLUSTER_BLOCK;

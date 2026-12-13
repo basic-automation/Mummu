@@ -197,7 +197,9 @@ impl ExpertWeights {
     /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
-        self.swiglu_with(x, &|p| p.val())
+        use super::linear::project_param;
+        let acts = activation::silu(project_param(x.clone(), &self.gate)).mul(project_param(x, &self.up));
+        project_param(acts, &self.down)
     }
 
     /// [`Self::swiglu`] with each weight prepared by `prep` first (the
@@ -211,7 +213,7 @@ impl ExpertWeights {
     /// Per-row `sum(silu(x · gate)²)`: the router's energy proxy.
     fn gate_energy(&self, x: Tensor<2>) -> Tensor<1> {
         let [rows, _] = x.dims();
-        activation::silu(super::linear::project(x, self.gate.val()))
+        activation::silu(super::linear::project_param(x, &self.gate))
             .powf_scalar(2.0)
             .sum_dim(1)
             .reshape([rows])
@@ -658,9 +660,9 @@ impl ExpertWeights {
     #[must_use]
     pub fn copied_to(&self, device: &Device) -> Self {
         Self {
-            gate: burn::module::Param::from_tensor(self.gate.val().to_device(device)),
-            up: burn::module::Param::from_tensor(self.up.val().to_device(device)),
-            down: burn::module::Param::from_tensor(self.down.val().to_device(device)),
+            gate: burn::module::Param::from_tensor(super::kquant::value(&self.gate).to_device(device)),
+            up: burn::module::Param::from_tensor(super::kquant::value(&self.up).to_device(device)),
+            down: burn::module::Param::from_tensor(super::kquant::value(&self.down).to_device(device)),
         }
     }
 }
@@ -730,7 +732,7 @@ where
             self.weights.swiglu(xt)
         } else {
             self.weights.swiglu_with(xt, &|p| {
-                let t = p.val();
+                let t = super::kquant::value(p);
                 match t.dtype() {
                     DType::QFloat(_) => t.dequantize(),
                     _ => t,
@@ -1387,14 +1389,14 @@ impl ExpertPool {
                     None => w.swiglu(xt),
                     Some(h) => {
                         use super::hadamard::Fold;
-                        use super::linear::project;
+                        use super::linear::project_param as project;
                         let f = h.folds;
                         let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
                         let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                        let g = activation::silu(project(pick(f.has(Fold::Gate)), w.gate.val()));
-                        let act = g.mul(project(pick(f.has(Fold::Up)), w.up.val()));
+                        let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                        let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
                         let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
-                        project(act, w.down.val())
+                        project(act, &w.down)
                     }
                 });
             }

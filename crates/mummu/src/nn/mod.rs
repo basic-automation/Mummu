@@ -40,6 +40,7 @@ pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;
 pub mod packed_gemv;
+pub mod kquant;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,

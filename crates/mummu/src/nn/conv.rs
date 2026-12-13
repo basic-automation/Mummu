@@ -73,7 +73,7 @@ impl ShortConv {
             "ShortConv forward: stale state shape"
         );
 
-        let bcx = self.in_proj.forward(x); // [b, t, 3d]
+        let bcx = super::linear(&self.in_proj, x); // [b, t, 3d]
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
@@ -82,7 +82,7 @@ impl ShortConv {
         let conv_out = causal_conv(&self.conv, bx, kk, state);
 
         let conv_out = conv_out.swap_dims(1, 2); // [b, t, d]
-        self.out_proj.forward(cc.mul(conv_out)) // output gate + proj
+        super::linear(&self.out_proj, cc.mul(conv_out)) // output gate + proj (the one linear path: packed weights)
     }
 }
 
