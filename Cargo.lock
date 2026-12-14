@@ -5125,6 +5125,7 @@ dependencies = [
  "cubecl",
  "cubecl-runtime",
  "derive-new",
+ "gemm",
  "half",
  "hf-chat-template",
  "image",

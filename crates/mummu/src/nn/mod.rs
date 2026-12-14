@@ -8,8 +8,10 @@
 mod attention;
 pub mod conv;
 pub mod conv_moe;
+pub mod expand;
 pub mod hyper;
 pub mod ple;
+pub mod precision;
 pub mod qsa;
 pub mod gdn;
 pub mod lstm;
@@ -19,9 +21,9 @@ pub mod router;
 pub mod neuron_sparse;
 mod linear;
 mod mlp;
-mod moe;
+pub(crate) mod moe;
 mod norm;
-pub mod onboard;
+
 pub mod stft;
 pub mod stream;
 mod rope;
@@ -38,21 +40,22 @@ pub use conv::{
 pub use gdn::{
     DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2, HybridCache, gdn_l2_probe,
 };
-pub use linear::{linear, linear2, linear_from};
+pub use linear::{linear, linear2, linear_copied_to, linear_from};
 pub use norm::{layer_norm_from, norm_last};
 pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;
 pub mod packed_gemv;
+pub mod kquant;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
-    SparseMoe, set_experts_only,
+    SparseMoe, route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, Q4RangeOps, packed_gemv_enabled, project_ranges, project_ranges_param, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{apply_rope, rope_tables, rotate_half};
 

@@ -52,6 +52,9 @@ flamegraph = ["dep:inferno"]
 distill = ["burn/autodiff", "burn/optim"]
 
 [dependencies]
+# f32 micro-GEMM over dequantized k-quant tiles (nn/kquant.rs prefill route);
+# already in the tree via burn-flex.
+gemm = { version = "0.19", default-features = false, features = ["std", "rayon"] }
 inferno = { version = "0.12", optional = true, default-features = false }
 # The async runtime: mummu's model runtime is async (burn 0.22 readbacks,
 # cancellable decode loops), so the library owns a tokio dependency rather

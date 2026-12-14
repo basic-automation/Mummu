@@ -713,8 +713,7 @@ impl GgufFile {
         Ok(out)
     }
 
-    /// Read one tensor's payload and dequantize it to f32, in the on-disk
-    /// (ggml fastest-varying-first) element order.
+    /// Read one tensor's payload bytes exactly as stored (its own blocks).
     ///
     /// # Errors
     ///
@@ -730,7 +729,7 @@ impl GgufFile {
     /// Only on internal invariants: a table entry validated at parse time
     /// dequantizes to exactly its element count, and on a split header every
     /// tensor index belongs to a shard (see [`Self::payload_location`]).
-    pub fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>, GgufError> {
+    pub fn read_tensor_raw(&self, name: &str) -> Result<Vec<u8>, GgufError> {
         use std::io::SeekFrom;
         let index = self.tensor_index(name).ok_or_else(|| GgufError::BadValue {
             path: self.path.display().to_string(),
@@ -763,6 +762,19 @@ impl GgufFile {
                 path: self.path.display().to_string(),
                 source,
             })?;
+        Ok(bytes)
+    }
+
+    /// [`Self::read_tensor_raw`], dequantized to f32 (row-major, the
+    /// reversed GGUF dims).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_tensor_raw`], plus a payload that is not whole blocks
+    /// or a dtype with no dequantizer.
+    pub fn read_tensor_f32(&self, name: &str) -> Result<Vec<f32>, GgufError> {
+        let bytes = self.read_tensor_raw(name)?;
+        let info = &self.tensors[self.tensor_index(name).expect("read_tensor_raw found it")];
         let out = dequantize(info.dtype, &bytes).map_err(|reason| GgufError::BadTensor {
             path: self.path.display().to_string(),
             index: 0,

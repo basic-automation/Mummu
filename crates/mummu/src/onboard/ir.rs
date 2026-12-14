@@ -57,20 +57,12 @@ pub enum AttnKind {
     Cross { memory: usize },
 }
 
-/// The dense→experts split of an FFN node (see [`super::moe`]).
+/// The dense→experts split of an FFN node (see [`super::moe`]): its row of
+/// the shared pool. A partitioned pack's remote clusters are the row's far
+/// tier ([`ExpertPool::has_far`]), run beside the near tier's whole layer.
 pub struct PartFfn {
     pub pool: Arc<ExpertPool>,
     /// This FFN's row in `pool`.
-    pub layer: usize,
-    /// More of the same FFN held elsewhere: a partitioned pack's remote
-    /// clusters (other tiers / devices), summed onto the local part.
-    pub remote: Option<Remote>,
-}
-
-/// The remote share of a partitioned FFN: its row of the tiered pool.
-#[derive(Clone)]
-pub struct Remote {
-    pub pool: Arc<ExpertPool>,
     pub layer: usize,
 }
 
@@ -249,6 +241,11 @@ pub enum Block {
     /// `res[s] + block_out · 2·sigmoid(inject[s] / H)`, `inject` the last
     /// `H` columns of `mix`.
     HcCombine { streams: usize },
+    /// Repeat rows by integer counts ([`crate::nn::expand`]): inputs
+    /// `(x [b, t, d], lengths [b, t, 1])`, `lengths` rounded half-to-even
+    /// and clamped to at least `min`; output `[b, Σ counts, d]` (batch 1).
+    /// Duration alignment, or any per-row upsampling.
+    Expand { min: u32 },
     /// Columns `start..start + len` of the last axis.
     Narrow { start: usize, len: usize },
     /// The positions the head reads ([`crate::models::logit_span`]): every
@@ -315,6 +312,7 @@ impl Block {
             Self::HcExpand { .. } => "hc_expand",
             Self::HcMix(_) => "hc_mix",
             Self::HcCombine { .. } => "hc_combine",
+            Self::Expand { .. } => "expand",
             Self::Narrow { .. } => "narrow",
             Self::LogitSpan => "logit_span",
             Self::Ple(_) => "ple",
@@ -431,9 +429,47 @@ pub struct Graph {
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
+    /// A drafting-only copy of the head (Q4 on the host), made on first
+    /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
+    /// has no such copy. Never used for an output token.
+    pub draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,
+    /// Trimmed drafting heads by vocabulary size ([`crate::spec::TRIM_SIZES`]):
+    /// the token ids each covers and its weight `[hidden, n]`, built in the
+    /// background on first use by a drafter (`None` while building).
+    pub trim_heads: super::run::TrimHeads,
+    /// The checkpoint's multi-token-prediction graph, when it has one: the
+    /// graph then drafts through it ([`super::mtp::MtpDrafter`]) from the
+    /// rows its [`Block::Tap`] records.
+    pub mtp: Option<Arc<Graph>>,
 }
 
 impl Graph {
+    /// Register every float linear of the graph (projections, attention,
+    /// `DeltaNet`, short-conv projections, the head, the converted FFNs'
+    /// whole weights) with the load-time precision knob under `group`
+    /// ([`crate::nn::precision`]).
+    pub fn register_float_linears(&self, group: &str) {
+        use crate::nn::precision::register_module as reg;
+        let mut pools: Vec<Arc<ExpertPool>> = Vec::new();
+        for n in &self.nodes {
+            match &n.block {
+                Block::Linear(l) | Block::Head(Head::Linear(l)) => reg(l, group),
+                Block::Attn { attn, .. } => reg(attn, group),
+                Block::Delta { net, .. } => reg(net, group),
+                Block::ShortConv { conv, .. } => reg(&conv.in_proj, group),
+                Block::Ffn(p) if !pools.iter().any(|q| Arc::ptr_eq(q, &p.pool)) => pools.push(Arc::clone(&p.pool)),
+                _ => {}
+            }
+        }
+        for pool in pools {
+            for l in 0..pool.num_layers() {
+                if let Some(w) = pool.whole_weights(l) {
+                    reg(&w, group);
+                }
+            }
+        }
+    }
+
     /// An empty graph.
     #[must_use]
     pub fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {
@@ -447,6 +483,9 @@ impl Graph {
             eos,
             max_positions: None,
             static_on: Arc::new(AtomicBool::new(false)),
+            draft_head: Arc::default(),
+            trim_heads: Arc::default(),
+            mtp: None,
         }
     }
 

@@ -237,13 +237,8 @@ fn nucleus(
 ) -> Option<(Vec<u32>, Vec<f32>)> {
     // Top-k prefilter: O(vocab) partial select, then sort just the candidates.
     let k = opts.top_k.min(logits.len());
-    let vocab = u32::try_from(logits.len()).expect("vocab size fits u32");
-    let mut idx: Vec<u32> = (0..vocab).collect();
     let by_logit_desc = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]);
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k - 1, by_logit_desc);
-        idx.truncate(k);
-    }
+    let mut idx = top_k_desc(logits, k);
     idx.sort_unstable_by(by_logit_desc);
     idx.retain(|&i| allowed(i));
     if idx.is_empty() {
@@ -278,6 +273,41 @@ fn nucleus(
     probs.truncate(cut);
     idx.truncate(cut);
     Some((idx, probs))
+}
+
+/// The ids of the `k` largest logits (ties to the lower id), unordered.
+/// A small `k` (every sampler's top-k) takes one pass with a `k`-slot
+/// floor: most of a ~250k vocabulary is rejected by one comparison, where
+/// a select over a materialized id vector costs ~2 ms a token.
+fn top_k_desc(logits: &[f32], k: usize) -> Vec<u32> {
+    let vocab = u32::try_from(logits.len()).expect("vocab size fits u32");
+    let by_logit_desc = |&a: &u32, &b: &u32| logits[b as usize].total_cmp(&logits[a as usize]).then(a.cmp(&b));
+    if k == 0 {
+        return Vec::new();
+    }
+    if k > 256 || k >= logits.len() {
+        let mut idx: Vec<u32> = (0..vocab).collect();
+        if k < idx.len() {
+            idx.select_nth_unstable_by(k - 1, by_logit_desc);
+            idx.truncate(k);
+        }
+        return idx;
+    }
+    // Sorted descending; `floor` is the k-th best so far.
+    let mut top: Vec<u32> = (0..u32::try_from(k).expect("k fits u32")).collect();
+    top.sort_unstable_by(by_logit_desc);
+    let mut floor = logits[top[k - 1] as usize];
+    for (i, &v) in logits.iter().enumerate().skip(k) {
+        if v.total_cmp(&floor).is_le() {
+            continue; // equal: the lower id already holds the slot
+        }
+        let i = u32::try_from(i).expect("id fits u32");
+        let at = top.partition_point(|&j| logits[j as usize].total_cmp(&v).is_ge());
+        top.insert(at, i);
+        top.pop();
+        floor = logits[top[k - 1] as usize];
+    }
+    top
 }
 
 /// The highest-logit id `allowed` accepts, or `None` when it accepts none.
@@ -650,6 +680,15 @@ thread_local! {
     pub(crate) static SPEC_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     /// Draft windows the MTP drafter proposed (the rest were n-gram).
     pub(crate) static SPEC_MTP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Summed log-probability shortfall of drafts kept by lossy acceptance.
+    pub(crate) static SPEC_REGRET: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Nats of log-probability given up, summed over the drafts lossy
+/// acceptance kept on this thread since the last call (0 when exact);
+/// resets.
+pub fn take_spec_regret() -> f64 {
+    SPEC_REGRET.with(|c| c.replace(0.0))
 }
 
 /// Draft windows the MTP drafter proposed on this thread since the last
@@ -696,10 +735,11 @@ fn emit(
 
 /// The persisted-tune key for speculating on `M`: model type, vocabulary,
 /// device and machine.
-fn spec_key<M: ?Sized>(vocab: usize, device: &burn::tensor::Device) -> String {
+pub fn spec_key<M: crate::models::CausalLm + ?Sized>(model: &M, vocab: usize, device: &burn::tensor::Device) -> String {
     let ty = std::any::type_name::<M>().rsplit("::").next().unwrap_or("model");
+    let tag = model.spec_tag();
     format!(
-        "specdec-{ty}-{vocab}-{}-{}",
+        "specdec-{ty}{tag}-{vocab}-{}-{}",
         format!("{device:?}").replace(|c: char| !c.is_ascii_alphanumeric(), ""),
         crate::persist::cpu_fingerprint()
     )
@@ -735,8 +775,33 @@ fn spec_key<M: ?Sized>(vocab: usize, device: &burn::tensor::Device) -> String {
 /// # Panics
 ///
 /// As [`generate_loop`]: invalid `opts`, an empty prompt, `max_tokens` 0.
-#[allow(clippy::too_many_lines)]
 pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
+    model: &M,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    device: &burn::tensor::Device,
+    on_token: impl OnToken,
+    mode: crate::spec::Mode,
+) -> Result<Generated, String> {
+    // Lossy acceptance only where auto chose it (and cached the choice).
+    let accept = (mode == crate::spec::Mode::Auto).then_some(usize::MAX);
+    speculative_loop_with(model, prompt_ids, max_tokens, opts, device, on_token, mode, accept).await
+}
+
+/// [`speculative_loop`] at acceptance setting `accept`
+/// ([`crate::spec::ACCEPT_STEPS`]; 0 or `None` exact, `usize::MAX` the
+/// setting [`crate::spec::tune_acceptance`] cached for this model). Lossy settings keep a draft
+/// whose probability is within the setting's ratio of the plain pick's —
+/// the driver of [`crate::spec::tune_acceptance`] and of benches.
+///
+/// # Errors
+/// As [`speculative_loop`].
+///
+/// # Panics
+/// As [`speculative_loop`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
     model: &M,
     prompt_ids: &[u32],
     max_tokens: usize,
@@ -744,6 +809,7 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
     device: &burn::tensor::Device,
     mut on_token: impl OnToken,
     mode: crate::spec::Mode,
+    accept: Option<usize>,
 ) -> Result<Generated, String> {
     use crate::spec::{Drafter, Mode, PromptLookup, SpecCache, Window};
 
@@ -799,6 +865,14 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         last.expect("non-empty prompt")
     };
     let vocab = logits.dims()[1];
+    let accept = match accept {
+        Some(usize::MAX) => crate::spec::accept_pick(&spec_key(model, vocab, device)),
+        a => a.unwrap_or(0),
+    };
+    // Greedy only: a sampled sequence kept on "at least as likely as the
+    // draw" drifts toward the argmax — a loss of the sampler's spread that
+    // the regret judge cannot see — so sampling stays exact.
+    picker.accept = crate::spec::ACCEPT_STEPS.get(accept).copied().filter(|&r| r < 1.0 && opts.temperature == 0.0);
     let vocab32 = u32::try_from(vocab).expect("vocab size fits u32");
     let check = |id: u32, at: usize| {
         if id >= vocab32 {
@@ -812,16 +886,28 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
     // Cache holds positions [0, past); `pending` are emitted tokens not yet in it.
     let mut past = prompt_ids.len();
     let mut next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
-    let mut window = Window::new(
-        mode,
-        (mode == Mode::Auto).then(|| spec_key::<M>(vocab, device)),
-    );
-    // The MTP drafter's own window: auto picks the drafter whose measured
-    // acceptance and cost promise more, probing the other now and then.
-    let mut mtp_window = Window::new(
-        mode,
-        (mode == Mode::Auto).then(|| format!("{}-mtp", spec_key::<M>(vocab, device))),
-    );
+    let key = spec_key(model, vocab, device);
+    let auto = mode == Mode::Auto;
+    // The online race: one arm per way of drafting — each variant of the
+    // model's MTP drafter (its head over the full vocabulary, then over
+    // frequency-ranked subsets), then prompt lookup — each with its own
+    // measured acceptance and per-row cost. Auto drafts with the arm whose
+    // measurements promise most, probing the others now and then.
+    struct Arm {
+        /// The MTP drafter's variant, or `None` for prompt lookup.
+        mtp: Option<usize>,
+        window: Window,
+    }
+    let mut arms: Vec<Arm> = Vec::new();
+    if let Some(m) = &mtp {
+        for v in 0..m.variants() {
+            let k = if v == 0 { format!("{key}-mtp") } else { format!("{key}-mtp{v}") };
+            arms.push(Arm { mtp: Some(v), window: Window::new(mode, auto.then_some(k)) });
+        }
+    }
+    arms.push(Arm { mtp: None, window: Window::new(mode, auto.then(|| key.clone())) });
+    // The lazy verify head where auto measured it faster (greedy, exact).
+    let lazy_head = (auto || crate::spec::lazy_head_override().is_some()) && picker.greedy() && picker.accept.is_none() && crate::spec::lazy_head_pick(&key);
     let mut steps = 0usize;
     let mut drafter = PromptLookup::default();
     let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
@@ -838,29 +924,65 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
 
         let left = max_tokens - out.len();
         steps += 1;
-        let use_mtp = mtp.is_some()
-            && match mode {
-                Mode::Auto => match (mtp_window.score(), window.score()) {
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                    (Some(a), Some(b)) => (a >= b) != steps.is_multiple_of(32),
-                },
-                _ => true,
-            };
+        let arm = match mode {
+            Mode::Auto => {
+                // Arms that can draft now (a trimmed head may still be building).
+                let cands: Vec<usize> = (0..arms.len()).filter(|&i| arms[i].mtp.is_none_or(|v| mtp.as_ref().is_some_and(|m| m.variant_ready(v)))).collect();
+                if let Some(&i) = cands.iter().find(|&&i| arms[i].window.score().is_none()) {
+                    // Unmeasured: learn it first.
+                    i
+                } else if steps.is_multiple_of(32) {
+                    // Explore: every arm in turn.
+                    cands[(steps / 32) % cands.len()]
+                } else {
+                    cands
+                        .iter()
+                        .copied()
+                        .max_by(|&a, &b| arms[a].window.score().unwrap_or(0.0).total_cmp(&arms[b].window.score().unwrap_or(0.0)))
+                        .unwrap_or(arms.len() - 1)
+                }
+            }
+            // Fixed: the MTP drafter's default when there is one (or the
+            // arm a bench fixed).
+            _ => crate::spec::bench_arm().map_or(0, |a| a.min(arms.len() - 1)),
+        };
+        let use_mtp = arms[arm].mtp.is_some();
+        if let (Some(v), Some(m)) = (arms[arm].mtp, mtp.as_mut()) {
+            m.set_variant(v);
+        }
         let started = std::time::Instant::now();
-        let t = if !rows_ok {
-            0
-        } else if use_mtp {
-            mtp_window.next(left)
+        let t = if rows_ok { arms[arm].window.next(left) } else { 0 };
+        let draft_scope = crate::prof::scope("draft");
+        let draft = if t == 0 {
+            Vec::new()
         } else {
-            window.next(left)
+            // Early stop (auto): keep drafting while the next token's
+            // expected gain (its chance that every draft so far is kept)
+            // pays for one more verify row — except a probe's first draft,
+            // which must run to measure anything.
+            let w = &arms[arm].window;
+            let gated = auto && w.is_on();
+            let (mut chain, mut conf) = (1.0f64, 0.0f64);
+            let p = pending.len();
+            let mut gate = |i: usize, q: f32| {
+                let c = chain * w.calibrated(f64::from(q));
+                if gated && !w.worth(p + i, c) {
+                    return false;
+                }
+                chain = c;
+                conf += f64::from(q);
+                true
+            };
+            let d = match (&mut mtp, use_mtp) {
+                (Some(m), true) => m.propose_gated(&history, t, &mut gate),
+                _ => drafter.propose_gated(&history, t, &mut gate),
+            };
+            let secs = started.elapsed().as_secs_f64();
+            arms[arm].window.observe_draft(d.len(), conf, secs);
+            d
         };
-        let draft = match (&mut mtp, t > 0, use_mtp) {
-            (_, false, _) => Vec::new(),
-            (Some(m), true, true) => m.propose(&history, t),
-            _ => drafter.propose(&history, t),
-        };
-        if use_mtp && t > 0 {
+        drop(draft_scope);
+        if use_mtp && !draft.is_empty() {
             SPEC_MTP.with(|c| c.set(c.get() + 1));
         }
 
@@ -877,8 +999,9 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             pending.clear();
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
             let secs = started.elapsed().as_secs_f64();
-            window.observe_plain(rows, secs);
-            mtp_window.observe_plain(rows, secs);
+            for a in &mut arms {
+                a.window.observe_plain(rows, secs);
+            }
             continue;
         }
 
@@ -889,6 +1012,67 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         let p = pending.len();
         let mut ids = pending.clone();
         ids.extend_from_slice(&draft);
+        // Lazy head: the trunk's rows, then the output layer on the first
+        // draft's row alone and on the rest only when that draft is kept.
+        let hidden = if lazy_head {
+            let _s = crate::prof::scope("verify");
+            model.forward_rows_hidden(&ids, past, &mut cache, device)
+        } else {
+            None
+        };
+        if let Some(h) = hidden {
+            let check_started = std::time::Instant::now();
+            let (kept, follow) = {
+                let _s = crate::prof::scope("verify.head");
+                let first = model.head_logits(h.clone().narrow(0, p - 1, 1)).expect("a model with forward_rows_hidden has head_logits");
+                let a0 = argmax_id(first).await?;
+                if a0 == draft[0] {
+                    let rest = model.head_logits(h.narrow(0, p, draft.len())).expect("head_logits");
+                    let ids = rest
+                        .argmax(1)
+                        .into_data_async()
+                        .await
+                        .map_err(|e| format!("argmax readback: {e:?}"))?
+                        .convert::<i64>()
+                        .try_to_vec::<i64>()
+                        .map_err(|e| format!("argmax readback: {e:?}"))?;
+                    let ids: Vec<u32> = ids.into_iter().map(|i| u32::try_from(i).unwrap_or(u32::MAX)).collect();
+                    let k = 1 + draft[1..].iter().zip(&ids).take_while(|(d, a)| d == a).count();
+                    (k, ids[k - 1])
+                } else {
+                    (0, a0)
+                }
+            };
+            crate::prof::record("verify_pick", check_started.elapsed());
+            SPEC_STATS.with(|c| {
+                let (d, k) = c.get();
+                c.set((d + draft.len(), k + kept));
+            });
+            {
+                let _s = crate::prof::scope("feed");
+                feed(model, &cache, &mut mtp, past, p + kept);
+            }
+            arms[arm].window.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
+            let follow = check(follow, past + p + kept)?;
+            for &d in &draft[..kept] {
+                if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
+                    break 'decode f;
+                }
+            }
+            if kept == draft.len() {
+                past += ids.len();
+                pending.clear();
+            } else if let Some(s) = snapshot {
+                cache = s;
+                pending.extend_from_slice(&draft[..kept]);
+            } else {
+                past += p + kept;
+                cache.truncate_to(past);
+                pending.clear();
+            }
+            next = follow;
+            continue;
+        }
         let rows = {
             let _s = crate::prof::scope("verify");
             model.forward_rows(&ids, past, &mut cache, device)
@@ -908,15 +1092,19 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
             next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
             continue;
         }
-        let (kept, follow) = picker.verify(rows, p, &draft).await?;
+        let check_started = std::time::Instant::now();
+        let (kept, follow) = picker.verify(rows, p, &draft, past + p).await?;
+        crate::prof::record("verify_pick", check_started.elapsed());
         SPEC_STATS.with(|c| {
             let (d, k) = c.get();
             c.set((d + draft.len(), k + kept));
         });
         // Only rows whose inputs were committed are valid trunk states.
-        feed(model, &cache, &mut mtp, past, p + kept);
-        let w = if use_mtp { &mut mtp_window } else { &mut window };
-        w.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
+        {
+            let _s = crate::prof::scope("feed");
+            feed(model, &cache, &mut mtp, past, p + kept);
+        }
+        arms[arm].window.observe_verify(ids.len(), draft.len(), kept, started.elapsed().as_secs_f64());
         let follow = check(follow, past + p + kept)?;
         for &d in &draft[..kept] {
             if let Emit::Stop(f) = emit(d, &mut out, &mut history, &mut on_token, &is_eos, max_tokens) {
@@ -936,8 +1124,13 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
         }
         next = follow;
     };
-    window.save();
-    mtp_window.save();
+    for a in &arms {
+        a.window.save();
+    }
+    // The frequency list a trimmed draft head ranks by.
+    if mtp.as_ref().is_some_and(|m| m.variants() > 1) {
+        crate::spec::record_vocab(&model.spec_tag(), vocab, &history);
+    }
     debug_assert!(out.len() <= max_tokens);
     Ok(Generated { ids: out, finish })
 }
@@ -949,7 +1142,9 @@ pub async fn speculative_loop<M: crate::models::CausalLm + ?Sized>(
 /// EOS handling: a pick may BE the EOS id, which the caller does not emit.
 pub struct Picker {
     opts: SamplerOptions,
-    rng: Pcg32,
+    /// Lossy speculative acceptance: keep a draft whose probability is at
+    /// least this share of the plain pick's (`None`: exact).
+    pub accept: Option<f32>,
 }
 
 impl Picker {
@@ -959,10 +1154,17 @@ impl Picker {
     #[must_use]
     pub fn new(opts: &SamplerOptions) -> Self {
         opts.validate();
-        Self {
-            opts: opts.clone(),
-            rng: Pcg32::new(opts.seed),
-        }
+        Self { opts: opts.clone(), accept: None }
+    }
+
+    /// The draw for the token at position `at`: a function of the seed and
+    /// the position only, never of how many draws came before. A seeded
+    /// sequence therefore samples the same tokens whichever way it is
+    /// decoded — alone or in a batch, with speculative drafts verified or
+    /// one token at a time (a verify draws exactly what the plain step at
+    /// that position would).
+    fn rng_at(&self, at: usize) -> Pcg32 {
+        Pcg32::new(self.opts.seed ^ (at as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
 
     /// Whether picks are greedy (an argmax) rather than sampled.
@@ -1015,7 +1217,7 @@ impl Picker {
                     argmax_of(logits).await?
                 } else {
                     let v = read_logits(logits).await?;
-                    sample_id(&v, &self.opts, &mut self.rng)
+                    sample_id(&v, &self.opts, &mut self.rng_at(past))
                 }
             }
             Some(c) => {
@@ -1044,7 +1246,7 @@ impl Picker {
                     // Sampling already reads the vocabulary back, so masking
                     // inside the top-k is the whole added cost.
                     let v = read_logits(logits).await?;
-                    sample_id_filtered(&v, &self.opts, &mut self.rng, legal)
+                    sample_id_filtered(&v, &self.opts, &mut self.rng_at(past), legal)
                         .or_else(|| best_allowed(&v, legal))
                         .ok_or_else(|| no_legal_token(past))?
                 }
@@ -1060,9 +1262,10 @@ impl Picker {
     /// correction at the first rejection, else the bonus after the last).
     ///
     /// Greedy: a draft is kept while it is the row's argmax (one on-device
-    /// argmax over every row, one small readback). Sampled: kept with
-    /// probability `p(draft)` under the exact sampler distribution; a
-    /// rejection samples that distribution with the draft removed.
+    /// argmax over every row, one small readback). Sampled: kept while it is
+    /// the token the plain step would sample at its position (`past` is
+    /// draft\[0\]'s), so each is kept with probability `p(draft)` and the
+    /// tokens equal one-at-a-time decoding with the same seed.
     ///
     /// # Errors
     ///
@@ -1076,11 +1279,15 @@ impl Picker {
         rows: Tensor<2>,
         p: usize,
         draft: &[u32],
+        past: usize,
     ) -> Result<(usize, u32), String> {
         let [n, vocab] = rows.dims();
         assert!(p >= 1 && n == p + draft.len(), "verify: {n} rows for {p} + {} tokens", draft.len());
         // Row p - 1 + i predicts draft[i]; row p - 1 + T follows the window.
         let rows = rows.narrow(0, p - 1, draft.len() + 1);
+        if let Some(ratio) = self.accept {
+            return self.verify_lossy(rows, vocab, draft, past, ratio).await;
+        }
         if self.greedy() {
             let ids = rows
                 .argmax(1)
@@ -1095,22 +1302,62 @@ impl Picker {
             return Ok((kept, ids[kept]));
         }
         let v = read_logits(rows).await?;
+        // Sampled: replay the plain step's draw at each drafted position and
+        // keep the draft while it is what that step would have sampled. The
+        // same tokens as decoding one at a time (so as a batch), and each
+        // draft kept with probability p(draft) — the exact sampler.
+        let at = |i: usize| self.rng_at(past + i);
         for (i, &d) in draft.iter().enumerate() {
-            let row = &v[i * vocab..(i + 1) * vocab];
-            let (idx, probs) = nucleus(row, &self.opts, |_| true).expect("unfiltered nucleus is never empty");
-            let mass: f32 = probs.iter().sum();
-            let pd = idx.iter().position(|&c| c == d).map_or(0.0, |j| probs[j] / mass);
-            if self.rng.next_f32() < pd {
-                continue;
+            let pick = sample_id(&v[i * vocab..(i + 1) * vocab], &self.opts, &mut at(i));
+            if pick != d {
+                return Ok((i, pick));
             }
-            // Rejected: sample p with the draft's mass removed.
-            let (rest_idx, rest_p): (Vec<u32>, Vec<f32>) =
-                idx.iter().zip(&probs).filter(|(c, _)| **c != d).map(|(c, q)| (*c, *q)).unzip();
-            let follow = if rest_idx.is_empty() { d } else { draw(&rest_idx, &rest_p, &mut self.rng) };
-            return Ok((i, follow));
         }
         let t = draft.len();
-        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut self.rng);
+        let follow = sample_id(&v[t * vocab..(t + 1) * vocab], &self.opts, &mut at(t));
+        Ok((t, follow))
+    }
+}
+
+impl Picker {
+    /// The plain pick at position `at` from one logits row, and the
+    /// probability a draft `d` and the pick have under the picker's own
+    /// distribution (greedy: the row's softmax; sampled: the nucleus the
+    /// plain step draws from, 0 outside it).
+    fn pick_and_probs(&self, row: &[f32], at: usize, d: u32) -> (u32, f32, f32) {
+        if self.greedy() {
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let pick = u32::try_from(row.iter().position(|&v| v == max).unwrap_or(0)).unwrap_or(0);
+            let z: f32 = row.iter().map(|&v| (v - max).exp()).sum();
+            let p = |i: u32| row.get(i as usize).map_or(0.0, |&v| (v - max).exp() / z);
+            return (pick, p(d), p(pick));
+        }
+        let pick = sample_id(row, &self.opts, &mut self.rng_at(at));
+        let (idx, probs) = nucleus(row, &self.opts, |_| true).expect("unfiltered nucleus is never empty");
+        let p = |i: u32| idx.iter().position(|&x| x == i).map_or(0.0, |j| probs[j]);
+        (pick, p(d), p(pick))
+    }
+
+    /// [`Self::verify`] under lossy acceptance `ratio`: draft `d` is kept
+    /// while it is the plain pick or `p(d) ≥ ratio · p(pick)`. Each kept
+    /// non-pick adds its log-probability shortfall `ln p(pick) − ln p(d)`
+    /// to this thread's regret ([`take_spec_regret`]) — what auto judges.
+    async fn verify_lossy(&mut self, rows: Tensor<2>, vocab: usize, draft: &[u32], past: usize, ratio: f32) -> Result<(usize, u32), String> {
+        let v = read_logits(rows).await?;
+        for (i, &d) in draft.iter().enumerate() {
+            let (pick, pd, pp) = self.pick_and_probs(&v[i * vocab..(i + 1) * vocab], past + i, d);
+            if pick == d {
+                continue;
+            }
+            if pd > 0.0 && pd >= ratio * pp {
+                let r = f64::from(pp.ln() - pd.ln()).max(0.0);
+                SPEC_REGRET.with(|c| c.set(c.get() + r));
+                continue;
+            }
+            return Ok((i, pick));
+        }
+        let t = draft.len();
+        let (follow, _, _) = self.pick_and_probs(&v[t * vocab..(t + 1) * vocab], past + t, 0);
         Ok((t, follow))
     }
 }
@@ -1150,6 +1397,12 @@ pub(crate) mod spec_check {
     /// repeats (so prompt lookup drafts). Returns (drafted, kept) so the
     /// caller can see both rollback and acceptance ran.
     pub(crate) fn greedy_identical<M: CausalLm>(m: &M, max_tokens: usize) -> (usize, usize) {
+        identical(m, &SamplerOptions::greedy(), max_tokens)
+    }
+
+    /// [`greedy_identical`] for any sampler: with a seed, the speculative
+    /// driver must sample exactly the tokens the plain loop does.
+    pub(crate) fn identical<M: CausalLm>(m: &M, opts: &SamplerOptions, max_tokens: usize) -> (usize, usize) {
         let device = crate::backend::cpu_device();
         let prompt: Vec<u32> = vec![3, 4, 5, 6, 7, 3, 4, 5, 6, 7, 3, 4];
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
@@ -1160,7 +1413,7 @@ pub(crate) mod spec_check {
                     |ids, past, _| Some(m.forward(ids, past, &mut cache, &device)),
                     &prompt,
                     max_tokens,
-                    &SamplerOptions::greedy(),
+                    opts,
                     |id| m.is_eos(id),
                     |_| ControlFlow::Continue(()),
                     None,
@@ -1175,13 +1428,13 @@ pub(crate) mod spec_check {
                     m,
                     &prompt,
                     max_tokens,
-                    &SamplerOptions::greedy(),
+                    opts,
                     &device,
                     |_| ControlFlow::Continue(()),
                     crate::spec::Mode::Fixed(t),
                 ))
                 .unwrap();
-            assert_eq!(spec, plain, "window {t}: speculative greedy must equal plain greedy");
+            assert_eq!(spec, plain, "window {t}: speculative must equal plain decoding ({opts:?})");
         }
         SPEC_STATS.with(std::cell::Cell::get)
     }
@@ -1224,6 +1477,43 @@ pub(crate) mod spec_check {
 mod tests {
     use super::*;
     use burn::tensor::Tensor;
+
+    #[test]
+    fn top_k_desc_matches_a_full_sort() {
+        let mut rng = Pcg32::new(5);
+        for (n, k) in [(1000, 20), (50, 50), (300, 1), (10_000, 256), (2000, 300)] {
+            // Coarse values, so ties are common.
+            let v: Vec<f32> = (0..n).map(|_| (rng.next_f32() * 64.0).floor()).collect();
+            let mut want: Vec<u32> = (0..u32::try_from(n).unwrap()).collect();
+            want.sort_by(|&a, &b| v[b as usize].total_cmp(&v[a as usize]).then(a.cmp(&b)));
+            want.truncate(k);
+            let mut got = top_k_desc(&v, k);
+            got.sort_by(|&a, &b| v[b as usize].total_cmp(&v[a as usize]).then(a.cmp(&b)));
+            if k <= 256 {
+                assert_eq!(got, want, "n {n} k {k}");
+            } else {
+                let vals = |x: &[u32]| x.iter().map(|&i| v[i as usize]).collect::<Vec<_>>();
+                assert_eq!(vals(&got), vals(&want), "n {n} k {k}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn lossy_acceptance_keeps_a_near_tie_and_counts_its_regret() {
+        let device = crate::backend::cpu_device();
+        // Row 0: id 1 (2.0) vs id 2 (1.9); row 1 follows.
+        let rows = Tensor::<1>::from_floats([0.0, 2.0, 1.9, -5.0, 0.0, 0.0, 0.0, 3.0], &device).reshape([2, 4]);
+        let mut exact = Picker::new(&SamplerOptions::greedy());
+        assert_eq!(exact.verify(rows.clone(), 1, &[2], 10).await.unwrap(), (0, 1));
+        let _ = take_spec_regret();
+        let mut lossy = Picker::new(&SamplerOptions::greedy());
+        lossy.accept = Some(0.8);
+        assert_eq!(lossy.verify(rows.clone(), 1, &[2], 10).await.unwrap(), (1, 3));
+        let r = take_spec_regret();
+        assert!((r - 0.1).abs() < 1e-4, "regret {r}");
+        lossy.accept = Some(0.95);
+        assert_eq!(lossy.verify(rows, 1, &[2], 10).await.unwrap(), (0, 1), "0.905 < 0.95: rejected");
+    }
 
     #[tokio::test]
     async fn argmax_id_finds_the_peak() {
@@ -1607,6 +1897,23 @@ mod tests {
         eprintln!("qwen3 toy: drafted {drafted}, kept {kept}");
     }
 
+    /// A seeded sampled sequence decodes the same tokens with speculative
+    /// drafts verified as one token at a time: each draw is the position's,
+    /// not the stream's next (what kept a batch and a lone `generate` apart).
+    #[test]
+    fn speculative_seeded_sampling_equals_plain_sampling() {
+        let device = crate::backend::cpu_device();
+        let mut drafted = 0;
+        // Random toys: a few of them repeat enough for drafts to change
+        // which draw lands where.
+        for seed in 0..64 {
+            let m = crate::models::qwen3::toy_for_tests(&device);
+            let opts = SamplerOptions { temperature: 0.9, top_p: 0.95, top_k: 20, seed };
+            drafted += spec_check::identical(&m, &opts, 24).0;
+        }
+        assert!(drafted > 0, "prompt lookup must have drafted");
+    }
+
     #[tokio::test]
     async fn speculative_sampling_keeps_the_sampler_distribution() {
         // Row 0 predicts the draft's slot; row 1 the bonus. Draft = id 1.
@@ -1629,7 +1936,7 @@ mod tests {
                 &device,
             )
             .reshape([2, 4]);
-            let (kept, follow) = picker.verify(rows, 1, &[1]).await.unwrap();
+            let (kept, follow) = picker.verify(rows, 1, &[1], 0).await.unwrap();
             let first = if kept == 1 { 1 } else { follow };
             hits[first as usize] += 1;
         }
@@ -1650,8 +1957,8 @@ mod tests {
         }
         let rows = || Tensor::<1>::from_floats(v.as_slice(), &device).reshape([5, 8]);
         let mut picker = Picker::new(&SamplerOptions::greedy());
-        assert_eq!(picker.verify(rows(), 2, &[5, 6, 3]).await.unwrap(), (2, 2));
-        assert_eq!(picker.verify(rows(), 2, &[5, 6, 2]).await.unwrap(), (3, 7));
-        assert_eq!(picker.verify(rows(), 2, &[4, 6, 2]).await.unwrap(), (0, 5));
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 3], 0).await.unwrap(), (2, 2));
+        assert_eq!(picker.verify(rows(), 2, &[5, 6, 2], 0).await.unwrap(), (3, 7));
+        assert_eq!(picker.verify(rows(), 2, &[4, 6, 2], 0).await.unwrap(), (0, 5));
     }
 }

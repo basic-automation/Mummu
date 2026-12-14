@@ -433,11 +433,14 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
     // The scratch guard (Some only when the payload went to disk, which at
     // OLMoE's size it always does) must outlive `load_checked`: the store
     // reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, !config.tie_word_embeddings, Experts::Fused, device);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    // The store skipped the k-quant linears (attention, head): the native
+    // kernels take them over here, from the file's own blocks.
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
     Ok(LoadedOlmoe {
         model,
         config,
@@ -947,7 +950,8 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
         crate::persist::set_dir(tmp.clone());
         let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
-        assert_eq!(picks.len(), 4, "top-k, prefetch, miss split, hot placement");
+        let gpu = usize::from(crate::auto::accelerator(&device).is_some());
+        assert_eq!(picks.len(), 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1289,16 +1293,9 @@ fn assign_gguf_bank(
         .mlp
         .experts_mut()
         .ok_or("expert bank assigned to a fused layer")?;
-    let dtype = crate::backend::float_dtype(device);
     for expert in 0..e {
-        let member = values[expert * stride..(expert + 1) * stride].to_vec();
-        let w = Tensor::<2>::from_data(TensorData::new(member, [out, inp]), (device, dtype))
-            .swap_dims(0, 1); // [in, out]
-        let w = if policy.eligible(&[inp, out]) {
-            crate::quant::quantize_weight(policy, w)
-        } else {
-            w
-        };
+        let member = &values[expert * stride..(expert + 1) * stride];
+        let w = crate::import::packed_or_float(member, out, inp, policy, device); // [in, out]
         let slot = &mut experts[expert];
         match bank_field {
             "gate" => slot.gate = Param::from_tensor(w),
@@ -1367,6 +1364,7 @@ fn assign_gguf_float(
     dims_rev: &[usize],
     model: &mut Olmoe,
     device: &Device,
+    policy: crate::quant::QuantPolicy,
     parse: &dyn Fn(String) -> ImportError,
 ) -> Result<(), ImportError> {
     use burn::module::Param;
@@ -1388,6 +1386,17 @@ fn assign_gguf_float(
     };
     let mapped =
         olmoe_gguf_name(name).ok_or_else(|| parse(format!("unmapped tensor name '{name}'")))?;
+    // Attention and the head stay packed at the load policy; the router
+    // (it picks experts: a rounding there changes the route, not just a
+    // value) stays float.
+    let keep_packed = mapped.contains("self_attn.") || mapped == "lm_head.weight";
+    let linear_f32 = |values: Vec<f32>, dims_rev: &[usize]| -> Result<Tensor<2>, ImportError> {
+        if keep_packed {
+            crate::import::linear_weight(values, dims_rev, policy, device).map_err(parse)
+        } else {
+            linear_f32(values, dims_rev)
+        }
+    };
     let values = f.read_tensor_f32(name).map_err(|e| parse(e.to_string()))?;
     match mapped.as_str() {
         "model.embed_tokens.weight" => {
@@ -1555,7 +1564,7 @@ pub fn load_from_gguf_quantized(
         }
 
         // Everything else is float, routed by the proven name table.
-        assign_gguf_float(&f, name, &dims_rev, &mut model, device, &parse)?;
+        assign_gguf_float(&f, name, &dims_rev, &mut model, device, policy, &parse)?;
         assigned += 1;
     }
     crate::progress::advance(assigned as u64, bytes_read);
@@ -1827,10 +1836,61 @@ pub fn load_expert_from_pack(
 /// The same conditions as [`load_from_pack`], minus anything about the
 /// expert entries it skips.
 pub fn load_trunk_from_pack(dir: &Path, device: &Device) -> Result<LoadedOlmoe, ImportError> {
-    load_from_pack_inner(dir, device, &|_| crate::pack::Precision::F32, false)
+    // Attention and head read packed Q8 when the pack stores it (a
+    // quantized source's are; a float source's pack has only f32, which
+    // `stored_level` then reads). The router and float roles stay f32.
+    load_from_pack_inner(
+        dir,
+        device,
+        &|e| {
+            if e.role == crate::pack::Role::Linear && !e.name.contains("ffn_gate_inp") {
+                crate::pack::Precision::Q8
+            } else {
+                crate::pack::Precision::F32
+            }
+        },
+        false,
+    )
 }
 
 impl LoadedOlmoe {
+    /// A per-expert model's experts moved into one shared
+    /// [`crate::nn::ExpertPool`] (one resident [`crate::nn::DeviceExpert`]
+    /// per expert, at the precision it was loaded at — no re-rounding), so
+    /// the pool's knobs (top-k, prefetch, placement) apply. A fused or
+    /// already-pooled model is returned as is.
+    #[must_use]
+    pub fn pooled(mut self) -> Self {
+        use crate::nn::{DeviceExpert, ExpertExec};
+        if self.pool.is_some() || !self.model.layers.iter().all(|l| matches!(l.mlp, MoeFfn::PerExpert(_))) {
+            return self;
+        }
+        let rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = self
+            .model
+            .layers
+            .iter_mut()
+            .map(|l| {
+                let experts = l.mlp.experts_mut().expect("per-expert layer");
+                experts
+                    .iter()
+                    .map(|w| {
+                        let g = w.gate.val();
+                        let device = g.device();
+                        let precision = crate::nn::kquant::precision_of(&w.gate);
+                        let [h, i] = g.dims();
+                        let bytes = (3 * h * i) as u64 * match precision {
+                            crate::pack::Precision::F32 => 4,
+                            _ => 1,
+                        };
+                        let tier = crate::tier::Tier { device: 0, precision };
+                        std::sync::Arc::new(DeviceExpert::new(w.clone(), device, tier, bytes)) as std::sync::Arc<dyn ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect();
+        self.with_pool(std::sync::Arc::new(crate::nn::ExpertPool::new(rows)))
+    }
+
     /// Route every layer's expert compute through `pool`.
     ///
     /// # Panics

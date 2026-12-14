@@ -76,7 +76,7 @@ Before the model's old code is deleted, the graph must match it:
   speech.
 
 Results recorded so far: qwen2.5-1.5B, OLMoE-1B-7B, Qwen3.5-2B, LFM2.5-1.2B and
-Qwen4 35B were all bit-identical (max|Δ| = 0). Whisper-tiny.en gave the same
+Qwen4 35B were all bit-identical (max|Δ| = 0). Qwen3.6-35B-A3B (`qwen35moe`) had no private path to compare against (it was onboarded straight onto the graph); it is checked by coherent generation, native vs Q8 agreement, and speculative = plain on the toy model. Whisper-tiny.en gave the same
 transcript, with differences of about 2e-5. Kokoro was bit-identical at
 keep-all.
 
@@ -140,6 +140,15 @@ A feature is generalised when any model can use it without new code. Ask:
 | qwen4exp | hyper-connections, per-layer n-gram embeddings | `nn/hyper.rs`, `nn/ple.rs` |
 | qwen4exp | sparse-attention indexer | `nn/qsa.rs` node |
 | qwen4exp | MTP layer | a draft source for speculative decoding, for any model with MTP layers |
+| qwen35moe | MTP graph per model | `Graph::mtp`: any graph carrying an MTP graph drafts through it (`CausalLm for Graph`: `last_hidden` from its `Tap`, `mtp_drafter`) — no model wrapper needed |
+| qwen35moe | routed experts kept in the file's k-quant blocks | `DeviceExpert` over `nn::kquant` sites, tuned by the `weights-precision` knob; routed + shared experts in one pool (`moe::with_shared`), `Block::Routed` seen by `auto::tune_graph` |
+| qwen35moe | the machine's GPU beside a host-run model | `auto::accelerator`: every stageable pool's miss split runs there and a `gpu-placement` knob offers it as a placement tier (raced like `hot-placement`; a native k-quant unit stages as f32, budgeted at f32 bytes) |
+| qwen35moe | speculation that is as good, not identical | lossy acceptance (`spec::ACCEPT_STEPS`, `Picker::accept`) for every drafter; `spec::tune_acceptance` races each setting and judges its per-token log-probability shortfall against the text judge's KL budget; run by `tune_graph` |
+| spec research (Cascade, Expert Bytes, Limits, KnapSpec) | online speculation controller | `spec::Window` per drafter arm: per-device per-row verify costs, off on the first measured loss, probes with exponential back-off while losing, and an early stop that drafts on only while the chain's expected gain pays for one more row plus the drafter's per-token cost (`Window::worth`, confidence calibrated against measured acceptance) |
+| spec research (FR-Spec, VocabTrim) | trimmed draft vocabulary | `Graph::trim_head`: any MTP drafter also drafts over the 32k/16k most frequent tokens (`spec::vocab_rank`: counted from the model's own prompts and outputs per model, BPE id order as the prior), built in the background, each size an arm of the online race; verification keeps the full vocabulary |
+| spec research (Lever) | lazy verify head | `CausalLm::forward_rows_hidden` + `head_logits`: the output layer on the first draft's row, the rest only if it is kept; `spec::tune_lazy_head` races it against the eager head (same tokens required), run by `tune_graph` |
+| spec research (PLD, suffix decoding) | model-free drafting | `spec::PromptLookup` for every model: longest earlier suffix (≤12 tokens), majority continuation across its occurrences, agreement as confidence for the early stop |
+| qwen35moe | NextN on routed files only | dense `qwen35` files load their NextN block too; its FFN converts like any dense FFN into the same `Graph::mtp` |
 | whisper | cross-attention, conv stem | attention kind; shared conv nodes |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |
 | kokoro | streaming windows | `nn::stream` |
@@ -154,5 +163,6 @@ A feature is generalised when any model can use it without new code. Ask:
 - **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. A server asks the planner; it does not decide placement itself.
 - **Every expert kind stages.** A new `ExpertExec` implements `copy_to` (or `stages_in_place`), so lookahead, the miss split and placement work for it without new code.
 - **Caches and downloads go under Mummu's managed dirs**, `persist::dir()` / `persist::models_dir()`, sized from free space (`diskcache::managed`, the pack beside the model). Hosted weights are verified by sha256.
+- **Auto judges the combination.** Each knob is judged with the earlier picks set, and the final set is judged once more; while it misses the bar, the latest lossy pick goes back to exact.
 - **The default path is never slower than the plain one.** A feature that loses on a machine is switched off there by auto.
 - **When in doubt, it's general.**
