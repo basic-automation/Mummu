@@ -11,7 +11,16 @@
 //! `oc` (oracle clusters), `on` (oracle neurons), `gate` (gate threshold),
 //! `gate-edges` (first/last 2 layers dense), `up`, `prod` (|SiLU(g)⊙u|),
 //! `up-hot`/`prod-hot` (+10% always-on neurons), `input`, `wina`,
-//! `prompt` (per-prompt sets); all by default. Reports ppl over every token
+//! `prompt` (per-prompt sets); all by default. A group
+//! `pred:SPEC` adds Prox-style two-stage predictor runs
+//! ([`mummu::nn::neuron_sparse::Mode::Predict`]) at 40/50/60% skipped; SPEC
+//! is `+`-joined `bN` (shadow bits, 0 = exact), `rN` (low-rank), `xF` (input
+//! fraction), `onF` (always-on fraction), `edges`, `w` (whitened SVD,
+//! SVDP), `g` (gate-only score), `cF` (F×k candidates, exact rerank), `kF/F/..` (keep fractions,
+//! default 0.6/0.5/0.4), e.g. `pred:b2+x0.5+on0.1`. Predict rows also report
+//! recall of the oracle top-k, kept |a| mass vs oracle, the estimator's
+//! cost as a share of dense FFN MACs and bytes, and the net skipped share.
+//! `--calib-tokens=N` calibrates on N tokens of CALIB (default 512). Reports ppl over every token
 //! (token-by-token), ppl over tokens 32.. after a 32-token batched prefill
 //! (the per-prompt modes' setting), probes and the FFN FLOP share skipped.
 
@@ -57,7 +66,8 @@ fn main() {
     let calib = text(2, include_str!("../../../README.md"));
     let eval = text(3, EVAL_PROSE);
     let enc = |s: &str, n: usize| tok.encode(s, true).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
-    let (cids, eids) = (enc(&calib, 512), enc(&eval, 128));
+    let ncal: usize = std::env::args().find_map(|s| s.strip_prefix("--calib-tokens=").map(|v| v.parse().expect("calib tokens"))).unwrap_or(512);
+    let (cids, eids) = (enc(&calib, ncal), enc(&eval, 128));
     pool.set_keep_fraction(1.0);
     if let Some(groups) = neuron {
         neuron_suite(g, &pool, tok, &cids, &eids, &groups, &dev);
@@ -160,6 +170,25 @@ fn neuron_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok
     for k in [0.75f32, 0.5, 0.25] {
         if on("prompt") { modes.push(Some(Mode::PerPrompt(k))); }
     }
+    for spec in groups.split(',').filter_map(|g| g.strip_prefix("pred:")) {
+        let mut est = ns::Estimator { bits: 0, rank: 0, input_keep: 1.0, whiten: false, gate_only: false, candidates: 0.0 };
+        let (mut always_on, mut dense_edges, mut keeps) = (0.0f32, false, vec![0.6f32, 0.5, 0.4]);
+        for p in spec.split('+') {
+            if let Some(v) = p.strip_prefix("on") { always_on = v.parse().expect("on"); }
+            else if p == "edges" { dense_edges = true; }
+            else if p == "w" { est.whiten = true; }
+            else if p == "g" { est.gate_only = true; }
+            else if let Some(v) = p.strip_prefix('c') { est.candidates = v.parse().expect("candidates"); }
+            else if let Some(v) = p.strip_prefix('b') { est.bits = v.parse().expect("bits"); }
+            else if let Some(v) = p.strip_prefix('r') { est.rank = v.parse().expect("rank"); }
+            else if let Some(v) = p.strip_prefix('x') { est.input_keep = v.parse().expect("input fraction"); }
+            else if let Some(v) = p.strip_prefix('k') { keeps = v.split('/').map(|k| k.parse().expect("keep")).collect(); }
+            else { panic!("pred spec part {p}"); }
+        }
+        for &keep in &keeps {
+            modes.push(Some(Mode::Predict { est, keep, always_on, dense_edges }));
+        }
+    }
     // Estimate: one 8-token decode per mode, scaled to the workload
     // (2 ppl passes + ~20 probes × ~24 tokens).
     let mut est = 0f64;
@@ -182,10 +211,12 @@ fn neuron_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok
         // Per-prompt sets need a prompt: only the prefilled pass applies.
         let full = (!matches!(m, Some(Mode::PerPrompt(_)))).then(|| nlls(g, eids, 0, dev));
         let (sk, of) = ns::take_flops();
+        let ps = ns::take_predict_stats();
         let tail = nlls(g, eids, 32, dev);
         let (sk2, of2) = ns::take_flops();
         let p = score(mummu::eval::run_probes(g, tok, dev).expect("probes"));
         let _ = ns::take_flops();
+        let _ = ns::take_predict_stats();
         let (sk, of) = if full.is_some() { (sk, of) } else { (sk2, of2) };
         let skip = if of == 0 { 0.0 } else { sk as f64 / of as f64 };
         println!(
@@ -196,6 +227,19 @@ fn neuron_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok
             skip * 100.0,
             t.elapsed().as_secs_f64()
         );
+        if matches!(m, Some(Mode::Predict { .. })) && of > 0 {
+            // Dense FFN bytes at Q4_K (4.5 bits/weight) per offered MAC.
+            let (est_mac, est_b) = (ps.est_macs as f64 / of as f64, ps.est_bytes as f64 / (of as f64 * 4.5 / 8.0));
+            println!(
+                "    recall {:.3} mass {:.3} est-cost {:.1}% macs {:.1}% bytes  net-skipped {:.1}% macs {:.1}% bytes",
+                ps.recall,
+                ps.mass,
+                est_mac * 100.0,
+                est_b * 100.0,
+                (skip - est_mac) * 100.0,
+                (skip - est_b) * 100.0
+            );
+        }
     }
     ns::set(pool, None);
 }
