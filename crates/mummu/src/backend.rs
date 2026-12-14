@@ -422,6 +422,13 @@ pub fn slow_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolB
 
 #[allow(unused_variables)]
 fn pin_to(cpus: &[usize]) {
+    // macOS has no hard affinity: the user-interactive QoS class is the
+    // hint that keeps compute workers on the P-cores.
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: a plain call on the calling thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if !cpus.is_empty() {
         // SAFETY: a zeroed cpu_set_t is valid; the set lives on the stack
@@ -479,6 +486,44 @@ pub fn pinned_pool(
         .num_threads(n.max(1))
         .start_handler(move |_| pin_to(&cpus))
         .build()
+}
+
+/// Sizes of the CPU performance tiers, fastest first: frequency clusters
+/// where sysfs says (big / mid / little on Android, one per CCD only when
+/// their clocks differ), the P / E levels on macOS, else one tier of every
+/// CPU. A thread-count race tries each cumulative boundary.
+#[must_use]
+pub fn core_tiers() -> Vec<usize> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let level = |i: u32| -> Option<usize> {
+            let name = std::ffi::CString::new(format!("hw.perflevel{i}.logicalcpu")).ok()?;
+            let mut v: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>();
+            // SAFETY: `v` and `len` are valid for the call.
+            let r = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut v).cast(), &raw mut len, std::ptr::null_mut(), 0) };
+            (r == 0 && v > 0).then(|| v as usize)
+        };
+        let t: Vec<usize> = (0..4).map_while(level).collect();
+        if !t.is_empty() {
+            return t;
+        }
+    }
+    let freq = |c: usize| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")).unwrap_or_default()
+    };
+    let ranked = cpus_ranked();
+    let mut tiers: Vec<usize> = Vec::new();
+    for (i, &c) in ranked.iter().enumerate() {
+        if i == 0 || freq(c) != freq(ranked[i - 1]) {
+            tiers.push(0);
+        }
+        *tiers.last_mut().expect("pushed") += 1;
+    }
+    if tiers.is_empty() {
+        tiers.push(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    }
+    tiers
 }
 
 /// The `n` CPUs with the highest max frequency (ties by index).
