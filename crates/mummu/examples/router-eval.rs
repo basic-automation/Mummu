@@ -1,10 +1,19 @@
 //! Learned router vs the energy-coverage router on an onboarded LM:
-//! `router-eval MODEL.gguf [CALIB.txt] [EVAL.txt] [CLUSTERS]` (32 clusters per layer by default).
+//! `router-eval MODEL.gguf [CALIB.txt] [EVAL.txt] [CLUSTERS]` (32 clusters per layer by default; `-` keeps a default text).
 //!
 //! Calibrates the learned routers ([`mummu::nn::router`]) on CALIB text
 //! (keep-all), then at keep fractions 1, 0.75, 0.5, 0.25 reports held-out
 //! perplexity on EVAL text and the LM probes ([`mummu::eval::run_probes`])
 //! with each router, and the forward time.
+//!
+//! `--neuron[=GROUPS]` runs the training-free neuron-sparsity suite
+//! ([`mummu::nn::neuron_sparse`]) instead: GROUPS is a comma list of
+//! `oc` (oracle clusters), `on` (oracle neurons), `gate` (gate threshold),
+//! `gate-edges` (first/last 2 layers dense), `up`, `prod` (|SiLU(g)⊙u|),
+//! `up-hot`/`prod-hot` (+10% always-on neurons), `input`, `wina`,
+//! `prompt` (per-prompt sets); all by default. Reports ppl over every token
+//! (token-by-token), ppl over tokens 32.. after a 32-token batched prefill
+//! (the per-prompt modes' setting), probes and the FFN FLOP share skipped.
 
 use std::path::Path;
 use std::time::Instant;
@@ -30,7 +39,9 @@ fn nll<M: CausalLm>(m: &M, ids: &[u32], dev: &burn::tensor::Device) -> f64 {
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    let all: Vec<String> = std::env::args().collect();
+    let neuron = all.iter().find_map(|s| s.strip_prefix("--neuron").map(|r| r.trim_start_matches('=').to_string()));
+    let a: Vec<String> = all.into_iter().filter(|s| !s.starts_with("--")).collect();
     // SAFETY: single-threaded, before other threads read the env.
     unsafe { std::env::set_var("MUMMU_AUTO", "off") };
     let dev = mummu::backend::cpu_device();
@@ -42,12 +53,16 @@ fn main() {
     let tok = ob.tokenizer.as_ref().expect("tokenizer");
     let g = &ob.graph;
     let pool = mummu::onboard::moe::pool(g).expect("pool");
-    let text = |i: usize, d: &str| a.get(i).map_or_else(|| d.to_string(), |p| std::fs::read_to_string(p).expect("text"));
+    let text = |i: usize, d: &str| a.get(i).filter(|p| *p != "-").map_or_else(|| d.to_string(), |p| std::fs::read_to_string(p).expect("text"));
     let calib = text(2, include_str!("../../../README.md"));
     let eval = text(3, EVAL_PROSE);
     let enc = |s: &str, n: usize| tok.encode(s, true).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
     let (cids, eids) = (enc(&calib, 512), enc(&eval, 128));
     pool.set_keep_fraction(1.0);
+    if let Some(groups) = neuron {
+        neuron_suite(g, &pool, tok, &cids, &eids, &groups, &dev);
+        return;
+    }
     let t0 = Instant::now();
     router::begin_calibration();
     let mut c = g.new_cache();
@@ -90,4 +105,97 @@ fn main() {
             println!("keep {keep:.2} {:11}: ppl {:.3} probes {p} eval time {dt:.1}s", match (learned, filled) { (true, _) => "learned", (_, true) => "energy+fill", _ => "energy" }, n.exp());
         }
     }
+}
+
+/// Per-token NLLs: token-by-token from 0 (`prefill` 0), or after one batched
+/// forward over the first `prefill` tokens (their losses are not returned).
+fn nlls<M: CausalLm>(m: &M, ids: &[u32], prefill: usize, dev: &burn::tensor::Device) -> Vec<f64> {
+    let mut c = m.new_cache();
+    let p = prefill.max(1);
+    let mut out = Vec::new();
+    let mut logits = m.forward(&ids[..p], 0, &mut c, dev).into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+    for (i, &t) in ids.iter().enumerate().skip(p) {
+        let mx = logits.iter().copied().fold(f32::MIN, f32::max);
+        let lse = mx + logits.iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
+        out.push(f64::from(lse - logits[t as usize]));
+        logits = m.forward(&[t], i, &mut c, dev).into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+    }
+    out
+}
+
+fn neuron_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok: &tokenizers::Tokenizer, cids: &[u32], eids: &[u32], groups: &str, dev: &burn::tensor::Device) {
+    use mummu::nn::neuron_sparse::{self as ns, Mode};
+    let on = |k: &str| groups.is_empty() || groups.split(',').any(|g| g == k);
+    let t0 = Instant::now();
+    ns::begin_calibration(pool);
+    let mut c = g.new_cache();
+    for ch in cids.chunks(128).enumerate() {
+        let _ = g.forward(ch.1, ch.0 * 128, &mut c, dev);
+    }
+    ns::end_calibration(pool);
+    eprintln!("calibrated thresholds on {} tokens ({:.0}s)", cids.len(), t0.elapsed().as_secs_f64());
+    let mut modes: Vec<Option<Mode>> = vec![None];
+    for k in [0.75f32, 0.5, 0.25] {
+        if on("oc") { modes.push(Some(Mode::OracleClusters(k))); }
+    }
+    for k in [0.75f32, 0.5, 0.25] {
+        if on("on") { modes.push(Some(Mode::OracleNeurons(k))); }
+    }
+    use ns::Signal;
+    let thr = [
+        ("gate", Signal::Gate, false, 0.0),
+        ("gate-edges", Signal::Gate, true, 0.0),
+        ("up", Signal::Up, false, 0.0),
+        ("prod", Signal::Product, false, 0.0),
+        ("up-hot", Signal::Up, false, 0.1),
+        ("prod-hot", Signal::Product, false, 0.1),
+        ("input", Signal::Input, false, 0.0),
+        ("wina", Signal::Wina, false, 0.0),
+    ];
+    for (grp, signal, dense_edges, always_on) in thr {
+        for sparsity in [0.25f32, 0.4, 0.5, 0.6] {
+            if on(grp) { modes.push(Some(Mode::Threshold { signal, sparsity, dense_edges, always_on })); }
+        }
+    }
+    for k in [0.75f32, 0.5, 0.25] {
+        if on("prompt") { modes.push(Some(Mode::PerPrompt(k))); }
+    }
+    // Estimate: one 8-token decode per mode, scaled to the workload
+    // (2 ppl passes + ~20 probes × ~24 tokens).
+    let mut est = 0f64;
+    for m in &modes {
+        ns::set(pool, *m);
+        let t = Instant::now();
+        let _ = nlls(g, &eids[..9], 1, dev);
+        est += t.elapsed().as_secs_f64() / 8.0 * (2.0 * eids.len() as f64 + 20.0 * 24.0);
+    }
+    eprintln!("estimated eval time: {:.0} min ({} modes)", est / 60.0, modes.len());
+    let score = |o: mummu::auto::Output| match o {
+        mummu::auto::Output::Task { correct } => format!("{}/{}", correct.iter().filter(|c| **c).count(), correct.len()),
+        _ => "?".into(),
+    };
+    let ppl = |v: &[f64]| (v.iter().sum::<f64>() / v.len() as f64).exp();
+    for m in modes {
+        ns::set(pool, m);
+        let t = Instant::now();
+        let _ = ns::take_flops();
+        // Per-prompt sets need a prompt: only the prefilled pass applies.
+        let full = (!matches!(m, Some(Mode::PerPrompt(_)))).then(|| nlls(g, eids, 0, dev));
+        let (sk, of) = ns::take_flops();
+        let tail = nlls(g, eids, 32, dev);
+        let (sk2, of2) = ns::take_flops();
+        let p = score(mummu::eval::run_probes(g, tok, dev).expect("probes"));
+        let _ = ns::take_flops();
+        let (sk, of) = if full.is_some() { (sk, of) } else { (sk2, of2) };
+        let skip = if of == 0 { 0.0 } else { sk as f64 / of as f64 };
+        println!(
+            "{:44} ppl {:>9} tail-ppl {:9.3} probes {p:5} ffn-flops-skipped {:5.1}% ({:.0}s)",
+            format!("{m:?}").replace("Some(", "").replace("Threshold { signal: ", "").replace("dense_edges: ", "edges ").replace("always_on: ", "on "),
+            full.map_or_else(|| "-".into(), |f| format!("{:.3}", ppl(&f))),
+            ppl(&tail),
+            skip * 100.0,
+            t.elapsed().as_secs_f64()
+        );
+    }
+    ns::set(pool, None);
 }

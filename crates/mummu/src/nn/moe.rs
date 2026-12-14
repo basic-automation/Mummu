@@ -597,6 +597,13 @@ pub trait ExpertExec: Send + Sync {
     /// Sequence form: the output channels (indices into the layer's output)
     /// this expert writes, in the order [`Self::run_seq`] emits them. Empty
     /// for a row expert of a pool that never runs sequences.
+    /// The neuron indices (of the layer's whole intermediate dim) this unit
+    /// is a view of, when it is one ([`super::neuron_sparse`]'s cluster
+    /// oracle reads them). `None` for separately stored experts.
+    fn neurons(&self) -> Option<&[usize]> {
+        None
+    }
+
     fn out_channels(&self) -> &[usize] {
         &[]
     }
@@ -1376,6 +1383,9 @@ impl ExpertPool {
         // the host. This is the path a dense model takes, and it removes the
         // per-layer round trip that dominated the 27B's decode.
         super::router::observe(self, layer, &execs, &xt);
+        if let Some(y) = super::neuron_sparse::run(self, layer, &execs, &xt) {
+            return Some(y);
+        }
         let keep = self.keep_fraction();
         if skip.is_none() && keep >= 1.0 {
             // Keep-all over a converted dense FFN: the whole layer, fused.

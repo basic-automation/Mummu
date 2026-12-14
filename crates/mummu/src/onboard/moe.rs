@@ -39,6 +39,8 @@ pub struct ClusterView {
     whole: ExpertWeights,
     /// Neuron indices (ascending), on the weights' device.
     idx: Tensor<1, Int>,
+    /// The same indices, on the host.
+    neurons: Vec<usize>,
     tier: crate::tier::Tier,
     /// The view's float `(gate, up, down)` slices, materialised on first
     /// lossy use: a quantized layer is dequantized once, not on every
@@ -55,7 +57,7 @@ impl ClusterView {
             DType::QFloat(_) => crate::pack::Precision::Q4,
             _ => crate::pack::Precision::F32,
         };
-        Self { whole: whole.clone(), idx, tier: crate::tier::Tier { device: 0, precision }, slices: std::sync::OnceLock::new() }
+        Self { whole: whole.clone(), idx, neurons: neurons.to_vec(), tier: crate::tier::Tier { device: 0, precision }, slices: std::sync::OnceLock::new() }
     }
 
     /// A projection's weight, float (a quantized one is read through its
@@ -126,6 +128,10 @@ impl ExpertExec for ClusterView {
         let up = x.clone().matmul(self.slices().1.clone());
         let act = self.gate_act(x).mul(up);
         act.matmul(self.slices().2.clone())
+    }
+
+    fn neurons(&self) -> Option<&[usize]> {
+        Some(&self.neurons)
     }
 
     fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {

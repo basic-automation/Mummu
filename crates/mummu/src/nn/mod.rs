@@ -16,6 +16,7 @@ pub mod lstm;
 pub mod bidelta;
 pub mod tap;
 pub mod router;
+pub mod neuron_sparse;
 mod linear;
 mod mlp;
 mod moe;
