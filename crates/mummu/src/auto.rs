@@ -307,8 +307,11 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
 /// v9: `weights-precision` plus `ffn-router-sample` and keep-all as a timed
-/// candidate, in one bump.
-pub const KNOBS_KEY: &str = "knobs-v9";
+/// candidate, in one bump. v10: `moe-miss-split` / placement target the
+/// GPU for a host-run row pool and the host for a sequence pool
+/// (`gpu-placement` only for row pools) — picks timed before were timed
+/// on other devices.
+pub const KNOBS_KEY: &str = "knobs-v10";
 
 fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
