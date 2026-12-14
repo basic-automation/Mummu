@@ -179,3 +179,99 @@ impl LstmStudent {
         }
     }
 }
+
+/// A sequence student trained on padded batches: `x` `[B, T, in]` with
+/// true lengths → `[B, T, out]` (rows past a length are ignored).
+pub trait SeqStudent: AutodiffModule + Clone {
+    fn run_batch(&self, x: Tensor<3>, lens: &[usize]) -> Tensor<3>;
+}
+
+/// A tensor of the (inference) model as a constant on another device,
+/// typically the autodiff one: the **trainable twin** of a frozen graph
+/// region is its weights lifted like this, so a student's loss can run
+/// through downstream layers (gradients flow through, the weights never
+/// move) without touching the inference kernels.
+#[must_use]
+pub fn frozen<const D: usize>(t: Tensor<D>, dev: &Device) -> Tensor<D> {
+    let shape: [usize; D] = t.dims();
+    let v = t.into_data().convert::<f32>().try_into_vec::<f32>().expect("readback");
+    Tensor::<1>::from_data(TensorData::new(v, [shape.iter().product::<usize>()]), (dev, crate::backend::float_dtype(dev))).reshape(shape)
+}
+
+/// Settings for [`train_seq`].
+#[derive(Clone, Debug)]
+pub struct SeqConfig {
+    pub steps: usize,
+    /// Peak learning rate (linear warm-up over `warmup` steps, then cosine
+    /// decay to `lr / 20`).
+    pub lr: f64,
+    pub warmup: usize,
+    /// Global gradient-norm clip.
+    pub clip: f32,
+    /// Call `eval` every this many steps (0: never).
+    pub eval_every: usize,
+}
+
+/// Train a [`SeqStudent`] end to end: each step takes `batch(step)` and
+/// minimises `loss(&student, step)`, which runs the student (on the
+/// autodiff device) through whatever frozen twin the caller built
+/// ([`frozen`]) and returns a scalar. `eval(&student, step)` reports
+/// held-out progress. Adam with warm-up, cosine decay and norm clipping.
+pub fn train_seq<S: SeqStudent>(
+    mut student: S,
+    cfg: &SeqConfig,
+    mut loss: impl FnMut(&S, usize) -> Tensor<1>,
+    mut eval: impl FnMut(&S, usize),
+) -> S {
+    let mut opt = AdamConfig::new()
+        .with_grad_clipping(Some(burn::optim::grad_clipping::GradientClippingConfig::Norm(cfg.clip)))
+        .init();
+    for step in 1..=cfg.steps {
+        #[allow(clippy::cast_precision_loss)]
+        let lr = if step <= cfg.warmup {
+            cfg.lr * step as f64 / cfg.warmup.max(1) as f64
+        } else {
+            let p = (step - cfg.warmup) as f64 / (cfg.steps - cfg.warmup).max(1) as f64;
+            cfg.lr / 20.0 + (cfg.lr - cfg.lr / 20.0) * 0.5 * (1.0 + (std::f64::consts::PI * p).cos())
+        };
+        let l = loss(&student, step);
+        let grads = GradientsParams::from_grads(l.backward(), &student);
+        student = opt.step(lr, student, grads);
+        if cfg.eval_every > 0 && (step % cfg.eval_every == 0 || step == cfg.steps) {
+            eval(&student, step);
+        }
+    }
+    student
+}
+
+/// A [`crate::nn::lookdelta::LookDelta`] with its config: the streaming
+/// (bounded-lookahead) LSTM student.
+#[derive(Debug, burn::module::Module)]
+pub struct LookStudent {
+    pub net: crate::nn::lookdelta::LookDelta,
+    #[module(skip)]
+    pub cfg: crate::nn::gdn::GatedDeltaNetConfig,
+}
+
+impl SeqStudent for LookStudent {
+    fn run_batch(&self, x: Tensor<3>, lens: &[usize]) -> Tensor<3> {
+        self.net.forward_batch(x, lens, &self.cfg)
+    }
+}
+
+impl LookStudent {
+    /// Initialised from `lstm` like [`LstmStudent::from_lstm`], reading at
+    /// most `lookahead` future rows.
+    #[must_use]
+    pub fn from_lstm(lstm: &crate::nn::lstm::BiLstm, lookahead: usize, dev: &Device) -> Self {
+        let (wih, b, _, h) = lstm.parts();
+        let input = wih.dims()[0];
+        let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("readback");
+        let wih = host(wih);
+        let b = host(b.unsqueeze::<2>());
+        Self {
+            net: crate::nn::lookdelta::LookDelta::from_lstm(&wih, &b, input, h, lookahead, dev),
+            cfg: crate::nn::bidelta::config(input, h),
+        }
+    }
+}

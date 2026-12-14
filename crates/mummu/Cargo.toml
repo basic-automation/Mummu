@@ -121,6 +121,10 @@ name = "lstm-distill"
 required-features = ["distill"]
 
 [[example]]
+name = "duration-distill"
+required-features = ["distill"]
+
+[[example]]
 name = "lstm-judge"
 
 [[example]]

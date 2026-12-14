@@ -16,6 +16,7 @@ pub mod qsa;
 pub mod gdn;
 pub mod lstm;
 pub mod bidelta;
+pub mod lookdelta;
 pub mod tap;
 pub mod router;
 mod linear;

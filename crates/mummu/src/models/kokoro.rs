@@ -1759,6 +1759,61 @@ impl Kokoro {
             .map(|(s, _)| s)
     }
 
+    /// PL-BERT → duration encoder: the duration LSTM's input `[n, 640]`
+    /// (`n` = padded token count), from padded ids and the predictor style
+    /// half `[1, 128]`.
+    fn duration_input(&self, ids_t: &Tensor<1, Int>, s_pred: &Tensor<2>) -> Tensor<2> {
+        let n = ids_t.dims()[0];
+        let d_en = self.bert_encoder.fwd2(self.bert.fwd(ids_t)); // [n, 512]
+        let s_rep = s_pred.clone().expand([n, STYLE_HALF]);
+        let mut x = Tensor::cat(vec![d_en, s_rep.clone()], 1);
+        let p = &self.predictor;
+        for (lstm, norm) in p.dur_lstms.iter().zip(&p.dur_norms) {
+            let h = ada_layer_norm(norm, lstm.fwd(x), s_pred);
+            x = Tensor::cat(vec![h, s_rep.clone()], 1);
+        }
+        x
+    }
+
+    /// The duration head's teacher signals for distillation: the duration
+    /// LSTM's input `[n, 640]` (host, row-major) and the head's continuous
+    /// durations (`Σ σ(logits)`, speed 1; [`Self::synth`] rounds these), for
+    /// `ids` (unpadded) and a full `style` row.
+    ///
+    /// # Errors
+    /// Bad input or a readback failure.
+    pub fn duration_teacher(&self, ids: &[u32], style: &[f32]) -> Res<(Vec<f32>, Vec<f32>)> {
+        if style.len() != STYLE_DIM || ids.len() + 2 > MAX_TOKENS {
+            return Err(KokoroError::Input(format!("{} ids / {} style floats", ids.len(), style.len())));
+        }
+        self.run(|| {
+            let dev = &self.device;
+            let mut padded = vec![0i32];
+            for &i in ids {
+                padded.push(i32::try_from(i).map_err(|_| KokoroError::Input(format!("token {i}")))?);
+            }
+            padded.push(0);
+            let n = padded.len();
+            let ids_t = Tensor::<1, Int>::from_data(TensorData::new(padded, [n]), (dev, crate::backend::int_dtype(dev)));
+            let s_pred = Tensor::<2>::from_data(
+                TensorData::new(style[STYLE_HALF..STYLE_DIM].to_vec(), [1, STYLE_HALF]),
+                (dev, crate::backend::float_dtype(dev)),
+            );
+            let d = self.duration_input(&ids_t, &s_pred);
+            let p = &self.predictor;
+            let dur = activation::sigmoid(p.dur_proj.fwd2(p.lstm.fwd(d.clone()))).sum_dim(1);
+            Ok((readback(d)?, readback(dur)?))
+        })
+    }
+
+    /// The duration head after its LSTM ([`Self::lstms`]' `predictor.lstm`):
+    /// a linear `[2H] → [50]`; durations are `Σ σ(x·W + b)`. What an
+    /// end-to-end student of that LSTM trains through (frozen).
+    #[must_use]
+    pub fn duration_head(&self) -> &Linear {
+        self.predictor.dur_proj.inner()
+    }
+
     /// Everything before the vocoder: decoder features `[1, C, 2F]`, F0 on the
     /// host, durations, the decoder style, and the stage times.
     #[allow(clippy::too_many_lines)]
@@ -1797,15 +1852,8 @@ impl Kokoro {
         let t0 = std::time::Instant::now();
 
         // 1-2. PL-BERT → duration encoder → durations.
-        let d_en = self.bert_encoder.fwd2(self.bert.fwd(&ids_t)); // [n, 512]
-        let s_rep = s_pred.clone().expand([n, STYLE_HALF]);
-        let mut x = Tensor::cat(vec![d_en, s_rep.clone()], 1);
+        let d = self.duration_input(&ids_t, &s_pred); // [n, 640]
         let p = &self.predictor;
-        for (lstm, norm) in p.dur_lstms.iter().zip(&p.dur_norms) {
-            let h = ada_layer_norm(norm, lstm.fwd(x), &s_pred);
-            x = Tensor::cat(vec![h, s_rep.clone()], 1);
-        }
-        let d = x; // [n, 640]
         let logits = p.dur_proj.fwd2(p.lstm.fwd(d.clone())); // [n, 50]
         let dur = activation::sigmoid(logits).sum_dim(1).div_scalar(speed);
         let durations = crate::nn::expand::counts_from(&readback(dur)?, 1);
