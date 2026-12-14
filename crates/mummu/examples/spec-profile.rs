@@ -5,7 +5,7 @@
 //! `cargo run --release -p mummu --example spec-profile -- <gguf> [qwen2|qwen4|graph]`
 //! (`graph`: any GGUF on the onboarded graph path, MTP drafting through
 //! its MTP graph when it has one, plus end-to-end speculative vs plain.)
-//! (`MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
+//! (a 4th arg `gpu` runs on the raced GPU runtime; `MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
 
 use std::time::Instant;
 
@@ -135,7 +135,8 @@ fn main() {
     if std::env::var_os("MUMMU_PROFILE").is_some() {
         mummu::prof::set_enabled(true);
     }
-    let device = mummu::backend::cpu_device();
+    // 5th arg: `gpu` runs on the raced GPU runtime, else the host.
+    let device = if args.get(4).map(String::as_str) == Some("gpu") { mummu::backend::gpu_device() } else { mummu::backend::cpu_device() };
     match kind {
         "qwen4" => {
             let m = mummu::models::qwen4exp::load_from_gguf(&path, &device).expect("load");

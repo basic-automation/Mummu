@@ -1,0 +1,6 @@
+[env]
+# cudarc (under cubecl-cuda, also as its build-dependency) otherwise asks the
+# build machine's `nvcc` for the CUDA API level and panics on toolkits newer
+# than it knows (13.5 here). The driver + NVRTC are loaded at runtime, so a
+# pinned level is also what lets one binary run on any driver from 12.8 up.
+CUDARC_CUDA_VERSION = "12080"

@@ -16,7 +16,7 @@ repository.workspace = true
 # mummu-serve's WSL2 container can opt out: mesa's dzn (Vulkan-on-D3D12)
 # driver panics burn-fusion's stream executor and its SPIR-V→DXIL path is
 # unproven, while plain WGSL-compiled Wgpu works.
-default = ["fusion", "vulkan-spirv"]
+default = ["fusion", "vulkan-spirv", "cuda"]
 # Compile streams of tensor ops into fewer GPU kernels (burn's `fusion`;
 # `Wgpu` transparently becomes `Fusion<Wgpu>`).
 fusion = [
@@ -35,13 +35,16 @@ vulkan-spirv = ["burn/vulkan"]
 # concretely mummu-serve's WSL2 container (Docker Desktop injects libcuda;
 # mesa's dzn Vulkan-on-D3D12 driver computes WRONG results there, 2026-08-21).
 # Consumers opting in take on kernel compilation via NVRTC at runtime.
-cuda = ["burn/cuda"]
+cuda = ["burn/cuda", "dep:cudarc"]
 # Render a checkpoint's OWN imported `chat_template` Jinja (crate::template),
 # for models whose family has no hardcoded `chat` renderer. Off by default:
 # the from-scratch renderers cover the zoo byte-for-byte and a default build
 # should not carry a Jinja engine to wrap a prompt. Turning it on pulls
 # hf-chat-template (minijinja) — the same crate, same version, that the
 # template BYTE gate already trusts as the transformers-equivalent reference.
+# AMD's vendor runtime (HIP), raced against wgpu like CUDA
+# (`backend::gpu_race`). Off by default: building it needs a ROCm install.
+rocm = ["burn/rocm"]
 jinja-template = ["dep:hf-chat-template"]
 # Render `prof`'s folded stacks to flame-graph SVGs (pulls inferno, the pure
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
@@ -71,6 +74,11 @@ mummu-mix = { workspace = true }
 mummu-schedule = { workspace = true }
 hf-chat-template = { workspace = true, optional = true }
 wgpu = { workspace = true }
+# Pins the CUDA API level cubecl-cuda binds (driver + NVRTC, loaded at
+# runtime): without a pinned level cudarc asks the build machine's `nvcc`,
+# which fails on toolkits newer than it knows and ties a binary to the
+# toolkit it was built on. 12.8 runs on every driver from 12.8 up.
+cudarc = { version = "0.19", optional = true, default-features = false, features = ["cuda-12080", "driver", "nvrtc", "runtime", "fallback-dynamic-loading", "std"] }
 pollster = { workspace = true }
 half = { workspace = true }
 tokenizers = { workspace = true }

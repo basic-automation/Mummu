@@ -18,9 +18,151 @@ use once_cell::sync::OnceCell;
 /// burn 0.22 selects backends at runtime through [`burn::tensor::Device`];
 /// with the workspace `fusion` feature, fusion applies to supporting devices
 /// automatically.
+///
+/// When the build carries more than one GPU runtime (wgpu, plus CUDA / ROCm
+/// where compiled) and more than one of them reaches the discrete card, the
+/// one returned is the faster on a decode-shaped probe ([`gpu_race`]): raced
+/// once per machine and driver, persisted, and read back by later
+/// processes. A runtime whose driver library is absent (no libcuda) simply
+/// is not a candidate.
 #[must_use]
 pub fn gpu_device() -> burn::tensor::Device {
+    gpu_race().winner.clone()
+}
+
+/// The wgpu (Vulkan / DX12 / Metal) device — every GPU vendor and platform.
+#[must_use]
+pub fn wgpu_device() -> burn::tensor::Device {
     burn::tensor::Device::wgpu(burn::tensor::DeviceKind::default())
+}
+
+/// One GPU runtime that can reach the card.
+#[derive(Debug, Clone)]
+pub struct GpuCandidate {
+    /// Stable name (`"wgpu"`, `"cuda"`, `"rocm"`), the persisted key.
+    pub name: &'static str,
+    /// Its device.
+    pub device: burn::tensor::Device,
+}
+
+/// The GPU runtimes compiled in, in preference order for a tie (vendor
+/// runtimes first, then the portable one). Whether each actually works on
+/// this machine is [`gpu_race`]'s question.
+#[must_use]
+pub fn gpu_candidates() -> Vec<GpuCandidate> {
+    let mut v = Vec::new();
+    #[cfg(feature = "cuda")]
+    v.push(GpuCandidate { name: "cuda", device: cuda_device() });
+    #[cfg(feature = "rocm")]
+    v.push(GpuCandidate { name: "rocm", device: rocm_device() });
+    if inventory().has_gpu() {
+        v.push(GpuCandidate { name: "wgpu", device: wgpu_device() });
+    }
+    v
+}
+
+/// The outcome of the runtime race.
+#[derive(Debug, Clone)]
+pub struct GpuRace {
+    /// The device [`gpu_device`] hands out.
+    pub winner: burn::tensor::Device,
+    /// Its name ([`GpuCandidate::name`]).
+    pub name: &'static str,
+    /// Milliseconds per probe for each runtime that ran (empty when the
+    /// decision came from the persisted cache or there was one candidate).
+    pub times: Vec<(&'static str, f64)>,
+}
+
+/// The decode-shaped probe: a chain of layers of `[1, d]` activations
+/// through `[d, d]` weights with the small elementwise ops between them —
+/// what one token of a transformer asks of a runtime (launch overhead and
+/// weight bandwidth both), read back once at the end. `None` when the
+/// runtime cannot run it (missing driver library, failed compile).
+fn race_probe(device: &burn::tensor::Device) -> Option<f64> {
+    use burn::tensor::{Distribution, Tensor};
+    let device = device.clone();
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        // Eight distinct 3072² weights (~80 MB packed): past any card's L2,
+        // so the probe pays weight bandwidth as a model does.
+        let d = 3072;
+        let layers = 24;
+        let ctx = 256;
+        let dtype = float_dtype(&device);
+        // Block-quantized, as a quantized checkpoint's linears sit on a GPU
+        // (import::load_policy), and projected through the same op.
+        let ws: Vec<Tensor<2>> = (0..8)
+            .map(|_| {
+                let w = Tensor::<2>::random([d, d], Distribution::Uniform(-0.02, 0.02), (&device, dtype));
+                crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, w)
+            })
+            .collect();
+        let x0 = Tensor::<2>::random([1, d], Distribution::Uniform(-1.0, 1.0), (&device, dtype));
+        // An attention read: one query row against a cached context.
+        let kv = Tensor::<2>::random([ctx, d], Distribution::Uniform(-1.0, 1.0), (&device, dtype));
+        let step = || {
+            let mut x = x0.clone();
+            for l in 0..layers {
+                let n = x.clone().powf_scalar(2.0).mean_dim(1).add_scalar(1e-6).sqrt();
+                let h = crate::nn::project_for_race(x.clone() / n, ws[l % 8].clone());
+                let a = burn::tensor::activation::softmax(h.clone().matmul(kv.clone().transpose()).mul_scalar(0.02), 1).matmul(kv.clone());
+                x = x + burn::tensor::activation::silu(h.clone()) * h + a.mul_scalar(0.01);
+            }
+            let _ = x.into_data();
+        };
+        step();
+        step();
+        let mut best = f64::INFINITY;
+        for _ in 0..9 {
+            let t = std::time::Instant::now();
+            step();
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        best
+    }));
+    run.ok().filter(|t| t.is_finite())
+}
+
+/// The persisted race winner without racing (`None` when never raced).
+fn gpu_race_cached() -> Option<burn::tensor::Device> {
+    let cands = gpu_candidates();
+    let names: Vec<&str> = cands.iter().map(|c| c.name).collect();
+    let adapter = inventory().gpus.first().map(|g| format!("{}-{:?}", g.name, g.backend)).unwrap_or_default();
+    let key = race_key(&names, &adapter);
+    let name = crate::persist::read(&key)?;
+    cands.into_iter().find(|c| c.name == name.trim()).map(|c| c.device)
+}
+
+fn race_key(names: &[&str], adapter: &str) -> String {
+    format!("gpu-race-v3-{}-{}", names.join("+"), adapter)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .collect()
+}
+
+/// Race the compiled GPU runtimes once (per machine + adapter + driver,
+/// persisted) and keep the fastest.
+pub fn gpu_race() -> &'static GpuRace {
+    static RACE: OnceCell<GpuRace> = OnceCell::new();
+    RACE.get_or_init(|| {
+        let cands = gpu_candidates();
+        let fallback = || GpuRace { winner: wgpu_device(), name: "wgpu", times: Vec::new() };
+        if cands.len() <= 1 {
+            return cands.into_iter().next().map_or_else(fallback, |c| GpuRace { winner: c.device, name: c.name, times: Vec::new() });
+        }
+        let names: Vec<&str> = cands.iter().map(|c| c.name).collect();
+        let adapter = inventory().gpus.first().map(|g| format!("{}-{:?}", g.name, g.backend)).unwrap_or_default();
+        let key = race_key(&names, &adapter);
+        if let Some(name) = crate::persist::read(&key)
+            && let Some(c) = cands.iter().find(|c| c.name == name.trim())
+        {
+            return GpuRace { winner: c.device.clone(), name: c.name, times: Vec::new() };
+        }
+        let times: Vec<(&'static str, f64)> = cands.iter().filter_map(|c| race_probe(&c.device).map(|t| (c.name, t))).collect();
+        let Some(&(name, _)) = times.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return fallback() };
+        crate::persist::write(&key, name);
+        let winner = cands.iter().find(|c| c.name == name).map_or_else(wgpu_device, |c| c.device.clone());
+        GpuRace { winner, name, times }
+    })
 }
 
 /// Raise every cubecl device-server thread ("DSD-*") above the compute
@@ -144,7 +286,7 @@ pub fn move_to<const D: usize>(
 /// debug form is the handle available.
 fn is_accelerator(device: &burn::tensor::Device) -> bool {
     let name = format!("{device:?}");
-    name.contains("Wgpu") || name.contains("Cuda")
+    name.contains("Wgpu") || name.contains("Cuda") || name.contains("Rocm") || name.contains("Hip")
 }
 
 /// The integrated GPU, when one exists.
@@ -302,6 +444,14 @@ pub fn cuda_device() -> burn::tensor::Device {
     burn::tensor::Device::cuda(0)
 }
 
+/// The ROCm/HIP device (feature `rocm`): AMD's vendor runtime, raced
+/// against wgpu exactly as CUDA is on NVIDIA.
+#[cfg(feature = "rocm")]
+#[must_use]
+pub fn rocm_device() -> burn::tensor::Device {
+    burn::tensor::Device::rocm(0)
+}
+
 /// The float dtype mummu creates tensors with **on `device`**.
 ///
 /// burn 0.22 moved the element type off the backend type and onto the device
@@ -352,7 +502,9 @@ pub fn int_dtype(device: &burn::tensor::Device) -> burn::tensor::DType {
 /// Only on an internal invariant that cannot fail: the device handed back
 /// is asserted to be f16, and both branches above return early otherwise.
 pub fn gpu_device_f16() -> Result<burn::tensor::Device, burn::tensor::DeviceError> {
-    let mut device = gpu_device();
+    // Not `gpu_device()`: an unraced process would lock the winner at f32
+    // while racing. The persisted winner when there is one, else wgpu.
+    let mut device = gpu_race_cached().unwrap_or_else(wgpu_device);
     match device.configure((burn::tensor::FloatDType::F16, burn::tensor::IntDType::I32)) {
         Ok(()) => {}
         // Idempotent on purpose: several f16 gates share one process, and the
@@ -923,7 +1075,11 @@ pub fn use_gpu() -> bool {
 #[must_use]
 pub fn device_label() -> &'static str {
     if use_gpu() {
-        "GPU (wgpu)"
+        match gpu_race().name {
+            "cuda" => "GPU (cuda)",
+            "rocm" => "GPU (rocm)",
+            _ => "GPU (wgpu)",
+        }
     } else {
         "CPU (flex)"
     }
