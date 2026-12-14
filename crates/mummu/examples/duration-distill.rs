@@ -187,15 +187,15 @@ fn train(a: &[String]) {
         activation::sigmoid(l).sum_dim(1).reshape([b, t])
     };
     let mut rng = Rng(0x7EA_C4E5);
-    // Up to `bs` sentences, fewer when long: padded rows ≤ 24 · `bs`
-    // (each backward window holds a whole DeltaNet state).
+    // Up to `bs` sentences, fewer when long: padded rows × (lookahead + 1)
+    // ≤ 312 · `bs` (each backward window holds a whole DeltaNet state).
     let draw = |rng: &mut Rng| -> Vec<usize> {
         let mut v: Vec<usize> = Vec::new();
         let mut longest = 0;
         while v.len() < bs {
             let i = rng.below(train_n);
             let l = longest.max(data.index[i].1);
-            if !v.is_empty() && l * (v.len() + 1) > 24 * bs {
+            if !v.is_empty() && l * (v.len() + 1) * (la + 1) > 312 * bs {
                 break;
             }
             longest = l;
