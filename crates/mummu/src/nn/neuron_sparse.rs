@@ -780,6 +780,30 @@ mod tests {
     }
 
     #[test]
+    fn whitened_low_rank_fits_inputs() {
+        // Inputs live mostly in a few channels: the whitened factors must
+        // reconstruct x·w better on them than the plain SVD.
+        let dev = crate::backend::cpu_device();
+        let (h, n, r, rows) = (16usize, 24usize, 3usize, 256usize);
+        let wv: Vec<f32> = (0..h * n).map(|i| ((i * 7919 % 113) as f32 / 56.0) - 1.0).collect();
+        let xv: Vec<f32> = (0..rows * h).map(|i| { let c = i % h; let v = ((i * 104_729 % 97) as f32 / 48.0) - 1.0; if c < 4 { 10.0 * v } else { 0.1 * v } }).collect();
+        let t = |v: Vec<f32>, s: [usize; 2]| Tensor::<2>::from_data(TensorData::new(v, s), (&dev, crate::backend::float_dtype(&dev)));
+        let (w, x) = (t(wv, [h, n]), t(xv.clone(), [rows, h]));
+        let mut cov = vec![0f64; h * h];
+        for row in xv.chunks(h) {
+            for i in 0..h {
+                for j in 0..h {
+                    cov[i * h + j] += f64::from(row[i] * row[j]) / rows as f64;
+                }
+            }
+        }
+        let y = host(x.clone().matmul(w.clone()));
+        let err = |(v, b): (Tensor<2>, Tensor<2>)| host(x.clone().matmul(v).matmul(b)).iter().zip(&y).map(|(p, q)| (p - q).powi(2)).sum::<f32>();
+        let (plain, white) = (err(low_rank(&w, r)), err(low_rank_whitened(&w, &cov, r)));
+        assert!(white < plain, "whitened {white} plain {plain}");
+    }
+
+    #[test]
     fn orthonormal() {
         let (n, r) = (6, 3);
         let mut q: Vec<f32> = (0..n * r).map(|i| (i as f32).sin() + 0.1).collect();
