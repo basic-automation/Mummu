@@ -707,6 +707,87 @@ pub trait ExpertExec: Send + Sync {
     }
 }
 
+/// A staged copy ([`ExpertExec::copy_to`]) as the pool serves it: operands
+/// move to the copy's device and results back to the caller's, so a copy
+/// whose own run paths assume caller-resident operands (a layer view's
+/// conv or projection) still runs when the miss split or a placement tier
+/// puts it on another device. `move_to` is a no-op when the devices match.
+struct OnDevice {
+    inner: std::sync::Arc<dyn ExpertExec>,
+    device: Device,
+}
+
+impl ExpertExec for OnDevice {
+    fn tier(&self) -> crate::tier::Tier {
+        self.inner.tier()
+    }
+    fn resident_bytes(&self) -> u64 {
+        self.inner.resident_bytes()
+    }
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        self.inner.run(x, rows, hidden)
+    }
+    fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
+        self.inner.run_tensor_resident(crate::backend::move_to(x, &self.device))
+    }
+    fn disable_native(&self) {
+        self.inner.disable_native();
+    }
+    fn stageable(&self) -> bool {
+        self.inner.stageable()
+    }
+    fn stage_bytes(&self) -> u64 {
+        self.inner.stage_bytes()
+    }
+    fn stage(&self, device: &Device) {
+        self.inner.stage(device);
+    }
+    fn stages_in_place(&self) -> bool {
+        self.inner.stages_in_place()
+    }
+    fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        self.inner.copy_to(device)
+    }
+    fn evict(&self) {
+        self.inner.evict();
+    }
+    fn is_staged(&self) -> bool {
+        self.inner.is_staged()
+    }
+    fn on_host(&self) -> bool {
+        self.inner.on_host()
+    }
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let caller = x.device();
+        crate::backend::move_to(self.inner.run_tensor(crate::backend::move_to(x, &self.device)), &caller)
+    }
+    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        self.inner.gate_energy(x, rows, hidden)
+    }
+    fn set_probe_stride(&self, stride: usize) {
+        self.inner.set_probe_stride(stride);
+    }
+    fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
+        self.inner.view_ranges()
+    }
+    fn out_channels(&self) -> &[usize] {
+        self.inner.out_channels()
+    }
+    fn halo(&self) -> (usize, usize) {
+        self.inner.halo()
+    }
+    fn run_seq(&self, x: Tensor<3>, expert: usize, state: &mut SeqState) -> Tensor<3> {
+        let caller = x.device();
+        crate::backend::move_to(self.inner.run_seq(crate::backend::move_to(x, &self.device), expert, state), &caller)
+    }
+    fn seq_energy(&self, x: &Tensor<3>) -> f32 {
+        self.inner.seq_energy(&crate::backend::move_to(x.clone(), &self.device))
+    }
+    fn int8_groups(&self) -> u64 {
+        self.inner.int8_groups()
+    }
+}
+
 /// [`ExpertWeights`] on a concrete backend's device, exposed as an
 /// [`ExpertExec`]. Generic over `B`, so a pool can mix CPU, wgpu and CUDA
 /// experts — each at its own precision — behind one trait object.
@@ -1174,6 +1255,7 @@ impl ExpertPool {
             let cell = &self.staged[layer][expert];
             let held = cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
             if !held && let Some(copy) = home.copy_to(device) {
+                let copy: std::sync::Arc<dyn ExpertExec> = std::sync::Arc::new(OnDevice { inner: copy, device: device.clone() });
                 *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(copy);
             }
         }
@@ -2487,6 +2569,16 @@ impl ExpertPool {
     #[must_use]
     pub fn stageable(&self) -> bool {
         (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.home(l, e).stageable()))
+    }
+
+    /// Is this a sequence pool (units with output channels, run as views
+    /// by the layer's own grouped executor on its device)? Its staged
+    /// copies give that executor's bits only on the same kind of device,
+    /// and keep-all never serves them, so a tier on another device buys
+    /// nothing and costs exactness.
+    #[must_use]
+    pub fn sequence_form(&self) -> bool {
+        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| !self.home(l, e).out_channels().is_empty()))
     }
 
     /// Bytes one lookahead may stage.

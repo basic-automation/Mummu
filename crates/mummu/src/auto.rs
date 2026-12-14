@@ -948,8 +948,10 @@ pub fn pool_knobs(
         knobs.push(prefetch_knob(Arc::clone(pool)));
         // A model running on the host still has the machine's GPU: the
         // miss split and a placement tier may use it (judged by speed like
-        // every other setting).
-        let accel = accelerator(device);
+        // every other setting) — a row pool only: a sequence pool's units
+        // are views its grouped executor runs on the host, bit for bit,
+        // which a GPU copy is not.
+        let accel = accelerator(device).filter(|_| !pool.sequence_form());
         knobs.push(miss_split_knob(Arc::clone(pool), accel.clone().unwrap_or_else(|| device.clone())));
         // Placement: a host-side fast tier for units whose home is a bank,
         // the accelerator for host-resident ones.
