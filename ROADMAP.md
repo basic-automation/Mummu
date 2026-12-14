@@ -4825,6 +4825,61 @@ Voxtral — a different product); multi-node distribution (the North-Star machin
 config knob whose job the planner can do (`--arch`, topology TOML, per-request quant hints — each exists
 as an item above precisely so the answer can be automatic instead).
 
+## One architecture + optimisation pass *(2026-12-14, PR #112, branch `claude/kokoro-tts`)*
+
+Rules: every optimisation is generic, lives in Mummu and is chosen by `auto` (timing race + quality judge);
+no model-specific code, no new env vars or user flags; quality must be as good or better (not bit-identical);
+never skip checks. Measurements on the 7950X3D were mostly taken under load (avg 8–50) — treat as noisy.
+
+### Done
+- [x] Kokoro-82M ported; parity exact (WER/CER 0 %, NLL 0.110); phone RTF 0.6–0.8 on the 10a (was 3.27 untuned).
+- [x] Every model on the one shared graph runner + expert pool (all-MoE onboarding, `docs/onboarding.md`).
+- [x] Expert placement (GPU/RAM/disk tiers, hot placement, prefetch, miss split) moved into the shared pool, decided by auto; placement env vars removed.
+- [x] Native GGUF k-quant kernels (Q4_K/Q5_K/Q6_K/Q8_0, no re-quantising): 2–6× decode vs f32, lower memory.
+- [x] AVX2 multi-row k-quant kernel (2–10× per matvec vs previous) and ARM NEON kernel (sdot; Q4_K 2.07→0.71 ms on the 10a).
+- [x] Speculative decoding: auto controller, prompt-lookup drafting, lazy head, seeded draws that match plain decoding; qwen2.5 code 1.16–1.5×; prose ≈1.0× (auto keeps it off).
+- [x] `qwen35moe` (Qwen3.6-35B-A3B) onboarded; decode ≈ llama.cpp on CPU (8.0 vs 7.2–8.7 tok/s).
+- [x] Static cache for every block type; serving bugs fixed (seeded batch/spec mismatch, packed-weight cache key).
+- [x] `knobs-v10`; busy-machine guard (picks tuned under load are not cached).
+- [x] Research notes (2025–26 papers): sparse FFN, speculative decoding, DeltaNet, learned router, sparse layouts.
+
+### Tried and parked (not merged)
+- [x] Neuron-level FFN skipping, training-free (`claude/neuron-predictor`, `claude/neuron-layout`): best ≈20 % bytes saved at a quality cost; down projection can't skip (96–98 % of groups stay live).
+- [x] Learned router: no better than measuring activations.
+- [x] Fast voice (pruned vocoder): fails the hard-text speech check; ≈4 % on the 10a.
+- [x] LSTM→DeltaNet duration predictor in burn (`claude/burn-distill-duration`): round 1 passes the 86-item judge but fails auto's race (1.99); round 2 worse; 16× slower than the LSTM on CPU.
+- [x] K-blocked down-projection layout: not faster without a second copy.
+
+### Paused mid-work (2026-12-14) — resume here
+- [ ] **Threading** (`claude/perf-threads`): language models decode on rayon's untuned global pool (32 threads, unpinned) — likely most of the 2–2.5× gap to llama.cpp on qwen2.5/LFM2. Add auto's thread-count/pinning race to `tune_graph`; generic across CCDs, big.LITTLE, Apple P/E. Committed: `54729df` (fix for a real flaky-test race on the fused-GDN switch).
+- [ ] **Kernels** (`claude/perf-kernels`): AVX-512 k-quant kernel committed `f33cf48` (lib suite passes; run mummu-serve, parity_kokoro, keep_all gates, then merge). Next: fuse gate+up and q/k/v, Q8_0 AVX-512. Profile: matvecs ≈90 % of decode; in-model calls 2–4× slower than the bench (fork/join overhead). Notes: `perf-profile.md`.
+- [ ] **GPU** (`claude/perf-gpu`, uncommitted): CUDA builds (cudarc pinned to the 12.8 API), wgpu-vs-CUDA bench, llama.cpp-CUDA reference built. Next: auto race between wgpu/CUDA (ROCm/Metal compile-checked), native k-quant GPU kernels, GPU spec decoding, DeltaNet on GPU.
+- [ ] Fix auto's speculation pick on LFM2 code (auto 1.1× vs fixed k=3 1.5–1.8×).
+- [ ] 35B: verify of 3 drafted tokens costs 1.41–1.58 steps (target 1.3).
+
+### Still to do
+- [ ] ARM/Mac pass after the above merge: port AVX-512 structure to NEON (dotprod, i8mm), phone benchmark vs llama.cpp on the 10a (CPU + Vulkan GPU), macOS compile check incl. Metal.
+- [ ] Re-test DeltaNet and speculative decoding on the optimised CPU and GPU paths.
+- [ ] Revisit the faster partial-expert kernels now that bit-identity isn't required.
+- [ ] Faster first-time tuning (≈11 min per small model here, 23 min on the 10a).
+- [ ] Clean benchmark rerun on a quiet machine; phone qwen2.5 decode number.
+- [ ] Update the PR #112 description; Tang PR (`docs/perf.md`, ROADMAP Phase 17, Tang calls `mummu::init`).
+
+### Where the work is (all pushed to origin)
+| Branch | Contents | State |
+|---|---|---|
+| `claude/kokoro-tts` (PR #112) | Kokoro port, one shared architecture, placement in the pool, native k-quant + AVX2 + NEON kernels, spec decoding, qwen35moe, this checklist | open PR, all gates passed at `dd28a0f` |
+| `claude/perf-kernels` | AVX-512 k-quant kernel `f33cf48` | lib suite passes; other gates not run |
+| `claude/perf-threads` | flaky-test race fix `54729df` + WIP thread-pool work `71f7508` | WIP untested |
+| `claude/perf-gpu` | WIP: CUDA build fix, gpu-bench, ROCm feature `7101f7f` | WIP untested |
+| `claude/neuron-predictor` | two-stage neuron predictor experiments | parked |
+| `claude/neuron-layout` | neuron weight layout + `ffn-neuron-skip` knob (remove before any merge) | parked |
+| `claude/burn-distill-duration` | DeltaNet duration student, BiLstm replacement fix, distillation in burn | parked |
+| `claude/opt-distill` | generic distillation module, learned router, DeltaNet v1/v2 | parked |
+| `claude/kquant-neon` | NEON kernel (already merged into the PR) | merged |
+
+Scratch results (not in git): `~/Projects/mummu-scratch-keep/` (quiet-rerun-20261214, distill/, neuron/, neuron-layout/).
+
 ## Consumer integration contract
 
 Each app depends on Mummu (path/git dep) and keeps its own glue:
