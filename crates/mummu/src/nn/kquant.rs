@@ -666,6 +666,20 @@ mod simd {
     pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
         run(w, a, y, pick());
     }
+
+    /// Output rows `ids` only (one activation row), `y[k]` for `ids[k]`:
+    /// the same per-row kernel, so each value equals [`rows`]'s.
+    pub(super) fn rows_at(w: &KQuantWeight, a: &Acts, ids: &[u32], y: &mut [f32]) {
+        let f = pick();
+        let yp = y.as_mut_ptr() as usize;
+        ids.par_chunks(CHUNK).enumerate().for_each(|(c, ch)| {
+            for (k, &o) in ch.iter().enumerate() {
+                let at = c * CHUNK + k;
+                // SAFETY: each task writes only its own `ids` positions.
+                f(w, a, o as usize, 1, &mut |_, _, v| unsafe { *(yp as *mut f32).add(at) = v });
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -943,6 +957,34 @@ pub fn group_precision(group: &str) -> Option<crate::pack::Precision> {
 #[must_use]
 pub fn group_bytes(group: &str) -> u64 {
     registry().read().map_or(0, |r| r.values().filter(|s| s.group == group).map(|s| s.w.bytes() as u64).sum())
+}
+
+impl KQuantWeight {
+    /// One row `x[in]` through output rows `ids` only: `y[k] = (x·Wᵀ)[ids[k]]`,
+    /// bit-identical to the same rows of [`Self::matmul`] (a skipped row's
+    /// blocks are never read). The neuron-sparse FFN's gate (`nn::neuron_layout`).
+    #[must_use]
+    pub fn matmul_rows(&self, x: &[f32], ids: &[u32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.inp, "activation shape");
+        let acts = Acts::quantize(self.kind, x, 1, self.inp);
+        let mut y = vec![0f32; ids.len()];
+        simd::rows_at(self, &acts, ids, &mut y);
+        y
+    }
+}
+
+impl Site {
+    /// The site's file blocks.
+    #[must_use]
+    pub fn weight(&self) -> &KQuantWeight {
+        &self.w
+    }
+
+    /// Does the site run its native kernels now (not an f32/Q8 setting)?
+    #[must_use]
+    pub fn is_native(&self) -> bool {
+        self.mode.load(Ordering::Relaxed) == NATIVE
+    }
 }
 
 #[cfg(test)]

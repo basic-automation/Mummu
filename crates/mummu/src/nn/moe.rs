@@ -1629,6 +1629,9 @@ impl ExpertPool {
         // the host. This is the path a dense model takes, and it removes the
         // per-layer round trip that dominated the 27B's decode.
         super::router::observe(self, layer, &execs, &xt);
+        if let Some(y) = super::neuron_layout::run(self, layer, &xt) {
+            return Some(y);
+        }
         if let Some(y) = super::neuron_sparse::run(self, layer, &execs, &xt) {
             return Some(y);
         }

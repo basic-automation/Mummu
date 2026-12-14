@@ -950,6 +950,9 @@ pub fn pool_knobs(
         }
         None => {}
     }
+    if let Some(k) = crate::nn::neuron_layout::knob(pool, id) {
+        knobs.push(k);
+    }
     if pool.stageable() {
         knobs.push(prefetch_knob(Arc::clone(pool)));
         // A model running on the host still has the machine's GPU: the

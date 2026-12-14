@@ -14,6 +14,10 @@
 //! `prompt` (per-prompt sets); all by default. Reports ppl over every token
 //! (token-by-token), ppl over tokens 32.. after a 32-token batched prefill
 //! (the per-prompt modes' setting), probes and the FFN FLOP share skipped.
+//!
+//! `--fast` runs the real neuron-sparse kernels ([`mummu::nn::neuron_layout`])
+//! instead: dense vs each auto option, ppl / probes, then decode tok/s in
+//! interleaved rounds with the load average recorded (`--fast-time`: speed only).
 
 use std::path::Path;
 use std::time::Instant;
@@ -41,6 +45,8 @@ fn nll<M: CausalLm>(m: &M, ids: &[u32], dev: &burn::tensor::Device) -> f64 {
 fn main() {
     let all: Vec<String> = std::env::args().collect();
     let neuron = all.iter().find_map(|s| s.strip_prefix("--neuron").map(|r| r.trim_start_matches('=').to_string()));
+    let fast = all.iter().any(|s| s.starts_with("--fast"));
+    let time_only = all.iter().any(|s| s == "--fast-time");
     let a: Vec<String> = all.into_iter().filter(|s| !s.starts_with("--")).collect();
     // SAFETY: single-threaded, before other threads read the env.
     unsafe { std::env::set_var("MUMMU_AUTO", "off") };
@@ -59,6 +65,10 @@ fn main() {
     let enc = |s: &str, n: usize| tok.encode(s, true).expect("tok").get_ids().iter().copied().take(n).collect::<Vec<u32>>();
     let (cids, eids) = (enc(&calib, 512), enc(&eval, 128));
     pool.set_keep_fraction(1.0);
+    if fast {
+        fast_suite(g, &pool, tok, &cids, &eids, &dev, time_only);
+        return;
+    }
     if let Some(groups) = neuron {
         neuron_suite(g, &pool, tok, &cids, &eids, &groups, &dev);
         return;
@@ -198,4 +208,61 @@ fn neuron_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok
         );
     }
     ns::set(pool, None);
+}
+
+fn loadavg() -> f32 {
+    std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(f32::NAN)
+}
+
+fn fast_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok: &tokenizers::Tokenizer, cids: &[u32], eids: &[u32], dev: &burn::tensor::Device, time_only: bool) {
+    use mummu::nn::neuron_layout::{self as nl, OPTIONS};
+    let opts: Vec<Option<nl::Fast>> = std::iter::once(None).chain(OPTIONS.iter().copied().map(Some)).collect();
+    let score = |o: mummu::auto::Output| match o {
+        mummu::auto::Output::Task { correct } => format!("{}/{}", correct.iter().filter(|c| **c).count(), correct.len()),
+        _ => "?".into(),
+    };
+    let ppl = |v: &[f64]| (v.iter().sum::<f64>() / v.len() as f64).exp();
+    let calibrate = |o: Option<nl::Fast>| {
+        nl::set(pool, o, None);
+        let mut c = g.new_cache();
+        let _ = g.forward(&cids[..128.min(cids.len())], 0, &mut c, dev);
+    };
+    for &o in opts.iter().filter(|_| !time_only) {
+        calibrate(o);
+        let t = Instant::now();
+        let full = nlls(g, eids, 0, dev);
+        let p = score(mummu::eval::run_probes(g, tok, dev).expect("probes"));
+        println!("{:42} ppl {:8.3} probes {p:5} ({:.0}s, load {:.1})", format!("{o:?}"), ppl(&full), t.elapsed().as_secs_f64(), loadavg());
+    }
+    // Decode speed: 64 greedy steps after a 16-token prefill, options
+    // interleaved per round, median of the rounds.
+    let steps = 64;
+    let mut times: Vec<Vec<f64>> = vec![Vec::new(); opts.len()];
+    let mut loads = Vec::new();
+    for _round in 0..7 {
+        for (k, &o) in opts.iter().enumerate() {
+            calibrate(o);
+            let mut c = g.new_cache();
+            let logits = g.forward(&eids[..16], 0, &mut c, dev).into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+            let argmax = |l: &[f32]| l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32);
+            let mut t = argmax(&logits);
+            let start = Instant::now();
+            for i in 0..steps {
+                let l = g.forward(&[t], 16 + i, &mut c, dev).into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+                t = argmax(&l);
+            }
+            times[k].push(start.elapsed().as_secs_f64());
+            loads.push(loadavg());
+        }
+    }
+    for (k, o) in opts.iter().enumerate() {
+        let mut v = times[k].clone();
+        v.sort_by(f64::total_cmp);
+        let tps = steps as f64 / v[v.len() / 2];
+        let base = { let mut b = times[0].clone(); b.sort_by(f64::total_cmp); steps as f64 / b[b.len() / 2] };
+        println!("{:42} decode {tps:7.2} tok/s ({:+.1}% vs dense)", format!("{o:?}"), (tps / base - 1.0) * 100.0);
+    }
+    let (lo, hi) = loads.iter().fold((f32::MAX, f32::MIN), |(a, b), &l| (a.min(l), b.max(l)));
+    println!("load during timing: {lo:.1}..{hi:.1}");
+    nl::set(pool, None, None);
 }

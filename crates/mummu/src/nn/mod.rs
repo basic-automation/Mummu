@@ -19,6 +19,7 @@ pub mod bidelta;
 pub mod tap;
 pub mod router;
 pub mod neuron_sparse;
+pub mod neuron_layout;
 mod linear;
 mod mlp;
 pub(crate) mod moe;
