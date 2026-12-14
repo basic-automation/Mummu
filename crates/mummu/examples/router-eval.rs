@@ -230,9 +230,12 @@ fn fast_suite(g: &mummu::onboard::ir::Graph, pool: &mummu::nn::ExpertPool, tok: 
     for &o in opts.iter().filter(|_| !time_only) {
         calibrate(o);
         let t = Instant::now();
+        let _ = nl::take_quad_stats();
         let full = nlls(g, eids, 0, dev);
         let p = score(mummu::eval::run_probes(g, tok, dev).expect("probes"));
-        println!("{:42} ppl {:8.3} probes {p:5} ({:.0}s, load {:.1})", format!("{o:?}"), ppl(&full), t.elapsed().as_secs_f64(), loadavg());
+        let q = nl::take_quad_stats();
+        let share = |k: usize| if q[1] == 0 { 0.0 } else { q[k] as f64 / q[1] as f64 * 100.0 };
+        println!("{:42} ppl {:8.3} probes {p:5} quads kept {:.1}% (freq order {:.1}%) ({:.0}s, load {:.1})", format!("{o:?}"), ppl(&full), share(2), share(3), t.elapsed().as_secs_f64(), loadavg());
     }
     // Decode speed: 64 greedy steps after a 16-token prefill, options
     // interleaved per round, median of the rounds.

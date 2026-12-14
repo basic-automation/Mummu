@@ -249,6 +249,368 @@ unsafe fn band_avx2(band: &[u8], stride: usize, x: &[f32], kept: &[u32], acc: &m
 }
 
 // ---------------------------------------------------------------------------
+// ColQ4K: the file's own Q4_K blocks, transposed (lossless).
+// ---------------------------------------------------------------------------
+
+/// Output rows per band of a [`ColQ4K`]: one quad's run is `2 × QROWS`
+/// bytes (8 cache lines), so a skipped quad skips whole lines that a
+/// stream prefetcher would not pull in for its neighbours.
+pub const QROWS: usize = 256;
+/// Rows per kernel tile (one cache line of a quad's run).
+const TILE: usize = 32;
+/// Inputs per quad (the skip unit: one `maddubs`+`madd` lane group).
+const QUAD: usize = 4;
+/// Per (band, superblock): `d`, `dmin` (f16 per row), sub-scales and mins
+/// (u8, `[8][QROWS]`).
+const QHDR: usize = QROWS * 4 + 2 * 8 * QROWS;
+/// Per (band, superblock): 64 quads × `QROWS` rows × 2 bytes.
+const QQS: usize = (256 / QUAD) * QROWS * 2;
+const QCHUNK: usize = QHDR + QQS;
+
+/// A Q4_K weight (`[out, in]`, blocks along `in`) re-laid out so each quad
+/// of inputs is one contiguous run down a band's rows: skipping a quad whose
+/// four inputs are all zero skips its bytes. The values are the file's
+/// (same nibbles, same scales), so the product is the native integer one.
+/// `perm` (position → input, within each 32-input sub-block only, which
+/// keeps every input under its own scale) groups often-kept inputs.
+#[derive(Debug, Clone)]
+pub struct ColQ4K {
+    pub inp: usize,
+    pub out: usize,
+    perm: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
+/// Stored position (within 16 rows) → row: the AVX2 unpack's lane order.
+const fn row_of(p: usize) -> usize {
+    match p {
+        0..4 | 12..16 => p,
+        4..8 => p + 4,
+        _ => p - 4,
+    }
+}
+
+fn scale_min_k4(s: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (s[j] & 63, s[j + 4] & 63)
+    } else {
+        ((s[j + 4] & 0x0F) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+    }
+}
+
+/// Q8 activations per 256-input superblock, in position order.
+struct QActs {
+    q: Vec<i8>,
+    scale: Vec<f32>,
+    /// Per superblock, per sub-block: Σ q.
+    bsum: Vec<i32>,
+    /// Per superblock, per quad: any input nonzero.
+    kept: Vec<bool>,
+    /// The kept quads in stream order (the same for every band): chunk-
+    /// relative byte offsets of their lines, and per (superblock, sub-block)
+    /// the `[start, end)` range of entries (`seg`, 8 per superblock + 1).
+    lines: Vec<u32>,
+    seg: Vec<u32>,
+}
+
+impl ColQ4K {
+    /// `None` unless `w` is Q4_K with `out` a multiple of [`QROWS`].
+    /// `perm[p]` is the input stored at position `p` (identity if `None`);
+    /// it must keep each input in its 32-input sub-block.
+    #[must_use]
+    pub fn new(w: &KQuantWeight, perm: Option<Vec<u32>>) -> Option<Self> {
+        if w.kind != super::kquant::Kind::Q4K || !w.out.is_multiple_of(QROWS) {
+            return None;
+        }
+        let (inp, out) = (w.inp, w.out);
+        let perm = perm.unwrap_or_else(|| (0..inp as u32).collect());
+        if perm.len() != inp || perm.iter().enumerate().any(|(p, &i)| p / 32 != i as usize / 32) {
+            return None;
+        }
+        let nsb = inp / 256;
+        let src = w.raw();
+        let mut bytes = vec![0u8; (out / QROWS) * nsb * QCHUNK];
+        bytes.par_chunks_mut(nsb * QCHUNK).enumerate().for_each(|(band, dst)| {
+            for k in 0..nsb {
+                let c = &mut dst[k * QCHUNK..(k + 1) * QCHUNK];
+                for r in 0..QROWS {
+                    let o = band * QROWS + r;
+                    let b = &src[(o * nsb + k) * 144..(o * nsb + k + 1) * 144];
+                    c[2 * r..2 * r + 2].copy_from_slice(&b[0..2]);
+                    c[2 * QROWS + 2 * r..2 * QROWS + 2 * r + 2].copy_from_slice(&b[2..4]);
+                    for j in 0..8 {
+                        let (sc, m) = scale_min_k4(&b[4..16], j);
+                        c[4 * QROWS + j * QROWS + r] = sc;
+                        c[4 * QROWS + 8 * QROWS + j * QROWS + r] = m;
+                    }
+                }
+                // Nibble of input v (0..256) in row o's block.
+                let nib = |o: usize, v: usize| -> u8 {
+                    let qs = &src[(o * nsb + k) * 144 + 16..(o * nsb + k + 1) * 144];
+                    let (ch, l) = (v / 64, v % 64);
+                    if l < 32 { qs[ch * 32 + l] & 15 } else { qs[ch * 32 + l - 32] >> 4 }
+                };
+                for q in 0..256 / QUAD {
+                    let ins: [usize; 4] = std::array::from_fn(|n| perm[k * 256 + q * QUAD + n] as usize - k * 256);
+                    let base = QHDR + q * QROWS * 2;
+                    for p in 0..QROWS {
+                        let o = band * QROWS + (p / 16) * 16 + row_of(p % 16);
+                        c[base + 2 * p] = nib(o, ins[0]) | (nib(o, ins[1]) << 4);
+                        c[base + 2 * p + 1] = nib(o, ins[2]) | (nib(o, ins[3]) << 4);
+                    }
+                }
+            }
+        });
+        Some(Self { inp, out, perm, bytes })
+    }
+
+    /// Stored bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn acts(&self, x: &[f32]) -> QActs {
+        let nsb = self.inp / 256;
+        let mut a = QActs { q: vec![0; self.inp], scale: vec![0.0; nsb], bsum: vec![0; nsb * 8], kept: vec![false; self.inp / QUAD], lines: Vec::new(), seg: Vec::with_capacity(nsb * 8 + 1) };
+        for k in 0..nsb {
+            let xs: Vec<f32> = (0..256).map(|p| x[self.perm[k * 256 + p] as usize]).collect();
+            let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+            if amax == 0.0 {
+                continue;
+            }
+            let id = 127.0 / amax;
+            a.scale[k] = amax / 127.0;
+            for (p, v) in xs.iter().enumerate() {
+                let q = (v * id).round() as i8;
+                a.q[k * 256 + p] = q;
+                a.bsum[k * 8 + p / 32] += i32::from(q);
+                if *v != 0.0 {
+                    a.kept[(k * 256 + p) / QUAD] = true;
+                }
+            }
+        }
+        for k in 0..nsb {
+            for s in 0..8 {
+                a.seg.push(a.lines.len() as u32);
+                for q in s * 8..s * 8 + 8 {
+                    if a.kept[k * 64 + q] {
+                        a.lines.push((k * QCHUNK + QHDR + q * QROWS * 2) as u32);
+                    }
+                }
+            }
+        }
+        a.seg.push(a.lines.len() as u32);
+        a
+    }
+
+    /// `y[out] = W · x` for one row `x[in]`; quads whose inputs are all
+    /// zero are skipped (their bytes are never read).
+    #[must_use]
+    pub fn gemv(&self, x: &[f32]) -> Vec<f32> {
+        assert_eq!(x.len(), self.inp, "activation shape");
+        let a = self.acts(x);
+        let nsb = self.inp / 256;
+        let mut y = vec![0f32; self.out];
+        let kern = q4k_kernel();
+        let bands = self.out / QROWS;
+        let split = (2 * rayon::current_num_threads()).div_ceil(bands).clamp(1, nsb);
+        let per = nsb.div_ceil(split);
+        let parts: Vec<(usize, Vec<f32>)> = (0..bands * split)
+            .into_par_iter()
+            .map(|t| {
+                let (band, part) = (t / split, t % split);
+                let ks = (part * per).min(nsb)..((part + 1) * per).min(nsb);
+                let mut yb = vec![0f32; QROWS];
+                kern(&self.bytes[band * nsb * QCHUNK..(band + 1) * nsb * QCHUNK], ks, &a, &mut yb);
+                (band, yb)
+            })
+            .collect();
+        for (band, yb) in parts {
+            for (d, v) in y[band * QROWS..(band + 1) * QROWS].iter_mut().zip(&yb) {
+                *d += v;
+            }
+        }
+        y
+    }
+
+    /// The fraction of quads a row `x` keeps.
+    #[must_use]
+    pub fn kept_share(&self, x: &[f32]) -> f32 {
+        let a = self.acts(x);
+        a.kept.iter().filter(|k| **k).count() as f32 / a.kept.len() as f32
+    }
+}
+
+type Q4KKernel = fn(band: &[u8], ks: std::ops::Range<usize>, a: &QActs, y: &mut [f32]);
+
+/// The widest band kernel this CPU runs. aarch64: the NEON kernel goes here.
+fn q4k_kernel() -> Q4KKernel {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("f16c") {
+            if std::arch::is_x86_feature_detected!("avx512vnni") && std::arch::is_x86_feature_detected!("avx512vl") {
+                // SAFETY: the features were detected above.
+                return |b, n, a, y| unsafe { q4k_band_vnni(b, n, a, y) };
+            }
+            // SAFETY: the features were detected above.
+            return |b, n, a, y| unsafe { q4k_band_avx2(b, n, a, y) };
+        }
+    }
+    q4k_band_scalar
+}
+
+fn q4k_band_scalar(band: &[u8], ks: std::ops::Range<usize>, a: &QActs, y: &mut [f32]) {
+    for k in ks {
+        let c = &band[k * QCHUNK..(k + 1) * QCHUNK];
+        let (mut acc_s, mut acc_m) = ([0i32; QROWS], [0i32; QROWS]);
+        for s in 0..8 {
+            let mut dot = [0i32; QROWS];
+            let mut any = false;
+            for q in s * 8..(s + 1) * 8 {
+                if !a.kept[k * 64 + q] {
+                    continue;
+                }
+                any = true;
+                let aq = &a.q[k * 256 + q * QUAD..k * 256 + q * QUAD + QUAD];
+                let base = QHDR + q * QROWS * 2;
+                for p in 0..QROWS {
+                    let r = (p / 16) * 16 + row_of(p % 16);
+                    let (b0, b1) = (c[base + 2 * p], c[base + 2 * p + 1]);
+                    dot[r] += i32::from(b0 & 15) * i32::from(aq[0]) + i32::from(b0 >> 4) * i32::from(aq[1]) + i32::from(b1 & 15) * i32::from(aq[2]) + i32::from(b1 >> 4) * i32::from(aq[3]);
+                }
+            }
+            if !any {
+                continue;
+            }
+            for r in 0..QROWS {
+                acc_s[r] += dot[r] * i32::from(c[4 * QROWS + s * QROWS + r]);
+                acc_m[r] += i32::from(c[4 * QROWS + 8 * QROWS + s * QROWS + r]) * a.bsum[k * 8 + s];
+            }
+        }
+        let sa = a.scale[k];
+        for r in 0..QROWS {
+            y[r] += sa * (f16(&c[2 * r..]) * acc_s[r] as f32 - f16(&c[2 * QROWS + 2 * r..]) * acc_m[r] as f32);
+        }
+    }
+}
+
+/// Superblocks `ks` of one band: per superblock (its 37 KB stays cached),
+/// per [`TILE`] of 32 rows, the kept quads' lines in the call's stream
+/// order ([`QActs::lines`]), [`PF`] entries ahead prefetched, and the next
+/// superblock's header. The min term (independent of the codes) runs per
+/// tile after its quads. `VNNI`: `dpbusd` for `maddubs`+`madd`+`add`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn q4k_band_x86<const VNNI: bool>(band: &[u8], ks: std::ops::Range<usize>, a: &QActs, y: &mut [f32]) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(TILE == 32);
+    const PF: usize = 16;
+    // SAFETY (whole body): offsets stay inside the band's chunks (QCHUNK
+    // each), `a`'s per-superblock arrays and `y` (QROWS); prefetches are
+    // hints.
+    unsafe {
+        let mask = _mm256_set1_epi8(15);
+        let ones = _mm256_set1_epi16(1);
+        let base = band.as_ptr();
+        let kend = ks.end;
+        for k in ks {
+            let (k0, k1) = (a.seg[k * 8] as usize, a.seg[k * 8 + 8] as usize);
+            if k0 == k1 {
+                continue;
+            }
+            let c = base.add(k * QCHUNK);
+            if let Some(kn) = (k + 1..kend).find(|&kn| a.seg[kn * 8] != a.seg[kn * 8 + 8]) {
+                let h = base.add(kn * QCHUNK);
+                for l in (0..QHDR).step_by(64) {
+                    _mm_prefetch::<_MM_HINT_T1>(h.add(l).cast());
+                }
+            }
+            let aq = a.q.as_ptr().add(k * 256);
+            for t in 0..QROWS / TILE {
+                let to = t * 64;
+                // Tile 0 streams each kept run (8 lines) into L2 ahead of
+                // use; later tiles then read it from there.
+                if t == 0 {
+                    for i in k0..(k0 + PF).min(k1) {
+                        for l in 0..QROWS * 2 / 64 {
+                            _mm_prefetch::<_MM_HINT_T1>(base.add(a.lines[i] as usize + l * 64).cast());
+                        }
+                    }
+                }
+                let mut acc = [_mm256_setzero_si256(); 4];
+                for s in 0..8 {
+                    let (lo_i, hi_i) = (a.seg[k * 8 + s] as usize, a.seg[k * 8 + s + 1] as usize);
+                    if lo_i == hi_i {
+                        continue;
+                    }
+                    let mut d = [_mm256_setzero_si256(); 4];
+                    for i in lo_i..hi_i {
+                        if t == 0 && i + PF < k1 {
+                            for l in 0..QROWS * 2 / 64 {
+                                _mm_prefetch::<_MM_HINT_T1>(base.add(a.lines[i + PF] as usize + l * 64).cast());
+                            }
+                        }
+                        let off = a.lines[i] as usize;
+                        let q = (off - k * QCHUNK - QHDR) / (QROWS * 2);
+                        let a4 = _mm256_set1_epi32(std::ptr::read_unaligned(aq.add(q * QUAD).cast::<i32>()));
+                        let p = base.add(off + to);
+                        for g in 0..2 {
+                            let v = _mm256_loadu_si256(p.add(g * 32).cast());
+                            let lo = _mm256_and_si256(v, mask);
+                            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), mask);
+                            let (u0, u1) = (_mm256_unpacklo_epi8(lo, hi), _mm256_unpackhi_epi8(lo, hi));
+                            if VNNI {
+                                d[2 * g] = _mm256_dpbusd_epi32(d[2 * g], u0, a4);
+                                d[2 * g + 1] = _mm256_dpbusd_epi32(d[2 * g + 1], u1, a4);
+                            } else {
+                                d[2 * g] = _mm256_add_epi32(d[2 * g], _mm256_madd_epi16(_mm256_maddubs_epi16(u0, a4), ones));
+                                d[2 * g + 1] = _mm256_add_epi32(d[2 * g + 1], _mm256_madd_epi16(_mm256_maddubs_epi16(u1, a4), ones));
+                            }
+                        }
+                    }
+                    let sc = c.add(4 * QROWS + s * QROWS + t * TILE);
+                    for v in 0..4 {
+                        acc[v] = _mm256_add_epi32(acc[v], _mm256_mullo_epi32(d[v], _mm256_cvtepu8_epi32(_mm_loadl_epi64(sc.add(v * 8).cast()))));
+                    }
+                }
+                let sa = _mm256_set1_ps(a.scale[k]);
+                for v in 0..4 {
+                    let r = t * TILE + v * 8;
+                    let mut m = _mm256_setzero_si256();
+                    for s in 0..8 {
+                        let bs = a.bsum[k * 8 + s];
+                        if bs != 0 {
+                            let mn = _mm256_cvtepu8_epi32(_mm_loadl_epi64(c.add(4 * QROWS + 8 * QROWS + s * QROWS + r).cast()));
+                            m = _mm256_add_epi32(m, _mm256_mullo_epi32(mn, _mm256_set1_epi32(bs)));
+                        }
+                    }
+                    let dd = _mm256_cvtph_ps(_mm_loadu_si128(c.add(2 * r).cast()));
+                    let dm = _mm256_cvtph_ps(_mm_loadu_si128(c.add(2 * QROWS + 2 * r).cast()));
+                    let tt = _mm256_fmsub_ps(dd, _mm256_cvtepi32_ps(acc[v]), _mm256_mul_ps(dm, _mm256_cvtepi32_ps(m)));
+                    let yp = y.as_mut_ptr().add(r);
+                    _mm256_storeu_ps(yp, _mm256_fmadd_ps(sa, tt, _mm256_loadu_ps(yp)));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn q4k_band_avx2(band: &[u8], ks: std::ops::Range<usize>, a: &QActs, y: &mut [f32]) {
+    // SAFETY: AVX2/FMA/F16C detected by the caller.
+    unsafe { q4k_band_x86::<false>(band, ks, a, y) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avx512vnni,avx512vl")]
+unsafe fn q4k_band_vnni(band: &[u8], ks: std::ops::Range<usize>, a: &QActs, y: &mut [f32]) {
+    // SAFETY: AVX-512 VNNI/VL detected by the caller.
+    unsafe { q4k_band_x86::<true>(band, ks, a, y) }
+}
+
+// ---------------------------------------------------------------------------
 // The fast neuron-sparse FFN: per pool, per layer, self-calibrating.
 // ---------------------------------------------------------------------------
 
@@ -293,6 +655,11 @@ struct Layer {
     /// Frozen: threshold and always-on neurons (ascending).
     thresh: Option<f32>,
     hot: Vec<u32>,
+    /// Inputs of the skipped projection ordered by calibration mean |signal|
+    /// (descending) within each 32-input sub-block: position → input.
+    order: Vec<u32>,
+    /// Calibration Σ|x| per hidden channel (input side).
+    mean_in: Vec<f64>,
     gate_t: Option<Arc<ColMat>>,
     up_t: Option<Arc<ColMat>>,
     down_c: Option<Arc<ColMat>>,
@@ -399,7 +766,15 @@ pub fn run(pool: &ExpertPool, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>>
         let take = rows.min(CALIB_ROWS - ly.rows.min(CALIB_ROWS));
         let x = &x[..take * h];
         match st.fast {
-            Fast::Input { .. } => ly.samples.extend(x.iter().map(|v| v.abs())),
+            Fast::Input { .. } => {
+                ly.samples.extend(x.iter().map(|v| v.abs()));
+                if ly.mean_in.is_empty() {
+                    ly.mean_in = vec![0f64; h];
+                }
+                for (k, v) in x.iter().enumerate() {
+                    ly.mean_in[k % h] += f64::from(v.abs());
+                }
+            }
             Fast::UpHot { .. } => {
                 let u = uw.matmul(x, take);
                 let g = gw.matmul(x, take);
@@ -416,10 +791,15 @@ pub fn run(pool: &ExpertPool, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>>
         if ly.rows >= CALIB_ROWS {
             let samples = std::mem::take(&mut ly.samples);
             match st.fast {
-                Fast::Input { sparsity } => ly.thresh = Some(quantile(samples, sparsity)),
+                Fast::Input { sparsity } => {
+                    ly.thresh = Some(quantile(samples, sparsity));
+                    let m = std::mem::take(&mut ly.mean_in);
+                    ly.order = sub_block_order(&m);
+                }
                 Fast::UpHot { sparsity, hot } => {
                     ly.thresh = Some(quantile(samples, sparsity));
                     let m = std::mem::take(&mut ly.mean_act);
+                    ly.order = sub_block_order(&m);
                     let mut idx: Vec<u32> = (0..inter as u32).collect();
                     idx.sort_unstable_by(|&a, &b| m[b as usize].total_cmp(&m[a as usize]));
                     idx.truncate((hot * inter as f32).round() as usize);
@@ -440,10 +820,12 @@ pub fn run(pool: &ExpertPool, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>>
     let x = host(xt.clone());
     let y = match st.fast {
         Fast::Input { .. } => {
+            let order = ly.order.clone();
             let gt = Arc::clone(ly.gate_t.get_or_insert_with(|| col(gw)));
             let ut = Arc::clone(ly.up_t.get_or_insert_with(|| col(uw)));
             drop(ly);
             let kept: Vec<u32> = (0..h as u32).filter(|&i| x[i as usize].abs() >= t).collect();
+            count_quads(|i| x[i].abs() >= t, &order, h);
             let (g, u) = rayon::join(|| gt.gemv(&x, Some(&kept)), || ut.gemv(&x, Some(&kept)));
             let a: Vec<f32> = g.iter().zip(&u).map(|(g, u)| silu(*g) * u).collect();
             dw.matmul(&a, 1)
@@ -451,6 +833,7 @@ pub fn run(pool: &ExpertPool, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>>
         Fast::UpHot { .. } => {
             let dc = Arc::clone(ly.down_c.get_or_insert_with(|| col(dw)));
             let hot = ly.hot.clone();
+            let order = ly.order.clone();
             drop(ly);
             let u = uw.matmul(&x, 1);
             // Kept: over threshold, or always-on (merge of two ascending lists).
@@ -465,6 +848,11 @@ pub fn run(pool: &ExpertPool, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>>
                 if is_hot || v.abs() >= t {
                     kept.push(j);
                 }
+            }
+            {
+                let mut on = vec![false; inter];
+                kept.iter().for_each(|&j| on[j as usize] = true);
+                count_quads(|j| on[j], &order, inter);
             }
             let g = gw.matmul_rows(&x, &kept);
             let mut a = vec![0f32; inter];
@@ -503,6 +891,39 @@ pub fn knob(pool: &Arc<ExpertPool>, id: &str) -> Option<(crate::auto::Knob, Box<
         crate::auto::Knob { name: "ffn-neuron-skip".into(), settings: OPTIONS.len() + 1 },
         Box::new(move |s| set(&pool, s.checked_sub(1).and_then(|i| OPTIONS.get(i).copied()), Some(&id))),
     ))
+}
+
+/// Inputs ordered by `score` (descending) inside each 32-input sub-block.
+fn sub_block_order(score: &[f64]) -> Vec<u32> {
+    let mut o: Vec<u32> = (0..score.len() as u32).collect();
+    for c in o.chunks_mut(32) {
+        c.sort_unstable_by(|&a, &b| score[b as usize].total_cmp(&score[a as usize]));
+    }
+    o
+}
+
+/// Quad-skip counters: `[rows, quads, quads kept (file order), quads kept
+/// (frequency order)]` since the last call.
+static QSTATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn count_quads(kept: impl Fn(usize) -> bool, order: &[u32], n: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (mut a, mut b) = (0u64, 0u64);
+    for q in 0..n / 4 {
+        a += u64::from((0..4).any(|i| kept(q * 4 + i)));
+        if order.len() == n {
+            b += u64::from((0..4).any(|i| kept(order[q * 4 + i] as usize)));
+        }
+    }
+    QSTATS[0].fetch_add(1, Relaxed);
+    QSTATS[1].fetch_add((n / 4) as u64, Relaxed);
+    QSTATS[2].fetch_add(a, Relaxed);
+    QSTATS[3].fetch_add(b, Relaxed);
+}
+
+/// `[rows, quads, kept in file order, kept in frequency order]`; resets.
+pub fn take_quad_stats() -> [u64; 4] {
+    std::array::from_fn(|i| QSTATS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 fn persist(st: &PoolState) {
@@ -579,6 +1000,48 @@ mod tests {
         let sub = w.matmul_rows(&x, &ids);
         for (k, &o) in ids.iter().enumerate() {
             assert_eq!(sub[k].to_bits(), full[o as usize].to_bits(), "row {o}");
+        }
+    }
+
+    #[test]
+    fn col_q4k_matches_the_native_product() {
+        use super::kquant::{KQuantWeight, Kind};
+        let (out, inp) = (256, 512);
+        let mut s = 13u64;
+        let mut b = Vec::new();
+        for _ in 0..out * inp / 256 {
+            let mut blk: Vec<u8> = (0..144).map(|_| (lcg(&mut s) * 255.0 + 128.0) as u8).collect();
+            blk[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.003).to_le_bytes());
+            b.extend(blk);
+        }
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, b).expect("blocks");
+        // A permutation inside each 32-input sub-block (reverse).
+        let perm: Vec<u32> = (0..inp as u32).map(|i| (i / 32) * 32 + 31 - i % 32).collect();
+        let wf = w.dequantize_in_out();
+        for (perm, sparse) in [(None, false), (Some(perm.clone()), false), (Some(perm), true)] {
+            let c = ColQ4K::new(&w, perm).expect("q4k");
+            let x: Vec<f32> = (0..inp).map(|i| if sparse && i % 7 < 4 { 0.0 } else { lcg(&mut s) }).collect();
+            let y = c.gemv(&x);
+            let mut ys = vec![0f32; out];
+            q4k_band_scalar(&c.bytes[..inp / 256 * QCHUNK], 0..inp / 256, &c.acts(&x), &mut ys[..QROWS]);
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("f16c") {
+                let mut yv = vec![0f32; QROWS];
+                // SAFETY: features detected above.
+                unsafe { q4k_band_avx2(&c.bytes[..inp / 256 * QCHUNK], 0..inp / 256, &c.acts(&x), &mut yv) };
+                for (p, q) in yv.iter().zip(&ys) {
+                    assert!((p - q).abs() <= 1e-3 * q.abs().max(1.0), "avx2 vs scalar");
+                }
+            }
+            for o in 0..out {
+                let want: f32 = (0..inp).map(|i| x[i] * wf[i * out + o]).sum();
+                let norm: f32 = (0..inp).map(|i| (x[i] * wf[i * out + o]).abs()).sum();
+                assert!((y[o] - want).abs() <= 0.02 * norm + 1e-4, "o{o}: {} vs {want}", y[o]);
+                if o < QROWS {
+                    assert!((y[o] - ys[o]).abs() <= 1e-5 * norm + 1e-6, "picked vs scalar o{o}");
+                }
+            }
         }
     }
 }

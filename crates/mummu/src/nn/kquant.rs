@@ -973,6 +973,14 @@ impl KQuantWeight {
     }
 }
 
+impl KQuantWeight {
+    /// The file blocks, row-major (`out` rows of `in / block` blocks).
+    #[must_use]
+    pub fn raw(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl Site {
     /// The site's file blocks.
     #[must_use]

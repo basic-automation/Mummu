@@ -5,7 +5,7 @@
 //! `cargo test --release -p mummu --test neuron_layout_bench -- --ignored --nocapture`
 
 use mummu::nn::kquant::{KQuantWeight, Kind};
-use mummu::nn::neuron_layout::ColMat;
+use mummu::nn::neuron_layout::{ColMat, ColQ4K};
 use std::time::Instant;
 
 fn lcg(s: &mut u64) -> u64 {
@@ -66,6 +66,58 @@ fn down_layout_go_no_go() {
                 }
                 let m = median(ts);
                 line += &format!("  keep {keep:.2}: {:.3} ms ({:.2}x)", m * 1e3, m / d);
+            }
+            println!("{line}");
+        });
+    }
+}
+
+fn loadavg() -> String {
+    std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().next().unwrap_or("?").to_string()
+}
+
+/// The lossless transposed Q4_K layout (`ColQ4K`) against the native GEMV:
+/// keep 100%, random 50% / 25% (worst case: almost no quad is all-zero),
+/// quad-aligned 50% (the ceiling a perfect grouping reaches).
+#[test]
+#[ignore = "timing"]
+fn q4k_layout_go_no_go() {
+    let (hidden, inter, layers, reps) = (1536, 8960, 28, 31);
+    let ws: Vec<KQuantWeight> = (0..layers).map(|l| KQuantWeight::new(Kind::Q4K, hidden, inter, q4k(hidden, inter, l as u64 + 1)).unwrap()).collect();
+    let cs: Vec<ColQ4K> = ws.iter().map(|w| ColQ4K::new(w, None).unwrap()).collect();
+    println!("bytes/layer native {} q4k-col {}", ws[0].bytes(), cs[0].bytes());
+    let mut s = 9u64;
+    let x: Vec<f32> = (0..inter).map(|_| (lcg(&mut s) % 1000) as f32 / 500.0 - 1.0).collect();
+    let masked = |keep: f32, quad: bool| -> Vec<f32> {
+        let mut s = 17u64;
+        let mut on = true;
+        (0..inter).map(|i| {
+            if !quad || i % 4 == 0 { on = (lcg(&mut s) % 10000) as f32 / 10000.0 < keep; }
+            if on { x[i] } else { 0.0 }
+        }).collect()
+    };
+    let cases = [("keep 1.00", x.clone()), ("rand 0.50", masked(0.5, false)), ("rand 0.25", masked(0.25, false)), ("quad 0.50", masked(0.5, true)), ("quad 0.25", masked(0.25, true))];
+    for threads in [1usize, 16] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| {
+            // Interleaved: dense then each case, per rep.
+            let mut dense = Vec::new();
+            let mut t: Vec<Vec<f64>> = vec![Vec::new(); cases.len()];
+            for _ in 0..reps {
+                let a = Instant::now();
+                for w in &ws { std::hint::black_box(w.matmul(&x, 1)); }
+                dense.push(a.elapsed().as_secs_f64());
+                for (k, (_, xv)) in cases.iter().enumerate() {
+                    let a = Instant::now();
+                    for c in &cs { std::hint::black_box(c.gemv(xv)); }
+                    t[k].push(a.elapsed().as_secs_f64());
+                }
+            }
+            let d = median(dense);
+            let mut line = format!("threads {threads:>2} (load {}): dense {:.3} ms", loadavg(), d * 1e3);
+            for (k, (name, xv)) in cases.iter().enumerate() {
+                let m = median(t[k].clone());
+                line += &format!(" | {name} (quads kept {:.0}%): {:.2}x", cs[0].kept_share(xv) * 100.0, m / d);
             }
             println!("{line}");
         });
