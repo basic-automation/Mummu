@@ -361,8 +361,7 @@ impl ExpertExec for GeluMlp {
     }
 
     fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        use burn::module::Module;
-        Some(Arc::new(Self { fc1: self.fc1.clone().to_device(device), fc2: self.fc2.clone().to_device(device) }))
+        Some(Arc::new(Self { fc1: crate::nn::linear_copied_to(&self.fc1, device), fc2: crate::nn::linear_copied_to(&self.fc2, device) }))
     }
 
     fn resident_bytes(&self) -> u64 {

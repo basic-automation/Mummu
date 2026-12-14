@@ -62,6 +62,15 @@ pub fn project_bank(x: Tensor<3>, weight: Tensor<3>) -> Tensor<3> {
     x.matmul(weight.swap_dims(1, 2))
 }
 
+/// A copy of `l` on `device` with fresh parameters. Not
+/// `l.clone().to_device(device)`: a lazily initialised [`burn::module::Param`]
+/// shares its pending initialiser with its clones, so moving the clone
+/// would also move the original (a host layer whose weights land on the GPU).
+#[must_use]
+pub fn linear_copied_to(l: &Linear, device: &burn::tensor::Device) -> Linear {
+    linear_from(l.weight.val().to_device(device), l.bias.as_ref().map(|b| b.val().to_device(device)))
+}
+
 /// A [`Linear`] over already-loaded tensors: `weight` `[in, out]` (burn's
 /// layout, i.e. a PyTorch weight transposed), optional `bias` `[out]`. For
 /// models whose loaders read raw tensors rather than through a burn store;

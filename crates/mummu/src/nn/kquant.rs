@@ -392,6 +392,179 @@ fn rows_generic(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn F
     }
 }
 
+/// [`rows_generic`] in AVX2, ggml's scheme: each weight block is unpacked
+/// once (nibbles and high bits in SIMD) to unsigned values with its scale
+/// vectors, then dotted against every activation row (`vpmaddubsw` on the
+/// unsigned weights against the i8 activations, `vpmaddwd` by the
+/// sub-block scales), so an extra row costs only its dots. The integer
+/// sums are exact (no lane can saturate: weights ≤ 63 or |128|,
+/// activations |·| ≤ 127) and the float accumulation is [`kblock_dot`]'s,
+/// in the same order: bit-identical to the scalar kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::cast_ptr_alignment)]
+unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    fn hsum(v: __m256i) -> i32 {
+        // SAFETY: inlined into the AVX2 caller only.
+        unsafe {
+            let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
+            _mm_cvtsi128_si32(s)
+        }
+    }
+    /// The lane sums of four vectors, in order (one reduction tree).
+    #[inline(always)]
+    fn hsum4(a: __m256i, b: __m256i, c: __m256i, d: __m256i) -> [i32; 4] {
+        // SAFETY: inlined into the AVX2 caller only.
+        unsafe {
+            let t = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+            let s = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+            std::mem::transmute::<__m128i, [i32; 4]>(s)
+        }
+    }
+    // SAFETY (whole body): AVX2 is enabled; every pointer below is derived
+    // from a slice and offset by less than its length minus 32 bytes
+    // (block and row geometry is checked by `KQuantWeight::new` and
+    // `Acts::quantize`).
+    unsafe {
+        let rb = w.row_bytes();
+        let bb = w.kind.block_bytes();
+        let (inp, nb, m) = (w.inp, a.nb, a.m);
+        let qs = a.qs.as_ptr();
+        let mut acc = vec![0f32; m];
+        #[repr(align(32))]
+        struct Q([u8; QK]);
+        let mut q = Q([0; QK]);
+        let qp = q.0.as_mut_ptr();
+        let mut scv = [_mm256_setzero_si256(); 8];
+        // Q4K/Q5K: mins in `hadd` pair order; Q6K: the 16 scales as i32.
+        let (mut mnv, mut sc_lo, mut sc_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
+        let ones = _mm256_set1_epi16(1);
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m3 = _mm256_set1_epi8(3);
+        let sixteen = _mm256_set1_epi8(16);
+        for o in o0..o0 + n {
+            let row = w.bytes.as_ptr().add(o * rb);
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for b in 0..nb {
+                let blk = row.add(b * bb);
+                if w.kind == Kind::Q80 {
+                    // Four blocks per reduction; the float adds stay one
+                    // block at a time, in order.
+                    if b % 4 != 0 {
+                        continue;
+                    }
+                    let nq = (nb - b).min(4);
+                    let mut wd = [0f32; 4];
+                    let mut wq = [_mm256_setzero_si256(); 4];
+                    let mut ax = [_mm256_setzero_si256(); 4];
+                    for k in 0..nq {
+                        let bk = blk.add(k * bb);
+                        wd[k] = f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
+                        wq[k] = _mm256_loadu_si256(bk.add(2).cast());
+                        ax[k] = _mm256_abs_epi8(wq[k]);
+                    }
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        let mut p = [_mm256_setzero_si256(); 4];
+                        for k in 0..nq {
+                            let aq = _mm256_loadu_si256(qs.add(r * inp + (b + k) * 32).cast());
+                            p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(ax[k], _mm256_sign_epi8(aq, wq[k])), ones);
+                        }
+                        let dots = hsum4(p[0], p[1], p[2], p[3]);
+                        for k in 0..nq {
+                            *s += dots[k] as f32 * (wd[k] * *a.d.get_unchecked(r * nb + b + k));
+                        }
+                    }
+                    continue;
+                }
+                let bsl = std::slice::from_raw_parts(blk, bb);
+                let (d, dmin);
+                match w.kind {
+                    Kind::Q4K | Kind::Q5K => {
+                        d = f16(&bsl[0..2]);
+                        dmin = f16(&bsl[2..4]);
+                        for j in 0..8 {
+                            (sc[j], mn[j]) = scale_min_k4(&bsl[4..16], j);
+                            scv[j] = _mm256_set1_epi16(sc[j] as i16);
+                        }
+                        // `hadd(bs[0..8], bs[8..16])` lane order.
+                        mnv = _mm256_setr_epi32(mn[0], mn[1], mn[4], mn[5], mn[2], mn[3], mn[6], mn[7]);
+                        let q5 = w.kind == Kind::Q5K;
+                        let (qh, qsw) = if q5 { (_mm256_loadu_si256(blk.add(16).cast()), blk.add(48)) } else { (_mm256_setzero_si256(), blk.add(16)) };
+                        for c in 0..4 {
+                            let v = _mm256_loadu_si256(qsw.add(c * 32).cast());
+                            let mut lo = _mm256_and_si256(v, m4);
+                            let mut hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                            if q5 {
+                                let (u1, u2) = (_mm256_set1_epi8((1u8 << (2 * c)) as i8), _mm256_set1_epi8((2u8 << (2 * c)) as i8));
+                                lo = _mm256_add_epi8(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u1), u1), sixteen));
+                                hi = _mm256_add_epi8(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u2), u2), sixteen));
+                            }
+                            _mm256_store_si256(qp.add(c * 64).cast(), lo);
+                            _mm256_store_si256(qp.add(c * 64 + 32).cast(), hi);
+                        }
+                    }
+                    Kind::Q6K => {
+                        d = f16(&bsl[208..210]);
+                        dmin = 0.0;
+                        for (j, s) in sc.iter_mut().enumerate() {
+                            *s = i32::from(bsl[192 + j] as i8);
+                        }
+                        for (j, s) in scv.iter_mut().enumerate() {
+                            let (lo, hi) = (sc[2 * j] as i16, sc[2 * j + 1] as i16);
+                            *s = _mm256_setr_epi16(lo, lo, lo, lo, lo, lo, lo, lo, hi, hi, hi, hi, hi, hi, hi, hi);
+                        }
+                        sc_lo = _mm256_loadu_si256(sc.as_ptr().cast());
+                        sc_hi = _mm256_loadu_si256(sc.as_ptr().add(8).cast());
+                        for h in 0..2 {
+                            let ql0 = _mm256_loadu_si256(blk.add(h * 64).cast());
+                            let ql1 = _mm256_loadu_si256(blk.add(h * 64 + 32).cast());
+                            let qh = _mm256_loadu_si256(blk.add(128 + h * 32).cast());
+                            let hb = |s: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(s, m3));
+                            let y = qp.add(h * 128);
+                            _mm256_store_si256(y.cast(), _mm256_or_si256(_mm256_and_si256(ql0, m4), hb(qh)));
+                            _mm256_store_si256(y.add(32).cast(), _mm256_or_si256(_mm256_and_si256(ql1, m4), hb(_mm256_srli_epi16::<2>(qh))));
+                            _mm256_store_si256(y.add(64).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4), hb(_mm256_srli_epi16::<4>(qh))));
+                            _mm256_store_si256(y.add(96).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4), hb(_mm256_srli_epi16::<6>(qh))));
+                        }
+                    }
+                    Kind::Q80 => unreachable!(),
+                }
+                let qw: [__m256i; 8] = std::array::from_fn(|j| _mm256_load_si256(qp.add(j * 32).cast()));
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let rbk = r * nb + b;
+                    let ap = qs.add(r * inp + b * QK);
+                    let bs = a.bsums.as_ptr().add(rbk * 16);
+                    let (b0, b1) = (_mm256_loadu_si256(bs.cast()), _mm256_loadu_si256(bs.add(8).cast()));
+                    let mut v = _mm256_setzero_si256();
+                    for j in 0..8 {
+                        let qa = _mm256_loadu_si256(ap.add(j * 32).cast());
+                        v = _mm256_add_epi32(v, _mm256_madd_epi16(_mm256_maddubs_epi16(qw[j], qa), scv[j]));
+                    }
+                    let ad = *a.d.get_unchecked(rbk);
+                    if w.kind == Kind::Q6K {
+                        // Σ sc·(q+32)·a − 32·Σ sc·Σa: the signed dot, exactly.
+                        let off = _mm256_add_epi32(_mm256_mullo_epi32(sc_lo, b0), _mm256_mullo_epi32(sc_hi, b1));
+                        let isum = hsum(_mm256_sub_epi32(v, _mm256_slli_epi32::<5>(off)));
+                        *s += d * ad * isum as f32;
+                    } else {
+                        let z = _mm256_setzero_si256();
+                        let [isum, msum, _, _] = hsum4(v, _mm256_mullo_epi32(mnv, _mm256_hadd_epi32(b0, b1)), z, z);
+                        *s += d * ad * isum as f32 - dmin * ad * msum as f32;
+                    }
+                }
+            }
+            for (r, s) in acc.iter().enumerate() {
+                put(r, o, *s);
+            }
+        }
+    }
+}
+
 fn bytemuck_i8(b: &[u8]) -> &[i8] {
     // SAFETY: u8 and i8 have the same size and alignment.
     unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<i8>(), b.len()) }
@@ -422,13 +595,15 @@ mod simd {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
-        rows_generic(w, a, o0, n, p);
+        // SAFETY: this variant runs only where AVX2 + FMA were detected.
+        unsafe { super::rows_avx2(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
     unsafe fn vnni(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
-        rows_generic(w, a, o0, n, p);
+        // SAFETY: AVX-512 BW implies AVX2; FMA is in this variant's set.
+        unsafe { super::rows_avx2(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -822,6 +997,25 @@ mod tests {
             // One row alone equals the same row inside a batch (GEMV ≡ GEMM).
             let y1 = w.matmul(&x[inp..2 * inp], 1);
             assert_eq!(&y1[..], &y[out..2 * out], "{kind:?}");
+        }
+    }
+
+    /// The dispatched kernel (SIMD where the CPU has it) equals the scalar
+    /// reference bit for bit, at every row count.
+    #[test]
+    fn simd_kernel_is_bit_identical_to_scalar() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (out, inp) = (37, 768);
+            let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
+            for m in 1..=8 {
+                let mut s = 11u64 + m as u64;
+                let mut x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+                x[..inp.min(256)].iter_mut().for_each(|v| *v = 0.0); // an all-zero block
+                let acts = Acts::quantize(kind, &x, m, inp);
+                let mut want = vec![0f32; m * out];
+                rows_generic(&w, &acts, 0, out, &mut |r, o, v| want[r * out + o] = v);
+                assert_eq!(w.matmul(&x, m), want, "{kind:?} m={m}");
+            }
         }
     }
 
