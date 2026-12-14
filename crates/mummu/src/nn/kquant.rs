@@ -717,6 +717,12 @@ unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: u
     }
 }
 
+/// Benchmarks only: run the native kernel as the scalar reference
+/// (`true`) or the widest SIMD variant this CPU has (`false`, the default).
+pub fn force_scalar(on: bool) {
+    simd::SCALAR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn bytemuck_i8(b: &[u8]) -> &[i8] {
     // SAFETY: u8 and i8 have the same size and alignment.
     unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<i8>(), b.len()) }
@@ -786,10 +792,6 @@ mod simd {
     fn pick() -> fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)) {
         static PICK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let p = *PICK.get_or_init(|| {
-            // Benchmarks: `MUMMU_KQUANT_SCALAR=1` pins the scalar reference.
-            if std::env::var_os("MUMMU_KQUANT_SCALAR").is_some_and(|v| v == "1") {
-                return 9;
-            }
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx512vnni")
@@ -823,12 +825,18 @@ mod simd {
             3 => |w, a, o, n, f| unsafe { dotprod(w, a, o, n, f) },
             #[cfg(target_arch = "aarch64")]
             4 => |w, a, o, n, f| unsafe { i8mm(w, a, o, n, f) },
-            9 => |w, a, o, n, f| rows_generic(w, a, o, n, f),
             _ => plain,
         }
     }
 
+    /// Benchmarks only ([`super::force_scalar`]): the scalar reference.
+    pub(super) static SCALAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
+        if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
+            run(w, a, y, |w, a, o, n, f| rows_generic(w, a, o, n, f));
+            return;
+        }
         run(w, a, y, pick());
     }
 }

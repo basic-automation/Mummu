@@ -2,7 +2,8 @@
 //! random blocks of each kind, as a multiple of the 1-row time, threaded
 //! (the production path) and on one thread (pure kernel cost).
 //!
-//! `cargo run --release -p mummu --example kquant-rows -- [out] [in]`
+//! `cargo run --release -p mummu --example kquant-rows -- [out] [in] [scalar]`
+//! (`scalar`: the scalar reference kernel instead of the SIMD one)
 
 use std::time::Instant;
 
@@ -35,6 +36,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(4096);
     let inp: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2048);
+    mummu::nn::kquant::force_scalar(args.get(3).is_some_and(|s| s == "scalar"));
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool");
     let mut seed = 7u64;
     println!("load {}", std::fs::read_to_string("/proc/loadavg").unwrap_or_default().trim());
