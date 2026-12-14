@@ -86,6 +86,30 @@ pub trait CausalLm {
         self.forward(new_ids, past, cache, device)
     }
 
+    /// [`Self::forward_rows`] stopped at the head's input: `[new_ids.len(),
+    /// hidden]`, the caches advanced exactly as `forward_rows` advances
+    /// them. With [`Self::head_logits`] it lets the verify pass run the
+    /// output layer only on the rows it still needs (the lazy head,
+    /// [`crate::spec::tune_lazy_head`]). `None` for a model that does not
+    /// split its head off (the default); nothing then has run.
+    fn forward_rows_hidden(&self, _new_ids: &[u32], _past: usize, _cache: &mut Self::Cache, _device: &Device) -> Option<Tensor<2>> {
+        None
+    }
+
+    /// The output layer over head-input rows from
+    /// [`Self::forward_rows_hidden`]: `[rows, vocab]` logits.
+    fn head_logits(&self, _hidden: Tensor<2>) -> Option<Tensor<2>> {
+        None
+    }
+
+    /// A short tag telling this model's weights apart from other models of
+    /// the same type and vocabulary, for the speculation tunes persisted
+    /// per model × machine ([`crate::decode::spec_key`]). Empty by default
+    /// (the type name and vocabulary then stand for the model).
+    fn spec_tag(&self) -> String {
+        String::new()
+    }
+
     /// The trunk hidden rows the last forward produced, `[rows, d]` (every
     /// row of that forward, before any head span) — what a multi-token-
     /// prediction drafter reads. `None` for a model without MTP layers.
@@ -266,10 +290,10 @@ thread_local! {
 /// While alive, [`logit_rows`] on this thread keeps every position (see
 /// [`CausalLm::forward_rows`]). A forward is synchronous, so the scope never
 /// crosses an await.
-struct AllRows(bool);
+pub(crate) struct AllRows(bool);
 
 impl AllRows {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         Self(ALL_ROWS.with(|c| c.replace(true)))
     }
 }

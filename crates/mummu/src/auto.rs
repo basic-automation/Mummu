@@ -751,7 +751,8 @@ pub const GRAPH_CLUSTERS: usize = 32;
 /// still runs each layer whole, bit-identical), then every knob
 /// [`pool_knobs`] offers for the pool is tuned through the standard text
 /// judge, then speculation's lossy acceptance
-/// ([`crate::spec::tune_acceptance`]). A graph without a converted pool has
+/// ([`crate::spec::tune_acceptance`]) and lazy verify head
+/// ([`crate::spec::tune_lazy_head`]). A graph without a converted pool has
 /// no knobs to tune.
 ///
 /// # Errors
@@ -765,6 +766,8 @@ pub fn tune_graph(
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
+    // And whether verification runs the output layer lazily.
+    crate::spec::tune_lazy_head(&*graph, &prompt, device)?;
     Ok(picks)
 }
 

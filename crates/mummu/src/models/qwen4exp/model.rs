@@ -1347,7 +1347,7 @@ impl CausalLm for LoadedQwen4exp {
 
     fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
         let g = self.mtp_graph.get_or_init(|| crate::onboard::ingest::qwen4exp_mtp(self)).as_ref()?;
-        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone())))
+        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone(), format!("qwen4exp{}x{}", g.hidden, g.vocab))))
     }
 }
 

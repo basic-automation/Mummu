@@ -146,9 +146,17 @@ fn main() {
             let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
             let tok = ob.tokenizer.expect("tokenizer");
             let g = ob.graph;
-            let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-            let prompt = tok.encode(text, false).expect("encode").get_ids().to_vec();
-            profile(&g, &prompt, &device, reps);
+            let think = if g.mtp.is_some() { "<think>\n\n</think>\n\n" } else { "" };
+            let ask = match args.get(3).map(String::as_str) {
+                // Repetitive: the answer copies most of the prompt.
+                Some("code") => "Rename the variable `total` to `sum_of_items` everywhere in this Python function and return the whole function:\n```python\ndef add_items(items):\n    total = 0\n    for item in items:\n        if item is None:\n            continue\n        total = total + item.price * item.quantity\n        if total > 1000:\n            total = total - item.discount\n    print(\"total:\", total)\n    return total\n```",
+                _ => "Write a short paragraph about the history of the printing press.",
+            };
+            let text = format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n{think}");
+            let prompt = tok.encode(text.as_str(), false).expect("encode").get_ids().to_vec();
+            if std::env::var_os("SKIP_PROFILE").is_none() {
+                profile(&g, &prompt, &device, reps);
+            }
             end_to_end(&g, &prompt, &device, &tok);
         }
         _ => {
@@ -177,7 +185,8 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
     let n = 64;
     let reps = 2;
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
-    let run = |mode: Mode, accept: usize, opts: &SamplerOptions| {
+    let run = |mode: Mode, accept: usize, opts: &SamplerOptions, arm: Option<usize>, lazy: Option<bool>| {
+        mummu::spec::set_bench(arm, lazy);
         let _ = mummu::decode::take_spec_stats();
         let _ = mummu::decode::take_mtp_windows();
         let _ = mummu::decode::take_spec_regret();
@@ -199,12 +208,24 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
         println!("sample_id over {} logits: {:.3} ms", row.len(), t.elapsed().as_secs_f64() / 200.0 * 1e3);
     }
     let seeded = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
-    let mut modes: Vec<(String, Mode, usize)> = vec![("plain".into(), Mode::Off, 0), ("auto".into(), Mode::Auto, 0)];
+    // (name, mode, acceptance, bench arm, lazy head)
+    let mut modes: Vec<(String, Mode, usize, Option<usize>, Option<bool>)> = vec![("plain".into(), Mode::Off, 0, None, None), ("auto".into(), Mode::Auto, 0, None, None)];
     for k in 2..=4 {
-        modes.push((format!("k={k}"), Mode::Fixed(k), 0));
+        modes.push((format!("k={k}"), Mode::Fixed(k), 0, None, Some(false)));
     }
-    for (s, r) in mummu::spec::ACCEPT_STEPS.iter().enumerate().skip(1) {
-        modes.push((format!("k=2 lossy {r}"), Mode::Fixed(2), s));
+    modes.push(("k=3 lazy".into(), Mode::Fixed(3), 0, None, Some(true)));
+    for k in [2, 4, 8] {
+        modes.push((format!("lookup k={k}"), Mode::Fixed(k), 0, Some(usize::MAX), Some(false)));
+    }
+    if m.mtp_drafter().is_some_and(|d| d.variants() > 1) {
+        for (v, n) in mummu::spec::TRIM_SIZES.iter().enumerate() {
+            modes.push((format!("k=3 trim {}k", n / 1024), Mode::Fixed(3), 0, Some(v + 1), Some(false)));
+        }
+    }
+    if std::env::var_os("LOSSY").is_some() {
+        for (s, r) in mummu::spec::ACCEPT_STEPS.iter().enumerate().skip(1) {
+            modes.push((format!("k=2 lossy {r}"), Mode::Fixed(2), s, None, Some(false)));
+        }
     }
     let labels = [("greedy", SamplerOptions::greedy()), ("seeded", seeded)];
     let cells = labels.len() * modes.len();
@@ -215,9 +236,9 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
         loads.push(load_avg());
         // Greedy and seeded back to back for each mode: the pairs see the
         // same machine load.
-        for (mi, (_, mode, acc)) in modes.iter().enumerate() {
+        for (mi, (_, mode, acc, arm, lazy)) in modes.iter().enumerate() {
             for (li, (_, opts)) in labels.iter().enumerate() {
-                let (ids, s, st, w, r) = run(*mode, *acc, opts);
+                let (ids, s, st, w, r) = run(*mode, *acc, opts, *arm, *lazy);
                 let c = li * modes.len() + mi;
                 best[c] = best[c].min(s);
                 info[c] = (ids, st, w, r);
@@ -228,9 +249,9 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
     println!("load avg per rep: {}", loads.join(" | "));
     if mummu::prof::enabled() {
         // One more interleaved pass, profiled: where each mode's time goes.
-        for (name, mode, acc) in modes.iter().take(4) {
+        for (name, mode, acc, arm, lazy) in modes.iter().take(4) {
             mummu::prof::reset();
-            let (ids, s, ..) = run(*mode, *acc, &labels[0].1);
+            let (ids, s, ..) = run(*mode, *acc, &labels[0].1, *arm, *lazy);
             // Inclusive ms per top-level scope (folded lines are self µs).
             let mut by: std::collections::BTreeMap<String, f64> = Default::default();
             for l in mummu::prof::folded().lines() {
@@ -254,7 +275,7 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
         let c0 = li * modes.len();
         let plain = info[c0].0.clone();
         println!("{label}: {:?}", tok.decode(&plain, false).unwrap_or_default());
-        for (mi, (name, _, _)) in modes.iter().enumerate() {
+        for (mi, (name, ..)) in modes.iter().enumerate() {
             let c = c0 + mi;
             let (ids, (d, k), w, r) = &info[c];
             let acc = if *d > 0 { *k as f64 / *d as f64 } else { 0.0 };

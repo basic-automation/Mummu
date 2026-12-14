@@ -2,6 +2,7 @@
 //! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
 //! onboarded model decodes through.
 
+use std::sync::Arc;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
@@ -652,19 +653,7 @@ impl Graph {
                             x.reshape([k, self.hidden])
                         }
                     };
-                    let _s = crate::prof::scope("lm_head");
-                    let logits = match head {
-                        // The bounded-exact host head (SPEC P4.3/P4.4) when
-                        // serve opted in and the weight is packed on flex.
-                        Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
-                        // Run where the table lives; move only the logits.
-                        Head::Tied => {
-                            let table = self.embed_weight();
-                            let out = rows.device();
-                            let td = table.device();
-                            rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
-                        }
-                    };
+                    let logits = self.apply_head(head, rows);
                     // Teacher compare of the logits (never replaced).
                     if super::teacher::active() && logits.dims()[0] == 1 {
                         let v = logits.dims()[1];
@@ -758,6 +747,88 @@ impl Graph {
             .clone()
     }
 
+    /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
+    fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
+        let _s = crate::prof::scope("lm_head");
+        match head {
+            // The bounded-exact host head (SPEC P4.3/P4.4) when
+            // serve opted in and the weight is packed on flex.
+            Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
+            // Run where the table lives; move only the logits.
+            Head::Tied => {
+                let table = self.embed_weight();
+                let out = rows.device();
+                let td = table.device();
+                rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
+            }
+        }
+    }
+
+    fn head(&self) -> Option<&Head> {
+        self.nodes.iter().find_map(|n| match &n.block {
+            Block::Head(h) => Some(h),
+            _ => None,
+        })
+    }
+
+    /// A drafting head over only the `n` most frequent tokens
+    /// ([`crate::spec::vocab_rank`] under `tag`): the covered ids and the
+    /// weight `[hidden, n]` (Q4 on the host, like [`Self::draft_head`]).
+    /// Never blocks: the first call starts every size of
+    /// [`crate::spec::TRIM_SIZES`] building on a background thread (the
+    /// full head is read once for all of them) and returns `None` until
+    /// that size is ready. `None` for a tied head.
+    pub fn trim_head(&self, n: usize, tag: &str) -> Option<(Arc<Vec<u32>>, Tensor<2>)> {
+        let mut map = self.trim_heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(e) = map.get(&n) {
+            return e.clone();
+        }
+        let sizes: Vec<usize> = crate::spec::TRIM_SIZES.iter().copied().filter(|&s| s * 2 <= self.vocab).collect();
+        if !sizes.contains(&n) {
+            return None;
+        }
+        // The head as `[hidden, vocab]` floats, read on the builder thread.
+        let src: Box<dyn FnOnce() -> Tensor<2> + Send> = match self.head()? {
+            Head::Linear(l) => match crate::nn::kquant::site(&l.weight.id) {
+                Some(site) => Box::new(move || site.float()),
+                None => {
+                    let w = l.weight.val();
+                    Box::new(move || if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w })
+                }
+            },
+            Head::Tied => return None,
+        };
+        for &s in &sizes {
+            map.insert(s, None);
+        }
+        drop(map);
+        let (vocab, tag, slots) = (self.vocab, tag.to_string(), Arc::clone(&self.trim_heads));
+        let spawned = std::thread::Builder::new().name("mummu-trim-head".into()).spawn(move || {
+            let full = src();
+            let device = full.device();
+            for s in sizes {
+                let ids = crate::spec::vocab_rank(&tag, vocab, s);
+                let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
+                let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [s]), (&device, crate::backend::int_dtype(&device)));
+                let w = full.clone().select(1, idx);
+                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&device) && crate::nn::packed_gemv_enabled() {
+                    crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w)
+                } else {
+                    w
+                };
+                if let Ok(mut m) = slots.lock() {
+                    m.insert(s, Some((Arc::new(ids), w)));
+                }
+            }
+        });
+        if spawned.is_err()
+            && let Ok(mut m) = self.trim_heads.lock()
+        {
+            m.clear();
+        }
+        None
+    }
+
     pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {
         match self.run(ids, past, cache, device, &Until::Hidden) {
             Err(h) => h,
@@ -806,6 +877,10 @@ impl Graph {
         }
     }
 }
+
+/// [`Graph::trim_heads`]: per vocabulary size, the covered ids and the
+/// trimmed weight (`None` while it builds).
+pub type TrimHeads = Arc<std::sync::Mutex<std::collections::HashMap<usize, Option<(Arc<Vec<u32>>, Tensor<2>)>>>>;
 
 /// Per-walk diagnostic state.
 #[derive(Default)]
@@ -863,13 +938,36 @@ impl CausalLm for Graph {
         Some(t.reshape([n, d]))
     }
 
+    fn forward_rows_hidden(&self, new_ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Option<Tensor<2>> {
+        if self.modality != Modality::CausalLm {
+            return None;
+        }
+        // Every row (a forward may otherwise keep only the last one).
+        let _rows = crate::models::AllRows::enter();
+        let h = self.hidden(new_ids, past, cache, device);
+        let [b, t, d] = h.dims();
+        if b * t != new_ids.len() {
+            return None;
+        }
+        Some(h.reshape([b * t, d]))
+    }
+
+    fn head_logits(&self, hidden: Tensor<2>) -> Option<Tensor<2>> {
+        Some(self.apply_head(self.head()?, hidden))
+    }
+
+    fn spec_tag(&self) -> String {
+        format!("{}x{}x{}", self.hidden, self.nodes.len(), self.vocab)
+    }
+
     fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
+        let tag = self.spec_tag();
         let mtp = self.mtp.as_deref()?;
         let embed = self.nodes.iter().find_map(|n| match &n.block {
             Block::Embed(e) => Some(e.clone()),
             _ => None,
         })?;
-        Some(Box::new(super::mtp::MtpDrafter::new(mtp, embed)))
+        Some(Box::new(super::mtp::MtpDrafter::new(mtp, embed, tag)))
     }
 }
 
