@@ -539,8 +539,13 @@ pub fn lstm(l: BiLstm) -> MoeLayer<BiLstm> {
 }
 
 impl MoeLayer<BiLstm> {
-    /// `[T, in]` → `[T, 2H]` through the expert path.
+    /// `[T, in]` → `[T, 2H]` through the expert path; a replaced or tapped
+    /// layer ([`BiLstm::set_replacement`], [`crate::nn::tap`]) runs its own
+    /// `fwd`, which applies them.
     pub fn fwd(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.dense.replaced() || crate::nn::tap::watched(crate::nn::tap::id(&self.dense)) {
+            return self.dense.fwd(x);
+        }
         self.forward(x.unsqueeze::<3>()).squeeze_dim::<2>(0)
     }
 }
@@ -712,8 +717,15 @@ mod tests {
         exact(ungrouped(&|s| m.forward_with(x.clone(), s)), dense.clone(), "lstm");
         let mut s = SeqState::carrying();
         let a = m.forward_with(x.clone().narrow(1, 0, 3), &mut s);
-        let b = m.forward_with(x.narrow(1, 3, 3), &mut s);
+        let b = m.forward_with(x.clone().narrow(1, 3, 3), &mut s);
         // Forward direction streams exactly.
-        close(Tensor::cat(vec![a, b], 1).narrow(2, 0, h), dense.narrow(2, 0, h));
+        close(Tensor::cat(vec![a, b], 1).narrow(2, 0, h), dense.clone().narrow(2, 0, h));
+        // A replacement on the layer applies through the expert path too.
+        let x2 = x.reshape([t, c]);
+        m.set_replacement(Some(Arc::new(|x: Tensor<2>| x.mul_scalar(0.0).sum_dim(1).repeat_dim(1, 8))));
+        let z = m.fwd(x2.clone()).abs().sum().into_data().convert::<f32>().try_to_vec::<f32>().expect("host")[0];
+        assert!(z == 0.0, "replacement bypassed by the expert path");
+        m.set_replacement(None);
+        close(m.fwd(x2).unsqueeze::<3>(), dense);
     }
 }
