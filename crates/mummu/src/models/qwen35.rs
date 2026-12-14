@@ -196,16 +196,22 @@ impl Qwen35Config {
     /// fit `usize`.
     pub fn from_gguf(f: &GgufFile) -> Result<Self, String> {
         let arch = f.architecture().unwrap_or("<missing>");
-        if arch != "qwen35" {
+        if arch != "qwen35" && arch != "qwen35moe" {
             return Err(format!("GGUF architecture '{arch}' is not qwen35"));
         }
-        let meta_usize = |key: &str| -> Result<usize, String> {
+        // The MoE variant carries the same keys under its own prefix.
+        let key = |k: &str| k.replacen("qwen35.", &format!("{arch}."), 1);
+        let meta_usize = |k: &str| -> Result<usize, String> {
+            let key = key(k);
+            let key = key.as_str();
             f.get(key)
                 .and_then(GgufValue::as_u64)
                 .map(|v| usize::try_from(v).expect("metadata fits usize"))
                 .ok_or_else(|| format!("GGUF metadata missing {key}"))
         };
-        let meta_f32 = |key: &str| -> Result<f32, String> {
+        let meta_f32 = |k: &str| -> Result<f32, String> {
+            let key = key(k);
+            let key = key.as_str();
             f.get(key)
                 .and_then(GgufValue::as_f32)
                 .ok_or_else(|| format!("GGUF metadata missing {key}"))
@@ -219,7 +225,7 @@ impl Qwen35Config {
 
         let block_count = meta_usize("qwen35.block_count")?;
         let nextn = f
-            .get("qwen35.nextn_predict_layers")
+            .get(&key("qwen35.nextn_predict_layers"))
             .and_then(GgufValue::as_u64)
             .map_or(0, |v| usize::try_from(v).expect("small"));
         if nextn >= block_count {
@@ -247,12 +253,14 @@ impl Qwen35Config {
             num_attention_heads: meta_usize("qwen35.attention.head_count")?,
             num_key_value_heads: meta_usize("qwen35.attention.head_count_kv")?,
             head_dim: key_length,
-            intermediate_size: meta_usize("qwen35.feed_forward_length")?,
+            // A routed checkpoint's dense width is its shared expert's.
+            intermediate_size: meta_usize("qwen35.feed_forward_length")
+                .or_else(|_| meta_usize("qwen35.expert_shared_feed_forward_length"))?,
             rms_norm_eps: f64::from(meta_f32("qwen35.attention.layer_norm_rms_epsilon")?),
             rope_theta: meta_f32("qwen35.rope.freq_base")?,
             rope_dim: meta_usize("qwen35.rope.dimension_count")?,
             full_attention_interval: f
-                .get("qwen35.full_attention_interval")
+                .get(&key("qwen35.full_attention_interval"))
                 .and_then(GgufValue::as_u64)
                 .map_or(4, |v| usize::try_from(v).expect("small")),
             conv_kernel: meta_usize("qwen35.ssm.conv_kernel")?,
@@ -440,7 +448,33 @@ pub struct Qwen35Layer {
     pub post_attn_norm: RmsNorm,
     pub self_attn: Option<GqaAttention>,
     pub linear_attn: Option<GatedDeltaNet>,
+    /// The dense FFN; in a routed checkpoint, the shared expert.
     pub mlp: SwiGluMlp,
+    /// A routed checkpoint's router (`hidden → n_experts`, f32).
+    pub router: Option<Linear>,
+    /// A routed checkpoint's shared-expert gate vector (`sigmoid(x · g)`).
+    pub shared_gate: Option<Param<Tensor<1>>>,
+}
+
+/// A multi-token-prediction (`NextN`) block: `eh_proj([enorm(embed) |
+/// hnorm(h)])` through one more trunk-shaped layer, then `head_norm` and
+/// the shared head.
+#[derive(Module, Debug)]
+pub struct Qwen35Mtp {
+    pub layer: Qwen35Layer,
+    pub eh_proj: Linear,
+    pub enorm: RmsNorm,
+    pub hnorm: RmsNorm,
+    pub head_norm: RmsNorm,
+}
+
+/// A routed (`qwen35moe`) checkpoint's experts: every routed expert of
+/// every layer (trunk then MTP) as one row of a shared pool, the layer's
+/// shared expert the row's whole weights.
+pub struct Qwen35Experts {
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub pool: std::sync::Arc<crate::nn::ExpertPool>,
 }
 
 /// The qwen35 decoder stack.
@@ -448,6 +482,8 @@ pub struct Qwen35Layer {
 pub struct Qwen35 {
     pub embed_tokens: Embedding,
     pub layers: Vec<Qwen35Layer>,
+    /// `NextN` blocks (loaded for routed checkpoints; empty otherwise).
+    pub mtp: Vec<Qwen35Mtp>,
     pub norm: RmsNorm,
     /// Untied head when the checkpoint carries `output.weight`; tied to the
     /// embedding otherwise.
@@ -467,41 +503,60 @@ pub struct LoadedQwen35 {
     /// layer's `mlp` then holds only the *local* clusters and the pool adds
     /// the rest (exact when every cluster runs). `None` = plain dense.
     pub ffn_pool: Option<std::sync::Arc<crate::nn::ExpertPool>>,
+    /// A routed checkpoint's experts (`None`: dense FFNs).
+    pub experts: Option<Qwen35Experts>,
     /// The onboarded graph (plain checkpoints; built on first use).
     pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen35Config, device: &Device, untied_head: bool) -> Qwen35 {
+    build_routed(cfg, device, untied_head, None, 0)
+}
+
+/// [`build`] for a checkpoint that may route: `routed` is its expert
+/// count (a router and shared-expert gate per layer), `mtp` its `NextN`
+/// blocks (attention layers) to load.
+fn build_routed(cfg: &Qwen35Config, device: &Device, untied_head: bool, routed: Option<usize>, mtp: usize) -> Qwen35 {
     let norm = |dim: usize, dev: &Device| rms_norm(cfg, dim, dev);
     let linear = bias_free_linear;
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,
         intermediate_size: cfg.intermediate_size,
     };
-    let layers = (0..cfg.num_layers)
-        .map(|i| {
-            let attn = cfg.is_attention(i);
-            Qwen35Layer {
-                input_norm: norm(cfg.hidden_size, device),
-                post_attn_norm: norm(cfg.hidden_size, device),
-                self_attn: attn.then(|| cfg.attention().init(device)),
-                linear_attn: (!attn).then(|| GatedDeltaNet::init(&cfg.gdn(), device)),
-                mlp: mlp_cfg.init(device),
-            }
+    let layer = |attn: bool| Qwen35Layer {
+        input_norm: norm(cfg.hidden_size, device),
+        post_attn_norm: norm(cfg.hidden_size, device),
+        self_attn: attn.then(|| cfg.attention().init(device)),
+        linear_attn: (!attn).then(|| GatedDeltaNet::init(&cfg.gdn(), device)),
+        mlp: mlp_cfg.init(device),
+        router: routed.map(|n| linear(cfg.hidden_size, n, device)),
+        shared_gate: routed.map(|_| Param::from_tensor(Tensor::<1>::zeros([cfg.hidden_size], device))),
+    };
+    let layers = (0..cfg.num_layers).map(|i| layer(cfg.is_attention(i))).collect();
+    let mtp = (0..mtp)
+        .map(|_| Qwen35Mtp {
+            layer: layer(true),
+            eh_proj: linear(2 * cfg.hidden_size, cfg.hidden_size, device),
+            enorm: norm(cfg.hidden_size, device),
+            hnorm: norm(cfg.hidden_size, device),
+            head_norm: norm(cfg.hidden_size, device),
         })
         .collect();
     Qwen35 {
         embed_tokens: EmbeddingConfig::new(cfg.vocab_size, cfg.hidden_size).init(device),
         layers,
+        mtp,
         norm: norm(cfg.hidden_size, device),
         lm_head: untied_head.then(|| linear(cfg.hidden_size, cfg.vocab_size, device)),
     }
 }
 
-/// GGUF (llama.cpp `qwen35` arch) names → this port's parameter paths.
-/// `trunk_layers` gates the NextN/MTP block: any `blk.i` at or beyond it is
-/// the draft head, deliberately skipped (unused by the main forward).
-fn gguf_tensor_map(info: &GgufTensorInfo, trunk_layers: usize) -> Option<GgufMap> {
+/// GGUF (llama.cpp `qwen35` / `qwen35moe` arch) names → this port's
+/// parameter paths. Blocks from `trunk_layers` on are the `NextN`/MTP
+/// blocks, mapped to `model.mtp.{i}.*` (dense or routed); a routed file
+/// (`routed`) leaves its expert banks to the pool
+/// ([`routed_experts`]).
+fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bool) -> Option<GgufMap> {
     match info.name.as_str() {
         "token_embd.weight" => {
             return Some(GgufMap::Rename("model.embed_tokens.weight".into()));
@@ -513,8 +568,19 @@ fn gguf_tensor_map(info: &GgufTensorInfo, trunk_layers: usize) -> Option<GgufMap
     let rest = info.name.strip_prefix("blk.")?;
     let (layer, field) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
+    if routed && field.ends_with("_exps.weight") {
+        return Some(GgufMap::Skip); // read by the expert pool
+    }
     if layer >= trunk_layers {
-        return Some(GgufMap::Skip); // the NextN/MTP draft block
+        let i = layer - trunk_layers;
+        let mapped = match field {
+            "nextn.eh_proj.weight" => "eh_proj.weight".to_string(),
+            "nextn.enorm.weight" => "enorm.weight".to_string(),
+            "nextn.hnorm.weight" => "hnorm.weight".to_string(),
+            "nextn.shared_head_norm.weight" => "head_norm.weight".to_string(),
+            f => format!("layer.{}", qwen35_field(f)?),
+        };
+        return Some(GgufMap::Rename(format!("model.mtp.{i}.{mapped}")));
     }
     if field == "ssm_conv1d.weight" {
         // ggml stores the depthwise kernel squeezed [k, channels]; the
@@ -556,6 +622,12 @@ pub(crate) fn qwen35_field(field: &str) -> Option<&'static str> {
         "ffn_gate.weight" => "mlp.gate_proj.weight",
         "ffn_up.weight" => "mlp.up_proj.weight",
         "ffn_down.weight" => "mlp.down_proj.weight",
+        // Routed FFN: the shared expert, its gate and the router.
+        "ffn_gate_shexp.weight" => "mlp.gate_proj.weight",
+        "ffn_up_shexp.weight" => "mlp.up_proj.weight",
+        "ffn_down_shexp.weight" => "mlp.down_proj.weight",
+        "ffn_gate_inp.weight" => "router.weight",
+        "ffn_gate_inp_shexp.weight" => "shared_gate",
         _ => return None,
     })
 }
@@ -599,13 +671,20 @@ pub fn load_from_gguf_quantized(
     let config = Qwen35Config::from_gguf(&f).map_err(parse)?;
     let untied = f.tensor("output.weight").is_some();
     let trunk = config.num_layers;
-    let mut model = build(&config, device, untied);
+    let routed = routed_header(&f);
+    // NextN blocks load for dense and routed files alike: either drafts
+    // through the shared MTP graph.
+    let mtp = mtp_layers(&f);
+    let mut model = build_routed(&config, device, untied, routed.map(|r| r.0), mtp);
 
     // The pack-less path: every tensor is read and quantized straight out of
     // the GGUF, which on a spinning array is the slowest load there is. Bytes
     // come from the tensors' own on-disk sizes, so the rate reported is the
     // disk's, not the f32 expansion's.
-    let expected = expected_tensor_count(&config, untied);
+    // A dense NextN block: its own tensors, whatever the converter kept
+    // (each must still map, or the load fails on the name).
+    let dense_mtp = f.tensors.iter().filter(|t| t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, _)| l.parse::<usize>().ok()).is_some_and(|l| l >= trunk)).count();
+    let expected = expected_tensor_count(&config, untied) + routed.map_or(dense_mtp, |_| 2 * trunk + 17 * mtp);
     crate::progress::begin(
         crate::progress::Phase::Loading,
         expected as u64,
@@ -614,7 +693,7 @@ pub fn load_from_gguf_quantized(
     let mut assigned = 0usize;
     let mut bytes_read = 0u64;
     for info in &f.tensors {
-        let mapped = gguf_tensor_map(info, trunk)
+        let mapped = gguf_tensor_map_routed(info, trunk, routed.is_some())
             .ok_or_else(|| parse(format!("unmapped tensor name '{}'", info.name)))?;
         let (name, shape) = match mapped {
             GgufMap::Skip => continue,
@@ -645,11 +724,29 @@ pub fn load_from_gguf_quantized(
             "GGUF supplied {assigned} trunk tensors, the architecture needs {expected}"
         )));
     }
+    // The file's own k-quant blocks run natively (the `weights-precision`
+    // knob may still pick f32 or Q8 per machine).
+    let model = if policy == QuantPolicy::Off {
+        let routed_map = routed.is_some();
+        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)?
+    } else {
+        model
+    };
+    let experts = match routed {
+        None => None,
+        Some((n_experts, top_k)) => {
+            let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
+            let rows = routed_experts(&f, trunk + mtp, n_experts, device).map_err(parse)?;
+            let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
+            Some(Qwen35Experts { n_experts, top_k, pool })
+        }
+    };
     Ok(LoadedQwen35 {
         model,
         config,
         tokenizer_config: None,
         ffn_pool: None,
+        experts,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -658,6 +755,89 @@ pub fn load_from_gguf_quantized(
 fn dims_usize<'a>(dims: impl Iterator<Item = &'a u64>) -> Result<Vec<usize>, String> {
     dims.map(|&d| usize::try_from(d).map_err(|_| format!("dimension {d} does not fit usize")))
         .collect()
+}
+
+/// A routed (`qwen35moe`) header's `(expert_count, expert_used_count)`.
+fn routed_header(f: &GgufFile) -> Option<(usize, usize)> {
+    let arch = f.architecture()?;
+    let n = |k: &str| f.get(&format!("{arch}.{k}")).and_then(GgufValue::as_u64).and_then(|v| usize::try_from(v).ok());
+    Some((n("expert_count")?, n("expert_used_count")?)).filter(|&(e, k)| e > 0 && k > 0)
+}
+
+/// The header's `NextN` block count.
+fn mtp_layers(f: &GgufFile) -> usize {
+    f.architecture()
+        .and_then(|a| f.get(&format!("{a}.nextn_predict_layers")))
+        .and_then(GgufValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+/// Every routed expert of blocks `0..layers` as pool units
+/// (`[layer][expert]`), each projection the file's own blocks: a native
+/// k-quant site ([`crate::nn::kquant`], tuned under the file's weights id
+/// by the `weights-precision` knob) where the host runs them, else
+/// dequantized f32 ([`crate::import::with_float_load`], other devices).
+fn routed_experts(
+    f: &GgufFile,
+    layers: usize,
+    n_experts: usize,
+    device: &Device,
+) -> Result<Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>>, String> {
+    use crate::nn::kquant::{self, KQuantWeight, Kind};
+    use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
+    let group = crate::auto::file_id(&f.path);
+    let native = kquant::supported(device) && !crate::import::float_load();
+    let mut rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = Vec::with_capacity(layers);
+    for layer in 0..layers {
+        // Per projection: one param per expert.
+        let mut banks: Vec<Vec<(Param<Tensor<2>>, u64)>> = Vec::with_capacity(3);
+        for part in ["gate", "up", "down"] {
+            let name = format!("blk.{layer}.ffn_{part}_exps.weight");
+            let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
+            let &[inp, out, e] = info.dims.as_slice() else {
+                return Err(format!("{name}: dims {:?}, want 3", info.dims));
+            };
+            let (inp, out, e) = (usize::try_from(inp).map_err(|e| e.to_string())?, usize::try_from(out).map_err(|e| e.to_string())?, usize::try_from(e).map_err(|e| e.to_string())?);
+            if e != n_experts {
+                return Err(format!("{name}: {e} experts, the header says {n_experts}"));
+            }
+            let kind = Kind::of(info.dtype).filter(|_| native);
+            let mut ws = Vec::with_capacity(e);
+            if let Some(kind) = kind {
+                let raw = f.read_tensor_raw(&name).map_err(|e| e.to_string())?;
+                let per = raw.len() / e;
+                for x in 0..e {
+                    let w = KQuantWeight::new(kind, out, inp, raw[x * per..(x + 1) * per].to_vec())
+                        .ok_or_else(|| format!("{name}: expert {x} is not whole {kind:?} blocks"))?;
+                    ws.push((kquant::param(w, device, &group), per as u64));
+                }
+            } else {
+                let values = f.read_tensor_f32(&name).map_err(|e| e.to_string())?;
+                let per = out * inp;
+                for x in 0..e {
+                    let w = device_tensor::<2>(values[x * per..(x + 1) * per].to_vec(), [out, inp], device).transpose();
+                    ws.push((Param::from_tensor(w), (per * 4) as u64));
+                }
+            }
+            banks.push(ws);
+        }
+        let mut down = banks.pop().expect("down").into_iter();
+        let mut up = banks.pop().expect("up").into_iter();
+        let gate = banks.pop().expect("gate");
+        let row = gate
+            .into_iter()
+            .map(|(g, gb)| {
+                let (u, ub) = up.next().expect("one up per expert");
+                let (d, db) = down.next().expect("one down per expert");
+                let precision = kquant::precision_of(&g);
+                let tier = crate::tier::Tier { device: 0, precision };
+                std::sync::Arc::new(DeviceExpert::new(ExpertWeights { gate: g, up: u, down: d }, device.clone(), tier, gb + ub + db)) as std::sync::Arc<dyn ExpertExec>
+            })
+            .collect();
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// How many trunk tensors a checkpoint must supply (the completeness gate's
@@ -795,6 +975,18 @@ fn assign_layer_field(
         "mlp.gate_proj.weight" => layer.mlp.gate_proj.weight = Param::from_tensor(raw.linear()?),
         "mlp.up_proj.weight" => layer.mlp.up_proj.weight = Param::from_tensor(raw.linear()?),
         "mlp.down_proj.weight" => layer.mlp.down_proj.weight = Param::from_tensor(raw.linear()?),
+        "router.weight" => {
+            // The router stays f32 (never activation-quantized).
+            let &[out, inp] = raw.shape else {
+                return Err(format!("router must be 2-D, got {:?}", raw.shape));
+            };
+            let w = device_tensor::<2>(raw.values, [out, inp], raw.device).transpose();
+            layer.router.as_mut().ok_or_else(|| format!("'{name}' on a dense layer"))?.weight = Param::from_tensor(w);
+        }
+        "shared_gate" => {
+            let v = raw.vector()?;
+            *layer.shared_gate.as_mut().ok_or_else(|| format!("'{name}' on a dense layer"))? = Param::from_tensor(v);
+        }
         _ => {
             if let Some(attn_field) = field.strip_prefix("self_attn.") {
                 let attn = layer.self_attn.as_mut().ok_or_else(|| {
@@ -864,6 +1056,22 @@ fn assign_param(
         _ => {}
     }
 
+    if let Some(rest) = name.strip_prefix("model.mtp.") {
+        let (i, field) = rest.split_once('.').ok_or_else(|| format!("bad MTP path '{name}'"))?;
+        let i: usize = i.parse().map_err(|_| format!("bad MTP index in '{name}'"))?;
+        let mtp = model.mtp.get_mut(i).ok_or_else(|| format!("MTP block {i} out of range"))?;
+        match field {
+            "eh_proj.weight" => mtp.eh_proj.weight = Param::from_tensor(raw.linear()?),
+            "enorm.weight" => mtp.enorm.gamma = Param::from_tensor(raw.vector()?),
+            "hnorm.weight" => mtp.hnorm.gamma = Param::from_tensor(raw.vector()?),
+            "head_norm.weight" => mtp.head_norm.gamma = Param::from_tensor(raw.vector()?),
+            f => {
+                let f = f.strip_prefix("layer.").ok_or_else(|| format!("unknown MTP field '{f}'"))?;
+                return assign_layer_field(&mut mtp.layer, name, f, raw);
+            }
+        }
+        return Ok(());
+    }
     let rest = name
         .strip_prefix("model.layers.")
         .ok_or_else(|| format!("unknown parameter path '{name}'"))?;
@@ -1226,6 +1434,7 @@ pub fn load_from_pack_layered(
         config,
         tokenizer_config: None,
         ffn_pool: None,
+        experts: None,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -1560,6 +1769,7 @@ fn load_from_pack_inner(
         config,
         tokenizer_config: None,
         ffn_pool: None,
+        experts: None,
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -2342,8 +2552,98 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A routed toy (`qwen35moe` shape): 4 experts top-2 plus a gated
+    /// shared expert per layer, and one `NextN` block (pool row 3).
+    fn toy_routed() -> LoadedQwen35 {
+        use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
+        let cfg = toy_config();
+        let device = crate::backend::cpu_device();
+        let mut model = build_routed(&cfg, &device, false, Some(4), 1);
+        let rnd = |dims: [usize; 2]| Param::from_tensor(Tensor::<2>::random(dims, Distribution::Normal(0.0, 0.3), &device));
+        for l in model.layers.iter_mut().chain(model.mtp.iter_mut().map(|m| &mut m.layer)) {
+            l.shared_gate = Some(Param::from_tensor(Tensor::<1>::random([cfg.hidden_size], Distribution::Normal(0.0, 0.3), &device)));
+        }
+        let rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = (0..cfg.num_layers + 1)
+            .map(|_| {
+                (0..4)
+                    .map(|_| {
+                        let w = ExpertWeights { gate: rnd([16, 8]), up: rnd([16, 8]), down: rnd([8, 16]) };
+                        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+                        std::sync::Arc::new(DeviceExpert::new(w, device.clone(), tier, 0)) as std::sync::Arc<dyn ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect();
+        let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
+        let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
+        LoadedQwen35 {
+            model,
+            config: cfg,
+            tokenizer_config: None,
+            ffn_pool: None,
+            experts: Some(Qwen35Experts { n_experts: 4, top_k: 2, pool }),
+            graph: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The routed graph drafts through its MTP graph (the shared graph
+    /// drafter), and speculative decoding over it — greedy and seeded —
+    /// emits exactly the plain tokens, with `DeltaNet` snapshot rollback.
+    #[test]
+    fn routed_mtp_speculation_equals_plain() {
+        let m = toy_routed();
+        let g = m.onboarded();
+        assert!(g.mtp.is_some(), "a NextN block becomes the graph's MTP graph");
+        assert!(g.nodes.iter().any(|n| matches!(n.block, crate::onboard::Block::Routed(_))));
+        // The drafter proposes from the trunk's tapped rows.
+        let device = crate::backend::cpu_device();
+        let mut cache = g.new_cache();
+        let prompt = [3u32, 17, 42, 9];
+        let _ = g.forward(&prompt, 0, &mut cache, &device);
+        let h = g.last_hidden(&cache).expect("tapped rows");
+        assert_eq!(h.dims(), [4, 16]);
+        let mut d = g.mtp_drafter().expect("an MTP drafter");
+        d.observe(0, h);
+        assert_eq!(d.propose(&prompt, 3).len(), 3);
+        drop(d);
+        crate::decode::spec_check::rollback_exact(g);
+        let (drafted, _) = crate::decode::spec_check::greedy_identical(g, 24);
+        assert!(drafted > 0, "speculation ran");
+        let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7 };
+        crate::decode::spec_check::identical(g, &seeded, 24);
+    }
+
+    /// A dense checkpoint's `NextN` block drafts through the same shared
+    /// MTP graph (its FFN converted like the trunk's), and speculation
+    /// over it emits exactly the plain tokens.
+    #[test]
+    fn dense_mtp_speculation_equals_plain() {
+        let cfg = toy_config();
+        let device = crate::backend::cpu_device();
+        let m = LoadedQwen35 {
+            model: build_routed(&cfg, &device, false, None, 1),
+            config: cfg,
+            tokenizer_config: None,
+            ffn_pool: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let g = m.onboarded();
+        assert!(g.mtp.is_some(), "a dense NextN block becomes the graph's MTP graph");
+        let mut cache = g.new_cache();
+        let prompt = [3u32, 17, 42, 9];
+        let _ = g.forward(&prompt, 0, &mut cache, &device);
+        let mut d = g.mtp_drafter().expect("an MTP drafter");
+        d.observe(0, g.last_hidden(&cache).expect("tapped rows"));
+        assert_eq!(d.propose(&prompt, 3).len(), 3);
+        drop(d);
+        let (drafted, _) = crate::decode::spec_check::greedy_identical(g, 24);
+        assert!(drafted > 0, "speculation ran");
     }
 
     /// The graph forward (every FFN converted to experts, keep-all) is
@@ -2594,6 +2894,7 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
         let spec = toy_fold_spec(&cfg, &["blk.1.attn_k.weight", "blk.2.attn_gate.weight"]);
@@ -2628,6 +2929,7 @@ mod tests {
             config: cfg_folded,
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -2655,6 +2957,7 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
         let c = step_logits(&bare, &ids, &device);
@@ -2935,6 +3238,32 @@ mod tests {
         assert_steps_close(&tensor, &fused);
     }
 
+    /// A verify-sized forward (several rows at once) through the fused host
+    /// step equals that many single-token steps: every row's logits, and
+    /// the state the next step reads.
+    #[test]
+    fn fused_gdn_rows_equal_single_steps() {
+        let _serial = FUSED_TOGGLE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let p = ORACLE_PREFIX.len();
+        let mut one = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut one, &device);
+        let mut singles: Vec<Vec<f32>> = ORACLE_DECODE.iter().enumerate().map(|(i, &id)| v(m.forward(&[id], p + i, &mut one, &device))).collect();
+        let mut rows = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut rows, &device);
+        let all = v(m.forward_rows(&ORACLE_DECODE, p, &mut rows, &device));
+        let vocab = all.len() / ORACLE_DECODE.len();
+        let mut batched: Vec<Vec<f32>> = all.chunks(vocab).map(<[f32]>::to_vec).collect();
+        let next = p + ORACLE_DECODE.len();
+        singles.push(v(m.forward(&[7], next, &mut one, &device)));
+        batched.push(v(m.forward(&[7], next, &mut rows, &device)));
+        assert_steps_close(&singles, &batched);
+    }
+
     /// The oracle's token script: a 3-token tensor-path prefill, then four
     /// single-token decode steps carrying the conv ring and the recurrent
     /// state from one step to the next.
@@ -2998,6 +3327,7 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -3065,6 +3395,7 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
         let clamp = LoadedQwen35 {
@@ -3075,6 +3406,7 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
 
@@ -3346,6 +3678,7 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
+            experts: None,
             graph: std::sync::OnceLock::new(),
         };
         m.model.embed_tokens = m.model.embed_tokens.clone().to_device(&card);

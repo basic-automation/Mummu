@@ -197,7 +197,9 @@ impl ExpertWeights {
     /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
-        self.swiglu_with(x, &|p| p.val())
+        use super::linear::project_param;
+        let acts = activation::silu(project_param(x.clone(), &self.gate)).mul(project_param(x, &self.up));
+        project_param(acts, &self.down)
     }
 
     /// [`Self::swiglu`] with each weight prepared by `prep` first (the
@@ -211,7 +213,7 @@ impl ExpertWeights {
     /// Per-row `sum(silu(x · gate)²)`: the router's energy proxy.
     fn gate_energy(&self, x: Tensor<2>) -> Tensor<1> {
         let [rows, _] = x.dims();
-        activation::silu(super::linear::project(x, self.gate.val()))
+        activation::silu(super::linear::project_param(x, &self.gate))
             .powf_scalar(2.0)
             .sum_dim(1)
             .reshape([rows])
@@ -350,11 +352,73 @@ impl SparseMoePerExpert {
         }
     }
 
+    /// The decode step (one token) of [`Self::run_local`] with every active
+    /// expert in one call per stage: their `gate`/`up` GEMVs in one parallel
+    /// region, their `down` GEMVs in another
+    /// ([`crate::flex::kernels::gemv_q4n_auto_multi`]), the weighted sum in
+    /// expert order. Each expert's arithmetic is the loop's (same twin, same
+    /// activation quantization, same activation ops), so the result is the
+    /// same bits; only the many small calls are gone. `None` when not a
+    /// single host token over packed experts (or under the check hook).
+    fn run_local_grouped(&self, xt: &Tensor<2>, routing: &Routing) -> Option<Tensor<2>> {
+        let [bt, h] = xt.dims();
+        if bt != 1 || experts_only() || super::refarith::enabled() {
+            return None;
+        }
+        type Twins = [std::sync::Arc<crate::flex::kernels::PackedQ4>; 3];
+        let active: Vec<(usize, f32)> = routing
+            .per_expert
+            .iter()
+            .enumerate()
+            .filter(|(_, (rows, _))| !rows.is_empty())
+            .map(|(e, (_, w))| (e, w[0]))
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let twins: Vec<Twins> = active
+            .iter()
+            .map(|&(e, _)| {
+                let w = &self.experts[e];
+                let t = |p: &Param<Tensor<2>>| super::packed_gemv::host_twin(&p.val());
+                Some([t(&w.gate)?, t(&w.up)?, t(&w.down)?])
+            })
+            .collect::<Option<_>>()?;
+        let device = xt.device();
+        let x: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().ok()?;
+        let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
+            twins.iter().flat_map(|t| [(&*t[0], &x[..]), (&*t[1], &x[..])]).collect();
+        let gu = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+        let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&device, crate::backend::float_dtype(&device)));
+        // The loop's activation ops, on the same tensors.
+        let acts: Vec<Vec<f32>> = gu
+            .chunks(2)
+            .map(|p| {
+                activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
+            })
+            .collect();
+        let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
+            twins.iter().zip(&acts).map(|(t, a)| (&*t[2], &a[..])).collect();
+        let ys = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+        let mut out = vec![0f32; h];
+        for ((_, w), y) in active.iter().zip(&ys) {
+            for (d, &v) in out.iter_mut().zip(y) {
+                // Two roundings, as the loop's scale-then-scatter-add.
+                let scaled = v * w;
+                *d += scaled;
+            }
+        }
+        Some(Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [1, h]), (&device, crate::backend::float_dtype(&device))))
+    }
+
     /// Expert compute on this module's own (same-backend) experts: gather →
     /// three 2-D matmuls (never reshaping the possibly-packed weights) →
     /// scatter-add of the weighted outputs. `[bt, h]` → `[bt, h]`.
     #[must_use]
     pub fn run_local(&self, xt: &Tensor<2>, routing: &Routing) -> Tensor<2> {
+        if let Some(y) = self.run_local_grouped(xt, routing) {
+            return y;
+        }
         let [bt, h] = xt.dims();
         let ambient = xt.dtype();
         let device = xt.device();
@@ -594,6 +658,18 @@ pub trait ExpertExec: Send + Sync {
     fn gate_energy(&self, _x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
         vec![f32::INFINITY; rows]
     }
+    /// A view expert's neuron ranges in its layer's whole weights
+    /// ([`ExpertPool::set_whole`]), ascending: what the grouped path gathers
+    /// to run every active expert of a layer in one call. `None` for an
+    /// expert that holds weights of its own (or a staged copy).
+    /// The pool's router gate sample stride, for a unit that computes its
+    /// own gate energy ([`ExpertPool::set_probe_stride`]).
+    fn set_probe_stride(&self, _stride: usize) {}
+
+    fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
+        None
+    }
+
     /// Sequence form: the output channels (indices into the layer's output)
     /// this expert writes, in the order [`Self::run_seq`] emits them. Empty
     /// for a row expert of a pool that never runs sequences.
@@ -631,6 +707,87 @@ pub trait ExpertExec: Send + Sync {
     }
 }
 
+/// A staged copy ([`ExpertExec::copy_to`]) as the pool serves it: operands
+/// move to the copy's device and results back to the caller's, so a copy
+/// whose own run paths assume caller-resident operands (a layer view's
+/// conv or projection) still runs when the miss split or a placement tier
+/// puts it on another device. `move_to` is a no-op when the devices match.
+struct OnDevice {
+    inner: std::sync::Arc<dyn ExpertExec>,
+    device: Device,
+}
+
+impl ExpertExec for OnDevice {
+    fn tier(&self) -> crate::tier::Tier {
+        self.inner.tier()
+    }
+    fn resident_bytes(&self) -> u64 {
+        self.inner.resident_bytes()
+    }
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        self.inner.run(x, rows, hidden)
+    }
+    fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
+        self.inner.run_tensor_resident(crate::backend::move_to(x, &self.device))
+    }
+    fn disable_native(&self) {
+        self.inner.disable_native();
+    }
+    fn stageable(&self) -> bool {
+        self.inner.stageable()
+    }
+    fn stage_bytes(&self) -> u64 {
+        self.inner.stage_bytes()
+    }
+    fn stage(&self, device: &Device) {
+        self.inner.stage(device);
+    }
+    fn stages_in_place(&self) -> bool {
+        self.inner.stages_in_place()
+    }
+    fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        self.inner.copy_to(device)
+    }
+    fn evict(&self) {
+        self.inner.evict();
+    }
+    fn is_staged(&self) -> bool {
+        self.inner.is_staged()
+    }
+    fn on_host(&self) -> bool {
+        self.inner.on_host()
+    }
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let caller = x.device();
+        crate::backend::move_to(self.inner.run_tensor(crate::backend::move_to(x, &self.device)), &caller)
+    }
+    fn gate_energy(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        self.inner.gate_energy(x, rows, hidden)
+    }
+    fn set_probe_stride(&self, stride: usize) {
+        self.inner.set_probe_stride(stride);
+    }
+    fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
+        self.inner.view_ranges()
+    }
+    fn out_channels(&self) -> &[usize] {
+        self.inner.out_channels()
+    }
+    fn halo(&self) -> (usize, usize) {
+        self.inner.halo()
+    }
+    fn run_seq(&self, x: Tensor<3>, expert: usize, state: &mut SeqState) -> Tensor<3> {
+        let caller = x.device();
+        crate::backend::move_to(self.inner.run_seq(crate::backend::move_to(x, &self.device), expert, state), &caller)
+    }
+    fn seq_energy(&self, x: &Tensor<3>) -> f32 {
+        self.inner.seq_energy(&crate::backend::move_to(x.clone(), &self.device))
+    }
+    fn int8_groups(&self) -> u64 {
+        self.inner.int8_groups()
+    }
+}
+
 /// [`ExpertWeights`] on a concrete backend's device, exposed as an
 /// [`ExpertExec`]. Generic over `B`, so a pool can mix CPU, wgpu and CUDA
 /// experts — each at its own precision — behind one trait object.
@@ -654,13 +811,24 @@ impl DeviceExpert {
 }
 
 impl ExpertWeights {
+    /// Bytes a staged copy holds when any weight is held natively (a
+    /// k-quant site, dequantized to f32 by [`Self::copied_to`]); `None`:
+    /// the copy keeps the tensors' own storage.
+    #[must_use]
+    pub fn staged_bytes(&self) -> Option<u64> {
+        let ws = [&self.gate, &self.up, &self.down];
+        ws.iter().any(|p| super::kquant::site(&p.id).is_some()).then(|| {
+            ws.iter().map(|p| p.val().dims().iter().product::<usize>() as u64 * 4).sum()
+        })
+    }
+
     /// These weights moved onto `device` (handles, no re-rounding).
     #[must_use]
     pub fn copied_to(&self, device: &Device) -> Self {
         Self {
-            gate: burn::module::Param::from_tensor(self.gate.val().to_device(device)),
-            up: burn::module::Param::from_tensor(self.up.val().to_device(device)),
-            down: burn::module::Param::from_tensor(self.down.val().to_device(device)),
+            gate: burn::module::Param::from_tensor(super::kquant::value(&self.gate).to_device(device)),
+            up: burn::module::Param::from_tensor(super::kquant::value(&self.up).to_device(device)),
+            down: burn::module::Param::from_tensor(super::kquant::value(&self.down).to_device(device)),
         }
     }
 }
@@ -684,12 +852,16 @@ where
         !crate::backend::is_flex(&self.device)
     }
 
+    /// A copy holds the weights as [`ExpertWeights::copied_to`] makes them:
+    /// a natively held (k-quant) weight is dequantized to f32 there, four
+    /// bytes a parameter, not its file bytes.
     fn stage_bytes(&self) -> u64 {
-        self.bytes
+        self.weights.staged_bytes().unwrap_or(self.bytes)
     }
 
     fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
-        Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, self.bytes)))
+        let bytes = self.weights.staged_bytes().unwrap_or(self.bytes);
+        Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, bytes)))
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -730,7 +902,7 @@ where
             self.weights.swiglu(xt)
         } else {
             self.weights.swiglu_with(xt, &|p| {
-                let t = p.val();
+                let t = super::kquant::value(p);
                 match t.dtype() {
                     DType::QFloat(_) => t.dequantize(),
                     _ => t,
@@ -795,10 +967,17 @@ pub struct ExpertPool {
     /// FFN (same weights, same summation order), no routing. `None` for
     /// pools of separately stored experts.
     whole: Vec<std::sync::RwLock<Option<(ExpertWeights, Option<super::hadamard::LayerHadamard>)>>>,
+    /// Per layer, how many leading units the whole weights cover (the near
+    /// tier); the units after them are the far tier: clusters held on other
+    /// devices (a partitioned pack's remote share), run beside the whole
+    /// layer and summed onto it.
+    near: Vec<std::sync::atomic::AtomicUsize>,
     /// The router's keep-fraction (f32 bits): per row, the remote units
     /// whose gate energy covers this share of the row's total run, the rest
     /// are skipped. `1.0` = every unit runs (the exact path).
     keep: std::sync::atomic::AtomicU32,
+    /// The router's gate sample stride ([`probe_ranges`]): 1 = whole gate.
+    probe_stride: std::sync::atomic::AtomicUsize,
     /// Cap on a routed MoE's top-k (0 = the model's own k).
     k_cap: std::sync::atomic::AtomicUsize,
     /// Hot/cold placement: `hot[layer][e]` marks units in the fast tier.
@@ -823,6 +1002,9 @@ pub struct ExpertPool {
     miss_device: std::sync::RwLock<Option<Device>>,
     /// Per layer, the AIMD controller over that share (per-mille).
     miss_ctl: std::sync::Mutex<std::collections::HashMap<usize, crate::adapt::Controller>>,
+    /// Per layer and kept-fraction quarter: measured ns of a partial
+    /// sequence layer gathered / whole-then-picked, and calls so far.
+    seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
 }
 
 impl ExpertPool {
@@ -846,12 +1028,15 @@ impl ExpertPool {
             .map(|l| (0..l.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect())
             .collect();
         let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
+        let near = slots.iter().map(|l| std::sync::atomic::AtomicUsize::new(l.len())).collect();
         let staged = slots.iter().map(|l| (0..l.len()).map(|_| std::sync::RwLock::new(None)).collect()).collect();
         Self {
             staged,
             placement: std::sync::Mutex::new(None),
             whole,
+            near,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+            probe_stride: std::sync::atomic::AtomicUsize::new(1),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
             hot,
             cold_pool: std::sync::RwLock::new(None),
@@ -865,6 +1050,7 @@ impl ExpertPool {
             transient: std::sync::Mutex::new(std::collections::HashMap::new()),
             miss_device: std::sync::RwLock::new(None),
             miss_ctl: std::sync::Mutex::new(std::collections::HashMap::new()),
+            seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             slots: slots
                 .into_iter()
                 .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
@@ -876,6 +1062,31 @@ impl ExpertPool {
                 std::sync::atomic::AtomicU64::new(0),
             ],
         }
+    }
+
+    /// Units of `layer` the whole weights cover (the near tier; the rest
+    /// are the far tier).
+    #[must_use]
+    pub fn near(&self, layer: usize) -> usize {
+        self.near[layer].load(std::sync::atomic::Ordering::Relaxed).min(self.row_len(layer))
+    }
+
+    /// Mark the first `n` units of `layer` as the near tier (what its whole
+    /// weights cover).
+    pub fn set_near(&self, layer: usize, n: usize) {
+        self.near[layer].store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Does `layer` have far-tier units?
+    #[must_use]
+    pub fn has_far(&self, layer: usize) -> bool {
+        self.near(layer) < self.row_len(layer)
+    }
+
+    /// The far-tier units of `layer`.
+    #[must_use]
+    pub fn far_units(&self, layer: usize) -> Vec<std::sync::Arc<dyn ExpertExec>> {
+        (self.near(layer)..self.row_len(layer)).map(|e| self.home(layer, e)).collect()
     }
 
     /// Give `layer` its whole `SwiGLU` weights (its units being views into
@@ -911,6 +1122,29 @@ impl ExpertPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map(|(w, _)| w.clone())
+    }
+
+    /// The near tier of `layer` at keep-all: its whole weights, fused
+    /// (`None` without whole weights).
+    #[must_use]
+    pub fn run_near(&self, layer: usize, xt: Tensor<2>) -> Option<Tensor<2>> {
+        let guard = self.whole[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (w, had) = guard.as_ref()?;
+        let _s = crate::prof::scope("dense.whole");
+        Some(match had {
+            None => w.swiglu(xt),
+            Some(h) => {
+                use super::hadamard::Fold;
+                use super::linear::project_param as project;
+                let f = h.folds;
+                let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
+                let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
+                let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
+                let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
+                project(act, &w.down)
+            }
+        })
     }
 
     /// Does `layer` run fused at keep-all?
@@ -1021,6 +1255,7 @@ impl ExpertPool {
             let cell = &self.staged[layer][expert];
             let held = cell.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
             if !held && let Some(copy) = home.copy_to(device) {
+                let copy: std::sync::Arc<dyn ExpertExec> = std::sync::Arc::new(OnDevice { inner: copy, device: device.clone() });
                 *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(copy);
             }
         }
@@ -1250,6 +1485,17 @@ impl ExpertPool {
     /// panic if an executor's partial does not read back as f32, or if an
     /// executor's native matmul fails again after the one-shot downgrade.
     pub fn run_dense_pending(&self, layer: usize, xt: &Tensor<2>) -> Option<PendingRemote> {
+        self.run_units_pending(layer, xt, 0)
+    }
+
+    /// The far tier of `layer` (units `near..`) at keep-all, enqueued as
+    /// [`Self::run_dense_pending`] does: what overlaps the near tier's whole
+    /// layer. `None` without far units or while the router skips.
+    pub fn far_pending(&self, layer: usize, xt: &Tensor<2>) -> Option<PendingRemote> {
+        (self.has_far(layer) && !self.routed()).then(|| self.run_units_pending(layer, xt, self.near(layer))).flatten()
+    }
+
+    fn run_units_pending(&self, layer: usize, xt: &Tensor<2>, from: usize) -> Option<PendingRemote> {
         // Every cluster runs: a staged prediction for this layer was used.
         // The previous layer has resolved by now, so its lookahead staging
         // can go (this layer's stays until the next call).
@@ -1258,12 +1504,12 @@ impl ExpertPool {
             self.release_transient(prev);
         }
         let n = self.row_len(layer);
-        if n == 0 {
+        if n <= from {
             return None;
         }
         let [bt, _h] = xt.dims();
         let execs: Vec<std::sync::Arc<dyn ExpertExec>> =
-            (0..n).map(|e| self.get(layer, e)).collect();
+            (from..n).map(|e| self.get(layer, e)).collect();
 
         let mut by_device: Vec<(String, Vec<std::sync::Arc<dyn ExpertExec>>)> = Vec::new();
         for exec in &execs {
@@ -1274,7 +1520,7 @@ impl ExpertPool {
             }
         }
         for (e, _) in execs.iter().enumerate() {
-            self.hits[layer][e].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
+            self.hits[layer][from + e].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         }
         self.dense_rows[0].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
         self.dense_rows[1].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1377,6 +1623,20 @@ impl ExpertPool {
         // per-layer round trip that dominated the 27B's decode.
         super::router::observe(self, layer, &execs, &xt);
         let keep = self.keep_fraction();
+        if skip.is_none() && keep >= 1.0 && self.has_far(layer) && self.has_whole(layer) {
+            // Keep-all with a far tier: the far units go to their devices
+            // first, the near tier's whole layer runs meanwhile, and the
+            // far share is summed onto it.
+            let far = self.far_pending(layer, &xt);
+            let near = self.run_near(layer, xt)?;
+            return Some(match far.and_then(PendingRemote::resolve) {
+                Some(more) => {
+                    let d = near.device();
+                    near.add(more.to_device(&d))
+                }
+                None => near,
+            });
+        }
         if skip.is_none() && keep >= 1.0 {
             // Keep-all over a converted dense FFN: the whole layer, fused.
             if let Some((w, had)) = self.whole[layer]
@@ -1384,22 +1644,33 @@ impl ExpertPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_ref()
             {
+                let _s = crate::prof::scope("dense.whole");
                 return Some(match had {
                     None => w.swiglu(xt),
                     Some(h) => {
                         use super::hadamard::Fold;
-                        use super::linear::project;
+                        use super::linear::project_param as project;
                         let f = h.folds;
                         let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
                         let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                        let g = activation::silu(project(pick(f.has(Fold::Gate)), w.gate.val()));
-                        let act = g.mul(project(pick(f.has(Fold::Up)), w.up.val()));
+                        let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                        let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
                         let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
-                        project(act, w.down.val())
+                        project(act, &w.down)
                     }
                 });
             }
+            let _s = crate::prof::scope("dense.exact");
             return self.run_dense_exact(layer, &execs, &xt);
+        }
+        let _s = crate::prof::scope("dense.skip");
+
+        // Under the `set_experts_only` check hook the units run one by one
+        // below (the reference loop).
+        if !experts_only()
+            && let Some(y) = self.run_dense_grouped(layer, &execs, &xt, skip, keep)
+        {
+            return Some(y);
         }
 
         let host: Vec<f32> = xt
@@ -1469,6 +1740,211 @@ impl ExpertPool {
             burn::tensor::TensorData::new(out, [bt, h]),
             (&device, crate::backend::float_dtype(&device)),
         ))
+    }
+
+    /// The grouped partial path of [`Self::run_dense`]: when every unit is
+    /// a view into the layer's whole weights (no Hadamard folds, nothing
+    /// staged elsewhere), the active units of all rows run as ONE call per
+    /// projection over their coalesced neuron ranges. The gate runs once
+    /// for the whole layer (the router needs every unit's gate energy
+    /// anyway) and its active columns are reused; `up` and `down` touch only
+    /// the active ranges, so the cost follows the kept fraction. A row's
+    /// skipped units are masked to zero before `down`, and `down` sums every
+    /// kept neuron of a row in one accumulation: one final rounding, never a
+    /// sum of per-unit partials. `None` when the layer is not all views.
+    fn run_dense_grouped(
+        &self,
+        layer: usize,
+        execs: &[std::sync::Arc<dyn ExpertExec>],
+        xt: &Tensor<2>,
+        skip: Option<(f32, &[f32])>,
+        keep: f32,
+    ) -> Option<Tensor<2>> {
+        let (w, had) = self.whole[layer]
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        if had.is_some() {
+            return None;
+        }
+        let views: Vec<Vec<std::ops::Range<usize>>> =
+            execs.iter().map(|e| e.view_ranges().map(<[_]>::to_vec)).collect::<Option<_>>()?;
+        if views.iter().flatten().map(std::ops::Range::len).sum::<usize>() != w.gate.val().dims()[1] {
+            return None; // the views must partition the layer's neurons
+        }
+        let [bt, h] = xt.dims();
+        let device = xt.device();
+        // The router reads a sample of each unit's gate ([`probe_ranges`]),
+        // not the whole gate projection: the same per-column kernel a unit
+        // run alone reads ([`probe_energy`]), so both see the same energies.
+        let inter = w.gate.val().dims()[1];
+        // Per unit and row: the sampled gate energy; with it, the activated
+        // gate itself when the sample is the whole gate (reused below).
+        let energies_at = |stride: usize| -> (Vec<Vec<f32>>, Option<Tensor<2>>) {
+            let probes: Vec<Vec<std::ops::Range<usize>>> = views.iter().map(|v| probe_ranges(v, stride)).collect();
+            let all: Vec<std::ops::Range<usize>> = {
+                let mut v: Vec<_> = probes.iter().flatten().cloned().collect();
+                v.sort_by_key(|r| r.start);
+                v
+            };
+            let gp = activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, &all, false));
+            let width = gp.dims()[1];
+            let whole = (width == inter).then(|| gp.clone());
+            let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
+            let mut col = std::collections::HashMap::new();
+            let mut at = 0;
+            for r in &all {
+                col.insert(r.start, at);
+                at += r.len();
+            }
+            // Per unit and row: the sampled gate energy, scaled to the unit.
+            let energies = views
+                .iter()
+                .zip(&probes)
+                .map(|(v, p)| {
+                    let scale = probe_scale(v, p);
+                    (0..bt)
+                        .map(|r| {
+                            let row = &gh[r * width..(r + 1) * width];
+                            let e: f32 = p.iter().flat_map(|rg| row[col[&rg.start]..col[&rg.start] + rg.len()].iter()).map(|x| x * x).sum();
+                            e * scale
+                        })
+                        .collect()
+                })
+                .collect();
+            (energies, whole)
+        };
+        let stride = self.probe_stride();
+        let (energies, whole_gate) = energies_at(stride);
+        let rows_per_exec = Self::rows_from_energies(&energies, bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
+        if route_check() && stride > 1 {
+            // Check hook: the units the whole gate would pick on this input.
+            let exact = Self::rows_from_energies(&energies_at(1).0, bt, skip.map_or(0.0, |s| s.0), skip.map_or(&[][..], |s| s.1), keep);
+            for (a, b) in rows_per_exec.iter().zip(&exact) {
+                let both = a.iter().filter(|r| b.contains(r)).count() as u64;
+                let c = &ROUTE_AGREE;
+                c[0].fetch_add(both, std::sync::atomic::Ordering::Relaxed);
+                c[1].fetch_add(b.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                c[2].fetch_add(a.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        // The active units, their ranges coalesced (adjacent views merge).
+        let mut active: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
+        for (e, v) in views.iter().enumerate() {
+            if !rows_per_exec[e].is_empty() {
+                active.extend(v.iter().map(|r| (r.clone(), e)));
+            }
+        }
+        active.sort_by_key(|(r, _)| r.start);
+        let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for (r, _) in &active {
+            match ranges.last_mut() {
+                Some(last) if last.end == r.start => last.end = r.end,
+                _ => ranges.push(r.clone()),
+            }
+        }
+        for (e, rows) in rows_per_exec.iter().enumerate() {
+            let energy: f32 = rows.iter().map(|&r| energies[e][usize::try_from(r).expect("row")]).sum();
+            let milli = trunc_u64(energy * 1e3);
+            self.hits[layer][e].fetch_add(milli + rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.energy[layer][e].fetch_add(milli, std::sync::atomic::Ordering::Relaxed);
+            self.dense_rows[0].fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.dense_rows[1].fetch_add(bt as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.score_ran(layer, &|e| rows_per_exec.get(e).is_some_and(|r| !r.is_empty()));
+        self.release_transient(layer);
+        let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+        if sel == 0 {
+            // Nothing kept: skip the work entirely.
+            return Some(Tensor::<2>::zeros([bt, h], (&device, crate::backend::float_dtype(&device))));
+        }
+        let partial_rows = active.iter().any(|(_, e)| rows_per_exec[*e].len() < bt);
+        // Per row, 1 on the neurons it keeps, over `cols` ranges laid end to end.
+        let mask_over = |cols: &[std::ops::Range<usize>]| {
+            let width: usize = cols.iter().map(std::ops::Range::len).sum();
+            let mut mask = vec![0f32; bt * width];
+            let mut base = std::collections::HashMap::new();
+            let mut at = 0;
+            for c in cols {
+                base.insert(c.start, at);
+                at += c.len();
+            }
+            for (r, e) in &active {
+                // The coalesced range holding `r`.
+                let c = cols.iter().find(|c| c.start <= r.start && r.end <= c.end).expect("kept range");
+                let off = base[&c.start] + r.start - c.start;
+                for &row in &rows_per_exec[*e] {
+                    let row = usize::try_from(row).expect("row");
+                    mask[row * width + off..row * width + off + r.len()].fill(1.0);
+                }
+            }
+            Tensor::<2>::from_data(burn::tensor::TensorData::new(mask, [bt, width]), (&device, crate::backend::float_dtype(&device)))
+        };
+        // Two ways: the kept neurons gathered from the whole weights, or
+        // the whole layer with the skipped neurons masked (cheaper when the
+        // rows together keep most of it, or when the gathered kernel is
+        // slower per row than the whole-layer GEMM). Fastest by measurement.
+        // The activated gate over `cols`: picked from the router's whole gate
+        // when it read all of it, else computed for just those neurons.
+        let gate_over = |cols: &[std::ops::Range<usize>]| match &whole_gate {
+            Some(g) if cols.len() == 1 && cols[0] == (0..inter) => g.clone(),
+            Some(g) => Tensor::cat(cols.iter().map(|r| g.clone().narrow(1, r.start, r.len())).collect(), 1),
+            None => activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, cols, false)),
+        };
+        let gather = || {
+            let gsel = gate_over(&ranges);
+            let up = super::packed_gemv::project_ranges_param(xt.clone(), &w.up, &ranges, false);
+            let mut act = gsel.mul(up);
+            if partial_rows {
+                act = act.mul(mask_over(&ranges));
+            }
+            super::packed_gemv::project_ranges_param(act, &w.down, &ranges, true)
+        };
+        let dense = || {
+            use super::linear::project_param;
+            let g = whole_gate.clone().unwrap_or_else(|| activation::silu(project_param(xt.clone(), &w.gate)));
+            let act = g.mul(project_param(xt.clone(), &w.up));
+            project_param(act.mul(mask_over(&[0..inter])), &w.down)
+        };
+        let force = |t: Tensor<2>| {
+            let _ = t.into_data();
+        };
+        // Third: the whole layer unmasked (keep-all). Partial keep is a
+        // speed setting, so where it cannot beat keep-all the layer runs
+        // keep-all: never slower, and exact.
+        let keep_all = || w.swiglu(xt.clone());
+        let way = self.fastest(
+            layer,
+            sel * 4 / inter.max(1) + if bt > 1 { 4 } else { 0 },
+            &[&|| force(gather()), &|| force(dense()), &|| force(keep_all())],
+        );
+        Some(match way {
+            0 => gather(),
+            1 => dense(),
+            _ => keep_all(),
+        })
+    }
+
+    /// Per unit, the rows it runs from its gate `energies` (`[unit][row]`):
+    /// the coverage router at `keep < 1`, else the `tau` share of each row's
+    /// total (`local` + every unit).
+    fn rows_from_energies(energies: &[Vec<f32>], bt: usize, tau: f32, local: &[f32], keep: f32) -> Vec<Vec<i32>> {
+        if keep < 1.0 {
+            return coverage_route(energies, local, bt, keep);
+        }
+        let mut total: Vec<f32> = local.to_vec();
+        total.resize(bt, 0.0);
+        for energy in energies {
+            for (tot, &val) in total.iter_mut().zip(energy) {
+                *tot += val;
+            }
+        }
+        energies
+            .iter()
+            .map(|energy| {
+                (0..bt).filter(|&r| energy[r] >= tau * total[r]).map(|r| i32::try_from(r).expect("token row fits i32")).collect()
+            })
+            .collect()
     }
 
     /// The exact (no-skip) path of [`Self::run_dense`]: every executor of
@@ -1613,25 +2089,7 @@ impl ExpertPool {
             .iter()
             .map(|exec| exec.gate_energy(host, bt, h))
             .collect();
-        if keep < 1.0 {
-            return coverage_route(&energies, local_energy, bt, keep);
-        }
-        let mut total: Vec<f32> = local_energy.to_vec();
-        total.resize(bt, 0.0);
-        for energy in &energies {
-            for (tot, &val) in total.iter_mut().zip(energy) {
-                *tot += val;
-            }
-        }
-        energies
-            .iter()
-            .map(|energy| {
-                (0..bt)
-                    .filter(|&r| energy[r] >= tau * total[r])
-                    .map(|r| i32::try_from(r).expect("token row fits i32"))
-                    .collect()
-            })
-            .collect()
+        Self::rows_from_energies(&energies, bt, tau, local_energy, keep)
     }
 
     /// Routing hits since the last call (token-rows served per expert),
@@ -1828,6 +2286,25 @@ impl ExpertPool {
     #[must_use]
     pub fn keep_fraction(&self) -> f32 {
         f32::from_bits(self.keep.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The router's gate sample stride (1: the whole gate).
+    #[must_use]
+    pub fn probe_stride(&self) -> usize {
+        self.probe_stride.load(std::sync::atomic::Ordering::Relaxed).max(1)
+    }
+
+    /// Set the router's gate sample stride (every `stride`-th 32-neuron
+    /// block of each unit's gate estimates its energy): what
+    /// [`crate::auto`]'s router-sample knob turns. Units read it too, so a
+    /// unit run alone routes the same.
+    pub fn set_probe_stride(&self, stride: usize) {
+        self.probe_stride.store(stride.max(1), std::sync::atomic::Ordering::Relaxed);
+        for l in 0..self.num_layers() {
+            for e in 0..self.row_len(l) {
+                self.get(l, e).set_probe_stride(stride.max(1));
+            }
+        }
     }
 
     /// Set the router's keep-fraction (clamped to `(0, 1]`): what
@@ -2099,6 +2576,16 @@ impl ExpertPool {
     #[must_use]
     pub fn stageable(&self) -> bool {
         (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.home(l, e).stageable()))
+    }
+
+    /// Is this a sequence pool (units with output channels, run as views
+    /// by the layer's own grouped executor on its device)? Its staged
+    /// copies give that executor's bits only on the same kind of device,
+    /// and keep-all never serves them, so a tier on another device buys
+    /// nothing and costs exactness.
+    #[must_use]
+    pub fn sequence_form(&self) -> bool {
+        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| !self.home(l, e).out_channels().is_empty()))
     }
 
     /// Bytes one lookahead may stage.
@@ -2915,6 +3402,38 @@ mod tests {
         assert!(d1 <= 1.0, "decode GEMV vs dequantized path: {d1}");
     }
 
+    /// The decode step with every routed expert in one call per stage is
+    /// the per-expert loop, bit for bit.
+    #[test]
+    fn routed_decode_grouped_is_the_loop() {
+        // The grouped path needs the VNNI twin on: hold off the tests that
+        // force it off.
+        let _twin = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::quant::{QuantPolicy, quantize_weight};
+        use burn::tensor::Distribution;
+        let device = crate::backend::cpu_device();
+        let (h, inter, n_exp) = (64usize, 128usize, 8usize);
+        let r = |a: usize, b: usize| Tensor::<2>::random([a, b], Distribution::Uniform(-0.5, 0.5), &device);
+        let q = |t: Tensor<2>| Param::from_tensor(quantize_weight(QuantPolicy::Q4, t));
+        let m = SparseMoePerExpert {
+            gate: crate::nn::linear_from(r(h, n_exp), None),
+            experts: (0..n_exp).map(|_| ExpertWeights { gate: q(r(h, inter)), up: q(r(h, inter)), down: q(r(inter, h)) }).collect(),
+        };
+        for seed in 0..4 {
+            let x = Tensor::<2>::random([1, h], Distribution::Uniform(-1.0, 1.0 + seed as f64), &device);
+            for k in [1, 4, 8] {
+                let _hook = experts_only_lock();
+                let routing = m.route(x.clone(), k, true);
+                assert!(m.run_local_grouped(&x, &routing).is_some(), "grouped path engages");
+                let g = vec2(m.run_local(&x, &routing));
+                set_experts_only(true);
+                let a = vec2(m.run_local(&x, &routing));
+                set_experts_only(false);
+                assert_eq!(g, a, "top-{k}");
+            }
+        }
+    }
+
     /// A one-layer pool of host-backed [`DeviceExpert`]s over `moe`'s
     /// experts (two layers when `layers == 2`), plus the per-expert module.
     fn staged_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
@@ -2946,6 +3465,11 @@ mod tests {
 
     #[test]
     fn miss_split_never_changes_the_result_and_the_controller_moves() {
+        // The flex switches (VNNI twin, bounded head) and the experts-only
+        // hook are process-wide; tests that flip them hold these locks, so
+        // a flip never lands between this test's two runs.
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _hook = crate::nn::moe::experts_only_lock();
         let device = crate::backend::cpu_device();
         let (pool, local) = staged_pool(&device, 1);
         assert!(pool.stageable());
@@ -2953,14 +3477,18 @@ mod tests {
         let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([5, HIDDEN]));
         pool.set_miss_split(Some(device.clone()));
         assert_eq!(pool.miss_fraction(0), 0.0);
-        for _ in 0..4 {
+        for i in 0..4 {
             let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([5, HIDDEN]));
             for (a, b) in want.iter().zip(&got) {
                 assert!((a - b).abs() < 1e-5, "{a} vs {b}");
             }
+            // The first observation always counts as an improvement: grown.
+            // (Later ones are timed: a slower run may fall back to the best
+            // share, which can be 0, so only the first is deterministic.)
+            if i == 0 {
+                assert!(pool.miss_fraction(0) > 0.0);
+            }
         }
-        // The first observation always counts as an improvement: grown.
-        assert!(pool.miss_fraction(0) > 0.0);
         // Sent experts went back after the layer (none are hot).
         assert_eq!(pool.staged_bytes(), 0);
         assert_eq!(miss_count(7, 0.3), 2);
@@ -3182,29 +3710,106 @@ impl SeqState {
     }
 }
 
+/// The router's sample of a unit's neurons (`view`, 32-aligned ranges):
+/// every `stride`-th 32-neuron block, in the view's order, at least one.
+/// `1/stride` of the gate projection estimates each unit's gate energy
+/// ([`probe_scale`] scales it back), so routing costs a fraction of the
+/// layer. Stride 1 is the whole gate (the exact router); the stride is an
+/// auto knob ([`ExpertPool::set_probe_stride`]), judged and timed.
+#[must_use]
+pub(crate) fn probe_ranges(view: &[std::ops::Range<usize>], stride: usize) -> Vec<std::ops::Range<usize>> {
+    let stride = stride.max(1);
+    const BLOCK: usize = 32;
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    for r in view {
+        let mut s = r.start;
+        while s < r.end {
+            let e = (s + BLOCK).min(r.end);
+            if i % stride == 0 {
+                match out.last_mut() {
+                    Some(l) if l.end == s => l.end = e,
+                    _ => out.push(s..e),
+                }
+            }
+            i += 1;
+            s = e;
+        }
+    }
+    out
+}
+
+/// The factor from a unit's sampled gate energy to its whole one.
+#[must_use]
+pub(crate) fn probe_scale(view: &[std::ops::Range<usize>], probe: &[std::ops::Range<usize>]) -> f32 {
+    let n: usize = view.iter().map(std::ops::Range::len).sum();
+    let p: usize = probe.iter().map(std::ops::Range::len).sum();
+    n as f32 / p.max(1) as f32
+}
+
+static ROUTE_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ROUTE_AGREE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn route_check() -> bool {
+    ROUTE_CHECK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Check hook, not a setting: while on, every sampled-gate routing decision
+/// is compared with the whole gate's on the same input. Turning it on
+/// clears the tally.
+#[doc(hidden)]
+pub fn set_route_check(on: bool) {
+    for c in &ROUTE_AGREE {
+        c.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    ROUTE_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The route check's tally: (unit-row picks both made, picks the whole gate
+/// made, picks the sample made).
+#[doc(hidden)]
+#[must_use]
+pub fn route_check_tally() -> (u64, u64, u64) {
+    let l = |i: usize| ROUTE_AGREE[i].load(std::sync::atomic::Ordering::Relaxed);
+    (l(0), l(1), l(2))
+}
+
 static EXPERTS_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Check hook, not a setting: run sequence layers expert by expert even with
-/// every expert active (no grouped executor), so a test can confirm the
-/// experts alone reproduce the dense model. Off in normal use.
+/// Check hook, not a setting: run every expert alone (no grouped executor:
+/// sequence layers expert by expert even with every expert active, a dense
+/// FFN's kept units one call each), so a test or a benchmark can compare
+/// the experts alone with the grouped path. Off in normal use.
 #[doc(hidden)]
 pub fn set_experts_only(on: bool) {
     EXPERTS_ONLY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tests that flip [`set_experts_only`] hold this, so a parallel test's
+/// grouped run never sees the hook on (or its alone run off).
+#[cfg(test)]
+pub(crate) fn experts_only_lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    L.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn experts_only() -> bool {
     EXPERTS_ONLY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+
 impl ExpertPool {
     /// Run sequence layer `layer` on `x` (`layout`), output `out_dim`
-    /// channels. `grouped` is every expert of the layer as one executor (the
-    /// grouped GEMM over all of them, channels in layer order): with every
-    /// expert active and no carried state it runs instead of the experts one
-    /// by one. Otherwise the active experts (all at keep 1; by the coverage
-    /// router over [`ExpertExec::seq_energy`] below that) each run
-    /// [`ExpertExec::run_seq`] and their [`ExpertExec::out_channels`] are
-    /// scattered into the output; channels of skipped experts are zero.
+    /// channels. `grouped` is the layer's grouped executor: any set of its
+    /// output channel ranges in ONE call over the layer's whole weights (all
+    /// of them: the dense layer). The active experts (all at keep 1; by the
+    /// coverage router over [`ExpertExec::seq_energy`] below that) have
+    /// their channels coalesced into contiguous ranges and run in that one
+    /// call; channels of skipped experts are zero, and nothing runs when no
+    /// expert is kept. With carried state (recurrent experts), or under
+    /// [`set_experts_only`], each active expert runs alone
+    /// ([`ExpertExec::run_seq`]); experts are views run by the same grouped
+    /// executor over their own channels, so the result is the same bits.
     ///
     /// # Panics
     /// An expert's output disagrees with its channel list.
@@ -3214,7 +3819,7 @@ impl ExpertPool {
         x: Tensor<3>,
         layout: SeqLayout,
         out_dim: usize,
-        grouped: Option<&dyn Fn(Tensor<3>) -> Tensor<3>>,
+        grouped: Option<&dyn Fn(Tensor<3>, &[std::ops::Range<usize>]) -> Tensor<3>>,
         state: &mut SeqState,
     ) -> Tensor<3> {
         let n = self.row_len(layer);
@@ -3222,13 +3827,15 @@ impl ExpertPool {
         let count = |e: usize| {
             self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         };
+        let full = [0..out_dim];
+        let alone = experts_only();
         if keep >= 1.0
             && !state.carries()
-            && !experts_only()
+            && !alone
             && let Some(g) = grouped
         {
             (0..n).for_each(count);
-            return g(x);
+            return g(x, &full);
         }
         let execs: Vec<std::sync::Arc<dyn ExpertExec>> = (0..n).map(|e| self.get(layer, e)).collect();
         let active: Vec<usize> = if keep >= 1.0 {
@@ -3238,39 +3845,159 @@ impl ExpertPool {
             let rows = coverage_route(&energies, &[], 1, keep);
             (0..n).filter(|&e| !rows[e].is_empty()).collect()
         };
+        active.iter().for_each(|&e| count(e));
         let dim = layout.dim();
-        let mut parts = Vec::with_capacity(active.len() + 1);
-        let mut src = vec![usize::MAX; out_dim];
-        let mut at = 0;
-        let mut identity = active.len() == n;
-        for &e in &active {
-            count(e);
-            let y = execs[e].run_seq(x.clone(), e, state);
-            let chans = execs[e].out_channels();
-            assert_eq!(y.dims()[dim], chans.len(), "expert {e}: output vs channel list");
-            for &c in chans {
-                identity &= c == at;
-                src[c] = at;
-                at += 1;
-            }
-            parts.push(y);
-        }
-        if identity && at == out_dim {
-            return if parts.len() == 1 { parts.pop().expect("one part") } else { Tensor::cat(parts, dim) };
-        }
-        // Scatter: one zero channel stands in for every skipped one.
-        let mut shape = parts.first().map_or_else(|| x.dims(), Tensor::dims);
-        shape[dim] = 1;
         let device = x.device();
-        parts.push(Tensor::<3>::zeros(shape, (&device, x.dtype())));
+        let src = vec![usize::MAX; out_dim];
+        // Each way of running the active experts: (output block, where each
+        // output channel sits in it, block width). All give the same bits
+        // (experts are views run by the grouped executor).
+        let per_expert = |state: &mut SeqState| {
+            let mut src = vec![usize::MAX; out_dim];
+            let mut parts = Vec::with_capacity(active.len());
+            let mut at = 0;
+            for &e in &active {
+                let y = execs[e].run_seq(x.clone(), e, state);
+                let chans = execs[e].out_channels();
+                assert_eq!(y.dims()[dim], chans.len(), "expert {e}: output vs channel list");
+                for &c in chans {
+                    src[c] = at;
+                    at += 1;
+                }
+                parts.push(y);
+            }
+            let y = match parts.len() {
+                0 => None,
+                1 => parts.pop(),
+                _ => Some(Tensor::cat(parts, dim)),
+            };
+            (y, src, at)
+        };
+        let (y, src, at) = if let Some(g) = grouped.filter(|_| !state.carries() && !alone) {
+            // The active experts' channels, ascending and coalesced.
+            let mut chans: Vec<usize> = active.iter().flat_map(|&e| execs[e].out_channels().iter().copied()).collect();
+            chans.sort_unstable();
+            let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            for &c in &chans {
+                match ranges.last_mut() {
+                    Some(r) if r.end == c => r.end += 1,
+                    _ => ranges.push(c..c + 1),
+                }
+            }
+            if chans.is_empty() {
+                (None, src, 0)
+            } else if ranges == full {
+                return g(x, &full);
+            } else {
+                // Three ways, the fastest by measurement per layer and kept
+                // quarter: one gathered call over the kept channels; the
+                // whole layer once, its kept channels picked; each active
+                // expert alone (many small calls can beat one gather of
+                // scattered weights).
+                let gather = || {
+                    let mut src = vec![usize::MAX; out_dim];
+                    for (i, &c) in chans.iter().enumerate() {
+                        src[c] = i;
+                    }
+                    (Some(g(x.clone(), &ranges)), src, chans.len())
+                };
+                let dense = || {
+                    let mut src = vec![usize::MAX; out_dim];
+                    for &c in &chans {
+                        src[c] = c;
+                    }
+                    (Some(g(x.clone(), &full)), src, out_dim)
+                };
+                let force = |r: (Option<Tensor<3>>, Vec<usize>, usize)| {
+                    let _ = r.0.map(Tensor::into_data);
+                };
+                let way = self.fastest(
+                    layer,
+                    chans.len() * 4 / out_dim.max(1),
+                    &[
+                        &|| force(gather()),
+                        &|| force(dense()),
+                        &|| force(per_expert(&mut SeqState::new())),
+                        &|| {
+                            let _ = g(x.clone(), &full).into_data();
+                        },
+                    ],
+                );
+                match way {
+                    0 => gather(),
+                    1 => dense(),
+                    2 => per_expert(state),
+                    // Keep-all: partial keep never runs slower than it.
+                    _ => return g(x, &full),
+                }
+            }
+        } else {
+            per_expert(state)
+        };
+        if y.is_some() && at == out_dim && src.iter().enumerate().all(|(c, &s)| s == c) {
+            return y.expect("checked");
+        }
+        let Some(y) = y else {
+            // Nothing kept (a silent input): zeros. A row layer keeps the
+            // input's length; a conv's may differ, so the rare channel-major
+            // case asks one expert for it.
+            let mut shape = x.dims();
+            if matches!(layout, SeqLayout::Channels) && n > 0 {
+                shape = execs[0].run_seq(x.clone(), 0, &mut SeqState::new()).dims();
+            }
+            shape[dim] = out_dim;
+            return Tensor::<3>::zeros(shape, (&device, x.dtype()));
+        };
+        // Scatter: one zero channel stands in for every skipped one.
+        let mut shape = y.dims();
+        shape[dim] = 1;
+        let zero = Tensor::<3>::zeros(shape, (&device, y.dtype()));
         let idx: Vec<i64> = src
             .iter()
             .map(|&s| i64::try_from(if s == usize::MAX { at } else { s }).expect("channel fits i64"))
             .collect();
         let idx = Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(idx, [out_dim]), &device);
-        Tensor::cat(parts, dim).select(dim, idx)
+        Tensor::cat(vec![y, zero], dim).select(dim, idx)
     }
 }
+
+impl ExpertPool {
+    /// For a partial layer: which of the `ways` (at most 4) is
+    /// fastest, decided by measurement per layer and `bucket` (kept quarter,
+    /// plus 4 for multi-row calls): each way is timed on its first calls
+    /// (the probe forces its result, which is dropped), then the fastest is
+    /// used and the others re-timed every [`SEQ_RETIME`] calls, so a change
+    /// of machine load or input size moves the choice. No threshold, no flag.
+    fn fastest(&self, layer: usize, bucket: usize, ways: &[&dyn Fn()]) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cell = &self.seq_cost[layer][bucket.min(7)];
+        let calls = cell[4].fetch_add(1, Relaxed);
+        let best = |cell: &[std::sync::atomic::AtomicU64; 5]| {
+            (0..ways.len()).min_by_key(|&w| cell[w].load(Relaxed)).unwrap_or(0)
+        };
+        let winner = best(cell);
+        for (w, f) in ways.iter().enumerate() {
+            let c = cell[w].load(Relaxed);
+            if c == 0 || (calls % SEQ_RETIME == 0 && w != winner) {
+                // Best of two: one noisy run on a shared machine must not
+                // settle the choice.
+                let ns = (0..2)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        f();
+                        u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1)
+                    })
+                    .min()
+                    .unwrap_or(1);
+                cell[w].store(ns, Relaxed);
+            }
+        }
+        best(cell)
+    }
+}
+
+/// Calls between re-timing the losing way of a partial sequence layer.
+const SEQ_RETIME: u64 = 64;
 
 impl ExpertPool {
     /// Int8 sequence layer `layer` on pre-quantised time-major input: the
@@ -3305,26 +4032,65 @@ impl ExpertPool {
                 self.hits[layer][e].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        if !experts_only() || masks.iter().any(|&m| m == 0) {
+        if masks.iter().any(|&m| m == 0) {
             return q.conv_plan(xq, xs, t, out, accumulate, plan);
         }
         let (rows, cop, co) = (q.out_len(t), q.co_padded(), q.co());
         let chunks = rows.div_ceil(CHUNK);
-        let base = out.to_vec();
-        for &m in &masks {
-            let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
-            let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
-            let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
-            let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
-            for r in 0..rows {
-                for g in 0..cop.div_ceil(LANE) {
-                    if m >> g & 1 == 1 {
-                        let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
-                        out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+        // Each expert alone over its own lane groups, owning them in `out`.
+        let alone = |out: &mut [f32]| {
+            let base = out.to_vec();
+            for &m in &masks {
+                let em: Vec<u64> = (0..chunks).map(|b| plan.out_groups.map_or(m, |g| g[b] & m)).collect();
+                if em.iter().all(|&g| g == 0) {
+                    continue; // inactive everywhere: nothing to run
+                }
+                let mut tmp = if accumulate { base.clone() } else { vec![0.0f32; base.len()] };
+                let pe = Plan { out_groups: Some(&em), out_group: LANE, ..*plan };
+                let _ = q.conv_plan(xq, xs, t, &mut tmp, accumulate, &pe);
+                for r in 0..rows {
+                    for g in 0..cop.div_ceil(LANE) {
+                        if m >> g & 1 == 1 {
+                            let (lo, hi) = (r * cop + g * LANE, r * cop + ((g + 1) * LANE).min(cop));
+                            out[lo..hi].copy_from_slice(&tmp[lo..hi]);
+                        }
                     }
                 }
             }
+        };
+        if !experts_only() {
+            let Some(groups) = plan.out_groups else {
+                return q.conv_plan(xq, xs, t, out, accumulate, plan);
+            };
+            // Partial: one grouped call over the kept lane groups, or each
+            // kept expert alone (many small calls can beat one call over
+            // scattered lanes), the faster by measurement.
+            let lanes = cop.div_ceil(LANE).max(1);
+            let kept: usize = groups.iter().map(|g| g.count_ones() as usize).sum();
+            let bucket = kept * 4 / (lanes * groups.len()).max(1);
+            let way = self.fastest(
+                layer,
+                bucket,
+                &[
+                    &|| {
+                        let mut o = out.to_vec();
+                        let _ = q.conv_plan(xq, xs, t, &mut o, accumulate, plan);
+                    },
+                    &|| alone(&mut out.to_vec()),
+                    &|| {
+                        let mut o = out.to_vec();
+                        let _ = q.conv_plan(xq, xs, t, &mut o, accumulate, &Plan { out_groups: None, ..*plan });
+                    },
+                ],
+            );
+            match way {
+                0 => return q.conv_plan(xq, xs, t, out, accumulate, plan),
+                1 => {}
+                // Keep-all: every lane group (partial keep never slower).
+                _ => return q.conv_plan(xq, xs, t, out, accumulate, &Plan { out_groups: None, ..*plan }),
+            }
         }
+        alone(out);
         let parts = (0..chunks)
             .filter(|&b| accumulate || plan.run.is_none_or(|r| r[b]))
             .map(|b| {

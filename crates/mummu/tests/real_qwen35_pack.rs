@@ -91,7 +91,14 @@ fn report_blobs(pack_dir: &Path) {
         })
         .collect();
     eprintln!("[pack-gate] blobs: {sizes:?}");
-    assert_eq!(pack.manifest.precisions, Precision::ALL.to_vec());
+    // Every level but Q2 is stored. Q2 is the exact ternary encoding and
+    // exists only for a ternary source (`pack` never stores a lossy Q2);
+    // this float checkpoint has none, so the level is absent by design.
+    let want: Vec<Precision> = Precision::ALL.iter().copied().filter(|p| *p != Precision::Q2).collect();
+    let got: Vec<Precision> = pack.manifest.precisions.iter().copied().filter(|p| *p != Precision::Q2).collect();
+    assert_eq!(got, want, "every non-ternary level is stored");
+    let q2 = sizes.iter().find(|(p, _)| *p == Precision::Q2).map_or(0, |(_, b)| *b);
+    assert_eq!(pack.manifest.precisions.contains(&Precision::Q2), q2 > 0, "Q2 is listed only when its blob holds data");
 }
 
 #[test]

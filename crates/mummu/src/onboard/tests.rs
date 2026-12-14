@@ -366,3 +366,22 @@ fn real_qwen2_graph_parity() {
     let prompt: Vec<u32> = vec![151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198];
     real_parity("qwen2.5-1.5b q4", &prompt, 8, |i, p| r.forward(i, p, &mut ca, &device), |i, p| m.forward(i, p, &mut cb, &device));
 }
+
+/// The expand node repeats rows by the counts read from its second input.
+#[test]
+fn expand_node_repeats_rows_by_counts() {
+    use super::ir::Modality;
+    use burn::tensor::TensorData;
+    let dev = crate::backend::cpu_device();
+    let mut g = Graph::new(Modality::FeatureEncoder, 2, 0, Vec::new());
+    g.push(Block::Features, &[], 0, Origin::Exact);
+    g.push(Block::Narrow { start: 0, len: 2 }, &[0], 1, Origin::Exact);
+    g.push(Block::Narrow { start: 2, len: 1 }, &[0], 2, Origin::Exact);
+    g.push(Block::Expand { min: 1 }, &[1, 2], 0, Origin::Exact);
+    g.finalize().expect("well-formed");
+    let x = Tensor::<3>::from_data(TensorData::new(vec![1.0f32, 2.0, 2.4, 3.0, 4.0, 0.0, 5.0, 6.0, 1.5], [1, 3, 3]), &dev);
+    let y = g.encode(x, &dev);
+    assert_eq!(y.dims(), [1, 5, 2]);
+    let v: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
+    assert_eq!(v, vec![1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
+}

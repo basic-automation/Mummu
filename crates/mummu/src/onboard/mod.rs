@@ -13,10 +13,13 @@
 //!    (speculative rollback included).
 //! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
 //!    expert pool is the only FFN path (keep-all exact).
+//! 5. [`layers`] — every conv, transposed conv, LSTM and projection
+//!    converted to experts the same way (Kokoro's layers, any model's).
 
 pub mod diag;
 pub mod ingest;
 pub mod ir;
+pub mod layers;
 pub mod moe;
 pub mod mtp;
 pub mod pool;
@@ -40,20 +43,21 @@ pub struct Onboarded {
 /// Options of [`onboard_gguf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Re-quantize the linear weights at load (Q4 = the packed GEMV/GEMM
-    /// path); `Off` keeps the loader's f32.
+    /// Re-quantize float linear weights after load; `Off` (the default)
+    /// keeps what the loader produced — a quantized GGUF's linears already
+    /// packed ([`crate::import::load_policy`]), a float one's float.
     pub quant: crate::quant::QuantPolicy,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { quant: crate::quant::QuantPolicy::Q4 }
+        Self { quant: crate::quant::QuantPolicy::Off }
     }
 }
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3, lfm2.
+/// qwen2, qwen3, lfm2, olmoe, qwen35, qwen35moe.
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -74,6 +78,17 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
         Some("lfm2") => {
             let m = crate::models::lfm2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::lfm2(&m)
+        }
+        Some("olmoe") => {
+            // Per-expert experts at the load policy (a quantized source keeps
+            // them packed), so the routed MoE reads the packed blocks.
+            let policy = crate::import::load_policy(&f);
+            let m = crate::models::olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?.pooled();
+            ingest::olmoe(&m)
+        }
+        Some("qwen35" | "qwen35moe") => {
+            let m = crate::models::qwen35::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            ingest::qwen35(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };

@@ -24,7 +24,10 @@ pub fn linear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
 
 /// `[rows, in]` → `[rows, out]`.
 pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
-    let y = project(x, lin.weight.val());
+    let y = match super::kquant::site(&lin.weight.id) {
+        Some(site) => site.forward(x),
+        None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
+    };
     match &lin.bias {
         Some(b) => y + b.val().unsqueeze_dim(0),
         None => y,
@@ -42,12 +45,30 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
 }
 
+/// [`project`] against a `Param`: a native k-quant site
+/// ([`super::kquant`]) runs its own kernels, any other weight [`project`].
+pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
+    match super::kquant::site(&p.id) {
+        Some(site) => site.forward(x),
+        None => project(x, super::precision::converted(&p.id).unwrap_or_else(|| p.val())),
+    }
+}
+
 /// A bank of same-shape projections at once: `x [1|e, rows, in]` against
 /// `weight [e, out, in]` (the fused GGUF `*_exps` layout) → `[e, rows, out]`.
 /// Float banks only (a packed bank is never reshaped; per-expert storage
 /// goes through [`project`]).
 pub fn project_bank(x: Tensor<3>, weight: Tensor<3>) -> Tensor<3> {
     x.matmul(weight.swap_dims(1, 2))
+}
+
+/// A copy of `l` on `device` with fresh parameters. Not
+/// `l.clone().to_device(device)`: a lazily initialised [`burn::module::Param`]
+/// shares its pending initialiser with its clones, so moving the clone
+/// would also move the original (a host layer whose weights land on the GPU).
+#[must_use]
+pub fn linear_copied_to(l: &Linear, device: &burn::tensor::Device) -> Linear {
+    linear_from(l.weight.val().to_device(device), l.bias.as_ref().map(|b| b.val().to_device(device)))
 }
 
 /// A [`Linear`] over already-loaded tensors: `weight` `[in, out]` (burn's

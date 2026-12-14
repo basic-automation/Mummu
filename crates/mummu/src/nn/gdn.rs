@@ -123,6 +123,10 @@ pub struct GatedDeltaNet {
     pub out_proj: Linear,
 }
 
+/// Most rows the fused host step takes per forward (a verify window);
+/// longer spans (prefill) take the chunked tensor path.
+const FUSED_ROWS_MAX: usize = 8;
+
 /// `DeltaNet` decode state: the rolling conv window and the recurrent memory.
 ///
 /// The state lives in exactly one of two worlds at a time: the tensor
@@ -205,7 +209,10 @@ impl GatedDeltaNet {
         // ~9 small-tensor ops between the projections, with the state kept
         // as plain host memory across tokens. Flex only, batch 1, t == 1;
         // MUMMU_FUSED_GDN=0 (or the force switch) restores the path below.
-        if t == 1 && b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
+        // A few rows (a speculative verify pass) run the same step once per
+        // row over the same host state, exactly as that many decode steps,
+        // with each projection batched across the rows.
+        if (1..=FUSED_ROWS_MAX).contains(&t) && b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
             return self.forward_fused_decode(x, cfg, cache, &device, had);
         }
         materialize_host_state(cache, cfg, &device);
@@ -400,12 +407,13 @@ impl GatedDeltaNet {
         device: &Device,
         had: Option<&LayerHadamard>,
     ) -> Tensor<3> {
+        let [_, t, hidden] = x.dims();
         let FusedInputs {
             mixed,
             z: gate_z,
             beta,
             alpha,
-        } = self.fused_inputs(x, cfg, device, had);
+        } = self.fused_inputs(x.clone().reshape([t, 1, hidden]), cfg, device, had);
 
         let prof_fused = crate::prof::scope("delta.fused");
         let middle = if let Some(mid) = &cache.middle {
@@ -435,21 +443,26 @@ impl GatedDeltaNet {
             ));
         }
 
-        let mut gated = vec![0f32; cfg.d_inner];
-        crate::flex::gdn::gdn_step(
-            &middle,
-            crate::flex::gdn::GdnInputs {
-                mixed: &mixed,
-                z: &gate_z,
-                beta_logits: &beta,
-                alpha_logits: &alpha,
-            },
-            cache.host_conv.as_mut().expect("just filled"),
-            cache.host_state.as_mut().expect("just filled"),
-            &mut gated,
-        );
+        let (cd, di, hv) = (cfg.conv_dim(), cfg.d_inner, cfg.n_v_heads);
+        let mut gated = vec![0f32; t * di];
+        for r in 0..t {
+            crate::flex::gdn::gdn_step(
+                &middle,
+                crate::flex::gdn::GdnInputs {
+                    mixed: &mixed[r * cd..(r + 1) * cd],
+                    z: &gate_z[r * di..(r + 1) * di],
+                    beta_logits: &beta[r * hv..(r + 1) * hv],
+                    alpha_logits: &alpha[r * hv..(r + 1) * hv],
+                },
+                cache.host_conv.as_mut().expect("just filled"),
+                cache.host_state.as_mut().expect("just filled"),
+                &mut gated[r * di..(r + 1) * di],
+            );
+        }
         drop(prof_fused);
-        self.fused_output(gated, 1, cfg, device, had)
+        let y = self.fused_output(gated, t, cfg, device, had);
+        let out = y.dims()[2];
+        y.reshape([1, t, out])
     }
 
     /// [`Self::forward_fused_decode`] for every slot of a static step at

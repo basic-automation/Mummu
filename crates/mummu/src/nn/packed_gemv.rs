@@ -272,6 +272,128 @@ pub trait Q4GemmOps: Backend {
 }
 
 #[backend_extension(Flex)]
+/// The grouped expert op, host only: one call over the index ranges of a
+/// block-32 packed weight `w [K, N]` that a set of experts (views into the
+/// layer) selects. `ranges` are `[start, end)` pairs, ascending and disjoint;
+/// with `rows` false they pick columns (`x [m, K]` → `[m, Σ len]`), with
+/// `rows` true they pick input rows and `x [m, Σ len]` holds those inputs
+/// (→ `[m, N]`). Every output is one f32 sum over its selected terms — one
+/// final rounding, never a sum of per-expert partials.
+pub trait Q4RangeOps: Backend {
+    fn q4s_ranges(x: FloatTensor<Self>, w: QuantizedTensor<Self>, ranges: Vec<usize>, rows: bool) -> FloatTensor<Self>;
+}
+
+/// `x · w` restricted to index `ranges` of `w` (see [`Q4RangeOps`]): columns
+/// (`rows` false) or input rows (`rows` true; `x` then has one column per
+/// selected row). Any weight, any device: block-32 packed weights on the host
+/// read their packed bytes directly; others gather the ranges (a contiguous
+/// narrow each) and run one matmul.
+#[must_use]
+pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+    let [k_len, n] = w.dims();
+    // The reference-arithmetic input treatment the whole projection applies
+    // (columns see the whole input; a row subset is not one).
+    let x = if rows { x } else { crate::nn::refarith::linear_input2(x, k_len, n) };
+    let axis = usize::from(!rows);
+    let full = if rows { k_len } else { n };
+    // A float weight over all of it: the plain projection. A packed one
+    // always takes the range kernel, so a unit's columns are the same terms
+    // however many units share the call (the VNNI twin re-rounds).
+    if ranges.len() == 1 && ranges[0] == (0..full) && !matches!(w.dtype(), DType::QFloat(_)) {
+        return crate::nn::linear::project(x, w.clone());
+    }
+    if let DType::QFloat(scheme) = w.dtype()
+        && scheme_supported(&scheme)
+        && !is_kblock(&scheme)
+        && crate::backend::is_flex(&x.device())
+        && (rows || ranges.iter().all(|r| r.start % 32 == 0 && r.end % 32 == 0))
+    {
+        let flat: Vec<usize> = ranges.iter().flat_map(|r| [r.start, r.end]).collect();
+        return Tensor::from_dispatch(<burn::backend::Dispatch as Q4RangeOps>::q4s_ranges(
+            x.into_dispatch(),
+            w.clone().into_dispatch(),
+            flat,
+            rows,
+        ));
+    }
+    let wf = match w.dtype() {
+        DType::QFloat(_) => w.clone().dequantize(),
+        _ => w.clone(),
+    };
+    let parts: Vec<Tensor<2>> = ranges.iter().map(|r| wf.clone().narrow(axis, r.start, r.len())).collect();
+    let wsel = if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, axis) };
+    x.matmul(wsel)
+}
+
+/// [`project_ranges`] against a `Param`: a native k-quant site
+/// ([`super::kquant`]) runs its own kernels over the ranges
+/// ([`super::kquant::Site::forward_ranges`]; its param value is only a
+/// shape placeholder), any other weight [`project_ranges`].
+#[must_use]
+pub fn project_ranges_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+    match super::kquant::site(&p.id) {
+        Some(site) => site.forward_ranges(x, ranges, rows),
+        None => project_ranges(x, &super::precision::converted(&p.id).unwrap_or_else(|| p.val()), ranges, rows),
+    }
+}
+
+#[backend_extension(Flex)]
+/// Register the host VNNI twin of packed weight `w` built from the float
+/// values `f` it was quantized from; returns an empty `[0]` tensor.
+pub trait Q4RegisterOps: Backend {
+    fn q4s_register(w: QuantizedTensor<Self>, f: FloatTensor<Self>) -> FloatTensor<Self>;
+}
+
+/// At quantization time: build `w`'s VNNI twin from its float source `f`
+/// (one rounding), so the kernel never re-packs from the quantized grid (a
+/// second rounding; measured on qwen2.5-1.5B Q4: perplexity 16.4 → 17.4).
+/// A no-op where the twin path does not apply.
+pub fn register_twin(w: &Tensor<2>, f: &Tensor<2>) {
+    let DType::QFloat(scheme) = w.dtype() else { return };
+    if !scheme_supported(&scheme)
+        || is_kblock(&scheme)
+        || !matches!(scheme.value, QuantValue::Q4S)
+        || !crate::flex::registry::enabled()
+        || !crate::backend::is_flex(&w.device())
+        || !w.dims()[0].is_multiple_of(32)
+    {
+        return;
+    }
+    let _ = <burn::backend::Dispatch as Q4RegisterOps>::q4s_register(w.clone().into_dispatch(), f.clone().into_dispatch());
+}
+
+#[backend_extension(Flex)]
+/// Resolve the host VNNI twin of a packed weight (the representation
+/// [`Q4GemvOps`] multiplies by) and publish it under `token`
+/// ([`crate::flex::registry::take`]); returns an empty `[0]` tensor.
+pub trait Q4TwinOps: Backend {
+    fn q4s_twin(w: QuantizedTensor<Self>, token: usize) -> FloatTensor<Self>;
+}
+
+/// The host VNNI twin `project` would use for `w` (a block-32 packed weight
+/// on the host, twin path on), so a caller can run several projections in
+/// one call ([`crate::flex::kernels::gemv_q4n_auto_multi`]) with the same
+/// numerics. `None` when `project` would not use a twin.
+#[must_use]
+pub fn host_twin(w: &Tensor<2>) -> Option<std::sync::Arc<crate::flex::kernels::PackedQ4>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let DType::QFloat(scheme) = w.dtype() else { return None };
+    if !scheme_supported(&scheme)
+        || is_kblock(&scheme)
+        || !matches!(scheme.value, QuantValue::Q4S)
+        || !packed_gemv_enabled()
+        || !crate::flex::registry::enabled()
+        || !crate::backend::is_flex(&w.device())
+        || !w.dims()[0].is_multiple_of(32)
+    {
+        return None;
+    }
+    let token = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let _ = <burn::backend::Dispatch as Q4TwinOps>::q4s_twin(w.clone().into_dispatch(), token);
+    crate::flex::registry::take(token as u64)
+}
+
+#[backend_extension(Flex)]
 /// The bounded-exact host `lm_head` (SPEC P4.3/P4.4).
 ///
 /// `[1, vocab]` logits whose top-`flex::head::head_k()` coordinates are the
@@ -1131,7 +1253,7 @@ mod cube_impl {
 // ---------------------------------------------------------------------------
 
 mod flex_impl {
-    use super::{Q4GemmOps, Q4GemvOps};
+    use super::{Q4GemmOps, Q4GemvOps, Q4RangeOps, Q4RegisterOps, Q4TwinOps};
     use burn::backend::tensor::{FloatTensor, QuantizedTensor};
     use burn::backend::{Flex, TensorMetadata};
     use burn::tensor::TensorData;
@@ -1146,30 +1268,105 @@ mod flex_impl {
     /// k-inner loop is written so LLVM vectorizes the i8-widen + FMA.
     fn i8_gemv(xs: &[f32], wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
         use rayon::prelude::*;
+        // Columns per register tile: two blocks, one 64-byte line of i8.
+        const TILE: usize = 64;
         let blocks = n / 32;
-        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4);
+        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4).next_multiple_of(2);
         out.par_chunks_mut(chunk_blocks * 32)
             .enumerate()
             .for_each(|(t, chunk)| {
-                let b0 = t * chunk_blocks;
-                let nb = chunk.len() / 32;
+                let c0 = t * chunk_blocks * 32;
+                // Each tile accumulates in registers over every k (the
+                // weight column tile streams once, the output is written
+                // once). Per element the arithmetic is unchanged — the
+                // product `x[k]·scale` times the value, added in k order —
+                // so the result is bit-identical to the plain loop and to
+                // the dequantize-then-matmul reference's per-k rounding.
+                for (ti, tile) in chunk.chunks_mut(TILE).enumerate() {
+                    let w = tile.len();
+                    let col = c0 + ti * TILE;
+                    let mut acc = [0f32; TILE];
+                    for k in 0..k_len {
+                        let xk = xs[k];
+                        let row = &wq[k * n + col..k * n + col + w];
+                        let srow = &scales[k * blocks + col / 32..];
+                        for (b, (src, dst)) in row.chunks_exact(32).zip(acc.chunks_exact_mut(32)).enumerate() {
+                            let xs_s = xk * srow[b];
+                            for j in 0..32 {
+                                dst[j] += xs_s * f32::from(src[j]);
+                            }
+                        }
+                    }
+                    tile.copy_from_slice(&acc[..w]);
+                }
+            });
+    }
+
+    /// [`i8_gemv`] for `m` rows at once: each thread owns a column range,
+    /// and per (row tile × column tile) the accumulators stay in registers
+    /// while k runs, so the weight streams once per row tile instead of once
+    /// per row (block-32 Q8 prefill: 250-430 ms per row-by-row projection at
+    /// m = 97 on [1536, 8960], `examples/q8-cpu-probe.rs`). Per element the
+    /// arithmetic and its k order are [`i8_gemv`]'s: bit-identical rows.
+    fn i8_gemm(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        const TILE: usize = 64;
+        const ROWS: usize = 4;
+        let blocks = n / 32;
+        let tiles = n.div_ceil(TILE);
+        // One task per column tile; each writes its own columns of `out`.
+        let out_ptr = out.as_mut_ptr() as usize;
+        (0..tiles).into_par_iter().for_each(|t| {
+            let col = t * TILE;
+            let w = TILE.min(n - col);
+            for r0 in (0..m).step_by(ROWS) {
+                let rows = ROWS.min(m - r0);
+                let mut acc = [[0f32; TILE]; ROWS];
+                let mut xr = [0f32; ROWS];
                 for k in 0..k_len {
-                    let xk = xs[k];
-                    let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + nb * 32];
-                    let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
-                    for b in 0..nb {
-                        let xs_s = xk * srow[b];
-                        let src = &row[b * 32..b * 32 + 32];
-                        let dst = &mut chunk[b * 32..b * 32 + 32];
-                        for j in 0..32 {
-                            // Two roundings on purpose: matches the
-                            // dequantize-then-matmul reference bit for bit.
-                            let prod = xs_s * f32::from(src[j]);
-                            dst[j] += prod;
+                    let base = k * n + col;
+                    let sb = k * blocks + col / 32;
+                    for (r, v) in xr.iter_mut().enumerate().take(rows) {
+                        *v = xs[(r0 + r) * k_len + k];
+                    }
+                    if w == TILE {
+                        // Full tile: fixed sizes, so the loops vectorize.
+                        let src: &[i8; TILE] = wq[base..base + TILE].try_into().expect("tile");
+                        let mut wf = [0f32; TILE];
+                        for j in 0..TILE {
+                            wf[j] = f32::from(src[j]);
+                        }
+                        let (s0, s1) = (scales[sb], scales[sb + 1]);
+                        for r in 0..ROWS {
+                            let (a0, a1) = (xr[r] * s0, xr[r] * s1);
+                            let (lo, hi) = acc[r].split_at_mut(32);
+                            for j in 0..32 {
+                                lo[j] += a0 * wf[j];
+                                hi[j] += a1 * wf[32 + j];
+                            }
+                        }
+                    } else {
+                        for b in 0..w / 32 {
+                            let s0 = scales[sb + b];
+                            for r in 0..rows {
+                                let a0 = xr[r] * s0;
+                                for j in 0..32 {
+                                    acc[r][b * 32 + j] += a0 * f32::from(wq[base + b * 32 + j]);
+                                }
+                            }
                         }
                     }
                 }
-            });
+                for r in 0..rows {
+                    // SAFETY: tasks write disjoint column ranges of `out`,
+                    // which outlives the parallel loop.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((out_ptr as *mut f32).add((r0 + r) * n + col), w)
+                    };
+                    dst.copy_from_slice(&acc[r][..w]);
+                }
+            }
+        });
     }
 
     /// The i8-slab GEMV for the K-axis ternary layout (`super::is_kblock`):
@@ -1200,6 +1397,122 @@ mod flex_impl {
                 }
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        /// Row-batched i8 loops equal the per-row GEMVs bit for bit, at
+        /// every m (including past one [`super::I8_ROWS`] block).
+        #[test]
+        fn batched_i8_rows_equal_per_row_gemv() {
+            let (k, n) = (256usize, 384usize);
+            let wq: Vec<i8> = (0..k * n).map(|i| ((i * 7919 % 255) as i32 - 127) as i8).collect();
+            let s_col: Vec<f32> = (0..k * n / 32).map(|i| 0.01 + (i % 13) as f32 * 1e-3).collect();
+            let s_kb: Vec<f32> = (0..k / super::super::KBLOCK * n).map(|i| 0.02 + (i % 11) as f32 * 1e-3).collect();
+            for m in [1usize, 2, 3, 5, 8, 11] {
+                let xs: Vec<f32> = (0..m * k).map(|i| ((i * 31 % 97) as f32 - 48.0) * 0.013).collect();
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows(&xs, m, &wq, &s_col, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv(&xs[r * k..(r + 1) * k], &wq, &s_col, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "per-column scales, m = {m}");
+                let (mut a, mut b) = (vec![0f32; m * n], vec![0f32; m * n]);
+                super::i8_gemm_rows_kblock(&xs, m, &wq, &s_kb, k, n, &mut a);
+                for r in 0..m {
+                    super::i8_gemv_kblock(&xs[r * k..(r + 1) * k], &wq, &s_kb, k, n, &mut b[r * n..(r + 1) * n]);
+                }
+                assert_eq!(a, b, "k-block scales, m = {m}");
+            }
+        }
+    }
+
+    /// Rows the batched i8 loops below carry per pass over the weights.
+    const I8_ROWS: usize = 8;
+
+    /// [`i8_gemv`] over `m` rows at once: each weight byte is read once per
+    /// [`I8_ROWS`] rows instead of once per row (a speculative verify pass,
+    /// a short prefill chunk). Per element the arithmetic is the same
+    /// expression in the same k order, so every row is bit-identical to
+    /// its own [`i8_gemv`].
+    fn i8_gemm_rows(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let blocks = n / 32;
+        let chunk_blocks = blocks.div_ceil(rayon::current_num_threads().max(1)).max(4);
+        let nchunks = blocks.div_ceil(chunk_blocks);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let b0 = t * chunk_blocks;
+                    let nb = chunk_blocks.min(blocks - b0);
+                    let w = nb * 32;
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + b0 * 32..k * n + b0 * 32 + w];
+                        let srow = &scales[k * blocks + b0..k * blocks + b0 + nb];
+                        for b in 0..nb {
+                            let src = &row[b * 32..b * 32 + 32];
+                            for r in 0..mr {
+                                let xs_s = xs[(r0 + r) * k_len + k] * srow[b];
+                                let dst = &mut acc[r * w + b * 32..r * w + b * 32 + 32];
+                                for j in 0..32 {
+                                    let prod = xs_s * f32::from(src[j]);
+                                    dst[j] += prod;
+                                }
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * chunk_blocks * 32;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
+    }
+
+    /// [`i8_gemv_kblock`] over `m` rows at once (see [`i8_gemm_rows`]).
+    fn i8_gemm_rows_kblock(xs: &[f32], m: usize, wq: &[i8], scales: &[f32], k_len: usize, n: usize, out: &mut [f32]) {
+        use rayon::prelude::*;
+        let cols = n.div_ceil(rayon::current_num_threads().max(1)).max(128);
+        let nchunks = n.div_ceil(cols);
+        for r0 in (0..m).step_by(I8_ROWS) {
+            let mr = I8_ROWS.min(m - r0);
+            let parts: Vec<Vec<f32>> = (0..nchunks)
+                .into_par_iter()
+                .map(|t| {
+                    let c0 = t * cols;
+                    let w = cols.min(n - c0);
+                    let mut acc = vec![0f32; mr * w];
+                    for k in 0..k_len {
+                        let row = &wq[k * n + c0..k * n + c0 + w];
+                        let srow = &scales[(k / super::KBLOCK) * n + c0..(k / super::KBLOCK) * n + c0 + w];
+                        for r in 0..mr {
+                            let xk = xs[(r0 + r) * k_len + k];
+                            let dst = &mut acc[r * w..(r + 1) * w];
+                            for j in 0..w {
+                                let prod = xk * (srow[j] * f32::from(row[j]));
+                                dst[j] += prod;
+                            }
+                        }
+                    }
+                    acc
+                })
+                .collect();
+            for (t, acc) in parts.iter().enumerate() {
+                let c0 = t * cols;
+                let w = acc.len() / mr;
+                for r in 0..mr {
+                    out[(r0 + r) * n + c0..(r0 + r) * n + c0 + w].copy_from_slice(&acc[r * w..(r + 1) * w]);
+                }
+            }
+        }
     }
 
     /// The activation row(s) as a host slice, borrowing when contiguous.
@@ -1378,6 +1691,131 @@ mod flex_impl {
         }
     }
 
+    impl Q4RegisterOps for Flex {
+        fn q4s_register(w: QuantizedTensor<Self>, f: FloatTensor<Self>) -> FloatTensor<Self> {
+            let [k_len, n] = w.shape().dims::<2>();
+            if twin_eligible(&w, k_len) {
+                let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+                let fv = host_rows(&f);
+                crate::flex::registry::register_from_f32(wq, &fv, k_len, n);
+            }
+            FlexTensor::from_data(TensorData::new(Vec::<f32>::new(), [0]))
+        }
+    }
+
+    impl Q4TwinOps for Flex {
+        fn q4s_twin(w: QuantizedTensor<Self>, token: usize) -> FloatTensor<Self> {
+            let [k_len, n] = w.shape().dims::<2>();
+            let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+            if twin_eligible(&w, k_len)
+                && let Some(p) = crate::flex::registry::resolve(wq, w.scales(), k_len, n)
+            {
+                crate::flex::registry::publish(token as u64, p);
+            }
+            FlexTensor::from_data(TensorData::new(Vec::<f32>::new(), [0]))
+        }
+    }
+
+    impl Q4RangeOps for Flex {
+        fn q4s_ranges(x: FloatTensor<Self>, w: QuantizedTensor<Self>, ranges: Vec<usize>, rows: bool) -> FloatTensor<Self> {
+            use rayon::prelude::*;
+            let [k_len, n] = w.shape().dims::<2>();
+            let xs = host_rows(&x);
+            let wq: &[i8] = w.tensor().as_slice::<i8>().expect("flex quantized weight is contiguous i8");
+            let scales: &[f32] = w.scales();
+            let nb = n / 32;
+            let ranges: Vec<std::ops::Range<usize>> = ranges.chunks(2).map(|p| p[0]..p[1]).collect();
+            let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+            // The VNNI twin, when the whole layer would use it: the selected
+            // outputs (columns) or inputs (rows) through the same kernel and
+            // activation quantization as the whole-layer call, row by row.
+            if twin_eligible(&w, k_len)
+                && let Some(packed) = crate::flex::registry::resolve(wq, scales, k_len, n)
+            {
+                let idx: Vec<usize> = ranges.iter().flat_map(Clone::clone).collect();
+                if rows {
+                    let m = xs.len() / sel.max(1);
+                    let mut chunks: Vec<usize> = idx.iter().map(|&k| k / 64).collect();
+                    chunks.dedup();
+                    let mut out = vec![0f32; m * n];
+                    let mut full = vec![0f32; k_len];
+                    for r in 0..m {
+                        full.fill(0.0);
+                        for (i, &k) in idx.iter().enumerate() {
+                            full[k] = xs[r * sel + i];
+                        }
+                        crate::flex::kernels::gemv_q4n_auto_sparse(&packed, &full, None, Some(&chunks), &mut out[r * n..(r + 1) * n]);
+                    }
+                    return FlexTensor::from_data(TensorData::new(out, [m, n]));
+                }
+                let m = xs.len() / k_len;
+                let mut out = vec![0f32; m * sel];
+                for r in 0..m {
+                    crate::flex::kernels::gemv_q4n_auto_sparse(&packed, &xs[r * k_len..(r + 1) * k_len], Some(&idx), None, &mut out[r * sel..(r + 1) * sel]);
+                }
+                return FlexTensor::from_data(TensorData::new(out, [m, sel]));
+            }
+            if rows {
+                // Input rows `ranges`: every output column sums over the
+                // selected rows only, in index order.
+                let m = xs.len() / sel.max(1);
+                let ks: Vec<usize> = ranges.iter().flat_map(Clone::clone).collect();
+                let mut out = vec![0f32; m * n];
+                let chunk_blocks = nb.div_ceil(rayon::current_num_threads().max(1)).max(4);
+                for r in 0..m {
+                    let xr = &xs[r * sel..(r + 1) * sel];
+                    out[r * n..(r + 1) * n].par_chunks_mut(chunk_blocks * 32).enumerate().for_each(|(t, chunk)| {
+                        let b0 = t * chunk_blocks;
+                        let cb = chunk.len() / 32;
+                        for (kk, &k) in ks.iter().enumerate() {
+                            let xk = xr[kk];
+                            if xk == 0.0 {
+                                continue; // a masked-out neuron adds exactly nothing
+                            }
+                            let row = &wq[k * n + b0 * 32..k * n + (b0 + cb) * 32];
+                            let srow = &scales[k * nb + b0..k * nb + b0 + cb];
+                            for b in 0..cb {
+                                let xs_s = xk * srow[b];
+                                let (src, dst) = (&row[b * 32..b * 32 + 32], &mut chunk[b * 32..b * 32 + 32]);
+                                for j in 0..32 {
+                                    let prod = xs_s * f32::from(src[j]);
+                                    dst[j] += prod;
+                                }
+                            }
+                        }
+                    });
+                }
+                return FlexTensor::from_data(TensorData::new(out, [m, n]));
+            }
+            // Columns `ranges` (whole 32-blocks): one output per selected
+            // column, gathered into a dense `[m, sel]`.
+            let m = xs.len() / k_len;
+            let blocks: Vec<usize> = ranges.iter().flat_map(|r| r.start / 32..r.end / 32).collect();
+            let mut out = vec![0f32; m * sel];
+            let mut tmp = vec![0f32; blocks.len() * 32 * m]; // block-major
+            tmp.par_chunks_mut(32 * m).zip(blocks.par_iter()).for_each(|(dst, &b)| {
+                for r in 0..m {
+                    let xr = &xs[r * k_len..(r + 1) * k_len];
+                    let d = &mut dst[r * 32..(r + 1) * 32];
+                    for (k, &xk) in xr.iter().enumerate() {
+                        let xs_s = xk * scales[k * nb + b];
+                        let src = &wq[k * n + b * 32..k * n + b * 32 + 32];
+                        for j in 0..32 {
+                            let prod = xs_s * f32::from(src[j]);
+                            d[j] += prod;
+                        }
+                    }
+                }
+            });
+            for (i, blk) in tmp.chunks(32 * m).enumerate() {
+                for r in 0..m {
+                    out[r * sel + i * 32..r * sel + i * 32 + 32].copy_from_slice(&blk[r * 32..(r + 1) * 32]);
+                }
+            }
+            FlexTensor::from_data(TensorData::new(out, [m, sel]))
+        }
+    }
+
     impl Q4GemmOps for Flex {
         fn q4s_gemm(x: FloatTensor<Self>, w: QuantizedTensor<Self>) -> FloatTensor<Self> {
             let shape = w.shape();
@@ -1407,29 +1845,30 @@ mod flex_impl {
                 );
                 return FlexTensor::from_data(TensorData::new(out, [m, n]));
             }
-            // Non-Q4S (or twin disabled): the i8 loop per row. Correct, and
-            // still one op instead of m dispatches.
+            // Non-Q4S (or twin disabled): the i8 loops, one op for all rows.
             let kblock = matches!(
                 w.dtype(),
                 burn::tensor::DType::QFloat(scheme) if super::is_kblock(&scheme)
             );
+            // The weight streams once per I8_ROWS rows, not once per row.
             let mut out = vec![0f32; m * n];
-            for r in 0..m {
-                let (xr, orow) = (
-                    &xs[r * k_len..(r + 1) * k_len],
-                    &mut out[r * n..(r + 1) * n],
-                );
-                if kblock {
-                    i8_gemv_kblock(xr, wq, scales, k_len, n, orow);
-                } else {
-                    i8_gemv(xr, wq, scales, k_len, n, orow);
-                }
+            if kblock {
+                i8_gemm_rows_kblock(&xs, m, wq, scales, k_len, n, &mut out);
+            } else if m > I8_ROWS {
+                // Prefill-sized: the register-tiled host GEMM streams the
+                // weight once for the whole batch.
+                i8_gemm(&xs, m, wq, scales, k_len, n, &mut out);
+                crate::flex::insitu::record(k_len, n, m, k_len * n + scales.len() * 4, started.elapsed());
+                return FlexTensor::from_data(TensorData::new(out, [m, n]));
+            } else {
+                // Verify-sized: one weight pass per I8_ROWS block.
+                i8_gemm_rows(&xs, m, wq, scales, k_len, n, &mut out);
             }
             crate::flex::insitu::record(
                 k_len,
                 n,
                 m,
-                (k_len * n + scales.len() * 4) * m,
+                (k_len * n + scales.len() * 4) * m.div_ceil(I8_ROWS),
                 started.elapsed(),
             );
             FlexTensor::from_data(TensorData::new(out, [m, n]))
@@ -1548,6 +1987,7 @@ mod fusion_impl {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use burn::tensor::{Distribution, Tensor, TensorData};
     use mummu_num::f32_from_u64;
@@ -1574,7 +2014,7 @@ mod tests {
 
     /// Serializes the flex-path tests: `force_disable` is process-global and
     /// they set it in opposite directions.
-    static FLEX_PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::flex::registry::TEST_LOCK as FLEX_PATH_LOCK;
 
     /// Restores the packed host path on drop, so a failing assert cannot
     /// leave the process with the fast path disabled for other tests.
@@ -1849,6 +2289,46 @@ mod tests {
             "gemm vs stacked gemvs rel err {} (abs {diff})",
             diff / scale
         );
+    }
+
+    /// The grouped range op gives each selected output the same bits the
+    /// whole-layer projection gives it (same kernel, same activation
+    /// quantization), per row: columns are the whole call's columns, and
+    /// selected input rows equal the whole call on an input that is zero
+    /// elsewhere.
+    #[test]
+    fn q4s_ranges_have_whole_layer_numerics() {
+        let _serial = FLEX_PATH_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let (k, n) = (128, 192);
+        let wf = Tensor::<2>::random([k, n], Distribution::Uniform(-1.0, 1.0), &device);
+        let wq = crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, wf);
+        let bits = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        for m in [1, 3] {
+            let x = Tensor::<2>::random([m, k], Distribution::Uniform(-1.0, 1.0), &device);
+            let ranges = [0..32, 64..128, 160..192];
+            let got = bits(project_ranges(x.clone(), &wq, &ranges, false));
+            for r in 0..m {
+                let whole = bits(crate::nn::linear::project(x.clone().slice([r..r + 1, 0..k]), wq.clone()));
+                let want: Vec<f32> = ranges.iter().flat_map(|rg| whole[rg.clone()].to_vec()).collect();
+                let sel = want.len();
+                assert_eq!(&got[r * sel..(r + 1) * sel], &want[..], "columns m={m} row {r}");
+            }
+            let rows = [0..32, 64..96];
+            let sel: usize = rows.iter().map(std::ops::Range::len).sum();
+            let xs = Tensor::<2>::random([m, sel], Distribution::Uniform(-1.0, 1.0), &device);
+            let got = bits(project_ranges(xs.clone(), &wq, &rows, true));
+            let xh = bits(xs);
+            for r in 0..m {
+                let mut full = vec![0f32; k];
+                for (i, kk) in rows.iter().flat_map(Clone::clone).enumerate() {
+                    full[kk] = xh[r * sel + i];
+                }
+                let xf = Tensor::<2>::from_data(burn::tensor::TensorData::new(full, [1, k]), &device);
+                let want = bits(crate::nn::linear::project(xf, wq.clone()));
+                assert_eq!(&got[r * n..(r + 1) * n], &want[..], "rows m={m} row {r}");
+            }
+        }
     }
 
     /// The bounded head end to end through `try_q4s_head`: with k covering

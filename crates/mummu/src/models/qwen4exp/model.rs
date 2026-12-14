@@ -1347,7 +1347,7 @@ impl CausalLm for LoadedQwen4exp {
 
     fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
         let g = self.mtp_graph.get_or_init(|| crate::onboard::ingest::qwen4exp_mtp(self)).as_ref()?;
-        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone())))
+        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone(), format!("qwen4exp{}x{}", g.hidden, g.vocab))))
     }
 }
 
@@ -1411,17 +1411,34 @@ mod tests {
             let secs = t0.elapsed().as_secs_f64();
             (g.ids, secs, crate::decode::take_spec_stats(), crate::decode::take_mtp_windows())
         };
-        let (plain, base, ..) = run(crate::spec::Mode::Off);
-        eprintln!("plain: {} tokens in {base:.1}s ({:.2} tok/s)", plain.len(), plain.len() as f64 / base);
-        for mode in [crate::spec::Mode::Fixed(1), crate::spec::Mode::Auto] {
-            let (ids, secs, (drafted, kept), mtp_windows) = run(mode);
+        // Interleaved reps, minimum time per mode (other processes only add
+        // time); auto learns across reps from what it measures.
+        let modes = [crate::spec::Mode::Off, crate::spec::Mode::Fixed(1), crate::spec::Mode::Fixed(2), crate::spec::Mode::Fixed(3), crate::spec::Mode::Auto];
+        let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let mut best = vec![f64::INFINITY; modes.len()];
+        let mut stats = vec![(0usize, 0usize, 0usize); modes.len()];
+        let mut plain: Option<Vec<u32>> = None;
+        for _ in 0..reps {
+            for (i, &mode) in modes.iter().enumerate() {
+                let (ids, secs, (drafted, kept), mtp_windows) = run(mode);
+                match &plain {
+                    None => plain = Some(ids),
+                    Some(p) => assert_eq!(&ids, p, "{mode:?}: speculative greedy equals plain greedy"),
+                }
+                best[i] = best[i].min(secs);
+                let s = &mut stats[i];
+                *s = (s.0 + drafted, s.1 + kept, s.2 + mtp_windows);
+            }
+        }
+        let n = plain.as_ref().map_or(0, Vec::len) as f64;
+        for (i, mode) in modes.iter().enumerate() {
+            let (drafted, kept, mtp) = stats[i];
             eprintln!(
-                "{mode:?}: identical {} drafted {drafted} kept {kept} (acceptance {:.2}), {mtp_windows} MTP windows, {secs:.1}s, speedup {:.2}x",
-                ids == plain,
-                kept as f64 / drafted.max(1) as f64,
-                base / secs
+                "{mode:?}: {:.2} tok/s (min of {reps}), speedup {:.2}x, drafted {drafted} kept {kept} (acceptance {:.2}), {mtp} MTP windows",
+                n / best[i],
+                best[0] / best[i],
+                kept as f64 / drafted.max(1) as f64
             );
-            assert_eq!(ids, plain, "{mode:?}: speculative greedy equals plain greedy");
         }
     }
 

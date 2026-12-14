@@ -2,6 +2,7 @@
 //! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
 //! onboarded model decodes through.
 
+use std::sync::Arc;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
@@ -432,78 +433,57 @@ impl Graph {
                     let resid = (n.inputs.len() > 1).then(|| arg(1));
                     let [b, tt, h] = x.dims();
                     let xt = x.reshape([b * tt, h]);
-                    // ENQUEUE-FIRST (exact mode): the remote share goes to its
-                    // devices before the local share runs, so they overlap;
-                    // the join comes after. The routed (skip) path needs the
-                    // local share's gate energy first and stays sequential.
-                    let pending = p.remote.as_ref().filter(|r| !r.pool.routed()).and_then(|r| {
+                    // ENQUEUE-FIRST (keep-all): the far tier goes to its
+                    // devices before the near tier's whole layer runs, so
+                    // they overlap; the join comes after. With the router
+                    // skipping, the pool routes every unit of the row.
+                    let pending = {
                         let _s = crate::prof::scope("ffn.enqueue");
-                        if crate::nn::trace_layer() == Some(r.layer) && tt == 1 {
+                        if crate::nn::trace_layer() == Some(p.layer) && tt == 1 && p.pool.has_far(p.layer) {
                             eprintln!("[tl] enqueue {}", crate::nn::trace_us());
                         }
-                        let pending = r.pool.run_dense_pending(r.layer, &xt);
-                        r.pool.lookahead_dense(r.layer, &xt, nd);
-                        pending
-                    });
+                        p.pool.far_pending(p.layer, &xt)
+                    };
                     p.pool.lookahead_dense(p.layer, &xt, nd);
-                    let local = p.pool.run_dense(p.layer, xt.clone(), None).expect("a converted FFN has experts");
-                    let remote = match (&p.remote, pending) {
-                        (_, Some(pending)) => {
-                            if super::diag::lookahead_verify()
-                                && let Some(resid) = &resid
-                                && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
-                                && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
-                            {
-                                // RADIAL LOOKAHEAD: the next layer's trunk on
-                                // the local prefix, on scratch state, while
-                                // the remote share drains.
-                                let _s = crate::prof::scope("spec.trunk");
-                                let mut snap = cache.snapshot();
-                                let mut spec_slots = slots.to_vec();
-                                spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
-                                for (k, &s) in n.inputs.iter().enumerate() {
-                                    if spec_slots[s].is_none() {
-                                        spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
-                                    }
-                                }
-                                let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
-                                let mut sd = Diag::default();
-                                let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
-                                if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
-                                    diag.spec = Some((next, spec));
-                                }
+                    match pending {
+                    None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
+                    Some(pending) => {
+                    let local = p.pool.run_near(p.layer, xt.clone()).expect("a far tier sits beside whole weights");
+                    if super::diag::lookahead_verify()
+                        && let Some(resid) = &resid
+                        && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
+                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
+                    {
+                        // RADIAL LOOKAHEAD: the next layer's trunk on the
+                        // near prefix, on scratch state, while the far tier
+                        // drains.
+                        let _s = crate::prof::scope("spec.trunk");
+                        let mut snap = cache.snapshot();
+                        let mut spec_slots = slots.to_vec();
+                        spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
+                        for (k, &s) in n.inputs.iter().enumerate() {
+                            if spec_slots[s].is_none() {
+                                spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
                             }
-                            let _s = crate::prof::scope("glue.merge");
-                            let tl = p.remote.as_ref().is_some_and(|r| crate::nn::trace_layer() == Some(r.layer)) && tt == 1;
-                            if tl {
-                                eprintln!("[tl] join-start {}", crate::nn::trace_us());
-                            }
-                            let r = pending.resolve();
-                            if tl {
-                                eprintln!("[tl] join-done {}", crate::nn::trace_us());
-                            }
-                            r
                         }
-                        (Some(r), None) => {
-                            let _s = crate::prof::scope("ffn.remote");
-                            r.pool.lookahead_dense(r.layer, &xt, nd);
-                            // The local share's gate energy: what the shared
-                            // router's coverage counts as already done.
-                            let energy: Vec<f32> = if r.pool.routed() {
-                                let host: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN input read back");
-                                (0..p.pool.row_len(p.layer)).fold(vec![0f32; b * tt], |mut acc, e| {
-                                    for (a, v) in acc.iter_mut().zip(p.pool.get(p.layer, e).gate_energy(&host, b * tt, h)) {
-                                        *a += v;
-                                    }
-                                    acc
-                                })
-                            } else {
-                                Vec::new()
-                            };
-                            let skip = r.pool.routed().then_some((0.0, energy.as_slice()));
-                            r.pool.run_dense(r.layer, xt, skip)
+                        let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
+                        let mut sd = Diag::default();
+                        let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
+                        if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
+                            diag.spec = Some((next, spec));
                         }
-                        (None, None) => None,
+                    }
+                    let remote = {
+                        let _s = crate::prof::scope("glue.merge");
+                        let tl = crate::nn::trace_layer() == Some(p.layer) && tt == 1;
+                        if tl {
+                            eprintln!("[tl] join-start {}", crate::nn::trace_us());
+                        }
+                        let r = pending.resolve();
+                        if tl {
+                            eprintln!("[tl] join-done {}", crate::nn::trace_us());
+                        }
+                        r
                     };
                     let mut y = local;
                     if let Some(more) = remote {
@@ -514,11 +494,13 @@ impl Graph {
                             && let Some(resid) = &resid
                         {
                             let a = resid.clone().to_device(&yd).add(y.clone().reshape([b, tt, h]));
-                            super::diag::residual_probe_report(p.remote.as_ref().map_or(p.layer, |r| r.layer), a, &more.clone().reshape([b, tt, h]));
+                            super::diag::residual_probe_report(p.layer, a, &more.clone().reshape([b, tt, h]));
                         }
                         y = y.add(more);
                     }
                     y.reshape([b, tt, h])
+                    }
+                    }
                 }
                 Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
                     // The next MoE's router, for the pool's lookahead prefetch.
@@ -563,6 +545,12 @@ impl Graph {
                     let w = mix.dims()[2];
                     let inject = mix.narrow(2, w - streams, *streams);
                     crate::nn::hyper::hc_combine(res, out, inject, *streams)
+                }
+                Block::Expand { min } => {
+                    let (x, lengths) = (arg(0), arg(1));
+                    assert_eq!(x.dims()[0], 1, "expand: batch 1");
+                    let lengths: Vec<f32> = lengths.into_data().convert::<f32>().try_to_vec::<f32>().expect("expand lengths readback");
+                    x.clone().select(1, crate::nn::expand::index_tensor(&x, &crate::nn::expand::counts_from(&lengths, *min)))
                 }
                 Block::Narrow { start, len } => arg(0).narrow(2, *start, *len),
                 Block::LogitSpan => {
@@ -665,19 +653,7 @@ impl Graph {
                             x.reshape([k, self.hidden])
                         }
                     };
-                    let _s = crate::prof::scope("lm_head");
-                    let logits = match head {
-                        // The bounded-exact host head (SPEC P4.3/P4.4) when
-                        // serve opted in and the weight is packed on flex.
-                        Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
-                        // Run where the table lives; move only the logits.
-                        Head::Tied => {
-                            let table = self.embed_weight();
-                            let out = rows.device();
-                            let td = table.device();
-                            rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
-                        }
-                    };
+                    let logits = self.apply_head(head, rows);
                     // Teacher compare of the logits (never replaced).
                     if super::teacher::active() && logits.dims()[0] == 1 {
                         let v = logits.dims()[1];
@@ -737,6 +713,122 @@ impl Graph {
         }
     }
 
+    /// [`Self::forward_embeds`] up to the head: the head's input rows
+    /// `[t, hidden]` (after any norm or mix that feeds it).
+    ///
+    /// # Panics
+    /// The graph has no head.
+    pub fn head_input(&self, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<2> {
+        let ids = vec![0u32; x.dims()[1]];
+        match self.run_from(&ids, Some(x), past, cache, device, &Until::Hidden) {
+            Err(h) => {
+                let [b, t, d] = h.dims();
+                h.reshape([b * t, d])
+            }
+            Ok(_) => unreachable!("Until::Hidden never returns logits"),
+        }
+    }
+
+    /// The head's weight `[hidden, vocab]` quantized to Q4 (packed, VNNI GEMV) for drafting:
+    /// an eighth of the f32 bytes per drafted token, for a proposal the
+    /// trunk verifies exactly anyway. Made once per graph, on the host
+    /// only (`None` elsewhere, or for a tied or already-quantized head).
+    pub fn draft_head(&self) -> Option<Tensor<2>> {
+        self.draft_head
+            .get_or_init(|| {
+                let w = self.nodes.iter().find_map(|n| match &n.block {
+                    // A native k-quant head is already the small form.
+                    Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
+                    _ => None,
+                })?;
+                (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
+                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
+            })
+            .clone()
+    }
+
+    /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
+    fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
+        let _s = crate::prof::scope("lm_head");
+        match head {
+            // The bounded-exact host head (SPEC P4.3/P4.4) when
+            // serve opted in and the weight is packed on flex.
+            Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
+            // Run where the table lives; move only the logits.
+            Head::Tied => {
+                let table = self.embed_weight();
+                let out = rows.device();
+                let td = table.device();
+                rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
+            }
+        }
+    }
+
+    fn head(&self) -> Option<&Head> {
+        self.nodes.iter().find_map(|n| match &n.block {
+            Block::Head(h) => Some(h),
+            _ => None,
+        })
+    }
+
+    /// A drafting head over only the `n` most frequent tokens
+    /// ([`crate::spec::vocab_rank`] under `tag`): the covered ids and the
+    /// weight `[hidden, n]` (Q4 on the host, like [`Self::draft_head`]).
+    /// Never blocks: the first call starts every size of
+    /// [`crate::spec::TRIM_SIZES`] building on a background thread (the
+    /// full head is read once for all of them) and returns `None` until
+    /// that size is ready. `None` for a tied head.
+    pub fn trim_head(&self, n: usize, tag: &str) -> Option<(Arc<Vec<u32>>, Tensor<2>)> {
+        let mut map = self.trim_heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(e) = map.get(&n) {
+            return e.clone();
+        }
+        let sizes: Vec<usize> = crate::spec::TRIM_SIZES.iter().copied().filter(|&s| s * 2 <= self.vocab).collect();
+        if !sizes.contains(&n) {
+            return None;
+        }
+        // The head as `[hidden, vocab]` floats, read on the builder thread.
+        let src: Box<dyn FnOnce() -> Tensor<2> + Send> = match self.head()? {
+            Head::Linear(l) => match crate::nn::kquant::site(&l.weight.id) {
+                Some(site) => Box::new(move || site.float()),
+                None => {
+                    let w = l.weight.val();
+                    Box::new(move || if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w })
+                }
+            },
+            Head::Tied => return None,
+        };
+        for &s in &sizes {
+            map.insert(s, None);
+        }
+        drop(map);
+        let (vocab, tag, slots) = (self.vocab, tag.to_string(), Arc::clone(&self.trim_heads));
+        let spawned = std::thread::Builder::new().name("mummu-trim-head".into()).spawn(move || {
+            let full = src();
+            let device = full.device();
+            for s in sizes {
+                let ids = crate::spec::vocab_rank(&tag, vocab, s);
+                let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
+                let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [s]), (&device, crate::backend::int_dtype(&device)));
+                let w = full.clone().select(1, idx);
+                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&device) && crate::nn::packed_gemv_enabled() {
+                    crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w)
+                } else {
+                    w
+                };
+                if let Ok(mut m) = slots.lock() {
+                    m.insert(s, Some((Arc::new(ids), w)));
+                }
+            }
+        });
+        if spawned.is_err()
+            && let Ok(mut m) = self.trim_heads.lock()
+        {
+            m.clear();
+        }
+        None
+    }
+
     pub fn hidden(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<3> {
         match self.run(ids, past, cache, device, &Until::Hidden) {
             Err(h) => h,
@@ -786,6 +878,10 @@ impl Graph {
     }
 }
 
+/// [`Graph::trim_heads`]: per vocabulary size, the covered ids and the
+/// trimmed weight (`None` while it builds).
+pub type TrimHeads = Arc<std::sync::Mutex<std::collections::HashMap<usize, Option<(Arc<Vec<u32>>, Tensor<2>)>>>>;
+
 /// Per-walk diagnostic state.
 #[derive(Default)]
 struct Diag {
@@ -831,6 +927,47 @@ impl CausalLm for Graph {
 
     fn is_eos(&self, id: u32) -> bool {
         self.eos.contains(&id)
+    }
+
+    /// The trunk rows the [`Block::Tap`] recorded, when this graph drafts
+    /// through an MTP graph.
+    fn last_hidden(&self, cache: &GraphCache) -> Option<Tensor<2>> {
+        self.mtp.as_ref()?;
+        let t = cache.tap.clone()?;
+        let [_, n, d] = t.dims();
+        Some(t.reshape([n, d]))
+    }
+
+    fn forward_rows_hidden(&self, new_ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Option<Tensor<2>> {
+        if self.modality != Modality::CausalLm {
+            return None;
+        }
+        // Every row (a forward may otherwise keep only the last one).
+        let _rows = crate::models::AllRows::enter();
+        let h = self.hidden(new_ids, past, cache, device);
+        let [b, t, d] = h.dims();
+        if b * t != new_ids.len() {
+            return None;
+        }
+        Some(h.reshape([b * t, d]))
+    }
+
+    fn head_logits(&self, hidden: Tensor<2>) -> Option<Tensor<2>> {
+        Some(self.apply_head(self.head()?, hidden))
+    }
+
+    fn spec_tag(&self) -> String {
+        format!("{}x{}x{}", self.hidden, self.nodes.len(), self.vocab)
+    }
+
+    fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
+        let tag = self.spec_tag();
+        let mtp = self.mtp.as_deref()?;
+        let embed = self.nodes.iter().find_map(|n| match &n.block {
+            Block::Embed(e) => Some(e.clone()),
+            _ => None,
+        })?;
+        Some(Box::new(super::mtp::MtpDrafter::new(mtp, embed, tag)))
     }
 }
 

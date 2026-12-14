@@ -80,7 +80,14 @@ pub fn quantize_weight<const D: usize>(policy: QuantPolicy, tensor: Tensor<D>) -
         .expect("quantize_weight called with QuantPolicy::Off");
     let range = compute_range(&scheme, &tensor, &Calibration::MinMax);
     let qparams = compute_q_params(&scheme, range);
-    tensor.quantize(&scheme, qparams)
+    let q = tensor.clone().quantize(&scheme, qparams);
+    // The host VNNI twin from the same float values (one 4-bit rounding),
+    // not lazily from the quantized grid (a second one on top).
+    if D == 2 {
+        let dims = tensor.dims();
+        crate::nn::packed_gemv::register_twin(&q.clone().reshape([dims[0], dims[1]]), &tensor.reshape([dims[0], dims[1]]));
+    }
+    q
 }
 
 #[cfg(test)]
