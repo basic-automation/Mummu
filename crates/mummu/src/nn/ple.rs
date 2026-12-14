@@ -39,7 +39,7 @@ use burn::nn::Linear;
 use burn::tensor::{Device, Tensor, TensorData, activation};
 use mummu_num::f32_from_usize;
 
-use super::hc::{grouped_rms, linear_from, linear3};
+use super::hyper::{grouped_rms, linear_from, linear3};
 use crate::gguf::{GgmlType, GgufFile, GgufValue};
 
 /// The name of the PLE table tensor in a qwen4exp GGUF.
@@ -1033,6 +1033,13 @@ impl PleBlock {
     }
 }
 
+/// The PLE lookup half: the hash parameters and the on-disk table.
+#[derive(Debug)]
+pub struct PleInput {
+    pub hash: PleHash,
+    pub table: PleTable,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1134,7 +1141,7 @@ mod tests {
     #[test]
     fn row_ids_match_the_transformers_numpy_vectors() {
         let fx: RowFixture = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/qwen4exp_ple_rows.json"
+            "../../tests/fixtures/qwen4exp_ple_rows.json"
         ))
         .expect("fixture parses");
         let hash = PleHash::new(

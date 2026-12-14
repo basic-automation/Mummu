@@ -437,8 +437,13 @@ impl Q8Acts {
             }
             // Two roundings on purpose: this statistic feeds the dispatch
             // gate, which must not move by an ulp.
-            let group_err = f64::from(scale) * 0.5 * f64_from_usize(GROUP);
-            err_budget += group_err;
+            // An all-zero group quantizes exactly (no error): masked or
+            // gathered activations must not push the batch off the
+            // integer path.
+            if amax > 0.0 {
+                let group_err = f64::from(scale) * 0.5 * f64_from_usize(GROUP);
+                err_budget += group_err;
+            }
         }
         let quality = if l1 > 0.0 {
             narrow(err_budget / l1)
@@ -655,6 +660,221 @@ unsafe fn row_dot_vnni(qs: &[u8], qx: &[i8], combined: &[f32]) -> f32 {
             // reference performs.
             let tail = *combined.get_unchecked(2 * full) * f32_from_i32(dot);
             y += tail;
+        }
+        y
+    }
+}
+
+/// [`gemv_q4n_auto`] restricted to output rows `rows` (all when `None`) and
+/// to the 64-wide K chunks `chunks` (all when `None`; `x` is zero outside
+/// them). Every computed output is the same bits [`gemv_q4n_auto`] gives it
+/// for this `x`: the activations are quantized from the whole vector, the
+/// dispatch is the same, and a skipped chunk is one whose activations are all
+/// zero — it would add exactly nothing. This is what lets a subset of a
+/// layer's experts (output columns of `gate`/`up`, input rows of `down`) run
+/// in one call with the numerics of the whole layer. `out.len()` is the
+/// number of selected rows.
+///
+/// # Panics
+/// If `x.len() != w.k`, or `out` does not match the selected rows.
+pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chunks: Option<&[usize]>, out: &mut [f32]) {
+    assert_eq!(x.len(), w.k, "activation length");
+    assert_eq!(out.len(), rows.map_or(w.n, <[usize]>::len), "output length");
+    let all: Vec<usize>;
+    let chunks = if let Some(c) = chunks {
+        c
+    } else {
+        all = (0..w.k.div_ceil(CHUNK)).collect();
+        &all
+    };
+    let row_of = |i: usize| rows.map_or(i, |r| r[i]);
+    let acts = Q8Acts::quantize(x);
+    if acts.quality > quality_limit() || !vnni_available() {
+        log_fallback(w.k, w.n, acts.quality);
+        let groups = w.groups();
+        out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
+            let mut row = vec![0u8; w.k];
+            for (idx, slot) in chunk.iter_mut().enumerate() {
+                let n = row_of(task * 16 + idx);
+                unpack_row(w.row_qs(n), &mut row);
+                let rs = w.row_scales(n);
+                let mut y = 0.0f32;
+                for &c in chunks {
+                    for grp in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
+                        let scale = rs[grp].to_f32();
+                        let mut acc = 0.0f32;
+                        for lane in 0..GROUP {
+                            let kk = grp * GROUP + lane;
+                            // As `gemv_q4n_f32`, term for term.
+                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
+                            acc += prod;
+                        }
+                        let scaled = scale * acc;
+                        y += scaled;
+                    }
+                }
+                *slot = y;
+            }
+        });
+        return;
+    }
+    out.par_chunks_mut(16).enumerate().for_each(|(t, chunk)| {
+        let mut combined = vec![0.0f32; w.groups()];
+        let groups = combined.len();
+        for (i, o) in chunk.iter_mut().enumerate() {
+            let n = row_of(t * 16 + i);
+            let rs = w.row_scales(n);
+            // Only the read chunks' scales (`2c`, `2c + 1`; `2c` alone is
+            // the tail group).
+            for &c in chunks {
+                for g in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
+                    combined[g] = rs[g].to_f32() * acts.scales[g];
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                // SAFETY: vnni_available() checked above; shapes as gemv_q4n_vnni.
+                *o = unsafe { row_dot_vnni_chunks(w.row_qs(n), &acts.qs, &combined, chunks) };
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = (o, &combined);
+                unreachable!("VNNI path off x86_64");
+            }
+        }
+    });
+}
+
+/// Many independent GEMVs (`(weight, x)` jobs, e.g. the active experts of
+/// a routed layer) in ONE parallel region: every job's outputs are the bits
+/// [`gemv_q4n_auto`] gives them (per-job activation quantization and
+/// dispatch), but the pool is entered once instead of once per job.
+///
+/// # Panics
+/// A job's `x.len()` differs from its weight's `k`.
+#[must_use]
+pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
+    enum Prep {
+        Vnni(Q8Acts),
+        F32,
+    }
+    let preps: Vec<Prep> = jobs
+        .iter()
+        .map(|(w, x)| {
+            assert_eq!(x.len(), w.k, "activation length");
+            let acts = Q8Acts::quantize(x);
+            if acts.quality > quality_limit() || !vnni_available() {
+                log_fallback(w.k, w.n, acts.quality);
+                Prep::F32
+            } else {
+                Prep::Vnni(acts)
+            }
+        })
+        .collect();
+    let mut outs: Vec<Vec<f32>> = jobs.iter().map(|(w, _)| vec![0.0f32; w.n]).collect();
+    let mut tasks: Vec<(usize, usize, &mut [f32])> = Vec::new();
+    for (j, o) in outs.iter_mut().enumerate() {
+        for (t, c) in o.chunks_mut(16).enumerate() {
+            tasks.push((j, t * 16, c));
+        }
+    }
+    tasks.into_par_iter().for_each(|(j, n0, chunk)| {
+        let (w, x) = jobs[j];
+        match &preps[j] {
+            Prep::Vnni(acts) => {
+                let mut combined = vec![0.0f32; w.groups()];
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    let rs = w.row_scales(n0 + i);
+                    for g in 0..combined.len() {
+                        combined[g] = rs[g].to_f32() * acts.scales[g];
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        // SAFETY: Vnni only when vnni_available().
+                        *o = unsafe { row_dot_vnni(w.row_qs(n0 + i), &acts.qs, &combined) };
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        let _ = (o, &combined);
+                        unreachable!("VNNI path off x86_64");
+                    }
+                }
+            }
+            Prep::F32 => {
+                let groups = w.groups();
+                let mut row = vec![0u8; w.k];
+                for (i, slot) in chunk.iter_mut().enumerate() {
+                    unpack_row(w.row_qs(n0 + i), &mut row);
+                    let rs = w.row_scales(n0 + i);
+                    let mut y = 0.0f32;
+                    for (grp, sg) in rs[..groups].iter().enumerate() {
+                        let scale = sg.to_f32();
+                        let mut acc = 0.0f32;
+                        for lane in 0..GROUP {
+                            let kk = grp * GROUP + lane;
+                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
+                            acc += prod;
+                        }
+                        let scaled = scale * acc;
+                        y += scaled;
+                    }
+                    *slot = y;
+                }
+            }
+        }
+    });
+    outs
+}
+
+/// [`row_dot_vnni`] over the listed chunks only (ascending; index `k/64` is
+/// the 32-wide tail). With every chunk listed it is the same instruction
+/// sequence, so the same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vnni,avx2,fma")]
+unsafe fn row_dot_vnni_chunks(qs: &[u8], qx: &[i8], combined: &[f32], chunks: &[usize]) -> f32 {
+    use std::arch::x86_64::{
+        _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_set1_ps, _mm256_srli_epi16,
+        _mm512_castps256_ps512, _mm512_castsi256_si512, _mm512_cvtepi32_ps, _mm512_dpbusd_epi32,
+        _mm512_fmadd_ps, _mm512_insertf32x8, _mm512_inserti64x4, _mm512_loadu_si512,
+        _mm512_reduce_add_ps, _mm512_set1_epi8, _mm512_setzero_ps, _mm512_setzero_si512,
+        _mm512_sub_epi32,
+    };
+    let k = qx.len();
+    let full = k / CHUNK;
+    unsafe {
+        let lo_mask = _mm256_set1_epi8(0x0F);
+        let eights = _mm512_set1_epi8(8);
+        let zero = _mm512_setzero_si512();
+        let mut accf = _mm512_setzero_ps();
+        let mut tail = false;
+        for &c in chunks {
+            if c >= full {
+                tail = true;
+                continue;
+            }
+            let w = _mm256_loadu_si256(qs.as_ptr().add(c * GROUP).cast());
+            let lo = _mm256_and_si256(w, lo_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(w, 4), lo_mask);
+            let q = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+            let xa = _mm512_loadu_si512(qx.as_ptr().add(c * CHUNK).cast());
+            let dot = _mm512_sub_epi32(_mm512_dpbusd_epi32(zero, q, xa), _mm512_dpbusd_epi32(zero, eights, xa));
+            let s0 = _mm256_set1_ps(*combined.get_unchecked(2 * c));
+            let s1 = _mm256_set1_ps(*combined.get_unchecked(2 * c + 1));
+            let sc = _mm512_insertf32x8(_mm512_castps256_ps512(s0), s1, 1);
+            accf = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, accf);
+        }
+        let mut y = _mm512_reduce_add_ps(accf);
+        if tail && !k.is_multiple_of(CHUNK) {
+            let base = full * CHUNK;
+            let ob = full * GROUP;
+            let mut dot = 0i32;
+            for j in 0..GROUP / 2 {
+                let b = *qs.get_unchecked(ob + j);
+                dot += (i32::from(b & 0x0F) - 8) * i32::from(*qx.get_unchecked(base + j));
+                dot += (i32::from(b >> 4) - 8) * i32::from(*qx.get_unchecked(base + GROUP / 2 + j));
+            }
+            let t = *combined.get_unchecked(2 * full) * f32_from_i32(dot);
+            y += t;
         }
         y
     }

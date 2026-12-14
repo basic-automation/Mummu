@@ -6,29 +6,63 @@
 //! per-model files own only architecture wiring and weight-key remaps.
 
 mod attention;
-mod conv;
+pub mod conv;
+pub mod conv_moe;
+pub mod expand;
+pub mod hyper;
+pub mod ple;
+pub mod precision;
+pub mod qsa;
+pub mod gdn;
+pub mod lstm;
+mod linear;
 mod mlp;
-mod moe;
+pub(crate) mod moe;
+mod norm;
+
+pub mod stft;
+pub mod stream;
 mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, attend_bidirectional, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
     kv_f16_enabled, repeat_kv,
 };
-pub use conv::{ConvState, ShortConv, ShortConvConfig};
+pub use conv::{
+    Conv, ConvSpec, ConvState, ConvT, Pad, ShortConv, ShortConvConfig, causal_conv, conv1d, fold_batch_norm,
+    fold_weight_norm,
+};
+pub use gdn::{
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2, HybridCache, gdn_l2_probe,
+};
+pub use linear::{linear, linear2, linear_copied_to, linear_from};
+pub use norm::{layer_norm_from, norm_last};
 pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
+pub mod placement;
 pub mod packed_gemv;
+pub mod kquant;
 pub mod refarith;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, Routing, SparseMoe,
-    SparseMoeConfig, SparseMoePerExpert, StagedExpert, trace_layer, trace_us,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,
+    SparseMoe, route_check_tally, set_experts_only, set_route_check,
+    coverage_route,
+    SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,
 };
 pub use packed_gemv::{
-    Q4GemmOps, Q4GemvOps, Q4HeadOps, packed_gemv_enabled, try_q4s_gemv, try_q4s_head,
+    Q4GemmOps, Q4GemvOps, Q4HeadOps, Q4RangeOps, packed_gemv_enabled, project_ranges, project_ranges_param, try_q4s_gemv, try_q4s_head,
 };
 pub use rope::{apply_rope, rope_tables, rotate_half};
+
+/// An `RMSNorm` over `dim` at epsilon `eps` — the one constructor every
+/// model's norms come from.
+#[must_use]
+pub fn rms_norm(dim: usize, eps: f64, device: &burn::tensor::Device) -> burn::nn::RmsNorm {
+    burn::nn::RmsNormConfig::new(dim)
+        .with_epsilon(eps)
+        .init(device)
+}
 
 /// Hard ceiling on `past + t` everywhere a sequence position is materialized.
 ///
@@ -36,3 +70,29 @@ pub use rope::{apply_rope, rope_tables, rotate_half};
 /// a caller bug (e.g. a decode loop that forgot its stop condition), not a
 /// workload.
 pub const MAX_CONTEXT_TOKENS: usize = 131_072;
+
+/// Debug: print a tensor's row-0 head under `MUMMU_TRACE=layer`.
+pub(crate) fn trace_tensor<const D: usize>(name: &str, t: &burn::tensor::Tensor<D>) {
+    if !layer_trace() {
+        return;
+    }
+    let dims = t.dims();
+    let v = t
+        .clone()
+        .into_data()
+        .convert::<f32>()
+        .try_to_vec::<f32>()
+        .unwrap_or_default();
+    let sum: f64 = v.iter().map(|&a| f64::from(a)).sum();
+    let last = dims[D - 1];
+    eprintln!(
+        "[layer-trace] {name}: dims={dims:?} sum={sum:.6} row0={:?} row0_tail={:?}",
+        &v[..v.len().min(4)],
+        &v[last.saturating_sub(3).min(v.len())..last.min(v.len())]
+    );
+}
+
+/// Per-layer residual dump (`MUMMU_TRACE=layer`) — debug only.
+pub(crate) fn layer_trace() -> bool {
+    crate::trace::on("layer")
+}

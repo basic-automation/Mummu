@@ -46,16 +46,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use mummu_num::{narrow, trunc_usize};
+use mummu_num::narrow;
 use rayon::prelude::*;
 
 use crate::gguf::{self, GgmlType, GgufFile};
 
-/// Environment knob for the f32 expert cache ceiling, in GiB (fractions
-/// allowed; `0` disables the cache).
-pub const CACHE_ENV: &str = "MUMMU_QWEN4EXP_EXPERT_CACHE_GB";
-
-/// Cache ceiling when [`CACHE_ENV`] is unset or unparseable: OFF.
+/// The f32 expert LRU cache's ceiling: OFF. Hot experts are held in RAM
+/// by the pool's placement instead ([`crate::nn::placement`]), which auto
+/// turns on only where it measures faster.
 ///
 /// Measured on the real model (release, 15-token prompts + 24-token greedy,
 /// warm page cache, two sessions on 2026-09-16, co-tenant load 7-14): the
@@ -64,8 +62,7 @@ pub const CACHE_ENV: &str = "MUMMU_QWEN4EXP_EXPERT_CACHE_GB";
 /// logits, and raised peak RSS from 19.2 to 22.3 GiB. A miss dequantizes and
 /// stores the whole 19.7 MB expert, and ~100 cached experts churn against
 /// the hundreds a prompt routes to per layer, so hits are too rare to repay
-/// it. Opt back in with [`CACHE_ENV`] to measure a workload where they are
-/// not.
+/// it.
 pub const DEFAULT_CACHE_GB: f64 = 0.0;
 
 /// Floor on the selected-probability sum before renormalizing: llama.cpp's
@@ -712,19 +709,6 @@ impl ExpertCache {
     }
 }
 
-/// The cache ceiling from [`CACHE_ENV`] in bytes: GiB, fractional allowed,
-/// `0` disables; unset, unparseable, negative or non-finite values fall back
-/// to [`DEFAULT_CACHE_GB`].
-#[must_use]
-pub fn cache_bytes_from_env() -> usize {
-    let gb = std::env::var(CACHE_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|g| g.is_finite() && *g >= 0.0)
-        .unwrap_or(DEFAULT_CACHE_GB);
-
-    trunc_usize(gb * f64::from(1u32 << 30))
-}
 
 /// The three banks of one block.
 #[derive(Debug)]
@@ -860,8 +844,7 @@ pub struct RoutedExperts {
 impl RoutedExperts {
     /// Locate `blk.L.ffn_{gate,up,down}_exps.weight` for `L in 0..n_layers`
     /// in a (possibly split) GGUF, holding ONE open handle per shard that
-    /// carries a bank. `cache_bytes = 0` disables the f32 cache; pass
-    /// [`cache_bytes_from_env`] for the operator's setting.
+    /// carries a bank. `cache_bytes = 0` disables the f32 cache.
     ///
     /// # Errors
     /// A missing bank (named), a non-3-D shape, inconsistent geometry across
@@ -1148,6 +1131,163 @@ impl RoutedExperts {
         }
         Ok(out)
     }
+}
+
+/// One routed expert of a [`RoutedExperts`] store as the shared MoE path's
+/// [`crate::nn::ExpertExec`]: the cold tier, computed straight from the
+/// quantized (possibly file-backed) banks.
+pub struct BankExpert {
+    pub store: Arc<RoutedExperts>,
+    pub layer: usize,
+    pub expert: usize,
+}
+
+impl BankExpert {
+    fn file_backed(&self) -> bool {
+        self.store.layers.get(self.layer).is_some_and(|b| b.gate.location().is_some())
+    }
+}
+
+impl crate::nn::ExpertExec for BankExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        0
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        self.store
+            .expert_ffn(self.layer, self.expert, x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp layer {} expert {}: {e}", self.layer, self.expert))
+    }
+    /// A file-backed bank can be read ahead: "staging" warms the page cache
+    /// for this expert's bytes on a background thread (lookahead prefetch),
+    /// so the routed read that follows hits memory instead of the disk.
+    fn stageable(&self) -> bool {
+        true
+    }
+    /// A bank is never where it runs fastest: lookahead reads it ahead,
+    /// placement copies it into RAM.
+    fn is_staged(&self) -> bool {
+        false
+    }
+    fn stages_in_place(&self) -> bool {
+        self.file_backed()
+    }
+    /// Placement's fast tier: the expert dequantized into host RAM
+    /// ([`HotExpert`], bit-identical). Only the host runs it.
+    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn crate::nn::ExpertExec>> {
+        if !crate::backend::is_flex(device) {
+            return None;
+        }
+        HotExpert::load(&self.store, self.layer, self.expert).ok().map(|h| Arc::new(h) as Arc<dyn crate::nn::ExpertExec>)
+    }
+    fn stage_bytes(&self) -> u64 {
+        self.store.dense_expert_bytes() as u64
+    }
+    fn stage(&self, _device: &burn::tensor::Device) {
+        if !self.file_backed() {
+            return;
+        }
+        let (store, layer, expert) = (Arc::clone(&self.store), self.layer, self.expert);
+        std::thread::spawn(move || {
+            let b = &store.layers[layer];
+            for bank in [&b.gate, &b.up, &b.down] {
+                let _ = bank.expert_bytes(expert);
+            }
+        });
+    }
+}
+
+/// The hot tier: one expert dequantized to f32 once and kept (no churn —
+/// placement picks the set). Bit-identical to [`BankExpert`] (same kernel
+/// over the same row values).
+pub struct HotExpert {
+    weights: DenseExpert,
+}
+
+impl HotExpert {
+    /// Dequantize `(layer, expert)` of `store`.
+    ///
+    /// # Errors
+    /// Out of range or an I/O failure.
+    pub fn load(store: &RoutedExperts, layer: usize, expert: usize) -> Result<Self, String> {
+        store.check_expert(layer, expert)?;
+        let banks = &store.layers[layer];
+        Ok(Self {
+            weights: DenseExpert {
+                hidden: store.hidden,
+                ffn: store.ffn,
+                gate: banks.gate.dequantize_expert(expert)?,
+                up: banks.up.dequantize_expert(expert)?,
+                down: banks.down.dequantize_expert(expert)?,
+            },
+        })
+    }
+}
+
+impl crate::nn::ExpertExec for HotExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: crate::tier::Precision::F32 }
+    }
+    fn resident_bytes(&self) -> u64 {
+        let d = &self.weights;
+        ((d.gate.len() + d.up.len() + d.down.len()) * std::mem::size_of::<f32>()) as u64
+    }
+    fn run(&self, x: &[f32], rows: usize, _hidden: usize) -> Vec<f32> {
+        if rows == 0 {
+            return Vec::new();
+        }
+        ExpertWeights::Dense(&self.weights)
+            .ffn(x, rows)
+            .unwrap_or_else(|e| panic!("qwen4exp hot expert: {e}"))
+    }
+}
+
+/// The shared [`crate::nn::ExpertPool`] over every expert of `store`, all
+/// in the cold tier, with each layer's shared expert (`shared[layer]`) as
+/// the row's last unit ([`crate::onboard::moe::with_shared`]).
+#[must_use]
+pub fn expert_pool(store: &Arc<RoutedExperts>, shared: &[crate::nn::SwiGluMlp]) -> crate::nn::ExpertPool {
+    crate::onboard::moe::with_shared(
+        (0..store.n_layers())
+            .map(|layer| {
+                (0..store.n_experts())
+                    .map(|expert| {
+                        Arc::new(BankExpert { store: Arc::clone(store), layer, expert })
+                            as Arc<dyn crate::nn::ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect(),
+        shared,
+    )
+}
+
+/// [`route`] then [`members`]: the graph's routing function.
+///
+/// # Errors
+/// As [`route`] / [`members`].
+pub fn route_members(logits: &[f32], n: usize, n_experts: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    route(logits, n, n_experts, k).and_then(|r| members(&r, n_experts))
+}
+
+/// `routing` as the pool's per-expert `(row, weight)` lists.
+///
+/// # Errors
+/// A routed id out of range.
+pub fn members(routing: &Routing, n_experts: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
+    let mut m: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
+    for t in 0..routing.n {
+        for s in 0..routing.k {
+            let e = routing.ids[t * routing.k + s] as usize;
+            if e >= n_experts {
+                return Err(format!("routed expert {e} out of range ({n_experts})"));
+            }
+            m[e].push((t, routing.weights[t * routing.k + s]));
+        }
+    }
+    Ok(m)
 }
 
 #[cfg(test)]
@@ -1604,23 +1744,6 @@ mod tests {
             small.expert_ffn(1, 7, &xs, 1).unwrap()
         );
         assert_eq!(small.cache_stats().unwrap().entries, 0);
-    }
-
-    #[test]
-    fn cache_env_parses_gib_and_zero_disables() {
-        // Parsing only (no env mutation: tests run in parallel threads).
-        let parse = |v: &str| {
-            v.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|g| g.is_finite() && *g >= 0.0)
-                .unwrap_or(DEFAULT_CACHE_GB)
-        };
-        assert_eq!(parse("0"), 0.0);
-        assert_eq!(parse(" 0.5 "), 0.5);
-        assert_eq!(parse("-1"), DEFAULT_CACHE_GB);
-        assert_eq!(parse("lots"), DEFAULT_CACHE_GB);
-        assert_eq!(DEFAULT_CACHE_GB, 0.0, "the measured default is off");
     }
 
     // ---- GGUF-backed banks ------------------------------------------------

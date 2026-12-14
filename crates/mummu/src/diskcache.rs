@@ -32,7 +32,7 @@
 //!
 //! Read-through only: it populates on miss and never prefetches. The
 //! access order IS known in advance (manifest order, and
-//! [`crate::workingset`] already exploits exactly that for the RAM->VRAM
+//! the pool's staging ([`crate::nn::placement`]) exploits exactly that for the RAM->VRAM
 //! tier), so preloading is the natural next increment rather than a
 //! different design. Reads also go through the OS page cache; the research
 //! on this path says `O_DIRECT` starts to matter once the model exceeds RAM,
@@ -51,7 +51,7 @@ use mummu_num::f64_from_u64;
 /// evicting a large share of the cache for one entry.
 const MAX_ENTRY_BYTES: u64 = 512 << 20;
 
-/// Default ceiling when `MUMMU_DISK_CACHE_GB` is unset.
+/// Ceiling on the managed cache.
 const DEFAULT_CAPACITY_BYTES: u64 = 64 << 30;
 
 /// Hotness added on a hit, and the decay applied to every other entry's
@@ -89,19 +89,68 @@ struct State {
     clock: u64,
 }
 
-/// Configuration from the environment, when the operator asked for it.
+/// Smallest pack worth a cache (a tiny pack is read from the page cache).
+const MIN_PACK_BYTES: u64 = 1 << 30;
+
+/// The Mummu-managed cache in front of the pack at `pack_dir`, when it
+/// helps, sized from what the machine has free — no flag.
 ///
-/// Opt-in on purpose: this writes tens of GB to whatever filesystem it is
-/// pointed at, which is not a thing to start doing to someone's root volume
-/// because a model happened to load.
+/// It lives under Mummu's cache dir ([`crate::persist::dir`]`/disk-cache`)
+/// and is used only when that dir is on another filesystem than the pack
+/// (a cache on the same disk serves nothing faster). Capacity: a quarter of
+/// that filesystem's free space, at most the pack's own size and
+/// [`DEFAULT_CAPACITY_BYTES`]; under 1 GiB of room means no cache.
 #[must_use]
-pub fn from_env() -> Option<DiskCache> {
-    let dir = std::env::var_os("MUMMU_DISK_CACHE_DIR")?;
-    let capacity = std::env::var("MUMMU_DISK_CACHE_GB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(DEFAULT_CAPACITY_BYTES, |gb| gb << 30);
-    DiskCache::open(Path::new(&dir), capacity).ok()
+pub fn managed(pack_dir: &Path) -> Option<DiskCache> {
+    let pack_bytes: u64 = std::fs::read_dir(pack_dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|m| m.len())
+        .sum();
+    if pack_bytes < MIN_PACK_BYTES {
+        return None;
+    }
+    let root = crate::persist::dir();
+    std::fs::create_dir_all(&root).ok()?;
+    if same_filesystem(&root, pack_dir) {
+        return None;
+    }
+    let capacity = (free_bytes(&root)? / 4).min(pack_bytes).min(DEFAULT_CAPACITY_BYTES);
+    if capacity < (1 << 30) {
+        return None;
+    }
+    DiskCache::open(&root.join("disk-cache"), capacity).ok()
+}
+
+#[cfg(unix)]
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_filesystem(_a: &Path, _b: &Path) -> bool {
+    true // no cheap device id: never cache onto what may be the same disk
+}
+
+/// Free bytes on the filesystem holding `dir`.
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a zeroed statvfs is valid output space; `c` lives for the call.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path, `st` valid for writes.
+    (unsafe { libc::statvfs(c.as_ptr(), &raw mut st) } == 0).then(|| u64::from(st.f_bavail) * u64::from(st.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> Option<u64> {
+    None
 }
 
 impl DiskCache {

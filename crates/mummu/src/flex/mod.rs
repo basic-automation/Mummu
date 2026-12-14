@@ -5,6 +5,7 @@
 //! pays, evaluated with AVX-512 VNNI integer dot products (scalar fallback
 //! everywhere else). See the module docs in [`kernels`].
 
+pub mod conv_i8;
 pub mod gdn;
 pub mod head;
 pub mod insitu;

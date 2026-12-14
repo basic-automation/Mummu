@@ -47,8 +47,14 @@ jinja-template = ["dep:hf-chat-template"]
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
 flamegraph = ["dep:inferno"]
+# burn autodiff for the offline vocoder pruning / distillation tool
+# (`examples/vocoder-distill.rs`). Off by default: inference never needs it.
+distill = ["burn/autodiff"]
 
 [dependencies]
+# f32 micro-GEMM over dequantized k-quant tiles (nn/kquant.rs prefill route);
+# already in the tree via burn-flex.
+gemm = { version = "0.19", default-features = false, features = ["std", "rayon"] }
 inferno = { version = "0.12", optional = true, default-features = false }
 # The async runtime: mummu's model runtime is async (burn 0.22 readbacks,
 # cancellable decode loops), so the library owns a tokio dependency rather
@@ -95,9 +101,17 @@ mummu-testkit = { path = "../mummu-testkit" }
 # listing it here too keeps the gate running in a plain `cargo test`.
 hf-chat-template = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# `sched_setaffinity` for `backend::use_fast_cores` (big.LITTLE phones).
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 # One syscall (GlobalMemoryStatusEx) for the device inventory's total-RAM
 # figure; the narrow feature keeps the compile cost near zero. (The DXGI
 # VRAM walk binds its own frozen COM ABI in backend.rs — windows-sys 0.60+
 # dropped COM interface bindings entirely.)
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
+[[example]]
+name = "vocoder-distill"
+required-features = ["distill"]

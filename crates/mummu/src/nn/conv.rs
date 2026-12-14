@@ -73,61 +73,839 @@ impl ShortConv {
             "ShortConv forward: stale state shape"
         );
 
-        let bcx = self.in_proj.forward(x); // [b, t, 3d]
+        let bcx = super::linear(&self.in_proj, x); // [b, t, 3d]
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
         let bx = bb.mul(xx).swap_dims(1, 2); // input gate, channel-major [b, d, t]
 
-        let conv_out = if t > 1 {
-            state.as_ref().map_or_else(
-                // Fresh prefill: the padded depthwise Conv1d gives the full
-                // causal output.
-                || self.conv.forward(bx.clone()).narrow(2, 0, t), // [b, d, t]
-                // Continuation (a later prefill chunk, or a prompt after
-                // decode): the first K-1 positions' windows reach into the
-                // cached span. Convolve [cached | new] and take the outputs
-                // aligned to the new span — the uninterrupted conv exactly.
-                // (The fresh-start branch used to take every continuation
-                // too, convolving those positions against zero history —
-                // the same boundary bug found in qwen35's DeltaNet conv.)
-                |prev| {
-                    let ext = Tensor::cat(vec![prev.clone(), bx.clone()], 2);
-                    self.conv.forward(ext).narrow(2, kk - 1, t)
-                },
-            )
-        } else {
-            // Decode: weighted sum over the last K inputs = [cached (K-1), new (1)].
-            // Equivalent to the padded conv at the new position.
-            let window = state.as_ref().map_or_else(
-                || {
-                    let pad = Tensor::<3>::zeros([b, d, kk - 1], &bx.device());
-                    Tensor::cat(vec![pad, bx.clone()], 2)
-                },
-                |prev| Tensor::cat(vec![prev.clone(), bx.clone()], 2), // [b, d, K]
-            );
-            let kernel = self.conv.weight.val().reshape([1, d, kk]); // depthwise kernel
-            window.mul(kernel).sum_dim(2) // [b, d, 1]
-        };
-
-        // Roll the state forward: keep the last (K-1) gated inputs.
-        let new_state = {
-            let combined = match state {
-                Some(prev) => Tensor::cat(vec![prev.clone(), bx], 2),
-                None => bx,
-            };
-            let len = combined.dims()[2];
-            if len >= kk - 1 {
-                combined.narrow(2, len - (kk - 1), kk - 1)
-            } else {
-                let pad = Tensor::<3>::zeros([b, d, (kk - 1) - len], &combined.device());
-                Tensor::cat(vec![pad, combined], 2)
-            }
-        };
-        *state = Some(new_state);
+        let conv_out = causal_conv(&self.conv, bx, kk, state);
 
         let conv_out = conv_out.swap_dims(1, 2); // [b, t, d]
-        self.out_proj.forward(cc.mul(conv_out)) // output gate + proj
+        super::linear(&self.out_proj, cc.mul(conv_out)) // output gate + proj (the one linear path: packed weights)
+    }
+}
+
+/// The depthwise causal conv over `x_cm` `[b, d, t]` (channel-major), with
+/// the rolling window `state` (`[b, d, K-1]`, the last `K-1` inputs) rolled
+/// forward by `t` columns. Returns `[b, d, t]`. `conv` must be the depthwise
+/// `Conv1d` with `K-1` explicit padding on both sides (outputs `0..t` of the
+/// padded conv are the causal alignment). Shared by [`ShortConv`] and the
+/// Gated `DeltaNet`.
+///
+/// # Panics
+///
+/// Panics if `kernel_len` is below 2.
+pub fn causal_conv(
+    conv: &Conv1d,
+    x_cm: Tensor<3>,
+    kernel_len: usize,
+    state: &mut ConvState,
+) -> Tensor<3> {
+    let kk = kernel_len;
+    assert!(kk >= 2, "causal_conv: kernel_len must be >= 2");
+    let [b, d, t] = x_cm.dims();
+    let device = x_cm.device();
+    // The shared conv, depthwise (taps `[d, 1, K]`); the burn module only
+    // holds the checkpoint weight.
+    let taps = conv.weight.val();
+    let spec = ConvSpec::new(kk).with_groups(d);
+    let conv_out = if t > 1 {
+        state.as_ref().map_or_else(
+            // Fresh prefill: the padded depthwise Conv1d gives the full
+            // causal output.
+            || conv1d(x_cm.clone(), taps.clone(), None, &spec.with_pad(Pad::Causal)),
+            // Continuation (a later prefill chunk, or a prompt after
+            // decode): the first K-1 positions' windows reach into the
+            // cached span. Convolve [cached | new] and take the outputs
+            // aligned to the new span — the uninterrupted conv exactly.
+            // (The fresh-start branch used to take every continuation too,
+            // convolving those positions against zero history — wrong at
+            // every chunk boundary.)
+            |prev| {
+                let ext = Tensor::cat(vec![prev.clone(), x_cm.clone()], 2);
+                conv1d(ext, taps.clone(), None, &spec)
+            },
+        )
+    } else {
+        // Decode: weighted sum over the last K inputs = [cached (K-1), new
+        // (1)], equivalent to the padded conv at the new position.
+        let window = state.as_ref().map_or_else(
+            || {
+                let pad = Tensor::<3>::zeros([b, d, kk - 1], &device);
+                Tensor::cat(vec![pad, x_cm.clone()], 2)
+            },
+            |prev| Tensor::cat(vec![prev.clone(), x_cm.clone()], 2),
+        );
+        conv1d(window, taps, None, &spec) // [b, d, 1]
+    };
+    // Roll the state forward: keep the last (K-1) inputs.
+    *state = Some({
+        let combined = match state.take() {
+            Some(prev) => Tensor::cat(vec![prev, x_cm], 2),
+            None => x_cm,
+        };
+        let len = combined.dims()[2];
+        if len >= kk - 1 {
+            let tail = combined.narrow(2, len - (kk - 1), kk - 1);
+            // Copied into a buffer of its own (×1.0 is bit-exact for every
+            // value). A narrow is a view: kept as the state, it pinned the
+            // whole span's `[b, d, t]` input — 42 MB per DeltaNet layer at a
+            // 1024-token chunk, ~2 GiB across the 27B's 48 when every layer
+            // is on the card, from the first prefill chunk until decode
+            // replaced it (measured 2026-10-10). The clone is held across
+            // the multiply on purpose: a sole owner lets the backend compute
+            // in place, into the very buffer to drop.
+            if t > 1 {
+                let copy = tail.clone().mul_scalar(1.0);
+                drop(tail);
+                copy
+            } else {
+                tail
+            }
+        } else {
+            let pad = Tensor::<3>::zeros([b, d, (kk - 1) - len], &device);
+            Tensor::cat(vec![pad, combined], 2)
+        }
+    });
+    conv_out
+}
+
+// ------------------------------------------------------------ general conv
+//
+// The one 1-D convolution every model's convs go through: any kernel,
+// dilation, stride, padding (causal / centred / explicit) and grouping
+// (depthwise included), with bias. It runs as K accumulated *shifted GEMMs*
+// through the shared linear path ([`super::linear::project`]): tap `j` reads
+// the padded input `dil * j` steps along, so no im2col matrix is ever built.
+// A transposed conv is lowered to an exact polyphase form: `stride` sub-convs
+// over the *un-dilated* input, fused into one conv with `stride × co` output
+// channels that a reshape interleaves. Weight-norm and batch-norm fold into
+// the weights at load ([`fold_weight_norm`], [`fold_batch_norm`]). Int8
+// ([`crate::flex::conv_i8`]) is a property of [`Conv`]: an
+// [`crate::auto::QuantSite`] that calibrates and swaps in the int8 host
+// kernel where it applies.
+
+/// Padding of a 1-D conv.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pad {
+    /// All `dil * (k - 1)` on the left: output `i` sees inputs `..=i`.
+    Causal,
+    /// Centred (PyTorch `"same"`): the odd step goes on the right.
+    Same,
+    /// `(left, right)` zeros.
+    Explicit(usize, usize),
+}
+
+/// Shape of a 1-D conv (everything but the channel counts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConvSpec {
+    pub kernel: usize,
+    pub stride: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub pad: Pad,
+}
+
+impl ConvSpec {
+    /// Kernel `k`, stride 1, dilation 1, one group, no padding.
+    #[must_use]
+    pub const fn new(kernel: usize) -> Self {
+        Self { kernel, stride: 1, dilation: 1, groups: 1, pad: Pad::Explicit(0, 0) }
+    }
+    #[must_use]
+    pub const fn with_stride(mut self, s: usize) -> Self {
+        self.stride = s;
+        self
+    }
+    #[must_use]
+    pub const fn with_dilation(mut self, d: usize) -> Self {
+        self.dilation = d;
+        self
+    }
+    #[must_use]
+    pub const fn with_groups(mut self, g: usize) -> Self {
+        self.groups = g;
+        self
+    }
+    #[must_use]
+    pub const fn with_pad(mut self, p: Pad) -> Self {
+        self.pad = p;
+        self
+    }
+    /// Input steps one output reads: `dil * (k - 1) + 1`.
+    #[must_use]
+    pub const fn span(&self) -> usize {
+        self.dilation * (self.kernel - 1) + 1
+    }
+    /// `(left, right)` padding.
+    #[must_use]
+    pub const fn pads(&self) -> (usize, usize) {
+        let total = self.span() - 1;
+        match self.pad {
+            Pad::Causal => (total, 0),
+            Pad::Same => (total / 2, total - total / 2),
+            Pad::Explicit(l, r) => (l, r),
+        }
+    }
+    /// Output length for `t` input steps.
+    #[must_use]
+    pub const fn out_len(&self, t: usize) -> usize {
+        let (l, r) = self.pads();
+        out_len(t + l + r, self.span(), self.stride)
+    }
+}
+
+const fn out_len(padded: usize, span: usize, stride: usize) -> usize {
+    if padded < span { 0 } else { (padded - span) / stride + 1 }
+}
+
+/// Weight-norm (`g * v / ||v||`, norm over every dim but 0 — PyTorch's
+/// default) folded into `v` in place; `v` holds `g.len()` equal rows.
+///
+/// # Panics
+/// `v` is not `g.len()` rows.
+pub fn fold_weight_norm(g: &[f32], v: &mut [f32]) {
+    assert!(!g.is_empty() && v.len() % g.len() == 0, "weight-norm: {} rows of {}", g.len(), v.len());
+    let per = v.len() / g.len();
+    for (row, gr) in v.chunks_mut(per).zip(g) {
+        let norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let k = gr / norm;
+        row.iter_mut().for_each(|x| *x *= k);
+    }
+}
+
+/// An inference-mode batch-norm after a conv, folded into its weight
+/// (`[co, ..]` rows) and bias: `w' = w·γ/√(σ²+ε)`, `b' = (b-μ)·γ/√(σ²+ε) + β`.
+/// Returns the folded bias.
+///
+/// # Panics
+/// Shapes disagree.
+#[must_use]
+pub fn fold_batch_norm(
+    w: &mut [f32],
+    bias: Option<&[f32]>,
+    gamma: &[f32],
+    beta: &[f32],
+    mean: &[f32],
+    var: &[f32],
+    eps: f32,
+) -> Vec<f32> {
+    let co = gamma.len();
+    assert!(
+        co > 0 && w.len() % co == 0 && [beta.len(), mean.len(), var.len()] == [co; 3],
+        "batch-norm shapes"
+    );
+    let per = w.len() / co;
+    (0..co)
+        .map(|o| {
+            let k = gamma[o] / (var[o] + eps).sqrt();
+            w[o * per..(o + 1) * per].iter_mut().for_each(|x| *x *= k);
+            (bias.map_or(0.0, |b| b[o]) - mean[o]).mul_add(k, beta[o])
+        })
+        .collect()
+}
+
+/// Prepared taps of a conv.
+enum Taps {
+    /// One input channel per group: tap `j` is a `[1, co, 1]` column (`mult`
+    /// = outputs per input channel; the input is repeated that many times).
+    Depthwise { taps: Vec<Tensor<3>>, mult: usize },
+    /// `[ci/g, co/g]` matrices, index `g * k + j`.
+    Dense { taps: Vec<Tensor<2>>, groups: usize },
+}
+
+impl Taps {
+    /// From a PyTorch-layout weight `[co, ci/g, k]`.
+    fn of(w: &Tensor<3>, groups: usize) -> Self {
+        let [co, cig, k] = w.dims();
+        assert!(groups >= 1 && co % groups == 0, "conv: {co} outputs in {groups} groups");
+        let cog = co / groups;
+        if cig == 1 {
+            let taps = (0..k).map(|j| w.clone().narrow(2, j, 1).reshape([1, co, 1])).collect();
+            return Self::Depthwise { taps, mult: cog };
+        }
+        let mut taps = Vec::with_capacity(groups * k);
+        for g in 0..groups {
+            let wg = w.clone().narrow(0, g * cog, cog);
+            for j in 0..k {
+                taps.push(wg.clone().narrow(2, j, 1).reshape([cog, cig]).transpose());
+            }
+        }
+        Self::Dense { taps, groups }
+    }
+
+    /// Every tap in a buffer of its own (row-major), so each forward
+    /// multiplies a contiguous matrix.
+    fn materialised(self) -> Self {
+        fn own<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+            let (device, dtype) = (t.device(), t.dtype());
+            Tensor::<D>::from_data(t.into_data(), (&device, dtype))
+        }
+        match self {
+            Self::Depthwise { taps, mult } => Self::Depthwise { taps: taps.into_iter().map(own).collect(), mult },
+            Self::Dense { taps, groups } => Self::Dense { taps: taps.into_iter().map(own).collect(), groups },
+        }
+    }
+}
+
+/// `x` with `l` / `r` zeros along `dim`.
+fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
+    if l == 0 && r == 0 {
+        return x;
+    }
+    let (device, dtype) = (x.device(), x.dtype());
+    let zeros = |n: usize| {
+        let mut shape = x.dims();
+        shape[dim] = n;
+        Tensor::<3>::zeros(shape, (&device, dtype))
+    };
+    let mut parts = Vec::with_capacity(3);
+    if l > 0 {
+        parts.push(zeros(l));
+    }
+    let tail = (r > 0).then(|| zeros(r));
+    parts.push(x);
+    parts.extend(tail);
+    Tensor::cat(parts, dim)
+}
+
+/// The shifted-GEMM conv: `x [b, ci, t]` → `[b, co, n]`, padded `(l, r)`.
+fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l, r): (usize, usize)) -> Tensor<3> {
+    let [b, ci, t] = x.dims();
+    let (s, dil, k) = (spec.stride, spec.dilation, spec.kernel);
+    let padded = t + l + r;
+    let n = out_len(padded, spec.span(), s);
+    assert!(n > 0, "conv: input of {t} steps (+{l}/{r} pad) shorter than the kernel span {}", spec.span());
+    // Round up to a multiple of the stride so tap rows come out of a reshape.
+    let tp = padded.div_ceil(s) * s;
+    let y = match taps {
+        Taps::Depthwise { taps, mult } => {
+            let co = ci * mult;
+            let x = if *mult > 1 {
+                x.unsqueeze_dim::<4>(2).repeat_dim(2, *mult).reshape([b, co, t])
+            } else {
+                x
+            };
+            let xp = pad_dim(x, 2, l, r + tp - padded);
+            let mut acc: Option<Tensor<3>> = None;
+            for (j, w) in taps.iter().enumerate() {
+                let o = j * dil;
+                let xs = if s == 1 {
+                    xp.clone().narrow(2, o, n)
+                } else {
+                    xp.clone().reshape([b * co, tp / s, s]).narrow(1, o / s, n).narrow(2, o % s, 1).reshape([b, co, n])
+                };
+                let term = xs.mul(w.clone());
+                acc = Some(match acc {
+                    Some(a) => a + term,
+                    None => term,
+                });
+            }
+            acc.expect("kernel >= 1")
+        }
+        Taps::Dense { taps, groups } => {
+            let cig = ci / groups;
+            // Time-major, padded: tap j's rows are a contiguous run.
+            let xp = pad_dim(x.swap_dims(1, 2), 1, l, r + tp - padded);
+            let ys: Vec<Tensor<3>> = (0..b)
+                .map(|bi| {
+                    let xb = xp.clone().narrow(0, bi, 1).reshape([tp / s, s * ci]);
+                    let parts: Vec<Tensor<2>> = (0..*groups)
+                        .map(|g| {
+                            let mut acc: Option<Tensor<2>> = None;
+                            for j in 0..k {
+                                let o = j * dil;
+                                let rows = xb.clone().narrow(0, o / s, n);
+                                let rows = if s == 1 && *groups == 1 {
+                                    rows
+                                } else {
+                                    rows.narrow(1, (o % s) * ci + g * cig, cig)
+                                };
+                                let term = super::linear::project(rows, taps[g * k + j].clone());
+                                acc = Some(match acc {
+                                    Some(a) => a + term,
+                                    None => term,
+                                });
+                            }
+                            acc.expect("kernel >= 1")
+                        })
+                        .collect();
+                    let y = if parts.len() == 1 {
+                        parts.into_iter().next().expect("one group")
+                    } else {
+                        Tensor::cat(parts, 1)
+                    };
+                    y.swap_dims(0, 1).unsqueeze_dim::<3>(0)
+                })
+                .collect();
+            if ys.len() == 1 { ys.into_iter().next().expect("one batch") } else { Tensor::cat(ys, 0) }
+        }
+    };
+    match bias {
+        Some(bv) => {
+            let co = y.dims()[1];
+            y + bv.clone().reshape([1, co, 1])
+        }
+        None => y,
+    }
+}
+
+/// One-off conv over a PyTorch-layout weight `w [co, ci/g, k]`: `x [b, ci, t]`
+/// → `[b, co, spec.out_len(t)]`. Hot layers hold a [`Conv`] instead (taps
+/// prepared once).
+///
+/// # Panics
+/// Shapes disagree with `spec`, or the padded input is shorter than the span.
+pub fn conv1d(x: Tensor<3>, w: Tensor<3>, bias: Option<Tensor<1>>, spec: &ConvSpec) -> Tensor<3> {
+    assert_eq!(w.dims()[2], spec.kernel, "conv1d: weight taps vs spec");
+    assert_eq!(x.dims()[1], w.dims()[1] * spec.groups, "conv1d: input channels");
+    run(x, &Taps::of(&w, spec.groups), bias.as_ref(), spec, spec.pads())
+}
+
+fn host<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}")).expect("conv readback")
+}
+
+/// A conv layer: [`ConvSpec`] + prepared taps + bias, with an optional int8
+/// backend ([`crate::flex::conv_i8::QConv1d`] — stride 1, one group,
+/// symmetric padding) switched on through [`crate::auto::QuantSite`].
+pub struct Conv {
+    spec: ConvSpec,
+    ci: usize,
+    co: usize,
+    taps: Taps,
+    bias: Option<Tensor<1>>,
+    int8: Option<std::sync::Arc<crate::flex::conv_i8::QConv1d>>,
+    /// While calibrating: running per-input-channel `max |x|`.
+    calib: Option<std::sync::Mutex<Vec<f32>>>,
+    /// Calibrated per-input-channel `max |x|` (kept for export).
+    amax: Option<Vec<f32>>,
+}
+
+/// SmoothQuant migration strength of the int8 backend.
+pub const SMOOTH_ALPHA: f32 = 0.5;
+
+impl Conv {
+    /// From a PyTorch-layout weight `[co, ci/g, k]` (weight-norm / batch-norm
+    /// already folded) and bias `[co]`.
+    ///
+    /// # Panics
+    /// The weight disagrees with `spec`.
+    #[must_use]
+    pub fn new(w: Tensor<3>, bias: Option<Tensor<1>>, spec: ConvSpec) -> Self {
+        let [co, cig, k] = w.dims();
+        assert_eq!(k, spec.kernel, "Conv: weight taps vs spec");
+        Self {
+            spec,
+            ci: cig * spec.groups,
+            co,
+            taps: Taps::of(&w, spec.groups).materialised(),
+            bias,
+            int8: None,
+            calib: None,
+            amax: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn spec(&self) -> &ConvSpec {
+        &self.spec
+    }
+
+    /// `[b, ci, t]` → `[b, co, spec.out_len(t)]`.
+    ///
+    /// # Panics
+    /// The input is shorter than the kernel span.
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        if let Some(m) = &self.calib {
+            let [_, ci, t] = x.dims();
+            let h = host(x.clone());
+            let mut m = m.lock().expect("calib lock");
+            for (row, v) in h.chunks(t).enumerate() {
+                let c = row % ci;
+                m[c] = v.iter().fold(m[c], |a, v| a.max(v.abs()));
+            }
+        }
+        if let Some(q) = &self.int8 {
+            let (device, dtype) = (x.device(), x.dtype());
+            let [b, ci, t] = x.dims();
+            let n = q.out_len(t);
+            let h = host(x);
+            let y: Vec<f32> = h.chunks(ci * t).flat_map(|xb| q.forward(xb, t)).collect();
+            return Tensor::<1>::from_data(burn::tensor::TensorData::new(y, [b * self.co * n]), (&device, dtype))
+                .reshape([b, self.co, n]);
+        }
+        run(x, &self.taps, self.bias.as_ref(), &self.spec, self.spec.pads())
+    }
+
+    /// A copy sharing the weights (tensors are reference counted).
+    pub(crate) fn shallow(&self) -> Self {
+        Self {
+            spec: self.spec,
+            ci: self.ci,
+            co: self.co,
+            taps: match &self.taps {
+                Taps::Depthwise { taps, mult } => Taps::Depthwise { taps: taps.clone(), mult: *mult },
+                Taps::Dense { taps, groups } => Taps::Dense { taps: taps.clone(), groups: *groups },
+            },
+            bias: self.bias.clone(),
+            int8: self.int8.clone(),
+            calib: None,
+            amax: None,
+        }
+    }
+
+    /// Output channel `ranges` only (ascending, disjoint), concatenated:
+    /// `[b, ci, t]` → `[b, Σ len, n]`. The grouped executor of a subset of
+    /// the layer's experts: ONE kernel call over the layer's own weights
+    /// (views, no copies kept), every output channel the same arithmetic as
+    /// in [`Self::forward`]. Grouped convs take whole groups.
+    ///
+    /// # Panics
+    /// A range splits a group (grouped convs) or an int8 lane group.
+    pub fn forward_channels(&self, x: Tensor<3>, ranges: &[std::ops::Range<usize>]) -> Tensor<3> {
+        let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+        if ranges.len() == 1 && ranges[0] == (0..self.co) {
+            return self.forward(x);
+        }
+        let [b, ci, t] = x.dims();
+        let (device, dtype) = (x.device(), x.dtype());
+        if let Some(q) = &self.int8 {
+            use crate::flex::conv_i8::{CHUNK, LANE, Plan};
+            let mut mask = 0u64;
+            for r in ranges {
+                assert!(r.start % LANE == 0 && (r.end % LANE == 0 || r.end == self.co), "int8 channels: whole lane groups");
+                for g in r.start / LANE..r.end.div_ceil(LANE) {
+                    mask |= 1 << g;
+                }
+            }
+            let (n, cop) = (q.out_len(t), q.co_padded());
+            let masks = vec![mask; n.div_ceil(CHUNK)];
+            let plan = Plan { out_groups: Some(&masks), out_group: LANE, ..Plan::default() };
+            let h = host(x);
+            let mut v = Vec::with_capacity(b * sel * n);
+            for xb in h.chunks(ci * t) {
+                let (xq, xs) = q.quantise_tm(t, |step, row| {
+                    for (c, val) in row.iter_mut().enumerate().take(ci) {
+                        *val = xb[c * t + step];
+                    }
+                });
+                let mut y = vec![0.0f32; n * cop];
+                let _ = q.conv_plan(&xq, &xs, t, &mut y, false, &plan);
+                for c in ranges.iter().flat_map(Clone::clone) {
+                    v.extend((0..n).map(|s| y[s * cop + c]));
+                }
+            }
+            return Tensor::<1>::from_data(burn::tensor::TensorData::new(v, [b * sel * n]), (&device, dtype)).reshape([b, sel, n]);
+        }
+        let cat = |parts: Vec<Tensor<3>>, dim: usize| if parts.len() == 1 { parts.into_iter().next().expect("one") } else { Tensor::cat(parts, dim) };
+        let bias = self.bias.as_ref().map(|bv| {
+            let p: Vec<Tensor<1>> = ranges.iter().map(|r| bv.clone().narrow(0, r.start, r.len())).collect();
+            if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 0) }
+        });
+        let g = self.spec.groups;
+        let cog = self.co / g;
+        match &self.taps {
+            Taps::Depthwise { taps, mult } => {
+                // Per channel: elementwise, so a subset is the same math.
+                let inputs: Vec<Tensor<3>> = ranges
+                    .iter()
+                    .map(|r| {
+                        let (c0, c1) = (r.start / mult, (r.end - 1) / mult + 1);
+                        let xi = x.clone().narrow(1, c0, c1 - c0);
+                        let xi = if *mult > 1 { xi.unsqueeze_dim::<4>(2).repeat_dim(2, *mult).reshape([b, (c1 - c0) * mult, t]) } else { xi };
+                        xi.narrow(1, r.start - c0 * mult, r.len())
+                    })
+                    .collect();
+                let sub = Taps::Depthwise {
+                    taps: taps.iter().map(|w| cat(ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect(), 1)).collect(),
+                    mult: 1,
+                };
+                run(cat(inputs, 1), &sub, bias.as_ref(), &self.spec.with_groups(sel), self.spec.pads())
+            }
+            Taps::Dense { taps, groups } if *groups > 1 => {
+                let k = self.spec.kernel;
+                let cig = ci / groups;
+                let mut gs = Vec::new();
+                for r in ranges {
+                    assert!(r.start % cog == 0 && r.end % cog == 0, "grouped conv channels: whole groups");
+                    gs.extend(r.start / cog..r.end / cog);
+                }
+                let sub = Taps::Dense { taps: gs.iter().flat_map(|&gi| taps[gi * k..(gi + 1) * k].iter().cloned()).collect(), groups: gs.len() };
+                let xi = cat(gs.iter().map(|&gi| x.clone().narrow(1, gi * cig, cig)).collect(), 1);
+                run(xi, &sub, bias.as_ref(), &self.spec.with_groups(gs.len()), self.spec.pads())
+            }
+            Taps::Dense { taps, .. } => {
+                let sub = Taps::Dense {
+                    taps: taps
+                        .iter()
+                        .map(|w| {
+                            let p: Vec<Tensor<2>> = ranges.iter().map(|r| w.clone().narrow(1, r.start, r.len())).collect();
+                            if p.len() == 1 { p.into_iter().next().expect("one") } else { Tensor::cat(p, 1) }
+                        })
+                        .collect(),
+                    groups: 1,
+                };
+                run(x, &sub, bias.as_ref(), &self.spec, self.spec.pads())
+            }
+        }
+    }
+
+    /// Input / output channels.
+    #[must_use]
+    pub const fn channels(&self) -> (usize, usize) {
+        (self.ci, self.co)
+    }
+
+    /// The PyTorch-layout weight `[co, ci/g, k]` as a tensor.
+    #[must_use]
+    pub fn weight(&self) -> Tensor<3> {
+        let (device, dtype) = match &self.taps {
+            Taps::Depthwise { taps, .. } => (taps[0].device(), taps[0].dtype()),
+            Taps::Dense { taps, .. } => (taps[0].device(), taps[0].dtype()),
+        };
+        let cig = self.ci / self.spec.groups;
+        Tensor::<1>::from_data(
+            burn::tensor::TensorData::new(self.weight_host(), [self.co * cig * self.spec.kernel]),
+            (&device, dtype),
+        )
+        .reshape([self.co, cig, self.spec.kernel])
+    }
+
+    /// The bias `[co]`.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<1>> {
+        self.bias.clone()
+    }
+
+    /// Calibrated per-input-channel `max |x|`, if any.
+    #[must_use]
+    pub fn amax(&self) -> Option<&[f32]> {
+        self.amax.as_deref()
+    }
+
+    /// Replace weight `[co, ci/g, k]` and bias (same shape); drops the int8
+    /// form (re-quantise through [`crate::auto::QuantSite`]).
+    ///
+    /// # Panics
+    /// The weight's shape differs.
+    pub fn set_weights(&mut self, w: Tensor<3>, bias: Option<Tensor<1>>) {
+        assert_eq!(w.dims(), [self.co, self.ci / self.spec.groups, self.spec.kernel], "Conv::set_weights shape");
+        self.taps = Taps::of(&w, self.spec.groups).materialised();
+        self.bias = bias;
+        self.int8 = None;
+    }
+
+    /// The int8 kernel, once quantised.
+    #[must_use]
+    pub fn int8(&self) -> Option<&crate::flex::conv_i8::QConv1d> {
+        self.int8.as_deref()
+    }
+
+    /// The int8 kernel, shared (its experts hold it too).
+    #[must_use]
+    pub fn int8_shared(&self) -> Option<std::sync::Arc<crate::flex::conv_i8::QConv1d>> {
+        self.int8.clone()
+    }
+
+    /// The PyTorch-layout weight `[co, ci/g, k]` on the host.
+    fn weight_host(&self) -> Vec<f32> {
+        let (co, k) = (self.co, self.spec.kernel);
+        match &self.taps {
+            Taps::Depthwise { taps, .. } => {
+                let cols: Vec<Vec<f32>> = taps.iter().map(|t| host(t.clone())).collect();
+                (0..co * k).map(|i| cols[i % k][i / k]).collect()
+            }
+            Taps::Dense { taps, groups } => {
+                let (cig, cog) = (self.ci / groups, co / groups);
+                let mats: Vec<Vec<f32>> = taps.iter().map(|t| host(t.clone())).collect();
+                let mut w = vec![0.0; co * cig * k];
+                for o in 0..co {
+                    let (g, ol) = (o / cog, o % cog);
+                    for c in 0..cig {
+                        for j in 0..k {
+                            w[(o * cig + c) * k + j] = mats[g * k + j][c * cog + ol];
+                        }
+                    }
+                }
+                w
+            }
+        }
+    }
+
+    /// Whether the int8 backend covers this conv (stride 1, one group,
+    /// symmetric padding).
+    #[must_use]
+    pub const fn int8_capable(&self) -> bool {
+        let (l, r) = self.spec.pads();
+        self.spec.stride == 1 && self.spec.groups == 1 && l == r && matches!(self.taps, Taps::Dense { .. })
+    }
+
+    fn set_int8(&mut self) {
+        self.int8 = None;
+        if let Some(m) = self.calib.take() {
+            self.amax = Some(m.into_inner().expect("calib lock"));
+        }
+        if !self.int8_capable() {
+            return;
+        }
+        let (co, ci, k) = (self.co, self.ci, self.spec.kernel);
+        let w = self.weight_host();
+        let b = self.bias.clone().map(host);
+        let (dil, pad) = (self.spec.dilation, self.spec.pads().0);
+        self.int8 = Some(std::sync::Arc::new(match &self.amax {
+            Some(a) if a.iter().any(|v| *v > 0.0) => {
+                crate::flex::conv_i8::QConv1d::new_smoothed(&w, b.as_deref(), co, ci, k, dil, pad, a, SMOOTH_ALPHA)
+            }
+            _ => crate::flex::conv_i8::QConv1d::new(&w, b.as_deref(), co, ci, k, dil, pad),
+        }));
+    }
+}
+
+impl crate::auto::QuantSite for Conv {
+    fn begin_calibration(&mut self) {
+        self.calib = Some(std::sync::Mutex::new(vec![0.0; self.ci]));
+    }
+
+    fn quantise(&mut self, amax: Option<Vec<f32>>) -> Result<(), String> {
+        if amax.is_some() {
+            self.amax = amax;
+        }
+        self.set_int8();
+        Ok(())
+    }
+
+    fn calibration(&self) -> Option<Vec<f32>> {
+        self.amax.clone()
+    }
+
+    fn release(&mut self) {
+        self.int8 = None;
+    }
+}
+
+/// A transposed conv (`ConvTranspose1d`, dilation 1), lowered exactly to
+/// polyphase form: output step `s·m + r` only meets taps `j ≡ r (mod s)`, so
+/// the `s` phases are stride-1 convs over the input itself with `⌈k/s⌉`
+/// (flipped) taps. They run as one [`Conv`] with output channel `o·s + r`; a
+/// reshape interleaves them.
+pub struct ConvT {
+    inner: Conv,
+    /// PyTorch-layout weight `[ci, co/g, k]` and bias, as loaded.
+    w: Tensor<3>,
+    b: Option<Tensor<1>>,
+    groups: usize,
+    co: usize,
+    k: usize,
+    stride: usize,
+    pad: usize,
+    out_pad: usize,
+}
+
+impl ConvT {
+    /// From a PyTorch-layout weight `[ci, co/g, k]` and bias `[co]`.
+    ///
+    /// # Panics
+    /// `ci` is not a multiple of `groups`, or `stride` is 0.
+    #[must_use]
+    pub fn new(w: Tensor<3>, bias: Option<Tensor<1>>, stride: usize, pad: usize, out_pad: usize, groups: usize) -> Self {
+        let [ci, cog, k] = w.dims();
+        assert!(
+            stride >= 1 && groups >= 1 && ci % groups == 0,
+            "ConvT: {ci} inputs, {groups} groups, stride {stride}"
+        );
+        let (s, cig, co) = (stride, ci / groups, cog * groups);
+        let u = k.div_ceil(s);
+        let (device, dtype) = (w.device(), w.dtype());
+        let (w_orig, b_orig) = (w.clone(), bias.clone());
+        let wt = host(w);
+        // W'[o·s + r, c_local, v] = w[c, o_local, r + s·(u-1-v)].
+        let mut wp = vec![0.0f32; co * s * cig * u];
+        for o in 0..co {
+            let (g, ol) = (o / cog, o % cog);
+            for r in 0..s {
+                for cl in 0..cig {
+                    let c = g * cig + cl;
+                    for v in 0..u {
+                        let j = r + s * (u - 1 - v);
+                        if j < k {
+                            wp[((o * s + r) * cig + cl) * u + v] = wt[(c * cog + ol) * k + j];
+                        }
+                    }
+                }
+            }
+        }
+        let wp = Tensor::<3>::from_data(burn::tensor::TensorData::new(wp, [co * s, cig, u]), (&device, dtype));
+        let bias = bias.map(|b| b.unsqueeze_dim::<2>(1).repeat_dim(1, s).reshape([co * s]));
+        let inner = Conv::new(wp, bias, ConvSpec::new(u).with_groups(groups));
+        Self { inner, w: w_orig, b: b_orig, groups, co, k, stride, pad, out_pad }
+    }
+
+    /// A copy sharing the weights (tensors are reference counted).
+    pub(crate) fn shallow(&self) -> Self {
+        Self {
+            inner: self.inner.shallow(),
+            w: self.w.clone(),
+            b: self.b.clone(),
+            groups: self.groups,
+            co: self.co,
+            k: self.k,
+            stride: self.stride,
+            pad: self.pad,
+            out_pad: self.out_pad,
+        }
+    }
+
+    /// Output length for `t` input steps (PyTorch's formula, dilation 1).
+    #[must_use]
+    pub const fn out_len(&self, t: usize) -> usize {
+        (t - 1) * self.stride + self.k + self.out_pad - 2 * self.pad
+    }
+
+    /// The PyTorch-layout weight `[ci, co/g, k]`.
+    #[must_use]
+    pub fn weight(&self) -> Tensor<3> {
+        self.w.clone()
+    }
+
+    /// The bias `[co]`.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<1>> {
+        self.b.clone()
+    }
+
+    /// `(stride, pad, out_pad, groups)`.
+    #[must_use]
+    pub const fn shape(&self) -> (usize, usize, usize, usize) {
+        (self.stride, self.pad, self.out_pad, self.groups)
+    }
+
+    /// `[b, ci, t]` → `[b, co, out_len(t)]`.
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        self.forward_channels(x, &[0..self.co])
+    }
+
+    /// Output channel `ranges` only, concatenated (see
+    /// [`Conv::forward_channels`]): the polyphase rows `o·s..(o+1)·s` of
+    /// every selected channel `o`, in one call.
+    pub fn forward_channels(&self, x: Tensor<3>, ranges: &[std::ops::Range<usize>]) -> Tensor<3> {
+        let [b, _, t] = x.dims();
+        let (s, u) = (self.stride, self.inner.spec.kernel);
+        let len = self.out_len(t);
+        let m = (self.pad + len).div_ceil(s);
+        let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
+        let z = if sel == self.co {
+            run(x, &self.inner.taps, self.inner.bias.as_ref(), &self.inner.spec, (u - 1, m.saturating_sub(t)))
+        } else {
+            let inner: Vec<std::ops::Range<usize>> = ranges.iter().map(|r| r.start * s..r.end * s).collect();
+            let x = pad_dim(x, 2, u - 1, m.saturating_sub(t));
+            let spec = ConvSpec { pad: Pad::Explicit(0, 0), ..self.inner.spec };
+            let sub = Conv { spec, ..self.inner.shallow() };
+            sub.forward_channels(x, &inner)
+        };
+        let z = z.narrow(2, 0, m); // [b, sel·s, m]
+        z.reshape([b, sel, s, m]).swap_dims(2, 3).reshape([b, sel, m * s]).narrow(2, self.pad, len)
     }
 }
 
@@ -295,5 +1073,233 @@ mod tests {
             kernel_len: 1,
         }
         .init(&device);
+    }
+}
+
+#[cfg(test)]
+mod general_tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    fn rand(n: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                #[allow(clippy::cast_precision_loss)]
+                let u = (s >> 40) as f32 / (1u64 << 24) as f32;
+                2.0f32.mul_add(u, -1.0)
+            })
+            .collect()
+    }
+
+    fn t3(v: &[f32], shape: [usize; 3]) -> Tensor<3> {
+        Tensor::<3>::from_data(TensorData::new(v.to_vec(), shape), &crate::backend::cpu_device())
+    }
+
+    fn t1(v: &[f32]) -> Tensor<1> {
+        Tensor::<1>::from_data(TensorData::new(v.to_vec(), [v.len()]), &crate::backend::cpu_device())
+    }
+
+    fn vec3(t: Tensor<3>) -> Vec<f32> {
+        t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}")).unwrap()
+    }
+
+    /// Direct definition, f64 accumulation: `x [b, ci, t]`, `w [co, ci/g, k]`.
+    #[allow(clippy::too_many_arguments)]
+    fn naive(x: &[f32], b: usize, ci: usize, t: usize, w: &[f32], co: usize, bias: &[f32], spec: &ConvSpec) -> Vec<f32> {
+        let (k, g) = (spec.kernel, spec.groups);
+        let (cig, cog) = (ci / g, co / g);
+        let (l, _) = spec.pads();
+        let n = spec.out_len(t);
+        let mut y = vec![0.0f32; b * co * n];
+        for bi in 0..b {
+            for o in 0..co {
+                for i in 0..n {
+                    let mut acc = f64::from(bias[o]);
+                    for cl in 0..cig {
+                        let c = (o / cog) * cig + cl;
+                        for j in 0..k {
+                            let p = (i * spec.stride + j * spec.dilation).wrapping_sub(l);
+                            if p < t {
+                                acc += f64::from(x[(bi * ci + c) * t + p]) * f64::from(w[(o * cig + cl) * k + j]);
+                            }
+                        }
+                    }
+                    y[(bi * co + o) * n + i] = acc as f32;
+                }
+            }
+        }
+        y
+    }
+
+    /// Scatter definition of `ConvTranspose1d`: `w [ci, co/g, k]`.
+    #[allow(clippy::too_many_arguments)]
+    fn naive_t(
+        x: &[f32],
+        ci: usize,
+        t: usize,
+        w: &[f32],
+        cog: usize,
+        k: usize,
+        bias: &[f32],
+        (s, pad, out_pad, g): (usize, usize, usize, usize),
+    ) -> Vec<f32> {
+        let co = cog * g;
+        let cig = ci / g;
+        let len = (t - 1) * s + k + out_pad - 2 * pad;
+        let mut y: Vec<f64> = (0..co * len).map(|i| f64::from(bias[i / len])).collect();
+        for c in 0..ci {
+            for ol in 0..cog {
+                let o = (c / cig) * cog + ol;
+                for i in 0..t {
+                    for j in 0..k {
+                        let p = (i * s + j).wrapping_sub(pad);
+                        if p < len {
+                            y[o * len + p] += f64::from(x[c * t + i]) * f64::from(w[(c * cog + ol) * k + j]);
+                        }
+                    }
+                }
+            }
+        }
+        y.into_iter().map(|v| v as f32).collect()
+    }
+
+    fn close(got: &[f32], want: &[f32], what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!((g - w).abs() <= 1e-4 * (1.0 + w.abs()), "{what} [{i}]: {g} vs {w}");
+        }
+    }
+
+    #[test]
+    fn conv_matches_naive_over_configs() {
+        let mut seed = 1;
+        for &k in &[1usize, 3, 7, 11] {
+            for &dil in &[1usize, 3, 5] {
+                for &stride in &[1usize, 2, 3] {
+                    for &(ci, co, g) in &[(6usize, 4usize, 1usize), (6, 6, 6), (6, 12, 3), (4, 8, 4), (8, 6, 2)] {
+                        for pad in [Pad::Causal, Pad::Same, Pad::Explicit(2, 1)] {
+                            let spec = ConvSpec::new(k).with_dilation(dil).with_stride(stride).with_groups(g).with_pad(pad);
+                            let (b, t) = (2, spec.span() + 9);
+                            seed += 1;
+                            let x = rand(b * ci * t, seed);
+                            let w = rand(co * (ci / g) * k, seed + 1000);
+                            let bias = rand(co, seed + 2000);
+                            let want = naive(&x, b, ci, t, &w, co, &bias, &spec);
+                            let tag = format!("k{k} d{dil} s{stride} ci{ci} co{co} g{g} {pad:?}");
+                            let free = conv1d(t3(&x, [b, ci, t]), t3(&w, [co, ci / g, k]), Some(t1(&bias)), &spec);
+                            assert_eq!(free.dims(), [b, co, spec.out_len(t)], "{tag}");
+                            close(&vec3(free), &want, &tag);
+                            let layer = Conv::new(t3(&w, [co, ci / g, k]), Some(t1(&bias)), spec);
+                            close(&vec3(layer.forward(t3(&x, [b, ci, t]))), &want, &tag);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conv_transpose_matches_naive_over_configs() {
+        let mut seed = 77;
+        // (k, stride, pad, out_pad, ci, cog, groups) — incl. Kokoro's
+        // upsamplers (20/10/5, 12/6/3) and its depthwise pool (3/2/1/1).
+        for &(k, s, pad, op, ci, cog, g) in &[
+            (3usize, 2usize, 1usize, 1usize, 6usize, 1usize, 6usize),
+            (20, 10, 5, 0, 4, 3, 1),
+            (12, 6, 3, 0, 5, 2, 1),
+            (4, 2, 1, 0, 4, 2, 2),
+            (5, 3, 0, 2, 3, 3, 1),
+            (7, 1, 3, 0, 4, 4, 1),
+            (2, 4, 0, 0, 2, 3, 1),
+        ] {
+            for t in [1usize, 2, 9] {
+                seed += 1;
+                let co = cog * g;
+                let x = rand(ci * t, seed);
+                let w = rand(ci * cog * k, seed + 500);
+                let bias = rand(co, seed + 900);
+                let want = naive_t(&x, ci, t, &w, cog, k, &bias, (s, pad, op, g));
+                let ct = ConvT::new(t3(&w, [ci, cog, k]), Some(t1(&bias)), s, pad, op, g);
+                let got = ct.forward(t3(&x, [1, ci, t]));
+                assert_eq!(got.dims(), [1, co, ct.out_len(t)]);
+                close(&vec3(got), &want, &format!("convT k{k} s{s} p{pad} op{op} ci{ci} cog{cog} g{g} t{t}"));
+            }
+        }
+    }
+
+    #[test]
+    fn folds_are_exact() {
+        // Weight-norm: every row ends with norm |g|.
+        let g = [2.0f32, -0.5];
+        let mut v = rand(2 * 3 * 4, 9);
+        fold_weight_norm(&g, &mut v);
+        for (row, gr) in v.chunks(12).zip(g) {
+            let n = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((n - gr.abs()).abs() < 1e-5);
+        }
+        // Batch-norm: conv then BN == folded conv.
+        let (ci, co, k, t) = (3, 4, 3, 10);
+        let spec = ConvSpec::new(k).with_pad(Pad::Same);
+        let x = rand(ci * t, 1);
+        let mut w = rand(co * ci * k, 2);
+        let bias = rand(co, 3);
+        let (gamma, beta, mean) = (rand(co, 4), rand(co, 5), rand(co, 6));
+        let var: Vec<f32> = rand(co, 7).iter().map(|v| v.abs() + 0.1).collect();
+        let y = naive(&x, 1, ci, t, &w, co, &bias, &spec);
+        let n = y.len() / co;
+        let want: Vec<f32> =
+            (0..y.len()).map(|i| (y[i] - mean[i / n]) * gamma[i / n] / (var[i / n] + 1e-5).sqrt() + beta[i / n]).collect();
+        let b2 = fold_batch_norm(&mut w, Some(&bias), &gamma, &beta, &mean, &var, 1e-5);
+        close(&naive(&x, 1, ci, t, &w, co, &b2, &spec), &want, "bn fold");
+    }
+
+    /// The old `causal_conv` math (burn's padded depthwise `Conv1d`, first
+    /// `t` outputs) and the shared conv agree.
+    #[test]
+    fn causal_depthwise_matches_burn_conv() {
+        let device = crate::backend::cpu_device();
+        let (d, k, t) = (5, 4, 11);
+        let c = burn::nn::conv::Conv1dConfig::new(d, d, k)
+            .with_groups(d)
+            .with_padding(burn::nn::PaddingConfig1d::Explicit(k - 1, k - 1))
+            .with_bias(false)
+            .init(&device);
+        let x = t3(&rand(2 * d * t, 3), [2, d, t]);
+        let old = vec3(c.forward(x.clone()).narrow(2, 0, t));
+        let mut st: ConvState = None;
+        close(&vec3(causal_conv(&c, x, k, &mut st)), &old, "causal");
+    }
+
+    /// Int8 is a property of the shared conv: calibrate, quantise, and the
+    /// output stays near float; release returns the float path.
+    #[test]
+    fn int8_quant_site_round_trip() {
+        use crate::auto::QuantSite;
+        let (ci, co, k, t) = (40, 24, 7, 50);
+        let spec = ConvSpec::new(k).with_dilation(3).with_pad(Pad::Same);
+        let w = rand(co * ci * k, 11);
+        let bias = rand(co, 12);
+        let x = t3(&rand(ci * t, 13), [1, ci, t]);
+        let mut c = Conv::new(t3(&w, [co, ci, k]), Some(t1(&bias)), spec);
+        let f = vec3(c.forward(x.clone()));
+        c.begin_calibration();
+        let _ = c.forward(x.clone());
+        c.quantise(None).unwrap();
+        assert!(c.int8().is_some() && c.calibration().is_some_and(|a| a.len() == ci));
+        let q = vec3(c.forward(x.clone()));
+        let scale = f.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        for (a, b) in q.iter().zip(&f) {
+            assert!((a - b).abs() < 0.03 * scale, "int8 {a} vs {b}");
+        }
+        c.release();
+        close(&vec3(c.forward(x)), &f, "released");
+        // Strided convs stay float.
+        let mut s = Conv::new(t3(&w, [co, ci, k]), None, spec.with_stride(2));
+        s.quantise(None).unwrap();
+        assert!(s.int8().is_none());
     }
 }

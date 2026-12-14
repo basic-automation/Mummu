@@ -5,12 +5,11 @@
 //! default (network, ~90 MB per format); run with
 //!
 //! ```text
-//! MUMMU_HUB_DEST=some/tmp/dir cargo test -p mummu --release --test real_pytorch -- --ignored --nocapture
+//! cargo test -p mummu --release --test real_pytorch -- --ignored --nocapture
 //! ```
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
-use std::path::PathBuf;
 
 use mummu::hub;
 use mummu::models::minilm;
@@ -36,11 +35,9 @@ fn embed_from(dir: &std::path::Path) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir)"]
+#[ignore = "needs network "]
 fn pytorch_bin_load_matches_safetensors_load() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~180 MB of downloads");
-    };
+    let dest = mummu::persist::models_dir();
 
     // Reference: the safetensors copy (the catalog dir other tests share).
     let st_dir = dest.join("all-minilm-l6-v2");

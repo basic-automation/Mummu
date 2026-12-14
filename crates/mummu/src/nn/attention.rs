@@ -8,6 +8,7 @@ use burn::tensor::{DType, Device, Tensor, TensorData, activation};
 use mummu_num::f32_from_usize;
 
 use super::MAX_CONTEXT_TOKENS;
+use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
 use super::rope::apply_rope;
 
 /// Per-layer KV cache entry: cached keys and values, each `[b, nkv, seq, hd]`.
@@ -101,6 +102,24 @@ pub struct GqaAttentionConfig {
     /// (LFM2/Qwen3), `true` = over the **whole projection** before the head
     /// split (`OLMoE` — its `q_norm`/`k_norm` span `num_heads * head_dim`).
     pub qk_norm_projection: bool,
+    /// Per-head sigmoid **output gate** (qwen35/qwen4exp): `q_proj` emits
+    /// `[q_h | gate_h]` interleaved per head (`2·num_heads·head_dim` wide)
+    /// and the attended output is multiplied by `sigmoid(gate)` before
+    /// `o_proj`. The forward reads the choice off the loaded `q_proj` width.
+    pub output_gate: bool,
+    /// Bias on `o_proj` (BERT/ALBERT encoders: true; the decoders: false).
+    pub out_bias: bool,
+}
+
+/// The position-dependent inputs of one attention call: the
+/// [`super::rope_tables`] (`cos`/`sin`, `[1, 1, t, rope_dim]`) for positions
+/// `past..past+t`, and the causal mask when `t > 1`. A `rope_dim` below
+/// `head_dim` is partial `RoPE` (only the leading dims of each head rotate).
+#[derive(Clone, Copy)]
+pub struct PositionTables<'a> {
+    pub cos: &'a Tensor<4>,
+    pub sin: &'a Tensor<4>,
+    pub mask: Option<&'a Tensor<4>>,
 }
 
 /// The head geometry one [`GqaAttention::forward`] call runs at: how many
@@ -143,6 +162,7 @@ impl GqaAttentionConfig {
             self.head_dim
         );
         let q_dim = self.num_heads * self.head_dim;
+        let q_out = if self.output_gate { 2 * q_dim } else { q_dim };
         let kv_dim = self.num_kv_heads * self.head_dim;
         let norm = |eps: f64, dim: usize| RmsNormConfig::new(dim).with_epsilon(eps).init(device);
         let q_norm_dim = if self.qk_norm_projection {
@@ -156,7 +176,7 @@ impl GqaAttentionConfig {
             self.head_dim
         };
         GqaAttention {
-            q_proj: LinearConfig::new(self.hidden_size, q_dim)
+            q_proj: LinearConfig::new(self.hidden_size, q_out)
                 .with_bias(self.bias)
                 .init(device),
             k_proj: LinearConfig::new(self.hidden_size, kv_dim)
@@ -166,7 +186,7 @@ impl GqaAttentionConfig {
                 .with_bias(self.bias)
                 .init(device),
             o_proj: LinearConfig::new(q_dim, self.hidden_size)
-                .with_bias(false)
+                .with_bias(self.out_bias)
                 .init(device),
             q_norm: self.qk_norm_eps.map(|eps| norm(eps, q_norm_dim)),
             k_norm: self.qk_norm_eps.map(|eps| norm(eps, k_norm_dim)),
@@ -174,19 +194,14 @@ impl GqaAttentionConfig {
     }
 }
 
-/// Apply a q/k `RMSNorm` at the placement its gamma width implies: `head_dim` →
-/// per-head at `[b, t, n, hd]` (LFM2/Qwen3), `n * head_dim` → over the whole
-/// projection **before** the head split (`OLMoE`). The two coincide at `n == 1`.
-/// Inferring from the loaded gamma keeps the module shape identical across
-/// families — a checkpoint's own norm width picks its semantics.
-fn qk_norm_forward(
-    norm: &RmsNorm,
-    x: Tensor<3>, // [b, t, n*hd]
-    n: usize,
-    hd: usize,
-) -> Tensor<4> {
-    let [b, t, width] = x.dims();
-    debug_assert!(width == n * hd, "q/k projection width must be n * head_dim");
+/// Apply a q/k `RMSNorm` to `x` `[b, t, n, hd]` at the placement its gamma
+/// width implies: `head_dim` → per head (LFM2/Qwen3/qwen35), `n * head_dim`
+/// → over the whole projection **before** the head split (`OLMoE`). The two
+/// coincide at `n == 1`. Inferring from the loaded gamma keeps the module
+/// shape identical across families — a checkpoint's own norm width picks
+/// its semantics.
+fn qk_norm_forward(norm: &RmsNorm, x: Tensor<4>) -> Tensor<4> {
+    let [b, t, n, hd] = x.dims();
     let gamma = norm.gamma.dims()[0];
     assert!(
         gamma == hd || gamma == n * hd,
@@ -194,10 +209,39 @@ fn qk_norm_forward(
         n * hd
     );
     if gamma == n * hd && n > 1 {
-        norm.forward(x).reshape([b, t, n, hd])
+        norm.forward(x.reshape([b, t, n * hd])).reshape([b, t, n, hd])
     } else {
-        norm.forward(x.reshape([b, t, n, hd]))
+        norm.forward(x)
     }
+}
+
+/// `RoPE` over the leading `rope_dim` dims of each head (the tables' own
+/// width), the rest passed through — full `RoPE` when the tables span the
+/// head.
+fn rope_heads(heads: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
+    let hd = heads.dims()[3];
+    let rope_dim = cos.dims()[3];
+    if rope_dim == hd {
+        return apply_rope(heads, cos, sin);
+    }
+    assert!(
+        rope_dim < hd,
+        "RoPE tables ({rope_dim}) wider than the head ({hd})"
+    );
+    let rot = heads.clone().narrow(3, 0, rope_dim);
+    let rest = heads.narrow(3, rope_dim, hd - rope_dim);
+    Tensor::cat(vec![apply_rope(rot, cos, sin), rest], 3)
+}
+
+/// One call's projected heads, before `RoPE`.
+struct Projected {
+    /// `[b, nh, t, hd]`.
+    query: Tensor<4>,
+    /// The output gate logits `[b, t, nh, hd]` when `q_proj` carries them.
+    gate: Option<Tensor<4>>,
+    /// `[b, nkv, t, hd]`.
+    keys: Tensor<4>,
+    values: Tensor<4>,
 }
 
 impl GqaAttention {
@@ -212,7 +256,7 @@ impl GqaAttention {
     /// Panics if `shape.num_heads` is not a positive multiple of
     /// `shape.num_kv_heads`, if a loaded q/k norm's width matches neither
     /// `head_dim` nor the projection width, or if `cos`/`sin` do not cover
-    /// `x`'s `[t, head_dim]`.
+    /// `x`'s `[t, rope_dim]`.
     pub fn forward(
         &self,
         x: Tensor<3>,
@@ -222,6 +266,93 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
+        self.forward_folded(x, shape, &PositionTables { cos, sin, mask }, kv, None)
+    }
+
+    /// [`Self::forward`] with every option of the one attention path:
+    /// partial `RoPE` (tables narrower than the head), the output gate (a
+    /// double-width `q_proj`), and projections stored in a folded Hadamard
+    /// basis (`had`, [`super::hadamard`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_folded(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        pos: &PositionTables<'_>,
+        kv: &mut LayerKv,
+        had: Option<&LayerHadamard>,
+    ) -> Tensor<3> {
+        let prof_qkv = crate::prof::scope("fa.qkv");
+        let Projected {
+            query,
+            gate,
+            keys: k_new,
+            values: v_new,
+        } = self.project(x, shape, had);
+        drop(prof_qkv);
+        let prof_rope = crate::prof::scope("fa.rope");
+        let query = rope_heads(query, pos.cos, pos.sin);
+        let k_new = rope_heads(k_new, pos.cos, pos.sin);
+        drop(prof_rope);
+        let prof_cache = crate::prof::scope("fa.kv");
+
+        // Append to (or seed) the cache, then attend over everything so far.
+        // Storage dtype (f16 KV when enabled) is the cache helper's call.
+        let ambient = query.dtype();
+        let (k_all, v_all) = kv_append(kv, k_new, v_new);
+        let HeadShape {
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+        } = shape;
+        let scale = 1.0 / f32_from_usize(hd).sqrt();
+
+        // Diagnostic only (`refarith`, off by default): ggml's CPU flash
+        // attention arithmetic over an f16 cache, host-side.
+        let ctx = if super::refarith::enabled() {
+            drop(prof_cache);
+            super::refarith::flash_attn_f16(query, k_all, v_all, scale)
+        } else {
+            let group = nh / nkv;
+            let keys = repeat_kv(k_all, group);
+            // The value path computes in the ambient dtype — a no-op cast
+            // unless the cache stores f16 (see [`kv_append`]).
+            let values = repeat_kv(v_all, group).cast(ambient);
+            drop(prof_cache);
+            let _s = crate::prof::scope("fa.scores");
+
+            // f32 island: Qwen-class attention logits overflow f16 (max
+            // 65504) in the q·kᵀ scores, collapsing softmax to NaN —
+            // llama.cpp pins this same matmul to f32 precision for the same
+            // reason. Scores + mask + softmax run in f32, the probabilities
+            // (all in [0, 1]) return to the ambient dtype for the value
+            // matmul. Every cast is a no-op on f32 backends.
+            let mut scores = query
+                .cast(DType::F32)
+                .matmul(keys.cast(DType::F32).swap_dims(2, 3))
+                .mul_scalar(scale);
+            if let Some(mask) = pos.mask {
+                scores = scores.add(mask.clone().cast(DType::F32));
+            }
+            let probs = activation::softmax(scores, 3).cast(ambient);
+            probs.matmul(values) // [b, nh, t, hd]
+        };
+        let _s = crate::prof::scope("fa.out");
+        self.output(ctx.swap_dims(1, 2), gate, had)
+    }
+
+    /// The q/k/v projections of `x` `[b, t, hidden]`, split into heads and
+    /// q/k-normed. Folded projections read the transformed input (once per
+    /// block).
+    fn project(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        had: Option<&LayerHadamard>,
+    ) -> Projected {
         let [b, t, _h] = x.dims();
         let HeadShape {
             num_heads: nh,
@@ -236,66 +367,131 @@ impl GqaAttention {
             self.q_norm.is_some() == self.k_norm.is_some(),
             "GQA forward: q_norm and k_norm must be both present or both absent"
         );
+        let xr = had.and_then(|h| h.input_pair(&x));
+        let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
+        let (xq, xk, xv) = (
+            pick(folds.has(Fold::Q), xr.as_ref(), &x),
+            pick(folds.has(Fold::K), xr.as_ref(), &x),
+            pick(folds.has(Fold::V), xr.as_ref(), &x),
+        );
+        drop(xr);
+        drop(x);
 
         // q/k RMSNorm (when present) applies post-projection, before
         // transpose + RoPE — the LFM2 ordering, validated against Ollama.
-        // Placement (per-head vs whole-projection) follows the loaded norm's
-        // own width; see `qk_norm_forward`.
-        let query = self.q_proj.forward(x.clone());
+        let q_all = super::linear(&self.q_proj, xq);
+        let q_width = q_all.dims()[2];
+        let (query, gate) = if q_width == 2 * nh * hd {
+            // Gated: per head the layout is [q (hd) | gate (hd)], so a
+            // [b, t, nh, 2, hd] view separates them.
+            let qg = q_all.reshape([b, t, nh, 2, hd]);
+            let query = qg.clone().narrow(3, 0, 1).reshape([b, t, nh, hd]);
+            (query, Some(qg.narrow(3, 1, 1).reshape([b, t, nh, hd])))
+        } else {
+            assert_eq!(
+                q_width,
+                nh * hd,
+                "q_proj width matches neither the heads nor heads + output gate"
+            );
+            (q_all.reshape([b, t, nh, hd]), None)
+        };
         let query = match &self.q_norm {
-            Some(norm) => qk_norm_forward(norm, query, nh, hd),
-            None => query.reshape([b, t, nh, hd]),
+            Some(norm) => qk_norm_forward(norm, query),
+            None => query,
         }
         .swap_dims(1, 2);
-        let k_new = self.k_proj.forward(x.clone());
-        let k_new = match &self.k_norm {
-            Some(norm) => qk_norm_forward(norm, k_new, nkv, hd),
-            None => k_new.reshape([b, t, nkv, hd]),
+        let keys = super::linear(&self.k_proj, xk).reshape([b, t, nkv, hd]);
+        let keys = match &self.k_norm {
+            Some(norm) => qk_norm_forward(norm, keys),
+            None => keys,
         }
         .swap_dims(1, 2);
-        let v_new = self
-            .v_proj
-            .forward(x)
+        let values = super::linear(&self.v_proj, xv)
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
-
-        let query = apply_rope(query, cos, sin);
-        let k_new = apply_rope(k_new, cos, sin);
-
-        // Append to (or seed) the cache, then attend over everything so far.
-        let ambient = query.dtype();
-        let (k_all, v_all) = kv_append(kv, k_new, v_new);
-
-        let group = nh / nkv;
-        let keys = repeat_kv(k_all, group);
-        // The value path computes in the ambient dtype — a no-op cast
-        // unless the cache stores f16 (see [`kv_append`]).
-        let values = repeat_kv(v_all, group).cast(ambient);
-
-        // f32 island: Qwen-class attention logits overflow f16 (max 65504)
-        // in the q·kᵀ scores, collapsing softmax to NaN — llama.cpp pins this
-        // same matmul to f32 precision for the same reason. Scores + mask +
-        // softmax run in f32, the probabilities (all in [0, 1]) return to the
-        // ambient dtype for the value matmul. Every cast is a no-op on f32
-        // backends.
-        let scale = 1.0 / f32_from_usize(hd).sqrt();
-        let mut scores = query
-            .cast(DType::F32)
-            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale);
-        if let Some(mask) = mask {
-            scores = scores.add(mask.clone().cast(DType::F32));
+        Projected {
+            query,
+            gate,
+            keys,
+            values,
         }
-        let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs
-            .matmul(values)
-            .swap_dims(1, 2)
-            .reshape([b, t, nh * hd]);
-        self.o_proj.forward(ctx)
     }
-}
 
-impl GqaAttention {
+    /// The attended heads `ctx` `[b, t, nh, hd]` through the output gate
+    /// (when present), the folded basis (when `o_proj` is folded) and
+    /// `o_proj`.
+    fn output(
+        &self,
+        ctx: Tensor<4>,
+        gate: Option<Tensor<4>>,
+        had: Option<&LayerHadamard>,
+    ) -> Tensor<3> {
+        let [b, t, nh, hd] = ctx.dims();
+        let ctx = match gate {
+            Some(gate) => ctx.mul(activation::sigmoid(gate)),
+            None => ctx,
+        }
+        .reshape([b, t, nh * hd]);
+        let ctx = match had {
+            Some(h) if h.folds.has(Fold::O) => h.consts.forward(ctx),
+            _ => ctx,
+        };
+        super::linear(&self.o_proj, ctx)
+    }
+
+    /// Full bidirectional self-attention, no `RoPE` and no cache: the
+    /// BERT/ALBERT encoder layer (absolute positions live in the embeddings).
+    /// `mask` is an optional additive `[b|1, 1, 1|t, t]` (e.g. padding).
+    /// Same projections, q/k norms and f32 score island as [`Self::forward`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_bidirectional(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        mask: Option<&Tensor<4>>,
+    ) -> Tensor<3> {
+        let [b, t, _h] = x.dims();
+        let HeadShape {
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+        } = shape;
+        assert!(
+            nkv >= 1 && nh.is_multiple_of(nkv),
+            "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
+        );
+        let query = super::linear(&self.q_proj, x.clone());
+        let query = query.reshape([b, t, nh, hd]);
+        let query = match &self.q_norm {
+            Some(norm) => qk_norm_forward(norm, query),
+            None => query,
+        }
+        .swap_dims(1, 2);
+        let keys = super::linear(&self.k_proj, x.clone());
+        let keys = keys.reshape([b, t, nkv, hd]);
+        let keys = match &self.k_norm {
+            Some(norm) => qk_norm_forward(norm, keys),
+            None => keys,
+        }
+        .swap_dims(1, 2);
+        let values = super::linear(&self.v_proj, x)
+            .reshape([b, t, nkv, hd])
+            .swap_dims(1, 2);
+        let ambient = query.dtype();
+        let group = nh / nkv;
+        let ctx = attend(
+            query,
+            repeat_kv(keys, group),
+            repeat_kv(values, group),
+            mask,
+            ambient,
+        );
+        super::linear(&self.o_proj, ctx.swap_dims(1, 2).reshape([b, t, nh * hd]))
+    }
+
     /// The fixed-shape decode step (see [`super::static_kv`]): one new token
     /// per slot, `x` `[slots, 1, hidden]`, its k/v written into the static
     /// cache at each slot's position, attention over the step's bucket with
@@ -315,6 +511,23 @@ impl GqaAttention {
         step: &super::static_kv::StepInputs,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
+        self.forward_static_folded(x, shape, step, kv, None)
+    }
+
+    /// [`Self::forward_static`] with the options of
+    /// [`Self::forward_folded`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::forward_static`].
+    pub fn forward_static_folded(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        step: &super::static_kv::StepInputs,
+        kv: &mut LayerKv,
+        had: Option<&LayerHadamard>,
+    ) -> Tensor<3> {
         let [b, t, _h] = x.dims();
         assert_eq!(t, 1, "forward_static: one token per slot");
         let HeadShape {
@@ -322,30 +535,14 @@ impl GqaAttention {
             num_kv_heads: nkv,
             head_dim: hd,
         } = shape;
-        assert!(
-            nkv >= 1 && nh.is_multiple_of(nkv),
-            "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
-        );
-        let query = self.q_proj.forward(x.clone());
-        let query = match &self.q_norm {
-            Some(norm) => qk_norm_forward(norm, query, nh, hd),
-            None => query.reshape([b, t, nh, hd]),
-        }
-        .swap_dims(1, 2);
-        let k_new = self.k_proj.forward(x.clone());
-        let k_new = match &self.k_norm {
-            Some(norm) => qk_norm_forward(norm, k_new, nkv, hd),
-            None => k_new.reshape([b, t, nkv, hd]),
-        }
-        .swap_dims(1, 2);
-        let v_new = self
-            .v_proj
-            .forward(x)
-            .reshape([b, t, nkv, hd])
-            .swap_dims(1, 2);
-
-        let query = apply_rope(query, &step.cos, &step.sin);
-        let k_new = apply_rope(k_new, &step.cos, &step.sin);
+        let Projected {
+            query,
+            gate,
+            keys: k_new,
+            values: v_new,
+        } = self.project(x, shape, had);
+        let query = rope_heads(query, &step.cos, &step.sin);
+        let k_new = rope_heads(k_new, &step.cos, &step.sin);
 
         let ambient = query.dtype();
         let (keys, values) =
@@ -369,8 +566,81 @@ impl GqaAttention {
             .mul_scalar(scale)
             .add(step.mask.clone().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh * hd]);
-        self.o_proj.forward(ctx)
+        let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh, hd]);
+        self.output(ctx, gate, had)
+    }
+}
+
+impl GqaAttention {
+    /// Attention **without positional rotation** (absolute-position models:
+    /// Whisper, BERT-class encoders): same projections and f32 score island
+    /// as [`Self::forward`].
+    ///
+    /// With `memory == None` this is self-attention: k/v are projected from
+    /// `x` and appended to `kv` (pass a scratch `None` cache for a one-shot
+    /// encoder). With `memory == Some((k, v))` it is **cross-attention**: the
+    /// keys/values are the precomputed `[b, nkv, s, hd]` projections of an
+    /// encoder output ([`Self::project_kv`]) and `kv` is untouched.
+    pub fn forward_unrotated(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        mask: Option<&Tensor<4>>,
+        kv: &mut LayerKv,
+        memory: Option<&(Tensor<4>, Tensor<4>)>,
+    ) -> Tensor<3> {
+        let [b, t, _h] = x.dims();
+        let HeadShape {
+            num_heads: nh,
+            num_kv_heads: nkv,
+            head_dim: hd,
+        } = shape;
+        assert!(
+            nkv >= 1 && nh.is_multiple_of(nkv),
+            "GQA forward: num_heads ({nh}) must be a positive multiple of num_kv_heads ({nkv})"
+        );
+        let query = super::linear(&self.q_proj, x.clone())
+            .reshape([b, t, nh, hd])
+            .swap_dims(1, 2);
+        let ambient = query.dtype();
+        let (k_all, v_all) = match memory {
+            Some((k, v)) => (k.clone(), v.clone()),
+            None => {
+                let (k_new, v_new) = self.project_kv(x, nkv, hd);
+                kv_append(kv, k_new, v_new)
+            }
+        };
+        let group = nh / nkv;
+        let keys = repeat_kv(k_all, group);
+        let values = repeat_kv(v_all, group).cast(ambient);
+        let scale = 1.0 / f32_from_usize(hd).sqrt();
+        let mut scores = query
+            .cast(DType::F32)
+            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
+            .mul_scalar(scale);
+        if let Some(mask) = mask {
+            scores = scores.add(mask.clone().cast(DType::F32));
+        }
+        let probs = activation::softmax(scores, 3).cast(ambient);
+        let ctx = probs
+            .matmul(values)
+            .swap_dims(1, 2)
+            .reshape([b, t, nh * hd]);
+        super::linear(&self.o_proj, ctx)
+    }
+
+    /// k/v projections of `x` `[b, s, hidden]` as `[b, nkv, s, hd]` each (no
+    /// rotation, no norm): the cross-attention memory of
+    /// [`Self::forward_unrotated`].
+    pub fn project_kv(&self, x: Tensor<3>, nkv: usize, hd: usize) -> (Tensor<4>, Tensor<4>) {
+        let [b, s, _] = x.dims();
+        let k = super::linear(&self.k_proj, x.clone())
+            .reshape([b, s, nkv, hd])
+            .swap_dims(1, 2);
+        let v = super::linear(&self.v_proj, x)
+            .reshape([b, s, nkv, hd])
+            .swap_dims(1, 2);
+        (k, v)
     }
 }
 
@@ -470,6 +740,8 @@ mod tests {
             bias: true,
             qk_norm_eps: qk_norm.then_some(1e-5),
             qk_norm_projection: projection,
+            output_gate: false,
+            out_bias: false,
         }
         .init(device)
     }
@@ -681,6 +953,8 @@ mod tests {
             bias: false,
             qk_norm_eps: None,
             qk_norm_projection: false,
+            output_gate: false,
+            out_bias: false,
         }
         .init(&device);
     }
@@ -710,4 +984,56 @@ mod tests {
         let out = projection.forward(x, SHAPE, &cos, &sin, Some(&mask), &mut kv);
         assert_eq!(out.dims(), [1, 3, HIDDEN]);
     }
+}
+
+/// `softmax(q·kᵀ/√hd + mask)·v` over `[b, nh, t, hd]` q and `[b, nh, s, hd]`
+/// k/v, returning `[b, nh, t, hd]`.
+///
+/// f32 island: Qwen-class attention logits overflow f16 (max 65504) in the
+/// q·kᵀ scores, collapsing softmax to NaN — llama.cpp pins this same matmul
+/// to f32 precision for the same reason. Scores + mask + softmax run in f32,
+/// the probabilities (all in [0, 1]) return to the `ambient` dtype for the
+/// value matmul. Every cast is a no-op on f32 backends.
+/// Bidirectional attention over already-projected `q`, `k`, `v`
+/// (`[b, t, heads·hd]`, `[b, t, kv_heads·hd]`): the core of
+/// [`GqaAttention::forward_bidirectional`] for models whose projections run
+/// elsewhere (on the expert path). Returns the context `[b, t, heads·hd]`,
+/// before the output projection.
+#[must_use]
+pub fn attend_bidirectional(
+    q: Tensor<3>,
+    k: Tensor<3>,
+    v: Tensor<3>,
+    shape: HeadShape,
+    mask: Option<&Tensor<4>>,
+) -> Tensor<3> {
+    let [b, t, _] = q.dims();
+    let HeadShape { num_heads: nh, num_kv_heads: nkv, head_dim: hd } = shape;
+    let query = q.reshape([b, t, nh, hd]).swap_dims(1, 2);
+    let keys = k.reshape([b, t, nkv, hd]).swap_dims(1, 2);
+    let values = v.reshape([b, t, nkv, hd]).swap_dims(1, 2);
+    let ambient = query.dtype();
+    let group = nh / nkv;
+    attend(query, repeat_kv(keys, group), repeat_kv(values, group), mask, ambient)
+        .swap_dims(1, 2)
+        .reshape([b, t, nh * hd])
+}
+
+fn attend(
+    query: Tensor<4>,
+    keys: Tensor<4>,
+    values: Tensor<4>,
+    mask: Option<&Tensor<4>>,
+    ambient: DType,
+) -> Tensor<4> {
+    let hd = query.dims()[3];
+    let scale = 1.0 / f32_from_usize(hd).sqrt();
+    let mut scores = query
+        .cast(DType::F32)
+        .matmul(keys.cast(DType::F32).swap_dims(2, 3))
+        .mul_scalar(scale);
+    if let Some(mask) = mask {
+        scores = scores.add(mask.clone().cast(DType::F32));
+    }
+    activation::softmax(scores, 3).cast(ambient).matmul(values)
 }

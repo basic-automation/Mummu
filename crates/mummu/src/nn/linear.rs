@@ -1,0 +1,225 @@
+//! **The one linear path.** Every projection in every model goes through
+//! [`linear`] / [`linear2`]: quantized weights take the packed GEMV/GEMM where
+//! it applies (decode rows on any backend, prefill on the host), float
+//! weights a plain matmul, with optional reference-arithmetic emulation and
+//! bias. An optimisation added here reaches every model.
+//!
+//! Burn's `Linear::forward` is not used because it unsqueezes the weight to
+//! the input rank, and a reshape on **packed** quantized storage is broken in
+//! burn 0.21 (physical element count differs from the logical one, measured
+//! with Q4 on flex and wgpu, 2026-08-21). Here the FLOAT input is flattened
+//! and the weight goes into the matmul as stored.
+
+use burn::nn::Linear;
+use burn::tensor::{DType, Device, Tensor};
+use mummu_num::f32_from_usize;
+
+/// `[b, t, in]` → `[b, t, out]`.
+pub fn linear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
+    let [b, t, d_in] = x.dims();
+    let y = linear2(lin, x.reshape([b * t, d_in]));
+    let d_out = y.dims()[1];
+    y.reshape([b, t, d_out])
+}
+
+/// `[rows, in]` → `[rows, out]`.
+pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
+    let y = match super::kquant::site(&lin.weight.id) {
+        Some(site) => site.forward(x),
+        None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
+    };
+    match &lin.bias {
+        Some(b) => y + b.val().unsqueeze_dim(0),
+        None => y,
+    }
+}
+
+/// The bias-free core of [`linear2`]: `x [rows, in] · weight [in, out]`.
+/// Quantized weights take the packed GEMV/GEMM where it applies, otherwise
+/// a matmul against [`matmul_ready`] (native quantized multiply where the
+/// device does it right, dequantize-first where it does not); float
+/// weights a plain matmul. Experts, routers and dense layers all land here.
+pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
+    let [w_in, w_out] = weight.dims();
+    let x = super::refarith::linear_input2(x, w_in, w_out);
+    super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
+}
+
+/// [`project`] against a `Param`: a native k-quant site
+/// ([`super::kquant`]) runs its own kernels, any other weight [`project`].
+pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
+    match super::kquant::site(&p.id) {
+        Some(site) => site.forward(x),
+        None => project(x, super::precision::converted(&p.id).unwrap_or_else(|| p.val())),
+    }
+}
+
+/// A bank of same-shape projections at once: `x [1|e, rows, in]` against
+/// `weight [e, out, in]` (the fused GGUF `*_exps` layout) → `[e, rows, out]`.
+/// Float banks only (a packed bank is never reshaped; per-expert storage
+/// goes through [`project`]).
+pub fn project_bank(x: Tensor<3>, weight: Tensor<3>) -> Tensor<3> {
+    x.matmul(weight.swap_dims(1, 2))
+}
+
+/// A copy of `l` on `device` with fresh parameters. Not
+/// `l.clone().to_device(device)`: a lazily initialised [`burn::module::Param`]
+/// shares its pending initialiser with its clones, so moving the clone
+/// would also move the original (a host layer whose weights land on the GPU).
+#[must_use]
+pub fn linear_copied_to(l: &Linear, device: &burn::tensor::Device) -> Linear {
+    linear_from(l.weight.val().to_device(device), l.bias.as_ref().map(|b| b.val().to_device(device)))
+}
+
+/// A [`Linear`] over already-loaded tensors: `weight` `[in, out]` (burn's
+/// layout, i.e. a PyTorch weight transposed), optional `bias` `[out]`. For
+/// models whose loaders read raw tensors rather than through a burn store;
+/// the result runs through [`linear`] / [`linear2`] like any other.
+#[must_use]
+pub fn linear_from(weight: Tensor<2>, bias: Option<Tensor<1>>) -> Linear {
+    Linear {
+        weight: burn::module::Param::from_tensor(weight),
+        bias: bias.map(burn::module::Param::from_tensor),
+    }
+}
+
+/// A weight, ready to multiply.
+///
+/// A quantized weight is handed to `matmul` **as-is** when this device's
+/// backend multiplies it natively — that reads 4–8x fewer weight bytes and
+/// skips materializing an f32 copy. Where the native path is broken it is
+/// dequantized first instead (transient; the `Param` stays quantized).
+///
+/// Which backends work is a property of the burn version and the device, so
+/// it is **probed**, not hardcoded — see [`native_qmatmul_ok`].
+pub fn matmul_ready(t: Tensor<2>) -> Tensor<2> {
+    match t.dtype() {
+        // wgpu: dequantize the 8-BIT family before the multiply — and only
+        // that family. This is not the retracted "wgpu Q4 is broken" claim
+        // of 2026-08-23 (a probe artifact); it has a production backtrace:
+        // burn 0.22's wgpu q_matmul panics at cubecl-std quant/view.rs:223
+        // ("quantized view float vector size 1 must be a positive multiple
+        // of num_quants 4") when the kernel chosen for an m=1 decode step
+        // vectorizes the float side at 1. `num_quants 4` is four values per
+        // u32 — the 8-bit schemes. Q4S packs eight and has never produced
+        // this panic in any log; a blanket wgpu-dequantize guard was tried
+        // and traded the panic for something worse: dequantizing every Q4
+        // group churned ~90-210 MB f32 transients through a pool that
+        // allocates ~1 GiB chunks, and OOM-killed generations once other
+        // apps held part of the card. Narrow beats broad here:
+        //   Q8-family -> dequantize (small groups, tiny transients, covers
+        //                the entire observed panic family);
+        //   Q4S       -> native, zero transients (speed measured identical
+        //                either way: 1.61 ms both, bit-identical results).
+        // CUDA keeps the probed native path for everything.
+        DType::QFloat(scheme)
+            if is_wgpu(&t.device())
+                && matches!(
+                    scheme.value,
+                    burn::tensor::quantization::QuantValue::Q8S
+                        | burn::tensor::quantization::QuantValue::Q8F
+                        | burn::tensor::quantization::QuantValue::E4M3
+                        | burn::tensor::quantization::QuantValue::E5M2
+                ) =>
+        {
+            t.dequantize()
+        }
+        DType::QFloat(_) if native_qmatmul_ok(&t.device(), t.dtype()) => t,
+        DType::QFloat(_) => t.dequantize(),
+        _ => t,
+    }
+}
+
+/// Is this a wgpu device? burn 0.22 selects backends by runtime `Device`
+/// value and exposes no kind accessor, so the debug form is the handle
+/// available. Covers the discrete and integrated adapters alike.
+pub(crate) fn is_wgpu(device: &Device) -> bool {
+    format!("{device:?}").contains("Wgpu")
+}
+
+/// Does this device multiply a quantized weight natively — without panicking,
+/// and with the right answer?
+///
+/// Probed once per (device, scheme) and cached. Burn 0.21's CUDA `q_matmul`
+/// panicked in kernel expansion; 0.22 fixed CUDA but wgpu still panics on Q4,
+/// and upstream's own autotune candidates are documented as panicking "on the
+/// level rather than declining it". A capability that varies by version,
+/// backend and dtype is exactly the kind that should be measured on the
+/// machine in front of us rather than asserted from a table.
+///
+/// Conservative by construction: any panic, or an answer that disagrees with
+/// the dequantized path, means "no".
+fn native_qmatmul_ok(device: &Device, dtype: DType) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let key = format!("{device:?}/{dtype:?}");
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&hit) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return hit;
+    }
+
+    // Small enough to be free, wide enough to cross a quantization block.
+    let (k, n) = (64usize, 64usize);
+    let ok = std::panic::catch_unwind(|| {
+        let x = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(vec![0.5f32; k], [1, k]),
+            (device, crate::backend::float_dtype(device)),
+        );
+        let weight = Tensor::<2>::from_data(
+            burn::tensor::TensorData::new(
+                (0..k * n)
+                    .map(|i| (f32_from_usize(i % 17) - 8.0) * 0.1)
+                    .collect::<Vec<f32>>(),
+                [k, n],
+            ),
+            (device, crate::backend::float_dtype(device)),
+        );
+        let DType::QFloat(scheme) = dtype else {
+            return false;
+        };
+        let qw = weight.quantize_dynamic(&scheme);
+        let native = x
+            .clone()
+            .matmul(qw.clone())
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>();
+        let deq = x
+            .matmul(qw.dequantize())
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>();
+        match (native, deq) {
+            (Ok(native_out), Ok(deq_out)) => {
+                // Agreement, not just absence of a panic: a native path that
+                // silently computes something else is worse than one that fails.
+                let scale = deq_out.iter().map(|val| val.abs()).fold(1e-3, f32::max);
+                native_out
+                    .iter()
+                    .zip(&deq_out)
+                    .all(|(nv, dv)| (nv - dv).abs() <= 0.05 * scale)
+            }
+            _ => false,
+        }
+    })
+    .unwrap_or(false);
+
+    if !ok {
+        // Worth saying once: it silently costs bandwidth on every matmul.
+        eprintln!(
+            "[mummu] {key}: no usable native quantized matmul — dequantizing before each matmul"
+        );
+    }
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, ok);
+    ok
+}
+

@@ -7,8 +7,6 @@
 //! default; run with
 //!
 //! ```text
-//! MUMMU_HUB_DEST=path/to/models-cache \
-//! MUMMU_OLMOE_TOK_JSON=path/to/olmoe/tokenizer.json \
 //!   cargo test -p mummu --release --test real_olmoe -- --ignored --nocapture
 //! ```
 
@@ -22,10 +20,7 @@ use mummu::models::olmoe;
 use mummu_num::f64_from_usize;
 
 fn hub_dest() -> PathBuf {
-    std::env::var_os("MUMMU_HUB_DEST").map_or_else(
-        || panic!("set MUMMU_HUB_DEST to the models dir for the ~4.2 GB download"),
-        PathBuf::from,
-    )
+    mummu::persist::models_dir()
 }
 
 fn fetch_olmoe() -> PathBuf {
@@ -47,11 +42,14 @@ fn fetch_olmoe() -> PathBuf {
 /// The GGUF-built tokenizer must byte-match the checkpoint's own HF
 /// `tokenizer.json` (fetched separately — the GGUF repo does not ship it).
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST) + the HF tokenizer.json (MUMMU_OLMOE_TOK_JSON)"]
+#[ignore = "needs network"]
 fn olmoe_gguf_tokenizer_matches_the_hf_tokenizer() {
-    let Some(tok_json) = std::env::var_os("MUMMU_OLMOE_TOK_JSON").map(PathBuf::from) else {
-        panic!("set MUMMU_OLMOE_TOK_JSON to the checkpoint's tokenizer.json");
-    };
+    let tok_json = mummu::persist::models_dir().join("olmoe-1b-7b-0125-instruct/tokenizer.json");
+    if !tok_json.is_file() {
+        std::fs::create_dir_all(tok_json.parent().expect("parent")).expect("models dir");
+        let url = mummu::hub::hub_file_url("allenai/OLMoE-1B-7B-0125-Instruct", "main", "tokenizer.json");
+        mummu::hub::fetch_file(&url, &tok_json, |_| {}).expect("fetch tokenizer.json");
+    }
     let path = fetch_olmoe();
     let f = GgufFile::open(&path).expect("valid GGUF");
     let ours = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from metadata");
@@ -94,7 +92,7 @@ fn olmoe_gguf_tokenizer_matches_the_hf_tokenizer() {
 /// mapped) and greedy-decodes a correct answer through the `MoE` stack on the
 /// CPU backend.
 #[tokio::test]
-#[ignore = "needs network (MUMMU_HUB_DEST; ~4.2 GB), ~30 GB free COMMIT and ~28 GB \
+#[ignore = "needs network (~4.2 GB), ~30 GB free COMMIT and ~28 GB \
             of scratch disk beside the gguf (CPU backend)"]
 async fn olmoe_gguf_loads_and_decodes_on_cpu() {
     let path = fetch_olmoe();

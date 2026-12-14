@@ -36,24 +36,36 @@
 use std::path::Path;
 
 use burn::module::{Module, Param};
-use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{
-    Embedding, EmbeddingConfig, Linear, LinearConfig, PaddingConfig1d, RmsNorm, RmsNormConfig,
+    Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm,
 };
-use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData, activation};
-use mummu_num::{f32_from_usize, f64_from_u64, narrow};
+use burn::tensor::{Device, Int, Tensor, TensorData};
+use mummu_num::f64_from_u64;
+#[cfg(test)]
+use mummu_num::f32_from_usize;
 
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
-use crate::import::ImportError;
+use crate::import::{ImportError, device_tensor, linear_weight};
 use crate::models::CausalLm;
 use crate::models::qwen2::EosIds;
-use crate::nn::hadamard::{DeviceConsts, HadamardRuntime, HadamardSpec};
-use crate::nn::{LayerKv, SwiGluMlp, SwiGluMlpConfig, causal_mask, repeat_kv, rope_tables};
+pub use crate::nn::hadamard::{Fold, LayerFolds, LayerHadamard};
+use crate::nn::hadamard::{HadamardRuntime, HadamardSpec};
+pub use crate::nn::PositionTables;
+use crate::nn::{
+    GqaAttention, GqaAttentionConfig, HeadShape, SwiGluMlp, SwiGluMlpConfig,
+};
 use crate::quant::QuantPolicy;
 
 /// Re-exported so config literals outside `flex` (qwen4exp's adapter,
 /// mummu-serve's test configs) can name the gate next to the config.
-pub use crate::flex::gdn::{GdnGate, GdnL2};
+pub use crate::nn::gdn::{
+    DeltaHost, DeltaState, DeltaStatic, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2,
+    gdn_l2_probe,
+};
+#[cfg(test)]
+use crate::nn::gdn::{RecurrenceInputs, gdn_recurrence_chunked, gdn_recurrence_sequential};
+#[cfg(test)]
+use crate::nn::{causal_mask, layer_trace, rope_tables, trace_tensor};
 
 /// Architecture hyperparameters, read from a GGUF header's `qwen35.*`
 /// metadata (the family currently ships as GGUF; a safetensors `config.json`
@@ -109,16 +121,61 @@ impl Qwen35Config {
         (layer + 1).is_multiple_of(self.full_attention_interval)
     }
 
+    /// The gated full-attention block's shape: the shared
+    /// [`GqaAttention`] with the per-head output gate and per-head q/k
+    /// `RMSNorm`, bias-free. `RoPE` is partial through the tables' width
+    /// (`rope_dim`).
+    #[must_use]
+    pub const fn attention(&self) -> GqaAttentionConfig {
+        GqaAttentionConfig {
+            hidden_size: self.hidden_size,
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            bias: false,
+            qk_norm_eps: Some(self.rms_norm_eps),
+            qk_norm_projection: false,
+            output_gate: true,
+            out_bias: false,
+        }
+    }
+
+    /// The attention head geometry.
+    #[must_use]
+    pub const fn head_shape(&self) -> HeadShape {
+        HeadShape {
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+        }
+    }
+
+    /// The Gated `DeltaNet` block's shape and numerics.
+    #[must_use]
+    pub const fn gdn(&self) -> GatedDeltaNetConfig {
+        GatedDeltaNetConfig {
+            hidden_size: self.hidden_size,
+            conv_kernel: self.conv_kernel,
+            d_inner: self.d_inner,
+            d_state: self.d_state,
+            n_k_heads: self.n_k_heads,
+            n_v_heads: self.n_v_heads,
+            eps: self.rms_norm_eps,
+            gate: self.gdn_gate,
+            l2: self.gdn_l2,
+        }
+    }
+
     /// q/k projection width in the `DeltaNet` mix (`n_k_heads · d_state`).
     #[must_use]
     pub const fn key_dim(&self) -> usize {
-        self.n_k_heads * self.d_state
+        self.gdn().key_dim()
     }
 
     /// Channels through the `DeltaNet` conv: q + k + v concatenated.
     #[must_use]
     pub const fn conv_dim(&self) -> usize {
-        2 * self.key_dim() + self.d_inner
+        self.gdn().conv_dim()
     }
 
     /// Hyperparameters from a GGUF header's `qwen35.*` metadata.
@@ -139,16 +196,22 @@ impl Qwen35Config {
     /// fit `usize`.
     pub fn from_gguf(f: &GgufFile) -> Result<Self, String> {
         let arch = f.architecture().unwrap_or("<missing>");
-        if arch != "qwen35" {
+        if arch != "qwen35" && arch != "qwen35moe" {
             return Err(format!("GGUF architecture '{arch}' is not qwen35"));
         }
-        let meta_usize = |key: &str| -> Result<usize, String> {
+        // The MoE variant carries the same keys under its own prefix.
+        let key = |k: &str| k.replacen("qwen35.", &format!("{arch}."), 1);
+        let meta_usize = |k: &str| -> Result<usize, String> {
+            let key = key(k);
+            let key = key.as_str();
             f.get(key)
                 .and_then(GgufValue::as_u64)
                 .map(|v| usize::try_from(v).expect("metadata fits usize"))
                 .ok_or_else(|| format!("GGUF metadata missing {key}"))
         };
-        let meta_f32 = |key: &str| -> Result<f32, String> {
+        let meta_f32 = |k: &str| -> Result<f32, String> {
+            let key = key(k);
+            let key = key.as_str();
             f.get(key)
                 .and_then(GgufValue::as_f32)
                 .ok_or_else(|| format!("GGUF metadata missing {key}"))
@@ -162,7 +225,7 @@ impl Qwen35Config {
 
         let block_count = meta_usize("qwen35.block_count")?;
         let nextn = f
-            .get("qwen35.nextn_predict_layers")
+            .get(&key("qwen35.nextn_predict_layers"))
             .and_then(GgufValue::as_u64)
             .map_or(0, |v| usize::try_from(v).expect("small"));
         if nextn >= block_count {
@@ -190,12 +253,14 @@ impl Qwen35Config {
             num_attention_heads: meta_usize("qwen35.attention.head_count")?,
             num_key_value_heads: meta_usize("qwen35.attention.head_count_kv")?,
             head_dim: key_length,
-            intermediate_size: meta_usize("qwen35.feed_forward_length")?,
+            // A routed checkpoint's dense width is its shared expert's.
+            intermediate_size: meta_usize("qwen35.feed_forward_length")
+                .or_else(|_| meta_usize("qwen35.expert_shared_feed_forward_length"))?,
             rms_norm_eps: f64::from(meta_f32("qwen35.attention.layer_norm_rms_epsilon")?),
             rope_theta: meta_f32("qwen35.rope.freq_base")?,
             rope_dim: meta_usize("qwen35.rope.dimension_count")?,
             full_attention_interval: f
-                .get("qwen35.full_attention_interval")
+                .get(&key("qwen35.full_attention_interval"))
                 .and_then(GgufValue::as_u64)
                 .map_or(4, |v| usize::try_from(v).expect("small")),
             conv_kernel: meta_usize("qwen35.ssm.conv_kernel")?,
@@ -236,18 +301,7 @@ impl Qwen35Config {
     /// Layout invariants both blocks rely on. `pub(crate)` so qwen4exp's
     /// adapter config is held to the same checks.
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.d_inner != self.n_v_heads * self.d_state {
-            return Err(format!(
-                "ssm.inner_size ({}) != n_v_heads ({}) · d_state ({}) — layout not implemented",
-                self.d_inner, self.n_v_heads, self.d_state
-            ));
-        }
-        if !self.n_v_heads.is_multiple_of(self.n_k_heads) {
-            return Err(format!(
-                "n_v_heads ({}) must be a multiple of n_k_heads ({})",
-                self.n_v_heads, self.n_k_heads
-            ));
-        }
+        self.gdn().validate()?;
         if self.rope_dim > self.head_dim || !self.rope_dim.is_multiple_of(2) {
             return Err(format!(
                 "rope_dim ({}) must be even and <= head_dim ({})",
@@ -258,80 +312,6 @@ impl Qwen35Config {
             return Err("degenerate full_attention_interval or conv_kernel".into());
         }
         Ok(())
-    }
-}
-
-/// One projection of a layer that a Hadamard contract may fold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fold {
-    /// `attn_q` (attention layers).
-    Q,
-    /// `attn_k`.
-    K,
-    /// `attn_v`.
-    V,
-    /// `attn_output`.
-    O,
-    /// `attn_qkv` (`DeltaNet` layers).
-    Qkv,
-    /// `attn_gate`, the `DeltaNet` gate `z`.
-    Z,
-    /// `ssm_out`.
-    Out,
-    /// `ffn_gate`.
-    Gate,
-    /// `ffn_up`.
-    Up,
-    /// `ffn_down`.
-    Down,
-}
-
-/// Which of one layer's projections are Hadamard-folded.
-///
-/// Each folded projection takes the transformed input
-/// (`DeviceConsts::forward` of what it would otherwise multiply). Per
-/// projection, because the contract lists weights one by one and the fork
-/// transforms per weight; a layer's untouched projections keep reading the
-/// plain activation. A set of [`Fold`]s, empty by default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LayerFolds {
-    bits: u16,
-}
-
-impl LayerFolds {
-    const fn bit(fold: Fold) -> u16 {
-        match fold {
-            Fold::Q => 1 << 0,
-            Fold::K => 1 << 1,
-            Fold::V => 1 << 2,
-            Fold::O => 1 << 3,
-            Fold::Qkv => 1 << 4,
-            Fold::Z => 1 << 5,
-            Fold::Out => 1 << 6,
-            Fold::Gate => 1 << 7,
-            Fold::Up => 1 << 8,
-            Fold::Down => 1 << 9,
-        }
-    }
-
-    /// Is `fold`'s projection folded?
-    #[must_use]
-    pub const fn has(self, fold: Fold) -> bool {
-        self.bits & Self::bit(fold) != 0
-    }
-
-    /// Mark `fold`'s projection as folded.
-    pub const fn insert(&mut self, fold: Fold) {
-        self.bits |= Self::bit(fold);
-    }
-
-    /// Does any projection reading the block INPUT take the transform?
-    const fn any_input(self) -> bool {
-        self.has(Fold::Q)
-            || self.has(Fold::K)
-            || self.has(Fold::V)
-            || self.has(Fold::Qkv)
-            || self.has(Fold::Z)
     }
 }
 
@@ -445,1391 +425,20 @@ impl Qwen35Hadamard {
     }
 }
 
-/// One layer's fold flags with the constants on that layer's device — what
-/// the block forwards take.
-pub struct LayerHadamard {
-    pub consts: std::sync::Arc<DeviceConsts>,
-    pub folds: LayerFolds,
-}
+/// The shared linear path ([`crate::nn::linear`]); kept as names for the
+/// qwen35-family call sites.
+#[cfg(test)]
+pub(crate) use crate::nn::linear2 as qlinear2;
 
-impl LayerHadamard {
-    /// The block input `x`, transformed once when any of the projections
-    /// reading it is folded; `pick(on)` then hands each projection the
-    /// version it was folded for.
-    fn input_pair(&self, x: &Tensor<3>) -> Option<Tensor<3>> {
-        self.folds
-            .any_input()
-            .then(|| self.consts.forward(x.clone()))
-    }
-}
-
-fn pick(on: bool, transformed: Option<&Tensor<3>>, plain: &Tensor<3>) -> Tensor<3> {
-    match transformed {
-        Some(t) if on => t.clone(),
-        _ => plain.clone(),
-    }
-}
-
-/// `Linear::forward` without touching the weight's shape: burn's Linear
-/// unsqueezes the weight to the input rank, and a reshape on **packed**
-/// quantized storage is broken in burn 0.21 (physical element count differs
-/// from the logical one — measured with Q4 on flex AND wgpu, 2026-08-21).
-/// Flatten the FLOAT input instead; the weight goes into the matmul as-is.
-/// All qwen35 projections are bias-free.
-pub(crate) fn qlinear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
-    debug_assert!(lin.bias.is_none(), "qwen35 projections are bias-free");
-    let [b, t, d_in] = x.dims();
-    let weight = lin.weight.val(); // [in, out]
-    let d_out = weight.dims()[1];
-    let x2 = crate::nn::refarith::linear_input2(x.reshape([b * t, d_in]), d_in, d_out);
-    // Decode-shape quantized weights take the packed GEMV (reads the
-    // stored bytes directly; on flex that is the i8 slab at 1.125 B/elem
-    // against the 4 B/elem an f32 slab moves). Anything else — prefill,
-    // float weights — keeps the plain matmul.
-    let out = crate::nn::try_q4s_gemv(&x2, &weight).unwrap_or_else(|| x2.matmul(weight));
-    out.reshape([b, t, d_out])
-}
-
-/// The 2-D twin of [`qlinear`] (the lm-head path).
-pub(crate) fn qlinear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
-    debug_assert!(lin.bias.is_none(), "qwen35 projections are bias-free");
-    let weight = lin.weight.val();
-    let [w_in, w_out] = weight.dims();
-    let x = crate::nn::refarith::linear_input2(x, w_in, w_out);
-    crate::nn::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(weight))
-}
-
-/// A bias-free `Linear` — every qwen35 projection is one ([`qlinear`]
+/// A bias-free `Linear` — every qwen35 projection is one ([`crate::nn::linear`]
 /// asserts it).
 fn bias_free_linear(inp: usize, out: usize, device: &Device) -> Linear {
     LinearConfig::new(inp, out).with_bias(false).init(device)
 }
 
-/// An `RMSNorm` over `dim` at the model's epsilon.
+/// An `RMSNorm` over `dim` at the model's epsilon ([`crate::nn::rms_norm`]).
 fn rms_norm(cfg: &Qwen35Config, dim: usize, device: &Device) -> RmsNorm {
-    RmsNormConfig::new(dim)
-        .with_epsilon(cfg.rms_norm_eps)
-        .init(device)
-}
-
-/// Gated full attention (see the module docs). Field names are this port's
-/// own (the family has no HF safetensors convention to mirror yet).
-#[derive(Module, Debug)]
-pub struct GatedAttention {
-    /// Emits `[q_h | gate_h]` interleaved per head — `2·num_heads·head_dim` wide.
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub o_proj: Linear,
-    /// Per-head `RMSNorm` over `head_dim`.
-    pub q_norm: RmsNorm,
-    pub k_norm: RmsNorm,
-}
-
-impl GatedAttention {
-    /// A block shaped by `cfg`, with placeholder weights until a loader
-    /// assigns the real ones. Shared by `build` and sibling ports that
-    /// drive this block with their own loader, so the shapes cannot drift.
-    pub(crate) fn init(cfg: &Qwen35Config, device: &Device) -> Self {
-        Self {
-            q_proj: bias_free_linear(
-                cfg.hidden_size,
-                2 * cfg.num_attention_heads * cfg.head_dim,
-                device,
-            ),
-            k_proj: bias_free_linear(
-                cfg.hidden_size,
-                cfg.num_key_value_heads * cfg.head_dim,
-                device,
-            ),
-            v_proj: bias_free_linear(
-                cfg.hidden_size,
-                cfg.num_key_value_heads * cfg.head_dim,
-                device,
-            ),
-            o_proj: bias_free_linear(
-                cfg.num_attention_heads * cfg.head_dim,
-                cfg.hidden_size,
-                device,
-            ),
-            q_norm: rms_norm(cfg, cfg.head_dim, device),
-            k_norm: rms_norm(cfg, cfg.head_dim, device),
-        }
-    }
-
-    /// One gated-attention block over `x` `[b, t, hidden]`. `pos` carries
-    /// the [`rope_tables`] over `rope_dim` for positions `past..past+t` and
-    /// the causal mask when `t > 1`; `kv` grows by `t`.
-    pub(crate) fn forward(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        pos: &PositionTables<'_>,
-        kv: &mut LayerKv,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let [b, t, _] = x.dims();
-        let (nh, nkv, hd) = (
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-        );
-        // Folded projections read the transformed input (once per block).
-        let xr = had.and_then(|layer_had| layer_had.input_pair(&x));
-        let folds = had.map_or_else(LayerFolds::default, |layer_had| layer_had.folds);
-        let (xq, xk, xv) = (
-            pick(folds.has(Fold::Q), xr.as_ref(), &x),
-            pick(folds.has(Fold::K), xr.as_ref(), &x),
-            pick(folds.has(Fold::V), xr.as_ref(), &x),
-        );
-        drop(xr);
-        drop(x);
-
-        // Split the joint projection into q and gate: per head the layout is
-        // [q (hd) | gate (hd)], so a [b, t, nh, 2, hd] view separates them.
-        let prof_qkv = crate::prof::scope("fa.qkv");
-        let qg = qlinear(&self.q_proj, xq).reshape([b, t, nh, 2, hd]);
-        let query = qg.clone().narrow(3, 0, 1).reshape([b, t, nh, hd]);
-        let gate = qg.narrow(3, 1, 1).reshape([b, t, nh, hd]);
-
-        let query = self.q_norm.forward(query).swap_dims(1, 2); // [b, nh, t, hd]
-        let k_new = qlinear(&self.k_proj, xk).reshape([b, t, nkv, hd]);
-        let k_new = self.k_norm.forward(k_new).swap_dims(1, 2);
-        let v_new = qlinear(&self.v_proj, xv)
-            .reshape([b, t, nkv, hd])
-            .swap_dims(1, 2);
-
-        drop(prof_qkv);
-        let prof_rope = crate::prof::scope("fa.rope");
-        // Partial RoPE: rotate the first rope_dim dims, pass the rest through.
-        let rope = |heads: Tensor<4>| -> Tensor<4> {
-            let rot = heads.clone().narrow(3, 0, cfg.rope_dim);
-            let rest = heads.narrow(3, cfg.rope_dim, hd - cfg.rope_dim);
-            let rot = crate::nn::apply_rope(rot, pos.cos, pos.sin);
-            Tensor::cat(vec![rot, rest], 3)
-        };
-        let query = rope(query);
-        let k_new = rope(k_new);
-        drop(prof_rope);
-        let prof_cache = crate::prof::scope("fa.kv");
-
-        // Storage dtype (f16 KV when enabled) is the cache helper's call;
-        // scores upcast to the f32 island below and the value matmul
-        // upcasts to ambient, so precision here is storage-only.
-        let ambient = query.dtype();
-        let (k_all, v_all) = crate::nn::kv_append(kv, k_new, v_new);
-
-        let group = nh / nkv;
-        let scale = 1.0 / f32_from_usize(hd).sqrt();
-        // Diagnostic only (`nn::refarith`, off by default): ggml's CPU flash
-        // attention arithmetic over an f16 cache, host-side.
-        let ctx = if crate::nn::refarith::enabled() {
-            drop(prof_cache);
-            crate::nn::refarith::flash_attn_f16(query, k_all, v_all, scale)
-        } else {
-            let keys = repeat_kv(k_all, group);
-            let values = repeat_kv(v_all, group).cast(ambient);
-            drop(prof_cache);
-            let prof_scores = crate::prof::scope("fa.scores");
-
-            // f32 island for the scores — the same overflow guard as GqaAttention.
-            let mut scores = query
-                .cast(DType::F32)
-                .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-                .mul_scalar(scale);
-            if let Some(mask) = pos.mask {
-                scores = scores.add(mask.clone().cast(DType::F32));
-            }
-            let probs = activation::softmax(scores, 3).cast(ambient);
-            let ctx = probs.matmul(values); // [b, nh, t, hd]
-            drop(prof_scores);
-            ctx
-        };
-        let _s = crate::prof::scope("fa.out");
-
-        // Per-head output gate: out ⊙ sigmoid(gate).
-        let gated = ctx
-            .swap_dims(1, 2) // [b, t, nh, hd]
-            .mul(activation::sigmoid(gate))
-            .reshape([b, t, nh * hd]);
-        let gated = match had {
-            Some(layer_had) if layer_had.folds.has(Fold::O) => layer_had.consts.forward(gated),
-            _ => gated,
-        };
-        qlinear(&self.o_proj, gated)
-    }
-
-    /// [`Self::forward`] for one token per slot over a static cache (see
-    /// [`crate::capture`]): `x` `[slots, 1, hidden]`, the slots' `RoPE` rows,
-    /// cache rows and bucket mask in `step`, and this layer's preallocated
-    /// `kv`, written in place. The same arithmetic as the dynamic step,
-    /// except that each kv head's query heads attend as the rows of one
-    /// matmul instead of through a `group`-fold copy of the cache.
-    pub(crate) fn forward_static(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        step: &crate::nn::static_kv::StepInputs,
-        kv: &mut LayerKv,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let [b, t, _] = x.dims();
-        assert_eq!(t, 1, "forward_static: one token per slot");
-        let (nh, nkv, hd) = (
-            cfg.num_attention_heads,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-        );
-        let xr = had.and_then(|layer_had| layer_had.input_pair(&x));
-        let folds = had.map_or_else(LayerFolds::default, |layer_had| layer_had.folds);
-        let (xq, xk, xv) = (
-            pick(folds.has(Fold::Q), xr.as_ref(), &x),
-            pick(folds.has(Fold::K), xr.as_ref(), &x),
-            pick(folds.has(Fold::V), xr.as_ref(), &x),
-        );
-        drop(xr);
-        drop(x);
-
-        let qg = qlinear(&self.q_proj, xq).reshape([b, t, nh, 2, hd]);
-        let query = qg.clone().narrow(3, 0, 1).reshape([b, t, nh, hd]);
-        let gate = qg.narrow(3, 1, 1).reshape([b, t, nh, hd]);
-        let query = self.q_norm.forward(query).swap_dims(1, 2); // [b, nh, 1, hd]
-        let k_new = qlinear(&self.k_proj, xk).reshape([b, t, nkv, hd]);
-        let k_new = self.k_norm.forward(k_new).swap_dims(1, 2);
-        let v_new = qlinear(&self.v_proj, xv)
-            .reshape([b, t, nkv, hd])
-            .swap_dims(1, 2);
-        let rope = |heads: Tensor<4>| -> Tensor<4> {
-            let rot = heads.clone().narrow(3, 0, cfg.rope_dim);
-            let rest = heads.narrow(3, cfg.rope_dim, hd - cfg.rope_dim);
-            let rot = crate::nn::apply_rope(rot, &step.cos, &step.sin);
-            Tensor::cat(vec![rot, rest], 3)
-        };
-        let query = rope(query);
-        let k_new = rope(k_new);
-
-        let ambient = query.dtype();
-        let (keys, values) =
-            crate::nn::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows, step.len);
-        // `repeat_kv` puts query head `h` on kv head `h / group`: exactly
-        // this reshape's grouping (one query token per slot).
-        let query = query.reshape([b, nkv, nh / nkv, hd]);
-        let scale = 1.0 / f32_from_usize(hd).sqrt();
-        let scores = query
-            .cast(DType::F32)
-            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale)
-            .add(step.mask.clone().cast(DType::F32));
-        let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh, hd]);
-
-        let gated = ctx.mul(activation::sigmoid(gate)).reshape([b, t, nh * hd]);
-        let gated = match had {
-            Some(layer_had) if layer_had.folds.has(Fold::O) => layer_had.consts.forward(gated),
-            _ => gated,
-        };
-        qlinear(&self.o_proj, gated)
-    }
-}
-
-/// The position-dependent inputs of one attention call: the [`rope_tables`]
-/// (`cos`/`sin`, `[1, 1, t, rope_dim]`) for positions `past..past+t`, and
-/// the causal mask when `t > 1`.
-#[derive(Clone, Copy)]
-pub struct PositionTables<'a> {
-    pub cos: &'a Tensor<4>,
-    pub sin: &'a Tensor<4>,
-    pub mask: Option<&'a Tensor<4>>,
-}
-
-/// Gated `DeltaNet` linear attention (see the module docs).
-#[derive(Module, Debug)]
-pub struct GatedDeltaNet {
-    /// Mixes q/k/v: `hidden → 2·key_dim + d_inner`.
-    pub qkv_proj: Linear,
-    /// The gate `z`: `hidden → d_inner`.
-    pub z_proj: Linear,
-    /// Per-value-head β logits: `hidden → n_v_heads`.
-    pub beta_proj: Linear,
-    /// Per-value-head decay logits: `hidden → n_v_heads`.
-    pub alpha_proj: Linear,
-    /// Decay bias added to the α logits before softplus.
-    pub dt_bias: Param<Tensor<1>>,
-    /// `-exp(A_log)` — negative per-head decay magnitudes.
-    pub a: Param<Tensor<1>>,
-    /// Depthwise causal conv over the q/k/v mix, kernel `conv_kernel`.
-    pub conv1d: Conv1d,
-    /// Gated output `RMSNorm` over `d_state` (per value head).
-    pub norm: RmsNorm,
-    pub out_proj: Linear,
-}
-
-/// `DeltaNet` decode state: the rolling conv window and the recurrent memory.
-///
-/// The state lives in exactly one of two worlds at a time: the tensor
-/// fields (prefill and the tensor decode path) or the host fields (the
-/// fused decode path, SPEC P3) — each path converts the other's fields on
-/// entry and leaves its own. `middle` caches the layer's extracted small
-/// weights for the fused kernel; per-request rebuild costs microseconds
-/// and avoids any global keyed on tensor storage.
-pub struct DeltaState {
-    /// Last `conv_kernel - 1` mix columns, `[b, conv_dim, k-1]`.
-    pub conv: Option<Tensor<3>>,
-    /// Per-head associative memory `[b, n_v_heads, d_state, d_state]`.
-    pub state: Option<Tensor<4>>,
-    /// Host twin of `conv` for the fused decode step (batch 1),
-    /// `[conv_dim * (k-1)]` channel-major, oldest first.
-    pub host_conv: Option<Vec<f32>>,
-    /// Host twin of `state`, `[n_v_heads * d_state * d_state]` head-major.
-    pub host_state: Option<Vec<f32>>,
-    /// The fused kernel's per-layer constants, extracted at first use.
-    pub middle: Option<std::sync::Arc<crate::flex::gdn::GdnMiddle>>,
-}
-
-impl DeltaState {
-    /// An empty state (fresh generation).
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            conv: None,
-            state: None,
-            host_conv: None,
-            host_state: None,
-            middle: None,
-        }
-    }
-}
-
-impl GatedDeltaNet {
-    /// A block shaped by `cfg`, with placeholder weights until a loader
-    /// assigns the real ones. Build `DeltaNets` through here rather than a
-    /// struct literal: the conv carries `conv_kernel - 1` explicit padding
-    /// on both sides, and [`Self::forward`]'s fresh-prefill branch reads
-    /// outputs `0..t` of exactly that padded conv as the causal alignment —
-    /// any other padding computes a shifted conv with no error.
-    pub(crate) fn init(cfg: &Qwen35Config, device: &Device) -> Self {
-        Self {
-            qkv_proj: bias_free_linear(cfg.hidden_size, cfg.conv_dim(), device),
-            z_proj: bias_free_linear(cfg.hidden_size, cfg.d_inner, device),
-            beta_proj: bias_free_linear(cfg.hidden_size, cfg.n_v_heads, device),
-            alpha_proj: bias_free_linear(cfg.hidden_size, cfg.n_v_heads, device),
-            dt_bias: Param::from_tensor(Tensor::zeros([cfg.n_v_heads], device)),
-            a: Param::from_tensor(Tensor::zeros([cfg.n_v_heads], device)),
-            conv1d: Conv1dConfig::new(cfg.conv_dim(), cfg.conv_dim(), cfg.conv_kernel)
-                .with_groups(cfg.conv_dim())
-                .with_padding(PaddingConfig1d::Explicit(
-                    cfg.conv_kernel - 1,
-                    cfg.conv_kernel - 1,
-                ))
-                .with_bias(false)
-                .init(device),
-            norm: rms_norm(cfg, cfg.d_state, device),
-            out_proj: bias_free_linear(cfg.d_inner, cfg.hidden_size, device),
-        }
-    }
-
-    /// One Gated `DeltaNet` block over `x` `[b, t, hidden]`, advancing
-    /// `cache` (conv window + recurrent state) by `t` tokens.
-    pub(crate) fn forward(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        cache: &mut DeltaState,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let [b, t, _] = x.dims();
-        let (hv, ds) = (cfg.n_v_heads, cfg.d_state);
-        let device = x.device();
-
-        // The fused host decode step (SPEC P3): one function replaces the
-        // ~9 small-tensor ops between the projections, with the state kept
-        // as plain host memory across tokens. Flex only, batch 1, t == 1;
-        // MUMMU_FUSED_GDN=0 (or the force switch) restores the path below.
-        if t == 1 && b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
-            return self.forward_fused_decode(x, cfg, cache, &device, had);
-        }
-        materialize_host_state(cache, cfg, &device);
-
-        let prof_proj = crate::prof::scope("delta.proj");
-        let DeltaProjections {
-            mixed,
-            gate: gate_z,
-            beta,
-            decay,
-        } = self.project(x, cfg, had);
-        drop(prof_proj);
-        // Depthwise causal conv over the sequence, rolling the decode state
-        // exactly like nn::ShortConv (algebraic equivalence proven there).
-        let prof_conv = crate::prof::scope("delta.conv");
-        let conv_out = self.causal_conv(mixed.swap_dims(1, 2), cache, cfg.conv_kernel, &device);
-        let conv_out = activation::silu(conv_out.swap_dims(1, 2)); // [b, t, conv_dim]
-        trace_tensor("gdn.conv_silu", &conv_out);
-        if gdn_l2_probe::enabled() {
-            gdn_l2_probe::record(&conv_out, cfg);
-        }
-        drop(prof_conv);
-        let prof_split = crate::prof::scope("delta.split");
-        let (query, keys, values) = split_qkv(conv_out, cfg);
-        drop(prof_split);
-        let prof_recur = crate::prof::scope("delta.recur");
-
-        let scale = 1.0 / f32_from_usize(ds).sqrt();
-        let s0 = cache
-            .state
-            .take()
-            .unwrap_or_else(|| Tensor::<4>::zeros([b, hv, ds, ds], &device));
-        // Prefill spans beyond a few tokens take the chunkwise-parallel
-        // form — algebraically exact, an evaluation-order change and not an
-        // approximation (the derivation lives on `gdn_recurrence_chunked`),
-        // at roughly C-fold fewer kernel launches. The old threshold was
-        // one full chunk (t > 64), which left every 2..=64-token prompt on
-        // the sequential loop at ~9 launches per token — the exact cliff
-        // SPEC P5.2 names. A partial chunk is handled exactly (`chunk.min`
-        // below), so the crossover is only launch arithmetic: one chunk
-        // costs ~20 chunk-level ops + 2-3 matmuls per doubling stage
-        // against 9·t sequential — even at t = 8 the chunk wins. The
-        // sequential ceiling is measured-tunable (`MUMMU_GDN_SEQ_MAX`,
-        // default 4); decode (t == 1) stays sequential by construction.
-        let inputs = RecurrenceInputs {
-            q: &query,
-            k: &keys,
-            v: &values,
-            g: &decay,
-            beta: &beta,
-        };
-        let (out_heads, s_new) = match gdn_chunk() {
-            Some(chunk) if t > gdn_seq_max() => gdn_recurrence_chunked(&inputs, s0, scale, chunk),
-            _ => gdn_recurrence_sequential(&inputs, s0, scale),
-        };
-        cache.state = Some(s_new); // [b, hv, ds, ds]; out_heads is [b, hv, t, ds]
-        drop(prof_recur);
-        let _s = crate::prof::scope("delta.out");
-        self.gated_output(out_heads, gate_z, cfg, had)
-    }
-
-    /// [`Self::forward`]'s decode step (`t == 1`, the tensor path) for every
-    /// slot at once, over a state whose buffers it advances **in place**:
-    /// a captured graph reads and writes the buffers it recorded.
-    pub(crate) fn forward_static(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        st: &mut DeltaStatic,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        assert_eq!(x.dims()[1], 1, "forward_static: one token per slot");
-        let kk = cfg.conv_kernel;
-        let DeltaProjections {
-            mixed,
-            gate: gate_z,
-            beta,
-            decay,
-        } = self.project(x, cfg, had);
-        // The dynamic decode branch of `causal_conv`: the window is the
-        // cached `kk - 1` columns plus this one, and the new cache is its
-        // last `kk - 1`.
-        let mix_cm = mixed.swap_dims(1, 2); // [k, conv_dim, 1]
-        // The step's slots are the state's first `k`.
-        let [k, conv_dim, _] = mix_cm.dims();
-        let window = Tensor::cat(vec![st.conv.clone().narrow(0, 0, k), mix_cm], 2);
-        let taps = self.conv1d.weight.val().reshape([1, conv_dim, kk]);
-        let conv_out = window.clone().mul(taps).sum_dim(2);
-        crate::nn::static_kv::overwrite(&mut st.conv, window.narrow(2, 1, kk - 1));
-        let conv_out = activation::silu(conv_out.swap_dims(1, 2)); // [slots, 1, conv_dim]
-        let (query, keys, values) = split_qkv(conv_out, cfg);
-        let inputs = RecurrenceInputs {
-            q: &query,
-            k: &keys,
-            v: &values,
-            g: &decay,
-            beta: &beta,
-        };
-        let scale = 1.0 / f32_from_usize(cfg.d_state).sqrt();
-        let (out_heads, s_new) =
-            gdn_recurrence_sequential(&inputs, st.state.clone().narrow(0, 0, k), scale);
-        crate::nn::static_kv::overwrite(&mut st.state, s_new);
-        self.gated_output(out_heads, gate_z, cfg, had)
-    }
-
-    /// The four projections of the block input `x` `[b, t, hidden]`.
-    fn project(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        had: Option<&LayerHadamard>,
-    ) -> DeltaProjections {
-        let hv = cfg.n_v_heads;
-        // The mix and the gate may be folded; β/α stay in the plain basis
-        // (the fork keeps the recurrent-state path at full precision,
-        // unrotated).
-        let xr = had.and_then(|layer_had| layer_had.input_pair(&x));
-        let folds = had.map_or_else(LayerFolds::default, |layer_had| layer_had.folds);
-        if let Some(rot) = &xr {
-            trace_tensor("gdn.x_rot", rot);
-        }
-        trace_tensor("gdn.x", &x);
-        let mixed = qlinear(&self.qkv_proj, pick(folds.has(Fold::Qkv), xr.as_ref(), &x)); // [b, t, conv_dim]
-        let gate = qlinear(&self.z_proj, pick(folds.has(Fold::Z), xr.as_ref(), &x)); // [b, t, d_inner]
-        drop(xr);
-        trace_tensor("gdn.qkv", &mixed);
-        trace_tensor("gdn.z", &gate);
-        let beta = activation::sigmoid(qlinear(&self.beta_proj, x.clone())); // [b, t, hv]
-        // g = softplus(α + dt_bias) · a, with a = -exp(A_log) < 0.
-        let alpha = qlinear(&self.alpha_proj, x).add(self.dt_bias.val().reshape([1, 1, hv]));
-        let decay = activation::softplus(alpha, 1.0).mul(self.a.val().reshape([1, 1, hv]));
-        DeltaProjections {
-            mixed,
-            gate,
-            beta,
-            decay,
-        }
-    }
-
-    /// The depthwise causal conv over `[cached window | mix_cm]`, channel-major
-    /// `[b, conv_dim, t]` in and out (before the `SiLU`), rolling `cache.conv`
-    /// forward by `t` columns.
-    fn causal_conv(
-        &self,
-        mix_cm: Tensor<3>,
-        cache: &mut DeltaState,
-        kk: usize,
-        device: &Device,
-    ) -> Tensor<3> {
-        let [b, conv_dim, t] = mix_cm.dims();
-        let conv_out = if t > 1 {
-            // Continuation (a later prefill chunk, or a prompt after
-            // decode steps): the first kk-1 positions' windows reach
-            // into the PREVIOUS span, which the rolling cache holds.
-            // Running the conv over [cached | new] and taking the
-            // outputs aligned to the new span reproduces the
-            // uninterrupted conv exactly. The old code fell into the
-            // fresh-start branch here and convolved those positions
-            // against zero history — wrong at every chunk boundary
-            // (found by the forward_advance equivalence test; the
-            // chunked-prefill exactness claim held only for prompts
-            // within one chunk).
-            cache.conv.as_ref().map_or_else(
-                || self.conv1d.forward(mix_cm.clone()).narrow(2, 0, t),
-                |prev| {
-                    let ext = Tensor::cat(vec![prev.clone(), mix_cm.clone()], 2);
-                    self.conv1d.forward(ext).narrow(2, kk - 1, t)
-                },
-            )
-        } else {
-            let window = cache.conv.as_ref().map_or_else(
-                || {
-                    let pad = Tensor::<3>::zeros([b, conv_dim, kk - 1], device);
-                    Tensor::cat(vec![pad, mix_cm.clone()], 2)
-                },
-                |prev| Tensor::cat(vec![prev.clone(), mix_cm.clone()], 2),
-            );
-            let taps = self.conv1d.weight.val().reshape([1, conv_dim, kk]);
-            window.mul(taps).sum_dim(2)
-        };
-        cache.conv = Some({
-            let combined = match cache.conv.take() {
-                Some(prev) => Tensor::cat(vec![prev, mix_cm], 2),
-                None => mix_cm,
-            };
-            let len = combined.dims()[2];
-            if len >= kk - 1 {
-                let tail = combined.narrow(2, len - (kk - 1), kk - 1);
-                // Copied into a buffer of its own (×1.0 is bit-exact for
-                // every value). A narrow is a view: kept as the cache, it
-                // pinned the whole span's `[b, conv_dim, t]` input — 42 MB
-                // per DeltaNet layer at a 1024-token chunk, ~2 GiB across the
-                // 27B's 48 when every layer is on the card, from the first
-                // prefill chunk until decode replaced it (measured
-                // 2026-10-10: in-use rose 7.6 -> 9.9 GiB during one span, and
-                // the long prompts ran the card out of memory). The clone is
-                // held across the multiply on purpose: a sole owner lets the
-                // backend compute in place, into the very buffer to drop.
-                if t > 1 {
-                    let copy = tail.clone().mul_scalar(1.0);
-                    drop(tail);
-                    copy
-                } else {
-                    tail
-                }
-            } else {
-                let pad = Tensor::<3>::zeros([b, conv_dim, (kk - 1) - len], device);
-                Tensor::cat(vec![pad, combined], 2)
-            }
-        });
-        conv_out
-    }
-
-    /// The gated `RMSNorm` per value head over the recurrence output
-    /// `out_heads` `[b, hv, t, ds]`, the family's gate on `z`, and the
-    /// out-projection.
-    fn gated_output(
-        &self,
-        out_heads: Tensor<4>,
-        gate_z: Tensor<3>,
-        cfg: &Qwen35Config,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let [b, hv, t, ds] = out_heads.dims();
-        let hk = cfg.n_k_heads;
-        // Gated RMSNorm per value head, then flatten and project out. The
-        // gate activation is the family's (silu for qwen35, sigmoid for
-        // qwen4exp); the fused host step applies the same choice.
-        let normed = self.norm.forward(out_heads.swap_dims(1, 2)); // [b, t, hv, ds]
-        let gate_z = gate_z.reshape([b, t, hv, ds]);
-        let gate = match cfg.gdn_gate {
-            GdnGate::Silu => activation::silu(gate_z),
-            GdnGate::Sigmoid => activation::sigmoid(gate_z),
-        };
-        let gated = normed.mul(gate).reshape([b, t, cfg.d_inner]);
-        trace_tensor("gdn.gated", &gated);
-        // A folded out-projection was rotated over HF's grouped value
-        // heads; this port's tiled order is permuted to match first.
-        let gated = match had {
-            Some(layer_had) if layer_had.folds.has(Fold::Out) => {
-                let grouped = if layer_had.consts.spec().gdn_v_grouped {
-                    crate::nn::hadamard::tiled_to_grouped(gated, hk, hv, ds)
-                } else {
-                    gated
-                };
-                trace_tensor("gdn.gated_grouped", &grouped);
-                let rot = layer_had.consts.forward(grouped);
-                trace_tensor("gdn.gated_rot", &rot);
-                rot
-            }
-            _ => gated,
-        };
-        let out = qlinear(&self.out_proj, gated);
-        trace_tensor("gdn.out", &out);
-        out
-    }
-
-    /// The fused decode step (SPEC P3): projections stay tensor ops (they
-    /// are single packed-GEMV dispatches on the twin path), everything
-    /// between them runs as one host function over the state kept in plain
-    /// memory. See `flex::gdn` for the pass structure and the algebra.
-    fn forward_fused_decode(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        cache: &mut DeltaState,
-        device: &Device,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let FusedInputs {
-            mixed,
-            z: gate_z,
-            beta,
-            alpha,
-        } = self.fused_inputs(x, cfg, device, had);
-
-        let prof_fused = crate::prof::scope("delta.fused");
-        let middle = if let Some(mid) = &cache.middle {
-            std::sync::Arc::clone(mid)
-        } else {
-            let mid = std::sync::Arc::new(self.fused_middle(cfg));
-            cache.middle = Some(std::sync::Arc::clone(&mid));
-            mid
-        };
-
-        // The state's host twins, converted from tensors on first use
-        // (prefill ran the tensor path) or zero-initialized (no prefix).
-        if cache.host_conv.is_none() {
-            cache.host_conv = Some(cache.conv.take().map_or_else(
-                || vec![0f32; middle.ring_len()],
-                |tc| {
-                    tc.into_data()
-                        .try_to_vec::<f32>()
-                        .expect("conv window is f32")
-                },
-            ));
-        }
-        if cache.host_state.is_none() {
-            cache.host_state = Some(cache.state.take().map_or_else(
-                || vec![0f32; middle.state_len()],
-                |ts| ts.into_data().try_to_vec::<f32>().expect("state is f32"),
-            ));
-        }
-
-        let mut gated = vec![0f32; cfg.d_inner];
-        crate::flex::gdn::gdn_step(
-            &middle,
-            crate::flex::gdn::GdnInputs {
-                mixed: &mixed,
-                z: &gate_z,
-                beta_logits: &beta,
-                alpha_logits: &alpha,
-            },
-            cache.host_conv.as_mut().expect("just filled"),
-            cache.host_state.as_mut().expect("just filled"),
-            &mut gated,
-        );
-        drop(prof_fused);
-        self.fused_output(gated, 1, cfg, device, had)
-    }
-
-    /// [`Self::forward_fused_decode`] for every slot of a static step at
-    /// once, over the host state `st` (see [`DeltaHost`]): the projections
-    /// of all `k` slots in one call each (the packed GEMM streams the
-    /// weights once for the whole batch), then each slot's fused middle over
-    /// its own conv ring and memory, then one output projection. One slot is
-    /// exactly the dynamic step's calls.
-    pub(crate) fn forward_static_host(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        st: &mut DeltaHost,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let [k, one, _] = x.dims();
-        assert_eq!(one, 1, "forward_static_host: one token per slot");
-        let device = x.device();
-        let FusedInputs {
-            mixed,
-            z,
-            beta,
-            alpha,
-        } = self.fused_inputs(x, cfg, &device, had);
-        let prof_fused = crate::prof::scope("delta.fused");
-        let (ring, memory) = (st.middle.ring_len(), st.middle.state_len());
-        let (cd, di, hv) = (cfg.conv_dim(), cfg.d_inner, cfg.n_v_heads);
-        let mut gated = vec![0f32; k * di];
-        for slot in 0..k {
-            crate::flex::gdn::gdn_step(
-                &st.middle,
-                crate::flex::gdn::GdnInputs {
-                    mixed: &mixed[slot * cd..(slot + 1) * cd],
-                    z: &z[slot * di..(slot + 1) * di],
-                    beta_logits: &beta[slot * hv..(slot + 1) * hv],
-                    alpha_logits: &alpha[slot * hv..(slot + 1) * hv],
-                },
-                &mut st.conv[slot * ring..(slot + 1) * ring],
-                &mut st.state[slot * memory..(slot + 1) * memory],
-                &mut gated[slot * di..(slot + 1) * di],
-            );
-        }
-        drop(prof_fused);
-        self.fused_output(gated, k, cfg, &device, had)
-    }
-
-    /// The fused step's projections of `x` `[k, 1, hidden]`, read back to
-    /// the host, rows in slot order. The folded basis's transform runs on
-    /// the host (O(n log n) butterflies), row by row: this path is
-    /// flex-only by construction, and the tensor matmul against the block
-    /// matrix would cost more than the step it decorates.
-    fn fused_inputs(
-        &self,
-        x: Tensor<3>,
-        cfg: &Qwen35Config,
-        device: &Device,
-        had: Option<&LayerHadamard>,
-    ) -> FusedInputs {
-        let _prof = crate::prof::scope("delta.proj");
-        let k = x.dims()[0];
-        let folds = had.map_or_else(LayerFolds::default, |layer_had| layer_had.folds);
-        let xr = had.filter(|_| folds.any_input()).map(|layer_had| {
-            let mut vals = x
-                .clone()
-                .into_data()
-                .try_to_vec::<f32>()
-                .expect("flex activations are f32");
-            for row in vals.chunks_mut(cfg.hidden_size) {
-                layer_had
-                    .consts
-                    .spec()
-                    .forward_host(row)
-                    .expect("folded widths were checked at load");
-            }
-            Tensor::<3>::from_data(TensorData::new(vals, [k, 1, cfg.hidden_size]), device)
-        });
-        let mixed_t = qlinear(&self.qkv_proj, pick(folds.has(Fold::Qkv), xr.as_ref(), &x)); // [k, 1, conv_dim]
-        let z_t = qlinear(&self.z_proj, pick(folds.has(Fold::Z), xr.as_ref(), &x)); // [k, 1, d_inner]
-        drop(xr);
-        let beta_t = qlinear(&self.beta_proj, x.clone()); // [k, 1, hv]
-        let alpha_t = qlinear(&self.alpha_proj, x); // [k, 1, hv]
-        let host = |tensor: Tensor<3>| -> Vec<f32> {
-            tensor
-                .into_data()
-                .try_to_vec::<f32>()
-                .expect("flex activations are f32")
-        };
-        FusedInputs {
-            mixed: host(mixed_t),
-            z: host(z_t),
-            beta: host(beta_t),
-            alpha: host(alpha_t),
-        }
-    }
-
-    /// The fused step's output projection of the gated rows (`k` of
-    /// `d_inner`, slot order), through the folded basis's transform when
-    /// the projection is folded.
-    fn fused_output(
-        &self,
-        gated: Vec<f32>,
-        k: usize,
-        cfg: &Qwen35Config,
-        device: &Device,
-        had: Option<&LayerHadamard>,
-    ) -> Tensor<3> {
-        let _s_out = crate::prof::scope("delta.out");
-        let gated = match had {
-            Some(layer_had) if layer_had.folds.has(Fold::Out) => {
-                let spec = layer_had.consts.spec();
-                let mut out = Vec::with_capacity(gated.len());
-                for row in gated.chunks(cfg.d_inner) {
-                    let mut grouped = if spec.gdn_v_grouped {
-                        crate::nn::hadamard::tiled_to_grouped_host(
-                            row,
-                            cfg.n_k_heads,
-                            cfg.n_v_heads,
-                            cfg.d_state,
-                        )
-                    } else {
-                        row.to_vec()
-                    };
-                    spec.forward_host(&mut grouped)
-                        .expect("folded widths were checked at load");
-                    out.extend(grouped);
-                }
-                out
-            }
-            _ => gated,
-        };
-        let gated_t = Tensor::<3>::from_data(TensorData::new(gated, [k, 1, cfg.d_inner]), device);
-        qlinear(&self.out_proj, gated_t)
-    }
-
-    /// Extract the fused kernel's per-layer constants (conv taps, gates'
-    /// bias/decay, the norm gain). A few hundred KB, once per request per
-    /// layer — cached on the [`DeltaState`].
-    fn fused_middle(&self, cfg: &Qwen35Config) -> crate::flex::gdn::GdnMiddle {
-        let host = |t: Tensor<1>| -> Vec<f32> {
-            t.into_data().try_to_vec::<f32>().expect("params are f32")
-        };
-        // Conv1d weight is [conv_dim, 1, kk] row-major: channel-major with
-        // the taps fastest — exactly the [c][tap] layout the FIR reads.
-        let conv_w = self
-            .conv1d
-            .weight
-            .val()
-            .reshape([cfg.conv_dim() * cfg.conv_kernel]);
-        crate::flex::gdn::GdnMiddle {
-            hk: cfg.n_k_heads,
-            hv: cfg.n_v_heads,
-            ds: cfg.d_state,
-            kk: cfg.conv_kernel,
-            conv_dim: cfg.conv_dim(),
-            key_dim: cfg.key_dim(),
-            d_inner: cfg.d_inner,
-            l2_eps: narrow(cfg.rms_norm_eps),
-            l2: cfg.gdn_l2,
-            norm_eps: narrow(cfg.rms_norm_eps),
-            scale: 1.0 / f32_from_usize(cfg.d_state).sqrt(),
-            conv_w: host(conv_w),
-            dt_bias: host(self.dt_bias.val()),
-            a: host(self.a.val()),
-            gamma: host(self.norm.gamma.val()),
-            gate: cfg.gdn_gate,
-        }
-    }
-}
-
-/// The fused step's four projections, read back to the host: `k` rows
-/// each, in slot order.
-struct FusedInputs {
-    mixed: Vec<f32>,
-    z: Vec<f32>,
-    beta: Vec<f32>,
-    alpha: Vec<f32>,
-}
-
-/// The `DeltaNet` block's four projections of one input span.
-struct DeltaProjections {
-    /// The q/k/v mix, `[b, t, conv_dim]`.
-    mixed: Tensor<3>,
-    /// The gate `z`, `[b, t, d_inner]`.
-    gate: Tensor<3>,
-    /// `β = σ(x·Wβ)`, `[b, t, hv]`.
-    beta: Tensor<3>,
-    /// The decay logits `g = softplus(x·Wα + dt_bias)·a`, `[b, t, hv]`.
-    decay: Tensor<3>,
-}
-
-/// Entering the tensor path with host-resident state (a prefill after
-/// fused decode steps — the multi-turn shape): materialize the tensors the
-/// tensor path reads, and drop the host twins.
-fn materialize_host_state(cache: &mut DeltaState, cfg: &Qwen35Config, device: &Device) {
-    let (hv, ds) = (cfg.n_v_heads, cfg.d_state);
-    let conv_dim = cfg.conv_dim();
-    let kk = cfg.conv_kernel;
-    if let Some(hc) = cache.host_conv.take() {
-        debug_assert_eq!(hc.len(), conv_dim * (kk - 1));
-        cache.conv =
-            Some(
-                Tensor::<1>::from_data(TensorData::new(hc, [conv_dim * (kk - 1)]), device)
-                    .reshape([1, conv_dim, kk - 1]),
-            );
-    }
-    if let Some(hs) = cache.host_state.take() {
-        debug_assert_eq!(hs.len(), hv * ds * ds);
-        cache.state = Some(
-            Tensor::<1>::from_data(TensorData::new(hs, [hv * ds * ds]), device)
-                .reshape([1, hv, ds, ds]),
-        );
-    }
-}
-
-/// Split the conv output `[b, t, conv_dim]` into `(q, k, v)`, each
-/// `[b, hv, t, ds]`: q/k L2-normalized per head in the family's form
-/// (`x / max(‖x‖, ε)` or `x / sqrt(‖x‖² + ε)`) and tiled from `n_k_heads`
-/// to `n_v_heads` (llama.cpp's `ggml_repeat`: value head `h_v` reads
-/// key head `h_v % n_k_heads`).
-fn split_qkv(conv_out: Tensor<3>, cfg: &Qwen35Config) -> (Tensor<4>, Tensor<4>, Tensor<4>) {
-    let [b, t, _] = conv_out.dims();
-    let (hk, hv, ds) = (cfg.n_k_heads, cfg.n_v_heads, cfg.d_state);
-    let key_dim = cfg.key_dim();
-    let eps = narrow(cfg.rms_norm_eps);
-    let l2_form = cfg.gdn_l2;
-    let l2 = |heads: Tensor<4>| -> Tensor<4> {
-        let sum_sq = heads.clone().powi_scalar(2).sum_dim(3);
-        let norm = match l2_form {
-            GdnL2::ClampNorm => sum_sq.sqrt().clamp_min(eps),
-            GdnL2::AddEps => sum_sq.add_scalar(eps).sqrt(),
-        };
-        heads.div(norm)
-    };
-    let query = l2(conv_out
-        .clone()
-        .narrow(2, 0, key_dim)
-        .reshape([b, t, hk, ds]));
-    let keys = l2(conv_out
-        .clone()
-        .narrow(2, key_dim, key_dim)
-        .reshape([b, t, hk, ds]));
-    let values = conv_out
-        .narrow(2, 2 * key_dim, cfg.d_inner)
-        .reshape([b, t, hv, ds]);
-
-    // Tile k-heads across the value heads (llama.cpp's ggml_repeat:
-    // head h_v reads k-head h_v % n_k_heads).
-    let tile = hv / hk;
-    let expand = |heads: Tensor<4>| -> Tensor<4> {
-        if tile == 1 {
-            heads
-        } else {
-            // [b, t, hk, ds] → [b, t, tile·hk, ds] tiling whole blocks.
-            heads.repeat_dim(2, tile)
-        }
-    };
-    let query = expand(query).swap_dims(1, 2); // [b, hv, t, ds]
-    let keys = expand(keys).swap_dims(1, 2);
-    let values = values.swap_dims(1, 2);
-    (query, keys, values)
-}
-
-/// Chunk length for the chunkwise-parallel `DeltaNet` prefill, `None` when
-/// that path is disabled. One env read per process (mirrors
-/// [`lookahead_verify`]): `MUMMU_GDN_CHUNK` unset → the default 64; an
-/// integer overrides it; `0` or `off` disables chunking entirely (every
-/// prefill then runs the sequential reference); anything unrecognized
-/// falls back to the default.
-fn gdn_chunk() -> Option<usize> {
-    static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *CHUNK.get_or_init(|| {
-        std::env::var("MUMMU_GDN_CHUNK").map_or(Some(64), |v| {
-            let v = v.trim();
-            if v.eq_ignore_ascii_case("off") {
-                None
-            } else {
-                match v.parse::<usize>() {
-                    Ok(0) => None,
-                    Ok(c) => Some(c),
-                    Err(_) => Some(64),
-                }
-            }
-        })
-    })
-}
-
-/// Diagnostic tap on the per-head ‖q‖ and ‖k‖ entering the `DeltaNet`'s L2
-/// normalization.
-///
-/// These are the numbers that decide whether the [`GdnL2`] form matters on
-/// a checkpoint: the two forms differ by `1 − ‖x‖/sqrt(‖x‖²+ε)` relative,
-/// which is 29% at ‖x‖ = 1e-3 and 5e-5 at 0.1 for ε = 1e-6. Off by default;
-/// while on, every tensor-path `DeltaNet` forward reads its conv output
-/// back to the host. The fused host decode step is not tapped, so probe
-/// prefills (or decode with `MUMMU_FUSED_GDN=0`).
-pub mod gdn_l2_probe {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use super::Qwen35Config;
-    use burn::tensor::Tensor;
-    use mummu_num::narrow;
-
-    static ON: AtomicBool = AtomicBool::new(false);
-    static SINK: Mutex<Vec<Record>> = Mutex::new(Vec::new());
-
-    /// One tensor-path `DeltaNet` forward, in call order: a prefill visits
-    /// the `DeltaNet` layers in model order, so the `i`-th record of a single
-    /// forward is the `i`-th `DeltaNet` layer.
-    #[derive(Debug, Clone)]
-    pub struct Record {
-        /// Positions in the forward (`b · t`).
-        pub tokens: usize,
-        /// `n_k_heads`.
-        pub heads: usize,
-        /// Pre-normalization head norms, `[tokens · heads]` token-major.
-        pub q: Vec<f32>,
-        pub k: Vec<f32>,
-    }
-
-    /// Turn the tap on or off (process-wide).
-    pub fn set_enabled(on: bool) {
-        ON.store(on, Ordering::Relaxed);
-    }
-
-    pub(super) fn enabled() -> bool {
-        ON.load(Ordering::Relaxed)
-    }
-
-    /// Drain everything recorded since the last call.
-    pub fn take() -> Vec<Record> {
-        std::mem::take(
-            &mut *SINK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    /// Read back `conv_out` `[b, t, conv_dim]` (after conv + `SiLU`) and keep
-    /// the q and k head norms, summed in f64.
-    pub(super) fn record(conv_out: &Tensor<3>, cfg: &Qwen35Config) {
-        let [b, t, _] = conv_out.dims();
-        let (heads, ds, key_dim) = (cfg.n_k_heads, cfg.d_state, cfg.key_dim());
-        let host = conv_out
-            .clone()
-            .narrow(2, 0, 2 * key_dim)
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("conv output reads back as f32");
-        let tokens = b * t;
-        let (mut q, mut k) = (
-            Vec::with_capacity(tokens * heads),
-            Vec::with_capacity(tokens * heads),
-        );
-        for row in host.chunks_exact(2 * key_dim) {
-            let (qs, ks) = row.split_at(key_dim);
-            let norm = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
-            q.extend(qs.chunks_exact(ds).map(|h| narrow(norm(h))));
-            k.extend(ks.chunks_exact(ds).map(|h| narrow(norm(h))));
-        }
-        SINK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Record {
-                tokens,
-                heads,
-                q,
-                k,
-            });
-    }
-}
-
-/// Longest span the sequential recurrence still evaluates when chunking is
-/// on (`MUMMU_GDN_SEQ_MAX`, default 4): above it, even a single partial
-/// chunk launches fewer kernels than `~9 · t` sequential steps. `0` keeps
-/// only decode (`t == 1`) sequential.
-fn gdn_seq_max() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
-        std::env::var("MUMMU_GDN_SEQ_MAX")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
-            .max(1)
-    })
-}
-
-/// The per-token inputs of the `DeltaNet` recurrence: `q`/`k`/`v` are
-/// `[b, hv, t, ds]` (already conv'd, `SiLU`'d, L2-normed and tiled),
-/// `g`/`beta` are `[b, t, hv]` (per-head decay logits and update gates).
-#[derive(Clone, Copy)]
-struct RecurrenceInputs<'a> {
-    q: &'a Tensor<4>,
-    k: &'a Tensor<4>,
-    v: &'a Tensor<4>,
-    g: &'a Tensor<3>,
-    beta: &'a Tensor<3>,
-}
-
-/// The `DeltaNet` recurrence, one token at a time — decode's path (`t == 1`)
-/// and the exactness reference the chunked form is tested against. State
-/// `S[b, h, i, j]`: `i` indexes the key dim, `j` the value dim.
-///
-/// `s0` is the carried state `[b, hv, ds, ds]`. Returns the per-token
-/// outputs `[b, hv, t, ds]` and the final state.
-fn gdn_recurrence_sequential(
-    inputs: &RecurrenceInputs<'_>,
-    s0: Tensor<4>,
-    scale: f32,
-) -> (Tensor<4>, Tensor<4>) {
-    let [batch, hv, t, _ds] = inputs.q.dims();
-    let mut state = s0;
-    let mut outs: Vec<Tensor<4>> = Vec::with_capacity(t);
-    for tau in 0..t {
-        let q_t = inputs.q.clone().narrow(2, tau, 1).mul_scalar(scale); // [b, hv, 1, ds]
-        let k_t = inputs.k.clone().narrow(2, tau, 1); // [b, hv, 1, ds]
-        let v_t = inputs.v.clone().narrow(2, tau, 1); // [b, hv, 1, ds]
-        let g_t = inputs
-            .g
-            .clone()
-            .narrow(1, tau, 1)
-            .reshape([batch, hv, 1, 1]); // per-head decay logit
-        let b_t = inputs
-            .beta
-            .clone()
-            .narrow(1, tau, 1)
-            .reshape([batch, hv, 1, 1]);
-
-        state = state.mul(g_t.exp());
-        // v̂[j] = Σ_i S[i, j]·k[i]  — k over the key axis.
-        let v_hat = state.clone().mul(k_t.clone().swap_dims(2, 3)).sum_dim(2); // [b, hv, 1, ds]
-        let delta = v_t.sub(v_hat).mul(b_t); // [b, hv, 1, ds]
-        // S += k ⊗ d  (outer product over [key, value]).
-        state = state.add(k_t.swap_dims(2, 3).matmul(delta));
-        // o[j] = Σ_i S[i, j]·q[i].
-        let out_t = state.clone().mul(q_t.swap_dims(2, 3)).sum_dim(2); // [b, hv, 1, ds]
-        outs.push(out_t);
-    }
-    (Tensor::cat(outs, 2), state) // [b, hv, t, ds]
-}
-
-/// `(I + A)⁻¹` for the chunk system `A[t, j] = β_t·exp(L_t − L_j)·(k_t·k_j)`
-/// (`j < t`, else 0), from `k [b, h, c, ds]`, `l [b, h, c, 1]` (cumulative
-/// log-decay) and `beta [b, h, c, 1]`, by block recursion: with
-/// `I + A = [[L₁₁, 0], [A₂₁, L₂₂]]`,
-///
-/// ```text
-/// (I + A)⁻¹ = [[L₁₁⁻¹, 0], [−L₂₂⁻¹·A₂₁·L₁₁⁻¹, L₂₂⁻¹]]
-/// ```
-///
-/// evaluated bottom-up for every diagonal block of size 1, 2, 4, … at once.
-/// Why not a power series: every intermediate here is itself the inverse
-/// of a contiguous sub-span's system, whose entries are delta-rule
-/// sensitivities bounded by `β ≤ 1` (products of `γ(I − βkkᵀ)`
-/// contractions), so f32 never cancels large terms.
-///
-/// Each level builds its `A₂₁` blocks straight from the factors (the rows of
-/// the second half of a pair against the columns of the first), so there is
-/// no gather and no index upload on a GPU: reshapes, narrows, three matmuls
-/// and three concats per level, `⌈log₂c⌉` levels. `c` is padded to a power
-/// of two with `β = 0` rows (zero `A` rows, identity inverse rows) and the
-/// last `L` repeated (so padded exponents stay `≤ 0`); the leading `c × c`
-/// block of the padded inverse is the answer.
-fn unit_lower_inverse(
-    keys: Tensor<4>,
-    logdecay: Tensor<4>,
-    beta: Tensor<4>,
-    device: &Device,
-) -> Tensor<4> {
-    // Against the doc's symbols: `len` is c, `padded` its power-of-two pad,
-    // `size` the diagonal block size s, `pairs` the (batch·head, pair) rows.
-    let [batch, heads, len, ds] = keys.dims();
-    let padded = len.next_power_of_two();
-    let bh = batch * heads;
-    let dtype = keys.dtype();
-    let (mut keys, mut logdecay, mut beta) = (keys, logdecay, beta);
-    if padded > len {
-        let pad = padded - len;
-        let zeros =
-            |width: usize| Tensor::<4>::zeros([batch, heads, pad, width], device).cast(dtype);
-        keys = Tensor::cat(vec![keys, zeros(ds)], 2);
-        beta = Tensor::cat(vec![beta, zeros(1)], 2);
-        let last = logdecay.clone().narrow(2, len - 1, 1).repeat_dim(2, pad);
-        logdecay = Tensor::cat(vec![logdecay, last], 2);
-    }
-    let (keys, logdecay, beta) = (
-        keys.reshape([bh, padded, ds]),
-        logdecay.reshape([bh, padded, 1]),
-        beta.reshape([bh, padded, 1]),
-    );
-    // Diagonal-block inverses of size s, one row per (batch·head, block).
-    let mut inv = Tensor::<3>::ones([bh * padded, 1, 1], device).cast(dtype);
-    let mut size = 1usize;
-    while size < padded {
-        let pairs = bh * (padded / (2 * size)); // (batch·head, pair) rows
-        let halves = |x: &Tensor<3>, width: usize| {
-            let x = x.clone().reshape([pairs, 2 * size, width]);
-            (x.clone().narrow(1, 0, size), x.narrow(1, size, size))
-        };
-        let (k1, k2) = halves(&keys, ds);
-        let (l1, l2) = halves(&logdecay, 1);
-        let (_, b2) = halves(&beta, 1);
-        // Every row of the second half comes after every column of the
-        // first, so these exponents are ≤ 0 and need no causal mask.
-        let a21 = k2
-            .matmul(k1.swap_dims(1, 2))
-            .mul(l2.sub(l1.swap_dims(1, 2)).exp())
-            .mul(b2); // [n, s, s]
-        let pair = inv.reshape([pairs, 2, size, size]);
-        let inv11 = pair.clone().narrow(1, 0, 1).reshape([pairs, size, size]);
-        let inv22 = pair.narrow(1, 1, 1).reshape([pairs, size, size]);
-        let m21 = inv22.clone().matmul(a21).matmul(inv11.clone()).neg();
-        let zeros = Tensor::<3>::zeros([pairs, size, size], device).cast(dtype);
-        let top = Tensor::cat(vec![inv11, zeros], 2);
-        let bottom = Tensor::cat(vec![m21, inv22], 2);
-        inv = Tensor::cat(vec![top, bottom], 1); // [n, 2s, 2s]
-        size *= 2;
-    }
-    inv.reshape([bh, padded, padded])
-        .narrow(1, 0, len)
-        .narrow(2, 0, len)
-        .reshape([batch, heads, len, len])
-}
-
-/// Chunkwise-parallel evaluation of the same recurrence — the Gated
-/// `DeltaNet` / `DeltaNet` WY form (Yang et al.), specialised to this
-/// parameterization's **scalar** per-head decay. Same signature as
-/// [`gdn_recurrence_sequential`] plus the chunk length.
-///
-/// Within a chunk of length `C` starting from state `S₀`, write
-/// `L_t = Σ_{j≤t} g_j` (cumulative log-decay) and `P_t = exp(L_t)`, so
-/// `P_t/P_j` is the decay applied between tokens `j` and `t`. Unrolling
-/// `S_t = γ_t·S_{t−1} + k_t d_tᵀ` with `d_t = β_t(v_t − γ_t·S_{t−1}ᵀk_t)`
-/// gives, by induction on `t`,
-///
-/// ```text
-/// S_t = P_t·S₀ + Σ_{τ≤t} (P_t/P_τ)·k_τ d_τᵀ
-/// ```
-///
-/// and substituting that back into `d_t` makes the `d`s the solution of a
-/// unit lower-triangular system:
-///
-/// ```text
-/// (I + A)·D = B,   A[t,τ] = β_t·(P_t/P_τ)·(k_t·k_τ)      (τ < t, else 0)
-///                  B[t]   = β_t·v_t − β_t·P_t·(S₀ᵀ k_t)
-/// ```
-///
-/// With `D` solved, the outputs and the chunk-final state are plain
-/// batched matmuls:
-///
-/// ```text
-/// o_t = scale·(P_t·S₀ᵀq_t + Σ_{j≤t} (P_t/P_j)·(q_t·k_j)·d_j)
-/// S_C = P_C·S₀ + Σ_τ (P_C/P_τ)·k_τ d_τᵀ
-/// ```
-///
-/// The output sum is INCLUSIVE (`j ≤ t`): the sequential order updates `S`
-/// with token `t` before reading `o_t`. Hand-checked against two unrolled
-/// steps of the sequential recurrence at `C = 2` (both `d₂ = b₂ − A[2,1]d₁`
-/// and the `o`/`S` reads land on the same expressions).
-///
-/// Exactness of the solve: `(I + A)⁻¹` is formed by [`unit_lower_inverse`]
-/// (block recursion over halves, nothing truncated), so the chunked path is
-/// an evaluation-order change, not an approximation. It used to be the
-/// finite Neumann sum `Σ_{k<C} N^k` of `N = −A` in doubling stages, which is
-/// algebraically exact too but numerically unusable when keys repeat: with
-/// `k_t·k_j ≈ 1`, `β ≈ 1` and little decay, `N^k` holds binomials up to
-/// C(62, 31) ≈ 5e17 whose sum cancels to O(1), and f32 turned that into
-/// garbage and then NaN (Flash-Next layer 45 on a repetitive 285-token
-/// prompt; `chunked_recurrence_survives_repeated_keys`).
-///
-/// Numerical safety: every decay ratio `P_t/P_j` is `exp(L_t − L_j)` — a
-/// difference of cumulative logs, never a ratio of products (γ^64 reaches
-/// ~1e-19 at half-life decay per step; the products underflow f32 where
-/// the log differences stay O(10)). Non-causal entries are masked to −∞
-/// BEFORE the exp — their raw exponents are positive and would overflow
-/// under strong decay. The whole chunk runs on an f32 island (the same
-/// guard `GatedAttention` uses for its scores) and casts back to the
-/// ambient dtype on the way out.
-///
-/// Launch economics: the sequential loop issues ~9 small ops per token;
-/// a chunk issues ~20 chunk-level ops plus ~6 per level of the inverse
-/// (6 levels at C = 64) — ~56 launches per 64 tokens, the heavy ones
-/// batched over all heads, against ~576 for the same span sequentially.
-fn gdn_recurrence_chunked(
-    inputs: &RecurrenceInputs<'_>,
-    s0: Tensor<4>,
-    scale: f32,
-    chunk: usize,
-) -> (Tensor<4>, Tensor<4>) {
-    let [batch, hv, t, _ds] = inputs.q.dims();
-    let device = inputs.q.device();
-    let ambient = inputs.q.dtype();
-
-    // The f32 island. q is pre-scaled once — equivalent to the sequential
-    // per-token mul_scalar, which commutes through everything q touches.
-    let qf = inputs.q.clone().cast(DType::F32).mul_scalar(scale);
-    let kf = inputs.k.clone().cast(DType::F32);
-    let vf = inputs.v.clone().cast(DType::F32);
-    // [b, t, hv] → [b, hv, t, 1], ready to broadcast over ds and columns.
-    let gf = inputs
-        .g
-        .clone()
-        .cast(DType::F32)
-        .swap_dims(1, 2)
-        .reshape([batch, hv, t, 1]);
-    let bf = inputs
-        .beta
-        .clone()
-        .cast(DType::F32)
-        .swap_dims(1, 2)
-        .reshape([batch, hv, t, 1]);
-
-    let mut state = s0.cast(DType::F32); // [b, hv, ds(key), ds(value)]
-    let mut outs: Vec<Tensor<4>> = Vec::with_capacity(t.div_ceil(chunk));
-    let mut start = 0;
-    while start < t {
-        let len = chunk.min(t - start); // the final chunk may be partial
-        let qc = qf.clone().narrow(2, start, len); // [b, hv, c, ds]
-        let kc = kf.clone().narrow(2, start, len);
-        let vc = vf.clone().narrow(2, start, len);
-        let gc = gf.clone().narrow(2, start, len); // [b, hv, c, 1]
-        let bc = bf.clone().narrow(2, start, len);
-
-        // Cumulative log-decay L_t and its exponential P_t, both within
-        // the chunk (g ≤ 0, so L is non-increasing and P ∈ (0, 1]).
-        let l_cum = gc.cumsum(2); // [b, hv, c, 1]
-        let p_t = l_cum.clone().exp();
-        // decay[t, j] = P_t/P_j = exp(L_t − L_j) for j ≤ t, unit diagonal.
-        let noncausal = Tensor::<2, Bool>::tril_mask([len, len], 0, &device).unsqueeze::<4>();
-        let decay = l_cum
-            .clone()
-            .sub(l_cum.clone().swap_dims(2, 3))
-            .mask_fill(noncausal, f32::NEG_INFINITY)
-            .exp(); // [b, hv, c, c], causal-inclusive
-
-        // D = (I + A)⁻¹·B with A[t, j] = β_t·(P_t/P_j)·(k_t·k_j) strictly
-        // lower; the inverse is built by stable block recursion.
-        let inv = unit_lower_inverse(kc.clone(), l_cum.clone(), bc.clone(), &device);
-
-        // RHS rows: B[t] = β_t·v_t − β_t·P_t·(S₀ᵀ k_t).
-        let u0 = bc
-            .clone()
-            .mul(vc)
-            .sub(bc.mul(p_t.clone()).mul(kc.clone()).matmul(state.clone()));
-        let pseudo = inv.matmul(u0); // the solved pseudo-values, [b, hv, c, ds]
-
-        // o_t = P_t·S₀ᵀq_t + Σ_{j≤t} (P_t/P_j)·(q_t·k_j)·u_j — inclusive
-        // j ≤ t is exactly the unit diagonal of `decay`.
-        let qk = qc.clone().matmul(kc.clone().swap_dims(2, 3)).mul(decay);
-        let o_c = p_t
-            .mul(qc)
-            .matmul(state.clone())
-            .add(qk.matmul(pseudo.clone()));
-        outs.push(o_c);
-
-        // S_C = P_C·S₀ + Σ_j (P_C/P_j)·k_j u_jᵀ, again via log differences.
-        let l_last = l_cum.clone().narrow(2, len - 1, 1); // [b, hv, 1, 1] = L_C
-        let to_end = l_last.clone().sub(l_cum).exp(); // (P_C/P_j) ∈ (0, 1]
-        state = state
-            .mul(l_last.exp())
-            .add(kc.mul(to_end).swap_dims(2, 3).matmul(pseudo));
-
-        start += len;
-    }
-    (Tensor::cat(outs, 2).cast(ambient), state.cast(ambient))
+    crate::nn::rms_norm(dim, cfg.rms_norm_eps, device)
 }
 
 /// One trunk layer: exactly one of `self_attn` / `linear_attn`.
@@ -1837,9 +446,35 @@ fn gdn_recurrence_chunked(
 pub struct Qwen35Layer {
     pub input_norm: RmsNorm,
     pub post_attn_norm: RmsNorm,
-    pub self_attn: Option<GatedAttention>,
+    pub self_attn: Option<GqaAttention>,
     pub linear_attn: Option<GatedDeltaNet>,
+    /// The dense FFN; in a routed checkpoint, the shared expert.
     pub mlp: SwiGluMlp,
+    /// A routed checkpoint's router (`hidden → n_experts`, f32).
+    pub router: Option<Linear>,
+    /// A routed checkpoint's shared-expert gate vector (`sigmoid(x · g)`).
+    pub shared_gate: Option<Param<Tensor<1>>>,
+}
+
+/// A multi-token-prediction (`NextN`) block: `eh_proj([enorm(embed) |
+/// hnorm(h)])` through one more trunk-shaped layer, then `head_norm` and
+/// the shared head.
+#[derive(Module, Debug)]
+pub struct Qwen35Mtp {
+    pub layer: Qwen35Layer,
+    pub eh_proj: Linear,
+    pub enorm: RmsNorm,
+    pub hnorm: RmsNorm,
+    pub head_norm: RmsNorm,
+}
+
+/// A routed (`qwen35moe`) checkpoint's experts: every routed expert of
+/// every layer (trunk then MTP) as one row of a shared pool, the layer's
+/// shared expert the row's whole weights.
+pub struct Qwen35Experts {
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub pool: std::sync::Arc<crate::nn::ExpertPool>,
 }
 
 /// The qwen35 decoder stack.
@@ -1847,6 +482,8 @@ pub struct Qwen35Layer {
 pub struct Qwen35 {
     pub embed_tokens: Embedding,
     pub layers: Vec<Qwen35Layer>,
+    /// `NextN` blocks (loaded for routed checkpoints; empty otherwise).
+    pub mtp: Vec<Qwen35Mtp>,
     pub norm: RmsNorm,
     /// Untied head when the checkpoint carries `output.weight`; tied to the
     /// embedding otherwise.
@@ -1854,10 +491,7 @@ pub struct Qwen35 {
 }
 
 /// Per-layer decode cache.
-pub enum Qwen35Kv {
-    Attn(LayerKv),
-    Delta(DeltaState),
-}
+pub use crate::nn::HybridCache as Qwen35Kv;
 
 /// A weight-loaded qwen35 plus its config.
 pub struct LoadedQwen35 {
@@ -1869,47 +503,60 @@ pub struct LoadedQwen35 {
     /// layer's `mlp` then holds only the *local* clusters and the pool adds
     /// the rest (exact when every cluster runs). `None` = plain dense.
     pub ffn_pool: Option<std::sync::Arc<crate::nn::ExpertPool>>,
-    /// Opt-in skipping: clusters whose gate energy is below `tau` × the
-    /// row's total energy are not computed (lossy — only from a measured
-    /// skip table). `0.0` = exact.
-    pub ffn_skip_tau: f32,
-    /// P9 stage 4: the working-set schedule this model runs under, one entry
-    /// per trunk layer. `None` = every cluster is permanently resident (the
-    /// tier design), so there is nothing to stage.
-    pub ffn_plan: Option<std::sync::Arc<crate::workingset::Plan>>,
+    /// A routed checkpoint's experts (`None`: dense FFNs).
+    pub experts: Option<Qwen35Experts>,
+    /// The onboarded graph (plain checkpoints; built on first use).
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen35Config, device: &Device, untied_head: bool) -> Qwen35 {
+    build_routed(cfg, device, untied_head, None, 0)
+}
+
+/// [`build`] for a checkpoint that may route: `routed` is its expert
+/// count (a router and shared-expert gate per layer), `mtp` its `NextN`
+/// blocks (attention layers) to load.
+fn build_routed(cfg: &Qwen35Config, device: &Device, untied_head: bool, routed: Option<usize>, mtp: usize) -> Qwen35 {
     let norm = |dim: usize, dev: &Device| rms_norm(cfg, dim, dev);
     let linear = bias_free_linear;
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,
         intermediate_size: cfg.intermediate_size,
     };
-    let layers = (0..cfg.num_layers)
-        .map(|i| {
-            let attn = cfg.is_attention(i);
-            Qwen35Layer {
-                input_norm: norm(cfg.hidden_size, device),
-                post_attn_norm: norm(cfg.hidden_size, device),
-                self_attn: attn.then(|| GatedAttention::init(cfg, device)),
-                linear_attn: (!attn).then(|| GatedDeltaNet::init(cfg, device)),
-                mlp: mlp_cfg.init(device),
-            }
+    let layer = |attn: bool| Qwen35Layer {
+        input_norm: norm(cfg.hidden_size, device),
+        post_attn_norm: norm(cfg.hidden_size, device),
+        self_attn: attn.then(|| cfg.attention().init(device)),
+        linear_attn: (!attn).then(|| GatedDeltaNet::init(&cfg.gdn(), device)),
+        mlp: mlp_cfg.init(device),
+        router: routed.map(|n| linear(cfg.hidden_size, n, device)),
+        shared_gate: routed.map(|_| Param::from_tensor(Tensor::<1>::zeros([cfg.hidden_size], device))),
+    };
+    let layers = (0..cfg.num_layers).map(|i| layer(cfg.is_attention(i))).collect();
+    let mtp = (0..mtp)
+        .map(|_| Qwen35Mtp {
+            layer: layer(true),
+            eh_proj: linear(2 * cfg.hidden_size, cfg.hidden_size, device),
+            enorm: norm(cfg.hidden_size, device),
+            hnorm: norm(cfg.hidden_size, device),
+            head_norm: norm(cfg.hidden_size, device),
         })
         .collect();
     Qwen35 {
         embed_tokens: EmbeddingConfig::new(cfg.vocab_size, cfg.hidden_size).init(device),
         layers,
+        mtp,
         norm: norm(cfg.hidden_size, device),
         lm_head: untied_head.then(|| linear(cfg.hidden_size, cfg.vocab_size, device)),
     }
 }
 
-/// GGUF (llama.cpp `qwen35` arch) names → this port's parameter paths.
-/// `trunk_layers` gates the NextN/MTP block: any `blk.i` at or beyond it is
-/// the draft head, deliberately skipped (unused by the main forward).
-fn gguf_tensor_map(info: &GgufTensorInfo, trunk_layers: usize) -> Option<GgufMap> {
+/// GGUF (llama.cpp `qwen35` / `qwen35moe` arch) names → this port's
+/// parameter paths. Blocks from `trunk_layers` on are the `NextN`/MTP
+/// blocks, mapped to `model.mtp.{i}.*` (dense or routed); a routed file
+/// (`routed`) leaves its expert banks to the pool
+/// ([`routed_experts`]).
+fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bool) -> Option<GgufMap> {
     match info.name.as_str() {
         "token_embd.weight" => {
             return Some(GgufMap::Rename("model.embed_tokens.weight".into()));
@@ -1921,8 +568,19 @@ fn gguf_tensor_map(info: &GgufTensorInfo, trunk_layers: usize) -> Option<GgufMap
     let rest = info.name.strip_prefix("blk.")?;
     let (layer, field) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
+    if routed && field.ends_with("_exps.weight") {
+        return Some(GgufMap::Skip); // read by the expert pool
+    }
     if layer >= trunk_layers {
-        return Some(GgufMap::Skip); // the NextN/MTP draft block
+        let i = layer - trunk_layers;
+        let mapped = match field {
+            "nextn.eh_proj.weight" => "eh_proj.weight".to_string(),
+            "nextn.enorm.weight" => "enorm.weight".to_string(),
+            "nextn.hnorm.weight" => "hnorm.weight".to_string(),
+            "nextn.shared_head_norm.weight" => "head_norm.weight".to_string(),
+            f => format!("layer.{}", qwen35_field(f)?),
+        };
+        return Some(GgufMap::Rename(format!("model.mtp.{i}.{mapped}")));
     }
     if field == "ssm_conv1d.weight" {
         // ggml stores the depthwise kernel squeezed [k, channels]; the
@@ -1964,6 +622,12 @@ pub(crate) fn qwen35_field(field: &str) -> Option<&'static str> {
         "ffn_gate.weight" => "mlp.gate_proj.weight",
         "ffn_up.weight" => "mlp.up_proj.weight",
         "ffn_down.weight" => "mlp.down_proj.weight",
+        // Routed FFN: the shared expert, its gate and the router.
+        "ffn_gate_shexp.weight" => "mlp.gate_proj.weight",
+        "ffn_up_shexp.weight" => "mlp.up_proj.weight",
+        "ffn_down_shexp.weight" => "mlp.down_proj.weight",
+        "ffn_gate_inp.weight" => "router.weight",
+        "ffn_gate_inp_shexp.weight" => "shared_gate",
         _ => return None,
     })
 }
@@ -2007,13 +671,20 @@ pub fn load_from_gguf_quantized(
     let config = Qwen35Config::from_gguf(&f).map_err(parse)?;
     let untied = f.tensor("output.weight").is_some();
     let trunk = config.num_layers;
-    let mut model = build(&config, device, untied);
+    let routed = routed_header(&f);
+    // NextN blocks load for dense and routed files alike: either drafts
+    // through the shared MTP graph.
+    let mtp = mtp_layers(&f);
+    let mut model = build_routed(&config, device, untied, routed.map(|r| r.0), mtp);
 
     // The pack-less path: every tensor is read and quantized straight out of
     // the GGUF, which on a spinning array is the slowest load there is. Bytes
     // come from the tensors' own on-disk sizes, so the rate reported is the
     // disk's, not the f32 expansion's.
-    let expected = expected_tensor_count(&config, untied);
+    // A dense NextN block: its own tensors, whatever the converter kept
+    // (each must still map, or the load fails on the name).
+    let dense_mtp = f.tensors.iter().filter(|t| t.name.strip_prefix("blk.").and_then(|r| r.split_once('.')).and_then(|(l, _)| l.parse::<usize>().ok()).is_some_and(|l| l >= trunk)).count();
+    let expected = expected_tensor_count(&config, untied) + routed.map_or(dense_mtp, |_| 2 * trunk + 17 * mtp);
     crate::progress::begin(
         crate::progress::Phase::Loading,
         expected as u64,
@@ -2022,7 +693,7 @@ pub fn load_from_gguf_quantized(
     let mut assigned = 0usize;
     let mut bytes_read = 0u64;
     for info in &f.tensors {
-        let mapped = gguf_tensor_map(info, trunk)
+        let mapped = gguf_tensor_map_routed(info, trunk, routed.is_some())
             .ok_or_else(|| parse(format!("unmapped tensor name '{}'", info.name)))?;
         let (name, shape) = match mapped {
             GgufMap::Skip => continue,
@@ -2053,13 +724,30 @@ pub fn load_from_gguf_quantized(
             "GGUF supplied {assigned} trunk tensors, the architecture needs {expected}"
         )));
     }
+    // The file's own k-quant blocks run natively (the `weights-precision`
+    // knob may still pick f32 or Q8 per machine).
+    let model = if policy == QuantPolicy::Off {
+        let routed_map = routed.is_some();
+        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)?
+    } else {
+        model
+    };
+    let experts = match routed {
+        None => None,
+        Some((n_experts, top_k)) => {
+            let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
+            let rows = routed_experts(&f, trunk + mtp, n_experts, device).map_err(parse)?;
+            let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
+            Some(Qwen35Experts { n_experts, top_k, pool })
+        }
+    };
     Ok(LoadedQwen35 {
         model,
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
-        ffn_plan: None,
+        experts,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -2067,6 +755,89 @@ pub fn load_from_gguf_quantized(
 fn dims_usize<'a>(dims: impl Iterator<Item = &'a u64>) -> Result<Vec<usize>, String> {
     dims.map(|&d| usize::try_from(d).map_err(|_| format!("dimension {d} does not fit usize")))
         .collect()
+}
+
+/// A routed (`qwen35moe`) header's `(expert_count, expert_used_count)`.
+fn routed_header(f: &GgufFile) -> Option<(usize, usize)> {
+    let arch = f.architecture()?;
+    let n = |k: &str| f.get(&format!("{arch}.{k}")).and_then(GgufValue::as_u64).and_then(|v| usize::try_from(v).ok());
+    Some((n("expert_count")?, n("expert_used_count")?)).filter(|&(e, k)| e > 0 && k > 0)
+}
+
+/// The header's `NextN` block count.
+fn mtp_layers(f: &GgufFile) -> usize {
+    f.architecture()
+        .and_then(|a| f.get(&format!("{a}.nextn_predict_layers")))
+        .and_then(GgufValue::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+/// Every routed expert of blocks `0..layers` as pool units
+/// (`[layer][expert]`), each projection the file's own blocks: a native
+/// k-quant site ([`crate::nn::kquant`], tuned under the file's weights id
+/// by the `weights-precision` knob) where the host runs them, else
+/// dequantized f32 ([`crate::import::with_float_load`], other devices).
+fn routed_experts(
+    f: &GgufFile,
+    layers: usize,
+    n_experts: usize,
+    device: &Device,
+) -> Result<Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>>, String> {
+    use crate::nn::kquant::{self, KQuantWeight, Kind};
+    use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
+    let group = crate::auto::file_id(&f.path);
+    let native = kquant::supported(device) && !crate::import::float_load();
+    let mut rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = Vec::with_capacity(layers);
+    for layer in 0..layers {
+        // Per projection: one param per expert.
+        let mut banks: Vec<Vec<(Param<Tensor<2>>, u64)>> = Vec::with_capacity(3);
+        for part in ["gate", "up", "down"] {
+            let name = format!("blk.{layer}.ffn_{part}_exps.weight");
+            let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
+            let &[inp, out, e] = info.dims.as_slice() else {
+                return Err(format!("{name}: dims {:?}, want 3", info.dims));
+            };
+            let (inp, out, e) = (usize::try_from(inp).map_err(|e| e.to_string())?, usize::try_from(out).map_err(|e| e.to_string())?, usize::try_from(e).map_err(|e| e.to_string())?);
+            if e != n_experts {
+                return Err(format!("{name}: {e} experts, the header says {n_experts}"));
+            }
+            let kind = Kind::of(info.dtype).filter(|_| native);
+            let mut ws = Vec::with_capacity(e);
+            if let Some(kind) = kind {
+                let raw = f.read_tensor_raw(&name).map_err(|e| e.to_string())?;
+                let per = raw.len() / e;
+                for x in 0..e {
+                    let w = KQuantWeight::new(kind, out, inp, raw[x * per..(x + 1) * per].to_vec())
+                        .ok_or_else(|| format!("{name}: expert {x} is not whole {kind:?} blocks"))?;
+                    ws.push((kquant::param(w, device, &group), per as u64));
+                }
+            } else {
+                let values = f.read_tensor_f32(&name).map_err(|e| e.to_string())?;
+                let per = out * inp;
+                for x in 0..e {
+                    let w = device_tensor::<2>(values[x * per..(x + 1) * per].to_vec(), [out, inp], device).transpose();
+                    ws.push((Param::from_tensor(w), (per * 4) as u64));
+                }
+            }
+            banks.push(ws);
+        }
+        let mut down = banks.pop().expect("down").into_iter();
+        let mut up = banks.pop().expect("up").into_iter();
+        let gate = banks.pop().expect("gate");
+        let row = gate
+            .into_iter()
+            .map(|(g, gb)| {
+                let (u, ub) = up.next().expect("one up per expert");
+                let (d, db) = down.next().expect("one down per expert");
+                let precision = kquant::precision_of(&g);
+                let tier = crate::tier::Tier { device: 0, precision };
+                std::sync::Arc::new(DeviceExpert::new(ExpertWeights { gate: g, up: u, down: d }, device.clone(), tier, gb + ub + db)) as std::sync::Arc<dyn ExpertExec>
+            })
+            .collect();
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// How many trunk tensors a checkpoint must supply (the completeness gate's
@@ -2079,37 +850,6 @@ fn expected_tensor_count(cfg: &Qwen35Config, untied: bool) -> usize {
         .map(|i| if cfg.is_attention(i) { 11 } else { 14 })
         .sum();
     per_layer + 2 + usize::from(untied)
-}
-
-/// Build a device tensor from row-major f32 `values` of `shape`, cast to the
-/// backend float dtype.
-pub(crate) fn device_tensor<const D: usize>(
-    values: Vec<f32>,
-    shape: [usize; D],
-    device: &Device,
-) -> Tensor<D> {
-    let dtype = crate::backend::float_dtype(device);
-    Tensor::from_data(TensorData::new(values, shape), (device, dtype))
-}
-
-/// A 2-D **linear weight**: GGUF row-major is `[out, in]`, burn's `Linear`
-/// wants `[in, out]` — transpose on device, then quantize when the policy
-/// takes it.
-pub(crate) fn linear_weight(
-    values: Vec<f32>,
-    shape: &[usize],
-    policy: QuantPolicy,
-    device: &Device,
-) -> Result<Tensor<2>, String> {
-    let &[out, inp] = shape else {
-        return Err(format!("linear weight must be 2-D, got {shape:?}"));
-    };
-    let w = device_tensor::<2>(values, [out, inp], device).swap_dims(0, 1);
-    Ok(if policy.eligible(&[inp, out]) {
-        crate::quant::quantize_weight(policy, w)
-    } else {
-        w
-    })
 }
 
 /// Where a parameter's data comes from: raw f32 (the GGUF streaming path —
@@ -2171,7 +911,7 @@ impl RawParam<'_> {
 
 /// Route one field of an attention block.
 fn assign_attn_field(
-    attn: &mut GatedAttention,
+    attn: &mut GqaAttention,
     field: &str,
     raw: RawParam<'_>,
 ) -> Result<(), String> {
@@ -2180,8 +920,12 @@ fn assign_attn_field(
         "k_proj.weight" => attn.k_proj.weight = Param::from_tensor(raw.linear()?),
         "v_proj.weight" => attn.v_proj.weight = Param::from_tensor(raw.linear()?),
         "o_proj.weight" => attn.o_proj.weight = Param::from_tensor(raw.linear()?),
-        "q_norm.weight" => attn.q_norm.gamma = Param::from_tensor(raw.vector()?),
-        "k_norm.weight" => attn.k_norm.gamma = Param::from_tensor(raw.vector()?),
+        "q_norm.weight" => {
+            attn.q_norm.as_mut().expect("qk-normed").gamma = Param::from_tensor(raw.vector()?);
+        }
+        "k_norm.weight" => {
+            attn.k_norm.as_mut().expect("qk-normed").gamma = Param::from_tensor(raw.vector()?);
+        }
         other => return Err(format!("unknown attention field '{other}'")),
     }
     Ok(())
@@ -2231,6 +975,18 @@ fn assign_layer_field(
         "mlp.gate_proj.weight" => layer.mlp.gate_proj.weight = Param::from_tensor(raw.linear()?),
         "mlp.up_proj.weight" => layer.mlp.up_proj.weight = Param::from_tensor(raw.linear()?),
         "mlp.down_proj.weight" => layer.mlp.down_proj.weight = Param::from_tensor(raw.linear()?),
+        "router.weight" => {
+            // The router stays f32 (never activation-quantized).
+            let &[out, inp] = raw.shape else {
+                return Err(format!("router must be 2-D, got {:?}", raw.shape));
+            };
+            let w = device_tensor::<2>(raw.values, [out, inp], raw.device).transpose();
+            layer.router.as_mut().ok_or_else(|| format!("'{name}' on a dense layer"))?.weight = Param::from_tensor(w);
+        }
+        "shared_gate" => {
+            let v = raw.vector()?;
+            *layer.shared_gate.as_mut().ok_or_else(|| format!("'{name}' on a dense layer"))? = Param::from_tensor(v);
+        }
         _ => {
             if let Some(attn_field) = field.strip_prefix("self_attn.") {
                 let attn = layer.self_attn.as_mut().ok_or_else(|| {
@@ -2300,6 +1056,22 @@ fn assign_param(
         _ => {}
     }
 
+    if let Some(rest) = name.strip_prefix("model.mtp.") {
+        let (i, field) = rest.split_once('.').ok_or_else(|| format!("bad MTP path '{name}'"))?;
+        let i: usize = i.parse().map_err(|_| format!("bad MTP index in '{name}'"))?;
+        let mtp = model.mtp.get_mut(i).ok_or_else(|| format!("MTP block {i} out of range"))?;
+        match field {
+            "eh_proj.weight" => mtp.eh_proj.weight = Param::from_tensor(raw.linear()?),
+            "enorm.weight" => mtp.enorm.gamma = Param::from_tensor(raw.vector()?),
+            "hnorm.weight" => mtp.hnorm.gamma = Param::from_tensor(raw.vector()?),
+            "head_norm.weight" => mtp.head_norm.gamma = Param::from_tensor(raw.vector()?),
+            f => {
+                let f = f.strip_prefix("layer.").ok_or_else(|| format!("unknown MTP field '{f}'"))?;
+                return assign_layer_field(&mut mtp.layer, name, f, raw);
+            }
+        }
+        return Ok(());
+    }
     let rest = name
         .strip_prefix("model.layers.")
         .ok_or_else(|| format!("unknown parameter path '{name}'"))?;
@@ -2358,52 +1130,24 @@ pub fn pack_actions(
 /// this is not a qwen35 fact. Kept as a path so existing callers do not move.
 pub use crate::partition::ffn_names;
 
-/// Verify-mode radial lookahead on? (`MUMMU_LOOKAHEAD=verify`). One env
+#[cfg(test)]
+/// Verify-mode radial lookahead on? (`MUMMU_TRACE=lookahead`). One env
 /// read per process; anything but `verify` is off — there is no commit mode
 /// until verify-mode acceptance earns it.
 fn lookahead_verify() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_LOOKAHEAD").is_ok_and(|v| v.eq_ignore_ascii_case("verify"))
-    })
+    crate::trace::on("lookahead")
 }
 
-/// Debug: print a tensor's row-0 head under `MUMMU_LAYER_TRACE`.
-pub(crate) fn trace_tensor<const D: usize>(name: &str, t: &Tensor<D>) {
-    if !layer_trace() {
-        return;
-    }
-    let dims = t.dims();
-    let v = t
-        .clone()
-        .into_data()
-        .convert::<f32>()
-        .try_to_vec::<f32>()
-        .unwrap_or_default();
-    let sum: f64 = v.iter().map(|&a| f64::from(a)).sum();
-    let last = dims[D - 1];
-    eprintln!(
-        "[layer-trace] {name}: dims={dims:?} sum={sum:.6} row0={:?} row0_tail={:?}",
-        &v[..v.len().min(4)],
-        &v[last.saturating_sub(3).min(v.len())..last.min(v.len())]
-    );
-}
-
-/// Per-layer residual dump (`MUMMU_LAYER_TRACE=1`) — debug only.
-fn layer_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_LAYER_TRACE").is_ok())
-}
-
-/// Allocator trace on? (`MUMMU_POOL_TRACE=1`): every prefill span samples the
+#[cfg(test)]
+/// Allocator trace on? (`MUMMU_TRACE=pool`): every prefill span samples the
 /// accelerator's pool after each of its layers there and reports the peaks
 /// — what a request's working set really is, against what the pool keeps.
 /// Each sample waits for the device, so this slows prefill; diagnosis only.
 fn pool_trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_POOL_TRACE").is_ok())
+    crate::trace::on("pool")
 }
 
+#[cfg(test)]
 /// One forward span's pool readings on its accelerator (see [`pool_trace`]).
 #[derive(Default)]
 struct PoolTrace {
@@ -2412,6 +1156,7 @@ struct PoolTrace {
     peak: (u64, u64),
 }
 
+#[cfg(test)]
 impl PoolTrace {
     /// Sample `device` if it is an accelerator: `(reserved, in_use)`.
     fn sample(&mut self, device: &Device) {
@@ -2445,12 +1190,13 @@ impl PoolTrace {
     }
 }
 
-/// Residual-geometry probe on? (`MUMMU_RESIDUAL_PROBE=1`).
+#[cfg(test)]
+/// Residual-geometry probe on? (`MUMMU_TRACE=residual`).
 fn residual_probe() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MUMMU_RESIDUAL_PROBE").is_ok())
+    crate::trace::on("residual")
 }
 
+#[cfg(test)]
 /// A scratch copy of one layer's decode state for speculation: tensor
 /// clones are refcounted handles, and burn ops never mutate buffers in
 /// place, so the speculative forward can freely reassign the scratch
@@ -2688,8 +1434,8 @@ pub fn load_from_pack_layered(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
-        ffn_plan: None,
+        experts: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -2865,23 +1611,7 @@ impl LoadedQwen35 {
             "a Hadamard-folded checkpoint cannot run with remote FFN clusters"
         );
         self.ffn_pool = Some(pool);
-        self
-    }
-
-    /// Opt-in cluster skipping at energy threshold `tau` (see `ffn_skip_tau`).
-    #[must_use]
-    pub const fn with_ffn_skip(mut self, tau: f32) -> Self {
-        self.ffn_skip_tau = tau.max(0.0);
-        self
-    }
-
-    /// Run the FFN clusters as a **working set** under `plan`: each layer
-    /// stages what the next needs while it computes, and evicts behind
-    /// itself (P9 stage 4). Without a plan every cluster stays permanently
-    /// resident, which is the tier design.
-    #[must_use]
-    pub fn with_ffn_plan(mut self, plan: std::sync::Arc<crate::workingset::Plan>) -> Self {
-        self.ffn_plan = Some(plan);
+        self.graph = std::sync::OnceLock::new();
         self
     }
 }
@@ -3039,8 +1769,8 @@ fn load_from_pack_inner(
         config,
         tokenizer_config: None,
         ffn_pool: None,
-        ffn_skip_tau: 0.0,
-        ffn_plan: None,
+        experts: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -3070,26 +1800,68 @@ impl CausalLm for LoadedQwen35 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        self.forward_impl(new_ids, past, cache, device, true)
-            .expect("forward_impl returns logits when need_logits is true")
+        crate::onboard::run::forward_mapped(self.onboarded(), new_ids, past, cache, device, hybrid_into, hybrid_back)
     }
 
-    fn forward_advance(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Self::Cache,
-        device: &Device,
-    ) {
-        let _ = self.forward_impl(new_ids, past, cache, device, false);
+    /// Non-final prefill chunks skip the final norm and head.
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_mapped(self.onboarded(), new_ids, past, cache, device, hybrid_into, hybrid_back);
+    }
+}
+
+fn hybrid_into(c: Qwen35Kv) -> crate::onboard::NodeState {
+    match c {
+        Qwen35Kv::Attn(kv) => crate::onboard::NodeState::Kv(kv),
+        Qwen35Kv::Delta(d) => crate::onboard::NodeState::Delta(d),
+    }
+}
+
+fn hybrid_back(n: crate::onboard::NodeState) -> Qwen35Kv {
+    match n {
+        crate::onboard::NodeState::Kv(kv) => Qwen35Kv::Attn(kv),
+        crate::onboard::NodeState::Delta(d) => Qwen35Kv::Delta(d),
+        crate::onboard::NodeState::Conv(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) | crate::onboard::NodeState::Index(_) => unreachable!("qwen35 has no conv layers"),
     }
 }
 
 impl LoadedQwen35 {
+    /// The model as an onboarded graph — the path every forward runs
+    /// (folded bases, remote FFN pools and split placement included).
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self))
+    }
+
     /// The shared body of `forward` / `forward_advance`: runs the trunk,
     /// and computes the final norm + `lm_head` only when `need_logits` —
     /// a non-final prefill chunk advances every cache without paying the
     /// head projection (~68 ms/call on the 27B's host head).
+    /// The forward over rows already in hidden space (image patches
+    /// spliced into a prompt), on the onboarded graph.
+    ///
+    /// # Panics
+    ///
+    /// On an empty span or a `cache` whose length is not the layer count.
+    pub fn forward_embeds(
+        &self,
+        x: Tensor<3>,
+        past: usize,
+        cache: &mut [Qwen35Kv],
+        device: &Device,
+        need_logits: bool,
+    ) -> Option<Tensor<2>> {
+        crate::onboard::run::forward_embeds_mapped(
+            self.onboarded(),
+            x,
+            past,
+            cache,
+            device,
+            need_logits,
+            hybrid_into,
+            hybrid_back,
+            || Qwen35Kv::Attn(None),
+        )
+    }
+
     /// Look `new_ids` up in the embedding table: `[1, t, hidden]` on
     /// `device`.
     ///
@@ -3134,6 +1906,8 @@ impl LoadedQwen35 {
         e.to_device(device)
     }
 
+    /// The hand-written forward the graph replaced — the parity reference.
+    #[cfg(test)]
     fn forward_impl(
         &self,
         new_ids: &[u32],
@@ -3143,7 +1917,7 @@ impl LoadedQwen35 {
         need_logits: bool,
     ) -> Option<Tensor<2>> {
         let x = self.embed(new_ids, device);
-        self.forward_embeds(x, past, cache, device, need_logits)
+        self.forward_embeds_reference(x, past, cache, device, need_logits)
     }
 
     /// The trunk, over embeddings that are already in hidden space.
@@ -3157,7 +1931,8 @@ impl LoadedQwen35 {
     /// On an empty span (`x` with no positions), a `cache` whose length is
     /// not the layer count, or — an internal invariant — a cache entry whose
     /// kind does not match its layer's block.
-    pub fn forward_embeds(
+    #[cfg(test)]
+    fn forward_embeds_reference(
         &self,
         x: Tensor<3>,
         past: usize,
@@ -3241,8 +2016,8 @@ impl LoadedQwen35 {
                 tally.score(spec_h2, &h2);
             }
             let pending = self.enqueue_remote_ffn(li, &h2, device);
-            let (gate, mut ffn) = mlp_forward(layer, &h2, lh.as_ref());
-            // RADIAL LOOKAHEAD (MUMMU_LOOKAHEAD=verify): the dGPU is still
+            let (gate, mut ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
+            // RADIAL LOOKAHEAD (MUMMU_TRACE=lookahead): the dGPU is still
             // draining this layer's remote FFN on its worker; the main
             // thread's wait is the window (see `lookahead_trunk`).
             if lookahead_verify() && pending.is_some() && li + 1 < n_layers && ffn.dims()[1] == 1 {
@@ -3286,9 +2061,10 @@ impl LoadedQwen35 {
         Some(self.head_logits(x, t))
     }
 
+    #[cfg(test)]
     /// Layer `li`'s token mixer over the residual `x`: the input norm, then
     /// gated attention or Gated `DeltaNet` (advancing `kv`), with the block
-    /// output traced under `MUMMU_LAYER_TRACE`.
+    /// output traced under `MUMMU_TRACE=layer`.
     fn attn_step(
         &self,
         li: usize,
@@ -3306,11 +2082,11 @@ impl LoadedQwen35 {
         let h = match (&layer.self_attn, &layer.linear_attn, kv) {
             (Some(attn), None, Qwen35Kv::Attn(kv_state)) => {
                 let _s = crate::prof::scope("attn.full");
-                attn.forward(h, cfg, pos, kv_state, lh)
+                attn.forward_folded(h, cfg.head_shape(), pos, kv_state, lh)
             }
             (None, Some(delta), Qwen35Kv::Delta(state)) => {
                 let _s = crate::prof::scope("attn.delta");
-                delta.forward(h, cfg, state, lh)
+                delta.forward(h, &cfg.gdn(), state, lh)
             }
             _ => unreachable!("qwen35 forward: layer/cache kind mismatch"),
         };
@@ -3320,6 +2096,7 @@ impl LoadedQwen35 {
         h
     }
 
+    #[cfg(test)]
     /// ENQUEUE-FIRST: hand the remote FFN to the accelerators before the
     /// local slab runs, so they work while the host does. The profile that
     /// motivated this: the local mlp (0.67 s/token) ran serially in FRONT of
@@ -3336,23 +2113,23 @@ impl LoadedQwen35 {
         let pool = self
             .ffn_pool
             .as_ref()
-            .filter(|_| self.ffn_skip_tau <= 0.0)?;
-        if let Some(plan) = &self.ffn_plan
-            && let Some(sched) = plan.layers.get(li)
-        {
-            let _s = crate::prof::scope("glue.sched");
-            pool.apply_schedule(li, sched, device);
-        }
+            .filter(|p| !p.routed())?;
         let [b, tt, hd] = h2.dims();
         let _s = crate::prof::scope("ffn.enqueue");
         if crate::nn::trace_layer() == Some(li) && tt == 1 {
             eprintln!("[tl] enqueue {}", crate::nn::trace_us());
         }
-        let pending = pool.run_dense_pending(li, &h2.clone().reshape([b * tt, hd]))?;
+        let xt = h2.clone().reshape([b * tt, hd]);
+        let pending = pool.run_dense_pending(li, &xt);
+        // Lookahead (auto knob): the next layer's clusters ranked by their
+        // gate energy on this hidden state, staged while this layer drains.
+        pool.lookahead_dense(li, &xt, device);
+        let pending = pending?;
         Some(move || pending.resolve())
     }
 
-    /// RADIAL LOOKAHEAD (`MUMMU_LOOKAHEAD=verify`): while the dGPU drains
+    #[cfg(test)]
+    /// RADIAL LOOKAHEAD (`MUMMU_TRACE=lookahead`): while the dGPU drains
     /// layer `li`'s remote FFN, run layer `li+1`'s trunk on the known prefix
     /// `a = x + local_ffn` now, on SCRATCH state (tensor clones are
     /// refcounts; burn ops never mutate in place, and the real cache entry
@@ -3380,10 +2157,10 @@ impl LoadedQwen35 {
         });
         let sh = match (&nxt.self_attn, &nxt.linear_attn, &mut scratch) {
             (Some(attn), None, Qwen35Kv::Attn(kv_state)) => {
-                attn.forward(sh, cfg, pos, kv_state, lh_next.as_ref())
+                attn.forward_folded(sh, cfg.head_shape(), pos, kv_state, lh_next.as_ref())
             }
             (None, Some(delta), Qwen35Kv::Delta(state)) => {
-                delta.forward(sh, cfg, state, lh_next.as_ref())
+                delta.forward(sh, &cfg.gdn(), state, lh_next.as_ref())
             }
             _ => unreachable!("qwen35 lookahead: layer/cache kind mismatch"),
         };
@@ -3391,6 +2168,7 @@ impl LoadedQwen35 {
         nxt.post_attn_norm.forward(spec_x)
     }
 
+    #[cfg(test)]
     /// The working-set / skip path for the remote FFN clusters: issue THIS
     /// layer's staging decisions before its FFN runs (so the transfers for
     /// the next layer overlap this layer's compute instead of stalling in
@@ -3407,14 +2185,11 @@ impl LoadedQwen35 {
         ffn: Tensor<3>,
         device: &Device,
     ) -> Tensor<3> {
-        if let Some(plan) = &self.ffn_plan
-            && let Some(sched) = plan.layers.get(li)
-        {
-            let _s = crate::prof::scope("glue.sched");
-            pool.apply_schedule(li, sched, device);
-        }
         let [b, tt, hd] = ffn.dims();
-        let local_energy: Vec<f32> = if self.ffn_skip_tau > 0.0 {
+        // The shared router (`ExpertPool::set_keep_fraction`, tuned by
+        // `crate::auto`) or a measured tau: either needs the local energy.
+        let routed = pool.routed();
+        let local_energy: Vec<f32> = if routed {
             gate.powf_scalar(2.0)
                 .sum_dim(2)
                 .into_data()
@@ -3424,11 +2199,12 @@ impl LoadedQwen35 {
         } else {
             Vec::new()
         };
-        let skip =
-            (self.ffn_skip_tau > 0.0).then_some((self.ffn_skip_tau, local_energy.as_slice()));
+        let skip = routed.then_some((0.0, local_energy.as_slice()));
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
-            pool.run_dense(li, h2.reshape([b * tt, hd]), skip)
+            let xt = h2.reshape([b * tt, hd]);
+            pool.lookahead_dense(li, &xt, device);
+            pool.run_dense(li, xt, skip)
         };
         if let Some(remote) = remote {
             let _s = crate::prof::scope("glue.merge");
@@ -3438,10 +2214,11 @@ impl LoadedQwen35 {
         }
     }
 
+    #[cfg(test)]
     /// The final norm and head over the last of `t` positions of `x` (the
     /// norm and head may live elsewhere than the last layer): logits
     /// `[1, vocab]`.
-    fn head_logits(&self, x: Tensor<3>, t: usize) -> Tensor<2> {
+    fn head_logits(&self, x: Tensor<3>, _t: usize) -> Tensor<2> {
         let cfg = &self.config;
         let head_device = self.model.norm.gamma.val().device();
         let x = if x.device() == head_device {
@@ -3455,7 +2232,7 @@ impl LoadedQwen35 {
         };
 
         // Last position only → logits [1, vocab].
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         // A folded head (or a tied head over the rotated table) reads the
         // transformed hidden state.
         let last = match &self.config.hadamard {
@@ -3489,527 +2266,50 @@ impl LoadedQwen35 {
     }
 }
 
-/// One `DeltaNet` layer's decode state at a fixed shape, for the static step:
-/// the conv window `[slots, conv_dim, conv_kernel - 1]` and the recurrent
-/// memory `[slots, n_v_heads, d_state, d_state]`.
-pub struct DeltaStatic {
-    conv: Tensor<3>,
-    state: Tensor<4>,
-}
-
-/// A host-resident `DeltaNet` layer's decode state for the static step.
-///
-/// The fused host step's flat twins (see [`DeltaState`]), slot after slot:
-/// `slots` conv rings of [`crate::flex::gdn::GdnMiddle::ring_len`] and as
-/// many memories of `state_len`. A split model's host layers decode through
-/// [`GatedDeltaNet::forward_static_host`], so a batch of one runs exactly
-/// the ordinary path's fused step.
-pub struct DeltaHost {
-    conv: Vec<f32>,
-    state: Vec<f32>,
-    middle: std::sync::Arc<crate::flex::gdn::GdnMiddle>,
-}
-
-impl DeltaHost {
-    fn new(middle: std::sync::Arc<crate::flex::gdn::GdnMiddle>, slots: usize) -> Self {
-        Self {
-            conv: vec![0.0; slots * middle.ring_len()],
-            state: vec![0.0; slots * middle.state_len()],
-            middle,
-        }
-    }
-
-    /// Keep the first `slots.min(old)` slots; new ones start zeroed.
-    fn resize(&mut self, slots: usize) {
-        self.conv.resize(slots * self.middle.ring_len(), 0.0);
-        self.state.resize(slots * self.middle.state_len(), 0.0);
-    }
-
-    fn move_slot(&mut self, from: usize, to: usize) {
-        for (buf, len) in [
-            (&mut self.conv, self.middle.ring_len()),
-            (&mut self.state, self.middle.state_len()),
-        ] {
-            buf.copy_within(from * len..(from + 1) * len, to * len);
-        }
-    }
-
-    /// Write one slot's ring and memory.
-    fn seed(&mut self, slot: usize, conv: &[f32], memory: &[f32]) {
-        let (ring, len) = (self.middle.ring_len(), self.middle.state_len());
-        self.conv[slot * ring..(slot + 1) * ring].copy_from_slice(conv);
-        self.state[slot * len..(slot + 1) * len].copy_from_slice(memory);
-    }
-}
-
-/// Where a layer's static state lives in [`Qwen35Static`].
-#[derive(Debug, Clone, Copy)]
-enum StaticSlot {
-    /// Attention: layer `at` of KV store `store`.
-    Kv { store: usize, at: usize },
-    /// A `DeltaNet` layer's tensors.
-    Delta(usize),
-    /// A host `DeltaNet` layer's fused twins.
-    Host(usize),
-}
-
-/// What [`LoadedQwen35`]'s static step runs over (see [`crate::capture`]).
-///
-/// The attention layers' preallocated KV — one store per device that holds
-/// attention layers — and every `DeltaNet` layer's state, on the device its
-/// layer is on.
-pub struct Qwen35Static {
-    kv: Vec<(Device, crate::nn::static_kv::StaticKv)>,
-    delta: Vec<DeltaStatic>,
-    host: Vec<DeltaHost>,
-    index: Vec<StaticSlot>,
-    /// Slots and positions (see [`crate::capture::StaticState::shape`]).
-    shape: (usize, usize),
-}
-
-impl crate::capture::StaticState for Qwen35Static {
-    /// Copies of every `DeltaNet` state: the recurrence advances whenever
-    /// the step runs, unlike the KV writes.
-    type Mark = (Vec<(Tensor<3>, Tensor<4>)>, Vec<(Vec<f32>, Vec<f32>)>);
-
-    fn mark(&self) -> Self::Mark {
-        (
-            self.delta
-                .iter()
-                .map(|d| {
-                    (
-                        crate::nn::static_kv::copy_of(&d.conv),
-                        crate::nn::static_kv::copy_of(&d.state),
-                    )
-                })
-                .collect(),
-            self.host
-                .iter()
-                .map(|h| (h.conv.clone(), h.state.clone()))
-                .collect(),
-        )
-    }
-
-    fn rewind(&mut self, (delta, host): Self::Mark) {
-        for (d, (conv, state)) in self.delta.iter_mut().zip(delta) {
-            crate::nn::static_kv::overwrite(&mut d.conv, conv);
-            crate::nn::static_kv::overwrite(&mut d.state, state);
-        }
-        for (h, (conv, state)) in self.host.iter_mut().zip(host) {
-            h.conv.copy_from_slice(&conv);
-            h.state.copy_from_slice(&state);
-        }
-    }
-
-    fn shape(&self) -> (usize, usize) {
-        self.shape
-    }
-
-    /// Only attention grows with the context; a `DeltaNet` state is the
-    /// same size at any length, and only changes its slot count.
-    fn resize(&mut self, slots: usize, max_ctx: usize) {
-        let old = self.shape.0;
-        for (_, kv) in &mut self.kv {
-            kv.resize(slots, max_ctx);
-        }
-        self.shape = (slots, max_ctx.max(self.shape.1));
-        if slots == old {
-            return;
-        }
-        let kept = slots.min(old);
-        for d in &mut self.delta {
-            let [_, channels, taps] = d.conv.dims();
-            let fresh =
-                Tensor::<3>::zeros([slots, channels, taps], (&d.conv.device(), d.conv.dtype()));
-            d.conv = fresh.slice_assign(
-                [0..kept, 0..channels, 0..taps],
-                d.conv.clone().narrow(0, 0, kept),
-            );
-            let [_, heads, keys, values] = d.state.dims();
-            let fresh = Tensor::<4>::zeros(
-                [slots, heads, keys, values],
-                (&d.state.device(), d.state.dtype()),
-            );
-            d.state = fresh.slice_assign(
-                [0..kept, 0..heads, 0..keys, 0..values],
-                d.state.clone().narrow(0, 0, kept),
-            );
-        }
-        for h in &mut self.host {
-            h.resize(slots);
-        }
-    }
-
-    fn move_slot(&mut self, from: usize, to: usize) {
-        for (_, kv) in &mut self.kv {
-            kv.move_slot(from, to);
-        }
-        for d in &mut self.delta {
-            crate::nn::static_kv::move_row(&mut d.conv, from, to);
-            crate::nn::static_kv::move_row(&mut d.state, from, to);
-        }
-        for h in &mut self.host {
-            h.move_slot(from, to);
-        }
-    }
-}
-
-impl LoadedQwen35 {
-    /// Every device the model's weights are on — table, layers, final norm
-    /// and head — passes `ok`.
-    fn placed_on(&self, ok: impl Fn(&Device) -> bool) -> bool {
-        ok(&self.model.embed_tokens.weight.val().device())
-            && ok(&self.model.norm.gamma.val().device())
-            && self
-                .model
-                .layers
-                .iter()
-                .all(|l| ok(&l.input_norm.gamma.val().device()))
-            && self
-                .model
-                .lm_head
-                .as_ref()
-                .is_none_or(|h| ok(&h.weight.val().device()))
-    }
-
-    /// The device layer `l` runs on.
-    fn device_of_layer(&self, l: usize) -> Device {
-        self.model.layers[l].input_norm.gamma.val().device()
-    }
-}
-
-/// Whether a `DeltaNet` layer on `device` keeps the fused host step's twins
-/// as its static state ([`DeltaHost`]) rather than tensors.
-fn host_fused(device: &Device) -> bool {
-    crate::backend::is_flex(device) && crate::flex::gdn::enabled()
-}
-
-/// `t` on `device`, moved only when it is elsewhere.
-fn on_device<const D: usize, K: burn::tensor::kind::Basic>(
-    t: &Tensor<D, K>,
-    device: &Device,
-) -> Tensor<D, K> {
-    if t.device() == *device {
-        t.clone()
-    } else {
-        t.clone().to_device(device)
-    }
-}
-
+/// The static step is the onboarded graph's ([`crate::onboard::static_step`]):
+/// folds, split devices, the fused host `DeltaNet` step and the bounded head
+/// are graph nodes' static forms. This adapter maps the per-layer cache onto
+/// the graph's state. Like the dynamic path it is the plain forward (no
+/// `static_on` tuning gate), so a supported model always may take it.
 impl crate::capture::StaticDecode for LoadedQwen35 {
-    type State = Qwen35Static;
+    type State = crate::onboard::static_step::GraphStatic;
 
-    /// When every weight is on `device` or on the host, and the model runs
-    /// the plain forward: a remote FFN pool and the reference-arithmetic
-    /// diagnostic stay on the dynamic path. A split model's step moves the
-    /// activations where its layers change device, as the dynamic forward
-    /// does, and its host `DeltaNet` layers run the fused host step.
     fn static_supported(&self, device: &Device) -> bool {
-        self.placed_on(|d| d == device || crate::backend::is_flex(d))
-            && self.ffn_pool.is_none()
-            && !crate::nn::refarith::enabled()
+        self.onboarded().static_form_ok(device)
     }
 
-    /// Only a model wholly on `device` whose step touches nothing but
-    /// tensors there: no layer on the host, and no fused host step (its
-    /// state is host memory a graph cannot record).
     fn static_capturable(&self, device: &Device) -> bool {
-        self.placed_on(|d| d == device)
-            && self.ffn_pool.is_none()
-            && !crate::nn::refarith::enabled()
-            && !host_fused(device)
+        self.onboarded().static_capturable(device)
     }
 
-    /// A separate head on the host takes the bounded head for one sequence
-    /// (see `forward_static`), as `head_logits` does.
     fn static_bounded_head(&self) -> bool {
-        crate::flex::head::enabled()
-            && self
-                .model
-                .lm_head
-                .as_ref()
-                .is_some_and(|h| crate::backend::is_flex(&h.weight.val().device()))
+        self.onboarded().static_bounded_head()
     }
 
-    /// The state's bytes on `device` only: what a caller planning that
-    /// device's memory charges. A split model's state is on both of its
-    /// devices; asked for each, the two add up to the whole.
     fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        let cfg = &self.config;
-        let here: Vec<usize> = (0..cfg.num_layers)
-            .filter(|&l| self.device_of_layer(l) == *device)
-            .collect();
-        let attn = here.iter().filter(|&&l| cfg.is_attention(l)).count();
-        let kv = if attn == 0 {
-            0
-        } else {
-            crate::nn::static_kv::StaticKv::bytes(
-                crate::nn::static_kv::StaticKvConfig {
-                    slots,
-                    max_ctx,
-                    layers: attn,
-                    kv_heads: cfg.num_key_value_heads,
-                    head_dim: cfg.head_dim,
-                    rope_dim: cfg.rope_dim,
-                    rope_theta: cfg.rope_theta,
-                },
-                device,
-            )
-        };
-        let per_slot =
-            cfg.conv_dim() * (cfg.conv_kernel - 1) + cfg.n_v_heads * cfg.d_state * cfg.d_state;
-        let width = if host_fused(device) {
-            4
-        } else {
-            crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device))
-        };
-        let delta = [here.len() - attn, slots, per_slot, width]
-            .into_iter()
-            .fold(1usize, usize::saturating_mul);
-        kv.saturating_add(delta as u64)
+        self.onboarded().static_bytes(slots, max_ctx, device)
     }
 
-    fn static_state(&self, slots: usize, max_ctx: usize, _device: &Device) -> Qwen35Static {
-        let cfg = &self.config;
-        let mut index = Vec::with_capacity(cfg.num_layers);
-        let mut stores: Vec<(Device, usize)> = Vec::new();
-        let (mut delta, mut host) = (Vec::new(), Vec::new());
-        for li in 0..cfg.num_layers {
-            let dev = self.device_of_layer(li);
-            if cfg.is_attention(li) {
-                let store = stores
-                    .iter()
-                    .position(|(d, _)| *d == dev)
-                    .unwrap_or_else(|| {
-                        stores.push((dev.clone(), 0));
-                        stores.len() - 1
-                    });
-                index.push(StaticSlot::Kv {
-                    store,
-                    at: stores[store].1,
-                });
-                stores[store].1 += 1;
-            } else if host_fused(&dev) {
-                let layer = self.model.layers[li]
-                    .linear_attn
-                    .as_ref()
-                    .expect("a DeltaNet layer");
-                index.push(StaticSlot::Host(host.len()));
-                host.push(DeltaHost::new(
-                    std::sync::Arc::new(layer.fused_middle(cfg)),
-                    slots,
-                ));
-            } else {
-                let dtype = crate::backend::float_dtype(&dev);
-                index.push(StaticSlot::Delta(delta.len()));
-                delta.push(DeltaStatic {
-                    conv: Tensor::<3>::zeros(
-                        [slots, cfg.conv_dim(), cfg.conv_kernel - 1],
-                        (&dev, dtype),
-                    ),
-                    state: Tensor::<4>::zeros(
-                        [slots, cfg.n_v_heads, cfg.d_state, cfg.d_state],
-                        (&dev, dtype),
-                    ),
-                });
-            }
-        }
-        let kv = stores
-            .into_iter()
-            .map(|(dev, layers)| {
-                let store = crate::nn::static_kv::StaticKv::new(
-                    crate::nn::static_kv::StaticKvConfig {
-                        slots,
-                        max_ctx,
-                        layers,
-                        kv_heads: cfg.num_key_value_heads,
-                        head_dim: cfg.head_dim,
-                        rope_dim: cfg.rope_dim,
-                        rope_theta: cfg.rope_theta,
-                    },
-                    &dev,
-                );
-                (dev, store)
-            })
-            .collect();
-        Qwen35Static {
-            kv,
-            delta,
-            host,
-            index,
-            shape: (slots, max_ctx),
-        }
+    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
+        self.onboarded().new_static(slots, max_ctx, device)
     }
 
     fn trained_context(&self) -> Option<usize> {
         None
     }
 
-    fn forward_static(
-        &self,
-        tokens: &Tensor<2, Int>,
-        positions: &Tensor<1, Int>,
-        state: &mut Qwen35Static,
-        len: usize,
-    ) -> Tensor<2> {
-        let cfg = &self.config;
-        let [slots, one] = tokens.dims();
-        assert_eq!(one, 1, "forward_static: one token per slot");
-        // Each KV store's rows, rope and mask, on its own device.
-        let steps: Vec<_> = state
-            .kv
-            .iter()
-            .map(|(dev, kv)| kv.step_inputs(&on_device(positions, dev), len))
-            .collect();
-        let table = self.model.embed_tokens.weight.val().device();
-        let mut x = self.model.embed_tokens.forward(on_device(tokens, &table)); // [slots, 1, hidden]
-        if let Some(had) = &cfg.hadamard
-            && had.embed_inverse
-        {
-            x = had.runtime.on(&table).inverse(x);
-        }
-        for (li, layer) in self.model.layers.iter().enumerate() {
-            // A split model crosses where the assignment changes, as the
-            // dynamic forward does; one device never moves anything.
-            let dev = self.device_of_layer(li);
-            if x.device() != dev {
-                x = x.to_device(&dev);
-            }
-            let lh = cfg.hadamard.as_ref().map(|had| LayerHadamard {
-                consts: had.runtime.on(&dev),
-                folds: had.layers[li],
-            });
-            let h = layer.input_norm.forward(x.clone());
-            let h = match (state.index[li], &layer.self_attn, &layer.linear_attn) {
-                (StaticSlot::Kv { store, at }, Some(attn), None) => attn.forward_static(
-                    h,
-                    cfg,
-                    &steps[store],
-                    state.kv[store].1.layer_mut(at),
-                    lh.as_ref(),
-                ),
-                (StaticSlot::Delta(at), None, Some(delta)) => {
-                    delta.forward_static(h, cfg, &mut state.delta[at], lh.as_ref())
-                }
-                (StaticSlot::Host(at), None, Some(delta)) => {
-                    delta.forward_static_host(h, cfg, &mut state.host[at], lh.as_ref())
-                }
-                _ => unreachable!("qwen35 static step: a layer's state does not match its mixer"),
-            };
-            x = x.add(h);
-            let h2 = layer.post_attn_norm.forward(x.clone());
-            let (_, ffn) = mlp_forward(layer, &h2, lh.as_ref());
-            x = x.add(ffn);
-        }
-        // `head_logits` for every slot's one position.
-        let out = self.model.norm.gamma.val().device();
-        if x.device() != out {
-            x = x.to_device(&out);
-        }
-        let last = self.model.norm.forward(x).reshape([slots, cfg.hidden_size]);
-        let last = match &cfg.hadamard {
-            Some(had) if had.head => had.runtime.on(&out).forward(last),
-            _ => last,
-        };
-        if let Some(projection) = &self.model.lm_head {
-            // One sequence whose pick's k is known takes the bounded host
-            // head, as the ordinary path's `head_logits` does.
-            let bounded = (slots == 1 && crate::flex::head::request_k_active())
-                .then(|| crate::nn::try_q4s_head(&last, &projection.weight.val()))
-                .flatten();
-            bounded.unwrap_or_else(|| qlinear2(projection, last))
-        } else {
-            // Tied: where the table is, moving only the logits.
-            let weight = self.model.embed_tokens.weight.val();
-            if table == out {
-                last.matmul(weight.swap_dims(0, 1))
-            } else {
-                last.to_device(&table)
-                    .matmul(weight.swap_dims(0, 1))
-                    .to_device(&out)
-            }
-        }
+    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, state: &mut Self::State, len: usize) -> Tensor<2> {
+        self.onboarded().step_static(tokens, positions, state, len)
     }
 
-    fn seed_static(&self, state: &mut Qwen35Static, slot: usize, cache: &Self::Cache) {
-        let cfg = &self.config;
-        let host_vec = |t: &Tensor<3>| -> Vec<f32> {
-            t.clone()
-                .into_data()
-                .convert::<f32>()
-                .try_into_vec::<f32>()
-                .expect("a DeltaNet state reads back as f32")
-        };
-        for (li, entry) in cache.iter().enumerate() {
-            match (state.index[li], entry) {
-                (StaticSlot::Kv { store, at }, Qwen35Kv::Attn(Some((k, v)))) => {
-                    state.kv[store].1.seed(at, slot, k.clone(), v.clone());
-                }
-                (StaticSlot::Host(at), Qwen35Kv::Delta(d)) => {
-                    let conv = d
-                        .host_conv
-                        .clone()
-                        .or_else(|| d.conv.as_ref().map(host_vec));
-                    let memory = d.host_state.clone().or_else(|| {
-                        d.state.as_ref().map(|t| {
-                            t.clone()
-                                .into_data()
-                                .convert::<f32>()
-                                .try_into_vec::<f32>()
-                                .expect("a DeltaNet state reads back as f32")
-                        })
-                    });
-                    let (Some(conv), Some(memory)) = (conv, memory) else {
-                        panic!("seed_static: DeltaNet layer {li} was never prefilled");
-                    };
-                    state.host[at].seed(slot, &conv, &memory);
-                }
-                (StaticSlot::Delta(at), Qwen35Kv::Delta(d)) => {
-                    let st = &mut state.delta[at];
-                    let device = st.conv.device();
-                    let kk1 = cfg.conv_kernel - 1;
-                    let (hv, ds, conv_dim) = (cfg.n_v_heads, cfg.d_state, cfg.conv_dim());
-                    // The fused host path keeps the state as host twins.
-                    let conv = d.conv.clone().or_else(|| {
-                        d.host_conv.as_ref().map(|hc| {
-                            Tensor::<1>::from_data(
-                                TensorData::new(hc.clone(), [conv_dim * kk1]),
-                                &device,
-                            )
-                            .reshape([1, conv_dim, kk1])
-                        })
-                    });
-                    let memory = d.state.clone().or_else(|| {
-                        d.host_state.as_ref().map(|hs| {
-                            Tensor::<1>::from_data(
-                                TensorData::new(hs.clone(), [hv * ds * ds]),
-                                &device,
-                            )
-                            .reshape([1, hv, ds, ds])
-                        })
-                    });
-                    let (Some(conv), Some(memory)) = (conv, memory) else {
-                        panic!("seed_static: DeltaNet layer {li} was never prefilled");
-                    };
-                    let (conv, memory) = (on_device(&conv, &device), on_device(&memory, &device));
-                    let (cd, sd) = (st.conv.dtype(), st.state.dtype());
-                    st.conv.inplace(|c| {
-                        c.slice_assign([slot..slot + 1, 0..conv_dim, 0..kk1], conv.cast(cd))
-                    });
-                    st.state.inplace(|s| {
-                        s.slice_assign([slot..slot + 1, 0..hv, 0..ds, 0..ds], memory.cast(sd))
-                    });
-                }
-                (_, Qwen35Kv::Attn(None)) => {
-                    panic!("seed_static: layer {li} was never prefilled")
-                }
-                _ => panic!("seed_static: layer {li}'s cache does not match its block"),
-            }
-        }
+    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
+        let states: Vec<crate::onboard::NodeState> = crate::spec::SpecCache::snapshot(cache).into_iter().map(hybrid_into).collect();
+        self.onboarded().seed_static_states(state, slot, &states);
     }
 }
 
-/// The lookahead-verify tally (`MUMMU_LOOKAHEAD=verify`): how many layers'
+#[cfg(test)]
+/// The lookahead-verify tally (`MUMMU_TRACE=lookahead`): how many layers'
 /// speculative post-attention states were scored, the worst relative
 /// error, and how many landed under each acceptance threshold.
 #[derive(Default)]
@@ -4021,6 +2321,7 @@ struct LookaheadTally {
     within_5e2: u32,
 }
 
+#[cfg(test)]
 impl LookaheadTally {
     /// Score one speculative `spec_h2` against the exact `h2`.
     fn score(&mut self, spec_h2: Tensor<3>, h2: &Tensor<3>) {
@@ -4066,6 +2367,7 @@ impl LookaheadTally {
     }
 }
 
+#[cfg(test)]
 /// The rope tables and mask, built once on the entry device, as a layer on
 /// `device` needs them (a no-op for the entry device itself).
 fn tables_on(
@@ -4090,48 +2392,7 @@ fn tables_on(
     (cos_l, sin_l, mask_l)
 }
 
-/// The layer's `SwiGLU` spelled through `qlinear` (the mlp's own forward
-/// would reshape a packed quantized weight — see `qlinear`). Three separate
-/// scopes: gate/up multiply `[1,h]x[h,inter]` while down multiplies
-/// `[1,inter]x[inter,h]` — if one shape hits a slow kernel path, the graph
-/// should say which. Returns `(silu(gate), down(silu(gate) ⊙ up))`; the
-/// gate is kept for the skip path's energies.
-fn mlp_forward(
-    layer: &Qwen35Layer,
-    h2: &Tensor<3>,
-    lh: Option<&LayerHadamard>,
-) -> (Tensor<3>, Tensor<3>) {
-    let folds = lh.map_or_else(LayerFolds::default, |had| had.folds);
-    let h2r = lh
-        .filter(|_| folds.has(Fold::Gate) || folds.has(Fold::Up))
-        .map(|had| had.consts.forward(h2.clone()));
-    let gate = {
-        let _s = crate::prof::scope("mlp.gate");
-        activation::silu(qlinear(
-            &layer.mlp.gate_proj,
-            pick(folds.has(Fold::Gate), h2r.as_ref(), h2),
-        ))
-    };
-    let up = {
-        let _s = crate::prof::scope("mlp.up");
-        qlinear(
-            &layer.mlp.up_proj,
-            pick(folds.has(Fold::Up), h2r.as_ref(), h2),
-        )
-    };
-    drop(h2r);
-    let ffn = {
-        let _s = crate::prof::scope("mlp.down");
-        let act = gate.clone().mul(up);
-        let act = match lh {
-            Some(had) if folds.has(Fold::Down) => had.consts.forward(act),
-            _ => act,
-        };
-        qlinear(&layer.mlp.down_proj, act)
-    };
-    (gate, ffn)
-}
-
+#[cfg(test)]
 /// Join the in-flight remote FFN partial (`resolve`, from
 /// [`LoadedQwen35::enqueue_remote_ffn`]) and add it into the local `ffn`;
 /// a partial that never materialized leaves `ffn` as it is.
@@ -4159,6 +2420,7 @@ fn merge_pending(
     }
 }
 
+#[cfg(test)]
 /// Add the resolved remote FFN partial `remote` `[b·t, hidden]` into the
 /// local `ffn`, with the residual probe and the first-op timing probes
 /// around it.
@@ -4189,7 +2451,8 @@ fn merge_remote(li: usize, x: &Tensor<3>, ffn: Tensor<3>, remote: Tensor<2>) -> 
     ffn.add(remote)
 }
 
-/// Residual-geometry probe (`MUMMU_RESIDUAL_PROBE=1`): the radial split
+#[cfg(test)]
+/// Residual-geometry probe (`MUMMU_TRACE=residual`): the radial split
 /// `N(a+b) = alpha*N(a) + rstd(a+b)*(g.*b_perp)` is exact, so lookahead's
 /// commit-mode viability is the size of `b_perp` against `a` — measured,
 /// not argued. `a` is the local prefix `x + ffn`, `remote` the late piece.
@@ -4220,7 +2483,8 @@ fn residual_probe_report(li: usize, a: Tensor<3>, remote: &Tensor<3>) {
     }
 }
 
-/// `MUMMU_LAYER_TRACE`: the residual after layer `li`.
+#[cfg(test)]
+/// `MUMMU_TRACE=layer`: the residual after layer `li`.
 fn trace_residual(li: usize, x: &Tensor<3>) {
     let v = x
         .clone()
@@ -4240,6 +2504,17 @@ mod tests {
     use burn::tensor::Distribution;
 
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (DeltaNet recurrent state: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let m = toy_model();
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("qwen35 toy: drafted {drafted}, kept {kept}");
+    }
 
     /// A toy config exercising both layer kinds: layer 1 is full attention
     /// (`(1+1) % 2 == 0`), layers 0 and 2 are `DeltaNet`.
@@ -4277,9 +2552,127 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         }
+    }
+
+    /// A routed toy (`qwen35moe` shape): 4 experts top-2 plus a gated
+    /// shared expert per layer, and one `NextN` block (pool row 3).
+    fn toy_routed() -> LoadedQwen35 {
+        use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
+        let cfg = toy_config();
+        let device = crate::backend::cpu_device();
+        let mut model = build_routed(&cfg, &device, false, Some(4), 1);
+        let rnd = |dims: [usize; 2]| Param::from_tensor(Tensor::<2>::random(dims, Distribution::Normal(0.0, 0.3), &device));
+        for l in model.layers.iter_mut().chain(model.mtp.iter_mut().map(|m| &mut m.layer)) {
+            l.shared_gate = Some(Param::from_tensor(Tensor::<1>::random([cfg.hidden_size], Distribution::Normal(0.0, 0.3), &device)));
+        }
+        let rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = (0..cfg.num_layers + 1)
+            .map(|_| {
+                (0..4)
+                    .map(|_| {
+                        let w = ExpertWeights { gate: rnd([16, 8]), up: rnd([16, 8]), down: rnd([8, 16]) };
+                        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+                        std::sync::Arc::new(DeviceExpert::new(w, device.clone(), tier, 0)) as std::sync::Arc<dyn ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect();
+        let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
+        let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
+        LoadedQwen35 {
+            model,
+            config: cfg,
+            tokenizer_config: None,
+            ffn_pool: None,
+            experts: Some(Qwen35Experts { n_experts: 4, top_k: 2, pool }),
+            graph: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The routed graph drafts through its MTP graph (the shared graph
+    /// drafter), and speculative decoding over it — greedy and seeded —
+    /// emits exactly the plain tokens, with `DeltaNet` snapshot rollback.
+    #[test]
+    fn routed_mtp_speculation_equals_plain() {
+        let m = toy_routed();
+        let g = m.onboarded();
+        assert!(g.mtp.is_some(), "a NextN block becomes the graph's MTP graph");
+        assert!(g.nodes.iter().any(|n| matches!(n.block, crate::onboard::Block::Routed(_))));
+        // The drafter proposes from the trunk's tapped rows.
+        let device = crate::backend::cpu_device();
+        let mut cache = g.new_cache();
+        let prompt = [3u32, 17, 42, 9];
+        let _ = g.forward(&prompt, 0, &mut cache, &device);
+        let h = g.last_hidden(&cache).expect("tapped rows");
+        assert_eq!(h.dims(), [4, 16]);
+        let mut d = g.mtp_drafter().expect("an MTP drafter");
+        d.observe(0, h);
+        assert_eq!(d.propose(&prompt, 3).len(), 3);
+        drop(d);
+        crate::decode::spec_check::rollback_exact(g);
+        let (drafted, _) = crate::decode::spec_check::greedy_identical(g, 24);
+        assert!(drafted > 0, "speculation ran");
+        let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7 };
+        crate::decode::spec_check::identical(g, &seeded, 24);
+    }
+
+    /// A dense checkpoint's `NextN` block drafts through the same shared
+    /// MTP graph (its FFN converted like the trunk's), and speculation
+    /// over it emits exactly the plain tokens.
+    #[test]
+    fn dense_mtp_speculation_equals_plain() {
+        let cfg = toy_config();
+        let device = crate::backend::cpu_device();
+        let m = LoadedQwen35 {
+            model: build_routed(&cfg, &device, false, None, 1),
+            config: cfg,
+            tokenizer_config: None,
+            ffn_pool: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let g = m.onboarded();
+        assert!(g.mtp.is_some(), "a dense NextN block becomes the graph's MTP graph");
+        let mut cache = g.new_cache();
+        let prompt = [3u32, 17, 42, 9];
+        let _ = g.forward(&prompt, 0, &mut cache, &device);
+        let mut d = g.mtp_drafter().expect("an MTP drafter");
+        d.observe(0, g.last_hidden(&cache).expect("tapped rows"));
+        assert_eq!(d.propose(&prompt, 3).len(), 3);
+        drop(d);
+        let (drafted, _) = crate::decode::spec_check::greedy_identical(g, 24);
+        assert!(drafted > 0, "speculation ran");
+    }
+
+    /// The graph forward (every FFN converted to experts, keep-all) is
+    /// bit-identical to the private forward: prefill and decode.
+    #[test]
+    fn graph_forward_matches_private_forward() {
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt = [3u32, 17, 42, 9, 60];
+        let r = v(m.forward_impl(&prompt, 0, &mut a, &device, true).unwrap());
+        assert_eq!(r, v(m.forward(&prompt, 0, &mut b, &device)));
+        for (i, t) in [11u32, 5, 30].into_iter().enumerate() {
+            let r = v(m.forward_impl(&[t], 5 + i, &mut a, &device, true).unwrap());
+            assert_eq!(r, v(m.forward(&[t], 5 + i, &mut b, &device)), "decode step {i}");
+        }
+    }
+
+    /// Real Qwen3.5 (`MUMMU_QWEN35_GGUF`): private forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_QWEN35_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN35_GGUF").expect("MUMMU_QWEN35_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&path, &device).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30, 248046, 198, 248045, 74455, 198];
+        crate::onboard::tests::real_parity("qwen3.5-2b bf16", &prompt, 8, |i, p| m.forward_impl(i, p, &mut a, &device, true).unwrap(), |i, p| m.forward(i, p, &mut b, &device));
     }
 
     /// The load-bearing invariant for BOTH caches (attention KV and the
@@ -4501,8 +2894,8 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
         let spec = toy_fold_spec(&cfg, &["blk.1.attn_k.weight", "blk.2.attn_gate.weight"]);
 
@@ -4536,8 +2929,8 @@ mod tests {
             config: cfg_folded,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let ids: Vec<u32> = vec![3, 17, 42, 9, 60, 11];
@@ -4564,8 +2957,8 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
         let c = step_logits(&bare, &ids, &device);
         let worst = a[0]
@@ -4845,6 +3238,32 @@ mod tests {
         assert_steps_close(&tensor, &fused);
     }
 
+    /// A verify-sized forward (several rows at once) through the fused host
+    /// step equals that many single-token steps: every row's logits, and
+    /// the state the next step reads.
+    #[test]
+    fn fused_gdn_rows_equal_single_steps() {
+        let _serial = FUSED_TOGGLE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let p = ORACLE_PREFIX.len();
+        let mut one = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut one, &device);
+        let mut singles: Vec<Vec<f32>> = ORACLE_DECODE.iter().enumerate().map(|(i, &id)| v(m.forward(&[id], p + i, &mut one, &device))).collect();
+        let mut rows = m.new_cache();
+        let _ = m.forward(&ORACLE_PREFIX, 0, &mut rows, &device);
+        let all = v(m.forward_rows(&ORACLE_DECODE, p, &mut rows, &device));
+        let vocab = all.len() / ORACLE_DECODE.len();
+        let mut batched: Vec<Vec<f32>> = all.chunks(vocab).map(<[f32]>::to_vec).collect();
+        let next = p + ORACLE_DECODE.len();
+        singles.push(v(m.forward(&[7], next, &mut one, &device)));
+        batched.push(v(m.forward(&[7], next, &mut rows, &device)));
+        assert_steps_close(&singles, &batched);
+    }
+
     /// The oracle's token script: a 3-token tensor-path prefill, then four
     /// single-token decode steps carrying the conv ring and the recurrent
     /// state from one step to the next.
@@ -4908,8 +3327,8 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let tensor = oracle_decode_steps(&sigmoid, false);
@@ -4976,8 +3395,8 @@ mod tests {
             config: cfg.clone(),
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
         let clamp = LoadedQwen35 {
             model: add.model.clone(),
@@ -4987,8 +3406,8 @@ mod tests {
             },
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let tensor = oracle_decode_steps(&add, false);
@@ -5259,8 +3678,8 @@ mod tests {
             config: cfg,
             tokenizer_config: None,
             ffn_pool: None,
-            ffn_skip_tau: 0.0,
-            ffn_plan: None,
+            experts: None,
+            graph: std::sync::OnceLock::new(),
         };
         m.model.embed_tokens = m.model.embed_tokens.clone().to_device(&card);
         for layer in m.model.layers.iter_mut().take(2) {

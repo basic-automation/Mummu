@@ -1,0 +1,991 @@
+//! **Speculative decoding**, shared by every [`crate::models::CausalLm`].
+//!
+//! A drafter proposes the next few tokens; the target model checks all of
+//! them in ONE forward (`forward_rows`, batched rows — which is what lets a
+//! routed `MoE` read each expert's weights once per window instead of once
+//! per token), the longest agreeing prefix is kept, and the cache is
+//! rewound past the rest. The driver is [`crate::decode::speculative_loop`];
+//! this module holds its parts:
+//!
+//! - [`SpecCache`]: how a model's decode state is rewound (truncate a KV
+//!   cache, or restore a snapshot of recurrent state).
+//! - [`Drafter`] / [`PromptLookup`]: a drafter that needs no second model —
+//!   it copies what followed the most recent earlier occurrence of the
+//!   context's last few tokens (code, quotes, lists, tool calls and
+//!   summaries repeat their inputs constantly).
+//! - [`Window`]: the window size, chosen from measured acceptance and
+//!   measured per-pass cost, persisted per model × machine, and switched
+//!   off when speculating does not pay.
+//!
+//! Exactness: greedy output is the greedy output (the kept prefix is what
+//! argmax would have picked anyway), and sampling uses the standard
+//! speculative acceptance rule, so the output distribution is unchanged.
+
+use crate::models::lfm2::HybridKv;
+use crate::models::qwen35::{DeltaState, Qwen35Kv};
+use crate::models::qwen4exp::Qwen4expCache;
+use crate::nn::LayerKv;
+
+/// How the driver speculates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Mummu decides: on only while it measures a gain (see [`Window`]).
+    Auto,
+    /// Always draft this many tokens (tests, benches).
+    Fixed(usize),
+    /// Never speculate.
+    Off,
+}
+
+/// A decode state the speculative driver can rewind.
+pub trait SpecCache: Sized {
+    /// Can [`Self::truncate_to`] rewind this state? (A KV cache can; a
+    /// recurrent state cannot, and is rewound from a snapshot instead.)
+    fn can_truncate(&self) -> bool;
+    /// Forget every position at or past `len`. Only called when
+    /// [`Self::can_truncate`].
+    fn truncate_to(&mut self, len: usize);
+    /// A copy to restore after a rejected draft (tensors are shared
+    /// handles, so this is cheap for device state).
+    fn snapshot(&self) -> Self;
+}
+
+fn truncate_kv(kv: &mut LayerKv, len: usize) {
+    if let Some((k, v)) = kv.take() {
+        let have = k.dims()[2];
+        *kv = Some(if have > len {
+            (k.narrow(2, 0, len), v.narrow(2, 0, len))
+        } else {
+            (k, v)
+        });
+    }
+}
+
+impl SpecCache for Vec<LayerKv> {
+    fn can_truncate(&self) -> bool {
+        true
+    }
+    fn truncate_to(&mut self, len: usize) {
+        self.iter_mut().for_each(|kv| truncate_kv(kv, len));
+    }
+    fn snapshot(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl SpecCache for Vec<HybridKv> {
+    fn can_truncate(&self) -> bool {
+        self.iter().all(|l| matches!(l, HybridKv::Attn(_)))
+    }
+    fn truncate_to(&mut self, len: usize) {
+        for l in self.iter_mut() {
+            if let HybridKv::Attn(kv) = l {
+                truncate_kv(kv, len);
+            }
+        }
+    }
+    fn snapshot(&self) -> Self {
+        self.iter()
+            .map(|l| match l {
+                HybridKv::Conv(c) => HybridKv::Conv(Box::new((**c).clone())),
+                HybridKv::Attn(kv) => HybridKv::Attn(Box::new((**kv).clone())),
+            })
+            .collect()
+    }
+}
+
+fn snapshot_delta(d: &DeltaState) -> DeltaState {
+    DeltaState {
+        conv: d.conv.clone(),
+        state: d.state.clone(),
+        host_conv: d.host_conv.clone(),
+        host_state: d.host_state.clone(),
+        middle: d.middle.clone(),
+    }
+}
+
+fn snapshot_qwen35(layers: &[Qwen35Kv]) -> Vec<Qwen35Kv> {
+    layers
+        .iter()
+        .map(|l| match l {
+            Qwen35Kv::Attn(kv) => Qwen35Kv::Attn(kv.clone()),
+            Qwen35Kv::Delta(d) => Qwen35Kv::Delta(snapshot_delta(d)),
+        })
+        .collect()
+}
+
+impl SpecCache for Vec<Qwen35Kv> {
+    fn can_truncate(&self) -> bool {
+        self.iter().all(|l| matches!(l, Qwen35Kv::Attn(_)))
+    }
+    fn truncate_to(&mut self, len: usize) {
+        for l in self.iter_mut() {
+            if let Qwen35Kv::Attn(kv) = l {
+                truncate_kv(kv, len);
+            }
+        }
+    }
+    fn snapshot(&self) -> Self {
+        snapshot_qwen35(self)
+    }
+}
+
+impl SpecCache for Qwen4expCache {
+    fn can_truncate(&self) -> bool {
+        // The PLE conv window and hash history are recurrent.
+        false
+    }
+    fn truncate_to(&mut self, _len: usize) {
+        unreachable!("Qwen4expCache rewinds by snapshot");
+    }
+    fn snapshot(&self) -> Self {
+        Self {
+            layers: snapshot_qwen35(&self.layers),
+            ple_conv: self.ple_conv.clone(),
+            ple_history: self.ple_history.clone(),
+            index: self.index.clone(),
+            hidden: self.hidden.clone(),
+            position: self.position,
+        }
+    }
+}
+
+/// Proposes tokens to verify. A model with multi-token-prediction heads
+/// would implement this over them; [`PromptLookup`] needs nothing.
+pub trait Drafter {
+    /// Up to `max` tokens likely to follow `history` (may be fewer, or none).
+    fn propose(&mut self, history: &[u32], max: usize) -> Vec<u32>;
+
+    /// The trunk's hidden rows for positions `start..start + rows` (each
+    /// row computed with the committed token at its position as input).
+    /// Re-observing a position replaces what was seen there. Drafters that
+    /// read only tokens ignore it.
+    fn observe(&mut self, _start: usize, _hidden: burn::tensor::Tensor<2>) {}
+
+    /// [`Self::propose`] with an early stop: before keeping draft `i` the
+    /// drafter asks `keep(i, q)`, `q` its own probability that the target
+    /// picks that token (1 when it has no estimate), and stops at the first
+    /// `false` — a drafter that drafts one token at a time saves the rest
+    /// of its work. The driver's gate weighs the expected gain against the
+    /// measured cost of one more row (see [`Window::worth`]).
+    fn propose_gated(&mut self, history: &[u32], max: usize, keep: &mut dyn FnMut(usize, f32) -> bool) -> Vec<u32> {
+        let mut d = self.propose(history, max);
+        let n = (0..d.len()).take_while(|&i| keep(i, 1.0)).count();
+        d.truncate(n);
+        d
+    }
+
+    /// Ways this drafter can draft (0 its default), each raced by the
+    /// driver as its own arm — e.g. the MTP head over the full vocabulary
+    /// and over frequency-ranked subsets of it.
+    fn variants(&self) -> usize {
+        1
+    }
+
+    /// Can variant `v` draft now (a variant built in the background may
+    /// not be ready yet)?
+    fn variant_ready(&self, v: usize) -> bool {
+        v == 0
+    }
+
+    /// Draft with variant `v` from now on.
+    fn set_variant(&mut self, _v: usize) {}
+}
+
+/// Prompt-lookup (suffix) drafting, the model-free drafter every model
+/// gets: find the longest suffix of the context (up to `max_ngram` tokens)
+/// that occurred before, and propose what followed it. Where it occurred
+/// more than once, each draft is the continuation most of those
+/// occurrences agree on, and its confidence (for [`Drafter::propose_gated`])
+/// is the share that agree, shrunk toward one half for few occurrences —
+/// so repetitive text (code, quotes, lists, tool calls, edits) drafts long
+/// and one-off matches draft short.
+#[derive(Debug, Clone, Copy)]
+pub struct PromptLookup {
+    /// Longest suffix tried.
+    pub max_ngram: usize,
+    /// Shortest suffix accepted as a match (1 matches too much noise).
+    pub min_ngram: usize,
+}
+
+impl Default for PromptLookup {
+    fn default() -> Self {
+        Self {
+            max_ngram: 12,
+            min_ngram: 2,
+        }
+    }
+}
+
+impl PromptLookup {
+    /// Start positions (just past the match) of every earlier occurrence of
+    /// the longest matching suffix, latest first.
+    fn matches(&self, history: &[u32]) -> Vec<usize> {
+        let len = history.len();
+        let top = self.max_ngram.min(len.saturating_sub(1));
+        if top < self.min_ngram {
+            return Vec::new();
+        }
+        // One scan: for each earlier end position, how far back it agrees
+        // with the context's suffix (capped at `top`).
+        let mut best = 0usize;
+        let mut at: Vec<usize> = Vec::new();
+        for end in (self.min_ngram..len).rev() {
+            let mut n = 0;
+            while n < top && n < end && history[end - 1 - n] == history[len - 1 - n] {
+                n += 1;
+            }
+            if n < self.min_ngram || n < best {
+                continue;
+            }
+            if n > best {
+                best = n;
+                at.clear();
+            }
+            at.push(end);
+        }
+        at
+    }
+}
+
+impl Drafter for PromptLookup {
+    fn propose(&mut self, history: &[u32], max: usize) -> Vec<u32> {
+        self.propose_gated(history, max, &mut |_, _| true)
+    }
+
+    fn propose_gated(&mut self, history: &[u32], max: usize, keep: &mut dyn FnMut(usize, f32) -> bool) -> Vec<u32> {
+        let mut live = self.matches(history);
+        let len = history.len();
+        let mut out = Vec::new();
+        while out.len() < max && !live.is_empty() {
+            let i = out.len();
+            // The continuation most live occurrences agree on (ties: latest).
+            let mut votes: Vec<(u32, usize)> = Vec::new();
+            for &s in &live {
+                if s + i < len {
+                    let t = history[s + i];
+                    match votes.iter_mut().find(|v| v.0 == t) {
+                        Some(v) => v.1 += 1,
+                        None => votes.push((t, 1)),
+                    }
+                }
+            }
+            let Some(&(tok, agree)) = votes.iter().reduce(|a, b| if b.1 > a.1 { b } else { a }) else { break };
+            // Laplace-smoothed share of occurrences that agree.
+            #[allow(clippy::cast_precision_loss)]
+            let q = (agree as f32 + 1.0) / (live.len() as f32 + 2.0);
+            if !keep(i, q) {
+                break;
+            }
+            out.push(tok);
+            live.retain(|&s| s + i < len && history[s + i] == tok);
+        }
+        out
+    }
+}
+
+/// Largest window tried.
+pub const MAX_WINDOW: usize = 8;
+/// Speculation must beat plain decoding by this factor to stay on (below
+/// it, measurement noise could switch it on for a loss).
+const MIN_GAIN: f64 = 1.05;
+/// While off, re-measure with one draft every this many plain steps at
+/// first; each probe that measures a loss doubles the interval (up to
+/// [`MAX_BACKOFF`]×), a winning one resets it — Cascade's test-and-set with
+/// exponential back-off, so a model where speculation never pays spends
+/// ever less on finding that out again.
+const PROBE_EVERY: usize = 32;
+/// Largest probe interval, in multiples of [`PROBE_EVERY`].
+const MAX_BACKOFF: usize = 16;
+/// Verify passes measured before speculation may turn on.
+const MIN_SAMPLES: usize = 4;
+/// Weight of each new observation.
+const EMA: f64 = 0.1;
+
+/// Window sizes a probe cycles through while speculation is off, so the
+/// cost of more than one pass shape is measured.
+const PROBE_WINDOWS: [usize; 3] = [1, 2, 4];
+
+/// The adaptive window: measured per-token acceptance `alpha` and the
+/// measured per-pass cost `c(rows)` of each pass shape seen (a verify pass
+/// is rarely linear in its rows: on a host the first extra row can cost
+/// most of a step and the rest little); shapes not yet measured are
+/// interpolated, or extrapolated along `c1 + per_row * (rows - 1)`. The window is the
+/// `T` maximising expected tokens per second,
+/// `(1 - alpha^(T+1)) / (1 - alpha) / c(T + 1)`, against plain decoding's
+/// `1 / c1` — and 0 (off) when no `T` gains [`MIN_GAIN`].
+#[derive(Debug, Clone)]
+pub struct Window {
+    key: Option<String>,
+    mode: Mode,
+    /// Per-draft-token acceptance (geometric: accepted / (accepted + rejects)).
+    accepted: f64,
+    rejected: f64,
+    /// Seconds for a one-row pass.
+    c1: Option<f64>,
+    /// Extra seconds per additional row (the linear fallback).
+    per_row: Option<f64>,
+    /// Measured seconds of a pass over `rows` tokens, by `rows`.
+    rows_cost: [Option<f64>; MAX_WINDOW + 2],
+    since_probe: usize,
+    /// The start-up test phase is over (it runs once per window).
+    tested: bool,
+    /// Current probe interval (back-off).
+    probe_every: usize,
+    /// Seconds a drafter spends per drafted token (0 for prompt lookup).
+    draft_cost: Option<f64>,
+    /// Summed drafter confidence and drafted tokens (decayed), to
+    /// calibrate a drafter's confidence against measured acceptance.
+    conf: f64,
+    conf_n: f64,
+    /// Probes taken (cycles [`PROBE_WINDOWS`]).
+    probes: usize,
+    /// Verify passes measured (probes included).
+    samples: usize,
+    /// Auto: speculating now (only after a measured gain; off again on the
+    /// first measured loss).
+    on: bool,
+    dirty: bool,
+}
+
+impl Window {
+    /// A window for `mode`, starting from the persisted measurements under
+    /// `key` (model × device × machine) when there are any.
+    #[must_use]
+    pub fn new(mode: Mode, key: Option<String>) -> Self {
+        let mut w = Self {
+            key,
+            mode,
+            // Prior: one accept in two, worth a probe.
+            accepted: 1.0,
+            rejected: 1.0,
+            c1: None,
+            per_row: None,
+            rows_cost: [None; MAX_WINDOW + 2],
+            since_probe: 0,
+            tested: false,
+            probe_every: PROBE_EVERY,
+            draft_cost: None,
+            conf: 0.0,
+            conf_n: 0.0,
+            probes: 0,
+            samples: 0,
+            on: false,
+            dirty: false,
+        };
+        if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
+            let f: Vec<f64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            if let [a, r, c1, pr, ref rest @ ..] = f[..] {
+                w.accepted = a;
+                w.rejected = r;
+                w.c1 = Some(c1);
+                w.per_row = Some(pr);
+                for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
+                    *slot = (c > 0.0).then_some(c);
+                }
+                // A cached verdict: decided at the first step, no re-learning.
+                w.samples = MIN_SAMPLES;
+            }
+        }
+        w
+    }
+
+    /// Auto: speculating now (rather than only probing).
+    #[must_use]
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// Measured per-token acceptance.
+    #[must_use]
+    pub fn alpha(&self) -> f64 {
+        self.accepted / (self.accepted + self.rejected).max(1e-9)
+    }
+
+    /// Seconds for a pass over `rows` tokens: measured, else interpolated
+    /// between the nearest measured shapes, else the linear fallback.
+    fn cost(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1?;
+        if rows <= 1 {
+            return Some(c1);
+        }
+        if let Some(c) = self.rows_cost.get(rows).copied().flatten() {
+            return Some(c);
+        }
+        let at = |r: usize| if r == 1 { Some(c1) } else { self.rows_cost.get(r).copied().flatten() };
+        let lo = (1..rows).rev().find_map(|r| Some((r, at(r)?)))?;
+        if let Some(hi) = (rows + 1..self.rows_cost.len()).find_map(|r| Some((r, at(r)?))) {
+            let f = (rows - lo.0) as f64 / (hi.0 - lo.0) as f64;
+            return Some(lo.1 + f * (hi.1 - lo.1));
+        }
+        // Past every measured shape: continue the average slope from c1 to
+        // the widest measured shape (at least what the narrower rows cost on
+        // average), or the linear fallback when only c1 is known.
+        let slope = if lo.0 > 1 { (lo.1 - c1) / (lo.0 - 1) as f64 } else { self.per_row?.max(0.0) };
+        Some(lo.1 + slope * (rows - lo.0) as f64)
+    }
+
+    fn gain(&self, t: usize) -> Option<f64> {
+        let c1 = self.c1?;
+        let a = self.alpha().min(0.999);
+        let tokens = (1.0 - a.powi(i32::try_from(t).ok()? + 1)) / (1.0 - a);
+        Some(tokens / self.cost(t + 1)? * c1)
+    }
+
+    /// The best expected speed-up over plain decoding across windows, once
+    /// both acceptance and per-pass cost are measured.
+    #[must_use]
+    pub fn score(&self) -> Option<f64> {
+        (1..=MAX_WINDOW).filter_map(|t| self.gain(t)).reduce(f64::max)
+    }
+
+    /// The window to draft now (0: decode plainly). `left` caps it at the
+    /// tokens the generation may still emit.
+    pub fn next(&mut self, left: usize) -> usize {
+        let t = match self.mode {
+            Mode::Off => 0,
+            Mode::Fixed(t) => t,
+            Mode::Auto => {
+                // Off by default: plain decoding is never slowed. On only
+                // after enough samples measure a gain of at least MIN_GAIN.
+                let best = (1..=MAX_WINDOW)
+                    .filter_map(|t| Some((self.gain(t)?, t)))
+                    .fold((0.0, 0), |b, x| if x.0 > b.0 { x } else { b });
+                if self.samples >= MIN_SAMPLES {
+                    self.tested = true;
+                }
+                if !self.on && self.samples >= MIN_SAMPLES && best.0 >= MIN_GAIN {
+                    self.on = true;
+                } else if self.on && best.0 < MIN_GAIN {
+                    self.on = false;
+                }
+                if self.on {
+                    best.1
+                } else {
+                    // Test phase (Cascade): an unmeasured window probes
+                    // on consecutive steps until it has MIN_SAMPLES, so a
+                    // win shows within the first tokens of a request.
+                    if !self.tested && self.samples < MIN_SAMPLES && self.probes < MIN_SAMPLES {
+                        self.probes += 1;
+                        return PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
+                    }
+                    // Then a cheap probe every `probe_every` steps.
+                    self.since_probe += 1;
+                    if self.since_probe >= self.probe_every {
+                        self.since_probe = 0;
+                        self.probes += 1;
+                        PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()]
+                    } else {
+                        0
+                    }
+                }
+            }
+        };
+        t.min(left)
+    }
+
+    /// A plain one-step pass over `rows` tokens took `secs`.
+    pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        if rows == 1 {
+            self.c1 = Some(self.c1.map_or(secs, |c| c + EMA * (secs - c)));
+            self.dirty = true;
+        }
+    }
+
+    /// A verify pass over `rows` tokens, `drafted` of them drafts and
+    /// `kept` of those accepted, took `secs`.
+    pub fn observe_verify(&mut self, rows: usize, drafted: usize, kept: usize, secs: f64) {
+        let decay = 1.0 - EMA;
+        // A probe (speculation off) backs off on a loss, resets on a win.
+        if !self.on
+            && let Some(c1) = self.c1
+        {
+            self.probe_every = if secs > c1 * (kept + 1) as f64 {
+                (self.probe_every * 2).min(PROBE_EVERY * MAX_BACKOFF)
+            } else {
+                PROBE_EVERY
+            };
+        }
+        self.accepted = self.accepted * decay + kept as f64;
+        self.rejected = self.rejected * decay + f64::from(u8::from(kept < drafted));
+        self.samples += 1;
+        // The first measured loss turns speculation off: this pass emitted
+        // kept + 1 tokens in `secs`, plain would have cost c1 per token.
+        if self.on
+            && let Some(c1) = self.c1
+            && secs > c1 * (kept + 1) as f64
+        {
+            self.on = false;
+            self.since_probe = 0;
+            // Re-learn from fresh probes before turning on again.
+            self.samples = 0;
+        }
+        if let Some(c1) = self.c1
+            && rows > 1
+        {
+            let pr = (secs - c1) / (rows - 1) as f64;
+            self.per_row = Some(self.per_row.map_or(pr, |p| p + EMA * (pr - p)));
+        }
+        if let Some(c) = self.rows_cost.get_mut(rows) {
+            *c = Some(c.map_or(secs, |c| c + EMA * (secs - c)));
+        }
+        self.dirty = true;
+    }
+
+    /// The drafter spent `secs` proposing `tokens` tokens whose summed
+    /// confidence was `conf` (equal to `tokens` when it has none).
+    pub fn observe_draft(&mut self, tokens: usize, conf: f64, secs: f64) {
+        if tokens == 0 {
+            return;
+        }
+        let per = secs / tokens as f64;
+        self.draft_cost = Some(self.draft_cost.map_or(per, |c| c + EMA * (per - c)));
+        let decay = 1.0 - EMA;
+        self.conf = self.conf * decay + conf;
+        self.conf_n = self.conf_n * decay + tokens as f64;
+    }
+
+    /// Confidence `q` (the drafter's own) mapped onto measured acceptance:
+    /// scaled by measured acceptance over mean confidence, so a drafter
+    /// that is over- or under-confident on this model is read at its real
+    /// hit rate.
+    #[must_use]
+    pub fn calibrated(&self, q: f64) -> f64 {
+        if self.conf_n < 1.0 || self.conf <= 0.0 {
+            return q;
+        }
+        let scale = (self.alpha() / (self.conf / self.conf_n)).clamp(0.25, 4.0);
+        (q * scale).min(1.0)
+    }
+
+    /// Is one more draft worth its cost? Drafting a token that every
+    /// earlier draft must also be accepted for adds `chain` expected tokens
+    /// (each worth a plain step, `c1`), and costs one more verify row over
+    /// `rows` plus the drafter's own per-token time — the linear stop rule
+    /// of "The Limits of Speculation" (ΔE\[cost\]/ΔE\[accepted\] against a
+    /// plain step), on this device's measured per-row costs. `true` while
+    /// unmeasured.
+    #[must_use]
+    pub fn worth(&self, rows: usize, chain: f64) -> bool {
+        let (Some(c1), Some(a), Some(b)) = (self.c1, self.cost(rows), self.cost(rows + 1)) else {
+            return true;
+        };
+        chain * c1 >= (b - a).max(0.0) + self.draft_cost.unwrap_or(0.0)
+    }
+
+    /// Persist what was measured (best effort; Auto mode only).
+    pub fn save(&self) {
+        if self.mode != Mode::Auto || !self.dirty || machine_busy() {
+            return;
+        }
+        if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
+            let rows: Vec<String> = self.rows_cost[2..].iter().map(|c| c.unwrap_or(-1.0).to_string()).collect();
+            crate::persist::write(k, &format!("{} {} {c1} {pr} {}", self.accepted, self.rejected, rows.join(" ")));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_lookup_copies_what_followed_the_latest_match() {
+        let mut d = PromptLookup::default();
+        // ... 5 6 7 8 ... 5 6 -> propose 7 8 9
+        let h = [1, 5, 6, 7, 8, 9, 2, 3, 5, 6];
+        assert_eq!(d.propose(&h, 3), vec![7, 8, 9]);
+        assert_eq!(d.propose(&h, 1), vec![7]);
+        // No repeated bigram: nothing.
+        assert!(d.propose(&[1, 2, 3, 4], 4).is_empty());
+        // The latest occurrence wins.
+        let h = [5, 6, 1, 5, 6, 2, 5, 6];
+        assert_eq!(d.propose(&h, 1), vec![2]);
+    }
+
+    #[test]
+    fn prompt_lookup_prefers_the_longest_suffix_and_reports_agreement() {
+        let mut d = PromptLookup::default();
+        // "1 2 3" occurs twice followed by 4, once by 9 after a shorter "2 3".
+        let h = [1, 2, 3, 4, 7, 2, 3, 9, 1, 2, 3, 4, 8, 1, 2, 3];
+        let mut qs = Vec::new();
+        let out = d.propose_gated(&h, 2, &mut |_, q| {
+            qs.push(q);
+            true
+        });
+        assert_eq!(out[0], 4, "the longest suffix's continuation");
+        // Both "1 2 3" occurrences agree on 4: (2 + 1) / (2 + 2).
+        assert!((qs[0] - 0.75).abs() < 1e-6, "{qs:?}");
+        // The gate stops drafting.
+        assert!(d.propose_gated(&h, 4, &mut |i, _| i < 1).len() == 1);
+    }
+
+    #[test]
+    fn probes_back_off_while_they_lose() {
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..8 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 0, 0.030);
+        }
+        assert_eq!(w.probe_every, PROBE_EVERY * MAX_BACKOFF, "doubled per losing probe, capped");
+        w.observe_verify(3, 2, 2, 0.012);
+        assert_eq!(w.probe_every, PROBE_EVERY, "a winning probe resets");
+    }
+
+    #[test]
+    fn the_early_stop_weighs_the_chain_against_a_row() {
+        let mut w = Window::new(Mode::Auto, None);
+        w.observe_plain(1, 0.010);
+        w.observe_verify(2, 1, 1, 0.015);
+        w.observe_verify(3, 2, 2, 0.020);
+        // One more row costs 5 ms: worth it at a 60% chain, not at 40%.
+        assert!(w.worth(2, 0.6));
+        assert!(!w.worth(2, 0.4));
+        // A drafter's own per-token cost counts too.
+        w.observe_draft(1, 1.0, 0.004);
+        assert!(!w.worth(2, 0.6));
+    }
+
+    #[test]
+    fn vocab_rank_fills_by_id_after_the_counts() {
+        let r = vocab_rank("test-none", 100, 5);
+        assert_eq!(r, vec![0, 1, 2, 3, 4], "no counts: lowest ids (BPE merge order)");
+    }
+
+    #[test]
+    fn the_window_turns_off_when_drafts_are_rejected_and_on_when_they_pay() {
+        let mut w = Window::new(Mode::Auto, None);
+        let test: Vec<usize> = (0..MIN_SAMPLES).map(|_| w.next(100)).collect();
+        assert!(test.iter().all(|&t| (1..=4).contains(&t)), "unmeasured: a test phase of probes {test:?}");
+        assert_eq!(w.next(100), 0, "then off (probes only)");
+        // A pass of 5 rows costs about as much as one (weight-read bound),
+        // and drafts are always accepted: speculate wide.
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(5, 4, 4, 0.011);
+        }
+        assert!(w.next(100) >= 4, "cheap rows + full acceptance: {}", w.next(100));
+        assert_eq!(w.next(2), 2, "never past the budget");
+        // Rows cost as much as tokens (compute bound) and nothing is
+        // accepted: off.
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(5, 4, 0, 0.050);
+        }
+        let ts: Vec<usize> = (0..w.probe_every).map(|_| w.next(100)).collect();
+        assert_eq!(ts.iter().filter(|&&t| t > 0).count(), 1, "off, one probe per (backed-off) interval: {ts:?}");
+        assert!(ts.iter().all(|&t| t <= 1), "the first probe is one draft: {ts:?}");
+        // On, then one losing pass: off at once.
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(5, 4, 4, 0.011);
+        }
+        assert!(w.next(100) > 0);
+        w.observe_verify(5, 4, 0, 0.050);
+        assert_eq!(w.next(100), 0, "the first measured loss turns it off");
+        // A step-shaped cost (the first extra row costs most of a step, the
+        // rest little): measured per shape, wide windows win where a line
+        // through the first extra row would say off.
+        let mut w = Window::new(Mode::Auto, None);
+        for _ in 0..50 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(2, 1, 1, 0.019);
+            w.observe_verify(5, 4, 4, 0.020);
+        }
+        assert!(w.score().is_some_and(|s| s > 2.0), "score {:?}", w.score());
+        assert!(w.next(100) >= 4, "wide window at a step-shaped cost: {}", w.next(100));
+    }
+}
+
+/// Is the machine too busy for a timing to mean anything (1-minute load
+/// above its core count)? Timed choices made then are used but not
+/// cached, so a later quiet run decides again.
+#[must_use]
+pub fn machine_busy() -> bool {
+    let load: f64 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
+    load > std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f64
+}
+
+/// Draft-vocabulary sizes a drafter's own head is also offered at
+/// (FR-Spec, VocabTrim): the head over only the most frequent tokens is a
+/// fraction of the full head's bytes per drafted token, and verification
+/// still reads the full vocabulary, so it is lossless; each size is its own
+/// arm of the online race (a model whose vocabulary is under twice a size
+/// does not get it).
+pub const TRIM_SIZES: [usize; 2] = [32768, 16384];
+
+/// Tokens kept in a model's persisted frequency list.
+const VOCAB_KEEP: usize = 65536;
+
+fn vocab_key(tag: &str, vocab: usize) -> String {
+    format!("specvocab-{}-{vocab}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
+}
+
+fn vocab_counts(tag: &str, vocab: usize) -> Vec<(u32, f64)> {
+    crate::persist::read(&vocab_key(tag, vocab))
+        .map(|v| {
+            v.lines()
+                .filter_map(|l| {
+                    let (a, b) = l.split_once(' ')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The `n` token ids a trimmed draft head covers, ascending: the model's
+/// most frequent tokens as counted over every text it has read and written
+/// on this machine ([`record_vocab`]), the rest filled by id — a BPE
+/// tokenizer numbers its merges in the order it learned them, most
+/// frequent first, so low ids are the frequency prior before any counts.
+#[must_use]
+pub fn vocab_rank(tag: &str, vocab: usize, n: usize) -> Vec<u32> {
+    let n = n.min(vocab);
+    let mut counts = vocab_counts(tag, vocab);
+    counts.retain(|&(t, _)| (t as usize) < vocab);
+    counts.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut seen = vec![false; vocab];
+    let mut out: Vec<u32> = Vec::with_capacity(n);
+    for (t, _) in counts.into_iter().take(n) {
+        seen[t as usize] = true;
+        out.push(t);
+    }
+    let mut id = 0u32;
+    while out.len() < n {
+        if !seen[id as usize] {
+            out.push(id);
+        }
+        id += 1;
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Count `tokens` (a prompt and its generation) into the model's
+/// persisted frequency list — the calibration text [`vocab_rank`] ranks by,
+/// the model's own inputs and outputs (`VocabTrim`'s best source).
+pub fn record_vocab(tag: &str, vocab: usize, tokens: &[u32]) {
+    if tokens.len() < 16 {
+        return;
+    }
+    let mut map: std::collections::HashMap<u32, f64> = vocab_counts(tag, vocab).into_iter().collect();
+    for &t in tokens {
+        if (t as usize) < vocab {
+            *map.entry(t).or_default() += 1.0;
+        }
+    }
+    let mut v: Vec<(u32, f64)> = map.into_iter().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(VOCAB_KEEP);
+    // Old text fades: halve once the total passes ten million.
+    let total: f64 = v.iter().map(|x| x.1).sum();
+    let f = if total > 1e7 { 0.5 } else { 1.0 };
+    let body: String = v.iter().map(|(t, c)| format!("{t} {}\n", c * f)).collect();
+    crate::persist::write(&vocab_key(tag, vocab), &body);
+}
+
+// Thread-local override of the lazy-head choice (for `tune_lazy_head`).
+thread_local! {
+    static LAZY_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    static FIXED_ARM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Benches: in [`Mode::Fixed`], draft on this thread with the driver's arm
+/// `arm` (the MTP drafter's variants first, prompt lookup last;
+/// `usize::MAX` is prompt lookup) and force the lazy head on or off
+/// (`None`: the defaults — the MTP drafter's full head, the cached lazy
+/// pick).
+pub fn set_bench(arm: Option<usize>, lazy: Option<bool>) {
+    FIXED_ARM.with(|c| c.set(arm));
+    LAZY_OVERRIDE.with(|c| c.set(lazy));
+}
+
+/// The arm [`set_bench`] fixed on this thread.
+#[must_use]
+pub fn bench_arm() -> Option<usize> {
+    FIXED_ARM.with(std::cell::Cell::get)
+}
+
+/// The lazy-head override [`tune_lazy_head`] sets while it races.
+#[must_use]
+pub fn lazy_head_override() -> Option<bool> {
+    LAZY_OVERRIDE.with(std::cell::Cell::get)
+}
+
+fn lazy_key(spec_key: &str) -> String {
+    format!("{spec_key}-lazyhead")
+}
+
+/// Whether the verify pass runs the output layer lazily for this model
+/// on this machine ([`tune_lazy_head`]'s cached pick; off when none).
+#[must_use]
+pub fn lazy_head_pick(spec_key: &str) -> bool {
+    if let Some(v) = LAZY_OVERRIDE.with(std::cell::Cell::get) {
+        return v;
+    }
+    crate::persist::read(&lazy_key(spec_key)).is_some_and(|v| v.trim() == "1")
+}
+
+/// Auto's choice of the lazy verify head (Lever): the verify pass stops
+/// at the head's input, the output layer runs on the first draft's row
+/// alone, and only when that draft is kept on the remaining rows — a
+/// rejected first draft (the commonest rejection) pays one head row
+/// instead of every row. Exact (greedy picks are the same argmaxes), so
+/// the judge is that the tokens equal the eager run's; it is kept only
+/// where it measures faster than the eager head (raced interleaved, best
+/// of three each, on a fixed two-token window), and cached per model ×
+/// machine. Only for models that expose the head's input
+/// ([`crate::models::CausalLm::forward_rows_hidden`]).
+///
+/// # Errors
+/// A generation fails.
+pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32], device: &burn::tensor::Device) -> Result<bool, String> {
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        return Ok(false);
+    }
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let mut cache = m.new_cache();
+    if m.forward_rows_hidden(&prompt[..1], 0, &mut cache, device).is_none() {
+        return Ok(false);
+    }
+    let mut cache = m.new_cache();
+    let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
+    let key = lazy_key(&crate::decode::spec_key(m, vocab, device));
+    if let Some(v) = crate::persist::read(&key) {
+        return Ok(v.trim() == "1");
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+    let opts = crate::decode::SamplerOptions::greedy();
+    let run = |lazy: bool| -> Result<(f64, Vec<u32>), String> {
+        LAZY_OVERRIDE.with(|c| c.set(Some(lazy)));
+        let t = std::time::Instant::now();
+        let g = rt.block_on(crate::decode::speculative_loop_with(
+            m,
+            prompt,
+            ACCEPT_TUNE_TOKENS,
+            &opts,
+            device,
+            |_| std::ops::ControlFlow::Continue(()),
+            Mode::Fixed(2),
+            Some(0),
+        ));
+        LAZY_OVERRIDE.with(|c| c.set(None));
+        let g = g?;
+        Ok((g.ids.len().max(1) as f64 / t.elapsed().as_secs_f64(), g.ids))
+    };
+    let _ = run(false)?; // warm
+    let (mut te, mut tl) = (0f64, 0f64);
+    let mut same = true;
+    for _ in 0..3 {
+        let (a, ia) = run(false)?;
+        let (b, ib) = run(true)?;
+        te = te.max(a);
+        tl = tl.max(b);
+        same &= ia == ib;
+    }
+    let on = same && tl > te * (1.0 + crate::auto::KNOB_SPEED_MARGIN);
+    if trace {
+        eprintln!("mummu::auto: spec lazy head: {tl:.2} tok/s vs eager {te:.2} (same tokens: {same}) -> {}", if on { "on" } else { "off" });
+    }
+    if !machine_busy() {
+        crate::persist::write(&key, if on { "1" } else { "0" });
+    }
+    Ok(on)
+}
+
+/// Lossy speculative acceptance settings (setting 0 exact): a draft is
+/// kept while it is the plain pick or its probability is at least this
+/// share of the plain pick's ([`crate::decode::Picker::accept`]).
+pub const ACCEPT_STEPS: [f32; 5] = [1.0, 0.9, 0.7, 0.5, 0.3];
+
+/// Tokens each acceptance setting is raced over.
+const ACCEPT_TUNE_TOKENS: usize = 48;
+
+fn accept_key(spec_key: &str) -> String {
+    format!("{spec_key}-accept")
+}
+
+/// The acceptance setting [`tune_acceptance`] cached under the model's
+/// spec key (0, exact, when none).
+#[must_use]
+pub fn accept_pick(spec_key: &str) -> usize {
+    crate::persist::read(&accept_key(spec_key)).and_then(|v| v.trim().parse().ok()).map_or(0, |s: usize| s.min(ACCEPT_STEPS.len() - 1))
+}
+
+/// Auto's choice of lossy acceptance for `m` on this machine — speculation
+/// must be as good or better than plain decoding, not identical. Each
+/// setting (mildest first) generates greedily from `prompt` with a fixed
+/// two-token window, raced against the current pick, and is judged by the
+/// text judge's budget: the mean log-probability given up per generated
+/// token (`ln p(pick) − ln p(kept draft)`, 0 for exact) must stay within
+/// [`crate::auto::LOGITS_KL_LIMIT`]. The fastest acceptable setting is
+/// cached (read by [`crate::decode::speculative_loop`] in
+/// [`Mode::Auto`]); `MUMMU_AUTO=off` keeps exact.
+///
+/// # Errors
+/// A generation fails.
+pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32], device: &burn::tensor::Device) -> Result<usize, String> {
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        return Ok(0);
+    }
+    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
+    let mut cache = m.new_cache();
+    let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
+    let key = accept_key(&crate::decode::spec_key(m, vocab, device));
+    if let Some(v) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()) {
+        return Ok(v.min(ACCEPT_STEPS.len() - 1));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+    let opts = crate::decode::SamplerOptions::greedy();
+    let run = |s: usize| -> Result<(f64, f64), String> {
+        let _ = crate::decode::take_spec_regret();
+        let t = std::time::Instant::now();
+        let g = rt.block_on(crate::decode::speculative_loop_with(
+            m,
+            prompt,
+            ACCEPT_TUNE_TOKENS,
+            &opts,
+            device,
+            |_| std::ops::ControlFlow::Continue(()),
+            Mode::Fixed(2),
+            Some(s),
+        ))?;
+        let n = g.ids.len().max(1) as f64;
+        Ok((n / t.elapsed().as_secs_f64(), crate::decode::take_spec_regret() / n))
+    };
+    let _ = run(0)?; // warm
+    let mut cur = 0;
+    for s in 1..ACCEPT_STEPS.len() {
+        // Interleaved, best of two each: other load only ever slows a run.
+        let (mut ts, mut tc, mut regret) = (0f64, 0f64, 0f64);
+        for _ in 0..2 {
+            let (r, g) = run(s)?;
+            ts = ts.max(r);
+            regret = regret.max(g);
+            tc = tc.max(run(cur)?.0);
+        }
+        let d = regret / crate::auto::LOGITS_KL_LIMIT;
+        if trace {
+            eprintln!("mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, judge distance {d:.3}", ACCEPT_STEPS[s], ACCEPT_STEPS[cur]);
+        }
+        if d > 1.0 {
+            break;
+        }
+        if ts > tc * (1.0 + crate::auto::KNOB_SPEED_MARGIN) {
+            cur = s;
+        }
+    }
+    if trace {
+        eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[cur]);
+    }
+    if !machine_busy() {
+        crate::persist::write(&key, &cur.to_string());
+    }
+    Ok(cur)
+}

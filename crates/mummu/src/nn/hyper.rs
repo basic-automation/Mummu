@@ -1,5 +1,5 @@
-//! Hyper-connections: the grouped-norm low-rank stream mixer and the
-//! `2·sigmoid(inject)` combine.
+//! Hyper-connections (generic graph block; first shipped by qwen4exp): the
+//! grouped-norm low-rank stream mixer and the `2·sigmoid(inject)` combine.
 //!
 //! qwen4exp has no `attn_norm`/`ffn_norm`/`output_norm`. Instead the residual
 //! is `H` parallel streams (`[b, t, H·E]`, **stream-major**: stream `s` is
@@ -25,33 +25,13 @@
 use burn::module::{Module, Param};
 use burn::nn::Linear;
 use burn::tensor::{DType, Tensor, activation};
+pub(crate) use crate::nn::linear as linear3;
 use mummu_num::f32_from_usize;
-
-/// `Linear::forward` without touching the weight's shape — the stand-in for
-/// `qwen35::qlinear` until that is `pub(crate)`. burn's `Linear` unsqueezes
-/// the weight to the input rank, and a reshape on **packed** quantized
-/// storage is broken (the physical element count differs from the logical
-/// one), so the FLOAT input is flattened to `[b·t, in]` instead and the
-/// weight goes into the matmul exactly as stored (`[in, out]`). Decode-shape
-/// quantized weights take the packed GEMV, as in qwen35.
-pub(super) fn linear3(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
-    debug_assert!(lin.bias.is_none(), "qwen4exp projections are bias-free");
-    let [b, t, d_in] = x.dims();
-    let weight = lin.weight.val(); // [in, out]
-    let [w_in, d_out] = weight.dims();
-    assert_eq!(
-        w_in, d_in,
-        "projection expects {w_in} input features, got {d_in}"
-    );
-    let x2 = crate::nn::refarith::linear_input2(x.reshape([b * t, d_in]), d_in, d_out);
-    let out = crate::nn::try_q4s_gemv(&x2, &weight).unwrap_or_else(|| x2.matmul(weight));
-    out.reshape([b, t, d_out])
-}
 
 /// A bias-free `Linear` around a ready `[in, out]` weight (possibly packed).
 /// Building the struct directly skips `LinearConfig::init`'s random fill,
 /// which the loader would immediately overwrite.
-pub(super) fn linear_from(weight: Tensor<2>) -> Linear {
+pub(crate) fn linear_from(weight: Tensor<2>) -> Linear {
     Linear {
         weight: Param::from_tensor(weight),
         bias: None,
@@ -65,7 +45,7 @@ pub(super) fn linear_from(weight: Tensor<2>) -> Linear {
 /// `x · rsqrt(mean(x²) + eps)` both keep eps INSIDE the root. The mean is taken
 /// in f32 (as burn's `RmsNorm` does) so an f16 activation cannot overflow the
 /// square.
-pub(super) fn grouped_rms(x: Tensor<3>, gamma: Tensor<1>, groups: usize, eps: f64) -> Tensor<3> {
+pub(crate) fn grouped_rms(x: Tensor<3>, gamma: Tensor<1>, groups: usize, eps: f64) -> Tensor<3> {
     let [b, t, width] = x.dims();
     assert!(
         groups > 0 && width.is_multiple_of(groups),

@@ -21,13 +21,13 @@
 
 use std::path::Path;
 
-use burn::tensor::{Device, Tensor};
+use burn::tensor::Device;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
 use crate::import::ImportError;
-use crate::models::minilm::{self, LoadedMiniLm};
-use crate::models::qwen3::{self, Qwen3Trunk};
+use crate::models::minilm;
+use crate::models::qwen3;
 
 /// How token states become one sentence vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -261,17 +261,12 @@ pub struct Embedding {
     pub truncated: bool,
 }
 
-/// Both boxed: the two loaded models differ in size by hundreds of bytes
-/// of config, and the enum lives once per embedder.
-enum Encoder {
-    MiniLm(Box<LoadedMiniLm>),
-    Qwen3(Box<Qwen3Trunk>),
-}
-
 /// A loaded embedder: model, tokenizer, and the checkpoint's own pooling,
 /// normalization and prompt conventions.
 pub struct Embedder {
-    encoder: Encoder,
+    /// The encoder as an onboarded graph (no head): every embedder runs
+    /// it, then the shared pooling ([`crate::onboard::pool`]).
+    encoder: crate::onboard::Graph,
     tokenizer: Tokenizer,
     sentence: SentenceConfig,
     pooling: Pooling,
@@ -310,7 +305,8 @@ impl Embedder {
                 let lm = minilm::load_from_dir(dir, device)?;
                 let positions = lm.config.max_position_embeddings;
                 Self::assemble(
-                    Encoder::MiniLm(Box::new(lm)),
+                    crate::onboard::ingest::minilm(&lm),
+                    false,
                     tokenizer,
                     sentence,
                     positions,
@@ -319,12 +315,10 @@ impl Embedder {
             }
             "qwen3" => {
                 let trunk = qwen3::load_trunk_from_dir(dir, device)?;
-                let positions = trunk
-                    .config
-                    .max_position_embeddings
-                    .unwrap_or(MAX_EMBED_TOKENS);
+                let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
                 Self::assemble(
-                    Encoder::Qwen3(Box::new(trunk)),
+                    trunk,
+                    true,
                     tokenizer,
                     sentence,
                     positions,
@@ -341,24 +335,18 @@ impl Embedder {
     }
 
     fn assemble(
-        encoder: Encoder,
+        encoder: crate::onboard::Graph,
+        decoder: bool,
         mut tokenizer: Tokenizer,
         sentence: SentenceConfig,
         positions: usize,
         tok_path: &Path,
     ) -> Result<Self, ImportError> {
-        let decoder = matches!(encoder, Encoder::Qwen3(_));
         let pooling = sentence.pooling.unwrap_or(if decoder {
             Pooling::LastToken
         } else {
             Pooling::Mean
         });
-        if !decoder && pooling != Pooling::Mean {
-            return Err(ImportError::Parse {
-                file: tok_path.to_path_buf(),
-                reason: format!("{pooling:?} pooling is not implemented for BERT encoders"),
-            });
-        }
         let max_tokens = sentence
             .max_seq_length
             .unwrap_or(positions)
@@ -389,10 +377,7 @@ impl Embedder {
     /// Width of the vectors this embedder returns.
     #[must_use]
     pub const fn dims(&self) -> usize {
-        match &self.encoder {
-            Encoder::MiniLm(m) => m.config.hidden_size,
-            Encoder::Qwen3(t) => t.config.hidden_size,
-        }
+        self.encoder.hidden
     }
 
     /// Longest input, in tokens, before truncation.
@@ -505,41 +490,14 @@ impl Embedder {
             return Err("empty token input".into());
         }
         let ids = &ids[..ids.len().min(self.max_tokens)];
-        match &self.encoder {
-            Encoder::MiniLm(m) => {
-                // MiniLM pools and normalizes inside its own forward (the
-                // sentence-transformers recipe it was ported with).
-                let mask = vec![1.0f32; ids.len()];
-                m.embed_ids(ids, &mask, device)
-            }
-            Encoder::Qwen3(t) => {
-                let pooled = t.pooled(ids, self.pooling, device);
-                let out = if self.normalize {
-                    l2_normalize(pooled)
-                } else {
-                    pooled
-                };
-                out.into_data_async()
-                    .await
-                    .map_err(|e| format!("embedding readback: {e:?}"))?
-                    .convert::<f32>()
-                    .try_to_vec::<f32>()
-                    .map_err(|e| format!("embedding readback: {e:?}"))
-            }
-        }
+        let out = crate::onboard::pool::embed(&self.encoder, ids, self.pooling, self.normalize, device);
+        out.into_data_async()
+            .await
+            .map_err(|e| format!("embedding readback: {e:?}"))?
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .map_err(|e| format!("embedding readback: {e:?}"))
     }
-}
-
-/// Divide a `[1, d]` row by its L2 norm (floored, so an all-zero row stays
-/// zero rather than becoming NaN — `torch.nn.functional.normalize`'s eps).
-fn l2_normalize(x: Tensor<2>) -> Tensor<2> {
-    let norm = x
-        .clone()
-        .powf_scalar(2.0)
-        .sum_dim(1)
-        .sqrt()
-        .clamp_min(1e-12);
-    x.div(norm)
 }
 
 /// Cosine similarity of two vectors (their dot product when both are
@@ -566,6 +524,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use burn::tensor::Tensor;
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir =
@@ -682,10 +641,10 @@ mod tests {
             burn::tensor::TensorData::new(vec![3.0f32, 4.0], [1, 2]),
             (&device, crate::backend::float_dtype(&device)),
         );
-        let v = l2_normalize(x).into_data().try_to_vec::<f32>().unwrap();
+        let v = crate::onboard::pool::l2_normalize(x).into_data().try_to_vec::<f32>().unwrap();
         assert!((v[0] - 0.6).abs() < 1e-6 && (v[1] - 0.8).abs() < 1e-6);
         let z = Tensor::<2>::zeros([1, 2], &device);
-        let v = l2_normalize(z).into_data().try_to_vec::<f32>().unwrap();
+        let v = crate::onboard::pool::l2_normalize(z).into_data().try_to_vec::<f32>().unwrap();
         assert!(v.iter().all(|x| x.is_finite() && *x == 0.0));
     }
 }

@@ -37,16 +37,16 @@
 // Forward-pass building blocks, one file each so they can be built and
 // oracle-tested independently; `model` assembles them into the causal LM.
 pub mod experts;
-pub mod hc;
+/// Re-exported from [`crate::nn::hyper`] (generic).
+pub use crate::nn::hyper as hc;
 pub mod model;
-pub mod ple;
-mod teacher;
+/// Re-exported from [`crate::nn::ple`] (generic).
+pub use crate::nn::ple;
 
 pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expCache, Qwen4expLayer, load_from_gguf};
 
 use crate::gguf::{GgufFile, GgufValue};
-use crate::models::qwen2::EosIds;
-use crate::models::qwen35::{GdnGate, GdnL2, Qwen35Config};
+use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, GqaAttentionConfig, HeadShape};
 
 /// Upper bound on PLE hash tables and per-layer arrays carried in the
 /// header. The shipped model has 16 head vocabularies, 3 multipliers and 48
@@ -268,13 +268,32 @@ pub struct Qwen4expConfig {
     pub attention_compress_ratios: Vec<usize>,
     /// The tokenizer EOS (`tokenizer.ggml.eos_token_id`).
     pub eos_token_id: u32,
+    /// `qwen4exp.nextn_predict_layers` (absent → 0): the multi-token
+    /// prediction blocks stored AFTER the trunk, at
+    /// `blk.{num_layers}..blk.{num_layers + mtp_layers}`. `num_layers`
+    /// counts the trunk only.
+    pub mtp_layers: usize,
+    /// The compress ratio of each MTP block (`compress_ratios` past the
+    /// trunk); same meaning as [`Self::attention_compress_ratios`].
+    pub mtp_compress_ratios: Vec<usize>,
 }
 
 impl Qwen4expConfig {
     /// Is `layer` a full-attention layer (as opposed to Gated `DeltaNet`)?
     #[must_use]
     pub const fn is_attention(&self, layer: usize) -> bool {
-        (layer + 1).is_multiple_of(self.full_attention_interval)
+        // The MTP blocks after the trunk are attention blocks.
+        layer >= self.num_layers || (layer + 1).is_multiple_of(self.full_attention_interval)
+    }
+
+    /// The QSA compress ratio of block `layer` (trunk or MTP; 0 = dense).
+    #[must_use]
+    pub fn compress_ratio(&self, layer: usize) -> usize {
+        if layer < self.num_layers {
+            self.attention_compress_ratios[layer]
+        } else {
+            self.mtp_compress_ratios.get(layer - self.num_layers).copied().unwrap_or(0)
+        }
     }
 
     /// q/k projection width in the `DeltaNet` mix.
@@ -319,39 +338,54 @@ impl Qwen4expConfig {
         Some(self.indexer_top_k + ratio - 1)
     }
 
-    /// The config the reused qwen35 blocks read ([`crate::models::qwen35::GatedAttention`],
-    /// [`crate::models::qwen35::GatedDeltaNet`]): the same shapes, and the
-    /// `DeltaNet` output gate set to **sigmoid** — qwen4exp's one numerical
-    /// difference from qwen35 in those blocks (llama.cpp
-    /// `llama-qwen4exp.cpp` `build_norm_gated`). `intermediate_size` has no
-    /// qwen4exp meaning (the FFN is the `MoE`) and neither block reads it; it
-    /// carries the shared-expert width only so the field is not a zero.
+    /// The gated full-attention block: the shared [`GqaAttention`] with
+    /// the per-head output gate and q/k `RMSNorm`, bias-free; partial `RoPE`
+    /// over `rope_dim` through the tables' width.
+    ///
+    /// [`GqaAttention`]: crate::nn::GqaAttention
     #[must_use]
-    pub const fn blocks_config(&self) -> Qwen35Config {
-        Qwen35Config {
-            vocab_size: self.vocab_size,
+    pub const fn attention(&self) -> GqaAttentionConfig {
+        GqaAttentionConfig {
             hidden_size: self.hidden_size,
-            num_layers: self.num_layers,
-            num_attention_heads: self.num_attention_heads,
-            num_key_value_heads: self.num_key_value_heads,
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.num_key_value_heads,
             head_dim: self.head_dim,
-            intermediate_size: self.expert_shared_ffn_size,
-            rms_norm_eps: self.rms_norm_eps,
-            rope_theta: self.rope_theta,
-            rope_dim: self.rope_dim,
-            full_attention_interval: self.full_attention_interval,
+            bias: false,
+            qk_norm_eps: Some(self.rms_norm_eps),
+            qk_norm_projection: false,
+            output_gate: true,
+            out_bias: false,
+        }
+    }
+
+    /// The attention head geometry.
+    #[must_use]
+    pub const fn head_shape(&self) -> HeadShape {
+        HeadShape {
+            num_heads: self.num_attention_heads,
+            num_kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+        }
+    }
+
+    /// The shared Gated `DeltaNet` block's config, with its output gate set
+    /// to **sigmoid** — qwen4exp's one numerical difference from qwen35 in
+    /// that block (llama.cpp `llama-qwen4exp.cpp` `build_norm_gated`).
+    #[must_use]
+    pub const fn gdn(&self) -> GatedDeltaNetConfig {
+        GatedDeltaNetConfig {
+            hidden_size: self.hidden_size,
             conv_kernel: self.conv_kernel,
             d_inner: self.d_inner,
             d_state: self.d_state,
             n_k_heads: self.n_k_heads,
             n_v_heads: self.n_v_heads,
-            gdn_gate: GdnGate::Sigmoid,
+            eps: self.rms_norm_eps,
+            gate: GdnGate::Sigmoid,
             // llama.cpp qwen4exp.cpp build_gdn_l2_norm and transformers'
             // l2norm: x / sqrt(‖x‖² + ε). The clamp form missed llama.cpp's
             // keys by up to 2.8e-2 on real prompts (see GdnL2).
-            gdn_l2: GdnL2::AddEps,
-            eos_token_id: EosIds::One(self.eos_token_id),
-            hadamard: None,
+            l2: GdnL2::AddEps,
         }
     }
 
@@ -408,7 +442,17 @@ impl Qwen4expConfig {
         let vocab_size = usize::try_from(*embd.dims.get(1).ok_or("token_embd is not 2-D")?)
             .expect("vocab fits usize");
 
-        let num_layers = usize_at("qwen4exp.block_count")?;
+        let block_count = usize_at("qwen4exp.block_count")?;
+        // The MTP (nextn) blocks ride after the trunk in the same block
+        // numbering; the trunk is everything before them.
+        let mtp_layers = f
+            .get("qwen4exp.nextn_predict_layers")
+            .and_then(non_negative)
+            .map_or(Ok(0), |v| usize::try_from(v).map_err(|_| "nextn_predict_layers does not fit usize".to_string()))?;
+        let num_layers = block_count
+            .checked_sub(mtp_layers)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| format!("{mtp_layers} MTP layers leave no trunk of {block_count} blocks"))?;
         let full_attention_interval = usize_at("qwen4exp.full_attention_interval")?;
         if full_attention_interval == 0 {
             return Err("full_attention_interval must be non-zero".into());
@@ -422,7 +466,8 @@ impl Qwen4expConfig {
         }
 
         let ple_layers = ple_layers(f, num_layers)?;
-        let attention_compress_ratios = compress_ratios(f, num_layers)?;
+        let mut attention_compress_ratios = compress_ratios(f, block_count)?;
+        let mtp_compress_ratios = attention_compress_ratios.split_off(num_layers);
         let PleHashArrays {
             multipliers: ple_layer_multipliers,
             head_offsets: ple_head_offsets,
@@ -476,6 +521,8 @@ impl Qwen4expConfig {
                 .map(|v| u32::try_from(v).map_err(|_| "PLE image token id does not fit u32"))
                 .transpose()?,
             attention_compress_ratios,
+            mtp_layers,
+            mtp_compress_ratios,
             eos_token_id: u32::try_from(
                 f.get("tokenizer.ggml.eos_token_id")
                     .and_then(GgufValue::as_u64)
@@ -500,8 +547,9 @@ impl Qwen4expConfig {
     /// that is zero or exceeds the expert count; a PLE layer that is an
     /// attention layer; a PLE layer with an empty embedding; a non-zero
     /// compress ratio on a `DeltaNet` layer; or a `DeltaNet`/attention
-    /// layout the reused qwen35 blocks refuse
-    /// ([`Qwen35Config::validate`]).
+    /// layout the shared blocks refuse ([`GatedDeltaNetConfig::validate`],
+    /// an odd `rope_dim` or one wider than the head, a zero attention
+    /// interval).
     pub fn validate(&self) -> Result<(), String> {
         if self.hyper_connection_count < 2 || self.hyper_connection_low_rank == 0 {
             // llama.cpp and transformers both refuse hc <= 1: nothing to mix.
@@ -532,7 +580,16 @@ impl Qwen4expConfig {
                 ));
             }
         }
-        self.blocks_config().validate()
+        if self.rope_dim > self.head_dim || !self.rope_dim.is_multiple_of(2) {
+            return Err(format!(
+                "rope_dim ({}) must be even and <= head_dim ({})",
+                self.rope_dim, self.head_dim
+            ));
+        }
+        if self.full_attention_interval == 0 {
+            return Err("degenerate full_attention_interval".into());
+        }
+        self.gdn().validate()
     }
 }
 
@@ -604,6 +661,8 @@ mod tests {
                 .map(|l| if (l + 1) % 4 == 0 { 4 } else { 0 })
                 .collect(),
             eos_token_id: 248_046,
+            mtp_layers: 0,
+            mtp_compress_ratios: Vec::new(),
         }
     }
 
@@ -657,11 +716,12 @@ mod tests {
         // blocks; a silu gate or the clamp L2 form computes a plausible,
         // wrong model (the clamp form moved Flash-Next's layer-28 DeltaNet
         // output by 1.5e-2 against llama.cpp).
-        let b = shipped().blocks_config();
-        assert_eq!(b.gdn_gate, GdnGate::Sigmoid);
-        assert_eq!(b.gdn_l2, GdnL2::AddEps);
+        let c = shipped();
+        let b = c.gdn();
+        assert_eq!(b.gate, GdnGate::Sigmoid);
+        assert_eq!(b.l2, GdnL2::AddEps);
         assert_eq!(b.conv_dim(), 10_240);
-        assert_eq!((b.hidden_size, b.head_dim, b.rope_dim), (2560, 256, 64));
+        assert_eq!((b.hidden_size, c.head_dim, c.rope_dim), (2560, 256, 64));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use burn::tensor::{Device, Tensor};
 
 use mummu::models::CausalLm;
-use mummu::models::olmoe::{self, LoadedOlmoeQ};
+use mummu::models::olmoe::{self, LoadedOlmoe};
 use mummu::nn::{ExpertExec, ExpertPool};
 use mummu::pack::{Pack, Precision};
 use mummu::tier::{
@@ -123,13 +123,13 @@ struct Gate {
 }
 
 impl Gate {
-    fn logits_of(&self, m: &LoadedOlmoeQ) -> Tensor<2> {
+    fn logits_of(&self, m: &LoadedOlmoe) -> Tensor<2> {
         let mut cache = m.new_cache();
         m.forward(&self.prompt, 0, &mut cache, &self.device)
     }
 
     /// Greedy-decode the prompt through `model` and decode the ids.
-    async fn greedy_text(&self, model: &LoadedOlmoeQ, what: &str) -> (Vec<u32>, String) {
+    async fn greedy_text(&self, model: &LoadedOlmoe, what: &str) -> (Vec<u32>, String) {
         let ids = model
             .generate(
                 &self.prompt,
@@ -189,7 +189,7 @@ impl Gate {
     /// 2. A genuinely mixed plan: f32 on the GPU (if present), int8/int4 on
     ///    the CPU. Returns the devices, the plan, the pool and the model for
     ///    the hot-swap stage.
-    async fn stage_mixed_plan(&self) -> (Vec<TierDevice>, TierPlan, Arc<ExpertPool>, LoadedOlmoeQ) {
+    async fn stage_mixed_plan(&self) -> (Vec<TierDevice>, TierPlan, Arc<ExpertPool>, LoadedOlmoe) {
         let gib = u64::from(1u32 << 30);
         let mut devices = vec![TierDevice {
             name: "cpu".into(),
@@ -259,7 +259,7 @@ impl Gate {
         devices: &[TierDevice],
         plan: &TierPlan,
         pool: &ExpertPool,
-        mixed: &LoadedOlmoeQ,
+        mixed: &LoadedOlmoe,
     ) {
         let hits = pool.take_hits();
         let mut hotness = Vec::new();

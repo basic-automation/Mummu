@@ -6,8 +6,9 @@
 //! recipe — the checkpoint's `pooler.*` weights are intentionally unused).
 //!
 //! Ported from laurelane's implementation (cosine ~1.0 vs the Candle BERT on
-//! identical weights). BERT's bidirectional attention and `LayerNorm` differ
-//! from the causal GQA blocks in `nn`, so this file is self-contained.
+//! identical weights). Every op is the shared `nn` one: attention is
+//! [`GqaAttention::forward_bidirectional`] (no `RoPE`, no cache, `o_proj`
+//! bias), every projection [`crate::nn::linear`]; this file only wires them.
 //!
 //! The library takes token ids + attention mask and returns embeddings; the
 //! caller owns tokenization (HF `tokenizers` in the integration tests).
@@ -18,7 +19,8 @@ use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, PytorchStore, SafetensorsStore};
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
-use mummu_num::f32_from_usize;
+
+use crate::nn::{GqaAttention, GqaAttentionConfig, HeadShape, linear};
 
 use crate::import::{
     FloatCastAdapter, ImportError, WeightsFile, load_checked, required_file, weights_file,
@@ -75,10 +77,8 @@ pub struct Embeddings {
 /// onto these at load).
 #[derive(Module, Debug)]
 pub struct EncoderLayer {
-    pub query: Linear,
-    pub key: Linear,
-    pub value: Linear,
-    pub attn_output: Linear,
+    /// q/k/v + output dense (`o_proj`, biased).
+    pub attention: GqaAttention,
     pub attn_layer_norm: LayerNorm,
     pub intermediate: Linear,
     pub output: Linear,
@@ -98,17 +98,31 @@ pub struct LoadedMiniLm {
     pub config: BertConfig,
 }
 
+/// BERT attention: full multi-head (kv heads = heads), biased everywhere.
+fn attn_config(cfg: &BertConfig) -> GqaAttentionConfig {
+    let nh = cfg.num_attention_heads;
+    GqaAttentionConfig {
+        hidden_size: cfg.hidden_size,
+        num_heads: nh,
+        num_kv_heads: nh,
+        head_dim: cfg.hidden_size / nh,
+        bias: true,
+        qk_norm_eps: None,
+        qk_norm_projection: false,
+        out_bias: true,
+        output_gate: false,
+    }
+}
+
 fn build(cfg: &BertConfig, device: &Device) -> Bert {
     let h = cfg.hidden_size;
     let eps = cfg.layer_norm_eps;
     let lin = |i: usize, o: usize| LinearConfig::new(i, o).init(device);
     let ln = || LayerNormConfig::new(h).with_epsilon(eps).init(device);
+    let attn = attn_config(cfg);
     let layers = (0..cfg.num_hidden_layers)
         .map(|_| EncoderLayer {
-            query: lin(h, h),
-            key: lin(h, h),
-            value: lin(h, h),
-            attn_output: lin(h, h),
+            attention: attn.init(device),
             attn_layer_norm: ln(),
             intermediate: lin(h, cfg.intermediate_size),
             output: lin(cfg.intermediate_size, h),
@@ -131,12 +145,20 @@ const KEY_REMAPS: &[(&str, &str)] = &[
     (r"^bert\.", ""), // some checkpoints prefix `bert.`
     (r"^embeddings\.LayerNorm\.", "embeddings.layer_norm."),
     (
-        r"^encoder\.layer\.(\d+)\.attention\.self\.(query|key|value)\.",
-        "layers.$1.$2.",
+        r"^encoder\.layer\.(\d+)\.attention\.self\.query\.",
+        "layers.$1.attention.q_proj.",
+    ),
+    (
+        r"^encoder\.layer\.(\d+)\.attention\.self\.key\.",
+        "layers.$1.attention.k_proj.",
+    ),
+    (
+        r"^encoder\.layer\.(\d+)\.attention\.self\.value\.",
+        "layers.$1.attention.v_proj.",
     ),
     (
         r"^encoder\.layer\.(\d+)\.attention\.output\.dense\.",
-        "layers.$1.attn_output.",
+        "layers.$1.attention.o_proj.",
     ),
     (
         r"^encoder\.layer\.(\d+)\.attention\.output\.LayerNorm\.",
@@ -226,45 +248,34 @@ fn layer_forward(
     layer: &EncoderLayer,
     x: Tensor<3>,
     add_mask: &Tensor<4>,
-    num_heads: usize,
+    shape: HeadShape,
 ) -> Tensor<3> {
-    let [b, n, h] = x.dims();
-    debug_assert!(h.is_multiple_of(num_heads), "hidden not divisible by heads");
-    let hd = h / num_heads;
-
-    let query = layer
-        .query
-        .forward(x.clone())
-        .reshape([b, n, num_heads, hd])
-        .swap_dims(1, 2);
-    let keys = layer
-        .key
-        .forward(x.clone())
-        .reshape([b, n, num_heads, hd])
-        .swap_dims(1, 2);
-    let values = layer
-        .value
-        .forward(x.clone())
-        .reshape([b, n, num_heads, hd])
-        .swap_dims(1, 2);
-
-    let scale = 1.0 / f32_from_usize(hd).sqrt();
-    let scores = query
-        .matmul(keys.swap_dims(2, 3))
-        .mul_scalar(scale)
-        .add(add_mask.clone());
-    let probs = activation::softmax(scores, 3);
-    let ctx = probs.matmul(values).swap_dims(1, 2).reshape([b, n, h]);
-
-    // Self-attention output: dense → LayerNorm(+ residual).
-    let x = layer
-        .attn_layer_norm
-        .forward(layer.attn_output.forward(ctx).add(x));
+    // Self-attention (output dense included) → LayerNorm(+ residual).
+    let attn = layer
+        .attention
+        .forward_bidirectional(x.clone(), shape, Some(add_mask));
+    let x = layer.attn_layer_norm.forward(attn.add(x));
     // Feed-forward: dense → exact GeLU → dense → LayerNorm(+ residual).
-    let inter = activation::gelu(layer.intermediate.forward(x.clone()));
+    let inter = activation::gelu(linear(&layer.intermediate, x.clone()));
     layer
         .output_layer_norm
-        .forward(layer.output.forward(inter).add(x))
+        .forward(linear(&layer.output, inter).add(x))
+}
+
+/// A random-weight toy, for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn toy_for_tests(device: &Device) -> LoadedMiniLm {
+    let config = BertConfig {
+        vocab_size: 50,
+        hidden_size: 16,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        intermediate_size: 32,
+        max_position_embeddings: 64,
+        type_vocab_size: 2,
+        layer_norm_eps: 1e-12,
+    };
+    LoadedMiniLm { model: build(&config, device), config }
 }
 
 impl LoadedMiniLm {
@@ -325,8 +336,9 @@ impl LoadedMiniLm {
             .mul_scalar(-1e30);
 
         let mut x = embeddings_forward(&self.model.embeddings, &id_t, device);
+        let shape = attn_config(&self.config).head_shape();
         for layer in &self.model.layers {
-            x = layer_forward(layer, x, &add_mask, self.config.num_attention_heads);
+            x = layer_forward(layer, x, &add_mask, shape);
         }
 
         // Masked mean pool → L2 normalize.

@@ -1,0 +1,582 @@
+//! The block IR: a [`Graph`] of [`Node`]s over the canonical shared blocks
+//! in [`crate::nn`]. Every node owns the `nn` module it runs (the very
+//! module the per-family loader built, moved in — no second weight copy)
+//! and records where it came from ([`Origin`]).
+//!
+//! Values flow through numbered [`Slot`]s (`[b, t, d]` tensors). A node
+//! reads its input slots and writes one output slot; [`Graph::finalize`]
+//! works out, per input, whether the read is the slot's last before it is
+//! overwritten, so the runner MOVES the tensor instead of cloning it (a
+//! uniquely held tensor lets the backend reuse its buffer — the same
+//! ownership the hand-written forwards had).
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
+
+use crate::nn::{
+    ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, MoeFfn, ShortConv,
+};
+
+/// A value slot index.
+pub type Slot = usize;
+
+/// How a node's weights relate to the checkpoint's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Origin {
+    /// The checkpoint's own op (or an algebraic identity of it).
+    Exact,
+    /// Trained to imitate the original op; `score` is the gate's
+    /// similarity (1.0 = indistinguishable on the gate's samples).
+    Distilled { score: f32 },
+    /// A dense op split into experts/clusters; `score` as above.
+    Partitioned { score: f32 },
+}
+
+/// Rotary position embedding of an attention node.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rope {
+    /// Rotated width per head (`head_dim` unless partial `RoPE`).
+    pub dim: usize,
+    pub theta: f32,
+}
+
+/// Which attention the node runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttnKind {
+    /// Causal self-attention with a KV cache (decoders).
+    Causal,
+    /// Full bidirectional, no cache, no `RoPE` (encoders).
+    Bidirectional,
+    /// Full self-attention without `RoPE` through the unrotated path (an
+    /// encoder–decoder's encoder: no mask, no cache).
+    Full,
+    /// Cross-attention over a memory (encoder output) projected once into
+    /// state `memory` ([`Graph::set_memory`]); no `RoPE`, no mask.
+    Cross { memory: usize },
+}
+
+/// The dense→experts split of an FFN node (see [`super::moe`]): its row of
+/// the shared pool. A partitioned pack's remote clusters are the row's far
+/// tier ([`ExpertPool::has_far`]), run beside the near tier's whole layer.
+pub struct PartFfn {
+    pub pool: Arc<ExpertPool>,
+    /// This FFN's row in `pool`.
+    pub layer: usize,
+}
+
+/// A folded Hadamard basis's per-device constants (the source is the
+/// model's runtime; each node resolves it on its own device).
+#[derive(Clone)]
+pub struct Rot(pub Arc<dyn Fn(&burn::tensor::Device) -> Arc<crate::nn::hadamard::DeviceConsts> + Send + Sync>);
+
+impl Rot {
+    /// The constants on `device`.
+    #[must_use]
+    pub fn on(&self, device: &burn::tensor::Device) -> Arc<crate::nn::hadamard::DeviceConsts> {
+        (self.0)(device)
+    }
+}
+
+/// A node's folded projections: which weights are stored in the rotated
+/// basis, and the rotation.
+#[derive(Clone)]
+pub struct Folds {
+    pub rot: Rot,
+    pub folds: crate::nn::hadamard::LayerFolds,
+}
+
+impl Folds {
+    /// The block-level fold argument on `device`.
+    #[must_use]
+    pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
+        crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
+    }
+}
+
+/// Conv parameters of the (pending) shared conv lowering — another branch
+/// builds `nn::conv`'s shifted-GEMM `Conv1d`; this records the op only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConvSpec {
+    pub in_ch: usize,
+    pub out_ch: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub dilation: usize,
+    pub groups: usize,
+    pub padding: usize,
+    pub causal: bool,
+}
+
+/// Recurrence direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Fwd,
+    Bwd,
+    Bi,
+}
+
+/// Expert routing of a [`RoutedFfn`]: router logits `[n, n_experts]`
+/// (host, row-major), `n`, `n_experts`, `k` → per expert its `(row, weight)`
+/// list (the pool's `run_routed_host` members).
+pub type RouteFn = fn(&[f32], usize, usize, usize) -> Result<Vec<Vec<(usize, f32)>>, String>;
+
+/// A routed mixture whose experts — routed AND shared — are one row of the
+/// shared [`ExpertPool`]: the routed ones run on the host over the router's
+/// top-k, the shared one is the row's whole weights (keep-all, fused),
+/// scaled per token by `sigmoid(x · shared_gate)`.
+pub struct RoutedFfn {
+    /// `hidden → n_experts`, a plain f32 matmul (never activation-quantized).
+    pub router: Linear,
+    pub n_experts: usize,
+    /// The model's own top-k (the pool's knob may cap it).
+    pub top_k: usize,
+    pub route: RouteFn,
+    pub pool: Arc<ExpertPool>,
+    pub layer: usize,
+    /// The shared expert's per-token gate vector `[hidden]`; the shared
+    /// expert itself is `pool`'s whole weights of `layer`.
+    pub shared_gate: Option<burn::module::Param<burn::tensor::Tensor<1>>>,
+    /// The next routed layer's router: the pool's lookahead prefetch.
+    pub next_router: Option<Linear>,
+}
+
+/// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
+/// table, mixed into the residual streams through a dilated causal conv.
+pub struct PleNode {
+    pub block: crate::nn::ple::PleBlock,
+    pub input: Arc<crate::nn::ple::PleInput>,
+    pub state: usize,
+    /// The last PLE node of the graph: it advances the hash history.
+    pub advance: bool,
+}
+
+/// See [`Block::MtpInput`].
+pub struct MtpInput {
+    /// `2E → E`.
+    pub eh_proj: Linear,
+    /// Over `E`.
+    pub enorm: RmsNorm,
+    /// Over the whole `S·E` row.
+    pub hnorm: RmsNorm,
+    pub streams: usize,
+    pub hidden: usize,
+}
+
+/// One canonical block.
+pub enum Block {
+    /// Token ids → `[1, t, hidden]` (the graph's input).
+    Embed(Embedding),
+    /// Learned absolute positions (and token-type 0) added to the input:
+    /// BERT-style encoders.
+    PosEmbed { pos: Embedding, types: Option<Embedding> },
+    RmsNorm(RmsNorm),
+    LayerNorm(LayerNorm),
+    Linear(Linear),
+    /// GQA attention. `output_gate` is read off the loaded `q_proj` width
+    /// by the block itself; it is recorded here for the graph's reader.
+    Attn {
+        attn: GqaAttention,
+        kind: AttnKind,
+        shape: HeadShape,
+        rope: Option<Rope>,
+        output_gate: bool,
+        /// Index into the cache's per-node state.
+        state: usize,
+        /// Folded projections, when the checkpoint stores some rotated.
+        had: Option<Folds>,
+    },
+    Delta {
+        net: GatedDeltaNet,
+        cfg: GatedDeltaNetConfig,
+        state: usize,
+        had: Option<Folds>,
+    },
+    /// Apply (or invert) a Hadamard rotation: a rotated token table's
+    /// restore after the gather, a folded head's input.
+    Rotate { rot: Rot, inverse: bool },
+    ShortConv {
+        conv: ShortConv,
+        kernel: usize,
+        state: usize,
+    },
+    /// A converted FFN: its row of the shared expert pool (the only FFN
+    /// path — see [`super::moe`]).
+    Ffn(PartFfn),
+    /// A native mixture of experts.
+    Moe {
+        ffn: MoeFfn,
+        top_k: usize,
+        norm_topk_prob: bool,
+        pool: Option<(Arc<ExpertPool>, usize)>,
+    },
+    Add,
+    Mul,
+    /// Exact (erf) `GELU`.
+    Gelu,
+    /// The lm head over the last (or every, under `logit_rows`) position:
+    /// the graph's output, `[rows, vocab]`.
+    Head(Head),
+    /// The graph's input features (`[b, c, t]` or `[b, t, d]`), given to
+    /// the run instead of token ids: an encoder's mel frames.
+    Features,
+    /// The shared 1-D conv ([`crate::nn::Conv`], `[b, ci, t]` →
+    /// `[b, co, t']`).
+    Conv(crate::nn::Conv),
+    /// Swap the time and channel axes (`[b, c, t]` ↔ `[b, t, c]`).
+    Transpose,
+    /// Learned absolute positions `past..past + t` added (a sliced table,
+    /// `t` from the input).
+    PosSlice(Embedding),
+    /// Hyper-connection stream expansion: `[b, t, E]` → `H` identical
+    /// stream-major copies `[b, t, H·E]` (the residual's start).
+    HcExpand { streams: usize },
+    /// Hyper-connection mix: residual streams `[b, t, H·E]` → the block
+    /// input `[b, t, E]`, with the raw inject logits `[b, t, H]` appended
+    /// on the last axis when the mixer has them (`[b, t, E + H]`; read the
+    /// halves with [`Block::Narrow`] / [`Block::HcCombine`]).
+    HcMix(crate::nn::hyper::HyperConnection),
+    /// Hyper-connection combine: inputs `(res, block_out, mix)` →
+    /// `res[s] + block_out · 2·sigmoid(inject[s] / H)`, `inject` the last
+    /// `H` columns of `mix`.
+    HcCombine { streams: usize },
+    /// Repeat rows by integer counts ([`crate::nn::expand`]): inputs
+    /// `(x [b, t, d], lengths [b, t, 1])`, `lengths` rounded half-to-even
+    /// and clamped to at least `min`; output `[b, Σ counts, d]` (batch 1).
+    /// Duration alignment, or any per-row upsampling.
+    Expand { min: u32 },
+    /// Columns `start..start + len` of the last axis.
+    Narrow { start: usize, len: usize },
+    /// The positions the head reads ([`crate::models::logit_span`]): every
+    /// op after it is per token, so only those rows are computed.
+    LogitSpan,
+    /// The per-layer n-gram embedding.
+    Ple(PleNode),
+    /// The sparse-attention (QSA) indexer ahead of an attention node
+    /// ([`crate::nn::qsa`]): caches its raw keys in state `state`, and
+    /// when a query would keep fewer than every visible cell, hands the
+    /// NEXT attention node a mask of the kept cells in place of the causal
+    /// mask. Passes its input through.
+    Indexer { indexer: Arc<crate::nn::qsa::QsaIndexer>, state: usize },
+    /// A routed mixture plus shared expert over the shared pool.
+    Routed(RoutedFfn),
+    /// A multi-token-prediction head's input: the input row is
+    /// `[embed(tok) (E) | h (S·E)]`; the output, per residual stream `s`,
+    /// `eh_proj(cat(enorm(embed), hnorm(h)[s]))` → `[b, t, S·E]` (`S` = 1
+    /// without hyper-connections: the plain `DeepSeek` MTP input).
+    MtpInput(MtpInput),
+    /// Pass-through that keeps a copy of its input as the forward's tapped
+    /// hidden state ([`super::GraphCache::tap`]): what an MTP drafter reads.
+    Tap,
+    /// Pending: the shared `Conv1d` (shifted GEMM) — `nn::conv` on
+    /// `claude/onboard-conv`.
+    Conv1d(ConvSpec),
+    /// Pending: transposed conv, lowered to a polyphase `Conv1d` set.
+    ConvT1d(ConvSpec),
+    /// Reference-only LSTM: a distillation source, never a run target.
+    Lstm { dir: Dir, hidden: usize },
+}
+
+/// The lm head.
+pub enum Head {
+    Linear(Linear),
+    /// Tied to the graph's [`Block::Embed`] weight.
+    Tied,
+}
+
+impl Block {
+    /// Short name (graph dumps, errors).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Embed(_) => "embed",
+            Self::PosEmbed { .. } => "pos_embed",
+            Self::Gelu => "gelu",
+            Self::RmsNorm(_) => "rms_norm",
+            Self::LayerNorm(_) => "layer_norm",
+            Self::Linear(_) => "linear",
+            Self::Attn { .. } => "attn",
+            Self::Delta { .. } => "delta",
+            Self::Rotate { .. } => "rotate",
+            Self::ShortConv { .. } => "short_conv",
+            Self::Ffn(_) => "ffn",
+            Self::Moe { .. } => "moe",
+            Self::Add => "add",
+            Self::Mul => "mul",
+            Self::Head(_) => "head",
+            Self::Features => "features",
+            Self::Conv(_) => "conv",
+            Self::Transpose => "transpose",
+            Self::PosSlice(_) => "pos_slice",
+            Self::HcExpand { .. } => "hc_expand",
+            Self::HcMix(_) => "hc_mix",
+            Self::HcCombine { .. } => "hc_combine",
+            Self::Expand { .. } => "expand",
+            Self::Narrow { .. } => "narrow",
+            Self::LogitSpan => "logit_span",
+            Self::Ple(_) => "ple",
+            Self::Indexer { .. } => "indexer",
+            Self::Routed(_) => "routed_moe",
+            Self::MtpInput(_) => "mtp_input",
+            Self::Tap => "tap",
+            Self::Conv1d(_) => "conv1d",
+            Self::ConvT1d(_) => "conv_t1d",
+            Self::Lstm { .. } => "lstm",
+        }
+    }
+
+    /// The per-generation state this block carries, if any.
+    #[must_use]
+    pub const fn state(&self) -> Option<(usize, StateKind)> {
+        match self {
+            Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
+            Self::Attn { kind: AttnKind::Cross { memory }, .. } => Some((*memory, StateKind::Memory)),
+            Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
+            Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
+            Self::Ple(p) => Some((p.state, StateKind::Ple)),
+            Self::Indexer { state, .. } => Some((*state, StateKind::Index)),
+            _ => None,
+        }
+    }
+}
+
+/// What a stateful node keeps between forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StateKind {
+    Kv,
+    Delta,
+    Conv,
+    /// PLE conv history + n-gram hash window.
+    Ple,
+    /// A cross-attention memory's projected k/v (set once per input).
+    Memory,
+    /// A QSA indexer's raw and pooled keys.
+    Index,
+}
+
+/// A diagnostic name on a node's output: what the graph trace prints and
+/// what teacher forcing replaces/compares (llama.cpp's tensor name and
+/// occurrence, so a dump lines up), see [`super::diag`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub name: String,
+    pub occ: usize,
+    /// Groups the trace prints per row (residual streams).
+    pub groups: usize,
+    /// The PLE output of this layer, which llama.cpp does not name (the
+    /// teacher rebuilds it from its parts).
+    pub ple_out: Option<usize>,
+}
+
+impl Tag {
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into(), occ: 0, groups: 1, ple_out: None }
+    }
+    #[must_use]
+    pub const fn occ(mut self, occ: usize) -> Self {
+        self.occ = occ;
+        self
+    }
+    #[must_use]
+    pub const fn groups(mut self, groups: usize) -> Self {
+        self.groups = groups;
+        self
+    }
+}
+
+/// One graph node.
+pub struct Node {
+    pub block: Block,
+    pub inputs: Vec<Slot>,
+    /// Per input: move it out of its slot (last read) instead of cloning.
+    pub take: Vec<bool>,
+    pub output: Slot,
+    pub origin: Origin,
+    /// Where the node runs (its weights' device); `None` = the run's
+    /// device. Inputs move here when they live elsewhere — a model split
+    /// across devices crosses once per change of placement.
+    pub device: Option<burn::tensor::Device>,
+    /// Diagnostic name of the output (trace / teacher forcing).
+    pub tag: Option<Tag>,
+}
+
+/// What a graph consumes and produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modality {
+    /// Token ids in, next-token logits out.
+    CausalLm,
+    /// Token ids in, final hidden states out (no head): embedders.
+    Encoder,
+    /// Features in ([`Block::Features`]), hidden states out: the encoder
+    /// half of an encoder–decoder.
+    FeatureEncoder,
+}
+
+/// A whole model.
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub num_slots: usize,
+    /// One entry per state index the nodes name.
+    pub state: Vec<StateKind>,
+    pub modality: Modality,
+    pub hidden: usize,
+    pub vocab: usize,
+    pub eos: Vec<u32>,
+    /// Trained context length, when the checkpoint says.
+    pub max_positions: Option<usize>,
+    /// The static (captured) decode step is allowed — set by
+    /// [`super::static_step::tune`] when it measures faster.
+    pub static_on: Arc<AtomicBool>,
+    /// A drafting-only copy of the head (Q4 on the host), made on first
+    /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
+    /// has no such copy. Never used for an output token.
+    pub draft_head: Arc<std::sync::OnceLock<Option<burn::tensor::Tensor<2>>>>,
+    /// Trimmed drafting heads by vocabulary size ([`crate::spec::TRIM_SIZES`]):
+    /// the token ids each covers and its weight `[hidden, n]`, built in the
+    /// background on first use by a drafter (`None` while building).
+    pub trim_heads: super::run::TrimHeads,
+    /// The checkpoint's multi-token-prediction graph, when it has one: the
+    /// graph then drafts through it ([`super::mtp::MtpDrafter`]) from the
+    /// rows its [`Block::Tap`] records.
+    pub mtp: Option<Arc<Graph>>,
+}
+
+impl Graph {
+    /// Register every float linear of the graph (projections, attention,
+    /// `DeltaNet`, short-conv projections, the head, the converted FFNs'
+    /// whole weights) with the load-time precision knob under `group`
+    /// ([`crate::nn::precision`]).
+    pub fn register_float_linears(&self, group: &str) {
+        use crate::nn::precision::register_module as reg;
+        let mut pools: Vec<Arc<ExpertPool>> = Vec::new();
+        for n in &self.nodes {
+            match &n.block {
+                Block::Linear(l) | Block::Head(Head::Linear(l)) => reg(l, group),
+                Block::Attn { attn, .. } => reg(attn, group),
+                Block::Delta { net, .. } => reg(net, group),
+                Block::ShortConv { conv, .. } => reg(&conv.in_proj, group),
+                Block::Ffn(p) if !pools.iter().any(|q| Arc::ptr_eq(q, &p.pool)) => pools.push(Arc::clone(&p.pool)),
+                _ => {}
+            }
+        }
+        for pool in pools {
+            for l in 0..pool.num_layers() {
+                if let Some(w) = pool.whole_weights(l) {
+                    reg(&w, group);
+                }
+            }
+        }
+    }
+
+    /// An empty graph.
+    #[must_use]
+    pub fn new(modality: Modality, hidden: usize, vocab: usize, eos: Vec<u32>) -> Self {
+        Self {
+            nodes: Vec::new(),
+            num_slots: 0,
+            state: Vec::new(),
+            modality,
+            hidden,
+            vocab,
+            eos,
+            max_positions: None,
+            static_on: Arc::new(AtomicBool::new(false)),
+            draft_head: Arc::default(),
+            trim_heads: Arc::default(),
+            mtp: None,
+        }
+    }
+
+    /// A fresh state index of `kind`.
+    pub fn new_state(&mut self, kind: StateKind) -> usize {
+        self.state.push(kind);
+        self.state.len() - 1
+    }
+
+    /// Append a node; returns its index.
+    pub fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, origin: Origin) -> usize {
+        self.num_slots = self
+            .num_slots
+            .max(output + 1)
+            .max(inputs.iter().max().map_or(0, |m| m + 1));
+        self.nodes.push(Node {
+            block,
+            take: vec![false; inputs.len()],
+            inputs: inputs.to_vec(),
+            output,
+            origin,
+            device: None,
+            tag: None,
+        });
+        self.nodes.len() - 1
+    }
+
+    /// Compute the move-vs-clone flags and check the graph is runnable:
+    /// every input slot is written before it is read, state indices are in
+    /// range and of the kind their node needs.
+    ///
+    /// # Errors
+    /// The first violation found.
+    pub fn finalize(&mut self) -> Result<(), String> {
+        let mut written = vec![false; self.num_slots];
+        for (i, n) in self.nodes.iter().enumerate() {
+            for &s in &n.inputs {
+                if !written[s] {
+                    return Err(format!("node {i} ({}) reads slot {s} before any write", n.block.name()));
+                }
+            }
+            if let Some((idx, kind)) = n.block.state()
+                && self.state.get(idx) != Some(&kind)
+            {
+                return Err(format!("node {i} ({}) names state {idx} of the wrong kind", n.block.name()));
+            }
+            written[n.output] = true;
+        }
+        // Backward pass: a read is the last one when no later node reads
+        // the slot before a later node overwrites it (or the graph ends).
+        let mut live = vec![false; self.num_slots];
+        for n in self.nodes.iter_mut().rev() {
+            live[n.output] = false;
+            for (k, &s) in n.inputs.iter().enumerate() {
+                // Reading the same slot twice in one node: only the last
+                // occurrence may move.
+                let again = n.inputs[k + 1..].contains(&s);
+                n.take[k] = !live[s] && !again;
+            }
+            for &s in &n.inputs {
+                live[s] = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Name node `i`'s output for the diagnostics.
+    pub fn tag(&mut self, i: usize, tag: Tag) {
+        self.nodes[i].tag = Some(tag);
+    }
+
+    /// One line per node — for logs and tests.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        let mut out = String::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            use std::fmt::Write;
+            let _ = writeln!(out, "{i:4} {:<10} {:?} -> {} {:?}", n.block.name(), n.inputs, n.output, n.origin);
+        }
+        out
+    }
+
+    /// Indices of the FFN nodes, in order (their ordinal is the
+    /// partition's layer index).
+    #[must_use]
+    pub fn ffn_nodes(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| matches!(n.block, Block::Ffn(_)))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}

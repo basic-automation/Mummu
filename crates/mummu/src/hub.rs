@@ -349,6 +349,47 @@ pub fn fetch_file_with(
     download(url, dest, &mut on_progress)
 }
 
+/// Fetch `url` into `dest` and check it against a **known** sha256 (lowercase
+/// hex): for files whose host announces no digest (GitHub release assets),
+/// where the caller pins it instead. A cached `dest` is re-hashed and kept
+/// only when it matches; a mismatch (on disk or freshly streamed) deletes the
+/// file, and a fresh stream that mismatches is an error.
+///
+/// # Errors
+///
+/// As [`fetch_file`], plus [`HubError::Corrupt`] when the downloaded bytes
+/// do not hash to `sha256`.
+pub fn fetch_file_sha256(
+    url: &str,
+    dest: &Path,
+    sha256: &str,
+    mut on_progress: impl FnMut(Progress<'_>),
+) -> Result<(), HubError> {
+    let rm = |p: &Path| {
+        std::fs::remove_file(p).map_err(|e| HubError::Io {
+            path: p.to_path_buf(),
+            reason: e.to_string(),
+        })
+    };
+    if dest.exists() {
+        if sha256_hex_of_file(dest)? == sha256 {
+            return Ok(());
+        }
+        rm(dest)?;
+    }
+    download(url, dest, &mut on_progress)?;
+    let computed = sha256_hex_of_file(dest)?;
+    if computed != sha256 {
+        rm(dest)?;
+        return Err(HubError::Corrupt {
+            url: url.into(),
+            expected: sha256.into(),
+            computed,
+        });
+    }
+    Ok(())
+}
+
 /// The streaming GET behind [`fetch_file_with`]: resume, hash, length-check,
 /// then atomically rename `.part` → `dest`.
 fn download(

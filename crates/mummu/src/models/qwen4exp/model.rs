@@ -21,84 +21,43 @@
 //! loader streams one trunk tensor at a time, so peak memory is the finished
 //! trunk plus one f32 tensor.
 //!
-//! **Attention is dense.** The shipped file carries a sparse-attention
-//! indexer (QSA). While the cache holds at most
-//! [`Qwen4expConfig::dense_attention_limit`] tokens (2051) the indexer
-//! selects every cell and dense attention is bit-identical; past that this
-//! port would compute a different model, so the forward refuses loudly. The
-//! indexer tensors are mapped to an explicit skip.
+//! **Sparse attention.** Each attention layer runs behind the shared QSA
+//! indexer block ([`crate::nn::qsa`]) on the graph. Within
+//! [`Qwen4expConfig::dense_attention_limit`] tokens it keeps every cell, so
+//! the hand-written reference forward (dense, test-only) still matches
+//! there.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use burn::module::Param;
 use burn::nn::{Embedding, Linear};
-use burn::tensor::{Device, Int, Tensor, TensorData, activation};
+use burn::tensor::{Device, Tensor};
+#[cfg(test)]
+use burn::tensor::{Int, TensorData, activation};
 
 use super::Qwen4expConfig;
 use super::experts::{self, RoutedExperts};
-use super::hc::HyperConnection;
-use super::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleTable, PleWeights};
-use super::teacher;
+use crate::nn::hyper::HyperConnection;
+use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleInput, PleTable, PleWeights};
+#[cfg(test)]
+use crate::onboard::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
-use crate::models::qwen35::{
-    DeltaState, GatedAttention, GatedDeltaNet, PositionTables, Qwen35Config, Qwen35Kv,
-    device_tensor, linear_weight, qlinear, qlinear2,
+use crate::import::{device_tensor, linear_weight};
+use crate::nn::{
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache,
 };
-use crate::nn::{causal_mask, rope_tables};
+use crate::nn::SwiGluMlp;
+#[cfg(test)]
+use crate::nn::{PositionTables, causal_mask, linear2, rope_tables};
 use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
 
-/// `MUMMU_QWEN4EXP_TRACE=1`: print the named intermediates llama.cpp's
-/// `llama-eval-callback` prints (whole-tensor sum, last-token first/last 3
-/// values per stream), so a parity failure can be walked to the FIRST op
-/// that diverges instead of guessed at. One env read per process.
-pub(super) fn trace_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_QWEN4EXP_TRACE")
-            .is_ok_and(|v| !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off")))
-    })
-}
-
-/// Print one `[b, t, W]` intermediate: the sum over every element, then the
-/// last token's `W / groups`-wide slices (stream-major for HC tensors) as
-/// the first and last three values at 4 decimals — the reference summary's
-/// format. Call only under [`trace_enabled`] (it reads the tensor back).
-pub(super) fn trace3(name: &str, x: &Tensor<3>, groups: usize) {
-    let [batch, tokens, width] = x.dims();
-    let vals = x
-        .clone()
-        .into_data()
-        .convert::<f32>()
-        .try_into_vec::<f32>()
-        .expect("trace readback");
-    let sum: f64 = vals.iter().map(|&v| f64::from(v)).sum();
-    eprintln!("[qwen4exp-trace] {name}: ne=[{batch}, {tokens}, {width}] sum={sum:.6}");
-    let last = &vals[(batch * tokens - 1) * width..];
-    let group_width = width / groups.max(1);
-    for group in 0..groups.max(1) {
-        let slice = &last[group * group_width..(group + 1) * group_width];
-        let fmt = |v: &[f32]| {
-            v.iter()
-                .map(|val| format!("{val:.4}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        if slice.len() <= 6 {
-            eprintln!("[qwen4exp-trace]   [{}]", fmt(slice));
-        } else {
-            eprintln!(
-                "[qwen4exp-trace]   [{}, ..., {}]",
-                fmt(&slice[..3]),
-                fmt(&slice[slice.len() - 3..])
-            );
-        }
-    }
-}
+#[cfg(test)]
+use crate::onboard::diag::{trace_enabled, trace3};
 
 // ---- The trunk tensor map ----------------------------------------------------
 
@@ -148,6 +107,12 @@ fn mixer_specs(cfg: &Qwen4expConfig, layer: usize, push: &mut impl FnMut(String,
         push(blk("attn_output.weight"), vec![nh * hd, e], Kind::Linear);
         push(blk("attn_q_norm.weight"), vec![hd], Kind::Vector);
         push(blk("attn_k_norm.weight"), vec![hd], Kind::Vector);
+        // The QSA indexer (every attention layer carries one).
+        let (ih, id) = (as_u64(cfg.indexer_head_count), as_u64(cfg.indexer_key_length));
+        push(blk("indexer.q_proj.weight"), vec![e, ih * id], Kind::Linear);
+        push(blk("indexer.k_proj.weight"), vec![e, id], Kind::Linear);
+        push(blk("indexer.q_norm.weight"), vec![id], Kind::Vector);
+        push(blk("indexer.k_norm.weight"), vec![id], Kind::Vector);
     } else {
         let (nv, ds, di) = (
             as_u64(cfg.n_v_heads),
@@ -195,8 +160,17 @@ fn trunk_specs(cfg: &Qwen4expConfig) -> Vec<TrunkSpec> {
     push("output_hc_norm.weight".into(), vec![he], Kind::Vector);
     push("output_hc_down.weight".into(), vec![he, r], Kind::Linear);
     push("output_hc_up.weight".into(), vec![r, he], Kind::Linear);
-    for layer in 0..cfg.num_layers {
+    for layer in 0..cfg.num_layers + cfg.mtp_layers {
         let blk = |field: &str| format!("blk.{layer}.{field}");
+        if layer >= cfg.num_layers {
+            // The MTP head's own tensors (llama.cpp `nextn`).
+            push(blk("nextn.eh_proj.weight"), vec![2 * e, e], Kind::Linear);
+            push(blk("nextn.enorm.weight"), vec![e], Kind::Vector);
+            push(blk("nextn.hnorm.weight"), vec![he], Kind::Vector);
+            push(blk("nextn.hc_head_norm.weight"), vec![he], Kind::Vector);
+            push(blk("nextn.hc_head_down.weight"), vec![he, r], Kind::Linear);
+            push(blk("nextn.hc_head_up.weight"), vec![r, he], Kind::Linear);
+        }
         for side in ["attn", "ffn"] {
             push(
                 blk(&format!("hc_{side}_norm.weight")),
@@ -254,11 +228,44 @@ enum NonTrunk {
     /// ([`RoutedExperts`]) and the PLE table ([`PleTable`]). Never loaded —
     /// together they are ~106 GB of the 111 GB file.
     Served,
-    /// The QSA indexer (`indexer.{q,k}_{proj,norm}` on attention layers).
-    /// Skipped on purpose: dense attention is exact inside
-    /// [`Qwen4expConfig::dense_attention_limit`], and the forward refuses
-    /// past it, so these weights are provably unused.
-    SkippedIndexer,
+}
+
+/// The trunk tensors a FUSED file tensor splits into, in row order (each
+/// part's output-row count), or `None` when `name` is not a fused form.
+///
+/// Newer files store some projection pairs as one matrix whose output rows
+/// are the parts concatenated (llama.cpp `create_merged`): the HC
+/// `down_inject` (down rows, then the `H` inject rows — both carry the same
+/// `1/H` scale the unfused forward applies, so a row split is exact), the
+/// `DeltaNet` `attn_qkv_gate` (qkv, then the z gate), and
+/// `ssm_beta_alpha` (beta, then alpha).
+fn fused_parts(name: &str, cfg: &Qwen4expConfig) -> Option<Vec<(String, usize)>> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer, field) = rest.split_once('.')?;
+    let layer: usize = layer.parse().ok()?;
+    if layer >= cfg.num_layers + cfg.mtp_layers {
+        return None;
+    }
+    let blk = |f: &str| format!("blk.{layer}.{f}");
+    let (r, h) = (cfg.hyper_connection_low_rank, cfg.hyper_connection_count);
+    match field {
+        "hc_attn_down_inject.weight" | "hc_ffn_down_inject.weight" => {
+            let side = if field.starts_with("hc_attn") { "attn" } else { "ffn" };
+            Some(vec![
+                (blk(&format!("hc_{side}_down.weight")), r),
+                (blk(&format!("hc_{side}_inject.weight")), h),
+            ])
+        }
+        "attn_qkv_gate.weight" if !cfg.is_attention(layer) => Some(vec![
+            (blk("attn_qkv.weight"), cfg.conv_dim()),
+            (blk("attn_gate.weight"), cfg.d_inner),
+        ]),
+        "ssm_beta_alpha.weight" if !cfg.is_attention(layer) => Some(vec![
+            (blk("ssm_beta.weight"), cfg.n_v_heads),
+            (blk("ssm_alpha.weight"), cfg.n_v_heads),
+        ]),
+        _ => None,
+    }
 }
 
 /// Classify a non-trunk GGUF tensor name, or `None` when the architecture
@@ -270,20 +277,12 @@ fn non_trunk(name: &str, cfg: &Qwen4expConfig) -> Option<NonTrunk> {
     let rest = name.strip_prefix("blk.")?;
     let (layer, field) = rest.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
-    if layer >= cfg.num_layers {
+    if layer >= cfg.num_layers + cfg.mtp_layers {
         return None;
     }
     match field {
         "ffn_gate_exps.weight" | "ffn_up_exps.weight" | "ffn_down_exps.weight" => {
             Some(NonTrunk::Served)
-        }
-        "indexer.q_proj.weight"
-        | "indexer.k_proj.weight"
-        | "indexer.q_norm.weight"
-        | "indexer.k_norm.weight"
-            if cfg.is_attention(layer) =>
-        {
-            Some(NonTrunk::SkippedIndexer)
         }
         _ => None,
     }
@@ -389,14 +388,16 @@ impl TrunkWeights {
 pub struct Qwen4expLayer {
     pub hc_attn: HyperConnection,
     pub hc_ffn: HyperConnection,
-    pub self_attn: Option<GatedAttention>,
+    pub self_attn: Option<GqaAttention>,
+    /// The QSA indexer ahead of `self_attn` (attention layers with a
+    /// non-zero compress ratio).
+    pub indexer: Option<std::sync::Arc<crate::nn::qsa::QsaIndexer>>,
     pub linear_attn: Option<GatedDeltaNet>,
     pub ple: Option<PleBlock>,
     /// `E → n_experts` router logits (`ffn_gate_inp`, F32 in the file).
     pub router: Linear,
-    pub shared_gate_proj: Linear,
-    pub shared_up_proj: Linear,
-    pub shared_down_proj: Linear,
+    /// The shared expert: the one `SwiGLU` block every model's FFN runs.
+    pub shared: SwiGluMlp,
     /// `ffn_gate_inp_shexp`: a VECTOR, one sigmoid gate per token
     /// (`sigmoid(dot(v, m))`), not a projection.
     pub shared_expert_gate: Param<Tensor<1>>,
@@ -408,36 +409,72 @@ pub struct Qwen4expLayer {
 pub struct Qwen4exp {
     pub embed_tokens: Embedding,
     pub layers: Vec<Qwen4expLayer>,
+    /// The multi-token-prediction blocks (`nextn`), block `num_layers + i`
+    /// (their routed experts are pool rows `num_layers + i`).
+    pub mtp: Vec<Qwen4expMtp>,
     pub output_hc: HyperConnection,
     pub lm_head: Linear,
 }
 
-/// The PLE lookup half: the hash parameters and the on-disk table.
+
+/// One MTP block: `eh_proj(cat(enorm(embed(tok)), hnorm(h)_s))` per stream,
+/// a full trunk-shaped attention block, then its own HC head mixer into the
+/// shared lm head (llama.cpp `graph_mtp`).
 #[derive(Debug)]
-pub struct PleInput {
-    pub hash: PleHash,
-    pub table: PleTable,
+pub struct Qwen4expMtp {
+    pub block: Qwen4expLayer,
+    /// `2E → E`.
+    pub eh_proj: Linear,
+    pub enorm: Tensor<1>,
+    /// Over the whole `H·E` residual row.
+    pub hnorm: Tensor<1>,
+    pub head_hc: HyperConnection,
 }
 
 /// A loaded qwen4exp: trunk, config, and the on-demand stores.
-#[derive(Debug)]
 pub struct LoadedQwen4exp {
     pub model: Qwen4exp,
     pub config: Qwen4expConfig,
-    /// [`Qwen4expConfig::blocks_config`], built once (sigmoid `DeltaNet` gate).
-    pub blocks: Qwen35Config,
-    pub experts: RoutedExperts,
+    /// [`Qwen4expConfig::gdn`], built once (sigmoid `DeltaNet` gate).
+    pub gdn: GatedDeltaNetConfig,
+    pub experts: std::sync::Arc<RoutedExperts>,
+    /// The shared MoE path over `experts` (router top-k cap, hot/cold
+    /// placement, one execution path with every other MoE).
+    pub pool: std::sync::Arc<crate::nn::ExpertPool>,
     /// `None` only for a header without PLE.
-    pub ple: Option<PleInput>,
+    pub ple: Option<std::sync::Arc<PleInput>>,
+    /// The onboarded graph (built on first use; shares these weights) —
+    /// the path every forward runs.
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
+    /// The MTP block's graph (built on first use; `None` without MTP).
+    pub mtp_graph: std::sync::OnceLock<Option<crate::onboard::Graph>>,
+}
+
+impl std::fmt::Debug for LoadedQwen4exp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedQwen4exp").field("config", &self.config).finish_non_exhaustive()
+    }
+}
+
+impl LoadedQwen4exp {
+    /// The model as an onboarded graph.
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen4exp(self))
+    }
 }
 
 /// Per-generation state: one KV cache or `DeltaNet` state per layer, the PLE
 /// conv history (9 columns of `H·E`), the last `ngram-1` token ids the PLE
 /// hash reads, and how many tokens have been consumed.
 pub struct Qwen4expCache {
-    pub layers: Vec<Qwen35Kv>,
+    pub layers: Vec<HybridCache>,
     pub ple_conv: Option<PleConvState>,
     pub ple_history: Vec<u32>,
+    /// One QSA indexer state per indexed attention layer, in layer order.
+    pub index: Vec<crate::nn::qsa::QsaState>,
+    /// The last forward's trunk residual rows `[rows, H·E]` (only with MTP
+    /// blocks: the MTP drafter's `h`).
+    pub hidden: Option<Tensor<2>>,
     pub position: usize,
 }
 
@@ -450,7 +487,7 @@ fn check_stores(
     ple: Option<&PleInput>,
 ) -> Result<(), String> {
     let e = cfg.hidden_size;
-    if experts.n_layers() != cfg.num_layers
+    if experts.n_layers() != cfg.num_layers + cfg.mtp_layers
         || experts.n_experts() != cfg.expert_count
         || experts.hidden_size() != e
         || experts.ffn_size() != cfg.expert_ffn_size
@@ -461,7 +498,7 @@ fn check_stores(
             experts.n_experts(),
             experts.hidden_size(),
             experts.ffn_size(),
-            cfg.num_layers,
+            cfg.num_layers + cfg.mtp_layers,
             cfg.expert_count,
             cfg.expert_ffn_size
         ));
@@ -491,27 +528,28 @@ fn check_stores(
 /// an attention layer, Gated `DeltaNet` otherwise.
 fn token_mixer(
     cfg: &Qwen4expConfig,
-    blocks: &Qwen35Config,
     weights: &mut TrunkWeights,
     layer: usize,
     device: &Device,
-) -> Result<(Option<GatedAttention>, Option<GatedDeltaNet>), String> {
+) -> Result<(Option<GqaAttention>, Option<GatedDeltaNet>), String> {
     let blk = |field: &str| format!("blk.{layer}.{field}");
     if cfg.is_attention(layer) {
         // `init` is lazy (burn params initialize on first read), so the
         // placeholders cost nothing before being replaced.
-        let mut attn = GatedAttention::init(blocks, device);
+        let mut attn = cfg.attention().init(device);
         attn.q_proj = weights.linear(&blk("attn_q.weight"))?;
         attn.k_proj = weights.linear(&blk("attn_k.weight"))?;
         attn.v_proj = weights.linear(&blk("attn_v.weight"))?;
         attn.o_proj = weights.linear(&blk("attn_output.weight"))?;
-        attn.q_norm.gamma = Param::from_tensor(weights.t1(&blk("attn_q_norm.weight"))?);
-        attn.k_norm.gamma = Param::from_tensor(weights.t1(&blk("attn_k_norm.weight"))?);
+        attn.q_norm.as_mut().expect("qk-normed").gamma =
+            Param::from_tensor(weights.t1(&blk("attn_q_norm.weight"))?);
+        attn.k_norm.as_mut().expect("qk-normed").gamma =
+            Param::from_tensor(weights.t1(&blk("attn_k_norm.weight"))?);
         Ok((Some(attn), None))
     } else {
         // Built through `init` for the conv's causal padding (see its
         // docs); only the weights are replaced.
-        let mut delta = GatedDeltaNet::init(blocks, device);
+        let mut delta = GatedDeltaNet::init(&cfg.gdn(), device);
         delta.qkv_proj = weights.linear(&blk("attn_qkv.weight"))?;
         delta.z_proj = weights.linear(&blk("attn_gate.weight"))?;
         delta.beta_proj = weights.linear(&blk("ssm_beta.weight"))?;
@@ -523,6 +561,42 @@ fn token_mixer(
         delta.out_proj = weights.linear(&blk("ssm_out.weight"))?;
         Ok((None, Some(delta)))
     }
+}
+
+/// Layer `layer`'s QSA indexer: its four tensors are consumed on every
+/// attention layer, the block built where the compress ratio is non-zero.
+fn indexer(
+    cfg: &Qwen4expConfig,
+    weights: &mut TrunkWeights,
+    layer: usize,
+) -> Result<Option<std::sync::Arc<crate::nn::qsa::QsaIndexer>>, String> {
+    if !cfg.is_attention(layer) {
+        return Ok(None);
+    }
+    let blk = |field: &str| format!("blk.{layer}.{field}");
+    let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_to_vec::<f32>().map_err(|e| format!("{e:?}"));
+    let q_proj = weights.linear(&blk("indexer.q_proj.weight"))?;
+    let k_proj = weights.linear(&blk("indexer.k_proj.weight"))?;
+    let q_norm = host(weights.t1(&blk("indexer.q_norm.weight"))?)?;
+    let k_norm = host(weights.t1(&blk("indexer.k_norm.weight"))?)?;
+    let ratio = cfg.compress_ratio(layer);
+    if ratio == 0 {
+        return Ok(None);
+    }
+    Ok(Some(std::sync::Arc::new(crate::nn::qsa::QsaIndexer {
+        q_proj,
+        k_proj,
+        q_norm,
+        k_norm,
+        heads: cfg.indexer_head_count,
+        dim: cfg.indexer_key_length,
+        ratio,
+        top_k: cfg.indexer_top_k,
+        rope_dim: cfg.rope_dim,
+        theta: cfg.rope_theta,
+        #[allow(clippy::cast_possible_truncation)]
+        eps: cfg.rms_norm_eps as f32,
+    })))
 }
 
 /// Layer `layer`'s PLE block, when the config puts one there.
@@ -563,7 +637,6 @@ fn assemble(
     device: &Device,
 ) -> Result<LoadedQwen4exp, String> {
     cfg.validate()?;
-    let blocks = cfg.blocks_config();
     let (e, h, eps) = (
         cfg.hidden_size,
         cfg.hyper_connection_count,
@@ -587,31 +660,55 @@ fn assemble(
         };
     check_stores(cfg, &experts, ple.as_ref())?;
 
-    let mut layers = Vec::with_capacity(cfg.num_layers);
-    for layer in 0..cfg.num_layers {
+    let mut layers = Vec::with_capacity(cfg.num_layers + cfg.mtp_layers);
+    let mut mtp_parts = Vec::with_capacity(cfg.mtp_layers);
+    for layer in 0..cfg.num_layers + cfg.mtp_layers {
         let blk = |field: &str| format!("blk.{layer}.{field}");
+        if layer >= cfg.num_layers {
+            let vec = |w: &mut TrunkWeights, n: &str| -> Result<Tensor<1>, String> { w.t1(&blk(n)) };
+            let enorm = vec(&mut weights, "nextn.enorm.weight")?;
+            let hnorm = vec(&mut weights, "nextn.hnorm.weight")?;
+            mtp_parts.push((
+                weights.linear(&blk("nextn.eh_proj.weight"))?,
+                enorm,
+                hnorm,
+                hc(&mut weights, &blk("nextn.hc_head"), false)?,
+            ));
+        }
         let hc_attn = hc(&mut weights, &blk("hc_attn"), true)?;
         let hc_ffn = hc(&mut weights, &blk("hc_ffn"), true)?;
-        let (self_attn, linear_attn) = token_mixer(cfg, &blocks, &mut weights, layer, device)?;
+        let (self_attn, linear_attn) = token_mixer(cfg, &mut weights, layer, device)?;
         let ple = ple_block(cfg, &mut weights, layer)?;
+        let indexer = indexer(cfg, &mut weights, layer)?;
         layers.push(Qwen4expLayer {
             hc_attn,
             hc_ffn,
             self_attn,
+            indexer,
             linear_attn,
             ple,
             router: weights.linear(&blk("ffn_gate_inp.weight"))?,
-            shared_gate_proj: weights.linear(&blk("ffn_gate_shexp.weight"))?,
-            shared_up_proj: weights.linear(&blk("ffn_up_shexp.weight"))?,
-            shared_down_proj: weights.linear(&blk("ffn_down_shexp.weight"))?,
+            shared: SwiGluMlp {
+                gate_proj: weights.linear(&blk("ffn_gate_shexp.weight"))?,
+                up_proj: weights.linear(&blk("ffn_up_shexp.weight"))?,
+                down_proj: weights.linear(&blk("ffn_down_shexp.weight"))?,
+            },
             shared_expert_gate: Param::from_tensor(weights.t1(&blk("ffn_gate_inp_shexp.weight"))?),
         });
     }
+    let shared: Vec<SwiGluMlp> = layers.iter().map(|l| l.shared.clone()).collect();
+    let mtp: Vec<Qwen4expMtp> = layers
+        .split_off(cfg.num_layers)
+        .into_iter()
+        .zip(mtp_parts)
+        .map(|(block, (eh_proj, enorm, hnorm, head_hc))| Qwen4expMtp { block, eh_proj, enorm, hnorm, head_hc })
+        .collect();
     let model = Qwen4exp {
         embed_tokens: Embedding {
             weight: Param::from_tensor(weights.t2("token_embd.weight")?),
         },
         layers,
+        mtp,
         output_hc: hc(&mut weights, "output_hc", false)?,
         lm_head: weights.linear("output.weight")?,
     };
@@ -622,12 +719,17 @@ fn assemble(
             "trunk tensors loaded but never assembled: {left:?}"
         ));
     }
+    let experts = std::sync::Arc::new(experts);
+    let pool = std::sync::Arc::new(experts::expert_pool(&experts, &shared));
     Ok(LoadedQwen4exp {
         model,
         config: cfg.clone(),
-        blocks,
+        gdn: cfg.gdn(),
         experts,
-        ple,
+        pool,
+        ple: ple.map(std::sync::Arc::new),
+        graph: std::sync::OnceLock::new(),
+        mtp_graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -637,12 +739,9 @@ fn assemble(
 /// ([`GgufFile::read_tensor_f32`]), shape-checked against [`trunk_specs`],
 /// moved to the device and assembled, so peak memory is the f32 trunk
 /// (~20 GB) plus one tensor. The 144 expert banks and the PLE table are
-/// opened as on-demand stores, and the 48 indexer tensors are skipped.
+/// opened as on-demand stores; MTP blocks are left to the drafter.
 /// Completeness is enforced both ways: an unknown file tensor is an error,
 /// and every required trunk tensor must arrive exactly once.
-///
-/// The routed-expert f32 cache size comes from
-/// [`experts::CACHE_ENV`] (default [`experts::DEFAULT_CACHE_GB`] GiB).
 ///
 /// # Errors
 ///
@@ -666,7 +765,7 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         .collect();
 
     let mut loaded: HashMap<String, Loaded> = HashMap::with_capacity(specs.len());
-    let (mut served, mut skipped) = (0usize, 0usize);
+    let (mut served, mut fused) = (0usize, 0usize);
     for info in &f.tensors {
         if let Some(spec) = specs.get(&info.name) {
             if info.dims != spec.ne {
@@ -690,9 +789,40 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
             }
             continue;
         }
+        if let Some(parts) = fused_parts(&info.name, &config) {
+            let rows: usize = parts.iter().map(|p| p.1).sum();
+            let inp = usize::try_from(info.dims[0]).map_err(|e| parse(e.to_string()))?;
+            if info.dims.len() != 2 || info.dims[1] != rows as u64 {
+                return Err(parse(format!(
+                    "{}: ne {:?}, the fused parts need [{inp}, {rows}]",
+                    info.name, info.dims
+                )));
+            }
+            let values = f
+                .read_tensor_f32(&info.name)
+                .map_err(|e| parse(e.to_string()))?;
+            let mut at = 0;
+            for (part, n) in parts {
+                let spec = specs
+                    .get(&part)
+                    .ok_or_else(|| parse(format!("{}: part {part} is not a trunk tensor", info.name)))?;
+                if spec.ne != [inp as u64, n as u64] {
+                    return Err(parse(format!("{part}: fused part [{inp}, {n}] vs spec {:?}", spec.ne)));
+                }
+                if info.dtype != crate::gguf::GgmlType::F32 {
+                    crate::nn::refarith::register_linear(inp, n, info.dtype);
+                }
+                let t = ingest(spec, values[at..at + inp * n].to_vec(), device).map_err(parse)?;
+                at += inp * n;
+                if loaded.insert(part.clone(), t).is_some() {
+                    return Err(parse(format!("{part} appears twice")));
+                }
+            }
+            fused += 1;
+            continue;
+        }
         match non_trunk(&info.name, &config) {
             Some(NonTrunk::Served) => served += 1,
-            Some(NonTrunk::SkippedIndexer) => skipped += 1,
             None => {
                 return Err(parse(format!(
                     "unmapped tensor '{}' (ne {:?})",
@@ -701,7 +831,7 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
             }
         }
     }
-    let want_served = 3 * config.num_layers + usize::from(!config.ple_layers.is_empty());
+    let want_served = 3 * (config.num_layers + config.mtp_layers) + usize::from(!config.ple_layers.is_empty());
     if loaded.len() != specs.len() || served != want_served {
         let mut missing: Vec<_> = specs
             .keys()
@@ -716,12 +846,12 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         )));
     }
     debug_assert_eq!(
-        loaded.len() + served + skipped,
+        loaded.len() - fused + served,
         f.tensors.len(),
         "every file tensor is accounted for"
     );
 
-    let experts = RoutedExperts::open(&f, config.num_layers, experts::cache_bytes_from_env())
+    let experts = RoutedExperts::open(&f, config.num_layers + config.mtp_layers, 0)
         .map_err(parse)?;
     let ple = if config.ple_layers.is_empty() {
         None
@@ -730,9 +860,50 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         let table = PleTable::open(&f, hash.total_rows()).map_err(parse)?;
         Some(PleInput { hash, table })
     };
-    assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)
+    let prompt = crate::tokenizer::tokenizer_from_gguf(&f)
+        .ok()
+        .and_then(|t| t.encode(crate::auto::LM_SAMPLE_TEXT, false).ok())
+        .map(|e| e.get_ids().to_vec());
+    let lm = assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)?;
+    match prompt {
+        Some(p) if !p.is_empty() => {
+            if let Err(e) = lm.auto_tune(crate::auto::file_id(first_shard), p, device) {
+                eprintln!("[mummu] qwen4exp auto-tune skipped: {e}");
+            }
+        }
+        _ => eprintln!("[mummu] qwen4exp: no GGUF tokenizer, auto-tune skipped"),
+    }
+    Ok(lm)
 }
 
+impl LoadedQwen4exp {
+    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
+    /// speed: the routed top-k (lossy) and hot/cold expert placement
+    /// (lossless; on only when faster).
+    ///
+    /// # Errors
+    /// The sample fails.
+    pub fn auto_tune(&self, id: String, prompt: Vec<u32>, device: &Device) -> Result<Vec<usize>, String> {
+        let id = format!("qwen4exp-{id}");
+        let knobs = crate::auto::pool_knobs(&self.pool, Some(self.config.expert_used_count), device, &id);
+        let mut m = crate::auto::LmKnobs {
+            model: self,
+            id,
+            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
+            device: device.clone(),
+            knobs,
+        };
+        crate::auto::tune_knobs(&mut m)
+    }
+}
+
+
+/// A pool over the CPUs slower than the fastest class (`None` when every
+/// CPU is equally fast or frequencies are unreadable).
+
+/// The hand-written forward the graph replaced — the parity reference
+/// (and the home of the teacher-forced / trace diagnostics).
+#[cfg(test)]
 impl LoadedQwen4exp {
     /// The `MoE` block over the HC-mixed `m [b, t, E]`: routed top-k experts
     /// (host, from the banks) plus the sigmoid-gated shared expert.
@@ -769,23 +940,40 @@ impl LoadedQwen4exp {
                 );
             }
         }
-        let routed = self
-            .experts
-            .routed_moe(
-                li,
-                &logits,
-                &host(mixed.clone()),
-                b * t,
-                self.config.expert_used_count,
-            )
+        // One expert path: route (top-k, capped by the auto-tuned knob),
+        // then the shared pool runs the experts wherever placement put them.
+        let n_exp = self.config.expert_count;
+        let k = self.pool.top_k(self.config.expert_used_count);
+        let xs = host(mixed.clone());
+        if self.pool.prefetching()
+            && let Some(next) = self.model.layers.get(li + 1)
+        {
+            // Lookahead (auto knob): the next layer's router on this
+            // layer's mixed state predicts its experts; read them ahead.
+            let nl = mixed
+                .clone()
+                .reshape([b * t, e])
+                .matmul(next.router.weight.val());
+            let scores: Vec<f32> = activation::softmax(nl, 1)
+                .sum_dim(0)
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .unwrap_or_default();
+            self.pool.predict_and_stage(li + 1, &scores, k, self.pool.prefetch_budget(), &device);
+        }
+        let routed = experts::route(&logits, b * t, n_exp, k)
+            .and_then(|r| experts::members(&r, n_exp))
+            .map(|m| {
+                self.pool.score_ran(li, &|x| m.get(x).is_some_and(|r| !r.is_empty()));
+                self.pool.run_routed_host(li, &xs, b * t, e, &m)
+            })
             .unwrap_or_else(|err| panic!("qwen4exp layer {li} routed experts: {err}"));
         let routed = Tensor::<3>::from_data(
             TensorData::new(routed, [b, t, e]),
             (&device, crate::backend::float_dtype(&device)),
         );
-        let gate = activation::silu(qlinear(&layer.shared_gate_proj, mixed.clone()));
-        let up = qlinear(&layer.shared_up_proj, mixed.clone());
-        let shared = qlinear(&layer.shared_down_proj, gate.mul(up));
+        let shared = layer.shared.forward(mixed.clone());
         let sgate = activation::sigmoid(
             mixed
                 .reshape([b * t, e])
@@ -804,6 +992,9 @@ impl LoadedQwen4exp {
         routed.add(shared)
     }
 
+}
+
+impl LoadedQwen4exp {
     /// The argument contract of one forward call, checked before any work.
     fn check_forward_args(&self, t: usize, past: usize, cache: &Qwen4expCache) {
         let cfg = &self.config;
@@ -820,16 +1011,61 @@ impl LoadedQwen4exp {
             "qwen4exp forward: past {past} but the cache holds {} tokens",
             cache.position
         );
-        if let Some(limit) = cfg.dense_attention_limit() {
-            assert!(
-                past + t <= limit,
-                "qwen4exp forward: {past}+{t} tokens exceed {limit}, the longest context where \
-                 dense attention equals the model's sparse (QSA) attention; the QSA indexer is \
-                 not implemented, so this would compute a different model"
-            );
-        }
     }
 
+    /// One forward through the graph over `cache` (its per-layer states,
+    /// PLE history and position moved in and back out).
+    fn forward_graph(&self, ids: &[u32], past: usize, cache: &mut Qwen4expCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
+        use crate::onboard::{NodeState, PleState};
+        self.check_forward_args(ids.len(), past, cache);
+        let g = self.onboarded();
+        let mut states: Vec<NodeState> = cache
+            .layers
+            .drain(..)
+            .map(|l| match l {
+                HybridCache::Attn(kv) => NodeState::Kv(kv),
+                HybridCache::Delta(d) => NodeState::Delta(d),
+            })
+            .collect();
+        if self.ple.is_some() {
+            states.push(NodeState::Ple(PleState { conv: cache.ple_conv.take(), history: std::mem::take(&mut cache.ple_history) }));
+        }
+        let n_index = self.model.layers.iter().filter(|l| l.indexer.is_some()).count();
+        if cache.index.len() < n_index {
+            cache.index.resize_with(n_index, Default::default);
+        }
+        states.extend(cache.index.drain(..).map(NodeState::Index));
+        debug_assert_eq!(states.len(), g.state.len(), "qwen4exp cache matches the graph's state");
+        let mut gc = crate::onboard::GraphCache { states, tap: None };
+        let out = if need_logits {
+            Some(g.forward(ids, past, &mut gc, device))
+        } else {
+            g.forward_advance(ids, past, &mut gc, device);
+            None
+        };
+        cache.hidden = gc.tap.take().map(|t| {
+            let [_, n, d] = t.dims();
+            t.reshape([n, d])
+        });
+        for s in gc.states {
+            match s {
+                NodeState::Kv(kv) => cache.layers.push(HybridCache::Attn(kv)),
+                NodeState::Delta(d) => cache.layers.push(HybridCache::Delta(d)),
+                NodeState::Ple(p) => {
+                    cache.ple_conv = p.conv;
+                    cache.ple_history = p.history;
+                }
+                NodeState::Index(ix) => cache.index.push(ix),
+                NodeState::Conv(_) | NodeState::Memory(_) => unreachable!("qwen4exp has no short-conv or memory state"),
+            }
+        }
+        cache.position += ids.len();
+        out
+    }
+}
+
+#[cfg(test)]
+impl LoadedQwen4exp {
     /// The token embeddings of `ids`, replicated into the `H` residual
     /// streams: `[1, t, H·E]`, stream-major.
     fn embed_streams(&self, ids: &[u32], device: &Device) -> Tensor<3> {
@@ -904,7 +1140,7 @@ impl LoadedQwen4exp {
         layer: &Qwen4expLayer,
         res: Tensor<3>,
         pos: &PositionTables<'_>,
-        kv: &mut Qwen35Kv,
+        kv: &mut HybridCache,
     ) -> Tensor<3> {
         let trace = trace_enabled();
         let (mixed, inject) = layer.hc_attn.mix(res.clone());
@@ -912,11 +1148,11 @@ impl LoadedQwen4exp {
         let mixed = teacher::teach(&format!("hc_mixed-{li}"), 0, mixed);
         let inject = teacher::teach(&format!("hc_inject-{li}"), 0, inject);
         let out = match (&layer.self_attn, &layer.linear_attn, kv) {
-            (Some(attn), None, Qwen35Kv::Attn(kv_state)) => {
-                attn.forward(mixed.clone(), &self.blocks, pos, kv_state, None)
+            (Some(attn), None, HybridCache::Attn(kv_state)) => {
+                attn.forward_folded(mixed.clone(), self.config.head_shape(), pos, kv_state, None)
             }
-            (None, Some(delta), Qwen35Kv::Delta(state)) => {
-                delta.forward(mixed.clone(), &self.blocks, state, None)
+            (None, Some(delta), HybridCache::Delta(state)) => {
+                delta.forward(mixed.clone(), &self.gdn, state, None)
             }
             _ => unreachable!("qwen4exp forward: layer/cache kind mismatch at {li}"),
         };
@@ -982,13 +1218,17 @@ impl LoadedQwen4exp {
         let cfg = &self.config;
         let trace = trace_enabled();
         // Every op after the last block is per token: mix only the last one.
-        let last = res.narrow(1, t - 1, 1); // [1, 1, H·E]
+        let (start, n) = crate::models::logit_span(t);
+        let last = res.narrow(1, start, n); // [1, n, H·E]
         let (hn, _) = self.model.output_hc.mix(last);
         let hn = teacher::teach("result_norm", 0, hn);
         if trace {
             trace3("result_norm", &hn, 1);
         }
-        let logits = qlinear2(&self.model.lm_head, hn.reshape([1, cfg.hidden_size]));
+        let logits = linear2(&self.model.lm_head, hn.reshape([n, cfg.hidden_size]));
+        if n > 1 {
+            return logits; // a verify window: the traces below are per token
+        }
         if teacher::active() {
             let v = cfg.vocab_size;
             let _ = teacher::teach("result_output", 0, logits.clone().reshape([1, 1, v]));
@@ -1003,8 +1243,8 @@ impl LoadedQwen4exp {
         logits
     }
 
-    /// The shared body of `forward` / `forward_advance`.
-    fn forward_impl(
+    /// The reference forward (see the impl's docs).
+    pub(crate) fn forward_reference(
         &self,
         ids: &[u32],
         past: usize,
@@ -1015,6 +1255,10 @@ impl LoadedQwen4exp {
         let cfg = &self.config;
         let t = ids.len();
         self.check_forward_args(t, past, cache);
+        if let Some(limit) = cfg.dense_attention_limit() {
+            // This reference is dense: exact only while QSA keeps every cell.
+            assert!(past + t <= limit, "qwen4exp reference: {past}+{t} tokens exceed the dense bound {limit}");
+        }
 
         let mut res = self.embed_streams(ids, device);
         let (cos, sin) = rope_tables(t, past, cfg.rope_dim, cfg.rope_theta, device);
@@ -1051,9 +1295,9 @@ impl CausalLm for LoadedQwen4exp {
             layers: (0..self.config.num_layers)
                 .map(|l| {
                     if self.config.is_attention(l) {
-                        Qwen35Kv::Attn(None)
+                        HybridCache::Attn(None)
                     } else {
-                        Qwen35Kv::Delta(DeltaState::empty())
+                        HybridCache::Delta(DeltaState::empty())
                     }
                 })
                 .collect(),
@@ -1064,6 +1308,8 @@ impl CausalLm for LoadedQwen4exp {
                 .find_map(|l| l.ple.as_ref())
                 .map(|b| b.new_state(1)),
             ple_history: Vec::new(),
+            index: Vec::new(),
+            hidden: None,
             position: 0,
         }
     }
@@ -1075,8 +1321,8 @@ impl CausalLm for LoadedQwen4exp {
         cache: &mut Qwen4expCache,
         device: &Device,
     ) -> Tensor<2> {
-        self.forward_impl(new_ids, past, cache, device, true)
-            .expect("forward_impl returns logits when asked")
+        self.forward_graph(new_ids, past, cache, device, true)
+            .expect("forward_graph returns logits when asked")
     }
 
     fn forward_advance(
@@ -1086,7 +1332,7 @@ impl CausalLm for LoadedQwen4exp {
         cache: &mut Qwen4expCache,
         device: &Device,
     ) {
-        let _ = self.forward_impl(new_ids, past, cache, device, false);
+        let _ = self.forward_graph(new_ids, past, cache, device, false);
     }
 
     /// The tokenizer EOS (248046, `<|im_end|>`) and the PLE reset token
@@ -1094,12 +1340,141 @@ impl CausalLm for LoadedQwen4exp {
     fn is_eos(&self, id: u32) -> bool {
         id == self.config.eos_token_id || id == self.config.ple_eos_token_id
     }
+
+    fn last_hidden(&self, cache: &Qwen4expCache) -> Option<Tensor<2>> {
+        cache.hidden.clone()
+    }
+
+    fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
+        let g = self.mtp_graph.get_or_init(|| crate::onboard::ingest::qwen4exp_mtp(self)).as_ref()?;
+        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone(), format!("qwen4exp{}x{}", g.hidden, g.vocab))))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::experts::{ExpertBank, LayerExperts};
     use super::*;
+
+    /// Real checkpoint (`MUMMU_QWEN4EXP_DIR`, first `*-00001-of-*.gguf`
+    /// shard): hand-written forward vs graph, prefill + 8 greedy steps.
+    #[test]
+    #[ignore = "needs MUMMU_QWEN4EXP_DIR"]
+    fn real_graph_parity() {
+        let dir = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR").expect("MUMMU_QWEN4EXP_DIR"));
+        let first = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().contains("-00001-of-") && p.extension().is_some_and(|x| x == "gguf"))
+            .expect("a first shard");
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&first, &device).expect("load");
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
+        crate::onboard::tests::real_parity(
+            "qwen4exp real",
+            &prompt,
+            8,
+            |i, p| m.forward_reference(i, p, &mut a, &device, true).unwrap(),
+            |i, p| m.forward(i, p, &mut b, &device),
+        );
+    }
+
+    /// Real checkpoint with an MTP block: MTP-drafted speculative greedy
+    /// equals plain greedy; prints acceptance and speed (fixed window 1..3
+    /// and auto, which chooses between MTP and n-gram).
+    #[test]
+    #[ignore = "needs MUMMU_QWEN4EXP_DIR with an MTP block"]
+    fn real_mtp_drafting() {
+        use std::ops::ControlFlow;
+        let dir = std::path::PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_DIR").expect("MUMMU_QWEN4EXP_DIR"));
+        let first = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.to_string_lossy().contains("-00001-of-") && p.extension().is_some_and(|x| x == "gguf"))
+            .expect("a first shard");
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&first, &device).expect("load");
+        assert!(!m.model.mtp.is_empty(), "the checkpoint has an MTP block");
+        // No qwen4 pre-tokenizer in this crate yet: the parity prompt's ids
+        // (chat-templated "What is the capital of France?").
+        let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
+        let n = 48;
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let run = |mode| {
+            let _ = crate::decode::take_spec_stats();
+            let _ = crate::decode::take_mtp_windows();
+            let t0 = std::time::Instant::now();
+            let g = rt
+                .block_on(crate::decode::speculative_loop(&m, &prompt, n, &crate::decode::SamplerOptions::greedy(), &device, |_| ControlFlow::Continue(()), mode))
+                .unwrap();
+            let secs = t0.elapsed().as_secs_f64();
+            (g.ids, secs, crate::decode::take_spec_stats(), crate::decode::take_mtp_windows())
+        };
+        // Interleaved reps, minimum time per mode (other processes only add
+        // time); auto learns across reps from what it measures.
+        let modes = [crate::spec::Mode::Off, crate::spec::Mode::Fixed(1), crate::spec::Mode::Fixed(2), crate::spec::Mode::Fixed(3), crate::spec::Mode::Auto];
+        let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+        let mut best = vec![f64::INFINITY; modes.len()];
+        let mut stats = vec![(0usize, 0usize, 0usize); modes.len()];
+        let mut plain: Option<Vec<u32>> = None;
+        for _ in 0..reps {
+            for (i, &mode) in modes.iter().enumerate() {
+                let (ids, secs, (drafted, kept), mtp_windows) = run(mode);
+                match &plain {
+                    None => plain = Some(ids),
+                    Some(p) => assert_eq!(&ids, p, "{mode:?}: speculative greedy equals plain greedy"),
+                }
+                best[i] = best[i].min(secs);
+                let s = &mut stats[i];
+                *s = (s.0 + drafted, s.1 + kept, s.2 + mtp_windows);
+            }
+        }
+        let n = plain.as_ref().map_or(0, Vec::len) as f64;
+        for (i, mode) in modes.iter().enumerate() {
+            let (drafted, kept, mtp) = stats[i];
+            eprintln!(
+                "{mode:?}: {:.2} tok/s (min of {reps}), speedup {:.2}x, drafted {drafted} kept {kept} (acceptance {:.2}), {mtp} MTP windows",
+                n / best[i],
+                best[0] / best[i],
+                kept as f64 / drafted.max(1) as f64
+            );
+        }
+    }
+
+    /// The graph forward (routed + shared experts in one pool, HC / PLE /
+    /// indexer nodes) is bit-identical to the hand-written one: prefill,
+    /// chunked prefill across the PLE reset token, and decode.
+    #[test]
+    fn graph_forward_matches_reference() {
+        let m = toy_model();
+        let device = crate::backend::cpu_device();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let ra = v(m.forward_reference(&IDS[..5], 0, &mut a, &device, true).unwrap());
+        let rb = v(m.forward(&IDS[..5], 0, &mut b, &device));
+        assert_eq!(ra, rb, "prefill");
+        let ra = v(m.forward_reference(&IDS[5..8], 5, &mut a, &device, true).unwrap());
+        let rb = v(m.forward(&IDS[5..8], 5, &mut b, &device));
+        assert_eq!(ra, rb, "chunk");
+        for (i, &t) in IDS.iter().enumerate().skip(8) {
+            let ra = v(m.forward_reference(&[t], i, &mut a, &device, true).unwrap());
+            let rb = v(m.forward(&[t], i, &mut b, &device));
+            assert_eq!(ra, rb, "decode {i}");
+        }
+    }
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (PLE conv + hash history: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let m = toy_model();
+        // The toy's EOS ids (0, 1) can end the decode before a draft is
+        // possible; identity is what is asserted here.
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        eprintln!("qwen4exp toy: drafted {drafted}, kept {kept}");
+    }
     use crate::gguf::GgmlType;
     use mummu_num::{f32_from_u64, f32_from_usize};
 
@@ -1165,6 +1540,8 @@ mod tests {
             ple_image_token_id: None,
             attention_compress_ratios: vec![0, 0, 4, 0],
             eos_token_id: 0,
+            mtp_layers: 0,
+            mtp_compress_ratios: Vec::new(),
         }
     }
 
@@ -1271,18 +1648,18 @@ mod tests {
     /// cut, the 9-column conv history and every cache are all exercised.
     const IDS: [u32; 12] = [5, 17, 1, 33, 8, 22, 1, 1, 39, 12, 3, 27];
 
-    /// The shipped file's tensor inventory is exactly trunk + served +
-    /// skipped: 1031 + 145 + 48 = 1224 — the completeness count the loader
-    /// enforces, checked here against the real config without the file.
+    /// The shipped file's tensor inventory is exactly trunk + served:
+    /// 1031 + 48 indexer tensors + 145 = 1224 — the completeness count the
+    /// loader enforces, checked here against the real config without the
+    /// file.
     #[test]
     fn the_shipped_config_maps_all_1224_tensors() {
         let cfg = super::super::tests::shipped();
         let specs = trunk_specs(&cfg);
-        assert_eq!(specs.len(), 1031, "trunk tensors");
+        assert_eq!(specs.len(), 1031 + 48, "trunk tensors (indexer included)");
         let names: std::collections::HashSet<_> = specs.iter().map(|s| s.name.clone()).collect();
         assert_eq!(names.len(), specs.len(), "no duplicate trunk names");
         let mut served = usize::from(non_trunk(PLE_TABLE_TENSOR, &cfg) == Some(NonTrunk::Served));
-        let mut skipped = 0;
         for l in 0..cfg.num_layers {
             for k in ["gate", "up", "down"] {
                 assert_eq!(
@@ -1292,20 +1669,29 @@ mod tests {
                 served += 1;
             }
             for f in ["q_proj", "k_proj", "q_norm", "k_norm"] {
-                let got = non_trunk(&format!("blk.{l}.indexer.{f}.weight"), &cfg);
-                if cfg.is_attention(l) {
-                    assert_eq!(got, Some(NonTrunk::SkippedIndexer));
-                    skipped += 1;
-                } else {
-                    assert_eq!(got, None, "an indexer on a DeltaNet layer is unmapped");
-                }
+                let name = format!("blk.{l}.indexer.{f}.weight");
+                assert_eq!(names.contains(&name), cfg.is_attention(l), "{name}");
             }
         }
-        assert_eq!((served, skipped), (145, 48));
-        assert_eq!(specs.len() + served + skipped, 1224);
+        assert_eq!(served, 145);
+        assert_eq!(specs.len() + served, 1224);
         // Unknown names are refused, not skipped.
         assert_eq!(non_trunk("blk.0.nextn.eh_proj.weight", &cfg), None);
         assert_eq!(non_trunk("blk.48.ffn_up_exps.weight", &cfg), None);
+    }
+
+    /// A fused tensor splits into exactly its trunk parts.
+    #[test]
+    fn fused_tensors_split_into_trunk_parts() {
+        let cfg = super::super::tests::shipped();
+        let specs: HashMap<String, TrunkSpec> = trunk_specs(&cfg).into_iter().map(|s| (s.name.clone(), s)).collect();
+        for name in ["blk.0.hc_attn_down_inject.weight", "blk.3.hc_ffn_down_inject.weight", "blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight"] {
+            let parts = fused_parts(name, &cfg).expect(name);
+            for (p, rows) in parts {
+                assert_eq!(specs[&p].ne[1], rows as u64, "{p}");
+            }
+        }
+        assert!(fused_parts("blk.3.attn_qkv_gate.weight", &cfg).is_none(), "no DeltaNet fusions on attention layers");
     }
 
     /// Cached single-token decode after a prefill == one-shot prefill: the
@@ -1370,16 +1756,38 @@ mod tests {
         assert!(diff > 1e-4, "different prefixes must change the logits");
     }
 
-    /// Past the QSA-exact window the forward refuses instead of computing a
-    /// different model (toy bound: 16 + 4 - 1 = 19 tokens).
+    /// The static step over PLE (per-slot), the QSA indexer (per-slot,
+    /// past the dense bound so it selects), routed experts and HC nodes
+    /// equals the dynamic decode.
     #[test]
-    #[should_panic(expected = "sparse (QSA) attention")]
-    fn the_forward_refuses_past_the_dense_attention_bound() {
+    fn static_step_matches_dynamic_with_ple_indexer_and_routed() {
+        let m = toy_model();
+        let g = m.onboarded();
+        let prompt: Vec<u32> = (0..17).map(|i| (i * 7 + 2) % 40).collect();
+        let steps: Vec<u32> = vec![5, 1, 33, 8, 22, 1, 39, 12];
+        let worst = crate::onboard::tests::static_parity(g, g.fresh_cache(), &prompt, &steps);
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
+    }
+
+    /// Past the dense window the QSA indexer takes over (toy bound: 16 +
+    /// 4 - 1 = 19 tokens): finite logits, and chunked prefill + decode
+    /// (indexer key cache carried) equals a one-shot prefill.
+    #[test]
+    fn past_the_dense_bound_the_indexer_selects_and_carries_state() {
         let m = toy_model();
         let device = crate::backend::cpu_device();
+        let ids: Vec<u32> = (0..30).map(|i| (i * 7 + 2) % 40).collect();
         let mut c = m.new_cache();
-        let ids: Vec<u32> = (0..20).map(|i| (i * 7 + 2) % 40).collect();
-        let _ = m.forward(&ids, 0, &mut c, &device);
+        let full = logits_vec(m.forward(&ids, 0, &mut c, &device));
+        assert!(full.iter().all(|v| v.is_finite()));
+        let mut c = m.new_cache();
+        let _ = m.forward(&ids[..21], 0, &mut c, &device);
+        let mut last = Vec::new();
+        for (i, &t) in ids.iter().enumerate().skip(21) {
+            last = logits_vec(m.forward(&[t], i, &mut c, &device));
+        }
+        let max = full.iter().zip(&last).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(max < 1e-4, "chunked vs one-shot past the dense bound: {max}");
     }
 
     /// Exactly at the bound is still allowed (the refusal is not off by one).

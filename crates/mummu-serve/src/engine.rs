@@ -77,7 +77,6 @@ pub enum AnyLm {
     Qwen3(qwen3::LoadedQwen3),
     Lfm2(lfm2::LoadedLfm2),
     Olmoe(olmoe::LoadedOlmoe),
-    OlmoeQ(olmoe::LoadedOlmoeQ),
     Qwen35(qwen35::LoadedQwen35),
 }
 
@@ -111,12 +110,6 @@ impl AnyLm {
                 .await
             }
             Self::Olmoe(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::OlmoeQ(m) => {
                 mummu::models::generate_constrained(
                     m, prompt_ids, max_tokens, opts, device, on_token, constraint,
                 )
@@ -657,7 +650,9 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &dir.join("config.json"), device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
@@ -684,21 +679,99 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
+                    let lm = qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?;
+                    tune_qwen3_static(&lm, &tokenizer, &path, device);
+                    AnyLm::Qwen3(lm)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, policy, backend)?,
                 Architecture::Qwen35 => {
-                    load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?
+                    let lm = load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?;
+                    // A partitioned pack's FFN clusters run through the shared
+                    // pool: let `auto` choose the router's keep-fraction by
+                    // sample quality and measured speed (exact unless both pass).
+                    // The pool is the graph's: the remote clusters are its
+                    // rows' far tier.
+                    if let AnyLm::Qwen35(m) = &lm
+                        && m.ffn_pool.is_some()
+                        && let Some(pool) = mummu::onboard::moe::pool(m.onboarded())
+                        && pool.keep_fraction() >= 1.0
+                        && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                        && let Err(e) = mummu::auto::tune_ffn_router(
+                            m,
+                            pool,
+                            format!("qwen35-{}", mummu::auto::file_id(&path)),
+                            enc.get_ids().to_vec(),
+                            device,
+                        )
+                    {
+                        eprintln!("[mummu-serve] FFN router auto-tune skipped: {e}");
+                    }
+                    lm
                 }
                 Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
                     return Err(not_chat_servable(spec));
                 }
             };
+            let mut lm = lm;
+            auto_graph(&mut lm, &path, &tokenizer, device);
             Ok((lm, tokenizer))
         }
+    }
+}
+
+/// A graph-runner LM's expert pool, tuned by `mummu::auto` like every
+/// model's: applied from the cache when this machine has tuned these
+/// weights; otherwise the tune is queued on `mummu::init`'s background
+/// thread (exact until then) and lands at the next load.
+fn auto_graph(lm: &mut AnyLm, path: &Path, tokenizer: &Tokenizer, device: &Device) {
+    let graph = match lm {
+        AnyLm::Qwen2(m) => {
+            m.onboarded();
+            m.graph.get_mut()
+        }
+        AnyLm::Qwen3(m) => {
+            m.onboarded();
+            m.graph.get_mut()
+        }
+        AnyLm::Lfm2(m) => {
+            m.onboarded();
+            m.graph.get_mut()
+        }
+        // qwen35 runs its own placed path; its onboarded graph is tuned in
+        // the background so the planner can take the per-cluster path at
+        // the next load when a keep-fraction below 1 passes the judge
+        // (`cluster_granular`).
+        AnyLm::Qwen35(_) => {
+            if !mummu::auto::knobs_cached(&format!("graph-{}", mummu::auto::file_id(path))) {
+                drop(mummu::init(None, vec![mummu::InitModel::Lm(path.to_path_buf())]));
+            }
+            return;
+        }
+        AnyLm::Olmoe(_) => return, // tuned by its own pool
+    };
+    let Some(graph) = graph else { return };
+    let id = mummu::auto::file_id(path);
+    if !mummu::auto::knobs_cached(&format!("graph-{id}")) {
+        drop(mummu::init(None, vec![mummu::InitModel::Lm(path.to_path_buf())]));
+        return;
+    }
+    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
+    if let Err(e) = mummu::auto::tune_graph(graph, &id, enc.get_ids().to_vec(), device) {
+        eprintln!("[mummu-serve] graph pool auto-tune skipped: {e}");
+    }
+}
+
+/// The static (captured) decode step is the onboarded graph's and is on
+/// only where auto measured it faster with identical tokens (cached per
+/// weights × machine, so only a first load pays the timing).
+fn tune_qwen3_static(lm: &qwen3::LoadedQwen3, tokenizer: &Tokenizer, weights: &Path, device: &Device) {
+    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
+    match lm.tune_static(&mummu::auto::file_id(weights), enc.get_ids(), device) {
+        Ok(v) => eprintln!("[mummu-serve] static decode step: {}", if v.on { "on" } else { "off" }),
+        Err(e) => eprintln!("[mummu-serve] static decode tune skipped: {e}"),
     }
 }
 
@@ -713,29 +786,34 @@ fn load_olmoe_gguf(
     backend: BackendChoice,
 ) -> Result<AnyLm, String> {
     let lm = if let Some(pack_dir) = ensure_pack(dir, path, spec)? {
-        if let Some(cpu_only) = tiers_mode() {
+        {
             // P9 stage 3b: trunk on this backend, experts
             // tiered across every device present.
             clear_tiers();
-            let pool = build_tiered_experts(&pack_dir, backend, cpu_only)?;
-            AnyLm::OlmoeQ(
-                olmoe::load_trunk_from_pack(&pack_dir, device)
-                    .map_err(|e| e.to_string())?
-                    .with_pool(pool),
-            )
-        } else {
-            // Pack path: experts pre-quantized per member, all
-            // on this backend at the planned level.
-            let level = precision_for(policy);
-            AnyLm::OlmoeQ(
-                olmoe::load_from_pack(&pack_dir, device, &|_| level).map_err(|e| e.to_string())?,
-            )
+            let pool = build_tiered_experts(&pack_dir, backend)?;
+            let lm = olmoe::load_trunk_from_pack(&pack_dir, device)
+                .map_err(|e| e.to_string())?
+                .with_pool(pool);
+            // The pooled MoE's auto knobs (top-k, and for staging pools
+            // lookahead prefetch / miss split / hot placement).
+            if let Ok(tok) = mummu::tokenizer::tokenizer_from_gguf(
+                &GgufFile::open(path).map_err(|e| e.to_string())?,
+            ) && let Ok(enc) = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false)
+                && let Err(e) = lm.auto_tune(
+                    &mummu::auto::file_id(path),
+                    enc.get_ids().to_vec(),
+                    device,
+                )
+            {
+                eprintln!("[mummu-serve] olmoe auto-tune skipped: {e}");
+            }
+            AnyLm::Olmoe(lm)
         }
     } else if policy == mummu::quant::QuantPolicy::Off {
         AnyLm::Olmoe(olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?)
     } else {
         // P9 MoE: per-expert quantized experts, routed compute.
-        AnyLm::OlmoeQ(
+        AnyLm::Olmoe(
             olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?,
         )
     };
@@ -769,24 +847,25 @@ fn load_qwen35_gguf(
                     mummu::partition::pack_is_hadamard_folded(&p).unwrap_or(false),
                 )
             });
-    let lm = match tiers_mode() {
+    let clustered = cluster_granular(path);
+    let lm = match () {
         // qwen35 is DENSE: every FFN cluster runs on every
         // token, so splitting a layer across devices buys
         // nothing and costs a crossing. Place whole layers
-        // instead (`MUMMU_TIERS=clusters` restores the
-        // cluster-granular path for experimenting). A
+        // unless the planner says the FFN is selective
+        // (`cluster_granular`: a tuned keep-fraction). A
         // Hadamard-folded pack is never partitioned and
         // takes the whole-layer path unconditionally.
-        Some(_) if (partitioned && !cluster_granular()) || folded => {
+        () if (partitioned && !clustered) || folded => {
             clear_tiers();
             AnyLm::Qwen35(build_layered_qwen35(&pack_dir, backend, policy)?)
         }
-        Some(cpu_only) if partitioned => {
+        () if partitioned => {
             // P9 stage 3c: trunk + local FFN clusters here,
             // the other clusters tiered across devices.
             clear_tiers();
             AnyLm::Qwen35(build_partitioned_qwen35(
-                &pack_dir, device, backend, cpu_only, policy,
+                &pack_dir, device, backend, policy,
             )?)
         }
         _ => {
@@ -1270,8 +1349,8 @@ fn gib(bytes: u64) -> f64 {
 // across every device present (CPU and the wgpu/CUDA GPU) at the precision
 // each runs best — by `mummu::tier::plan_tiers`, within each device's budget
 // after the trunk — and re-tiered after every request from routing hits
-// (hot-swap, bounded moves per pass). `MUMMU_TIERS=off` restores
-// single-backend experts; `MUMMU_TIERS=cpu` keeps experts on the CPU only.
+// (hot-swap, bounded moves per pass) by the pool's placement controller
+// (`mummu::nn::placement`). Always on; no flag.
 // ===========================================================================
 
 /// The live tiered model: its pool (shared with the model in its slot), the
@@ -1281,104 +1360,16 @@ struct TierRuntime {
     main: BackendChoice,
     pool: std::sync::Arc<mummu::nn::ExpertPool>,
     devices: Vec<(BackendChoice, mummu::tier::TierDevice)>,
-    costs: Vec<mummu::tier::ExpertCost>,
     hotness: Vec<f64>,
-    plan: mummu::tier::TierPlan,
-    experts_per_layer: usize,
 }
 
 static TIERS: std::sync::Mutex<Option<TierRuntime>> = std::sync::Mutex::new(None);
-
-/// The adaptive placement controller (see [`mummu::adapt`]). Present once a
-/// tiered model is loaded; fed by every completed generation.
-static PLACEMENT: std::sync::Mutex<Option<mummu::adapt::Controller>> = std::sync::Mutex::new(None);
 
 /// Set when a device allocation failed during a generation — the controller's
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Report a completed generation to the placement controller, and re-tier if
-/// it asks for a different device budget.
-///
-/// Called after every request, which is the natural observation window: it is
-/// exactly one placement's worth of real work, measured the way the user
-/// experiences it (tokens per second), rather than a synthetic probe.
-fn observe_placement(tokens: usize, elapsed_ms: u64) {
-    use mummu::adapt::{Adjust, Sample};
-    if tokens == 0 || elapsed_ms == 0 {
-        return; // nothing to learn from
-    }
-    let mut guard = PLACEMENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(controller) = guard.as_mut() else {
-        return;
-    };
-    let sample = Sample {
-        tokens_per_sec: f64_from_usize(tokens) / (f64_from_u64(elapsed_ms) / 1000.0),
-        device_alloc_failed: ALLOC_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst),
-        host_available_bytes: mem_available_bytes(),
-        device_bytes_in_use: {
-            let g = TIERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            g.as_ref().map_or(0, |rt| {
-                let used = rt.pool.used_bytes(rt.devices.len());
-                rt.devices
-                    .iter()
-                    .zip(&used)
-                    .filter(|((b, _), _)| *b != BackendChoice::Cpu)
-                    .map(|(_, &u)| u)
-                    .sum()
-            })
-        },
-    };
-    let decision = controller.observe(&sample, Instant::now());
-    let budget = controller.budget();
-    drop(guard);
-
-    match decision {
-        Adjust::Hold => {}
-        Adjust::Grow(_) | Adjust::Shrink(_) => {
-            eprintln!(
-                "[mummu-serve] placement: {:.2} tok/s -> device budget {} GiB ({decision:?})",
-                sample.tokens_per_sec,
-                budget >> 30
-            );
-            // Push the new budget into the tier runtime and let the existing
-            // bounded hot-swap machinery move what it can. Never blocks the
-            // request that produced the observation.
-            {
-                let mut g = TIERS
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(rt) = g.as_mut() {
-                    for (backend, dev) in &mut rt.devices {
-                        if *backend != BackendChoice::Cpu {
-                            dev.budget_bytes = budget;
-                        }
-                    }
-                }
-            }
-            rebalance_tiers();
-        }
-    }
-}
 static REBALANCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// `None` = tiers off; `Some(cpu_only)` otherwise (default on).
-fn tiers_mode() -> Option<bool> {
-    match std::env::var("MUMMU_TIERS")
-        .ok()
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("off" | "0" | "false") => None,
-        Some("cpu") => Some(true),
-        _ => Some(false),
-    }
-}
 
 fn clear_tiers() {
     *TIERS
@@ -1431,7 +1422,7 @@ fn tier_used_bytes(backend: BackendChoice) -> u64 {
 fn tier_devices(
     main: BackendChoice,
     trunk_bytes: u64,
-    cpu_only: bool,
+    pack: &mummu::pack::Pack,
 ) -> Vec<(BackendChoice, mummu::tier::TierDevice)> {
     use mummu::tier::{DeviceClass, Precision, TierDevice};
     let budget = |b: BackendChoice| {
@@ -1447,68 +1438,14 @@ fn tier_devices(
             _ => raw.saturating_sub(placement::nonweight_estimate()),
         }
     };
-    // `speed` ranks devices for this workload. Measured on the reference box
-    // for the decode shape `[1,5120]x[5120,6144]`, WARM and averaged over 20
-    // iterations (`examples/{qmatmul-probe,cpu-matmul-probe}.rs`):
-    //
-    //   CUDA native q_matmul   0.08 ms        CPU (flex)   4.72 ms
-    //
-    // The GPU is ~59x faster, so it ranks first and `plan_tiers` fills it
-    // before spilling to the CPU.
-    //
-    // History worth keeping, because it cost a wrong decision: an earlier
-    // reading of 96 ms put the GPU ~25x SLOWER and this function ranked the
-    // CPU first on that basis — which sent 1984 of 2048 FFN clusters to the
-    // CPU while 5.2 GiB of VRAM sat idle. That 96 ms was a COLD autotune
-    // cache, i.e. autotune running inside the timing loop, not throughput.
-    // Warm every probe before believing a number.
-    //
-    // `MUMMU_TIER_SPEED=cpu-first` restores the old ordering for a host whose
-    // GPU genuinely is slower (no working native quantized matmul, so every
-    // matmul pays a dequantize — see `nn::compute_weight`).
-    // Three tiers now, ranked from the same decode-shape measurement
-    // (`examples/device-throughput.rs`, 2026-08-23, warm, real pack weight):
-    //
-    //   dGPU 1.59 ms | iGPU 14.15 ms | CPU 13.82 ms (f32)
-    //
-    // The iGPU is level with the CPU, not above it — its value is that it is
-    // an ADDITIONAL worker: run concurrently, it held 14.3 ms while the CPU
-    // ran flat out, so there is no measurable contention for the memory
-    // controller between them. It ranks just above the CPU so overflow
-    // spreads onto it first and the CPU takes what is left, rather than one
-    // device carrying everything while the other idles.
-    // MEASURED throughput, not an ordinal rank. Scheduler A divides work in
-    // proportion to these numbers, so an invented ordering becomes an
-    // invented split: ranking the iGPU 2 against the CPU's 1 — when the two
-    // are level — handed it 457 clusters against the CPU's 64 and made it the
-    // makespan, at which point extra VRAM on the discrete card bought nothing
-    // because the quota, not memory, was binding.
-    //
-    // From `examples/device-throughput.rs` (warm, real pack weight, decode
-    // shape), inverted into work per second and scaled to keep integer
-    // granularity:
-    //
-    //   dGPU  1.59 ms -> 629    iGPU 14.15 ms -> 71    CPU 13.82 ms -> 72
-    //
-    // Re-measure after any change to kernels, dtypes or hardware; these are
-    // facts about this box, not constants of the universe.
-    let decode_speed = |backend: BackendChoice| -> u32 {
-        let cpu_first = std::env::var("MUMMU_TIER_SPEED")
-            .ok()
-            .as_deref()
-            .is_some_and(|v| v.eq_ignore_ascii_case("cpu-first"));
-        // The discrete card, whichever driver reaches it, is the third rate.
-        let measured = if backend == BackendChoice::Cpu {
-            72
-        } else if backend == BackendChoice::IntegratedGpu {
-            71
-        } else {
-            629
-        };
-        // The override exists for a host whose GPU genuinely is the slow one;
-        // invert the ordering without pretending to know its ratios.
-        if cpu_first { 700 - measured } else { measured }
-    };
+    // `speed` is MEASURED throughput, not an ordinal rank: the planner
+    // divides work in proportion to these numbers, so an invented ordering
+    // becomes an invented split (ranking an iGPU 2 against a level CPU's 1
+    // once handed it 457 clusters against 64 and made it the makespan).
+    // Each device is timed on the pack's own decode-shape projection
+    // (`device_speed`, warm, amortized, best of three), so a host whose
+    // GPU is the slow one ranks it last without anyone saying so.
+    let decode_speed = |backend: BackendChoice| -> u32 { device_speed(backend, pack) };
     let mut out = vec![(
         BackendChoice::Cpu,
         TierDevice {
@@ -1530,9 +1467,6 @@ fn tier_devices(
             preload_units: 0, // set by `charge_trunk_to_its_device`
         },
     )];
-    if cpu_only {
-        return out;
-    }
     #[cfg(feature = "cuda")]
     if main == BackendChoice::Cuda || backend_choice() == BackendChoice::Cuda {
         out.push((
@@ -1603,6 +1537,27 @@ fn tier_devices(
     out
 }
 
+/// A device's measured decode throughput for the planner: projections per
+/// second (×1000 per ms) of the pack's probe projection on `backend`, at the
+/// first stored level of `[F16, Q8, Q4]` (the f32 rung widens F16). Timed
+/// once per (device, projection shape) per process; a device that cannot
+/// run the probe rates 1, so the planner only spills onto it last.
+fn device_speed(backend: BackendChoice, pack: &mummu::pack::Pack) -> u32 {
+    use mummu::pack::Precision;
+    static SPEEDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let shape = pack.entry("blk.0.ffn_gate.weight").map(|e| format!("{:?}", e.shape)).unwrap_or_default();
+    let key = format!("{}/{shape}", label_of(backend));
+    if let Some(&(_, s)) = SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
+        return s;
+    }
+    let device = device_of(backend);
+    let ms = [Precision::F16, Precision::Q8, Precision::Q4].into_iter().find_map(|p| probe_projection_ms(pack, &device, p));
+    let speed = ms.filter(|m| m.is_finite() && *m > 0.0).map_or(1, |m| (1000.0 / m).round().clamp(1.0, f64::from(u32::MAX)) as u32);
+    eprintln!("[mummu-serve] tier speed {}: {speed} ({})", label_of(backend), ms.map_or_else(|| "no probe".into(), |m| format!("{m:.3} ms/projection")));
+    SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, speed));
+    speed
+}
+
 /// One `OLMoE` expert from the pack onto `backend`'s device at `tier`.
 fn load_expert_on(
     backend: BackendChoice,
@@ -1637,21 +1592,6 @@ fn load_ffn_group_on(
     // per-backend dispatch collapsed with the backend type parameter).
     let device = device_of(backend);
     let weights = qwen35::load_ffn_clusters(pack, layer, clusters, tier.precision, &device)?;
-    // P9 stage 4: under `MUMMU_WORKING_SET`, clusters are loaded into HOST
-    // RAM and staged onto the device by the schedule, so the device holds
-    // only the working set rather than a permanent assignment. Off by
-    // default — the tier design stays the tested path until the working set
-    // is measured on this hardware.
-    if working_set_enabled() && backend != BackendChoice::Cpu {
-        let host = mummu::backend::cpu_device();
-        let host_weights = qwen35::load_ffn_clusters(pack, layer, clusters, tier.precision, &host)?;
-        return Ok(std::sync::Arc::new(mummu::nn::StagedExpert::new(
-            host_weights,
-            host,
-            tier,
-            bytes,
-        )));
-    }
     Ok(std::sync::Arc::new(mummu::nn::DeviceExpert {
         native_ok: std::sync::atomic::AtomicBool::new(true),
         weights,
@@ -1661,93 +1601,18 @@ fn load_ffn_group_on(
     }))
 }
 
-/// Use the cluster-granular tier path for a dense model?
-///
-/// Off by default: measured 24.7 s/tok against 4.8 for whole-layer placement
-/// on the 27B, because a dense model touches every cluster every token, so
-/// splitting a layer across devices adds a crossing and saves nothing.
-/// `MUMMU_TIERS=clusters` opts back in for experiments.
-fn cluster_granular() -> bool {
-    std::env::var("MUMMU_TIERS").is_ok_and(|v| v.eq_ignore_ascii_case("clusters"))
-}
-
-/// P9 stage 4: is the working set on? `MUMMU_WORKING_SET=on` loads FFN
-/// clusters into host RAM and lets the schedule stage them onto the device,
-/// instead of assigning each one a permanent home.
-///
-/// Off by default, and deliberately so: for a DENSE model every cluster is
-/// needed every layer, so streaming them all costs the whole model across
-/// the bus per token — which the module header of `mummu::workingset`
-/// shows cannot beat the CPU reading the same bytes from DDR. It earns its
-/// keep on selective (routed `MoE`) workloads and where staging overlaps
-/// compute. Until that is measured on a given host, the tier design stays
-/// the default.
-fn working_set_enabled() -> bool {
-    std::env::var("MUMMU_WORKING_SET").is_ok_and(|v| v.eq_ignore_ascii_case("on") || v == "1")
-}
-
-/// The skip threshold for a partitioned dense model: `MUMMU_FFN_SKIP_TAU`
-/// (explicit, logged as unmeasured when the table lacks it) or the largest
-/// measured tau whose max |Δ log-prob| stays within
-/// `MUMMU_FFN_SKIP_TOLERANCE`. Unset → exact (0).
-fn ffn_skip_tau(part: &mummu::pack::FfnPartition, name: &str) -> f32 {
-    if let Some(t) = std::env::var("MUMMU_FFN_SKIP_TAU")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-    {
-        let measured = part.skip_table.iter().find(|p| (p.tau - t).abs() < 1e-9);
-        match measured {
-            Some(m) => eprintln!(
-                "[mummu-serve] {name}: FFN skip tau={t} (measured: max |Δlogprob| {:.3}, argmax agreement {:.1}%, {:.0}% clusters kept)",
-                m.max_delta_logprob,
-                m.argmax_agreement * 100.0,
-                m.kept_fraction * 100.0
-            ),
-            None => eprintln!(
-                "[mummu-serve] {name}: FFN skip tau={t} — UNMEASURED for this pack (run pack-calibrate)"
-            ),
-        }
-        return t.max(0.0);
-    }
-    let Some(tol) = std::env::var("MUMMU_FFN_SKIP_TOLERANCE")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-    else {
-        return 0.0;
-    };
-    if part.skip_table.is_empty() {
-        eprintln!(
-            "[mummu-serve] {name}: MUMMU_FFN_SKIP_TOLERANCE set but the pack has no skip table (run pack-calibrate) — staying exact"
-        );
-        return 0.0;
-    }
-    let pick = part
-        .skip_table
+/// Use the cluster-granular tier path for the dense model at `path`? The
+/// library planner's call ([`mummu::nn::placement::cluster_tiers`]): only
+/// when auto has tuned its FFN keep-fraction below 1 on this machine — a
+/// selective FFN — since a dense one touches every cluster each token.
+fn cluster_granular(path: &Path) -> bool {
+    let id = mummu::auto::file_id(path);
+    // `graph-{id}`: the background tune of the onboarded graph
+    // (`mummu::init`'s `InitModel::Lm`), the same judge as every model's.
+    let selective = [format!("qwen35-{id}"), format!("graph-qwen35-{id}"), format!("graph-{id}")]
         .iter()
-        .filter(|p| p.max_delta_logprob <= tol)
-        .max_by(|a, b| {
-            a.tau
-                .partial_cmp(&b.tau)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    pick.map_or_else(
-        || {
-            eprintln!(
-                "[mummu-serve] {name}: no measured skip point within tolerance {tol} — staying exact"
-            );
-            0.0
-        },
-        |m| {
-            eprintln!(
-                "[mummu-serve] {name}: FFN skip tau={} within tolerance {tol} (measured max |Δlogprob| {:.3}, argmax agreement {:.1}%, {:.0}% clusters kept)",
-                m.tau,
-                m.max_delta_logprob,
-                m.argmax_agreement * 100.0,
-                m.kept_fraction * 100.0
-            );
-            m.tau
-        },
-    )
+        .any(|k| mummu::auto::cached_pick(k, "ffn-keep").is_some_and(|s| s > 0));
+    mummu::nn::placement::cluster_tiers(selective)
 }
 
 /// Trunk bytes of a pack on `level`: every non-expert, non-FFN-cluster
@@ -1947,7 +1812,6 @@ fn build_partitioned_qwen35(
     pack_dir: &Path,
     device: &Device,
     main: BackendChoice,
-    cpu_only: bool,
     policy: mummu::quant::QuantPolicy,
 ) -> Result<qwen35::LoadedQwen35, String> {
     use mummu::pack::Pack;
@@ -1982,7 +1846,7 @@ fn build_partitioned_qwen35(
         cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30),
         main,
     );
-    let mut devices = tier_devices(main, trunk, cpu_only);
+    let mut devices = tier_devices(main, trunk, &pack);
     cap_ladders_at_source(&mut devices, &pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let main_idx = devices
@@ -2058,14 +1922,14 @@ fn build_partitioned_qwen35(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    arm_placement_controller(&devices, main_idx);
-    let tau = ffn_skip_tau(&part, &pack.manifest.source_file);
+    // The keep-fraction is auto's (`tune_ffn_router`, judged like every
+    // lossy knob); nothing here sets it.
     // A dense model's placement is static — every cluster runs each token in
     // exact mode, so there is nothing to re-tier at runtime (the calibrated
     // hotness already steered the plan). Leave no TierRuntime; the pool is
     // owned by the model.
     clear_tiers();
-    Ok(model.with_ffn_pool(pool).with_ffn_skip(tau))
+    Ok(model.with_ffn_pool(pool))
 }
 
 /// The FFN-cluster plan for a partitioned pack: `plan_tiers` over the
@@ -2232,32 +2096,12 @@ fn load_remote_ffn_rows(
     Ok(rows)
 }
 
-/// Arm the placement controller for this model: start where the planner
-/// put us, and let it adapt from measured throughput from here on.
-fn arm_placement_controller(devices: &[(BackendChoice, mummu::tier::TierDevice)], main_idx: usize) {
-    let total = mummu::backend::inventory()
-        .gpus
-        .iter()
-        .filter_map(|g| g.vram_bytes)
-        .max()
-        .unwrap_or(devices[main_idx].1.budget_bytes);
-    // Leave the desktop (and anything else sharing the card) its share.
-    let policy = mummu::adapt::Policy::for_device(total, 2 << 30);
-    *PLACEMENT
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mummu::adapt::Controller::new(
-        policy,
-        devices[main_idx].1.budget_bytes,
-    ));
-}
-
 /// Plan and load every expert of the `OLMoE` pack at `pack_dir` across the
 /// tier devices; records the runtime for re-tiering. The trunk is the
 /// caller's (it goes on `main`).
 fn build_tiered_experts(
     pack_dir: &Path,
     main: BackendChoice,
-    cpu_only: bool,
 ) -> Result<std::sync::Arc<mummu::nn::ExpertPool>, String> {
     use mummu::pack::{Pack, Role};
     let pack = Pack::open(pack_dir)?;
@@ -2299,7 +2143,7 @@ fn build_tiered_experts(
         .sum();
     let host_need = cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30);
     ensure_host_room(host_need, main);
-    let mut devices = tier_devices(main, trunk, cpu_only);
+    let mut devices = tier_devices(main, trunk, &pack);
     cap_ladders_at_source(&mut devices, &pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let devices = devices;
@@ -2308,7 +2152,10 @@ fn build_tiered_experts(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_ref()
         .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
-        .map_or_else(Vec::new, |r| r.hotness.clone());
+        .map(|r| r.hotness.clone())
+        // A fresh process: start from the hotness persisted for this pack.
+        .or_else(|| mummu::nn::placement::saved_hotness(&hotness_id(pack_dir), costs.len()))
+        .unwrap_or_default();
     let planner_devices: Vec<mummu::tier::TierDevice> =
         devices.iter().map(|(_, d)| d.clone()).collect();
     let plan = mummu::tier::plan_tiers(&planner_devices, &costs, &hotness)?;
@@ -2322,6 +2169,23 @@ fn build_tiered_experts(
     let started = Instant::now();
     let slots = load_expert_rows(&pack, &plan, &devices, layers, epl)?;
     let pool = std::sync::Arc::new(mummu::nn::ExpertPool::new(slots));
+    // The pool's placement controller re-tiers it after each request,
+    // reloading moved experts from the pack at their new tier.
+    {
+        let pack = std::sync::Arc::new(Pack::open(pack_dir)?);
+        let backends: Vec<BackendChoice> = devices.iter().map(|(b, _)| *b).collect();
+        let retier = mummu::nn::placement::Retier {
+            devices: devices.iter().map(|(_, d)| d.clone()).collect(),
+            costs: costs.clone(),
+            hotness: hotness.clone(),
+            plan: plan.clone(),
+            id: Some(hotness_id(pack_dir)),
+        };
+        pool.attach_placement(mummu::nn::placement::Placement::reloading(
+            retier,
+            Box::new(move |layer, index, tier| load_expert_on(backends[tier.device], &pack, layer, index, tier)),
+        ));
+    }
     let used = pool.used_bytes(devices.len());
     eprintln!(
         "[mummu-serve] {} experts resident in {:.0}s — {}",
@@ -2341,10 +2205,7 @@ fn build_tiered_experts(
         main,
         pool: pool.clone(),
         devices,
-        costs,
         hotness,
-        plan,
-        experts_per_layer: epl,
     });
     Ok(pool)
 }
@@ -2389,10 +2250,10 @@ fn load_expert_rows(
     Ok(slots)
 }
 
-/// After a request: fold the routing hits into the hotness, re-plan, and
-/// apply a bounded batch of expert moves on a background thread (the pool
-/// swaps are atomic per expert; generation keeps running). One pass at a
-/// time; the rest of a large shift lands over the following requests.
+/// After a request: one placement-controller pass over the tiered pool on a
+/// background thread (the pool swaps are atomic per expert; generation keeps
+/// running). One pass at a time; the rest of a large shift lands over the
+/// following requests.
 fn rebalance_tiers() {
     use std::sync::atomic::Ordering;
     if REBALANCING.swap(true, Ordering::SeqCst) {
@@ -2406,79 +2267,31 @@ fn rebalance_tiers() {
     });
 }
 
-/// One bounded batch of expert moves, decided under the tier lock and
-/// applied outside it.
-struct ExpertMoves {
-    pack_dir: std::path::PathBuf,
-    pool: std::sync::Arc<mummu::nn::ExpertPool>,
-    devices: Vec<(BackendChoice, mummu::tier::TierDevice)>,
-    experts_per_layer: usize,
-    moves: Vec<(usize, mummu::tier::Tier)>,
-    /// Moves the bound left for the following passes.
-    pending: usize,
+/// The persistence id of a pack's routing hotness.
+fn hotness_id(pack_dir: &Path) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&pack_dir, &mut h);
+    format!("pack-{:016x}", std::hash::Hasher::finish(&h))
 }
 
-/// Fold the routing hits into the hotness, re-plan, and take the first
-/// [`MAX_MOVES`] moves onto the runtime's plan. `None` when nothing moves.
-fn plan_expert_moves(rt: &mut TierRuntime) -> Result<Option<ExpertMoves>, String> {
-    const MAX_MOVES: usize = 16;
-    const ALPHA: f64 = 0.3;
-    let hits = rt.pool.take_hits();
-    mummu::tier::smooth_hotness(&mut rt.hotness, &hits, ALPHA);
-    let planner_devices: Vec<mummu::tier::TierDevice> =
-        rt.devices.iter().map(|(_, d)| d.clone()).collect();
-    let next = mummu::tier::plan_tiers(&planner_devices, &rt.costs, &rt.hotness)?;
-    let mut moves = rt.plan.diff(&next);
-    if moves.is_empty() {
-        return Ok(None);
-    }
-    let pending = moves.len().saturating_sub(MAX_MOVES);
-    moves.truncate(MAX_MOVES);
-    for &(i, t) in &moves {
-        rt.plan.tiers[i] = t;
-    }
-    Ok(Some(ExpertMoves {
-        pack_dir: rt.pack_dir.clone(),
-        pool: rt.pool.clone(),
-        devices: rt.devices.clone(),
-        experts_per_layer: rt.experts_per_layer,
-        moves,
-        pending,
-    }))
-}
-
+/// One pass of the tiered pool's placement controller (the library's
+/// re-tier loop: smoothed hotness, re-plan, hysteresis, bounded moves).
 fn rebalance_inner() -> Result<(), String> {
-    let planned = TIERS
+    let pool = TIERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_mut()
-        .map(plan_expert_moves)
-        .transpose()?
-        .flatten();
-    let Some(ExpertMoves {
-        pack_dir,
-        pool,
-        devices,
-        experts_per_layer: epl,
-        moves,
-        pending,
-    }) = planned
-    else {
-        return Ok(());
-    };
-    let pack = mummu::pack::Pack::open(&pack_dir)?;
+        .as_ref()
+        .map(|rt| rt.pool.clone());
+    let Some(pool) = pool else { return Ok(()) };
     let started = Instant::now();
-    let n = moves.len();
-    for (flat, tier) in moves {
-        let (layer, index) = (flat / epl, flat % epl);
-        let next = load_expert_on(devices[tier.device].0, &pack, layer, index, tier)?;
-        let old = pool.swap(layer, index, next);
-        drop(old);
+    if let Some(m) = pool.placement_step()? {
+        eprintln!(
+            "[mummu-serve] re-tiered {} experts in {:.1}s ({} more pending)",
+            m.moves.len(),
+            started.elapsed().as_secs_f32(),
+            m.pending
+        );
     }
-    eprintln!(
-        "[mummu-serve] re-tiered {n} experts in {:.1}s ({pending} more pending)",
-        started.elapsed().as_secs_f32()
-    );
     Ok(())
 }
 
@@ -3126,12 +2939,11 @@ const fn precision_for(policy: mummu::quant::QuantPolicy) -> mummu::pack::Precis
     }
 }
 
-/// The `.mummu` pack beside a GGUF (`<model dir>/pack`), importing it on
-/// first use when packing is on (`MUMMU_PACK` unset or `on`; `off` keeps
-/// the GGUF streaming path). Stored precisions come from
-/// `MUMMU_PACK_PRECISIONS` (default every level: q2,q4,q8,f16,f32 — q2 is
-/// stored only for a ternary source). Returns
-/// `None` when packing is off; errors if the import fails.
+/// The `.mummu` pack beside a GGUF (`<model dir>/pack`, under Mummu's
+/// managed models dir), importing it on first use. Mummu manages it: every
+/// level is stored (q2 only for a ternary source) so the placement planner
+/// can pick any rung, and the pack is the only expert-tiering source.
+/// Always `Some`; errors if the import fails.
 fn ensure_pack(
     model_dir: &Path,
     gguf_path: &Path,
@@ -3139,14 +2951,8 @@ fn ensure_pack(
 ) -> Result<Option<std::path::PathBuf>, String> {
     use mummu::pack::{Pack, Precision};
     type ActionMap = Box<dyn Fn(&mummu::gguf::GgufTensorInfo) -> Option<mummu::pack::ImportAction>>;
-    if std::env::var("MUMMU_PACK").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0") {
-        return Ok(None);
-    }
     let pack_dir = model_dir.join("pack");
-    let precisions = match std::env::var("MUMMU_PACK_PRECISIONS") {
-        Ok(v) => Precision::parse_list(&v)?,
-        Err(_) => Precision::ALL.to_vec(),
-    };
+    let precisions = Precision::ALL.to_vec();
     if Pack::is_pack(&pack_dir) {
         // A ternary model's pack imported before the native level existed
         // gains it in place, once (~6.5 GB appended for the 27B, instead of
@@ -3421,18 +3227,22 @@ fn estimate_resident_bytes(f: &GgufFile, policy: mummu::quant::QuantPolicy) -> u
 /// mummu is IDLE.
 const HOST_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Default low-water mark for host RAM. Below this the watcher evicts the CPU
-/// slot rather than waiting for a request to discover the shortage.
-/// `MUMMU_HOST_FLOOR_GB` overrides.
-const HOST_FLOOR_BYTES: u64 = 8 << 30;
-
-/// The host low-water mark, from `MUMMU_HOST_FLOOR_GB` or the default.
+/// The host low-water mark: the RAM the host budget never plans into
+/// ([`backend_budget_gross`] spends at most 85 % of `MemAvailable`), as a
+/// share of total RAM. Below it the watcher evicts the CPU slot rather than
+/// waiting for a request to discover the shortage.
 fn host_floor_bytes() -> u64 {
-    std::env::var("MUMMU_HOST_FLOOR_GB")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map_or(HOST_FLOOR_BYTES, |gb| gb << 30)
+    host_floor_of(mummu::backend::inventory().cpu.total_ram_bytes)
 }
+
+/// [`host_floor_bytes`] for a host of `total` bytes (the budget's 16 GiB
+/// fallback when unknown).
+fn host_floor_of(total: Option<u64>) -> u64 {
+    total.unwrap_or(16 << 30) / 100 * (100 - HOST_BUDGET_PERCENT)
+}
+
+/// The share of `MemAvailable` the host budget plans into.
+const HOST_BUDGET_PERCENT: u64 = 85;
 
 /// Start the live placement watch: layers and their precisions follow the
 /// card while the server idles (see `placement`).
@@ -3471,7 +3281,7 @@ pub fn spawn_host_pressure_watch() {
     }
     let floor = host_floor_bytes();
     eprintln!(
-        "[mummu-serve] host-pressure watch: every {}s, floor {} GiB (MUMMU_HOST_FLOOR_GB)",
+        "[mummu-serve] host-pressure watch: every {}s, floor {} GiB (the host budget's headroom)",
         HOST_WATCH_INTERVAL.as_secs(),
         floor >> 30
     );
@@ -3608,7 +3418,7 @@ fn backend_budget_gross(backend: BackendChoice) -> u64 {
             .map_or(INTEGRATED_GPU_BUDGET, |gb| gb << 30),
         BackendChoice::Cpu => {
             let total = inv.cpu.total_ram_bytes.map(|b| b / 4 * 3);
-            let available = mem_available_bytes().map(|b| b / 100 * 85);
+            let available = mem_available_bytes().map(|b| b / 100 * HOST_BUDGET_PERCENT);
             let ram = match (total, available) {
                 (Some(t), Some(a)) => t.min(a),
                 (Some(t), None) => t,
@@ -3687,7 +3497,6 @@ fn plan_fit(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
 /// pack, which is never partitioned but places whole layers exactly like a
 /// partitioned dense pack does.
 fn tiered_pack_at(dir: &Path) -> Option<mummu::pack::Pack> {
-    tiers_mode()?;
     mummu::pack::Pack::open(&dir.join("pack")).ok().filter(|p| {
         p.manifest.ffn_partition.is_some()
             || p.manifest
@@ -3792,10 +3601,11 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     // fastest device and let it place. (No `note_resident` here: the placed
     // byte count is not known until `build_layered_qwen35` has fitted the
     // layers, same as the already-resident early return in `plan_fit`.)
-    if tiering && !cluster_granular() && preferred != BackendChoice::Cpu {
+    let clustered = cluster_granular(&path);
+    if tiering && !clustered && preferred != BackendChoice::Cpu {
         return Ok(plan(preferred, base_policy));
     }
-    if tiering && cluster_granular() && preferred != BackendChoice::Cpu {
+    if tiering && clustered && preferred != BackendChoice::Cpu {
         for policy in ladder(base_policy) {
             candidates.push((BackendChoice::Cpu, policy));
         }
@@ -4473,7 +4283,8 @@ async fn generate_batched(
     let text = decode_answer(&info.tokenizer, &ids, keep).map_err(|e| format!("decode: {e}"))?;
     let text = conclude(thinking, text, req.max_tokens, finish, on_delta)?;
     let elapsed_ms = crate::millis(started.elapsed());
-    observe_placement(ids.len(), elapsed_ms);
+    let _ = elapsed_ms;
+    rebalance_tiers();
     let generation_done = Instant::now();
     let first = first_token_at.unwrap_or(generation_done);
     let timings = crate::trace::Timings {
@@ -4807,11 +4618,10 @@ fn encode_images(
     Ok(mummu::vision::place(prompt_ids, tokens.pad, rows)?)
 }
 
-/// What every completed generation owes: one placement sample, the in-situ
-/// bandwidth ledger, and a re-tier for a tiered `MoE`.
+/// What every completed generation owes: the in-situ bandwidth ledger, and
+/// one pass of every expert pool's placement controller.
 fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
-    // Every completed generation is one placement's worth of evidence.
-    observe_placement(tokens, elapsed_ms);
+    let _ = (tokens, elapsed_ms);
     // The in-situ bandwidth ledger (SPEC P1.1): per-shape
     // beta_hat = bytes/dt on the production GEMV/GEMM path — the
     // instrument for the live ~2-3x inflation over the quiet
@@ -4821,9 +4631,32 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
         eprint!("{}", mummu::flex::insitu::report());
         mummu::flex::insitu::reset();
     }
-    if matches!(&m.lm, AnyLm::OlmoeQ(q) if q.pool.is_some()) {
-        rebalance_tiers();
+    // Every pool the model runs on gets its controller pass (a no-op for a
+    // pool auto left without a placement).
+    for pool in pools_of(&m.lm) {
+        if let Err(e) = pool.placement_step() {
+            eprintln!("[mummu-serve] placement step skipped: {e}");
+        }
     }
+}
+
+/// The expert pools `lm` runs on: its routed pool and the graph's FFN
+/// pool (a qwen35 pack's remote clusters are that pool's far tier).
+fn pools_of(lm: &AnyLm) -> Vec<std::sync::Arc<mummu::nn::ExpertPool>> {
+    let graph = match lm {
+        AnyLm::Qwen2(m) => m.graph.get(),
+        AnyLm::Qwen3(m) => m.graph.get(),
+        AnyLm::Lfm2(m) => m.graph.get(),
+        AnyLm::Olmoe(m) => m.graph.get(),
+        AnyLm::Qwen35(m) => m.graph.get(),
+    };
+    let own = match lm {
+        AnyLm::Olmoe(m) => m.pool.clone(),
+        _ => None,
+    };
+    let mut out: Vec<_> = own.into_iter().chain(graph.and_then(mummu::onboard::moe::pool)).collect();
+    out.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
+    out
 }
 
 /// The answer, once the model has stopped: the stream is sent what its
@@ -5168,26 +5001,11 @@ const fn cfg_27b_for_tests() -> qwen35::Qwen35Config {
 mod host_watch_tests {
     use super::*;
 
-    /// Keep env mutation from racing the other tests in this binary.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
-    fn the_floor_defaults_and_is_overridable_in_gib() {
-        let _g = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: single-threaded within this test, serialized by ENV_LOCK.
-        unsafe { std::env::remove_var("MUMMU_HOST_FLOOR_GB") };
-        assert_eq!(host_floor_bytes(), HOST_FLOOR_BYTES, "default floor");
-
-        unsafe { std::env::set_var("MUMMU_HOST_FLOOR_GB", "16") };
-        assert_eq!(host_floor_bytes(), 16 << 30, "override is read as GiB");
-
-        // Garbage must not silently become a floor of zero — that would
-        // disable the watcher exactly when someone tried to configure it.
-        unsafe { std::env::set_var("MUMMU_HOST_FLOOR_GB", "not-a-number") };
-        assert_eq!(host_floor_bytes(), HOST_FLOOR_BYTES, "bad value falls back");
-        unsafe { std::env::remove_var("MUMMU_HOST_FLOOR_GB") };
+    fn the_floor_is_the_host_budgets_headroom() {
+        assert_eq!(host_floor_of(Some(100 << 30)), (100 << 30) / 100 * 15);
+        assert_eq!(host_floor_of(None), (16 << 30) / 100 * 15, "unknown RAM: the budget's fallback");
+        assert!(host_floor_bytes() > 0);
     }
 
     #[test]

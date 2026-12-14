@@ -145,13 +145,11 @@ async fn real_qwen3_decodes_coherently_in_f16() {
 /// `<tool_call>` from a `ChatMl::qwen3()` prompt. The same "download + FC
 /// decode" the 0.6B tier proved, at the BFCL-relevant size.
 #[tokio::test]
-#[ignore = "needs network (MUMMU_HUB_DEST; ~2.5 GB), a SHADER_F16 GPU, and ~9 GB free VRAM"]
+#[ignore = "needs network (~2.5 GB), a SHADER_F16 GPU, and ~9 GB free VRAM"]
 async fn qwen3_4b_gguf_downloads_and_emits_a_tool_call_in_f16() {
     use mummu::chat::{ChatMl, ToolSpec, Turn, parse_tool_calls};
 
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to the models dir for the ~2.5 GB download");
-    };
+    let dest = mummu::persist::models_dir();
     assert!(
         inventory().any_shader_f16(),
         "no adapter advertises SHADER_F16 — the 4B only fits this card in f16"

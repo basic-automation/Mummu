@@ -15,7 +15,11 @@ use std::path::Path;
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
+#[cfg(test)]
+use burn::tensor::{Int, TensorData};
+#[cfg(test)]
+use crate::nn::{HeadShape, causal_mask, rope_tables};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -25,8 +29,8 @@ use crate::import::{
 use crate::models::CausalLm;
 use crate::models::qwen2::EosIds;
 use crate::nn::{
-    ConvState, GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, ShortConv, ShortConvConfig,
-    SwiGluMlp, SwiGluMlpConfig, causal_mask, rope_tables,
+    ConvState, GqaAttention, GqaAttentionConfig, LayerKv, ShortConv, ShortConvConfig,
+    SwiGluMlp, SwiGluMlpConfig,
 };
 
 /// LFM2 architecture hyperparameters, read from the checkpoint's `config.json`.
@@ -347,6 +351,15 @@ pub struct LoadedLfm2 {
     /// config-driven EOS/BOS/PAD ids from it (`eos_id()`, `bos_id()`, …). `None`
     /// for a GGUF load (self-contained; no sibling file) or a dir without one.
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
+    /// The onboarded graph (built on first use; shares these weights).
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
+}
+
+impl LoadedLfm2 {
+    /// The model as an onboarded graph — the path every forward runs.
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::lfm2(self))
+    }
 }
 
 fn build(cfg: &Lfm2Config, device: &Device) -> Lfm2 {
@@ -358,6 +371,8 @@ fn build(cfg: &Lfm2Config, device: &Device) -> Lfm2 {
         bias: false,                     // LFM2 projections are bias-free
         qk_norm_eps: Some(cfg.norm_eps), // per-head q/k RMSNorm
         qk_norm_projection: false,
+        output_gate: false,
+        out_bias: false,
     };
     let conv_cfg = ShortConvConfig {
         hidden_size: cfg.hidden_size,
@@ -457,6 +472,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedLfm2, ImportEr
         model,
         config,
         tokenizer_config,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -526,7 +542,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedLfm2, Import
     let config = Lfm2Config::from_gguf(&f).map_err(parse)?;
     // The scratch guard (Some only when the payload went to disk) must
     // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, device);
     let mut store = base
@@ -542,11 +558,20 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedLfm2, Import
             "$1.gamma",
         );
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(
+        model,
+        &f,
+        &gguf_tensor_to_hf,
+        &|n| n.replace("self_attn.out_proj.", "self_attn.o_proj.").replace("feed_forward.w1.", "feed_forward.gate_proj.").replace("feed_forward.w2.", "feed_forward.down_proj.").replace("feed_forward.w3.", "feed_forward.up_proj."),
+        &crate::auto::file_id(path),
+        device,
+    )?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedLfm2 {
         model,
         config,
         tokenizer_config: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -579,6 +604,48 @@ impl CausalLm for LoadedLfm2 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
+        crate::onboard::run::forward_mapped(
+            self.onboarded(),
+            new_ids,
+            past,
+            cache,
+            device,
+            |c| match c {
+                HybridKv::Attn(kv) => crate::onboard::NodeState::Kv(*kv),
+                HybridKv::Conv(st) => crate::onboard::NodeState::Conv(*st),
+            },
+            |n| match n {
+                crate::onboard::NodeState::Kv(kv) => HybridKv::Attn(Box::new(kv)),
+                crate::onboard::NodeState::Conv(st) => HybridKv::Conv(Box::new(st)),
+                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) | crate::onboard::NodeState::Index(_) => unreachable!("LFM2 has no delta layers"),
+            },
+        )
+    }
+
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_mapped(
+            self.onboarded(),
+            new_ids,
+            past,
+            cache,
+            device,
+            |c| match c {
+                HybridKv::Attn(kv) => crate::onboard::NodeState::Kv(*kv),
+                HybridKv::Conv(st) => crate::onboard::NodeState::Conv(*st),
+            },
+            |n| match n {
+                crate::onboard::NodeState::Kv(kv) => HybridKv::Attn(Box::new(kv)),
+                crate::onboard::NodeState::Conv(st) => HybridKv::Conv(Box::new(st)),
+                crate::onboard::NodeState::Delta(_) | crate::onboard::NodeState::Ple(_) | crate::onboard::NodeState::Memory(_) | crate::onboard::NodeState::Index(_) => unreachable!("LFM2 has no delta layers"),
+            },
+        );
+    }
+}
+
+/// The hand-written forward the graph replaced — the parity reference.
+#[cfg(test)]
+impl LoadedLfm2 {
+    fn forward_reference(&self, new_ids: &[u32], past: usize, cache: &mut Vec<HybridKv>, device: &Device) -> Tensor<2> {
         let t = new_ids.len();
         assert!(t >= 1, "LFM2 forward: need at least one token");
         assert!(
@@ -625,7 +692,7 @@ impl CausalLm for LoadedLfm2 {
             x = x.add(layer.feed_forward.forward(h2));
         }
         let x = self.model.embedding_norm.forward(x);
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         let w = self.model.embed_tokens.weight.val(); // tied lm-head
         last.matmul(w.swap_dims(0, 1))
     }
@@ -634,6 +701,60 @@ impl CausalLm for LoadedLfm2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (conv state: snapshot rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedLfm2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None, graph: std::sync::OnceLock::new() };
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("lfm2 toy: drafted {drafted}, kept {kept}");
+    }
+
+    /// Real LFM2.5-1.2B Q4_K_M (`MUMMU_LFM2_GGUF`): hand-written forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_LFM2_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_LFM2_GGUF").expect("MUMMU_LFM2_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf(&path, &device).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![1, 6, 6423, 708, 1098, 856, 779, 6136, 803, 4209, 554, 7, 708, 6, 64015, 708];
+        crate::onboard::tests::real_parity("lfm2.5-1.2b q4km", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
+    }
+
+    /// The graph forward (every FFN converted to experts, keep-all) is
+    /// bit-identical to the hand-written one: prefill and decode.
+    #[test]
+    fn graph_forward_matches_reference() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let m = LoadedLfm2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None, graph: std::sync::OnceLock::new() };
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let prompt = [3u32, 14, 15, 9, 26];
+        assert_eq!(v(m.forward_reference(&prompt, 0, &mut a, &device)), v(m.forward(&prompt, 0, &mut b, &device)));
+        for (i, t) in [42u32, 5, 17].into_iter().enumerate() {
+            assert_eq!(v(m.forward_reference(&[t], 5 + i, &mut a, &device)), v(m.forward(&[t], 5 + i, &mut b, &device)));
+        }
+    }
+
+    /// Short conv (per-slot state) in the static step: the same logits as
+    /// the dynamic decode.
+    #[test]
+    fn static_step_matches_dynamic_with_short_conv() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let m = LoadedLfm2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None, graph: std::sync::OnceLock::new() };
+        let g = m.onboarded();
+        assert!(!g.static_capturable(&device), "per-slot conv state is not capturable");
+        let worst = crate::onboard::tests::static_parity(g, g.fresh_cache(), &[3, 14, 15, 9, 26], &[42, 5, 17, 2]);
+        assert!(worst < 1e-4, "static vs dynamic {worst}");
+    }
 
     /// A 3-layer toy hybrid: conv, attention, conv.
     fn toy_config() -> Lfm2Config {
@@ -744,6 +865,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![5, 11, 2, 30];
@@ -776,6 +898,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded.greedy_generate(&[1, 2], 3, &device).await.unwrap();
         // With no EOS to end the decode early, only the bound can stop it.

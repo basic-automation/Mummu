@@ -173,6 +173,119 @@ pub fn cpu_device() -> burn::tensor::Device {
     burn::tensor::Device::flex()
 }
 
+/// Build rayon's global pool with `threads` workers pinned to the fastest
+/// CPUs (highest `cpuinfo_max_freq`), and pin the calling thread there too.
+/// On big.LITTLE phones the default pool lets work land on the little cores,
+/// which makes CPU stages slow and their timings noisy.
+///
+/// Call once, before any parallel work. Returns the CPUs used; empty where
+/// the frequencies can't be read (then nothing is pinned, the pool still
+/// gets `threads` workers).
+///
+/// # Errors
+/// The global pool was already built.
+pub fn use_fast_cores(threads: usize) -> Result<Vec<usize>, rayon::ThreadPoolBuildError> {
+    let cpus = fast_cpus(threads);
+    let pin = {
+        let cpus = cpus.clone();
+        move || pin_to(&cpus)
+    };
+    pin();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| pin())
+        .build_global()?;
+    Ok(cpus)
+}
+
+/// A rayon pool of `threads` workers pinned to the slowest CPUs (the
+/// complement of [`use_fast_cores`]'s set where frequencies are readable),
+/// for work that can overlap the main pool's, such as the next sentence's
+/// front end while the vocoder runs.
+///
+/// # Errors
+/// The pool can't be built.
+pub fn slow_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let mut all = fast_cpus(usize::MAX);
+    all.reverse();
+    let cpus: Vec<usize> = all.into_iter().take(threads).collect();
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .start_handler(move |_| pin_to(&cpus))
+        .build()
+}
+
+#[allow(unused_variables)]
+fn pin_to(cpus: &[usize]) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !cpus.is_empty() {
+        // SAFETY: a zeroed cpu_set_t is valid; the set lives on the stack
+        // for the duration of the call.
+        unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            for &c in cpus {
+                libc::CPU_SET(c, &mut set);
+            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        }
+    }
+}
+
+/// CPUs fastest first: by max frequency, then by last-level cache size
+/// (a V-cache CCD beats its twin), then by index. Empty where unreadable.
+#[must_use]
+pub fn cpus_ranked() -> Vec<usize> {
+    let rd = |p: String| std::fs::read_to_string(p).ok();
+    let llc = |c: usize| -> u64 {
+        (0..8)
+            .rev()
+            .find_map(|i| rd(format!("/sys/devices/system/cpu/cpu{c}/cache/index{i}/size")))
+            .and_then(|s| s.trim().trim_end_matches('K').parse().ok())
+            .unwrap_or(0)
+    };
+    let mut f: Vec<(u64, u64, usize)> = (0..1024)
+        .map_while(|c| {
+            rd(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
+                .and_then(|s| s.trim().parse().ok())
+                .map(|hz: u64| (hz, llc(c), c))
+        })
+        .collect();
+    f.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    f.into_iter().map(|(_, _, c)| c).collect()
+}
+
+/// A rayon pool with one worker pinned to each of `cpus` (unpinned with
+/// `threads` workers where `cpus` is empty).
+///
+/// # Errors
+/// The pool can't be built.
+pub fn pinned_pool(
+    cpus: Vec<usize>,
+    threads: usize,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let n = if cpus.is_empty() { threads } else { cpus.len() };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n.max(1))
+        .start_handler(move |_| pin_to(&cpus))
+        .build()
+}
+
+/// The `n` CPUs with the highest max frequency (ties by index).
+fn fast_cpus(n: usize) -> Vec<usize> {
+    let mut f: Vec<(u64, usize)> = (0..1024)
+        .map_while(|c| {
+            std::fs::read_to_string(format!(
+                "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+            ))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .map(|hz: u64| (hz, c))
+        })
+        .collect();
+    f.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    f.into_iter().take(n).map(|(_, c)| c).collect()
+}
+
 /// Is `device` the burn-flex host? The host-only fast paths (fused GDN
 /// step, packed GEMM) gate on this so accelerator tensors never take a
 /// route whose extension impl exists only for `Flex`.
@@ -1017,4 +1130,22 @@ mod tests {
         );
         eprintln!("[mummu] policy: {}", device_label());
     }
+}
+
+/// A pool on the CPUs slower than the fastest ones (big.LITTLE / P+E
+/// machines), where cold experts run beside the hot ones; `None` when every
+/// core is alike.
+#[must_use]
+pub fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
+    let freq = |c: usize| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    };
+    let ranked = cpus_ranked();
+    let top = freq(*ranked.first()?)?;
+    let slow = ranked.iter().filter(|&&c| freq(c).is_some_and(|f| f < top)).count();
+    (slow > 0)
+        .then(|| slow_pool(slow).ok().map(std::sync::Arc::new))
+        .flatten()
 }

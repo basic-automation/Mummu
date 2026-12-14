@@ -2,12 +2,11 @@
 //! checked-load it, and run it. Ignored by default (network + ~90 MB); run with
 //!
 //! ```text
-//! MUMMU_HUB_DEST=some/tmp/dir cargo test -p mummu --release --test real_hub -- --ignored --nocapture
+//! cargo test -p mummu --release --test real_hub -- --ignored --nocapture
 //! ```
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
-use std::path::PathBuf;
 
 use mummu::hub;
 use mummu::models::minilm;
@@ -26,11 +25,9 @@ fn minilm_spec() -> mummu::registry::ModelSpec {
 }
 
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir)"]
+#[ignore = "needs network"]
 fn hub_download_then_load_then_embed() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~90 MB download");
-    };
+    let dest = mummu::persist::models_dir();
     let mut events = 0u64;
     let mut last_total = None;
     // Spec-driven: the catalog entry names the repo/revision/dir.
@@ -77,11 +74,9 @@ fn hub_download_then_load_then_embed() {
 }
 
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir)"]
+#[ignore = "needs network"]
 fn hub_resume_completes_a_partial_download_byte_identical() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir");
-    };
+    let dest = mummu::persist::models_dir();
     let dir = dest.join("resume-proof");
     let url = hub::hub_file_url(REPO, "main", "tokenizer.json");
     let full = dir.join("tokenizer.json");
@@ -121,11 +116,9 @@ fn hub_resume_completes_a_partial_download_byte_identical() {
 }
 
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir)"]
+#[ignore = "needs network"]
 fn hub_sha256_verification_catches_and_heals_a_corrupt_cache() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~90 MB download");
-    };
+    let dest = mummu::persist::models_dir();
     let dir = dest.join("verify-proof");
     let url = hub::hub_file_url(REPO, "main", "model.safetensors");
     let weights = dir.join("model.safetensors");
@@ -188,11 +181,9 @@ fn hub_sha256_verification_catches_and_heals_a_corrupt_cache() {
 /// dir (also a second real proof of the sharded/single-file fetch path on a
 /// 1 GB checkpoint).
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir); ~1 GB"]
+#[ignore = "needs network; ~1 GB"]
 fn hub_fetches_the_cpu_tier_qwen() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~1 GB download");
-    };
+    let dest = mummu::persist::models_dir();
     let spec = mummu::registry::catalog()
         .into_iter()
         .find(|s| s.name == "qwen2.5-0.5b-instruct")
@@ -209,12 +200,10 @@ fn hub_fetches_the_cpu_tier_qwen() {
 /// makes it installable — this proof fetches it, checked-loads it on the CPU
 /// backend, and greedy-decodes real text end-to-end.
 #[tokio::test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir; ~470 MB)"]
+#[ignore = "needs network"]
 async fn hub_fetches_and_runs_lfm2_230m_on_cpu() {
     use mummu::models::CausalLm;
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~470 MB download");
-    };
+    let dest = mummu::persist::models_dir();
     let spec = mummu::registry::catalog()
         .into_iter()
         .find(|s| s.name == "lfm2.5-230m")
@@ -254,12 +243,10 @@ async fn hub_fetches_and_runs_lfm2_230m_on_cpu() {
 /// the right architecture, and its metadata builds the tokenizer — the whole
 /// app-facing "install a GGUF model" path in one proof.
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir; ~700 MB)"]
+#[ignore = "needs network"]
 fn hub_gguf_spec_downloads_and_parses() {
     use mummu::registry::WeightFormat;
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~700 MB download");
-    };
+    let dest = mummu::persist::models_dir();
     let spec = mummu::registry::catalog()
         .into_iter()
         .find(|s| matches!(s.format, WeightFormat::Gguf { .. }) && s.name.starts_with("lfm2.5"))
@@ -293,11 +280,9 @@ fn hub_gguf_spec_downloads_and_parses() {
 /// **clean** dir (no hand-populated fixtures) and asserts the gate found
 /// something to check.
 #[test]
-#[ignore = "needs network (MUMMU_HUB_DEST names the download dir; ~90 MB)"]
+#[ignore = "needs network"]
 fn a_registry_install_arrives_with_the_files_the_import_gates_read() {
-    let Some(dest) = std::env::var_os("MUMMU_HUB_DEST").map(PathBuf::from) else {
-        panic!("set MUMMU_HUB_DEST to a scratch dir for the ~90 MB download");
-    };
+    let dest = mummu::persist::models_dir();
     // A dir of our own, so nothing here can be satisfied by a fixture someone
     // populated by hand — the whole point of the check.
     let clean = dest.join("gate-feed-probe");

@@ -15,7 +15,6 @@
 //! Ignored by default (13.8 GB of weights, ~28 GB of RAM once loaded). Run:
 //!
 //! ```text
-//! MUMMU_HUB_DEST=C:\Users\me\.cache\mummu-models \
 //!   cargo test -p mummu --test real_olmoe_safetensors -- --ignored --nocapture
 //! ```
 
@@ -33,7 +32,7 @@ const SPEC: &str = "olmoe-1b-7b-0125-instruct";
 
 /// Where the checkpoint lives, fetching it through the registry if needed.
 fn checkpoint_dir() -> Option<PathBuf> {
-    let root = PathBuf::from(std::env::var_os("MUMMU_HUB_DEST")?);
+    let root = mummu::persist::models_dir();
     let spec = registry::catalog()
         .into_iter()
         .find(|s| s.name == SPEC)
@@ -55,12 +54,9 @@ fn checkpoint_dir() -> Option<PathBuf> {
 
 /// The whole path: sharded fetch -> fuse -> checked load -> real decode.
 #[tokio::test]
-#[ignore = "needs 13.8 GB of weights + ~28 GB RAM (MUMMU_HUB_DEST)"]
+#[ignore = "needs 13.8 GB of weights + ~28 GB RAM"]
 async fn olmoe_safetensors_fuses_and_decodes_on_cpu() {
-    let Some(dir) = checkpoint_dir() else {
-        eprintln!("set MUMMU_HUB_DEST to run this test");
-        return;
-    };
+    let dir = checkpoint_dir().expect("checkpoint fetched");
     let shards = checkpoint_shards(&dir).expect("shards discovered");
     println!("checkpoint: {} shard(s)", shards.len());
     assert!(
@@ -110,15 +106,12 @@ async fn olmoe_safetensors_fuses_and_decodes_on_cpu() {
 /// built, and require them **bit-identical**. A mis-ordered fuse (the
 /// lexicographic trap) puts a different expert in that slot and fails here.
 #[test]
-#[ignore = "needs 13.8 GB of weights (MUMMU_HUB_DEST)"]
+#[ignore = "needs 13.8 GB of weights"]
 fn fused_expert_slot_is_bit_exact_against_the_raw_shard_bytes() {
     use std::io::{Read, Seek, SeekFrom};
     const LAYER: usize = 5;
     const EXPERT: usize = 37;
-    let Some(dir) = checkpoint_dir() else {
-        eprintln!("set MUMMU_HUB_DEST to run this test");
-        return;
-    };
+    let dir = checkpoint_dir().expect("checkpoint fetched");
     let source_name = format!("model.layers.{LAYER}.mlp.experts.{EXPERT}.gate_proj.weight");
 
     // Independent read: find the tensor in whichever shard holds it and pull
@@ -146,7 +139,10 @@ fn fused_expert_slot_is_bit_exact_against_the_raw_shard_bytes() {
     // What the loader produced, read back out of the loaded module.
     let device = Dev::default();
     let loaded = olmoe::load_from_dir(&dir, &device).expect("fused safetensors load");
-    let bank = loaded.model.layers[LAYER].mlp.experts.gate.val();
+    let mummu::nn::MoeFfn::Fused(moe) = &loaded.model.layers[LAYER].mlp else {
+        panic!("a safetensors load keeps the fused bank");
+    };
+    let bank = moe.experts.gate.val();
     let dims = bank.dims();
     println!("fused bank dims {dims:?}");
     assert_eq!(dims[0], loaded.config.num_experts, "leading expert axis");

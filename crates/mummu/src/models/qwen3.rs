@@ -19,10 +19,9 @@ use std::path::{Path, PathBuf};
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Int, Tensor};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
-use crate::embed::Pooling;
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
 use crate::import::{
     DequantSink, FloatCastAdapter, ImportError, gguf_store, load_checked, load_checked_shards,
@@ -30,11 +29,7 @@ use crate::import::{
 };
 use crate::models::CausalLm;
 use crate::models::qwen2::{EosIds, gguf_f32, gguf_usize};
-use crate::nn::static_kv::{StaticKv, StaticKvConfig};
-use crate::nn::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, SwiGluMlp, SwiGluMlpConfig, causal_mask,
-    rope_tables,
-};
+use crate::nn::{GqaAttention, GqaAttentionConfig, LayerKv, SwiGluMlp, SwiGluMlpConfig};
 
 /// Qwen3 architecture hyperparameters, read from the checkpoint's `config.json`.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -230,6 +225,10 @@ pub struct LoadedQwen3 {
     /// config-driven EOS/BOS/PAD ids from it (`eos_id()`, `bos_id()`, …). `None`
     /// for a GGUF load (self-contained; no sibling file) or a dir without one.
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
+    /// This model as an onboarded graph ([`crate::onboard`]): built on
+    /// first use from the modules above (shared tensors, no copy) and what
+    /// every forward runs. Reset by [`Self::quantize_linears`].
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen3Config, device: &Device) -> Qwen3 {
@@ -250,6 +249,8 @@ fn build_with_head(cfg: &Qwen3Config, device: &Device, untied_head: bool) -> Qwe
         bias: false,                         // Qwen3 dropped the q/k/v bias
         qk_norm_eps: Some(cfg.rms_norm_eps), // and added per-head q/k RMSNorm
         qk_norm_projection: false,
+        output_gate: false,
+        out_bias: false,
     };
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,
@@ -385,6 +386,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedQwen3, ImportE
         model,
         config,
         tokenizer_config,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -404,18 +406,14 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedQwen3, ImportE
 /// # Errors
 ///
 /// As [`load_from_dir`], minus the EOS / chat-template agreement checks.
-pub fn load_trunk_from_dir(dir: &Path, device: &Device) -> Result<Qwen3Trunk, ImportError> {
+pub fn load_trunk_from_dir(dir: &Path, device: &Device) -> Result<crate::onboard::Graph, ImportError> {
     let _ = required_file(dir, "config.json")?;
     let shards = weight_shards(dir)?;
     let config = read_config(dir)?;
-    let tokenizer_config = crate::tokenizer::validate_tokenizer_ids(dir)?;
+    crate::tokenizer::validate_tokenizer_ids(dir)?;
     let mut model = build_with_head(&config, device, false);
     load_shards(&mut model, &shards, device)?;
-    Ok(Qwen3Trunk {
-        model,
-        config,
-        tokenizer_config,
-    })
+    Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
 }
 
 /// [`load_trunk_from_dir`] for a single **GGUF** file (the `*-Embedding-GGUF`
@@ -424,22 +422,19 @@ pub fn load_trunk_from_dir(dir: &Path, device: &Device) -> Result<Qwen3Trunk, Im
 /// # Errors
 ///
 /// As [`load_from_gguf`].
-pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<Qwen3Trunk, ImportError> {
+pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<crate::onboard::Graph, ImportError> {
     let parse = |reason: String| ImportError::Parse {
         file: path.to_path_buf(),
         reason,
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
     let mut model = build_with_head(&config, device, false);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
-    Ok(Qwen3Trunk {
-        model,
-        config,
-        tokenizer_config: None,
-    })
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
+    Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
 }
 
 /// GGUF (llama.cpp `qwen3` arch) tensor names → the HF checkpoint names the
@@ -496,17 +491,67 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen3, Impor
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
     // The scratch guard (Some only when the payload went to disk) must
     // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, device);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen3 {
         model,
         config,
         tokenizer_config: None,
+        graph: std::sync::OnceLock::new(),
     })
+}
+
+impl LoadedQwen3 {
+    /// The onboarded graph every forward runs (built on first use).
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen3(self))
+    }
+
+    /// Re-quantize every eligible linear weight (attention, FFN, untied
+    /// head; never the embedding) to `policy`, in place — the packed
+    /// GEMV/GEMM path of [`crate::nn::linear`] then reads the stored
+    /// nibbles. A float policy leaves the model as loaded.
+    /// Let auto decide the static (captured) decode step on this machine
+    /// ([`crate::onboard::static_step::tune`]); cached per weights `id`.
+    ///
+    /// # Errors
+    /// A decode fails.
+    pub fn tune_static(
+        &self,
+        id: &str,
+        prompt: &[u32],
+        device: &Device,
+    ) -> Result<crate::onboard::static_step::StaticVerdict, String> {
+        crate::onboard::static_step::tune(self.onboarded(), id, prompt, 16, device)
+    }
+
+    pub fn quantize_linears(&mut self, policy: crate::quant::QuantPolicy) {
+        self.graph = std::sync::OnceLock::new();
+        let q = |l: &mut Linear| {
+            let w = l.weight.val();
+            if policy.eligible(&w.dims()) && !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
+                l.weight = burn::module::Param::from_tensor(crate::quant::quantize_weight(policy, w));
+            }
+        };
+        for layer in &mut self.model.layers {
+            let a = &mut layer.self_attn;
+            for l in [&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj] {
+                q(l);
+            }
+            let m = &mut layer.mlp;
+            for l in [&mut m.gate_proj, &mut m.up_proj, &mut m.down_proj] {
+                q(l);
+            }
+        }
+        if let Some(h) = &mut self.model.lm_head {
+            q(h);
+        }
+    }
 }
 
 impl CausalLm for LoadedQwen3 {
@@ -527,135 +572,11 @@ impl CausalLm for LoadedQwen3 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        let t = new_ids.len();
-        let cfg = &self.config;
-        let x = trunk(&self.model, cfg, new_ids, past, cache, device);
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
-        debug_assert!(
-            self.model.lm_head.is_some() != cfg.tie_word_embeddings,
-            "lm_head presence must match the config's tie flag"
-        );
-        if let Some(head) = &self.model.lm_head {
-            head.forward(last) // [1, vocab]
-        } else {
-            let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
-            last.matmul(w.swap_dims(0, 1)) // [1, vocab]
-        }
+        crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
     }
-}
 
-/// The decoder trunk — embed, every layer, final norm — over `new_ids` at
-/// positions `past..past + t`, updating `cache`. Returns the normed hidden
-/// state of every new position, `[1, t, hidden]`: what the lm-head reads,
-/// and what an embedder pools.
-///
-/// # Panics
-///
-/// When `new_ids` is empty, a token id does not fit `i32`, or `cache` does
-/// not hold one entry per layer.
-fn trunk(
-    model: &Qwen3,
-    cfg: &Qwen3Config,
-    new_ids: &[u32],
-    past: usize,
-    cache: &mut [LayerKv],
-    device: &Device,
-) -> Tensor<3> {
-    let t = new_ids.len();
-    assert!(t >= 1, "Qwen3 forward: need at least one token");
-    assert!(
-        cache.len() == cfg.num_hidden_layers,
-        "Qwen3 forward: cache has {} layers, model has {}",
-        cache.len(),
-        cfg.num_hidden_layers
-    );
-
-    // Dtype pinned to the backend TYPE, never the per-device policy.
-    let ids32: Vec<i32> = new_ids
-        .iter()
-        .map(|&i| i32::try_from(i).expect("token id fits i32"))
-        .collect();
-    let input = Tensor::<1, Int>::from_data(
-        TensorData::new(ids32, [t]),
-        (device, crate::backend::int_dtype(device)),
-    )
-    .reshape([1, t]);
-    let mut x = model.embed_tokens.forward(input); // [1, t, hidden]
-
-    let (cos, sin) = rope_tables(t, past, cfg.head_dim, cfg.rope_theta, device);
-    let mask = (t > 1).then(|| causal_mask(t, past, device));
-
-    for (layer, kv) in model.layers.iter().zip(cache.iter_mut()) {
-        let h = layer.input_layernorm.forward(x.clone());
-        let shape = HeadShape {
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-        };
-        let h = layer
-            .self_attn
-            .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
-        x = x.add(h);
-        let h2 = layer.post_attention_layernorm.forward(x.clone());
-        x = x.add(layer.mlp.forward(h2));
-    }
-    model.norm.forward(x)
-}
-
-/// Prefill chunk for [`pooled_hidden`]: long inputs run through the KV cache
-/// this many tokens at a time, so the attention score matrix stays
-/// `chunk x (past + chunk)` instead of growing with the square of the input.
-const POOL_CHUNK: usize = 512;
-
-/// One `[1, hidden]` vector for the whole of `ids`, pooled from the trunk's
-/// final hidden states as `pooling` says. Prefills in [`POOL_CHUNK`] pieces
-/// through a throwaway cache (exact: chunked prefill ≡ one-shot, the same
-/// invariant the decode driver rests on).
-///
-/// # Panics
-///
-/// When `ids` is empty or a token id does not fit `i32`.
-fn pooled_hidden(
-    model: &Qwen3,
-    cfg: &Qwen3Config,
-    ids: &[u32],
-    pooling: Pooling,
-    device: &Device,
-) -> Tensor<2> {
-    assert!(!ids.is_empty(), "pooled_hidden: empty input");
-    let mut cache: Vec<LayerKv> = (0..cfg.num_hidden_layers).map(|_| None).collect();
-    let mut past = 0;
-    let mut first: Option<Tensor<2>> = None;
-    let mut sum: Option<Tensor<2>> = None;
-    let mut last: Option<Tensor<2>> = None;
-    for chunk in ids.chunks(POOL_CHUNK) {
-        let x = trunk(model, cfg, chunk, past, &mut cache, device); // [1, t, h]
-        let t = chunk.len();
-        match pooling {
-            Pooling::Cls => {
-                if first.is_none() {
-                    first = Some(x.narrow(1, 0, 1).reshape([1, cfg.hidden_size]));
-                }
-            }
-            Pooling::Mean => {
-                let chunk_sum = x.sum_dim(1).reshape([1, cfg.hidden_size]);
-                sum = Some(match sum {
-                    None => chunk_sum,
-                    Some(s) => s.add(chunk_sum),
-                });
-            }
-            Pooling::LastToken => {
-                last = Some(x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]));
-            }
-        }
-        past += t;
-    }
-    match pooling {
-        Pooling::Cls => first.expect("at least one chunk"),
-        Pooling::Mean => sum
-            .expect("at least one chunk")
-            .div_scalar(mummu_num::f32_from_usize(ids.len())),
-        Pooling::LastToken => last.expect("at least one chunk"),
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_kv(self.onboarded(), new_ids, past, cache, device);
     }
 }
 
@@ -673,28 +594,7 @@ impl LoadedQwen3 {
     /// When `rows` is empty, or a row is not a vocabulary index.
     #[must_use]
     pub fn head_rows(&self, hidden: Tensor<2>, rows: &[u32], device: &Device) -> Tensor<2> {
-        assert!(!rows.is_empty(), "head_rows: no rows");
-        assert!(
-            rows.iter()
-                .all(|&r| usize::try_from(r).is_ok_and(|r| r < self.config.vocab_size)),
-            "head_rows: a row is outside the vocabulary ({})",
-            self.config.vocab_size
-        );
-        let idx: Vec<i32> = rows
-            .iter()
-            .map(|&r| i32::try_from(r).expect("row fits i32"))
-            .collect();
-        let idx = Tensor::<1, Int>::from_data(
-            TensorData::new(idx, [rows.len()]),
-            (device, crate::backend::int_dtype(device)),
-        );
-        if let Some(head) = &self.model.lm_head {
-            // burn's Linear stores [d_in, d_out] = [hidden, vocab].
-            hidden.matmul(head.weight.val().select(1, idx))
-        } else {
-            let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
-            hidden.matmul(w.select(0, idx).swap_dims(0, 1))
-        }
+        self.onboarded().head_rows(hidden, rows, device)
     }
 
     /// The final-normed hidden state at the last position of `ids`,
@@ -705,38 +605,33 @@ impl LoadedQwen3 {
     /// When `ids` is empty or a token id does not fit `i32`.
     #[must_use]
     pub fn last_hidden(&self, ids: &[u32], device: &Device) -> Tensor<2> {
-        pooled_hidden(&self.model, &self.config, ids, Pooling::LastToken, device)
+        crate::onboard::pool::pooled(self.onboarded(), ids, crate::embed::Pooling::LastToken, device)
     }
 }
 
-impl LoadedQwen3 {
-    const fn static_kv_config(&self, slots: usize, max_ctx: usize) -> StaticKvConfig {
-        StaticKvConfig {
-            slots,
-            max_ctx,
-            layers: self.config.num_hidden_layers,
-            kv_heads: self.config.num_key_value_heads,
-            head_dim: self.config.head_dim,
-            rope_dim: self.config.head_dim,
-            rope_theta: self.config.rope_theta,
-        }
-    }
-}
-
+/// The static step is the onboarded graph's ([`crate::onboard::static_step`]);
+/// this adapter only maps the per-layer KV cache onto the graph's state.
 impl crate::capture::StaticDecode for LoadedQwen3 {
-    type State = StaticKv;
+    type State = crate::onboard::static_step::GraphStatic;
 
-    /// One device holds the whole model; the step must run there.
     fn static_supported(&self, device: &Device) -> bool {
-        self.model.embed_tokens.weight.val().device() == *device
+        self.onboarded().static_ok(device)
+    }
+
+    fn static_capturable(&self, device: &Device) -> bool {
+        self.onboarded().static_capturable(device)
+    }
+
+    fn static_bounded_head(&self) -> bool {
+        self.onboarded().static_bounded_head()
     }
 
     fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        StaticKv::bytes(self.static_kv_config(slots, max_ctx), device)
+        self.onboarded().static_bytes(slots, max_ctx, device)
     }
 
-    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> StaticKv {
-        StaticKv::new(self.static_kv_config(slots, max_ctx), device)
+    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
+        self.onboarded().new_static(slots, max_ctx, device)
     }
 
     fn trained_context(&self) -> Option<usize> {
@@ -747,42 +642,16 @@ impl crate::capture::StaticDecode for LoadedQwen3 {
         &self,
         tokens: &Tensor<2, Int>,
         positions: &Tensor<1, Int>,
-        kv: &mut StaticKv,
+        state: &mut Self::State,
         len: usize,
     ) -> Tensor<2> {
-        let cfg = &self.config;
-        let [slots, one] = tokens.dims();
-        assert_eq!(one, 1, "forward_static: one token per slot");
-        let step = kv.step_inputs(positions, len);
-        let mut x = self.model.embed_tokens.forward(tokens.clone()); // [slots, 1, hidden]
-        let shape = HeadShape {
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
-        };
-        for (l, layer) in self.model.layers.iter().enumerate() {
-            let h = layer.input_layernorm.forward(x.clone());
-            let h = layer
-                .self_attn
-                .forward_static(h, shape, &step, kv.layer_mut(l));
-            x = x.add(h);
-            let h2 = layer.post_attention_layernorm.forward(x.clone());
-            x = x.add(layer.mlp.forward(h2));
-        }
-        let last = self.model.norm.forward(x).reshape([slots, cfg.hidden_size]);
-        if let Some(head) = &self.model.lm_head {
-            head.forward(last)
-        } else {
-            let w = self.model.embed_tokens.weight.val();
-            last.matmul(w.swap_dims(0, 1))
-        }
+        self.onboarded().step_static(tokens, positions, state, len)
     }
 
-    fn seed_static(&self, kv: &mut StaticKv, slot: usize, cache: &Self::Cache) {
-        for (l, layer) in cache.iter().enumerate() {
-            let (k, v) = layer.as_ref().expect("seed_static: a prefilled cache");
-            kv.seed(l, slot, k.clone(), v.clone());
-        }
+    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
+        let states: Vec<crate::onboard::NodeState> =
+            cache.iter().map(|kv| crate::onboard::NodeState::Kv(kv.clone())).collect();
+        self.onboarded().seed_static_states(state, slot, &states);
     }
 }
 
@@ -807,36 +676,15 @@ pub(crate) fn toy_for_tests(device: &Device) -> LoadedQwen3 {
         tie_word_embeddings: true,
         eos_token_id: EosIds::None,
     };
-    LoadedQwen3 {
+    let m = LoadedQwen3 {
         model: build(&config, device),
         config,
         tokenizer_config: None,
-    }
-}
-
-/// A Qwen3 checkpoint loaded as an encoder (see [`load_trunk_from_dir`]).
-///
-/// The trunk, with `model.lm_head` always `None`. Deliberately not a
-/// [`CausalLm`] — without its head an untied checkpoint has no logits to
-/// give, and borrowing the embedding matrix instead would answer wrong.
-pub struct Qwen3Trunk {
-    pub model: Qwen3,
-    pub config: Qwen3Config,
-    /// As on [`LoadedQwen3`]: the parsed sibling `tokenizer_config.json`.
-    pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
-}
-
-impl Qwen3Trunk {
-    /// `ids` pooled to one `[1, hidden]` vector from the final hidden states
-    /// (not normalized — that is the embedder's call).
-    ///
-    /// # Panics
-    ///
-    /// When `ids` is empty or a token id does not fit `i32`.
-    #[must_use]
-    pub fn pooled(&self, ids: &[u32], pooling: Pooling, device: &Device) -> Tensor<2> {
-        pooled_hidden(&self.model, &self.config, ids, pooling, device)
-    }
+        graph: std::sync::OnceLock::new(),
+    };
+    // The static-step tests exercise the step itself, not auto's verdict.
+    m.onboarded().static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    m
 }
 
 #[cfg(test)]
@@ -986,6 +834,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![3, 14, 15, 9, 26];
@@ -1021,6 +870,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         assert!(loaded.model.lm_head.is_some());
         let mut cache = loaded.new_cache();
@@ -1141,6 +991,7 @@ mod tests {
                 model: build(&cfg, &device),
                 config: cfg,
                 tokenizer_config: None,
+                graph: std::sync::OnceLock::new(),
             };
             let ids = [5u32, 9, 3, 33];
             let mut cache = loaded.new_cache();
@@ -1164,12 +1015,14 @@ mod tests {
     fn chunked_pooling_matches_one_shot() {
         let device = crate::backend::cpu_device();
         let cfg = toy_config();
+        use crate::embed::Pooling;
+        use crate::onboard::pool::{POOL_CHUNK, pooled};
         let model = build(&cfg, &device);
+        let g = crate::onboard::ingest::qwen3_stack(&model, &cfg, false);
         let ids: Vec<u32> = (0..u32::try_from(POOL_CHUNK + 37).unwrap())
             .map(|i| (i * 7 + 3) % 64)
             .collect();
-        let mut cache: Vec<LayerKv> = (0..cfg.num_hidden_layers).map(|_| None).collect();
-        let all = trunk(&model, &cfg, &ids, 0, &mut cache, &device); // [1, t, h]
+        let all = g.hidden(&ids, 0, &mut g.fresh_cache(), &device); // [1, t, h]
         let t = ids.len();
         let h = cfg.hidden_size;
         let want_last = to_vec(all.clone().narrow(1, t - 1, 1).reshape([1, h]));
@@ -1184,7 +1037,7 @@ mod tests {
             (Pooling::Cls, want_first),
             (Pooling::Mean, want_mean),
         ] {
-            let got = to_vec(pooled_hidden(&model, &cfg, &ids, pooling, &device));
+            let got = to_vec(pooled(&g, &ids, pooling, &device));
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 assert!(
                     (g - w).abs() < 1e-3,
@@ -1201,13 +1054,11 @@ mod tests {
         let device = crate::backend::cpu_device();
         let mut cfg = toy_config();
         cfg.tie_word_embeddings = false;
-        let trunk_only = Qwen3Trunk {
-            model: build_with_head(&cfg, &device, false),
-            config: cfg,
-            tokenizer_config: None,
-        };
-        assert!(trunk_only.model.lm_head.is_none());
-        let v = trunk_only.pooled(&[1, 2, 3], Pooling::LastToken, &device);
+        let model = build_with_head(&cfg, &device, false);
+        assert!(model.lm_head.is_none());
+        let g = crate::onboard::ingest::qwen3_stack(&model, &cfg, false);
+        assert!(g.nodes.iter().all(|n| !matches!(n.block, crate::onboard::Block::Head(_))));
+        let v = crate::onboard::pool::pooled(&g, &[1, 2, 3], crate::embed::Pooling::LastToken, &device);
         assert_eq!(v.dims(), [1, 16]);
     }
 
@@ -1219,6 +1070,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded
             .greedy_generate(&[1, 2, 3], 4, &device)

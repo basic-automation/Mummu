@@ -211,7 +211,7 @@ fn main() {
 
     // Measurement model: cluster 0 local, every other cluster remote at f32.
     let pool = measurement_pool(&pack, layers, epl, &device);
-    let mut model =
+    let model =
         qwen35::load_from_pack_partitioned(&dir, &device, &|_| Precision::F32, &|_| vec![0])
             .expect("partitioned load")
             .with_ffn_pool(pool.clone());
@@ -235,7 +235,8 @@ fn main() {
     // Skip table.
     let mut table = Vec::with_capacity(taus.len());
     for &tau in &taus {
-        model = model.with_ffn_skip(tau);
+        // A skip point is a lossy keep-fraction of the same pool.
+        pool.set_keep_fraction((1.0 - tau).clamp(0.0, 1.0));
         let point = skip_point(&model, &pool, &prompts, &refs, &device, tau);
         eprintln!(
             "[calibrate] tau={tau}: max |Δlogprob| {:.3}, argmax agreement {:.0}%, clusters kept {:.1}%",
@@ -245,6 +246,7 @@ fn main() {
         );
         table.push(point);
     }
+    pool.set_keep_fraction(1.0);
 
     let mut part = part;
     part.hotness = hotness;

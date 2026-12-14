@@ -49,6 +49,23 @@ fn argmax(t: &Tensor<2>) -> u32 {
     u32::try_from(best).expect("vocab index fits u32")
 }
 
+/// Bit gate across commits: `logits` written to `$MUMMU_GATE_OUT/<name>.f32`;
+/// when `$MUMMU_GATE_REF/<name>.f32` exists, the bits must match.
+fn gate(name: &str, logits: &Tensor<2>) {
+    let v = logits.clone().into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+    let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+    if let Some(out) = std::env::var_os("MUMMU_GATE_OUT").map(PathBuf::from) {
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(format!("{name}.f32")), &bytes).unwrap();
+    }
+    if let Some(r) = std::env::var_os("MUMMU_GATE_REF").map(PathBuf::from)
+        && let Ok(want) = std::fs::read(r.join(format!("{name}.f32")))
+    {
+        eprintln!("[partition-gate] {name}: bit-identical to the reference commit: {}", want == bytes);
+        assert_eq!(want, bytes, "{name}: logits differ from the reference commit");
+    }
+}
+
 fn max_abs(a: &Tensor<2>, b: &Tensor<2>) -> f32 {
     a.clone().sub(b.clone()).abs().max().into_scalar()
 }
@@ -232,6 +249,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     let local = clusters / 2;
     let m = tiered_model(&dst, &pack, cfg.num_layers, local, Precision::F32, &device);
     let tiered = logits_of(&m);
+    gate("tiered-f32", &tiered);
     let d = max_abs(&reference, &tiered);
     eprintln!(
         "[partition-gate] tiered f32 (local {local}/{clusters}) vs dense: Δ = {d:.3e}, tops {} / {ref_top}",
@@ -246,6 +264,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     // 3. Remote half at int8: placement-exact, quantization-noisy.
     let m = tiered_model(&dst, &pack, cfg.num_layers, local, Precision::Q8, &device);
     let mixed = logits_of(&m);
+    gate("tiered-q8", &mixed);
     let d = max_abs(&reference, &mixed);
     eprintln!(
         "[partition-gate] tiered f32-local/int8-remote vs dense: Δ = {d:.3e}, tops {} / {ref_top}",
@@ -258,13 +277,14 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     );
     assert_answers_four(&m, &prompt, &tok, &device).await;
 
-    // 4. Skipping at a small tau: report the trade honestly (no hard bound —
-    // the calibrate tool stores the measured table the planner reads).
-    let m = m.with_ffn_skip(0.02);
+    // 4. A lossy keep-fraction of the same pool (what a skip tau became):
+    // report the trade honestly (no hard bound).
+    // The graph's pool: the remote clusters are its far tier.
+    mummu::onboard::moe::pool(m.onboarded()).expect("pooled").set_keep_fraction(0.98);
     let skipped = logits_of(&m);
     let d = max_abs(&reference, &skipped);
     eprintln!(
-        "[partition-gate] skip tau=0.02: Δ = {d:.3e}, top {} (ref {ref_top})",
+        "[partition-gate] keep 0.98: Δ = {d:.3e}, top {} (ref {ref_top})",
         argmax(&skipped)
     );
 }

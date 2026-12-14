@@ -541,6 +541,108 @@ pub fn tiled_to_grouped_host(x: &[f32], n_k: usize, n_v: usize, hd: usize) -> Ve
     out
 }
 
+// ---- Per-layer fold flags (shared by every block that takes a folded input) ----
+
+/// One projection of a layer that a Hadamard contract may fold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    /// `attn_q` (attention layers).
+    Q,
+    /// `attn_k`.
+    K,
+    /// `attn_v`.
+    V,
+    /// `attn_output`.
+    O,
+    /// `attn_qkv` (`DeltaNet` layers).
+    Qkv,
+    /// `attn_gate`, the `DeltaNet` gate `z`.
+    Z,
+    /// `ssm_out`.
+    Out,
+    /// `ffn_gate`.
+    Gate,
+    /// `ffn_up`.
+    Up,
+    /// `ffn_down`.
+    Down,
+}
+
+/// Which of one layer's projections are Hadamard-folded.
+///
+/// Each folded projection takes the transformed input
+/// (`DeviceConsts::forward` of what it would otherwise multiply). Per
+/// projection, because the contract lists weights one by one and the fork
+/// transforms per weight; a layer's untouched projections keep reading the
+/// plain activation. A set of [`Fold`]s, empty by default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerFolds {
+    bits: u16,
+}
+
+impl LayerFolds {
+    const fn bit(fold: Fold) -> u16 {
+        match fold {
+            Fold::Q => 1 << 0,
+            Fold::K => 1 << 1,
+            Fold::V => 1 << 2,
+            Fold::O => 1 << 3,
+            Fold::Qkv => 1 << 4,
+            Fold::Z => 1 << 5,
+            Fold::Out => 1 << 6,
+            Fold::Gate => 1 << 7,
+            Fold::Up => 1 << 8,
+            Fold::Down => 1 << 9,
+        }
+    }
+
+    /// Is `fold`'s projection folded?
+    #[must_use]
+    pub const fn has(self, fold: Fold) -> bool {
+        self.bits & Self::bit(fold) != 0
+    }
+
+    /// Mark `fold`'s projection as folded.
+    pub const fn insert(&mut self, fold: Fold) {
+        self.bits |= Self::bit(fold);
+    }
+
+    /// Does any projection reading the block INPUT take the transform?
+    pub(crate) const fn any_input(self) -> bool {
+        self.has(Fold::Q)
+            || self.has(Fold::K)
+            || self.has(Fold::V)
+            || self.has(Fold::Qkv)
+            || self.has(Fold::Z)
+    }
+}
+
+/// One layer's fold flags with the constants on that layer's device — what
+/// the block forwards take.
+#[derive(Clone)]
+pub struct LayerHadamard {
+    pub consts: Arc<DeviceConsts>,
+    pub folds: LayerFolds,
+}
+
+impl LayerHadamard {
+    /// The block input `x`, transformed once when any of the projections
+    /// reading it is folded; `pick(on)` then hands each projection the
+    /// version it was folded for.
+    pub(crate) fn input_pair(&self, x: &Tensor<3>) -> Option<Tensor<3>> {
+        self.folds
+            .any_input()
+            .then(|| self.consts.forward(x.clone()))
+    }
+}
+
+pub(crate) fn pick(on: bool, transformed: Option<&Tensor<3>>, plain: &Tensor<3>) -> Tensor<3> {
+    match transformed {
+        Some(t) if on => t.clone(),
+        _ => plain.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

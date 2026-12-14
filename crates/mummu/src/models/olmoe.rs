@@ -1,7 +1,7 @@
 //! `OLMoE` sparse mixture-of-experts decoder (allenai OLMoE-1B-7B), from
 //! scratch on the shared `nn` blocks — the zoo's first `MoE` architecture.
 //! Structure per layer is pre-norm like Qwen, with two deltas:
-//!   * the FFN is a [`SparseMoe`] — a softmax top-k router (`k = 8` of 64)
+//!   * the FFN is a [`crate::nn::MoeFfn`] — a softmax top-k router (`k = 8` of 64)
 //!     over narrow `SwiGLU` experts, `norm_topk_prob = false`;
 //!   * q/k `RMSNorm` applies to the **whole projection** (width
 //!     `num_heads * head_dim`) before the head split — `GqaAttention`'s
@@ -32,7 +32,11 @@ use std::path::Path;
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData};
+#[cfg(test)]
+use burn::tensor::Int;
+#[cfg(test)]
+use crate::nn::{HeadShape, causal_mask, rope_tables};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -43,8 +47,8 @@ use crate::import::{
 use crate::models::CausalLm;
 use crate::models::qwen2::{EosIds, gguf_f32, gguf_usize};
 use crate::nn::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, SparseMoe, SparseMoeConfig, causal_mask,
-    rope_tables,
+    ExpertPool, ExpertWeights, GqaAttention, GqaAttentionConfig, LayerKv, MoeFfn,
+    SparseMoeConfig, SparseMoePerExpert,
 };
 use crate::safetensors::{Fuse, fuse_checkpoint_to_file};
 
@@ -227,10 +231,13 @@ impl OlmoeConfig {
 }
 
 /// One `OLMoE` decoder layer. Field names mirror the HF checkpoint layout.
+///
+/// The experts are float or quantized, fused or per-expert, as the import
+/// left them ([`MoeFfn`]); every projection runs through `crate::nn::linear`.
 #[derive(Module, Debug)]
 pub struct DecoderLayer {
     pub self_attn: GqaAttention,
-    pub mlp: SparseMoe,
+    pub mlp: MoeFfn,
     pub input_layernorm: RmsNorm,
     pub post_attention_layernorm: RmsNorm,
 }
@@ -245,16 +252,44 @@ pub struct Olmoe {
 }
 
 /// A weight-loaded `OLMoE` plus its config — everything a forward needs.
+///
+/// One type for every source: safetensors and the f32 GGUF load leave fused
+/// float banks, the keep-quantized GGUF and pack loads per-expert
+/// (quantized) triples. With a `pool`, the per-expert weights in `model` are
+/// placeholders and every layer's expert compute goes through the tiered
+/// [`ExpertPool`]; router, attention, norms, embedding and head stay here.
 pub struct LoadedOlmoe {
     pub model: Olmoe,
     pub config: OlmoeConfig,
     /// The sibling `tokenizer_config.json`, when the checkpoint dir ships one
     /// — config-driven EOS/BOS/PAD for a consumer to read. `None` for a GGUF
-    /// load (self-contained: EOS rides the GGUF metadata).
+    /// or pack load (self-contained: EOS rides the GGUF metadata).
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
+    pub pool: Option<std::sync::Arc<ExpertPool>>,
+    /// The onboarded graph (built on first use; shares these weights).
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
-fn build(cfg: &OlmoeConfig, device: &Device) -> Olmoe {
+impl LoadedOlmoe {
+    /// The model as an onboarded graph — the path every forward runs.
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::olmoe(self))
+    }
+}
+
+/// How a skeleton holds its experts until the loader fills them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Experts {
+    /// One `[experts, out, in]` float bank per projection (`load_checked`).
+    Fused,
+    /// Separate `[1, 1]` placeholder triples, replaced tensor by tensor.
+    PerExpert,
+}
+
+/// The model skeleton: attention, router, norms, embedding and head
+/// initialized on `device`; experts as `experts` says. The loaders replace
+/// every weight; their completeness checks guarantee none is left.
+fn build(cfg: &OlmoeConfig, untied: bool, experts: Experts, device: &Device) -> Olmoe {
     let attn_cfg = GqaAttentionConfig {
         hidden_size: cfg.hidden_size,
         num_heads: cfg.num_attention_heads,
@@ -263,6 +298,8 @@ fn build(cfg: &OlmoeConfig, device: &Device) -> Olmoe {
         bias: false,                         // OLMoE projections are bias-free
         qk_norm_eps: Some(cfg.rms_norm_eps), // q/k RMSNorm over the whole
         qk_norm_projection: true,            // projection, pre head-split
+        output_gate: false,
+        out_bias: false,
     };
     let moe_cfg = SparseMoeConfig {
         hidden_size: cfg.hidden_size,
@@ -275,15 +312,31 @@ fn build(cfg: &OlmoeConfig, device: &Device) -> Olmoe {
             .with_epsilon(cfg.rms_norm_eps)
             .init(dev)
     };
+    let placeholder2 = || burn::module::Param::from_tensor(Tensor::<2>::zeros([1, 1], device));
+    let mlp = || match experts {
+        Experts::Fused => MoeFfn::Fused(moe_cfg.init(device)),
+        Experts::PerExpert => MoeFfn::PerExpert(SparseMoePerExpert {
+            gate: LinearConfig::new(cfg.hidden_size, cfg.num_experts)
+                .with_bias(false)
+                .init(device),
+            experts: (0..cfg.num_experts)
+                .map(|_| ExpertWeights {
+                    gate: placeholder2(),
+                    up: placeholder2(),
+                    down: placeholder2(),
+                })
+                .collect(),
+        }),
+    };
     let layers = (0..cfg.num_hidden_layers)
         .map(|_| DecoderLayer {
             self_attn: attn_cfg.init(device),
-            mlp: moe_cfg.init(device),
+            mlp: mlp(),
             input_layernorm: norm(device),
             post_attention_layernorm: norm(device),
         })
         .collect();
-    let lm_head = (!cfg.tie_word_embeddings).then(|| {
+    let lm_head = untied.then(|| {
         LinearConfig::new(cfg.hidden_size, cfg.vocab_size)
             .with_bias(false)
             .init(device)
@@ -302,6 +355,8 @@ fn build(cfg: &OlmoeConfig, device: &Device) -> Olmoe {
 /// they are raw `Param<Tensor>` fields, named by the GGUF map directly.
 fn install_remaps(store: SafetensorsStore) -> SafetensorsStore {
     store
+        // `mlp` is a `MoeFfn` enum: its variant is not a checkpoint path segment.
+        .skip_enum_variants(true)
         .with_key_remapping(r"^model\.", "")
         .with_key_remapping(r"(input_layernorm)\.weight$", "$1.gamma")
         .with_key_remapping(r"(post_attention_layernorm)\.weight$", "$1.gamma")
@@ -378,15 +433,20 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
     // The scratch guard (Some only when the payload went to disk, which at
     // OLMoE's size it always does) must outlive `load_checked`: the store
     // reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
-    let mut model = build(&config, device);
+    let mut model = build(&config, !config.tie_word_embeddings, Experts::Fused, device);
     let mut store = install_remaps(base);
     load_checked(&mut model, &mut store, path)?;
+    // The store skipped the k-quant linears (attention, head): the native
+    // kernels take them over here, from the file's own blocks.
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
     Ok(LoadedOlmoe {
         model,
         config,
         tokenizer_config: None,
+        pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -490,7 +550,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedOlmoe, ImportE
     })?;
     assert!(bytes > 8, "a fused checkpoint yields a non-empty payload");
 
-    let mut model = build(&config, device);
+    let mut model = build(&config, !config.tie_word_embeddings, Experts::Fused, device);
     // The float dtype comes from the DEVICE — burn 0.22 keeps the element
     // type there as a runtime setting, not on a backend type. Creation sites
     // still name it explicitly rather than riding the unspecified default.
@@ -505,6 +565,8 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedOlmoe, ImportE
         model,
         config,
         tokenizer_config,
+        pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -526,6 +588,18 @@ impl CausalLm for LoadedOlmoe {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
+        crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
+    }
+
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_kv(self.onboarded(), new_ids, past, cache, device);
+    }
+}
+
+/// The hand-written forward the graph replaced — the parity reference.
+#[cfg(test)]
+impl LoadedOlmoe {
+    fn forward_reference(&self, new_ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) -> Tensor<2> {
         let t = new_ids.len();
         assert!(t >= 1, "OLMoE forward: need at least one token");
         assert!(
@@ -557,28 +631,30 @@ impl CausalLm for LoadedOlmoe {
             num_kv_heads: cfg.num_key_value_heads,
             head_dim: hd,
         };
-        for (layer, kv) in self.model.layers.iter().zip(cache.iter_mut()) {
+        for (li, (layer, kv)) in self.model.layers.iter().zip(cache.iter_mut()).enumerate() {
             let h = layer.input_layernorm.forward(x.clone());
             let h = layer
                 .self_attn
                 .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
             x = x.add(h);
             let h2 = layer.post_attention_layernorm.forward(x.clone());
-            x = x.add(
-                layer
-                    .mlp
-                    .forward(h2, cfg.num_experts_per_tok, cfg.norm_topk_prob),
-            );
+            x = x.add(layer.mlp.forward_next(
+                h2,
+                cfg.num_experts_per_tok,
+                cfg.norm_topk_prob,
+                self.pool.as_deref().map(|pool| (pool, li)),
+                self.model.layers.get(li + 1).map(|l| &l.mlp),
+            ));
         }
         let x = self.model.norm.forward(x);
 
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
+        let last = super::logit_rows(x, cfg.hidden_size);
         debug_assert!(
             self.model.lm_head.is_some() != cfg.tie_word_embeddings,
             "lm_head presence must match the config's tie flag"
         );
         if let Some(head) = &self.model.lm_head {
-            head.forward(last) // [1, vocab]
+            crate::nn::linear2(head, last) // [1, vocab]
         } else {
             let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
             last.matmul(w.swap_dims(0, 1)) // [1, vocab]
@@ -589,7 +665,47 @@ impl CausalLm for LoadedOlmoe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (routed MoE, batched verify rows).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() };
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("olmoe toy: drafted {drafted}, kept {kept}");
+    }
     use crate::gguf::{GgmlType, GgufTensorInfo};
+
+    /// The graph forward (the checkpoint's own MoE as a graph node) is
+    /// bit-identical to the hand-written one: prefill and decode.
+    #[test]
+    fn graph_forward_matches_reference() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let m = LoadedOlmoe { model: build(&cfg, true, Experts::Fused, &device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() };
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt = [3u32, 14, 15, 9, 26];
+        assert_eq!(v(m.forward_reference(&prompt, 0, &mut a, &device)), v(m.forward(&prompt, 0, &mut b, &device)));
+        for (i, t) in [42u32, 5, 17].into_iter().enumerate() {
+            assert_eq!(v(m.forward_reference(&[t], 5 + i, &mut a, &device)), v(m.forward(&[t], 5 + i, &mut b, &device)), "decode {i}");
+        }
+    }
+
+    /// Real OLMoE Q4 (`MUMMU_OLMOE_GGUF`): hand-written forward vs graph.
+    #[test]
+    #[ignore = "needs MUMMU_OLMOE_GGUF"]
+    fn real_graph_parity() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
+        let device = crate::backend::cpu_device();
+        let m = load_from_gguf_quantized(&path, &device, crate::quant::QuantPolicy::Q4).unwrap();
+        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let prompt: Vec<u32> = vec![50279, 29, 4537, 49651, 187, 1276, 310, 253, 5347, 273, 6181, 32, 187, 29, 93, 515, 5567, 49651, 187];
+        crate::onboard::tests::real_parity("olmoe q4", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
+    }
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
     fn toy_config() -> OlmoeConfig {
@@ -679,9 +795,11 @@ mod tests {
         let device = crate::backend::cpu_device();
         let cfg = toy_config();
         let loaded = LoadedOlmoe {
-            model: build(&cfg, &device),
+            model: build(&cfg, true, Experts::Fused, &device),
             config: cfg,
             tokenizer_config: None,
+            pool: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![3, 14, 15, 9, 26];
@@ -707,11 +825,141 @@ mod tests {
         }
     }
 
+    /// One model, two expert storages: splitting a fused bank into
+    /// per-expert `[in, out]` triples (what the quantized and pack loaders
+    /// produce, minus the quantization) must not change the logits.
+    #[test]
+    fn per_expert_storage_matches_the_fused_bank() {
+        use burn::module::Param;
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let fused = LoadedOlmoe {
+            model: build(&cfg, true, Experts::Fused, &device),
+            config: cfg.clone(),
+            tokenizer_config: None,
+            pool: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let mut split = build(&cfg, true, Experts::PerExpert, &device);
+        split.embed_tokens = fused.model.embed_tokens.clone();
+        split.norm = fused.model.norm.clone();
+        split.lm_head = fused.model.lm_head.clone();
+        for (dst, src) in split.layers.iter_mut().zip(&fused.model.layers) {
+            dst.self_attn = src.self_attn.clone();
+            dst.input_layernorm = src.input_layernorm.clone();
+            dst.post_attention_layernorm = src.post_attention_layernorm.clone();
+            let MoeFfn::Fused(bank) = &src.mlp else {
+                panic!("built fused")
+            };
+            *dst.mlp.router_mut() = bank.gate.clone();
+            let member = |t: &Param<Tensor<3>>, e: usize| {
+                let [_, out, inp] = t.dims();
+                Param::from_tensor(t.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1))
+            };
+            for (e, slot) in dst.mlp.experts_mut().unwrap().iter_mut().enumerate() {
+                slot.gate = member(&bank.experts.gate, e);
+                slot.up = member(&bank.experts.up, e);
+                slot.down = member(&bank.experts.down, e);
+            }
+        }
+        let split = LoadedOlmoe {
+            model: split,
+            config: cfg,
+            tokenizer_config: None,
+            pool: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let prompt = [3u32, 14, 15, 9, 26];
+        let run = |m: &LoadedOlmoe| {
+            let mut cache = m.new_cache();
+            m.forward(&prompt, 0, &mut cache, &device)
+                .into_data()
+                .try_to_vec::<f32>()
+                .unwrap()
+        };
+        for (i, (a, b)) in run(&fused).iter().zip(&run(&split)).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit {i}: fused {a} vs per-expert {b}");
+        }
+    }
+
+    /// The pooled olmoe: lookahead prefetch and the miss split on a staging
+    /// pool leave the logits unchanged; `auto_tune` offers every pooled knob
+    /// (top-k, prefetch, miss split, hot placement) and keeps the output
+    /// acceptable.
+    #[test]
+    fn pooled_olmoe_knobs_are_lossless_and_tunable() {
+        use crate::nn::{DeviceExpert, ExpertExec};
+        use crate::tier::{Precision, Tier};
+        use std::sync::Arc;
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config();
+        let fused = LoadedOlmoe {
+            model: build(&cfg, true, Experts::Fused, &device),
+            config: cfg.clone(),
+            tokenizer_config: None,
+            pool: None,
+            graph: std::sync::OnceLock::new(),
+        };
+        let mut split = build(&cfg, true, Experts::PerExpert, &device);
+        split.embed_tokens = fused.model.embed_tokens.clone();
+        split.norm = fused.model.norm.clone();
+        split.lm_head = fused.model.lm_head.clone();
+        let mut rows: Vec<Vec<Arc<dyn ExpertExec>>> = Vec::new();
+        for (dst, src) in split.layers.iter_mut().zip(&fused.model.layers) {
+            dst.self_attn = src.self_attn.clone();
+            dst.input_layernorm = src.input_layernorm.clone();
+            dst.post_attention_layernorm = src.post_attention_layernorm.clone();
+            let MoeFfn::Fused(bank) = &src.mlp else { panic!("built fused") };
+            *dst.mlp.router_mut() = bank.gate.clone();
+            let member = |t: &burn::module::Param<Tensor<3>>, e: usize| {
+                let [_, out, inp] = t.dims();
+                burn::module::Param::from_tensor(t.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1))
+            };
+            let tier = Tier { device: 0, precision: Precision::F32 };
+            rows.push(
+                (0..cfg.num_experts)
+                    .map(|e| {
+                        let w = ExpertWeights {
+                            gate: member(&bank.experts.gate, e),
+                            up: member(&bank.experts.up, e),
+                            down: member(&bank.experts.down, e),
+                        };
+                        Arc::new(DeviceExpert::new(w, device.clone(), tier, 64)) as Arc<dyn ExpertExec>
+                    })
+                    .collect(),
+            );
+        }
+        let pool = Arc::new(ExpertPool::new(rows));
+        let pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
+            .with_pool(Arc::clone(&pool));
+        let prompt = [3u32, 14, 15, 9, 26];
+        let run = |m: &LoadedOlmoe| {
+            let mut cache = m.new_cache();
+            m.forward(&prompt, 0, &mut cache, &device).into_data().try_to_vec::<f32>().unwrap()
+        };
+        let want = run(&fused);
+        pool.set_prefetch(true);
+        pool.set_miss_split(Some(device.clone()));
+        for (i, (a, b)) in want.iter().zip(&run(&pooled)).enumerate() {
+            assert!((a - b).abs() < 1e-4, "logit {i}: fused {a} vs pooled {b}");
+        }
+        assert!(pool.prediction_score().1 > 0, "lookahead predicted");
+        pool.set_prefetch(false);
+        pool.set_miss_split(None);
+
+        let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
+        crate::persist::set_dir(tmp.clone());
+        let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
+        let gpu = usize::from(crate::auto::accelerator(&device).is_some());
+        assert_eq!(picks.len(), 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
     #[test]
     fn projection_qk_norm_spans_the_whole_projection() {
         let device = crate::backend::cpu_device();
         let cfg = toy_config();
-        let model = build(&cfg, &device);
+        let model = build(&cfg, true, Experts::Fused, &device);
         let q_dim = cfg.num_attention_heads * cfg.head_dim();
         assert_eq!(
             model.layers[0]
@@ -838,9 +1086,11 @@ mod tests {
         let device = crate::backend::cpu_device();
         let cfg = toy_config_without_eos();
         let loaded = LoadedOlmoe {
-            model: build(&cfg, &device),
+            model: build(&cfg, true, Experts::Fused, &device),
             config: cfg,
             tokenizer_config: None,
+            pool: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded
             .greedy_generate(&[1, 2, 3], 4, &device)
@@ -921,105 +1171,19 @@ mod tests {
 }
 
 // ===========================================================================
-// P9 — the per-expert-quantized OLMoE variant. A separate model struct so
-// the parity-proven fused-bank path above stays byte-for-byte untouched:
-// experts live as independent (quantized) weight triples and compute
-// through `SparseMoePerExpert`'s routed forward — per token only the
-// top-k experts are in service. Attention, router, norms, embedding and
-// head stay float (GqaAttention's Linears would hit burn 0.21's
-// packed-weight reshape bug, and they are a small fraction of the bytes).
+// Per-expert import (keep-quantized GGUF, `.mummu` packs, tiered pools):
+// the same `Olmoe`, its experts as independent (quantized) weight triples
+// computed through `SparseMoePerExpert`'s routed forward. The loaders below
+// assign tensor by tensor into a `build(.., Experts::PerExpert, ..)` skeleton.
 // ===========================================================================
-
-/// One decoder layer of the quantized variant.
-#[derive(Module, Debug)]
-pub struct QDecoderLayer {
-    pub self_attn: GqaAttention,
-    pub mlp: crate::nn::SparseMoePerExpert,
-    pub input_layernorm: RmsNorm,
-    pub post_attention_layernorm: RmsNorm,
-}
-
-/// The per-expert-quantized `OLMoE` stack.
-#[derive(Module, Debug)]
-pub struct OlmoeQ {
-    pub embed_tokens: Embedding,
-    pub layers: Vec<QDecoderLayer>,
-    pub norm: RmsNorm,
-    pub lm_head: Option<Linear>,
-}
-
-/// A weight-loaded quantized `OLMoE` plus its config.
-///
-/// With a `pool`, the experts in `model` are placeholders and every layer's
-/// expert compute goes through the tiered [`crate::nn::ExpertPool`] (P9
-/// stage 3b); the router, attention, norms, embedding and head stay on `B`.
-pub struct LoadedOlmoeQ {
-    pub model: OlmoeQ,
-    pub config: OlmoeConfig,
-    pub pool: Option<std::sync::Arc<crate::nn::ExpertPool>>,
-}
-
-/// The quantized variant's skeleton: attention, router, norms, embedding
-/// and head initialized on `device`, every expert projection a tiny `[1, 1]`
-/// placeholder. The loaders replace the placeholders tensor by tensor; their
-/// completeness count guarantees every one is replaced before the model is
-/// returned.
-fn build_q_skeleton(config: &OlmoeConfig, untied: bool, device: &Device) -> OlmoeQ {
-    use crate::nn::{ExpertWeights, SparseMoePerExpert};
-    use burn::module::Param;
-
-    let placeholder2 = || Param::from_tensor(Tensor::<2>::zeros([1, 1], device));
-    let norm = |dev: &Device| {
-        RmsNormConfig::new(config.hidden_size)
-            .with_epsilon(config.rms_norm_eps)
-            .init(dev)
-    };
-    let attn_cfg = GqaAttentionConfig {
-        hidden_size: config.hidden_size,
-        num_heads: config.num_attention_heads,
-        num_kv_heads: config.num_key_value_heads,
-        head_dim: config.head_dim(),
-        bias: false,
-        qk_norm_eps: Some(config.rms_norm_eps),
-        qk_norm_projection: true,
-    };
-    OlmoeQ {
-        embed_tokens: EmbeddingConfig::new(config.vocab_size, config.hidden_size).init(device),
-        layers: (0..config.num_hidden_layers)
-            .map(|_| QDecoderLayer {
-                self_attn: attn_cfg.init(device),
-                mlp: SparseMoePerExpert {
-                    gate: LinearConfig::new(config.hidden_size, config.num_experts)
-                        .with_bias(false)
-                        .init(device),
-                    experts: (0..config.num_experts)
-                        .map(|_| ExpertWeights {
-                            gate: placeholder2(),
-                            up: placeholder2(),
-                            down: placeholder2(),
-                        })
-                        .collect(),
-                },
-                input_layernorm: norm(device),
-                post_attention_layernorm: norm(device),
-            })
-            .collect(),
-        norm: norm(device),
-        lm_head: untied.then(|| {
-            LinearConfig::new(config.hidden_size, config.vocab_size)
-                .with_bias(false)
-                .init(device)
-        }),
-    }
-}
 
 /// Resolve a `model.layers.{L}.{field}` path of the quantized variant to
 /// its layer and the field name within it.
 fn q_layer_field<'m, 'p>(
-    model: &'m mut OlmoeQ,
+    model: &'m mut Olmoe,
     path: &'p str,
     parse: &dyn Fn(String) -> ImportError,
-) -> Result<(&'m mut QDecoderLayer, &'p str), ImportError> {
+) -> Result<(&'m mut DecoderLayer, &'p str), ImportError> {
     let rest = path
         .strip_prefix("model.layers.")
         .ok_or_else(|| parse(format!("unknown path '{path}'")))?;
@@ -1041,7 +1205,7 @@ fn q_layer_field<'m, 'p>(
 /// loader's format provides it (a norm's gamma vector, a Linear's
 /// `[in, out]` weight); only the one the field needs runs.
 fn assign_q_layer_field<S>(
-    l: &mut QDecoderLayer,
+    l: &mut DecoderLayer,
     field: &str,
     source: S,
     norm_vec: impl FnOnce(S) -> Result<Tensor<1>, ImportError>,
@@ -1076,7 +1240,7 @@ fn assign_q_layer_field<S>(
             let kn = l.self_attn.k_norm.as_mut().expect("qk norm built");
             kn.gamma = Param::from_tensor(norm_vec(source)?);
         }
-        "mlp.gate.weight" => l.mlp.gate.weight = Param::from_tensor(linear(source)?),
+        "mlp.gate.weight" => l.mlp.router_mut().weight = Param::from_tensor(linear(source)?),
         unknown => return Err(parse(format!("unknown layer field '{unknown}'"))),
     }
     Ok(())
@@ -1089,7 +1253,7 @@ fn assign_gguf_bank(
     f: &GgufFile,
     name: &str,
     dims_rev: &[usize],
-    model: &mut OlmoeQ,
+    model: &mut Olmoe,
     num_experts: usize,
     policy: crate::quant::QuantPolicy,
     device: &Device,
@@ -1122,22 +1286,17 @@ fn assign_gguf_bank(
     }
     let values = f.read_tensor_f32(name).map_err(|err| err.to_string())?;
     let stride = out * inp;
-    let mlp = &mut model
+    let experts = model
         .layers
         .get_mut(layer)
         .ok_or_else(|| format!("layer {layer} out of range"))?
-        .mlp;
-    let dtype = crate::backend::float_dtype(device);
+        .mlp
+        .experts_mut()
+        .ok_or("expert bank assigned to a fused layer")?;
     for expert in 0..e {
-        let member = values[expert * stride..(expert + 1) * stride].to_vec();
-        let w = Tensor::<2>::from_data(TensorData::new(member, [out, inp]), (device, dtype))
-            .swap_dims(0, 1); // [in, out]
-        let w = if policy.eligible(&[inp, out]) {
-            crate::quant::quantize_weight(policy, w)
-        } else {
-            w
-        };
-        let slot = &mut mlp.experts[expert];
+        let member = &values[expert * stride..(expert + 1) * stride];
+        let w = crate::import::packed_or_float(member, out, inp, policy, device); // [in, out]
+        let slot = &mut experts[expert];
         match bank_field {
             "gate" => slot.gate = Param::from_tensor(w),
             "up" => slot.up = Param::from_tensor(w),
@@ -1172,19 +1331,22 @@ fn assign_pack_expert(
     entry: &crate::pack::TensorEntry,
     level: crate::pack::Precision,
     slot_at: (usize, usize, &str),
-    model: &mut OlmoeQ,
+    model: &mut Olmoe,
     device: &Device,
 ) -> Result<(), String> {
     use burn::module::Param;
     let (layer, index, proj) = slot_at;
     // Experts are float-or-quantized 2-D [in, out] at the chosen level.
     let t = pack.tensor::<2>(entry, level, device)?;
-    let slot = &mut model
+    let slot = model
         .layers
         .get_mut(layer)
         .ok_or_else(|| format!("layer {layer} out of range"))?
         .mlp
-        .experts[index];
+        .experts_mut()
+        .ok_or("expert assigned to a fused layer")?
+        .get_mut(index)
+        .ok_or_else(|| format!("expert {index} out of range"))?;
     match proj {
         "gate" => slot.gate = Param::from_tensor(t),
         "up" => slot.up = Param::from_tensor(t),
@@ -1200,8 +1362,9 @@ fn assign_gguf_float(
     f: &GgufFile,
     name: &str,
     dims_rev: &[usize],
-    model: &mut OlmoeQ,
+    model: &mut Olmoe,
     device: &Device,
+    policy: crate::quant::QuantPolicy,
     parse: &dyn Fn(String) -> ImportError,
 ) -> Result<(), ImportError> {
     use burn::module::Param;
@@ -1223,6 +1386,17 @@ fn assign_gguf_float(
     };
     let mapped =
         olmoe_gguf_name(name).ok_or_else(|| parse(format!("unmapped tensor name '{name}'")))?;
+    // Attention and the head stay packed at the load policy; the router
+    // (it picks experts: a rounding there changes the route, not just a
+    // value) stays float.
+    let keep_packed = mapped.contains("self_attn.") || mapped == "lm_head.weight";
+    let linear_f32 = |values: Vec<f32>, dims_rev: &[usize]| -> Result<Tensor<2>, ImportError> {
+        if keep_packed {
+            crate::import::linear_weight(values, dims_rev, policy, device).map_err(parse)
+        } else {
+            linear_f32(values, dims_rev)
+        }
+    };
     let values = f.read_tensor_f32(name).map_err(|e| parse(e.to_string()))?;
     match mapped.as_str() {
         "model.embed_tokens.weight" => {
@@ -1262,7 +1436,7 @@ fn assign_gguf_float(
 fn assign_pack_float(
     pack: &crate::pack::Pack,
     entry: &crate::pack::TensorEntry,
-    model: &mut OlmoeQ,
+    model: &mut Olmoe,
     device: &Device,
     parse: &dyn Fn(String) -> ImportError,
 ) -> Result<(), ImportError> {
@@ -1335,7 +1509,7 @@ pub fn load_from_gguf_quantized(
     path: &Path,
     device: &Device,
     policy: crate::quant::QuantPolicy,
-) -> Result<LoadedOlmoeQ, ImportError> {
+) -> Result<LoadedOlmoe, ImportError> {
     let parse = |reason: String| ImportError::Parse {
         file: path.to_path_buf(),
         reason,
@@ -1343,7 +1517,7 @@ pub fn load_from_gguf_quantized(
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = OlmoeConfig::from_gguf(&f).map_err(parse)?;
     let untied = f.tensor("output.weight").is_some();
-    let mut model = build_q_skeleton(&config, untied, device);
+    let mut model = build(&config, untied, Experts::PerExpert, device);
 
     // The counted bar for the OLMoE streaming import. One line per tensor,
     // three relaxed stores each — see `crate::progress`. Bytes are the GGUF's
@@ -1390,7 +1564,7 @@ pub fn load_from_gguf_quantized(
         }
 
         // Everything else is float, routed by the proven name table.
-        assign_gguf_float(&f, name, &dims_rev, &mut model, device, &parse)?;
+        assign_gguf_float(&f, name, &dims_rev, &mut model, device, policy, &parse)?;
         assigned += 1;
     }
     crate::progress::advance(assigned as u64, bytes_read);
@@ -1403,10 +1577,12 @@ pub fn load_from_gguf_quantized(
             "GGUF supplied {assigned} tensors, the architecture needs {expected}"
         )));
     }
-    Ok(LoadedOlmoeQ {
+    Ok(LoadedOlmoe {
         model,
         config,
+        tokenizer_config: None,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1449,7 +1625,7 @@ pub fn pack_actions(info: &GgufTensorInfo) -> Option<crate::pack::ImportAction> 
     })
 }
 
-/// Load the per-expert-quantized `OLMoE` from a `.mummu` pack; `choose` picks
+/// Load `OLMoE` with per-expert (typically quantized) experts from a `.mummu` pack; `choose` picks
 /// each tensor's precision (experts are separate entries — the tiering hook).
 ///
 /// # Errors
@@ -1463,7 +1639,7 @@ pub fn load_from_pack(
     dir: &Path,
     device: &Device,
     choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-) -> Result<LoadedOlmoeQ, ImportError> {
+) -> Result<LoadedOlmoe, ImportError> {
     load_from_pack_inner(dir, device, choose, true)
 }
 
@@ -1472,7 +1648,7 @@ fn load_from_pack_inner(
     device: &Device,
     choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
     with_experts: bool,
-) -> Result<LoadedOlmoeQ, ImportError> {
+) -> Result<LoadedOlmoe, ImportError> {
     use crate::pack::{Pack, Role};
 
     let parse = |reason: String| ImportError::Parse {
@@ -1483,7 +1659,7 @@ fn load_from_pack_inner(
     let header = pack.header().map_err(parse)?;
     let config = OlmoeConfig::from_gguf(&header).map_err(parse)?;
     let untied = pack.entry("output.weight").is_some();
-    let mut model = build_q_skeleton(&config, untied, device);
+    let mut model = build(&config, untied, Experts::PerExpert, device);
 
     // The counted bar for the OLMoE pack path. The denominator is what THIS
     // pass will assign, not what the pack holds: `load_trunk_from_pack`
@@ -1537,10 +1713,12 @@ fn load_from_pack_inner(
             "pack supplied {assigned} tensors, the architecture needs {expected}"
         )));
     }
-    Ok(LoadedOlmoeQ {
+    Ok(LoadedOlmoe {
         model,
         config,
+        tokenizer_config: None,
         pool: None,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -1651,23 +1829,75 @@ pub fn load_expert_from_pack(
 
 /// Load everything **but** the experts from a pack (they stay `[1, 1]`
 /// placeholders) — the trunk of a pooled model. Attach the pool with
-/// [`LoadedOlmoeQ::with_pool`].
+/// [`LoadedOlmoe::with_pool`].
 ///
 /// # Errors
 ///
 /// The same conditions as [`load_from_pack`], minus anything about the
 /// expert entries it skips.
-pub fn load_trunk_from_pack(dir: &Path, device: &Device) -> Result<LoadedOlmoeQ, ImportError> {
-    load_from_pack_inner(dir, device, &|_| crate::pack::Precision::F32, false)
+pub fn load_trunk_from_pack(dir: &Path, device: &Device) -> Result<LoadedOlmoe, ImportError> {
+    // Attention and head read packed Q8 when the pack stores it (a
+    // quantized source's are; a float source's pack has only f32, which
+    // `stored_level` then reads). The router and float roles stay f32.
+    load_from_pack_inner(
+        dir,
+        device,
+        &|e| {
+            if e.role == crate::pack::Role::Linear && !e.name.contains("ffn_gate_inp") {
+                crate::pack::Precision::Q8
+            } else {
+                crate::pack::Precision::F32
+            }
+        },
+        false,
+    )
 }
 
-impl LoadedOlmoeQ {
+impl LoadedOlmoe {
+    /// A per-expert model's experts moved into one shared
+    /// [`crate::nn::ExpertPool`] (one resident [`crate::nn::DeviceExpert`]
+    /// per expert, at the precision it was loaded at — no re-rounding), so
+    /// the pool's knobs (top-k, prefetch, placement) apply. A fused or
+    /// already-pooled model is returned as is.
+    #[must_use]
+    pub fn pooled(mut self) -> Self {
+        use crate::nn::{DeviceExpert, ExpertExec};
+        if self.pool.is_some() || !self.model.layers.iter().all(|l| matches!(l.mlp, MoeFfn::PerExpert(_))) {
+            return self;
+        }
+        let rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = self
+            .model
+            .layers
+            .iter_mut()
+            .map(|l| {
+                let experts = l.mlp.experts_mut().expect("per-expert layer");
+                experts
+                    .iter()
+                    .map(|w| {
+                        let g = w.gate.val();
+                        let device = g.device();
+                        let precision = crate::nn::kquant::precision_of(&w.gate);
+                        let [h, i] = g.dims();
+                        let bytes = (3 * h * i) as u64 * match precision {
+                            crate::pack::Precision::F32 => 4,
+                            _ => 1,
+                        };
+                        let tier = crate::tier::Tier { device: 0, precision };
+                        std::sync::Arc::new(DeviceExpert::new(w.clone(), device, tier, bytes)) as std::sync::Arc<dyn ExpertExec>
+                    })
+                    .collect()
+            })
+            .collect();
+        self.with_pool(std::sync::Arc::new(crate::nn::ExpertPool::new(rows)))
+    }
+
     /// Route every layer's expert compute through `pool`.
     ///
     /// # Panics
     ///
     /// Panics if `pool`'s layer count or experts-per-layer differ from
-    /// this model's config.
+    /// this model's config, or if the model's experts are a fused bank
+    /// (only a per-expert load can hand its experts to a pool).
     #[must_use]
     pub fn with_pool(mut self, pool: std::sync::Arc<crate::nn::ExpertPool>) -> Self {
         assert_eq!(
@@ -1680,88 +1910,44 @@ impl LoadedOlmoeQ {
             self.config.num_experts,
             "expert pool width must match the model"
         );
+        assert!(
+            self.model
+                .layers
+                .iter()
+                .all(|l| matches!(l.mlp, MoeFfn::PerExpert(_))),
+            "an expert pool needs a per-expert model (pack or quantized GGUF load)"
+        );
         self.pool = Some(pool);
+        self.graph = std::sync::OnceLock::new();
         self
     }
-}
 
-impl CausalLm for LoadedOlmoeQ {
-    type Cache = Vec<LayerKv>;
-
-    fn new_cache(&self) -> Self::Cache {
-        (0..self.config.num_hidden_layers).map(|_| None).collect()
-    }
-
-    fn is_eos(&self, id: u32) -> bool {
-        self.config.eos_token_id.contains(id)
-    }
-
-    fn forward(
+    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
+    /// speed, the pooled `MoE` knobs ([`crate::auto::pooled_moe_knobs`]):
+    /// routed top-k (lossy), and for a staging pool lookahead prefetch, the
+    /// miss split and hot placement onto `device` (lossless). A model
+    /// without a pool has nothing to tune (its fused bank computes every
+    /// expert whatever k is). The placement budget is decided from free memory.
+    ///
+    /// # Errors
+    /// The sample fails.
+    pub fn auto_tune(
         &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Self::Cache,
+        id: &str,
+        prompt: Vec<u32>,
         device: &Device,
-    ) -> Tensor<2> {
-        let t = new_ids.len();
-        assert!(t >= 1, "OLMoE-Q forward: need at least one token");
-        assert!(
-            cache.len() == self.config.num_hidden_layers,
-            "OLMoE-Q forward: cache has {} layers, model has {}",
-            cache.len(),
-            self.config.num_hidden_layers
-        );
-        let cfg = &self.config;
-        let hd = cfg.head_dim();
-
-        let ids32: Vec<i32> = new_ids
-            .iter()
-            .map(|&i| i32::try_from(i).expect("token id fits i32"))
-            .collect();
-        let input = Tensor::<1, Int>::from_data(
-            TensorData::new(ids32, [t]),
-            (device, crate::backend::int_dtype(device)),
-        )
-        .reshape([1, t]);
-        let mut x = self.model.embed_tokens.forward(input);
-
-        let (cos, sin) = rope_tables(t, past, hd, cfg.rope_theta, device);
-        let mask = (t > 1).then(|| causal_mask(t, past, device));
-
-        let shape = HeadShape {
-            num_heads: cfg.num_attention_heads,
-            num_kv_heads: cfg.num_key_value_heads,
-            head_dim: hd,
+    ) -> Result<Vec<usize>, String> {
+        let Some(pool) = &self.pool else {
+            return Ok(Vec::new());
         };
-        for (li, (layer, kv)) in self.model.layers.iter().zip(cache.iter_mut()).enumerate() {
-            let h = layer.input_layernorm.forward(x.clone());
-            let h = layer
-                .self_attn
-                .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
-            x = x.add(h);
-            let h2 = layer.post_attention_layernorm.forward(x.clone());
-            let moe = match &self.pool {
-                Some(pool) => layer.mlp.forward_pooled(
-                    h2,
-                    cfg.num_experts_per_tok,
-                    cfg.norm_topk_prob,
-                    pool,
-                    li,
-                ),
-                None => layer
-                    .mlp
-                    .forward(h2, cfg.num_experts_per_tok, cfg.norm_topk_prob),
-            };
-            x = x.add(moe);
-        }
-        let x = self.model.norm.forward(x);
-
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
-        if let Some(head) = &self.model.lm_head {
-            head.forward(last)
-        } else {
-            let w = self.model.embed_tokens.weight.val();
-            last.matmul(w.swap_dims(0, 1))
-        }
+        let id = format!("olmoe-{id}");
+        let mut m = crate::auto::LmKnobs {
+            model: self,
+            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
+            device: device.clone(),
+            knobs: crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id),
+            id,
+        };
+        crate::auto::tune_knobs(&mut m)
     }
 }

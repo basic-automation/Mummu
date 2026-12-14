@@ -14,7 +14,7 @@ use std::path::Path;
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -22,10 +22,7 @@ use crate::import::{
     DequantSink, FloatCastAdapter, ImportError, gguf_store, load_checked, required_file,
 };
 use crate::models::CausalLm;
-use crate::nn::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, SwiGluMlp, SwiGluMlpConfig, causal_mask,
-    rope_tables,
-};
+use crate::nn::{GqaAttention, GqaAttentionConfig, LayerKv, SwiGluMlp, SwiGluMlpConfig};
 
 /// Qwen2 architecture hyperparameters, read from the checkpoint's `config.json`.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -268,6 +265,10 @@ pub struct LoadedQwen2 {
     /// config-driven EOS/BOS/PAD ids from it (`eos_id()`, `bos_id()`, …). `None`
     /// for a GGUF load (self-contained; no sibling file) or a dir without one.
     pub tokenizer_config: Option<crate::tok_config::TokenizerConfig>,
+    /// This model as an onboarded graph ([`crate::onboard`]): built on
+    /// first use from the modules above (shared tensors, no copy) and what
+    /// every forward runs. Reset by [`Self::quantize_linears`].
+    pub graph: std::sync::OnceLock<crate::onboard::Graph>,
 }
 
 fn build(cfg: &Qwen2Config, device: &Device) -> Qwen2 {
@@ -279,6 +280,8 @@ fn build(cfg: &Qwen2Config, device: &Device) -> Qwen2 {
         bias: true,        // Qwen2 has q/k/v projection bias
         qk_norm_eps: None, // and no per-head q/k norm
         qk_norm_projection: false,
+        output_gate: false,
+        out_bias: false,
     };
     let mlp_cfg = SwiGluMlpConfig {
         hidden_size: cfg.hidden_size,
@@ -370,6 +373,7 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedQwen2, ImportE
         model,
         config,
         tokenizer_config,
+        graph: std::sync::OnceLock::new(),
     })
 }
 
@@ -430,7 +434,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
     let config = Qwen2Config::from_gguf(&f).map_err(parse)?;
     // The scratch guard (Some only when the payload went to disk) must
     // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device)?;
+    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
 
     let mut model = build(&config, device);
     let mut store = base
@@ -439,12 +443,72 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
         .with_key_remapping(r"(post_attention_layernorm)\.weight$", "$1.gamma")
         .with_key_remapping(r"^norm\.weight$", "norm.gamma");
     load_checked(&mut model, &mut store, path)?;
+    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen2 {
         model,
         config,
         tokenizer_config: None,
+        graph: std::sync::OnceLock::new(),
     })
+}
+
+/// A random-weight toy (`intermediate` wide FFN), for tests elsewhere in
+/// the crate.
+#[cfg(test)]
+pub(crate) fn toy_for_tests(intermediate: usize, device: &Device) -> LoadedQwen2 {
+    let config = Qwen2Config {
+        vocab_size: 64,
+        hidden_size: 16,
+        intermediate_size: intermediate,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 4,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1e4,
+        rope_scaling: None,
+        max_position_embeddings: Some(512),
+        sliding_window: None,
+        use_sliding_window: false,
+        tie_word_embeddings: true,
+        eos_token_id: EosIds::None,
+    };
+    LoadedQwen2 { model: build(&config, device), config, tokenizer_config: None, graph: std::sync::OnceLock::new() }
+}
+
+impl LoadedQwen2 {
+    /// The onboarded graph every forward runs (built on first use).
+    pub fn onboarded(&self) -> &crate::onboard::Graph {
+        self.graph.get_or_init(|| crate::onboard::ingest::qwen2(self))
+    }
+
+    /// Re-quantize every eligible linear weight (attention, FFN, untied
+    /// head; never the embedding) to `policy`, in place — the packed
+    /// GEMV/GEMM path of [`crate::nn::linear`] then reads the stored
+    /// nibbles. A float policy leaves the model as loaded.
+    pub fn quantize_linears(&mut self, policy: crate::quant::QuantPolicy) {
+        self.graph = std::sync::OnceLock::new();
+        let q = |l: &mut Linear| {
+            let w = l.weight.val();
+            if policy.eligible(&w.dims()) && !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
+                l.weight = burn::module::Param::from_tensor(crate::quant::quantize_weight(policy, w));
+            }
+        };
+        for layer in &mut self.model.layers {
+            let a = &mut layer.self_attn;
+            for l in [&mut a.q_proj, &mut a.k_proj, &mut a.v_proj, &mut a.o_proj] {
+                q(l);
+            }
+            let m = &mut layer.mlp;
+            for l in [&mut m.gate_proj, &mut m.up_proj, &mut m.down_proj] {
+                q(l);
+            }
+        }
+        if let Some(h) = &mut self.model.lm_head {
+            q(h);
+        }
+    }
 }
 
 impl CausalLm for LoadedQwen2 {
@@ -465,69 +529,30 @@ impl CausalLm for LoadedQwen2 {
         cache: &mut Self::Cache,
         device: &Device,
     ) -> Tensor<2> {
-        let t = new_ids.len();
-        assert!(t >= 1, "Qwen2 forward: need at least one token");
-        assert!(
-            cache.len() == self.config.num_hidden_layers,
-            "Qwen2 forward: cache has {} layers, model has {}",
-            cache.len(),
-            self.config.num_hidden_layers
-        );
-        let cfg = &self.config;
+        crate::onboard::run::forward_kv(self.onboarded(), new_ids, past, cache, device)
+    }
 
-        // i32 token ids: native for wgpu and the flex CPU backend alike.
-        // Dtype pinned to the backend TYPE, never the per-device policy.
-        let ids32: Vec<i32> = new_ids
-            .iter()
-            .map(|&i| i32::try_from(i).expect("token id fits i32"))
-            .collect();
-        let input = Tensor::<1, Int>::from_data(
-            TensorData::new(ids32, [t]),
-            (device, crate::backend::int_dtype(device)),
-        )
-        .reshape([1, t]);
-        let mut x = self.model.embed_tokens.forward(input); // [1, t, hidden]
-
-        let (cos, sin) = rope_tables(t, past, cfg.head_dim, cfg.rope_theta, device);
-        // A single-token decode step needs no mask (the one query attends to
-        // all cached keys); only a multi-token prefill needs the triangle.
-        let mask = (t > 1).then(|| causal_mask(t, past, device));
-
-        for (layer, kv) in self.model.layers.iter().zip(cache.iter_mut()) {
-            let h = layer.input_layernorm.forward(x.clone());
-            let shape = HeadShape {
-                num_heads: cfg.num_attention_heads,
-                num_kv_heads: cfg.num_key_value_heads,
-                head_dim: cfg.head_dim,
-            };
-            let h = layer
-                .self_attn
-                .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
-            x = x.add(h);
-            let h2 = layer.post_attention_layernorm.forward(x.clone());
-            x = x.add(layer.mlp.forward(h2));
-        }
-        let x = self.model.norm.forward(x);
-
-        let last = x.narrow(1, t - 1, 1).reshape([1, cfg.hidden_size]);
-        debug_assert!(
-            self.model.lm_head.is_some() != cfg.tie_word_embeddings,
-            "lm_head presence must match the config's tie flag"
-        );
-        if let Some(head) = &self.model.lm_head {
-            // Untied: the checkpoint's own head projection.
-            head.forward(last) // [1, vocab]
-        } else {
-            // Tied lm-head: logits = last_hidden @ embed_weight^T.
-            let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
-            last.matmul(w.swap_dims(0, 1)) // [1, vocab]
-        }
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        crate::onboard::run::advance_kv(self.onboarded(), new_ids, past, cache, device);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Speculative decoding through the shared driver equals plain greedy
+    /// (KV truncation rollback).
+    #[test]
+    fn speculative_greedy_equals_plain_greedy() {
+        let device = crate::backend::cpu_device();
+        let cfg = toy_config_without_eos();
+        let m = LoadedQwen2 { model: build(&cfg, &device), config: cfg, tokenizer_config: None, graph: std::sync::OnceLock::new() };
+        crate::decode::spec_check::rollback_exact(&m);
+        let (drafted, kept) = crate::decode::spec_check::greedy_identical(&m, 40);
+        assert!(drafted > 0, "prompt lookup must have drafted");
+        eprintln!("qwen2 toy: drafted {drafted}, kept {kept}");
+    }
 
     /// A synthetic 2-layer toy config: everything runs without real weights.
     fn toy_config() -> Qwen2Config {
@@ -654,6 +679,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
 
         let prompt: Vec<u32> = vec![3, 14, 15, 9, 26];
@@ -754,6 +780,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         assert!(loaded.model.lm_head.is_some());
         let mut cache = loaded.new_cache();
@@ -807,6 +834,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         // A built (random-weight) model computes a live, finite, non-degenerate
         // distribution — the smoke passes and reports a valid top id.
@@ -833,6 +861,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let before = loaded
             .greedy_generate(&[1, 2, 3], 2, &device)
@@ -863,6 +892,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let _future = loaded.warm_up(&[1, 2, 3], crate::models::MAX_WARM_UP_STEPS + 1, &device);
     }
@@ -875,6 +905,7 @@ mod tests {
             model: build(&cfg, &device),
             config: cfg,
             tokenizer_config: None,
+            graph: std::sync::OnceLock::new(),
         };
         let out = loaded
             .greedy_generate(&[1, 2, 3], 4, &device)

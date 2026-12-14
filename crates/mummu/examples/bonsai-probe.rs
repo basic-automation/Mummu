@@ -4,7 +4,7 @@
 //! folded checkpoint can be compared point by point against the reference.
 //!
 //! ```text
-//! MUMMU_LAYER_TRACE=1 cargo run --release -p mummu --example bonsai-probe -- <pack dir> [prompt]
+//! MUMMU_TRACE=layer cargo run --release -p mummu --example bonsai-probe -- <pack dir> [prompt]
 //! ```
 //!
 //! `PROBE_LEVEL` = `q2` (the native ternary level), `q8`, or `q4` (default).
@@ -167,7 +167,7 @@ async fn main() {
 }
 
 /// `PROBE_CHUNK=n`: prefill `ids` in spans of `n`, as the server does, and
-/// report the card's pool after each (with `MUMMU_POOL_TRACE=1` the model
+/// report the card's pool after each (with `MUMMU_TRACE=pool` the model
 /// also reports per-layer peaks inside each span).
 fn prefill_in_chunks(
     loaded: &qwen35::LoadedQwen35,

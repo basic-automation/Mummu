@@ -1,5 +1,7 @@
 //! Teacher-forced per-op comparison against a FULL-precision llama.cpp dump:
-//! a parity DIAGNOSTIC, off unless `MUMMU_QWEN4EXP_TEACHER` names a dump.
+//! a parity DIAGNOSTIC, off unless `MUMMU_TRACE=teacher=<dump dir>`. Any graph node carrying a
+//! [`super::ir::Tag`] is taught/compared under its tag's name; the qwen4exp
+//! ingest tags its nodes with llama.cpp's names.
 //!
 //! Why: the first-forward gate compares tail logprobs at -15..-20 nats after
 //! 48 layers of llama.cpp's activation-quantization noise, which cannot tell a
@@ -16,7 +18,7 @@
 //! little-endian values in ggml flat order. That order is ours: a ggml
 //! `{E, H, T}` tensor at `e + E·(s + H·t)` is our stream-major `[1, T, H·E]`.
 //!
-//! `MUMMU_QWEN4EXP_TEACHER_FORCE=0` compares without replacing, which shows
+//! `MUMMU_TRACE=teacher=<dir>,teacher-compare` compares without replacing, which shows
 //! how the free-running difference grows instead.
 
 use std::collections::HashMap;
@@ -40,7 +42,7 @@ struct Teacher {
 fn teacher() -> Option<&'static Teacher> {
     static T: OnceLock<Option<Teacher>> = OnceLock::new();
     T.get_or_init(|| {
-        let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN4EXP_TEACHER")?);
+        let dir = PathBuf::from(crate::trace::value("teacher")?);
         let index = std::fs::read_to_string(dir.join("index.tsv"))
             .unwrap_or_else(|e| panic!("teacher index {}: {e}", dir.display()));
         let mut entries = HashMap::new();
@@ -58,7 +60,7 @@ fn teacher() -> Option<&'static Teacher> {
                 },
             );
         }
-        let force = std::env::var("MUMMU_QWEN4EXP_TEACHER_FORCE").map_or(true, |v| v != "0");
+        let force = !crate::trace::on("teacher-compare");
         eprintln!(
             "[qwen4exp-teacher] {} tensors from {} (force={force})",
             entries.len(),
@@ -74,7 +76,7 @@ fn teacher() -> Option<&'static Teacher> {
 }
 
 /// Whether a teacher dump is configured.
-pub(super) fn active() -> bool {
+pub(crate) fn active() -> bool {
     teacher().is_some()
 }
 
@@ -94,7 +96,7 @@ fn values(t: &Teacher, name: &str, occ: usize) -> Option<Vec<f32>> {
 /// Compare `ours [b, t, w]` with the dump's `name#occ` (all tokens, or the
 /// last token when llama.cpp already dropped the others), print the error,
 /// and in force mode return the reference values in our shape.
-pub(super) fn teach(name: &str, occ: usize, ours: Tensor<3>) -> Tensor<3> {
+pub(crate) fn teach(name: &str, occ: usize, ours: Tensor<3>) -> Tensor<3> {
     let Some(t) = teacher() else {
         return ours;
     };
@@ -156,7 +158,7 @@ fn teach_values(t: &Teacher, label: &str, ours: Tensor<3>, reference: &[f32]) ->
 /// The PLE block's output, which llama.cpp does not name: its
 /// `add(hidden, add(ple_gated_value, ple_conv_out))` rebuilt from the dump
 /// in the same order, with `hidden` the previous layer's `l_last`.
-pub(super) fn teach_ple_out(layer: usize, ours: Tensor<3>) -> Tensor<3> {
+pub(crate) fn teach_ple_out(layer: usize, ours: Tensor<3>) -> Tensor<3> {
     let Some(t) = teacher() else {
         return ours;
     };

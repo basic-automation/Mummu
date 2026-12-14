@@ -1,0 +1,1287 @@
+//! Native GGUF k-quant linears: GEMV and few-row GEMM computed directly on
+//! the file's own blocks (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) — no
+//! re-quantization, the smallest form a quantized checkpoint has.
+//!
+//! Numerics follow llama.cpp's ggml-cpu (`ggml_vec_dot_q{4,5,6}_K_q8_K`,
+//! `ggml_vec_dot_q8_0_q8_0`): activations are quantized per row into Q8
+//! blocks (`Q8_K`: 256 values, f32 scale, 16-value sums; `Q8_0`: 32 values,
+//! f16 scale), each weight block is dotted in integers per sub-block and
+//! scaled once per block. The integer parts are exact; only the per-block
+//! float accumulation order differs from ggml's SIMD lanes.
+//!
+//! The kernels are written as plain integer loops over fixed-size arrays
+//! and compiled several times under `target_feature` (AVX2+FMA,
+//! AVX-512 BW/VNNI on x86-64; NEON dotprod and i8mm on aarch64), picked once
+//! at run time — LLVM lowers the i8·i8→i32 reductions to `vpmaddwd` /
+//! `vpdpwssd` / `sdot` in each.
+//!
+//! A linear whose weight lives here keeps a zero-stride placeholder in its
+//! `Param` (the shape, no bytes) and registers the blocks under the
+//! param's id ([`register`]); [`crate::nn::linear`] dispatches on that.
+//! Every site also carries an auto precision knob ([`precision_knob`]):
+//! native (default), f32 (dequantized from the same blocks: lossless to
+//! the file) or block-32 Q8 (judged) — the fastest that fits wins.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use burn::module::{Param, ParamId};
+use burn::tensor::{Device, Tensor, TensorData};
+
+const QK: usize = 256;
+
+/// A block format this module computes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Q4K,
+    Q5K,
+    Q6K,
+    Q80,
+}
+
+impl Kind {
+    /// The kind of a GGUF dtype, when native kernels exist for it.
+    #[must_use]
+    pub const fn of(t: crate::gguf::GgmlType) -> Option<Self> {
+        use crate::gguf::GgmlType as G;
+        match t {
+            G::Q4K => Some(Self::Q4K),
+            G::Q5K => Some(Self::Q5K),
+            G::Q6K => Some(Self::Q6K),
+            G::Q80 => Some(Self::Q80),
+            _ => None,
+        }
+    }
+
+    /// Elements per block.
+    #[must_use]
+    pub const fn block(self) -> usize {
+        match self {
+            Self::Q80 => 32,
+            _ => QK,
+        }
+    }
+
+    /// Bytes per block.
+    #[must_use]
+    pub const fn block_bytes(self) -> usize {
+        match self {
+            Self::Q4K => 144,
+            Self::Q5K => 176,
+            Self::Q6K => 210,
+            Self::Q80 => 34,
+        }
+    }
+
+    const fn ggml(self) -> crate::gguf::GgmlType {
+        use crate::gguf::GgmlType as G;
+        match self {
+            Self::Q4K => G::Q4K,
+            Self::Q5K => G::Q5K,
+            Self::Q6K => G::Q6K,
+            Self::Q80 => G::Q80,
+        }
+    }
+}
+
+/// One linear's weight in its file blocks: `out` rows of `inp` inputs
+/// (GGUF `[out, in]`, blocks along `in`).
+#[derive(Debug, Clone)]
+pub struct KQuantWeight {
+    pub kind: Kind,
+    pub out: usize,
+    pub inp: usize,
+    bytes: Vec<u8>,
+}
+
+impl KQuantWeight {
+    /// `None` when `inp` is not whole blocks or the byte count is off.
+    #[must_use]
+    pub fn new(kind: Kind, out: usize, inp: usize, bytes: Vec<u8>) -> Option<Self> {
+        (inp.is_multiple_of(kind.block()) && bytes.len() == out * inp / kind.block() * kind.block_bytes())
+            .then_some(Self { kind, out, inp, bytes })
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.inp / self.kind.block() * self.kind.block_bytes()
+    }
+
+    /// Stored bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The weight dequantized exactly as the file defines it, burn layout
+    /// `[in, out]` (row-major).
+    #[must_use]
+    pub fn dequantize_in_out(&self) -> Vec<f32> {
+        let rows = crate::gguf::dequantize(self.kind.ggml(), &self.bytes).expect("whole blocks");
+        let mut t = vec![0f32; rows.len()];
+        for (o, row) in rows.chunks_exact(self.inp).enumerate() {
+            for (i, v) in row.iter().enumerate() {
+                t[i * self.out + o] = *v;
+            }
+        }
+        t
+    }
+
+    /// The weight dequantized as the file defines it, GGUF layout
+    /// `[out, in]`, rows in parallel.
+    #[must_use]
+    pub fn dequantize_out_in(&self) -> Vec<f32> {
+        use rayon::prelude::*;
+        let rb = self.row_bytes();
+        let mut v = vec![0f32; self.out * self.inp];
+        v.par_chunks_mut(self.inp).zip(self.bytes.par_chunks(rb)).for_each(|(dst, src)| {
+            let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
+            dst.copy_from_slice(&row);
+        });
+        v
+    }
+
+    /// `y[m, out] = x[m, in] · Wᵀ` with f32 activations: tiles of output
+    /// rows dequantized (exactly as the file defines them) into a per-task
+    /// buffer and multiplied by an f32 micro-GEMM — no whole-weight copy.
+    #[must_use]
+    pub fn matmul_dequant(&self, x: &[f32], m: usize) -> Vec<f32> {
+        use rayon::prelude::*;
+        const TILE: usize = 64;
+        assert_eq!(x.len(), m * self.inp, "activation shape");
+        let (inp, out, rb) = (self.inp, self.out, self.row_bytes());
+        let mut y = vec![0f32; m * out];
+        let yp = y.as_mut_ptr() as usize;
+        (0..out.div_ceil(TILE)).into_par_iter().for_each(|t| {
+            let o0 = t * TILE;
+            let nt = TILE.min(out - o0);
+            let tile = crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb]).expect("whole blocks");
+            // SAFETY: each task writes only columns [o0, o0+nt) of `y`;
+            // strides describe `x` [m, inp], `tile`ᵀ [inp, nt] and `y`.
+            unsafe {
+                gemm::gemm(
+                    m, nt, inp,
+                    (yp as *mut f32).add(o0), 1, out as isize,
+                    false,
+                    x.as_ptr(), 1, inp as isize,
+                    tile.as_ptr(), inp as isize, 1,
+                    0.0, 1.0, false, false, false,
+                    gemm::Parallelism::None,
+                );
+            }
+        });
+        y
+    }
+
+    /// `y[m, out] = x[m, in] · Wᵀ` on the host.
+    #[must_use]
+    pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
+        assert_eq!(x.len(), m * self.inp, "activation shape");
+        let acts = Acts::quantize(self.kind, x, m, self.inp);
+        let mut y = vec![0f32; m * self.out];
+        simd::rows(self, &acts, &mut y);
+        y
+    }
+}
+
+/// Q8 activation rows (`Q8_K` for the k-quants, `Q8_0` for `Q8_0`).
+pub(crate) struct Acts {
+    m: usize,
+    /// Blocks per row.
+    nb: usize,
+    qs: Vec<i8>,
+    d: Vec<f32>,
+    /// `Q8_K` only: 16-value sums, 16 per block.
+    bsums: Vec<i32>,
+}
+
+fn nearest_int(v: f32) -> i32 {
+    // ggml's `nearest_int`: round half to even via the 1.5·2^23 trick.
+    v.round_ties_even() as i32
+}
+
+impl Acts {
+    fn quantize(kind: Kind, x: &[f32], m: usize, inp: usize) -> Self {
+        let bl = kind.block();
+        let nb = inp / bl;
+        let mut qs = vec![0i8; m * inp];
+        let mut d = vec![0f32; m * nb];
+        let mut bsums = if kind == Kind::Q80 { Vec::new() } else { vec![0i32; m * nb * 16] };
+        for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
+            if kind == Kind::Q80 {
+                // quantize_row_q8_0_ref: d = amax/127 stored as f16.
+                let amax = xb.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let dd = amax / 127.0;
+                let id = if dd == 0.0 { 0.0 } else { 1.0 / dd };
+                for (q, v) in qb.iter_mut().zip(xb) {
+                    *q = (v * id).round() as i8;
+                }
+                d[b] = f32::from(half::f16::from_f32(dd));
+            } else {
+                // quantize_row_q8_K_ref.
+                let (mut amax, mut max) = (0f32, 0f32);
+                for &v in xb {
+                    if v.abs() > amax {
+                        amax = v.abs();
+                        max = v;
+                    }
+                }
+                if amax == 0.0 {
+                    continue;
+                }
+                let iscale = -127.0 / max;
+                for (q, v) in qb.iter_mut().zip(xb) {
+                    *q = nearest_int(iscale * v).min(127) as i8;
+                }
+                for (j, s) in bsums[b * 16..b * 16 + 16].iter_mut().enumerate() {
+                    *s = qb[j * 16..j * 16 + 16].iter().map(|&q| i32::from(q)).sum();
+                }
+                d[b] = 1.0 / iscale;
+            }
+        }
+        Self { m, nb, qs, d, bsums }
+    }
+}
+
+/// The weight block `blk` unpacked to integer values in activation order,
+/// with its sub-block scales.
+struct Unpacked {
+    q: [i8; QK],
+    /// Q4K/Q5K: 8 scales, Q6K: 16 scales.
+    sc: [i32; 16],
+    /// Q4K/Q5K: 8 mins.
+    mn: [i32; 8],
+    d: f32,
+    dmin: f32,
+}
+
+#[inline(always)]
+fn f16(b: &[u8]) -> f32 {
+    f32::from(half::f16::from_bits(u16::from_le_bytes([b[0], b[1]])))
+}
+
+#[inline(always)]
+fn scale_min_k4(s: &[u8], j: usize) -> (i32, i32) {
+    if j < 4 {
+        (i32::from(s[j] & 63), i32::from(s[j + 4] & 63))
+    } else {
+        (
+            i32::from((s[j + 4] & 0x0F) | ((s[j - 4] >> 6) << 4)),
+            i32::from((s[j + 4] >> 4) | ((s[j] >> 6) << 4)),
+        )
+    }
+}
+
+#[inline(always)]
+fn unpack(kind: Kind, b: &[u8], u: &mut Unpacked) {
+    match kind {
+        Kind::Q4K | Kind::Q5K => {
+            u.d = f16(&b[0..2]);
+            u.dmin = f16(&b[2..4]);
+            let scales = &b[4..16];
+            for j in 0..8 {
+                let (s, m) = scale_min_k4(scales, j);
+                u.sc[j] = s;
+                u.mn[j] = m;
+            }
+            let (qh, qs): (&[u8], &[u8]) = if kind == Kind::Q5K { (&b[16..48], &b[48..176]) } else { (&[], &b[16..144]) };
+            for c in 0..4 {
+                let q = &qs[c * 32..c * 32 + 32];
+                let (lo, hi) = u.q[c * 64..c * 64 + 64].split_at_mut(32);
+                for l in 0..32 {
+                    lo[l] = (q[l] & 0x0F) as i8;
+                    hi[l] = (q[l] >> 4) as i8;
+                }
+                if kind == Kind::Q5K {
+                    let (u1, u2) = (1u8 << (2 * c), 2u8 << (2 * c));
+                    for l in 0..32 {
+                        lo[l] += if qh[l] & u1 != 0 { 16 } else { 0 };
+                        hi[l] += if qh[l] & u2 != 0 { 16 } else { 0 };
+                    }
+                }
+            }
+        }
+        Kind::Q6K => {
+            let (ql, rest) = b.split_at(128);
+            let (qh, rest) = rest.split_at(64);
+            let (sc, dd) = rest.split_at(16);
+            u.d = f16(dd);
+            for (j, s) in sc.iter().enumerate() {
+                u.sc[j] = i32::from(*s as i8);
+            }
+            for h in 0..2 {
+                let (ql, qh) = (&ql[h * 64..h * 64 + 64], &qh[h * 32..h * 32 + 32]);
+                let y = &mut u.q[h * 128..h * 128 + 128];
+                for l in 0..32 {
+                    y[l] = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) as i8 - 32;
+                    y[l + 32] = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i8 - 32;
+                    y[l + 64] = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i8 - 32;
+                    y[l + 96] = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i8 - 32;
+                }
+            }
+        }
+        Kind::Q80 => unreachable!("Q8_0 is dotted per 32-block"),
+    }
+}
+
+#[inline(always)]
+fn idot<const N: usize>(a: &[i8], b: &[i8]) -> i32 {
+    let (a, b) = (&a[..N], &b[..N]);
+    let mut s = 0i32;
+    for j in 0..N {
+        s += i32::from(a[j]) * i32::from(b[j]);
+    }
+    s
+}
+
+/// One unpacked k-quant block against one activation block.
+#[inline(always)]
+fn kblock_dot(kind: Kind, u: &Unpacked, aq: &[i8], ad: f32, bs: &[i32]) -> f32 {
+    match kind {
+        Kind::Q6K => {
+            let mut isum = 0i32;
+            for g in 0..16 {
+                isum += u.sc[g] * idot::<16>(&u.q[g * 16..], &aq[g * 16..]);
+            }
+            u.d * ad * isum as f32
+        }
+        _ => {
+            let (mut isum, mut msum) = (0i32, 0i32);
+            for j in 0..8 {
+                isum += u.sc[j] * idot::<32>(&u.q[j * 32..], &aq[j * 32..]);
+                msum += u.mn[j] * (bs[2 * j] + bs[2 * j + 1]);
+            }
+            u.d * ad * isum as f32 - u.dmin * ad * msum as f32
+        }
+    }
+}
+
+/// Output rows `[o0, o0 + n)` for every activation row; `y` is
+/// `[m, out]`, written through `put(row, col, value)`.
+#[inline(always)]
+fn rows_generic(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+    let rb = w.row_bytes();
+    let bb = w.kind.block_bytes();
+    let inp = w.inp;
+    let mut acc = vec![0f32; a.m];
+    let mut u = Unpacked { q: [0; QK], sc: [0; 16], mn: [0; 8], d: 0.0, dmin: 0.0 };
+    for o in o0..o0 + n {
+        let row = &w.bytes[o * rb..(o + 1) * rb];
+        acc.iter_mut().for_each(|v| *v = 0.0);
+        for b in 0..a.nb {
+            let blk = &row[b * bb..(b + 1) * bb];
+            if w.kind == Kind::Q80 {
+                let wd = f16(&blk[0..2]);
+                let wq: &[i8] = bytemuck_i8(&blk[2..34]);
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let aq = &a.qs[r * inp + b * 32..];
+                    *s += idot::<32>(wq, aq) as f32 * (wd * a.d[r * a.nb + b]);
+                }
+            } else {
+                unpack(w.kind, blk, &mut u);
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let aq = &a.qs[r * inp + b * QK..];
+                    let bs = if a.bsums.is_empty() { &[][..] } else { &a.bsums[(r * a.nb + b) * 16..] };
+                    *s += kblock_dot(w.kind, &u, aq, a.d[r * a.nb + b], bs);
+                }
+            }
+        }
+        for (r, s) in acc.iter().enumerate() {
+            put(r, o, *s);
+        }
+    }
+}
+
+/// [`rows_generic`] in AVX2, ggml's scheme: each weight block is unpacked
+/// once (nibbles and high bits in SIMD) to unsigned values with its scale
+/// vectors, then dotted against every activation row (`vpmaddubsw` on the
+/// unsigned weights against the i8 activations, `vpmaddwd` by the
+/// sub-block scales), so an extra row costs only its dots. The integer
+/// sums are exact (no lane can saturate: weights ≤ 63 or |128|,
+/// activations |·| ≤ 127) and the float accumulation is [`kblock_dot`]'s,
+/// in the same order: bit-identical to the scalar kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines, clippy::cast_ptr_alignment)]
+unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+    use std::arch::x86_64::*;
+    #[inline(always)]
+    fn hsum(v: __m256i) -> i32 {
+        // SAFETY: inlined into the AVX2 caller only.
+        unsafe {
+            let s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
+            let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
+            _mm_cvtsi128_si32(s)
+        }
+    }
+    /// The lane sums of four vectors, in order (one reduction tree).
+    #[inline(always)]
+    fn hsum4(a: __m256i, b: __m256i, c: __m256i, d: __m256i) -> [i32; 4] {
+        // SAFETY: inlined into the AVX2 caller only.
+        unsafe {
+            let t = _mm256_hadd_epi32(_mm256_hadd_epi32(a, b), _mm256_hadd_epi32(c, d));
+            let s = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+            std::mem::transmute::<__m128i, [i32; 4]>(s)
+        }
+    }
+    // SAFETY (whole body): AVX2 is enabled; every pointer below is derived
+    // from a slice and offset by less than its length minus 32 bytes
+    // (block and row geometry is checked by `KQuantWeight::new` and
+    // `Acts::quantize`).
+    unsafe {
+        let rb = w.row_bytes();
+        let bb = w.kind.block_bytes();
+        let (inp, nb, m) = (w.inp, a.nb, a.m);
+        let qs = a.qs.as_ptr();
+        let mut acc = vec![0f32; m];
+        #[repr(align(32))]
+        struct Q([u8; QK]);
+        let mut q = Q([0; QK]);
+        let qp = q.0.as_mut_ptr();
+        let mut scv = [_mm256_setzero_si256(); 8];
+        // Q4K/Q5K: mins in `hadd` pair order; Q6K: the 16 scales as i32.
+        let (mut mnv, mut sc_lo, mut sc_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
+        let ones = _mm256_set1_epi16(1);
+        let m4 = _mm256_set1_epi8(0x0F);
+        let m3 = _mm256_set1_epi8(3);
+        let sixteen = _mm256_set1_epi8(16);
+        for o in o0..o0 + n {
+            let row = w.bytes.as_ptr().add(o * rb);
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for b in 0..nb {
+                let blk = row.add(b * bb);
+                if w.kind == Kind::Q80 {
+                    // Four blocks per reduction; the float adds stay one
+                    // block at a time, in order.
+                    if b % 4 != 0 {
+                        continue;
+                    }
+                    let nq = (nb - b).min(4);
+                    let mut wd = [0f32; 4];
+                    let mut wq = [_mm256_setzero_si256(); 4];
+                    let mut ax = [_mm256_setzero_si256(); 4];
+                    for k in 0..nq {
+                        let bk = blk.add(k * bb);
+                        wd[k] = f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
+                        wq[k] = _mm256_loadu_si256(bk.add(2).cast());
+                        ax[k] = _mm256_abs_epi8(wq[k]);
+                    }
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        let mut p = [_mm256_setzero_si256(); 4];
+                        for k in 0..nq {
+                            let aq = _mm256_loadu_si256(qs.add(r * inp + (b + k) * 32).cast());
+                            p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(ax[k], _mm256_sign_epi8(aq, wq[k])), ones);
+                        }
+                        let dots = hsum4(p[0], p[1], p[2], p[3]);
+                        for k in 0..nq {
+                            *s += dots[k] as f32 * (wd[k] * *a.d.get_unchecked(r * nb + b + k));
+                        }
+                    }
+                    continue;
+                }
+                let bsl = std::slice::from_raw_parts(blk, bb);
+                let (d, dmin);
+                match w.kind {
+                    Kind::Q4K | Kind::Q5K => {
+                        d = f16(&bsl[0..2]);
+                        dmin = f16(&bsl[2..4]);
+                        for j in 0..8 {
+                            (sc[j], mn[j]) = scale_min_k4(&bsl[4..16], j);
+                            scv[j] = _mm256_set1_epi16(sc[j] as i16);
+                        }
+                        // `hadd(bs[0..8], bs[8..16])` lane order.
+                        mnv = _mm256_setr_epi32(mn[0], mn[1], mn[4], mn[5], mn[2], mn[3], mn[6], mn[7]);
+                        let q5 = w.kind == Kind::Q5K;
+                        let (qh, qsw) = if q5 { (_mm256_loadu_si256(blk.add(16).cast()), blk.add(48)) } else { (_mm256_setzero_si256(), blk.add(16)) };
+                        for c in 0..4 {
+                            let v = _mm256_loadu_si256(qsw.add(c * 32).cast());
+                            let mut lo = _mm256_and_si256(v, m4);
+                            let mut hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
+                            if q5 {
+                                let (u1, u2) = (_mm256_set1_epi8((1u8 << (2 * c)) as i8), _mm256_set1_epi8((2u8 << (2 * c)) as i8));
+                                lo = _mm256_add_epi8(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u1), u1), sixteen));
+                                hi = _mm256_add_epi8(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u2), u2), sixteen));
+                            }
+                            _mm256_store_si256(qp.add(c * 64).cast(), lo);
+                            _mm256_store_si256(qp.add(c * 64 + 32).cast(), hi);
+                        }
+                    }
+                    Kind::Q6K => {
+                        d = f16(&bsl[208..210]);
+                        dmin = 0.0;
+                        for (j, s) in sc.iter_mut().enumerate() {
+                            *s = i32::from(bsl[192 + j] as i8);
+                        }
+                        for (j, s) in scv.iter_mut().enumerate() {
+                            let (lo, hi) = (sc[2 * j] as i16, sc[2 * j + 1] as i16);
+                            *s = _mm256_setr_epi16(lo, lo, lo, lo, lo, lo, lo, lo, hi, hi, hi, hi, hi, hi, hi, hi);
+                        }
+                        sc_lo = _mm256_loadu_si256(sc.as_ptr().cast());
+                        sc_hi = _mm256_loadu_si256(sc.as_ptr().add(8).cast());
+                        for h in 0..2 {
+                            let ql0 = _mm256_loadu_si256(blk.add(h * 64).cast());
+                            let ql1 = _mm256_loadu_si256(blk.add(h * 64 + 32).cast());
+                            let qh = _mm256_loadu_si256(blk.add(128 + h * 32).cast());
+                            let hb = |s: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(s, m3));
+                            let y = qp.add(h * 128);
+                            _mm256_store_si256(y.cast(), _mm256_or_si256(_mm256_and_si256(ql0, m4), hb(qh)));
+                            _mm256_store_si256(y.add(32).cast(), _mm256_or_si256(_mm256_and_si256(ql1, m4), hb(_mm256_srli_epi16::<2>(qh))));
+                            _mm256_store_si256(y.add(64).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4), hb(_mm256_srli_epi16::<4>(qh))));
+                            _mm256_store_si256(y.add(96).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4), hb(_mm256_srli_epi16::<6>(qh))));
+                        }
+                    }
+                    Kind::Q80 => unreachable!(),
+                }
+                let qw: [__m256i; 8] = std::array::from_fn(|j| _mm256_load_si256(qp.add(j * 32).cast()));
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let rbk = r * nb + b;
+                    let ap = qs.add(r * inp + b * QK);
+                    let bs = a.bsums.as_ptr().add(rbk * 16);
+                    let (b0, b1) = (_mm256_loadu_si256(bs.cast()), _mm256_loadu_si256(bs.add(8).cast()));
+                    let mut v = _mm256_setzero_si256();
+                    for j in 0..8 {
+                        let qa = _mm256_loadu_si256(ap.add(j * 32).cast());
+                        v = _mm256_add_epi32(v, _mm256_madd_epi16(_mm256_maddubs_epi16(qw[j], qa), scv[j]));
+                    }
+                    let ad = *a.d.get_unchecked(rbk);
+                    if w.kind == Kind::Q6K {
+                        // Σ sc·(q+32)·a − 32·Σ sc·Σa: the signed dot, exactly.
+                        let off = _mm256_add_epi32(_mm256_mullo_epi32(sc_lo, b0), _mm256_mullo_epi32(sc_hi, b1));
+                        let isum = hsum(_mm256_sub_epi32(v, _mm256_slli_epi32::<5>(off)));
+                        *s += d * ad * isum as f32;
+                    } else {
+                        let z = _mm256_setzero_si256();
+                        let [isum, msum, _, _] = hsum4(v, _mm256_mullo_epi32(mnv, _mm256_hadd_epi32(b0, b1)), z, z);
+                        *s += d * ad * isum as f32 - dmin * ad * msum as f32;
+                    }
+                }
+            }
+            for (r, s) in acc.iter().enumerate() {
+                put(r, o, *s);
+            }
+        }
+    }
+}
+
+/// `sdot` (`FEAT_DotProd`): four i32 lanes += four 4-way i8 dots.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot(acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::int8x16_t, b: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int32x4_t {
+    let mut acc = acc;
+    // SAFETY: inlined only into callers compiled with `dotprod`, which are
+    // dispatched to after runtime detection.
+    unsafe {
+        core::arch::asm!(
+            "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+            inout(vreg) acc,
+            in(vreg) a,
+            in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    acc
+}
+
+/// [`rows_generic`] in NEON: each weight block is unpacked once (signed
+/// values, in registers) and dotted against every activation row with
+/// `sdot` (`DOT`) or `smull` + `sadalp`. Sub-block dots are scaled in i32
+/// lanes and reduced once per block; every integer sum is exact (|w| ≤ 128,
+/// |a| ≤ 127, ≤ 256 terms), and the float accumulation is
+/// [`kblock_dot`]'s, in the same order: bit-identical to the scalar kernel.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_lines)]
+unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+    use std::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn dot16(acc: int32x4_t, w: int8x16_t, x: int8x16_t, dot: bool) -> int32x4_t {
+        // SAFETY: NEON (and `dotprod` when `dot`) is enabled in the caller.
+        unsafe {
+            if dot {
+                sdot(acc, w, x)
+            } else {
+                let p = vpadalq_s16(acc, vmull_s8(vget_low_s8(w), vget_low_s8(x)));
+                vpadalq_s16(p, vmull_high_s8(w, x))
+            }
+        }
+    }
+    // SAFETY (whole body): NEON is baseline on aarch64; every pointer is
+    // derived from a slice and offset within it (geometry checked by
+    // `KQuantWeight::new` and `Acts::quantize`).
+    unsafe {
+        let rb = w.row_bytes();
+        let bb = w.kind.block_bytes();
+        let (inp, nb, m) = (w.inp, a.nb, a.m);
+        let qs = a.qs.as_ptr();
+        let mut acc = vec![0f32; m];
+        let mut q = [vdupq_n_s8(0); 16];
+        let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
+        let m4 = vdupq_n_u8(0x0F);
+        let m3 = vdupq_n_u8(3);
+        let sixteen = vdupq_n_u8(16);
+        let k32 = vdupq_n_s8(32);
+        let z = vdupq_n_s32(0);
+        for o in o0..o0 + n {
+            let row = w.bytes.as_ptr().add(o * rb);
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for b in 0..nb {
+                let blk = row.add(b * bb);
+                let bsl = std::slice::from_raw_parts(blk, bb);
+                if w.kind == Kind::Q80 {
+                    let wd = f16(&bsl[0..2]);
+                    let (w0, w1) = (vld1q_s8(blk.add(2).cast()), vld1q_s8(blk.add(18).cast()));
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        let ap = qs.add(r * inp + b * 32);
+                        let v = dot16(dot16(z, w0, vld1q_s8(ap), DOT), w1, vld1q_s8(ap.add(16)), DOT);
+                        *s += vaddvq_s32(v) as f32 * (wd * *a.d.get_unchecked(r * nb + b));
+                    }
+                    continue;
+                }
+                let (d, dmin);
+                match w.kind {
+                    Kind::Q4K | Kind::Q5K => {
+                        d = f16(&bsl[0..2]);
+                        dmin = f16(&bsl[2..4]);
+                        for j in 0..8 {
+                            (sc[j], mn[j]) = scale_min_k4(&bsl[4..16], j);
+                        }
+                        let q5 = w.kind == Kind::Q5K;
+                        let (qh, qsw) = if q5 { ([vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32))], blk.add(48)) } else { ([vdupq_n_u8(0); 2], blk.add(16)) };
+                        for c in 0..4 {
+                            for h in 0..2 {
+                                let v = vld1q_u8(qsw.add(c * 32 + h * 16));
+                                let mut lo = vandq_u8(v, m4);
+                                let mut hi = vshrq_n_u8::<4>(v);
+                                if q5 {
+                                    let (u1, u2) = (vdupq_n_u8(1u8 << (2 * c)), vdupq_n_u8(2u8 << (2 * c)));
+                                    lo = vaddq_u8(lo, vandq_u8(vtstq_u8(qh[h], u1), sixteen));
+                                    hi = vaddq_u8(hi, vandq_u8(vtstq_u8(qh[h], u2), sixteen));
+                                }
+                                q[c * 4 + h] = vreinterpretq_s8_u8(lo);
+                                q[c * 4 + 2 + h] = vreinterpretq_s8_u8(hi);
+                            }
+                        }
+                    }
+                    Kind::Q6K => {
+                        d = f16(&bsl[208..210]);
+                        dmin = 0.0;
+                        for (j, s) in sc.iter_mut().enumerate() {
+                            *s = i32::from(bsl[192 + j] as i8);
+                        }
+                        for hh in 0..2 {
+                            for l in 0..2 {
+                                let ql0 = vld1q_u8(blk.add(hh * 64 + l * 16));
+                                let ql1 = vld1q_u8(blk.add(hh * 64 + 32 + l * 16));
+                                let qh = vld1q_u8(blk.add(128 + hh * 32 + l * 16));
+                                let f = |lo: uint8x16_t, h: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8::<4>(vandq_u8(h, m3)))), k32);
+                                let y = hh * 8 + l;
+                                q[y] = f(vandq_u8(ql0, m4), qh);
+                                q[y + 2] = f(vandq_u8(ql1, m4), vshrq_n_u8::<2>(qh));
+                                q[y + 4] = f(vshrq_n_u8::<4>(ql0), vshrq_n_u8::<4>(qh));
+                                q[y + 6] = f(vshrq_n_u8::<4>(ql1), vshrq_n_u8::<6>(qh));
+                            }
+                        }
+                    }
+                    Kind::Q80 => unreachable!(),
+                }
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let rbk = r * nb + b;
+                    let ap = qs.add(r * inp + b * QK);
+                    let ad = *a.d.get_unchecked(rbk);
+                    let mut v = z;
+                    if w.kind == Kind::Q6K {
+                        for g in 0..16 {
+                            v = vmlaq_n_s32(v, dot16(z, q[g], vld1q_s8(ap.add(g * 16)), DOT), sc[g]);
+                        }
+                        *s += d * ad * vaddvq_s32(v) as f32;
+                    } else {
+                        for j in 0..8 {
+                            let p = dot16(dot16(z, q[2 * j], vld1q_s8(ap.add(j * 32)), DOT), q[2 * j + 1], vld1q_s8(ap.add(j * 32 + 16)), DOT);
+                            v = vmlaq_n_s32(v, p, sc[j]);
+                        }
+                        let bs = a.bsums.as_ptr().add(rbk * 16);
+                        let mut msum = 0i32;
+                        for j in 0..8 {
+                            msum += mn[j] * (*bs.add(2 * j) + *bs.add(2 * j + 1));
+                        }
+                        *s += d * ad * vaddvq_s32(v) as f32 - dmin * ad * msum as f32;
+                    }
+                }
+            }
+            for (r, s) in acc.iter().enumerate() {
+                put(r, o, *s);
+            }
+        }
+    }
+}
+
+/// Benchmarks only: run the native kernel as the scalar reference
+/// (`true`) or the widest SIMD variant this CPU has (`false`, the default).
+pub fn force_scalar(on: bool) {
+    simd::SCALAR.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn bytemuck_i8(b: &[u8]) -> &[i8] {
+    // SAFETY: u8 and i8 have the same size and alignment.
+    unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<i8>(), b.len()) }
+}
+
+mod simd {
+    use super::{Acts, KQuantWeight, rows_generic};
+    use rayon::prelude::*;
+
+    /// Output rows per task.
+    const CHUNK: usize = 16;
+
+    fn run(w: &KQuantWeight, a: &Acts, y: &mut [f32], f: fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32))) {
+        let (m, out) = (a.m, w.out);
+        let yp = y.as_mut_ptr() as usize;
+        (0..out.div_ceil(CHUNK)).into_par_iter().for_each(|c| {
+            let o0 = c * CHUNK;
+            let n = CHUNK.min(out - o0);
+            f(w, a, o0, n, &mut |r, o, v| {
+                debug_assert!(r < m);
+                // SAFETY: tasks own disjoint output columns; `y` outlives
+                // the parallel loop.
+                unsafe { *(yp as *mut f32).add(r * out + o) = v };
+            });
+        });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        // SAFETY: this variant runs only where AVX2 + FMA were detected.
+        unsafe { super::rows_avx2(w, a, o0, n, p) };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,fma")]
+    unsafe fn vnni(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        // SAFETY: AVX-512 BW implies AVX2; FMA is in this variant's set.
+        unsafe { super::rows_avx2(w, a, o0, n, p) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon,dotprod")]
+    unsafe fn dotprod(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        // SAFETY: `dotprod` was detected before dispatching here.
+        unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon,dotprod,i8mm")]
+    unsafe fn i8mm(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        // SAFETY: as `dotprod` (i8mm CPUs have it); `smmla` is not used yet.
+        unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
+    }
+
+    fn plain(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            super::rows_neon::<false>(w, a, o0, n, p);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        rows_generic(w, a, o0, n, p);
+    }
+
+    /// The widest variant this CPU runs, chosen once.
+    fn pick() -> fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)) {
+        static PICK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let p = *PICK.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avx512vnni")
+                    && std::arch::is_x86_feature_detected!("avx512bw")
+                    && std::arch::is_x86_feature_detected!("avx512vl")
+                {
+                    return 2;
+                }
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    return 1;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("i8mm") {
+                    return 4;
+                }
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    return 3;
+                }
+            }
+            0
+        });
+        match p {
+            // SAFETY (each arm): the features were detected above.
+            #[cfg(target_arch = "x86_64")]
+            1 => |w, a, o, n, f| unsafe { avx2(w, a, o, n, f) },
+            #[cfg(target_arch = "x86_64")]
+            2 => |w, a, o, n, f| unsafe { vnni(w, a, o, n, f) },
+            #[cfg(target_arch = "aarch64")]
+            3 => |w, a, o, n, f| unsafe { dotprod(w, a, o, n, f) },
+            #[cfg(target_arch = "aarch64")]
+            4 => |w, a, o, n, f| unsafe { i8mm(w, a, o, n, f) },
+            _ => plain,
+        }
+    }
+
+    /// Benchmarks only ([`super::force_scalar`]): the scalar reference.
+    pub(super) static SCALAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
+        if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
+            run(w, a, y, |w, a, o, n, f| rows_generic(w, a, o, n, f));
+            return;
+        }
+        run(w, a, y, pick());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sites: a Param's weight held natively, with its precision setting.
+// ---------------------------------------------------------------------------
+
+/// Precision a native site runs at ([`precision_knob`]).
+pub const NATIVE: u8 = 0;
+/// Dequantized f32 (exact to the file).
+pub const F32: u8 = 1;
+/// Block-32 Q8 re-pack (lossy: judged).
+pub const Q8: u8 = 2;
+
+/// One linear held natively.
+pub struct Site {
+    w: KQuantWeight,
+    mode: AtomicU8,
+    /// The materialized tensor of the current non-native mode.
+    alt: Mutex<Option<(u8, Tensor<2>)>>,
+    /// Per row-count bucket (`m` rounded up to a power of two): 0 not yet
+    /// raced, 1 the integer kernel, 2 dequantize-then-matmul (transient
+    /// f32; both exact to the file's blocks, the second without the Q8
+    /// activation rounding). Raced once per bucket on first use.
+    route: [AtomicU8; 12],
+    device: Device,
+    group: String,
+}
+
+fn registry() -> &'static RwLock<HashMap<ParamId, Arc<Site>>> {
+    static R: OnceLock<RwLock<HashMap<ParamId, Arc<Site>>>> = OnceLock::new();
+    R.get_or_init(RwLock::default)
+}
+
+/// The native site of `id`, if any.
+#[must_use]
+pub fn site(id: &ParamId) -> Option<Arc<Site>> {
+    registry().read().ok()?.get(id).cloned()
+}
+
+/// Does this device run native sites (host only)?
+#[must_use]
+pub fn supported(device: &Device) -> bool {
+    crate::backend::is_flex(device)
+}
+
+/// Register `w` under `id` in `group` (the weights id its precision knob
+/// is tuned under) and return the param's placeholder value: a zero-stride
+/// `[in, out]` tensor (the shape, no bytes).
+#[must_use]
+pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> Tensor<2> {
+    let dtype = crate::backend::float_dtype(device);
+    let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
+    let s = Site { w, mode: AtomicU8::new(NATIVE), alt: Mutex::new(None), route: Default::default(), device: device.clone(), group: group.to_string() };
+    if let Ok(mut r) = registry().write() {
+        r.insert(id, Arc::new(s));
+    }
+    ph
+}
+
+/// A `Param` for `w` on `device`, registered in `group` ([`register`]).
+#[must_use]
+pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> {
+    let id = ParamId::new();
+    let ph = register(id, w, device, group);
+    Param::initialized(id, ph)
+}
+
+impl Site {
+    /// `x [rows, in]` → `[rows, out]` at the site's precision.
+    #[must_use]
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let mode = self.mode.load(Ordering::Relaxed);
+        if mode != NATIVE {
+            let alt = self.alt.lock().ok().and_then(|a| a.as_ref().filter(|(m, _)| *m == mode).map(|(_, t)| t.clone()));
+            if let Some(t) = alt {
+                return super::linear::project(x, t);
+            }
+        }
+        let [m, _] = x.dims();
+        if m == 1 {
+            return self.integer(x);
+        }
+        let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
+        match self.route[b].load(Ordering::Relaxed) {
+            1 => self.integer(x),
+            2 => self.dequantized(x),
+            _ => {
+                // Race once (the second run of each, warm).
+                let t = |f: &dyn Fn() -> Tensor<2>| {
+                    let _ = f().into_data();
+                    let s = std::time::Instant::now();
+                    let y = f().into_data();
+                    (s.elapsed(), y)
+                };
+                let (ti, yi) = t(&|| self.integer(x.clone()));
+                let (td, _) = t(&|| self.dequantized(x.clone()));
+                self.route[b].store(if td < ti { 2 } else { 1 }, Ordering::Relaxed);
+                Tensor::from_data(yi, (&x.device(), crate::backend::float_dtype(&x.device())))
+            }
+        }
+    }
+
+    /// The storage tier this site runs at, for labels and byte budgets:
+    /// native Q4_K/Q5_K as Q4, Q6_K/Q8_0 as Q8; the f32 and Q8 settings as
+    /// themselves.
+    #[must_use]
+    pub fn precision(&self) -> crate::pack::Precision {
+        use crate::pack::Precision as P;
+        match self.mode.load(Ordering::Relaxed) {
+            F32 => P::F32,
+            Q8 => P::Q8,
+            _ => match self.w.kind {
+                Kind::Q4K | Kind::Q5K => P::Q4,
+                Kind::Q6K | Kind::Q80 => P::Q8,
+            },
+        }
+    }
+
+    /// [`Self::forward`] restricted to index `ranges` of the weight (the
+    /// grouped expert op's contract, [`super::packed_gemv::project_ranges`]):
+    /// output columns (`rows` false) or input rows (`rows` true; `x` holds
+    /// one column per selected row). Through the site's own kernels at its
+    /// precision, never re-quantized: columns are the whole projection's
+    /// columns; a row subset is the whole projection over an input that is
+    /// zero off the selected rows (the same sum). It streams the whole
+    /// weight, so it is never faster than keep-all; auto's timed choice
+    /// sees that and keeps the layer whole.
+    #[must_use]
+    pub fn forward_ranges(&self, x: Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+        let full = if rows { self.w.inp } else { self.w.out };
+        if ranges.len() == 1 && ranges[0] == (0..full) {
+            return self.forward(x);
+        }
+        let device = x.device();
+        let dtype = crate::backend::float_dtype(&device);
+        if rows {
+            let [m, width] = x.dims();
+            let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+            let mut full_x = vec![0f32; m * self.w.inp];
+            for r in 0..m {
+                let mut at = 0;
+                for rg in ranges {
+                    full_x[r * self.w.inp + rg.start..r * self.w.inp + rg.end].copy_from_slice(&xs[r * width + at..r * width + at + rg.len()]);
+                    at += rg.len();
+                }
+            }
+            return self.forward(Tensor::from_data(TensorData::new(full_x, [m, self.w.inp]), (&device, dtype)));
+        }
+        let y = self.forward(x);
+        let parts: Vec<Tensor<2>> = ranges.iter().map(|r| y.clone().narrow(1, r.start, r.len())).collect();
+        if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, 1) }
+    }
+
+    fn integer(&self, x: Tensor<2>) -> Tensor<2> {
+        let [m, _] = x.dims();
+        let device = x.device();
+        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+        let y = self.w.matmul(&xs, m);
+        Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
+    }
+
+    fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
+        let [m, _] = x.dims();
+        let device = x.device();
+        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+        let y = self.w.matmul_dequant(&xs, m);
+        Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
+    }
+
+    /// The weight as a float `[in, out]` tensor (for readers that need the
+    /// values: clustering, partial views).
+    #[must_use]
+    pub fn float(&self) -> Tensor<2> {
+        let v = self.w.dequantize_in_out();
+        Tensor::from_data(TensorData::new(v, [self.w.inp, self.w.out]), (&self.device, crate::backend::float_dtype(&self.device)))
+    }
+
+    fn extra_bytes(&self, mode: u8) -> u64 {
+        let n = (self.w.inp * self.w.out) as u64;
+        match mode {
+            F32 => 4 * n,
+            Q8 => n + n / 8,
+            _ => 0,
+        }
+    }
+
+    fn set_mode(&self, mode: u8) {
+        if mode != NATIVE {
+            let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if alt.as_ref().is_none_or(|(m, _)| *m != mode) {
+                *alt = None; // drop the other materialization first
+                let f = self.float();
+                let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
+                    crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
+                } else {
+                    f
+                };
+                *alt = Some((mode, t));
+            }
+        } else if let Ok(mut alt) = self.alt.lock() {
+            *alt = None;
+        }
+        self.mode.store(mode, Ordering::Relaxed);
+    }
+}
+
+/// The storage tier of weight `p`: its native site's
+/// ([`Site::precision`]), else from its dtype (Q8S → Q8, any other packed
+/// → Q4, float → F32).
+#[must_use]
+pub fn precision_of(p: &Param<Tensor<2>>) -> crate::pack::Precision {
+    use burn::tensor::{DType, quantization::QuantValue};
+    if let Some(s) = site(&p.id) {
+        return s.precision();
+    }
+    match p.val().dtype() {
+        DType::QFloat(s) if s.value == QuantValue::Q8S => crate::pack::Precision::Q8,
+        DType::QFloat(_) => crate::pack::Precision::Q4,
+        _ => crate::pack::Precision::F32,
+    }
+}
+
+/// The value tensor of `p` — its site's dequantized weight when native,
+/// else the param's own tensor.
+#[must_use]
+pub fn value(p: &Param<Tensor<2>>) -> Tensor<2> {
+    site(&p.id).map_or_else(|| p.val(), |s| s.float())
+}
+
+/// The auto knob over every native site of `group`: setting 0 native
+/// (default), 1 f32 (lossless to the file), 2 block-32 Q8 (lossy, judged).
+/// A setting whose extra bytes do not fit in half of `MemAvailable` is
+/// unavailable ([`precision_fits`]).
+#[must_use]
+pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
+    let sites: Vec<Arc<Site>> = registry().read().ok()?.values().filter(|s| s.group == group).cloned().collect();
+    if sites.is_empty() {
+        return None;
+    }
+    // Only the settings that fit are offered, so a race never times a
+    // setting that silently stayed native.
+    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
+    Some((
+        crate::auto::Knob { name: "weights-precision".into(), settings: modes.len() },
+        Box::new(move |s| {
+            let mode = modes.get(s).copied().unwrap_or(NATIVE);
+            sites.iter().for_each(|site| site.set_mode(mode));
+        }),
+    ))
+}
+
+/// The [`precision_knob`] setting that runs `group` at `mode` ([`F32`],
+/// [`Q8`]); `None`: it does not fit in memory here.
+#[must_use]
+pub fn precision_setting(group: &str, mode: u8) -> Option<usize> {
+    let sites: Vec<Arc<Site>> = registry().read().ok()?.values().filter(|s| s.group == group).cloned().collect();
+    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
+    modes.iter().position(|&m| m == mode)
+}
+
+fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
+    let need: u64 = sites.iter().map(|s| s.extra_bytes(mode)).sum();
+    crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
+}
+
+/// The precision `group`'s native sites run at now (`None`: no sites) —
+/// what a [`precision_knob`] setting actually got: one whose extra bytes
+/// do not fit leaves the sites native.
+#[must_use]
+pub fn group_precision(group: &str) -> Option<crate::pack::Precision> {
+    registry().read().ok()?.values().find(|s| s.group == group).map(|s| s.precision())
+}
+
+/// Bytes held natively under `group`.
+#[must_use]
+pub fn group_bytes(group: &str) -> u64 {
+    registry().read().map_or(0, |r| r.values().filter(|s| s.group == group).map(|s| s.w.bytes() as u64).sum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lcg(seed: &mut u64) -> u8 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as u8
+    }
+
+    /// Random but valid blocks of `kind` (finite f16 scales).
+    fn blocks(kind: Kind, out: usize, inp: usize) -> Vec<u8> {
+        let mut s = 7u64;
+        let n = out * inp / kind.block();
+        let mut b = Vec::with_capacity(n * kind.block_bytes());
+        let half = |v: f32| half::f16::from_f32(v).to_bits().to_le_bytes();
+        for _ in 0..n {
+            let mut blk: Vec<u8> = (0..kind.block_bytes()).map(|_| lcg(&mut s)).collect();
+            match kind {
+                Kind::Q4K | Kind::Q5K => {
+                    blk[0..2].copy_from_slice(&half(0.01));
+                    blk[2..4].copy_from_slice(&half(0.003));
+                }
+                Kind::Q6K => blk[208..210].copy_from_slice(&half(0.004)),
+                Kind::Q80 => blk[0..2].copy_from_slice(&half(0.02)),
+            }
+            b.extend(blk);
+        }
+        b
+    }
+
+    /// Against the file's own dequantization times f32 activations: the
+    /// only difference is the Q8 activation rounding (llama.cpp's).
+    #[test]
+    fn every_kind_matches_its_dequantized_weight() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (out, inp, m) = (40, 512, 3);
+            let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
+            let mut s = 3u64;
+            let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+            let y = w.matmul(&x, m);
+            let wf = w.dequantize_in_out();
+            for r in 0..m {
+                for o in 0..out {
+                    let want: f32 = (0..inp).map(|i| x[r * inp + i] * wf[i * out + o]).sum();
+                    let norm: f32 = (0..inp).map(|i| (x[r * inp + i] * wf[i * out + o]).abs()).sum();
+                    let got = y[r * out + o];
+                    assert!((got - want).abs() <= 0.02 * norm + 1e-4, "{kind:?} r{r} o{o}: {got} vs {want}");
+                }
+            }
+            // One row alone equals the same row inside a batch (GEMV ≡ GEMM).
+            let y1 = w.matmul(&x[inp..2 * inp], 1);
+            assert_eq!(&y1[..], &y[out..2 * out], "{kind:?}");
+        }
+    }
+
+    /// The dispatched kernel (SIMD where the CPU has it) equals the scalar
+    /// reference bit for bit, at every row count.
+    #[test]
+    fn simd_kernel_is_bit_identical_to_scalar() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (out, inp) = (37, 768);
+            let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
+            for m in 1..=8 {
+                let mut s = 11u64 + m as u64;
+                let mut x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+                x[..inp.min(256)].iter_mut().for_each(|v| *v = 0.0); // an all-zero block
+                let acts = Acts::quantize(kind, &x, m, inp);
+                let mut want = vec![0f32; m * out];
+                rows_generic(&w, &acts, 0, out, &mut |r, o, v| want[r * out + o] = v);
+                assert_eq!(w.matmul(&x, m), want, "{kind:?} m={m}");
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // The non-dotprod NEON fallback too, whatever was picked.
+                    let mut got = vec![0f32; m * out];
+                    // SAFETY: NEON is baseline on aarch64.
+                    unsafe { super::rows_neon::<false>(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v) };
+                    assert_eq!(got, want, "{kind:?} m={m} (smull)");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_routes_agree() {
+        let device = crate::backend::cpu_device();
+        for kind in [Kind::Q4K, Kind::Q6K] {
+            let (out, inp, m) = (48, 512, 5);
+            let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
+            let p = param(w, &device, "test-routes");
+            let s = site(&p.id).expect("site");
+            let mut r = 5u64;
+            let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+            let x = Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device);
+            let xv = x.clone().into_data().try_to_vec::<f32>().expect("f32");
+            let wf = s.w.dequantize_in_out();
+            let want: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| xv[(k / out) * inp + i] * wf[i * out + k % out]).sum()).collect();
+            let norm: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| (xv[(k / out) * inp + i] * wf[i * out + k % out]).abs()).sum()).collect();
+            let int = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+            let deq = s.dequantized(x).into_data().try_to_vec::<f32>().expect("f32");
+            for k in 0..m * out {
+                // f32 activations: the file's weights exactly, f32 rounding only.
+                assert!((deq[k] - want[k]).abs() <= 1e-5 * norm[k], "{kind:?} {k}: {} vs {}", deq[k], want[k]);
+                // Q8 activations (llama.cpp): bounded by their rounding.
+                assert!((int[k] - want[k]).abs() <= 0.02 * norm[k], "{kind:?} {k}: {} vs {}", int[k], want[k]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_site_switches_precision_and_back() {
+        let device = crate::backend::cpu_device();
+        let (out, inp) = (64, 256);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "test-group-switch");
+        assert_eq!(p.val().dims(), [inp, out]);
+        let x = Tensor::<2>::ones([2, inp], &device);
+        let lin = crate::nn::linear_from(p.val(), None);
+        let lin = burn::nn::Linear { weight: p.clone(), bias: lin.bias };
+        let native = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let (_, set) = precision_knob("test-group-switch").expect("knob");
+        set(1);
+        let f = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        set(0);
+        let back = crate::nn::linear2(&lin, x).into_data().try_to_vec::<f32>().expect("f32");
+        for (a, b) in native.iter().zip(&back) {
+            assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} vs {b}");
+        }
+        for (a, b) in native.iter().zip(&f) {
+            assert!((a - b).abs() <= 0.05 * b.abs().max(1.0), "{a} vs {b}");
+        }
+    }
+
+    /// The grouped range op on a native site: columns are the whole
+    /// projection's columns; a row subset equals the projection of an input
+    /// zeroed off those rows; the param's placeholder is never read.
+    #[test]
+    fn range_op_on_a_native_site() {
+        let device = crate::backend::cpu_device();
+        let (out, inp, m) = (96, 512, 3);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "test-ranges");
+        let s = site(&p.id).expect("site");
+        let mut r = 9u64;
+        let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        let whole = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let cols = [0..32, 64..96];
+        let y = crate::nn::project_ranges_param(x, &p, &cols, false).into_data().try_to_vec::<f32>().expect("f32");
+        for row in 0..m {
+            let want: Vec<f32> = cols.iter().flat_map(|c| whole[row * out + c.start..row * out + c.end].to_vec()).collect();
+            assert_eq!(&y[row * 64..(row + 1) * 64], &want[..]);
+        }
+        let rows = [0..256, 384..512];
+        let sub: Vec<f32> = (0..m).flat_map(|row| rows.iter().flat_map(|rg| xs[row * inp + rg.start..row * inp + rg.end].to_vec()).collect::<Vec<_>>()).collect();
+        let mut zeroed = vec![0f32; m * inp];
+        for row in 0..m {
+            for rg in &rows {
+                zeroed[row * inp + rg.start..row * inp + rg.end].copy_from_slice(&xs[row * inp + rg.start..row * inp + rg.end]);
+            }
+        }
+        let xr = Tensor::<2>::from_data(TensorData::new(sub, [m, 384]), &device);
+        let got = crate::nn::project_ranges_param(xr, &p, &rows, true).into_data().try_to_vec::<f32>().expect("f32");
+        let want = s.forward(Tensor::<2>::from_data(TensorData::new(zeroed, [m, inp]), &device)).into_data().try_to_vec::<f32>().expect("f32");
+        assert_eq!(got, want);
+        assert!(got.iter().any(|v| *v != 0.0), "not the placeholder");
+    }
+}

@@ -98,8 +98,7 @@ impl Precision {
         }
     }
 
-    /// Parse `q2,q4,q8,f16,f32` lists (the `MUMMU_PACK_PRECISIONS`
-    /// convention).
+    /// Parse `q2,q4,q8,f16,f32` lists (tool arguments).
     ///
     /// # Errors
     ///
@@ -1027,8 +1026,8 @@ pub struct Pack {
     /// Blob bytes read through this pack, for load-progress reporting.
     bytes_read: AtomicU64,
     /// Optional `NVMe` cache in front of the blobs (see [`crate::diskcache`]).
-    /// `None` unless `MUMMU_DISK_CACHE_DIR` asked for one — this writes tens
-    /// of GB, so it is never started implicitly.
+    /// Managed by Mummu ([`crate::diskcache::managed`]): on only where it
+    /// can help, sized from free space.
     disk_cache: Option<crate::diskcache::DiskCache>,
 }
 
@@ -1048,7 +1047,7 @@ impl Pack {
             manifest,
             blobs: Mutex::new(BTreeMap::new()),
             bytes_read: AtomicU64::new(0),
-            disk_cache: crate::diskcache::from_env(),
+            disk_cache: None,
         }
     }
 
@@ -1085,7 +1084,9 @@ impl Pack {
                 manifest.precisions.insert(0, Precision::Q2);
             }
         }
-        Ok(Self::new(dir.to_path_buf(), manifest))
+        let mut pack = Self::new(dir.to_path_buf(), manifest);
+        pack.disk_cache = crate::diskcache::managed(dir);
+        Ok(pack)
     }
 
     /// Total blob bytes read through this pack so far. Counted at
