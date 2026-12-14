@@ -1010,7 +1010,7 @@ mod tests {
             let cop = q.co_padded();
             let n = q.out_len(t);
             let mut want = vec![0.0f32; n * cop];
-            q.chunk_dot4(dot4_portable, &xq, &xs, 0, n, &mut want);
+            q.chunk_dot4(dot4_portable, &xq, &xs, 0, n, &mut want, &[(0, q.cip)], &|_| true);
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                 let w = q.w_scale[i % cop] * w;
                 assert!((g - w).abs() <= 1e-4 * (1.0 + w.abs()), "co{co} k{k} at {i}: {g} vs {w}");

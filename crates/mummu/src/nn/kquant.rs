@@ -565,6 +565,158 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
     }
 }
 
+/// `sdot` (`FEAT_DotProd`): four i32 lanes += four 4-way i8 dots.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn sdot(acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::int8x16_t, b: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int32x4_t {
+    let mut acc = acc;
+    // SAFETY: inlined only into callers compiled with `dotprod`, which are
+    // dispatched to after runtime detection.
+    unsafe {
+        core::arch::asm!(
+            "sdot {0:v}.4s, {1:v}.16b, {2:v}.16b",
+            inout(vreg) acc,
+            in(vreg) a,
+            in(vreg) b,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    acc
+}
+
+/// [`rows_generic`] in NEON: each weight block is unpacked once (signed
+/// values, in registers) and dotted against every activation row with
+/// `sdot` (`DOT`) or `smull` + `sadalp`. Sub-block dots are scaled in i32
+/// lanes and reduced once per block; every integer sum is exact (|w| ≤ 128,
+/// |a| ≤ 127, ≤ 256 terms), and the float accumulation is
+/// [`kblock_dot`]'s, in the same order: bit-identical to the scalar kernel.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_lines)]
+unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+    use std::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn dot16(acc: int32x4_t, w: int8x16_t, x: int8x16_t, dot: bool) -> int32x4_t {
+        // SAFETY: NEON (and `dotprod` when `dot`) is enabled in the caller.
+        unsafe {
+            if dot {
+                sdot(acc, w, x)
+            } else {
+                let p = vpadalq_s16(acc, vmull_s8(vget_low_s8(w), vget_low_s8(x)));
+                vpadalq_s16(p, vmull_high_s8(w, x))
+            }
+        }
+    }
+    // SAFETY (whole body): NEON is baseline on aarch64; every pointer is
+    // derived from a slice and offset within it (geometry checked by
+    // `KQuantWeight::new` and `Acts::quantize`).
+    unsafe {
+        let rb = w.row_bytes();
+        let bb = w.kind.block_bytes();
+        let (inp, nb, m) = (w.inp, a.nb, a.m);
+        let qs = a.qs.as_ptr();
+        let mut acc = vec![0f32; m];
+        let mut q = [vdupq_n_s8(0); 16];
+        let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
+        let m4 = vdupq_n_u8(0x0F);
+        let m3 = vdupq_n_u8(3);
+        let sixteen = vdupq_n_u8(16);
+        let k32 = vdupq_n_s8(32);
+        let z = vdupq_n_s32(0);
+        for o in o0..o0 + n {
+            let row = w.bytes.as_ptr().add(o * rb);
+            acc.iter_mut().for_each(|v| *v = 0.0);
+            for b in 0..nb {
+                let blk = row.add(b * bb);
+                let bsl = std::slice::from_raw_parts(blk, bb);
+                if w.kind == Kind::Q80 {
+                    let wd = f16(&bsl[0..2]);
+                    let (w0, w1) = (vld1q_s8(blk.add(2).cast()), vld1q_s8(blk.add(18).cast()));
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        let ap = qs.add(r * inp + b * 32);
+                        let v = dot16(dot16(z, w0, vld1q_s8(ap), DOT), w1, vld1q_s8(ap.add(16)), DOT);
+                        *s += vaddvq_s32(v) as f32 * (wd * *a.d.get_unchecked(r * nb + b));
+                    }
+                    continue;
+                }
+                let (d, dmin);
+                match w.kind {
+                    Kind::Q4K | Kind::Q5K => {
+                        d = f16(&bsl[0..2]);
+                        dmin = f16(&bsl[2..4]);
+                        for j in 0..8 {
+                            (sc[j], mn[j]) = scale_min_k4(&bsl[4..16], j);
+                        }
+                        let q5 = w.kind == Kind::Q5K;
+                        let (qh, qsw) = if q5 { ([vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32))], blk.add(48)) } else { ([vdupq_n_u8(0); 2], blk.add(16)) };
+                        for c in 0..4 {
+                            for h in 0..2 {
+                                let v = vld1q_u8(qsw.add(c * 32 + h * 16));
+                                let mut lo = vandq_u8(v, m4);
+                                let mut hi = vshrq_n_u8::<4>(v);
+                                if q5 {
+                                    let (u1, u2) = (vdupq_n_u8(1u8 << (2 * c)), vdupq_n_u8(2u8 << (2 * c)));
+                                    lo = vaddq_u8(lo, vandq_u8(vtstq_u8(qh[h], u1), sixteen));
+                                    hi = vaddq_u8(hi, vandq_u8(vtstq_u8(qh[h], u2), sixteen));
+                                }
+                                q[c * 4 + h] = vreinterpretq_s8_u8(lo);
+                                q[c * 4 + 2 + h] = vreinterpretq_s8_u8(hi);
+                            }
+                        }
+                    }
+                    Kind::Q6K => {
+                        d = f16(&bsl[208..210]);
+                        dmin = 0.0;
+                        for (j, s) in sc.iter_mut().enumerate() {
+                            *s = i32::from(bsl[192 + j] as i8);
+                        }
+                        for hh in 0..2 {
+                            for l in 0..2 {
+                                let ql0 = vld1q_u8(blk.add(hh * 64 + l * 16));
+                                let ql1 = vld1q_u8(blk.add(hh * 64 + 32 + l * 16));
+                                let qh = vld1q_u8(blk.add(128 + hh * 32 + l * 16));
+                                let f = |lo: uint8x16_t, h: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8::<4>(vandq_u8(h, m3)))), k32);
+                                let y = hh * 8 + l;
+                                q[y] = f(vandq_u8(ql0, m4), qh);
+                                q[y + 2] = f(vandq_u8(ql1, m4), vshrq_n_u8::<2>(qh));
+                                q[y + 4] = f(vshrq_n_u8::<4>(ql0), vshrq_n_u8::<4>(qh));
+                                q[y + 6] = f(vshrq_n_u8::<4>(ql1), vshrq_n_u8::<6>(qh));
+                            }
+                        }
+                    }
+                    Kind::Q80 => unreachable!(),
+                }
+                for (r, s) in acc.iter_mut().enumerate() {
+                    let rbk = r * nb + b;
+                    let ap = qs.add(r * inp + b * QK);
+                    let ad = *a.d.get_unchecked(rbk);
+                    let mut v = z;
+                    if w.kind == Kind::Q6K {
+                        for g in 0..16 {
+                            v = vmlaq_n_s32(v, dot16(z, q[g], vld1q_s8(ap.add(g * 16)), DOT), sc[g]);
+                        }
+                        *s += d * ad * vaddvq_s32(v) as f32;
+                    } else {
+                        for j in 0..8 {
+                            let p = dot16(dot16(z, q[2 * j], vld1q_s8(ap.add(j * 32)), DOT), q[2 * j + 1], vld1q_s8(ap.add(j * 32 + 16)), DOT);
+                            v = vmlaq_n_s32(v, p, sc[j]);
+                        }
+                        let bs = a.bsums.as_ptr().add(rbk * 16);
+                        let mut msum = 0i32;
+                        for j in 0..8 {
+                            msum += mn[j] * (*bs.add(2 * j) + *bs.add(2 * j + 1));
+                        }
+                        *s += d * ad * vaddvq_s32(v) as f32 - dmin * ad * msum as f32;
+                    }
+                }
+            }
+            for (r, s) in acc.iter().enumerate() {
+                put(r, o, *s);
+            }
+        }
+    }
+}
+
 fn bytemuck_i8(b: &[u8]) -> &[i8] {
     // SAFETY: u8 and i8 have the same size and alignment.
     unsafe { std::slice::from_raw_parts(b.as_ptr().cast::<i8>(), b.len()) }
@@ -609,16 +761,24 @@ mod simd {
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn dotprod(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
-        rows_generic(w, a, o0, n, p);
+        // SAFETY: `dotprod` was detected before dispatching here.
+        unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn i8mm(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
-        rows_generic(w, a, o0, n, p);
+        // SAFETY: as `dotprod` (i8mm CPUs have it); `smmla` is not used yet.
+        unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
     }
 
     fn plain(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64.
+        unsafe {
+            super::rows_neon::<false>(w, a, o0, n, p);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
         rows_generic(w, a, o0, n, p);
     }
 
@@ -626,6 +786,10 @@ mod simd {
     fn pick() -> fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)) {
         static PICK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let p = *PICK.get_or_init(|| {
+            // Benchmarks: `MUMMU_KQUANT_SCALAR=1` pins the scalar reference.
+            if std::env::var_os("MUMMU_KQUANT_SCALAR").is_some_and(|v| v == "1") {
+                return 9;
+            }
             #[cfg(target_arch = "x86_64")]
             {
                 if std::arch::is_x86_feature_detected!("avx512vnni")
@@ -659,6 +823,7 @@ mod simd {
             3 => |w, a, o, n, f| unsafe { dotprod(w, a, o, n, f) },
             #[cfg(target_arch = "aarch64")]
             4 => |w, a, o, n, f| unsafe { i8mm(w, a, o, n, f) },
+            9 => |w, a, o, n, f| rows_generic(w, a, o, n, f),
             _ => plain,
         }
     }
@@ -1015,6 +1180,14 @@ mod tests {
                 let mut want = vec![0f32; m * out];
                 rows_generic(&w, &acts, 0, out, &mut |r, o, v| want[r * out + o] = v);
                 assert_eq!(w.matmul(&x, m), want, "{kind:?} m={m}");
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // The non-dotprod NEON fallback too, whatever was picked.
+                    let mut got = vec![0f32; m * out];
+                    // SAFETY: NEON is baseline on aarch64.
+                    unsafe { super::rows_neon::<false>(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v) };
+                    assert_eq!(got, want, "{kind:?} m={m} (smull)");
+                }
             }
         }
     }
