@@ -915,6 +915,7 @@ struct KnobLevels {
     teal: AtomicUsize,
     lstm_keep: AtomicUsize,
     lstm_rank: AtomicUsize,
+    dur_stream: AtomicUsize,
 }
 
 impl KnobLevels {
@@ -1398,6 +1399,14 @@ const BRANCH_LEVELS: [&str; 4] = [
     "no kernel-11 branch, fine-tuned (mummu-models kokoro-v1) + cleanup chain",
 ];
 
+/// The streaming duration student (`examples/duration-distill.rs`): a
+/// [`crate::nn::lookdelta::LookDelta`] for `predictor.lstm`, kept in
+/// Mummu's model cache. `kokoro.duration.stream` is offered only when it is
+/// there; auto judges and races it like every other level.
+fn duration_student_path() -> std::path::PathBuf {
+    crate::persist::models_dir().join("kokoro-v1").join("duration-stream.safetensors")
+}
+
 /// Index of `kokoro.vocoder.branch_drop` in [`Kokoro::level_knobs`].
 const BRANCH_KNOB: usize = 1;
 
@@ -1486,6 +1495,19 @@ impl Kokoro {
                     r => format!("W_ih rank = {:.0} % of input width", r * 100.0),
                 }),
                 on_set: Some(Box::new(move |_| lstm_set(k))),
+                floor: 0,
+            },
+            LevelKnob {
+                name: "kokoro.duration.stream",
+                level: &k.dur_stream,
+                count: if duration_student_path().is_file() { 2 } else { 1 },
+                desc: Box::new(|l| if l == 0 { "duration LSTM".into() } else { "streaming duration student (causal DeltaNet, bounded lookahead)".into() }),
+                on_set: Some(Box::new(move |l| {
+                    let t = (l > 0).then(|| crate::nn::bidelta::read_tensors(&duration_student_path()).ok()).flatten();
+                    if crate::nn::lookdelta::install(&self.predictor.lstm, "predictor.lstm", t.as_ref(), &self.device).is_err() {
+                        let _ = crate::nn::lookdelta::install(&self.predictor.lstm, "predictor.lstm", None, &self.device);
+                    }
+                })),
                 floor: 0,
             },
         ]

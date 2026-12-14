@@ -187,14 +187,29 @@ fn train(a: &[String]) {
         activation::sigmoid(l).sum_dim(1).reshape([b, t])
     };
     let mut rng = Rng(0x7EA_C4E5);
-    let draw = |rng: &mut Rng| -> Vec<usize> { (0..bs).map(|_| rng.below(train_n)).collect() };
+    // Up to `bs` sentences, fewer when long: padded rows ≤ 24 · `bs`
+    // (each backward window holds a whole DeltaNet state).
+    let draw = |rng: &mut Rng| -> Vec<usize> {
+        let mut v: Vec<usize> = Vec::new();
+        let mut longest = 0;
+        while v.len() < bs {
+            let i = rng.below(train_n);
+            let l = longest.max(data.index[i].1);
+            if !v.is_empty() && l * (v.len() + 1) > 24 * bs {
+                break;
+            }
+            longest = l;
+            v.push(i);
+        }
+        v
+    };
     let t_all = Instant::now();
     // Held-out report (inference device): frame MAE, log-L1, share of
     // rounded durations equal to the teacher's, total-length error.
     let eval = |s: &LookStudent, stage: &str, step: usize| {
         let inf = s.valid();
         let (mut mae, mut ll1, mut agree, mut cnt, mut len_err) = (0.0f64, 0.0f64, 0usize, 0usize, 0.0f64);
-        for ch in test.chunks(64) {
+        for ch in test.chunks(8) {
             let b = batch(&data, ch);
             let y = inf.run_batch(up(b.x.clone(), [ch.len(), b.t, width], &dev), &b.lens);
             let got = host(dur_of(y, &wi, &hbi));
