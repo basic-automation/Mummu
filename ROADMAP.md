@@ -4868,7 +4868,7 @@ never skip checks. Measurements on the 7950X3D were mostly taken under load (avg
 ### Where the work is (all pushed to origin)
 | Branch | Contents | State |
 |---|---|---|
-| `claude/kokoro-tts` (PR #112) | Kokoro port, one shared architecture, placement in the pool, native k-quant + AVX2 + NEON kernels, spec decoding, qwen35moe, this checklist | open PR, all gates passed at `dd28a0f` |
+| `claude/kokoro-tts` (PR #112) | Kokoro port, one shared architecture, placement in the pool, native k-quant + AVX2 + NEON kernels, spec decoding, qwen35moe, this checklist | merged to main (`08c5b9e`), 645 lib tests pass |
 | `claude/perf-kernels` | AVX-512 k-quant kernel `f33cf48` | lib suite passes; other gates not run |
 | `claude/perf-threads` | flaky-test race fix `54729df` + WIP thread-pool work `71f7508` | WIP untested |
 | `claude/perf-gpu` | WIP: CUDA build fix, gpu-bench, ROCm feature `7101f7f` | WIP untested |
