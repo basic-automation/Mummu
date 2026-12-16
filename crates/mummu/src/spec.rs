@@ -383,8 +383,14 @@ impl Window {
                 for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
                     *slot = (c > 0.0).then_some(c);
                 }
-                // A cached verdict: decided at the first step, no re-learning.
-                w.samples = MIN_SAMPLES;
+                // The cache is a prior for `cost()`/`gain()`, not a verdict.
+                // Measurements outlive the conditions that took them (a
+                // loaded tuning sweep poisons `rows_cost`; timings from a
+                // different context disagree with real decode), so forcing
+                // `samples` to MIN_SAMPLES here used to skip the test phase
+                // and hold auto off forever on stale numbers. Leaving it
+                // below MIN_SAMPLES lets this session's first steps re-measure;
+                // the hysteresis in `observe_verify` corrects any bad prior.
             }
         }
         w
@@ -696,6 +702,37 @@ mod tests {
         }
         assert!(w.score().is_some_and(|s| s > 2.0), "score {:?}", w.score());
         assert!(w.next(100) >= 4, "wide window at a step-shaped cost: {}", w.next(100));
+    }
+
+    #[test]
+    fn a_cached_measurement_seeds_the_prior_but_is_not_a_verdict() {
+        // Poisoned-cache regression: numbers persisted by an earlier run under
+        // different conditions (a loaded tuning sweep, another timing context)
+        // used to decide the window outright — `samples` was forced to
+        // MIN_SAMPLES, which skipped the test phase and held auto off forever
+        // when the stale costs said "no gain". They now only seed cost()/
+        // gain(); this session's first steps re-measure and the verdict is
+        // this session's own.
+        let key = format!("spectest-prior-{}", std::process::id());
+        // A tuning run's numbers: wide rows look expensive, so every cached
+        // gain is below MIN_GAIN — the exact shape that pinned auto off.
+        crate::persist::write(&key, "6.1 0.9 0.043 0.065 0.125 0.202 -1 -1 -1 -1 -1 -1");
+        let mut w = Window::new(Mode::Auto, Some(key.clone()));
+        assert_eq!(w.c1, Some(0.043), "the cached costs still seed cost()");
+        assert!((w.alpha() - 0.87).abs() < 0.01, "and the cached acceptance: {}", w.alpha());
+        assert!(w.samples < MIN_SAMPLES, "but they are not a verdict");
+        // The test phase runs from step one: the first probe drafts one token.
+        assert_eq!(w.next(100), 1);
+        // Fresh measurements that pay replace the stale prior: with cheap rows
+        // and full acceptance the window turns on inside this session.
+        for _ in 0..40 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        let t = w.next(100);
+        assert!(w.is_on(), "re-measured wins turn auto on despite the stale prior");
+        assert!(t > 0, "and it drafts: {t}");
+        let _ = std::fs::remove_file(crate::persist::dir().join(&key));
     }
 }
 

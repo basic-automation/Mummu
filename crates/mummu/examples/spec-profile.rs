@@ -183,7 +183,9 @@ fn load_avg() -> String {
 fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, tok: &tokenizers::Tokenizer) {
     use mummu::decode::SamplerOptions;
     use mummu::spec::Mode;
-    let n = 64;
+    // MUMMU_SPEC_N overrides the generation length (long-generation
+    // acceptance runs; default keeps the historical 64-token bench).
+    let n = std::env::var("MUMMU_SPEC_N").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
     let reps = 2;
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
     let run = |mode: Mode, accept: usize, opts: &SamplerOptions, arm: Option<usize>, lazy: Option<bool>| {
