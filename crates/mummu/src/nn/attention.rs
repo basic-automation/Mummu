@@ -654,8 +654,8 @@ impl GqaAttention {
 
 /// The fused kernel's view of this call, when it can take it: `Some(causal)`.
 ///
-/// Every mask this crate builds is [`causal_mask`] (`[1, 1, t, past + t]`);
-/// no mask means every key is visible. Anything else (a mask of another
+/// Every multi-row mask this crate builds is [`causal_mask`]
+/// (`[1, 1, t, past + t]`); no mask means every key is visible. Anything else (a mask of another
 /// shape) stays on the materialised path.
 fn fused_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>) -> Option<bool> {
     let [_, _, t, hd] = query.dims();
@@ -665,7 +665,9 @@ fn fused_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>)
     }
     match mask {
         None => Some(false),
-        Some(m) if m.dims() == [1, 1, t, kv] => Some(true),
+        // A one-row mask is never `causal_mask` (callers pass none at
+        // t = 1): it is a padded static cache's position mask.
+        Some(m) if t > 1 && m.dims() == [1, 1, t, kv] => Some(true),
         Some(_) => None,
     }
 }
