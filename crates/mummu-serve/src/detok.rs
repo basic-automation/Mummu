@@ -64,7 +64,10 @@ impl Detok {
             let full = decode(ids)?;
             let delta = full.get(self.emitted_len..)?.to_string();
             self.emitted_len = full.len();
-            self.prefix = 0;
+            // Re-anchor at the settled end so later steps go back to a
+            // short window instead of full decodes for the rest of the
+            // answer; the head walk-back covers the strip hazard there.
+            self.prefix = ids.len();
             self.read = ids.len();
             return (!delta.is_empty()).then_some(delta);
         };
@@ -123,8 +126,50 @@ mod tests {
     fn gguf_tokenizer(rel: &str) -> Option<Tokenizer> {
         let home = std::env::var("HOME").ok()?;
         let p = std::path::Path::new(&home).join(".cache/mummu/models").join(rel);
-        let f = mummu::gguf::GgufFile::open(&p).ok()?;
+        let Ok(f) = mummu::gguf::GgufFile::open(&p) else {
+            eprintln!("SKIP: fixture missing: {}", p.display());
+            return None;
+        };
         mummu::tokenizer::tokenizer_from_gguf(&f).ok()
+    }
+
+    /// Old vs new per-answer detok cost (run with --ignored --nocapture).
+    #[test]
+    #[ignore]
+    fn detok_bench() {
+        for rel in [
+            "qwen2.5-1.5b-instruct-q4km/qwen2.5-1.5b-instruct-q4_k_m.gguf",
+            "lfm2.5-1.2b-q4km/LFM2.5-1.2B-Instruct-Q4_K_M.gguf",
+        ] {
+            let tok = gguf_tokenizer(rel).expect("fixture");
+            let text = TEXTS.concat().repeat(40);
+            let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+            for n in [256usize, 1024, 4096] {
+                let ids = &ids[..n.min(ids.len())];
+                let dec = decoder(&tok, &[]);
+                let mut best_old = f64::MAX;
+                let mut best_new = f64::MAX;
+                for _ in 0..3 {
+                    let t = std::time::Instant::now();
+                    for k in 1..=ids.len() {
+                        std::hint::black_box(dec(&ids[..k]));
+                    }
+                    best_old = best_old.min(t.elapsed().as_secs_f64());
+                    let t = std::time::Instant::now();
+                    let mut d = Detok::default();
+                    for k in 1..=ids.len() {
+                        std::hint::black_box(d.step(&ids[..k], &dec));
+                    }
+                    best_new = best_new.min(t.elapsed().as_secs_f64());
+                }
+                eprintln!(
+                    "{rel} n={}: old {:.2} us/tok, new {:.2} us/tok",
+                    ids.len(),
+                    best_old * 1e6 / ids.len() as f64,
+                    best_new * 1e6 / ids.len() as f64
+                );
+            }
+        }
     }
 
     fn run(tok: &Tokenizer) {
@@ -165,8 +210,9 @@ mod tests {
         let Ok(home) = std::env::var("HOME") else { return };
         let p = std::path::Path::new(&home)
             .join(".cache/mummu/models/olmoe-1b-7b-0125-instruct/tokenizer.json");
-        if let Ok(tok) = Tokenizer::from_file(p) {
-            run(&tok);
+        match Tokenizer::from_file(&p) {
+            Ok(tok) => run(&tok),
+            Err(_) => eprintln!("SKIP: fixture missing: {}", p.display()),
         }
     }
 

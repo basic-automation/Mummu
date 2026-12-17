@@ -4557,8 +4557,9 @@ async fn generate_on(
 }
 
 /// Stream what a new token adds: a sliding-window incremental decode
-/// (`crate::detok`), byte-exact with re-decoding the whole answer but O(1)
-/// tokens per step. A trailing U+FFFD means we're mid-way through a
+/// (`crate::detok`), byte-exact with re-decoding the whole answer, decoding a short window
+/// per step (O(k) where k is the run of trailing ids that decode to nothing,
+/// e.g. special/filtered ids, which the head walk-back scans over). A trailing U+FFFD means we're mid-way through a
 /// multi-byte char — the delta is held until the next token completes it.
 /// Through the think filter when the request did not ask to see the
 /// thinking.
