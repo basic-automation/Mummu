@@ -499,9 +499,14 @@ impl Window {
                     // Test phase (Cascade): an unmeasured window probes
                     // on consecutive steps until it has MIN_SAMPLES, so a
                     // win shows within the first tokens of a request.
-                    if !self.tested && self.samples < MIN_SAMPLES && self.probes < MIN_SAMPLES {
+                    // Gate on `samples`, not `probes`: early probes may
+                    // produce empty drafts (PromptLookup needs context
+                    // depth), so the test phase must not burn through
+                    // without any real verify measurements.
+                    if !self.tested && self.samples < MIN_SAMPLES {
                         self.probes += 1;
-                        return PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
+                        let w = PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
+                        return w;
                     }
                     // Then a cheap probe every `probe_every` steps.
                     self.since_probe += 1;
@@ -666,6 +671,89 @@ mod tests {
     }
 
     #[test]
+    fn test_phase_waits_for_measurements_not_just_probe_attempts() {
+        // Regression: the test phase was gated on probes < MIN_SAMPLES.
+        // When PromptLookup produced empty drafts (context too short for
+        // suffix matches), probes incremented but samples never did.
+        // After 4 empty probe attempts the test phase closed with zero
+        // measurements, permanently preventing Mode::Auto from turning on.
+        let mut w = Window::new(Mode::Auto, None);
+
+        // Burn 8 probes without any observe_verify calls.
+        for _ in 0..8 {
+            let _t = w.next(100);
+        }
+        // Without the fix, probes >= MIN_SAMPLES would close the test
+        // phase here. With the fix, the test phase keeps running because
+        // samples < MIN_SAMPLES.
+        assert!(
+            !w.tested,
+            "test phase still open after 8 empty probes: samples={}",
+            w.samples
+        );
+        assert_eq!(w.samples, 0, "no measurements yet");
+
+        // Now feed MIN_SAMPLES real measurements.
+        for _ in 0..MIN_SAMPLES {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        assert!(
+            w.samples >= MIN_SAMPLES,
+            "accumulated samples: {}",
+            w.samples
+        );
+        // The next next() call sees samples >= MIN_SAMPLES and ends the
+        // test phase (tested = true). With no c1 measured on the plain
+        // path (c1 from observe_plain is set), gain is computed.
+        // c1 ~ 0.010, alpha ~ 0.5, gain(t) = (c1*rows / secs) - 1
+        // gain(1) = (0.010*3/0.012) - 1 = 1.5
+        // With gain >= MIN_GAIN, the window turns on.
+        let next_w = w.next(100);
+        assert!(
+            next_w > 0,
+            "auto turns on after real measurements: next={}",
+            next_w
+        );
+        assert!(w.on, "window is on");
+    }
+
+    #[test]
+    fn test_phase_with_mixed_empty_and_real_probes() {
+        // Mixed scenario: some probes produce empty drafts (no verify),
+        // some produce real verify calls. The test phase should only end
+        // after MIN_SAMPLES verify calls have accumulated.
+        let mut w = Window::new(Mode::Auto, None);
+
+        // Interleave empty and real probes.
+        for _ in 0..3 {
+            let _t = w.next(100); // empty probe, no observe_verify
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        // After 3 real measurements, still in test phase (need MIN_SAMPLES).
+        assert!(
+            !w.tested && w.samples < MIN_SAMPLES,
+            "still in test phase: samples={}",
+            w.samples
+        );
+        // Add 1 more empty probe, then 1 more real one.
+        let _t = w.next(100);
+        w.observe_plain(1, 0.010);
+        w.observe_verify(3, 2, 2, 0.012);
+
+        // Now samples = 4 = MIN_SAMPLES. Next next() ends test phase.
+        assert!(w.samples >= MIN_SAMPLES);
+        let next_w = w.next(100);
+        assert!(
+            next_w > 0 || w.tested,
+            "auto evaluated after mixed probes: next={} tested={}",
+            next_w,
+            w.tested
+        );
+    }
+
+    #[test]
     fn probes_back_off_while_they_lose() {
         let mut w = Window::new(Mode::Auto, None);
         for _ in 0..8 {
@@ -708,14 +796,30 @@ mod tests {
     #[test]
     fn the_window_turns_off_when_drafts_are_rejected_and_on_when_they_pay() {
         let mut w = Window::new(Mode::Auto, None);
+        // Test phase: probe windows until MIN_SAMPLES measurements arrive.
         let test: Vec<usize> = (0..MIN_SAMPLES).map(|_| w.next(100)).collect();
         assert!(
             test.iter().all(|&t| (1..=4).contains(&t)),
             "unmeasured: a test phase of probes {test:?}"
         );
-        assert_eq!(w.next(100), 0, "then off (probes only)");
-        // A pass of 5 rows costs about as much as one (weight-read bound),
-        // and drafts are always accepted: speculate wide.
+        // Without any observe_verify calls, samples=0, so the test phase
+        // keeps running (the 5th call is still a probe). This is correct:
+        // probes that produce empty drafts (early PromptLookup) must not
+        // burn through the test phase without measurements.
+        let extra: Vec<usize> = (0..4).map(|_| w.next(100)).collect();
+        assert!(
+            extra.iter().all(|&t| (1..=4).contains(&t)),
+            "still in test phase until samples accumulate: {extra:?}"
+        );
+        // After MIN_SAMPLES verify calls, the test phase ends (tested
+        // is set lazily on the next next() call when samples >= MIN_SAMPLES).
+        for _ in 0..4 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        assert!(w.samples >= MIN_SAMPLES);
+        // The next next() call transitions from test phase to periodic probes.
+        // With cheap rows and full acceptance, gain >= MIN_GAIN -> auto turns on.
         for _ in 0..50 {
             w.observe_plain(1, 0.010);
             w.observe_verify(5, 4, 4, 0.011);
