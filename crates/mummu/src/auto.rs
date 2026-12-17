@@ -876,6 +876,7 @@ fn tune_graph_knobs(
     let precision = || {
         crate::nn::kquant::precision_knob(id)
             .into_iter()
+            .chain(crate::nn::kquant::exec_knob(id))
             .chain(crate::nn::precision::precision_knob(&float_group))
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
     };

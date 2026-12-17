@@ -1156,7 +1156,6 @@ fn bytemuck_i8(b: &[u8]) -> &[i8] {
 
 mod simd {
     use super::{Acts, KQuantWeight, rows_generic};
-    use rayon::prelude::*;
 
     /// Output rows per task.
     const CHUNK: usize = 16;
@@ -1169,7 +1168,8 @@ mod simd {
     ) {
         let (m, out) = (a.m, w.out);
         let yp = y.as_mut_ptr() as usize;
-        (0..out.div_ceil(CHUNK)).into_par_iter().for_each(|c| {
+        // Executor (rayon or the persistent spin pool) is auto's pick.
+        crate::onboard::exec_pool::for_each(out.div_ceil(CHUNK), &|c| {
             let o0 = c * CHUNK;
             let n = CHUNK.min(out - o0);
             f(w, a, o0, n, &mut |r, o, v| {
@@ -1615,6 +1615,26 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
             let mode = modes.get(s).copied().unwrap_or(NATIVE);
             sites.iter().for_each(|site| site.set_mode(mode));
         }),
+    ))
+}
+
+/// The decode executor knob for `group`'s native sites: rayon fork/join or
+/// the persistent spin pool ([`crate::onboard::exec_pool`]) at each
+/// candidate thread count. Exact either way (same kernels, same per-row
+/// sums), so auto picks on time alone.
+#[must_use]
+pub fn exec_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
+    let any = registry().read().ok()?.values().any(|s| s.group == group);
+    if !any {
+        return None;
+    }
+    let cand = crate::onboard::exec_pool::candidates();
+    Some((
+        crate::auto::Knob {
+            name: "cpu-exec".into(),
+            settings: cand.len(),
+        },
+        Box::new(move |s| crate::onboard::exec_pool::set_threads(cand.get(s).copied().unwrap_or(0))),
     ))
 }
 
