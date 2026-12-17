@@ -52,11 +52,20 @@ pub struct GpuCandidate {
 pub fn gpu_candidates() -> Vec<GpuCandidate> {
     let mut v = Vec::new();
     #[cfg(feature = "cuda")]
-    v.push(GpuCandidate { name: "cuda", device: cuda_device() });
+    v.push(GpuCandidate {
+        name: "cuda",
+        device: cuda_device(),
+    });
     #[cfg(feature = "rocm")]
-    v.push(GpuCandidate { name: "rocm", device: rocm_device() });
+    v.push(GpuCandidate {
+        name: "rocm",
+        device: rocm_device(),
+    });
     if inventory().has_gpu() {
-        v.push(GpuCandidate { name: "wgpu", device: wgpu_device() });
+        v.push(GpuCandidate {
+            name: "wgpu",
+            device: wgpu_device(),
+        });
     }
     v
 }
@@ -92,7 +101,11 @@ fn race_probe(device: &burn::tensor::Device) -> Option<f64> {
         // (import::load_policy), and projected through the same op.
         let ws: Vec<Tensor<2>> = (0..8)
             .map(|_| {
-                let w = Tensor::<2>::random([d, d], Distribution::Uniform(-0.02, 0.02), (&device, dtype));
+                let w = Tensor::<2>::random(
+                    [d, d],
+                    Distribution::Uniform(-0.02, 0.02),
+                    (&device, dtype),
+                );
                 crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, w)
             })
             .collect();
@@ -102,9 +115,18 @@ fn race_probe(device: &burn::tensor::Device) -> Option<f64> {
         let step = || {
             let mut x = x0.clone();
             for l in 0..layers {
-                let n = x.clone().powf_scalar(2.0).mean_dim(1).add_scalar(1e-6).sqrt();
+                let n = x
+                    .clone()
+                    .powf_scalar(2.0)
+                    .mean_dim(1)
+                    .add_scalar(1e-6)
+                    .sqrt();
                 let h = crate::nn::project_for_race(x.clone() / n, ws[l % 8].clone());
-                let a = burn::tensor::activation::softmax(h.clone().matmul(kv.clone().transpose()).mul_scalar(0.02), 1).matmul(kv.clone());
+                let a = burn::tensor::activation::softmax(
+                    h.clone().matmul(kv.clone().transpose()).mul_scalar(0.02),
+                    1,
+                )
+                .matmul(kv.clone());
                 x = x + burn::tensor::activation::silu(h.clone()) * h + a.mul_scalar(0.01);
             }
             let _ = x.into_data();
@@ -126,16 +148,29 @@ fn race_probe(device: &burn::tensor::Device) -> Option<f64> {
 fn gpu_race_cached() -> Option<burn::tensor::Device> {
     let cands = gpu_candidates();
     let names: Vec<&str> = cands.iter().map(|c| c.name).collect();
-    let adapter = inventory().gpus.first().map(|g| format!("{}-{:?}", g.name, g.backend)).unwrap_or_default();
+    let adapter = inventory()
+        .gpus
+        .first()
+        .map(|g| format!("{}-{:?}", g.name, g.backend))
+        .unwrap_or_default();
     let key = race_key(&names, &adapter);
     let name = crate::persist::read(&key)?;
-    cands.into_iter().find(|c| c.name == name.trim()).map(|c| c.device)
+    cands
+        .into_iter()
+        .find(|c| c.name == name.trim())
+        .map(|c| c.device)
 }
 
 fn race_key(names: &[&str], adapter: &str) -> String {
     format!("gpu-race-v3-{}-{}", names.join("+"), adapter)
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -145,23 +180,51 @@ pub fn gpu_race() -> &'static GpuRace {
     static RACE: OnceCell<GpuRace> = OnceCell::new();
     RACE.get_or_init(|| {
         let cands = gpu_candidates();
-        let fallback = || GpuRace { winner: wgpu_device(), name: "wgpu", times: Vec::new() };
+        let fallback = || GpuRace {
+            winner: wgpu_device(),
+            name: "wgpu",
+            times: Vec::new(),
+        };
         if cands.len() <= 1 {
-            return cands.into_iter().next().map_or_else(fallback, |c| GpuRace { winner: c.device, name: c.name, times: Vec::new() });
+            return cands.into_iter().next().map_or_else(fallback, |c| GpuRace {
+                winner: c.device,
+                name: c.name,
+                times: Vec::new(),
+            });
         }
         let names: Vec<&str> = cands.iter().map(|c| c.name).collect();
-        let adapter = inventory().gpus.first().map(|g| format!("{}-{:?}", g.name, g.backend)).unwrap_or_default();
+        let adapter = inventory()
+            .gpus
+            .first()
+            .map(|g| format!("{}-{:?}", g.name, g.backend))
+            .unwrap_or_default();
         let key = race_key(&names, &adapter);
         if let Some(name) = crate::persist::read(&key)
             && let Some(c) = cands.iter().find(|c| c.name == name.trim())
         {
-            return GpuRace { winner: c.device.clone(), name: c.name, times: Vec::new() };
+            return GpuRace {
+                winner: c.device.clone(),
+                name: c.name,
+                times: Vec::new(),
+            };
         }
-        let times: Vec<(&'static str, f64)> = cands.iter().filter_map(|c| race_probe(&c.device).map(|t| (c.name, t))).collect();
-        let Some(&(name, _)) = times.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return fallback() };
+        let times: Vec<(&'static str, f64)> = cands
+            .iter()
+            .filter_map(|c| race_probe(&c.device).map(|t| (c.name, t)))
+            .collect();
+        let Some(&(name, _)) = times.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else {
+            return fallback();
+        };
         crate::persist::write(&key, name);
-        let winner = cands.iter().find(|c| c.name == name).map_or_else(wgpu_device, |c| c.device.clone());
-        GpuRace { winner, name, times }
+        let winner = cands
+            .iter()
+            .find(|c| c.name == name)
+            .map_or_else(wgpu_device, |c| c.device.clone());
+        GpuRace {
+            winner,
+            name,
+            times,
+        }
     })
 }
 
@@ -381,15 +444,21 @@ pub fn cpus_ranked() -> Vec<usize> {
     let llc = |c: usize| -> u64 {
         (0..8)
             .rev()
-            .find_map(|i| rd(format!("/sys/devices/system/cpu/cpu{c}/cache/index{i}/size")))
+            .find_map(|i| {
+                rd(format!(
+                    "/sys/devices/system/cpu/cpu{c}/cache/index{i}/size"
+                ))
+            })
             .and_then(|s| s.trim().trim_end_matches('K').parse().ok())
             .unwrap_or(0)
     };
     let mut f: Vec<(u64, u64, usize)> = (0..1024)
         .map_while(|c| {
-            rd(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
-                .and_then(|s| s.trim().parse().ok())
-                .map(|hz: u64| (hz, llc(c), c))
+            rd(format!(
+                "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+            ))
+            .and_then(|s| s.trim().parse().ok())
+            .map(|hz: u64| (hz, llc(c), c))
         })
         .collect();
     f.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
@@ -1176,7 +1245,15 @@ mod tests {
     fn device_label_matches_policy() {
         let label = device_label();
         if use_gpu() {
-            assert_eq!(label, "GPU (wgpu)");
+            // The race winner decides the runtime spelling; mirror the same
+            // mapping device_label() applies so this holds on cuda, rocm,
+            // wgpu-only and GPU-less machines alike.
+            let expected = match gpu_race().name {
+                "cuda" => "GPU (cuda)",
+                "rocm" => "GPU (rocm)",
+                _ => "GPU (wgpu)",
+            };
+            assert_eq!(label, expected);
         } else {
             assert_eq!(label, "CPU (flex)");
         }
@@ -1294,13 +1371,18 @@ mod tests {
 #[must_use]
 pub fn slow_cores_pool() -> Option<std::sync::Arc<rayon::ThreadPool>> {
     let freq = |c: usize| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
+        std::fs::read_to_string(format!(
+            "/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"
+        ))
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
     };
     let ranked = cpus_ranked();
     let top = freq(*ranked.first()?)?;
-    let slow = ranked.iter().filter(|&&c| freq(c).is_some_and(|f| f < top)).count();
+    let slow = ranked
+        .iter()
+        .filter(|&&c| freq(c).is_some_and(|f| f < top))
+        .count();
     (slow > 0)
         .then(|| slow_pool(slow).ok().map(std::sync::Arc::new))
         .flatten()
