@@ -460,46 +460,44 @@ pub fn load_policy(f: &GgufFile) -> crate::quant::QuantPolicy {
 /// own blocks, registered under the param's id in group `group` (the
 /// weights id the precision knob is tuned under). `map` is the loader's
 /// GGUF→HF name map; module paths match HF names without the `model.`
-/// prefix, then through `rename` (the loader's own key remaps). A no-op off the host or inside [`with_float_load`].
+/// prefix, then through `rename` (the loader's own key remaps).
 ///
-/// # Errors
-///
-/// [`ImportError::Load`] naming every tensor the store loaded as zero
-/// blocks for this call to take over ([`Native::Nativized`]) that it did
-/// not take (a name or shape that does not line up): such a weight would
-/// otherwise run as zeros.
-pub fn nativize<M: Module>(
+/// Runs on the freshly built (lazy) model BEFORE the store load: a taken
+/// param is replaced by a zero-stride placeholder without ever being
+/// initialized, and the returned map (module path → GGUF tensor name) is
+/// what [`load_gguf`] leaves out of the dequant. A no-op off the host or
+/// inside [`with_float_load`].
+pub(crate) fn nativize<M: Module>(
     model: M,
     f: &GgufFile,
     map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>,
     rename: &dyn Fn(String) -> String,
     group: &str,
     device: &burn::tensor::Device,
-) -> Result<M, ImportError> {
+) -> (M, std::collections::HashMap<String, String>) {
     use crate::nn::kquant;
-    let pending = zeroed().lock().map(|mut z| z.remove(&f.path).unwrap_or_default()).unwrap_or_default();
     if FLOAT_LOAD.with(std::cell::Cell::get) || !kquant::supported(device) {
-        return untaken(f, pending).map(|()| model);
+        return (model, std::collections::HashMap::new());
     }
-    // Module path → (the tensor, its source name as the store saw it).
-    let table: std::collections::HashMap<String, (&GgufTensorInfo, String)> = f
+    // Module path → the tensor.
+    let table: std::collections::HashMap<String, &GgufTensorInfo> = f
         .tensors
         .iter()
         .filter(|t| t.dims.len() == 2 && kquant::Kind::of(t.dtype).is_some())
         .filter_map(|t| {
             let hf = match map(t)? {
                 GgufMap::Rename(n) | GgufMap::Reshape(n, _) => n,
-                _ => return None,
+                GgufMap::Skip => return None,
             };
             let src = hf.strip_prefix("model.").unwrap_or(&hf).to_string();
-            Some((rename(src.clone()), (t, src)))
+            Some((rename(src), t))
         })
         .collect();
     struct Nat<'a> {
         path: Vec<String>,
         linear: Vec<bool>,
-        table: std::collections::HashMap<String, (&'a GgufTensorInfo, String)>,
-        taken: std::collections::HashSet<String>,
+        table: std::collections::HashMap<String, &'a GgufTensorInfo>,
+        taken: std::collections::HashMap<String, String>,
         f: &'a GgufFile,
         group: &'a str,
         device: &'a burn::tensor::Device,
@@ -521,50 +519,76 @@ pub fn nativize<M: Module>(
                 return param;
             }
             let key = self.path.join(".");
-            let Some((t, src)) = self.table.get(&key) else { return param };
-            let (t, src) = (*t, src.clone());
+            let Some(&t) = self.table.get(&key) else { return param };
             let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
-            let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
-            let Ok(bytes) = self.f.read_tensor_raw(&t.name) else { return param };
-            let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
-            if param.val().dims().as_slice() != [inp, out] {
+            // The lazy shape: checking it must not initialize the param.
+            let shape = param.lazy_shape();
+            if shape.as_slice() != [inp, out] {
                 return param;
             }
-            let (id, tensor, mapper) = param.consume();
-            let shape = tensor.shape();
-            drop(tensor);
+            let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
+            let Ok(bytes) = self.f.tensor_mapped(&t.name) else { return param };
+            let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
+            let id = param.id;
+            drop(param);
             let _ = crate::nn::kquant::register(id, w, self.device, self.group);
-            self.taken.insert(src);
+            self.taken.insert(key, t.name.clone());
             let ph = burn::tensor::Tensor::<D>::zeros([1; D], (self.device, crate::backend::float_dtype(self.device))).expand(shape);
-            burn::module::Param::from_mapped_value(id, ph, mapper)
+            burn::module::Param::initialized(id, ph)
         }
     }
-    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), table, taken: std::collections::HashSet::new(), f, group, device };
+    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device };
     let model = model.map(&mut nat);
-    let left: std::collections::HashSet<String> = pending.into_iter().filter(|n| !nat.taken.contains(n)).collect();
-    untaken(f, left).map(|()| model)
+    (model, nat.taken)
 }
 
-/// The load error for weights the store zeroed that [`nativize`] did not
-/// take over (none: `Ok`).
-fn untaken(f: &GgufFile, left: std::collections::HashSet<String>) -> Result<(), ImportError> {
-    if left.is_empty() {
-        return Ok(());
-    }
-    let mut names: Vec<String> = left.into_iter().collect();
-    names.sort();
-    Err(ImportError::Load {
+/// The one GGUF load every arch shares: [`nativize`] the built (lazy)
+/// model, dequantize only what the native kernels did not take
+/// ([`gguf_store`]), apply the loader's key remaps (`remap`) and load,
+/// failing loud ([`ImportError::Incomplete`]) on any param neither the
+/// store nor the native kernels supplied.
+///
+/// The native linears are never expanded to f32, never written to the
+/// scratch sink and never initialized: their only copy is the file's own
+/// blocks.
+///
+/// # Errors
+///
+/// [`gguf_store`]'s errors; [`ImportError::Load`] when the store fails;
+/// [`ImportError::Incomplete`] on a missing or errored param.
+pub fn load_gguf<M>(
+    model: M,
+    f: &GgufFile,
+    map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>,
+    rename: &dyn Fn(String) -> String,
+    group: &str,
+    device: &burn::tensor::Device,
+    remap: impl FnOnce(SafetensorsStore) -> SafetensorsStore,
+) -> Result<M, ImportError>
+where
+    M: Module + ModuleSnapshot,
+{
+    let (mut model, native) = nativize(model, f, map, rename, group, device);
+    let skip: std::collections::HashSet<String> = native.values().cloned().collect();
+    // The scratch guard (Some only when the payload went to disk) must
+    // outlive the load: the store reads that file lazily.
+    let (base, _scratch) = gguf_store(f, map, DequantSink::Auto, device, &skip)?;
+    let mut store = remap(base);
+    let mut report = model.load_from(&mut store).map_err(|e| ImportError::Load {
         file: f.path.clone(),
-        reason: format!("native k-quant weights skipped by the store but not taken over (they would run as zeros): {}", names.join(", ")),
-    })
-}
-
-/// Per GGUF file: the source names [`KeepQuantized`] loaded as zero blocks
-/// for [`nativize`] to take over. `nativize` removes each one it takes; any
-/// left is a load error, never a silent zero weight.
-fn zeroed() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<String>>> {
-    static Z: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, std::collections::HashSet<String>>>> = std::sync::OnceLock::new();
-    Z.get_or_init(Default::default)
+        reason: e.to_string(),
+    })?;
+    report.missing.retain(|(p, _)| !native.contains_key(p));
+    if !report.errors.is_empty() || !report.missing.is_empty() {
+        return Err(ImportError::Incomplete {
+            file: f.path.clone(),
+            applied: report.applied.len(),
+            missing: report.missing.len(),
+            errors: report.errors.len(),
+            report: format!("{report}"),
+        });
+    }
+    Ok(model)
 }
 
 thread_local! {
@@ -594,37 +618,13 @@ pub fn with_float_load<T>(f: impl FnOnce() -> T) -> T {
 #[derive(Debug, Clone)]
 pub struct KeepQuantized {
     policy: crate::quant::QuantPolicy,
-    /// HF names (no `model.` prefix) [`nativize`] will take over: loaded as
-    /// zero blocks without reading the source (replaced right after load).
-    native: std::sync::Arc<std::collections::HashSet<String>>,
-    /// The source file (the [`zeroed`] ledger's key).
-    file: PathBuf,
 }
 
 impl KeepQuantized {
     /// The adapter for a GGUF source ([`load_policy`]).
     #[must_use]
     pub fn for_source(f: &GgufFile) -> Self {
-        Self { policy: load_policy(f), native: std::sync::Arc::default(), file: f.path.clone() }
-    }
-
-    /// [`Self::for_source`], skipping the tensors [`nativize`] will hold.
-    #[must_use]
-    pub fn with_native(f: &GgufFile, map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>, device: &burn::tensor::Device) -> Self {
-        let mut k = Self::for_source(f);
-        if !FLOAT_LOAD.with(std::cell::Cell::get) && crate::nn::kquant::supported(device) {
-            k.native = std::sync::Arc::new(
-                f.tensors
-                    .iter()
-                    .filter(|t| t.dims.len() == 2 && crate::nn::kquant::Kind::of(t.dtype).is_some())
-                    .filter_map(|t| match map(t)? {
-                        GgufMap::Rename(n) | GgufMap::Reshape(n, _) => Some(n.strip_prefix("model.").unwrap_or(&n).to_string()),
-                        _ => None,
-                    })
-                    .collect(),
-            );
-        }
-        k
+        Self { policy: load_policy(f) }
     }
 }
 
@@ -650,11 +650,6 @@ impl ModuleAdapter for KeepQuantized {
         }
         let Some(scheme) = self.policy.scheme() else { return tensor };
         let name = tensor.name.clone();
-        let src = name.strip_prefix("model.").unwrap_or(&name).to_string();
-        let native = self.native.contains(&src);
-        if native && let Ok(mut z) = zeroed().lock() {
-            z.entry(self.file.clone()).or_default().insert(src);
-        }
         let shape = tensor.shape.clone();
         let cols = dims[1];
         burn::store::bridge::map_data(
@@ -663,10 +658,6 @@ impl ModuleAdapter for KeepQuantized {
             burn::tensor::DType::QFloat(scheme),
             shape.clone(),
             move |d| {
-                if native {
-                    let n = shape.iter().product::<usize>();
-                    return crate::pack::quantized_tensor_data(&vec![0i8; n], &vec![0f32; n / 32], shape.clone(), scheme);
-                }
                 let v = d.convert::<f32>().try_into_vec::<f32>().expect("float weight reads as f32");
                 let (q, s) = crate::pack::quantize_blocks(&v, cols, precision);
                 crate::pack::quantized_tensor_data(&q, &s, shape.clone(), scheme)
@@ -677,18 +668,6 @@ impl ModuleAdapter for KeepQuantized {
     fn clone_box(&self) -> Box<dyn ModuleAdapter> {
         Box::new(self.clone())
     }
-}
-
-/// Does a [`gguf_store`] caller hand its k-quant linears to [`nativize`]
-/// after the load? Only then are they skipped (loaded as zero blocks) by
-/// the store: a loader that never nativizes must say [`Native::None`], or
-/// its native-eligible weights would stay zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Native {
-    /// The loader calls [`nativize`] on the loaded model.
-    Nativized,
-    /// Every weight comes from the store.
-    None,
 }
 
 /// Dequantize `f` to f32 safetensors and return the store every GGUF loader
@@ -732,22 +711,20 @@ pub fn gguf_store(
     map: &dyn Fn(&GgufTensorInfo) -> Option<GgufMap>,
     sink: DequantSink,
     device: &burn::tensor::Device,
-    native: Native,
+    skip: &std::collections::HashSet<String>,
 ) -> Result<(SafetensorsStore, Option<ScratchFile>), ImportError> {
     let parse = |reason: String| ImportError::Parse {
         file: f.path.clone(),
         reason,
     };
-    let total_f32_bytes: u64 = f.tensors.iter().map(|t| t.element_count() * 4).sum();
+    // The GGUF tensors in `skip` (held natively) are left out of the
+    // payload: never dequantized, never sized into the sink.
+    let map = &|t: &GgufTensorInfo| if skip.contains(&t.name) { Some(GgufMap::Skip) } else { map(t) };
+    let total_f32_bytes: u64 = f.tensors.iter().filter(|t| !skip.contains(&t.name)).map(|t| t.element_count() * 4).sum();
     let target_float = crate::backend::float_dtype(device);
     let adapter = PyTorchToBurnAdapter
         .chain(FloatCastAdapter::to(target_float))
-        .chain(match native {
-            // The caller runs [`nativize`] after the load: those weights
-            // load as zero blocks and are replaced there.
-            Native::Nativized => KeepQuantized::with_native(f, map, device),
-            Native::None => KeepQuantized::for_source(f),
-        });
+        .chain(KeepQuantized::for_source(f));
 
     match sink.resolve(total_f32_bytes) {
         DequantSink::Memory => {
@@ -891,30 +868,6 @@ pub(crate) fn packed_or_float(
 
 #[cfg(test)]
 mod tests {
-    /// A weight the store zeroed for `nativize` that `nativize` does not
-    /// take over is a load error naming it, never a silent zero weight;
-    /// with nothing pending the call is clean, and the ledger is consumed.
-    #[test]
-    fn nativize_refuses_a_zeroed_weight_it_did_not_take() {
-        let device = crate::backend::cpu_device();
-        let f = GgufFile {
-            path: std::env::temp_dir().join(format!("mummu-nativize-untaken-{}.gguf", std::process::id())),
-            version: 3,
-            metadata: Vec::new(),
-            tensors: Vec::new(),
-            alignment: 32,
-            data_offset: 0,
-            shards: Vec::new(),
-        };
-        let model = || burn::nn::LinearConfig::new(64, 32).init(&device);
-        let none = |_: &GgufTensorInfo| None;
-        assert!(nativize(model(), &f, &none, &|n| n, "test-untaken", &device).is_ok(), "nothing pending: clean");
-        zeroed().lock().unwrap().entry(f.path.clone()).or_default().insert("layers.0.self_attn.q_proj.weight".into());
-        let err = nativize(model(), &f, &none, &|n| n, "test-untaken", &device).err().expect("a load error");
-        assert!(err.to_string().contains("layers.0.self_attn.q_proj.weight"), "{err}");
-        assert!(nativize(model(), &f, &none, &|n| n, "test-untaken", &device).is_ok(), "the ledger was consumed");
-    }
-
     use super::{DequantSink, MAX_IN_MEMORY_DEQUANT_BYTES, ScratchFile};
 
     #[test]

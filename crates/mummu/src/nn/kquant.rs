@@ -85,6 +85,39 @@ impl Kind {
     }
 }
 
+/// A weight's block bytes: owned, or a window of the mapped GGUF itself
+/// (zero-copy: the page cache is the only copy, as in llama.cpp).
+#[derive(Clone)]
+pub enum Blocks {
+    Owned(Vec<u8>),
+    Mapped(std::sync::Arc<memmap2::Mmap>, std::ops::Range<usize>),
+}
+
+impl std::ops::Deref for Blocks {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(m, r) => &m[r.clone()],
+        }
+    }
+}
+
+impl std::fmt::Debug for Blocks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(v) => write!(f, "Owned({} B)", v.len()),
+            Self::Mapped(_, r) => write!(f, "Mapped({r:?})"),
+        }
+    }
+}
+
+impl From<Vec<u8>> for Blocks {
+    fn from(v: Vec<u8>) -> Self {
+        Self::Owned(v)
+    }
+}
+
 /// One linear's weight in its file blocks: `out` rows of `inp` inputs
 /// (GGUF `[out, in]`, blocks along `in`).
 #[derive(Debug, Clone)]
@@ -92,13 +125,14 @@ pub struct KQuantWeight {
     pub kind: Kind,
     pub out: usize,
     pub inp: usize,
-    bytes: Vec<u8>,
+    bytes: Blocks,
 }
 
 impl KQuantWeight {
     /// `None` when `inp` is not whole blocks or the byte count is off.
     #[must_use]
-    pub fn new(kind: Kind, out: usize, inp: usize, bytes: Vec<u8>) -> Option<Self> {
+    pub fn new(kind: Kind, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
+        let bytes = bytes.into();
         (inp.is_multiple_of(kind.block())
             && bytes.len() == out * inp / kind.block() * kind.block_bytes())
         .then_some(Self {

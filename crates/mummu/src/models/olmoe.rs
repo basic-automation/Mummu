@@ -41,7 +41,7 @@ use crate::nn::{HeadShape, causal_mask, rope_tables};
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
 use crate::import::{
-    DequantSink, FloatCastAdapter, ImportError, ScratchFile, gguf_store, load_checked,
+    FloatCastAdapter, ImportError, ScratchFile, load_checked,
     required_file,
 };
 use crate::models::CausalLm;
@@ -433,14 +433,9 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, Impor
     // The scratch guard (Some only when the payload went to disk, which at
     // OLMoE's size it always does) must outlive `load_checked`: the store
     // reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
-
-    let mut model = build(&config, !config.tie_word_embeddings, Experts::Fused, device);
-    let mut store = install_remaps(base);
-    load_checked(&mut model, &mut store, path)?;
-    // The store skipped the k-quant linears (attention, head): the native
-    // kernels take them over here, from the file's own blocks.
-    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
+    // The k-quant linears (attention, head) run natively from the file's
+    // own blocks; the store loads the rest.
+    let model = crate::import::load_gguf(build(&config, !config.tie_word_embeddings, Experts::Fused, device), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
     Ok(LoadedOlmoe {
         model,
         config,

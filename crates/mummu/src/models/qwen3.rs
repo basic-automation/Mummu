@@ -24,7 +24,7 @@ use burn::tensor::{Device, Int, Tensor};
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
 use crate::import::{
-    DequantSink, FloatCastAdapter, ImportError, gguf_store, load_checked, load_checked_shards,
+    FloatCastAdapter, ImportError, load_checked_shards,
     required_file,
 };
 use crate::models::CausalLm;
@@ -429,11 +429,7 @@ pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<crate::onboa
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
-    let mut model = build_with_head(&config, device, false);
-    let mut store = install_remaps(base);
-    load_checked(&mut model, &mut store, path)?;
-    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
+    let model = crate::import::load_gguf(build_with_head(&config, device, false), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
     Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
 }
 
@@ -489,14 +485,7 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen3, Impor
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
-    // The scratch guard (Some only when the payload went to disk) must
-    // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
-
-    let mut model = build(&config, device);
-    let mut store = install_remaps(base);
-    load_checked(&mut model, &mut store, path)?;
-    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
+    let model = crate::import::load_gguf(build(&config, device), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen3 {
         model,

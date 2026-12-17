@@ -765,6 +765,49 @@ impl GgufFile {
         Ok(bytes)
     }
 
+    /// Tensor `name`'s payload as a window of the memory-mapped file: no
+    /// read, no copy (the page cache holds the only copy). One map per
+    /// payload file, shared by every tensor and every loader in the process
+    /// while any window is alive.
+    ///
+    /// # Errors
+    ///
+    /// [`GgufError::BadValue`] when no tensor is called `name`;
+    /// [`GgufError::Io`] when the payload file cannot be opened or mapped,
+    /// or is shorter than the table claims.
+    pub fn tensor_mapped(&self, name: &str) -> Result<crate::nn::kquant::Blocks, GgufError> {
+        static MAPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<memmap2::Mmap>>>> = std::sync::OnceLock::new();
+        let index = self.tensor_index(name).ok_or_else(|| GgufError::BadValue {
+            path: self.path.display().to_string(),
+            key: name.to_string(),
+            reason: "no such tensor".into(),
+        })?;
+        let info = &self.tensors[index];
+        let (payload_path, payload_base) = self.payload_location(index);
+        let payload_path = payload_path.to_path_buf();
+        let io = |source: std::io::Error| GgufError::Io { path: payload_path.display().to_string(), source };
+        let map = {
+            let mut maps = MAPS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(m) = maps.get(&payload_path).and_then(std::sync::Weak::upgrade) {
+                m
+            } else {
+                let file = File::open(&payload_path).map_err(io)?;
+                // SAFETY: the map is read-only; a GGUF is not rewritten while
+                // a model built from it is alive (the same contract as
+                // llama.cpp's mmap load).
+                let m = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
+                maps.insert(payload_path.clone(), std::sync::Arc::downgrade(&m));
+                m
+            }
+        };
+        let start = usize::try_from(payload_base + info.offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(info.byte_len()).ok().and_then(|l| start.checked_add(l)).unwrap_or(usize::MAX);
+        if end > map.len() {
+            return Err(io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{name}: payload ends past the file"))));
+        }
+        Ok(crate::nn::kquant::Blocks::Mapped(map, start..end))
+    }
+
     /// [`Self::read_tensor_raw`], dequantized to f32 (row-major, the
     /// reversed GGUF dims).
     ///
