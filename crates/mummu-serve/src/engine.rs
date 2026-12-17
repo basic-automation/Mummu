@@ -14,7 +14,7 @@ use burn::tensor::Device;
 use futures::FutureExt;
 use mummu::cache::ModelSlot;
 use mummu::chat::{ChatMl, Role, ToolCall, Turn};
-use mummu::decode::{Cancel, Cancellable, Finish, Generated, OnToken, SamplerOptions};
+use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
 use mummu::models::{lfm2, olmoe, qwen2, qwen3, qwen35};
 use mummu::registry::{Architecture, ModelSpec, WeightFormat};
