@@ -1,0 +1,201 @@
+//! Competitor-matrix workload for one GGUF on one device, emitting JSON.
+//!
+//! `compete <gguf> <cpu|cuda> [ppl <text-file>]`
+//!
+//! Runs the same workloads `llama-bench` does (`tg128`, `pp128`, `pp512`,
+//! `pp4096`) on a graph tuned by [`mummu::auto::tune_graph`] exactly as real
+//! use tunes it, plus TTFT (prefill + first sampled token), load time, peak
+//! RSS and this process's VRAM. One rep per process: `bench/compete.sh`
+//! alternates Mummu and llama.cpp runs and takes medians across processes, so
+//! machine load lands on both alike.
+//!
+//! With `ppl <file>` it also reports perplexity over the file the way
+//! `llama-perplexity -c 512` does: 512-token chunks, first token replaced by BOS when the tokenizer adds one, the second half
+//! of each chunk scored.
+
+use std::time::Instant;
+
+use mummu::models::CausalLm;
+
+fn now() -> Instant {
+    Instant::now()
+}
+
+fn vm_hwm_mib() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()))
+        .map_or(0.0, |kb| kb / 1024.0)
+}
+
+/// This process's VRAM per `nvidia-smi` (MiB); `None` off CUDA or without the tool.
+fn vram_mib() -> Option<f64> {
+    let out = std::process::Command::new("nvidia-smi")
+        .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    let me = std::process::id().to_string();
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let mut it = l.split(',').map(str::trim);
+        (it.next()? == me).then(|| it.next()?.parse().ok()).flatten()
+    })
+}
+
+fn synth(n: usize) -> Vec<u32> {
+    (0..n as u32).map(|i| 100 + (i * 37) % 5000).collect()
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map_or(0, |(i, _)| i as u32)
+}
+
+fn logits(t: burn::tensor::Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().into_vec::<f32>().expect("logits")
+}
+
+/// Prefill `n` synthetic tokens on a fresh cache; seconds (synced by the read-back).
+fn prefill(g: &mummu::onboard::Graph, n: usize, dev: &burn::tensor::Device) -> f64 {
+    let p = synth(n);
+    let mut c = g.new_cache();
+    let t = now();
+    let _ = logits(g.forward(&p, 0, &mut c, dev));
+    t.elapsed().as_secs_f64()
+}
+
+/// `tg<n>` as llama-bench defines it: generation from an (almost) empty
+/// context, each step fed the previous argmax — the real greedy loop.
+fn tg(g: &mummu::onboard::Graph, n: usize, dev: &burn::tensor::Device) -> f64 {
+    let mut c = g.new_cache();
+    let mut id = argmax(&logits(g.forward(&[100], 0, &mut c, dev)));
+    let t = now();
+    for i in 0..n {
+        id = argmax(&logits(g.forward(&[id], 1 + i, &mut c, dev)));
+    }
+    t.elapsed().as_secs_f64()
+}
+
+fn log_softmax_at(v: &[f32], i: u32) -> f64 {
+    let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let s: f64 = v.iter().map(|&x| ((x as f64) - m).exp()).sum();
+    v[i as usize] as f64 - m - s.ln()
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let path = std::path::PathBuf::from(&a[1]);
+    let which = a.get(2).map_or("cpu", String::as_str);
+    let dev = match which {
+        "cpu" => mummu::backend::cpu_device(),
+        #[cfg(feature = "cuda")]
+        "cuda" => mummu::backend::cuda_device(),
+        _ => panic!("device must be cpu or cuda"),
+    };
+    let ppl_file = (a.get(3).map(String::as_str) == Some("ppl")).then(|| a[4].clone());
+
+    let t = now();
+    let ob = mummu::onboard::onboard_gguf(&path, &dev, mummu::onboard::Options::default()).expect("load");
+    let load_s = t.elapsed().as_secs_f64();
+    let tok = ob.tokenizer.expect("tokenizer");
+    let mut g = ob.graph;
+    let t = now();
+    let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+    let tune = mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(&path), sample, &dev);
+    let tune_s = t.elapsed().as_secs_f64();
+
+    // Warm: compile / autotune every shape once (llama-bench warms too).
+    for n in [128, 512, 4096] {
+        prefill(&g, n, &dev);
+    }
+    tg(&g, 8, &dev);
+
+    // TTFT: a 128-token prompt through the real decode driver to its first token.
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let ttft = |n: usize| {
+        let p = synth(n);
+        let t = now();
+        let mut first = None;
+        rt.block_on(mummu::decode::speculative_loop_with(&g, &p, 1, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+            first.get_or_insert_with(|| t.elapsed().as_secs_f64());
+            std::ops::ControlFlow::Break(())
+        }, mummu::spec::Mode::Off, None))
+        .ok();
+        first.unwrap_or_else(|| t.elapsed().as_secs_f64())
+    };
+    let ttft128 = ttft(128);
+    let ttft512 = ttft(512);
+
+    let pp: Vec<(usize, f64)> = [128usize, 512, 4096].iter().map(|&n| (n, n as f64 / prefill(&g, n, &dev))).collect();
+    // tg128 through the real decode driver (what a user's generation runs),
+    // timed from the first token to the last; EOS can end it early, so the
+    // rate is over the tokens actually produced.
+    let tg_driver = {
+        let p = tok.encode("Once upon a time", false).unwrap().get_ids().to_vec();
+        let mut t0 = None;
+        let mut n = 0usize;
+        rt.block_on(mummu::decode::speculative_loop_with(&g, &p, 129, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+            t0.get_or_insert_with(now);
+            n += 1;
+            std::ops::ControlFlow::Continue(())
+        }, mummu::spec::Mode::Off, None))
+        .ok();
+        (n.saturating_sub(1)) as f64 / t0.map_or(f64::NAN, |t| t.elapsed().as_secs_f64())
+    };
+    let tg128 = 128.0 / tg(&g, 128, &dev);
+    let ppl = ppl_file.map(|f| {
+        let text = std::fs::read_to_string(&f).expect("ppl text");
+        let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+        // llama-perplexity's convention: when the tokenizer adds a BOS, every
+        // chunk's first token becomes BOS (an LFM-style attention sink needs it).
+        let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
+        let (ctx, mut nll, mut cnt, mut agree) = (512usize, 0f64, 0usize, 0usize);
+        let mut chunks = 0;
+        let t = now();
+        for chunk in ids.chunks_exact(ctx).take(4) {
+            let mut toks: Vec<u32> = chunk.to_vec();
+            if let Some(b) = bos {
+                toks[0] = b;
+            }
+            let half = ctx / 2;
+            let mut c = g.new_cache();
+            let mut l = logits(g.forward(&toks[..half], 0, &mut c, &dev));
+            for i in half..toks.len() {
+                nll -= log_softmax_at(&l, toks[i]);
+                agree += usize::from(argmax(&l) == toks[i]);
+                cnt += 1;
+                if i + 1 < toks.len() {
+                    l = logits(g.forward(&toks[i..=i], i, &mut c, &dev));
+                }
+            }
+            chunks += 1;
+        }
+        serde_json::json!({
+            "file": f, "ctx": ctx, "chunks": chunks, "scored": cnt,
+            "ppl": (nll / cnt.max(1) as f64).exp(),
+            "nll": nll / cnt.max(1) as f64,
+            "top1_next_token": agree as f64 / cnt.max(1) as f64,
+            "seconds": t.elapsed().as_secs_f64(),
+        })
+    });
+
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let j = serde_json::json!({
+        "engine": "mummu",
+        "device": which,
+        "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
+        "load_s": load_s,
+        "tune_s": tune_s,
+        "tune_ok": tune.is_ok(),
+        "tg128_tps": tg_driver,
+        "tg128_forward_tps": tg128,
+        "pp128_tps": pp[0].1,
+        "pp512_tps": pp[1].1,
+        "pp4096_tps": pp[2].1,
+        "ttft128_ms": ttft128 * 1e3,
+        "ttft512_ms": ttft512 * 1e3,
+        "peak_rss_mib": vm_hwm_mib(),
+        "vram_mib": if which == "cuda" { vram_mib() } else { None },
+        "ppl": ppl,
+        "loadavg": load.split_whitespace().next().unwrap_or(""),
+    });
+    println!("COMPETE_JSON {j}");
+}
