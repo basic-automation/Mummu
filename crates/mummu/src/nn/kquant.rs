@@ -113,6 +113,12 @@ impl KQuantWeight {
         self.inp / self.kind.block() * self.kind.block_bytes()
     }
 
+    /// The file's blocks, as stored.
+    #[must_use]
+    pub fn raw(&self) -> &[u8] {
+        &self.bytes
+    }
+
     /// Stored bytes.
     #[must_use]
     pub fn bytes(&self) -> usize {
@@ -1330,6 +1336,9 @@ pub struct Site {
     route: [AtomicU8; 12],
     device: Device,
     group: String,
+    /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
+    /// site's device is one.
+    gpu: Option<super::kquant_gpu::GpuWeight>,
 }
 
 fn registry() -> &'static RwLock<HashMap<ParamId, Arc<Site>>> {
@@ -1343,10 +1352,11 @@ pub fn site(id: &ParamId) -> Option<Arc<Site>> {
     registry().read().ok()?.get(id).cloned()
 }
 
-/// Does this device run native sites (host only)?
+/// Does this device run native sites (the host, or an accelerator
+/// [`super::kquant_gpu`] reads the blocks on)?
 #[must_use]
 pub fn supported(device: &Device) -> bool {
-    crate::backend::is_flex(device)
+    crate::backend::is_flex(device) || super::kquant_gpu::supported(device)
 }
 
 /// Register `w` under `id` in `group` (the weights id its precision knob
@@ -1356,8 +1366,10 @@ pub fn supported(device: &Device) -> bool {
 pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> Tensor<2> {
     let dtype = crate::backend::float_dtype(device);
     let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
+    let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&w, device));
     let s = Site {
         w,
+        gpu,
         mode: AtomicU8::new(NATIVE),
         alt: Mutex::new(None),
         route: Default::default(),
@@ -1488,7 +1500,17 @@ impl Site {
         }
     }
 
+    /// The accelerator blocks, while the site runs at its native precision
+    /// (the fused GEMV epilogues of [`super::linear`] read them).
+    #[must_use]
+    pub fn gpu_native(&self) -> Option<&super::kquant_gpu::GpuWeight> {
+        self.gpu.as_ref().filter(|_| self.mode.load(Ordering::Relaxed) == NATIVE)
+    }
+
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
+        if let Some(g) = &self.gpu {
+            return g.gemv(x);
+        }
         let [m, _] = x.dims();
         let device = x.device();
         let xs = x
@@ -1504,6 +1526,9 @@ impl Site {
     }
 
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
+        if let Some(g) = &self.gpu {
+            return g.dequantized(x);
+        }
         let [m, _] = x.dims();
         let device = x.device();
         let xs = x

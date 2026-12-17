@@ -347,7 +347,7 @@ impl Graph {
                     }
                 }
                 Block::Gelu => burn::tensor::activation::gelu(arg(0)),
-                Block::RmsNorm(m) => m.forward(arg(0)),
+                Block::RmsNorm(m) => crate::nn::kquant_gpu::rms_norm(m, arg(0)),
                 Block::LayerNorm(m) => m.forward(arg(0)),
                 Block::Linear(l) => crate::nn::linear(l, arg(0)),
                 Block::Rotate { rot, inverse } => {

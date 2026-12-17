@@ -488,7 +488,7 @@ pub struct StaticVerdict {
 /// # Errors
 /// A decode fails.
 pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, String> {
-    let key = format!("onboard-static-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("onboard-static-v2-{id}-{}", crate::persist::cpu_fingerprint());
     if let Some(v) = crate::persist::read(&key) {
         let on = v.trim() == "1";
         g.static_on.store(on, Ordering::Relaxed);
@@ -500,22 +500,51 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
         crate::persist::write(&key, "0");
         return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
     }
-    let run = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
-        let mut best = (Vec::new(), f64::MAX);
-        for _ in 0..2 {
-            let t = std::time::Instant::now();
-            let ids = crate::capture::generate_batch_greedy(g, &[prompt], steps, device, mode)?
+    // One greedy decode of `n` tokens in `mode`: the dynamic arm on the
+    // ordinary graph runner (the batcher only drives the static step), the
+    // others through the batcher.
+    let once = |mode: crate::capture::StepMode, n: usize| -> Result<(Vec<u32>, f64), String> {
+        let t = std::time::Instant::now();
+        let ids = if mode == crate::capture::StepMode::Dynamic {
+            let greedy = crate::decode::SamplerOptions::greedy();
+            cubecl::future::block_on(crate::models::generate_constrained(
+                g,
+                prompt,
+                n,
+                &greedy,
+                device,
+                |_| std::ops::ControlFlow::Continue(()),
+                None,
+            ))?
+            .ids
+        } else {
+            crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?
                 .pop()
-                .unwrap_or_default();
-            best = (ids, best.1.min(t.elapsed().as_secs_f64()));
-        }
-        Ok(best)
+                .unwrap_or_default()
+        };
+        Ok((ids, t.elapsed().as_secs_f64()))
     };
-    let (dyn_ids, dyn_t) = run(crate::capture::StepMode::Dynamic)?;
-    let (st_ids, st_t) = run(crate::capture::StepMode::Captured)?;
+    // Steady-state decode rate: the marginal cost of `3 * steps` extra
+    // tokens (best of two each), so prefill and the one-time recording of
+    // the captured step — paid once per serve, not per token — do not
+    // decide the race.
+    let run = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
+        let mut short = f64::MAX;
+        let mut long = (Vec::new(), f64::MAX);
+        for _ in 0..2 {
+            short = short.min(once(mode, steps)?.1);
+            let (ids, t) = once(mode, 4 * steps)?;
+            long = (ids, long.1.min(t));
+        }
+        let extra = long.0.len().saturating_sub(steps).max(1) as f64;
+        Ok((long.0, ((long.1 - short) / extra).max(1e-9)))
+    };
+    // A failed arm leaves the step off: the verdict was never measured.
+    let arms = run(crate::capture::StepMode::Dynamic).and_then(|d| Ok((d, run(crate::capture::StepMode::Captured)?)));
+    let ((dyn_ids, dyn_t), (st_ids, st_t)) = arms.inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     let on = st_ids == dyn_ids && st_t < dyn_t * (1.0 - crate::auto::KNOB_SPEED_MARGIN);
     g.static_on.store(on, Ordering::Relaxed);
     crate::persist::write(&key, if on { "1" } else { "0" });
-    let rate = |t: f64| dyn_ids.len() as f64 / t;
+    let rate = |t: f64| 1.0 / t;
     Ok(StaticVerdict { on, tok_s: Some((rate(dyn_t), rate(st_t))), cached: false })
 }

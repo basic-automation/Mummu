@@ -198,7 +198,7 @@ impl ExpertWeights {
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
         use super::linear::project_param;
-        let acts = activation::silu(project_param(x.clone(), &self.gate)).mul(project_param(x, &self.up));
+        let acts = super::linear::swiglu_param(x, &self.gate, &self.up);
         project_param(acts, &self.down)
     }
 

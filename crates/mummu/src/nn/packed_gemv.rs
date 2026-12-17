@@ -522,8 +522,13 @@ mod cube_impl {
             // never straddle a block — every value this thread decodes at a
             // given k shares one scale.
             let sc_col = wc / comptime!(32 / per_word);
-            let k_per = k_len / split;
-            let k0 = slice * k_per;
+            // K is split twice: across the grid (`CUBE_POS_Y`, one `out`
+            // row per grid slice, summed by `sum_rows_kernel`) and inside
+            // the workgroup (`split`, summed through shared memory).
+            let grid = usize::cast_from(CUBE_COUNT_Y);
+            let k_grid = k_len / grid;
+            let k_per = k_grid / split;
+            let k0 = usize::cast_from(CUBE_POS_Y) * k_grid + slice * k_per;
             for kk in 0..k_per {
                 let k = k0 + kk;
                 let word = w_packed[k * stride_w + wc];
@@ -542,9 +547,10 @@ mod cube_impl {
                 }
             }
         }
+        let row = usize::cast_from(CUBE_POS_Y) * n_words * per_word;
         if comptime!(split == 1) {
             if valid {
-                let base = wc * per_word;
+                let base = row + wc * per_word;
                 #[unroll]
                 for j in 0..per_word {
                     out[base + j] = acc[j];
@@ -559,7 +565,7 @@ mod cube_impl {
             }
             sync_cube();
             if valid && slice == 0 {
-                let base = wc * per_word;
+                let base = row + wc * per_word;
                 #[unroll]
                 for j in 0..per_word {
                     let mut total = 0.0f32;
@@ -803,18 +809,6 @@ mod cube_impl {
         out
     }
 
-    /// Split-K factor (`MUMMU_GEMV_SPLIT`, default 16, max 32: the shared
-    /// partial buffer is 32 * split * `per_word` f32 — 16 KiB at (16, Q4)).
-    fn gemv_split_override() -> Option<usize> {
-        static S: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        *S.get_or_init(|| {
-            std::env::var("MUMMU_GEMV_SPLIT")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&v| (1..=32).contains(&v))
-        })
-    }
-
     /// Candidate split factors, ordered by a CAPACITY prior.
     ///
     /// The prior is residency, not occupancy: a weight that fits the card's
@@ -891,11 +885,6 @@ mod cube_impl {
             k_len,
             per_word,
         } = shape;
-        if layout == Layout::NBlocks
-            && let Some(forced) = gemv_split_override()
-        {
-            return forced;
-        }
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
         let key = (format!("{device:?}"), n, k_len, per_word, layout);
         if let Some(&hit) = cache
@@ -922,12 +911,21 @@ mod cube_impl {
         let weight_bytes =
             (n_words as u64 * k_len as u64 * 4) + (w_scales.meta.num_elements() as u64 * 4);
         let candidates = candidates.unwrap_or_else(|| {
-            split_candidates(weight_bytes, l2)
-                .into_iter()
-                // The shared partials are 32 * split * per_word f32: cap
-                // them at 32 KiB.
-                .filter(|&c| k_len.is_multiple_of(c) && 32 * c * per_word * 4 <= 32 << 10)
-                .collect()
+            // Every in-workgroup split the capacity prior offers, times a
+            // grid split: a narrow output (the 1.5B's `[8960 x 1536]` down
+            // projection is 12 workgroups at Q8) leaves most of the card
+            // idle unless K is also spread across workgroups.
+            let mut out = Vec::new();
+            for c in split_candidates(weight_bytes, l2) {
+                for grid in [1usize, 2, 4, 8] {
+                    // The shared partials are 32 * split * per_word f32:
+                    // cap them at 32 KiB.
+                    if k_len.is_multiple_of(c * grid) && 32 * c * per_word * 4 <= 32 << 10 {
+                        out.push(kblock_config(c, grid));
+                    }
+                }
+            }
+            out
         });
         let mut best = (candidates.first().copied().unwrap_or(1), f64::INFINITY);
         for cand in candidates {
@@ -974,24 +972,39 @@ mod cube_impl {
         client: &ComputeClient<R>,
         x: &CubeTensor<R>,
         view: &PackedView<'_, R>,
-        split: usize,
+        config: usize,
     ) -> CubeTensor<R> {
+        let (split, grid) = (config & 0xff, (config >> 8).max(1));
         let out = empty_device::<R, f32>(
             client.clone(),
             x.device.clone(),
             Shape::new([1, view.width]),
         );
+        let parts = if grid == 1 {
+            out.clone()
+        } else {
+            empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([grid, 1, view.width]))
+        };
         packed_gemv_kernel::launch::<R>(
             client,
-            CubeCount::Static(view.cubes, 1, 1),
+            CubeCount::Static(view.cubes, u32::try_from(grid).expect("grid is small"), 1),
             CubeDim::new_2d(32, u32::try_from(split).expect("split is at most 32")),
             view.values.clone().into_tensor_arg(),
             view.scales.clone().into_tensor_arg(),
             x.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
+            parts.clone().into_tensor_arg(),
             view.per_word,
             split,
         );
+        if grid > 1 {
+            sum_rows_kernel::launch::<R>(
+                client,
+                CubeCount::Static(u32::try_from(view.width.div_ceil(256)).expect("width fits u32"), 1, 1),
+                CubeDim::new_1d(256),
+                parts.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+            );
+        }
         out
     }
 
@@ -1134,7 +1147,7 @@ mod cube_impl {
                 1,
             ));
         }
-        // Split-K factor: autotuned per shape (or `MUMMU_GEMV_SPLIT`).
+        // Launch shape (split-K in the workgroup, grid split): autotuned per shape.
         // Forced to 1 when it does not divide k, so odd shapes keep the
         // exact split-1 path.
         let mut split = gemv_split_for(
@@ -1154,8 +1167,9 @@ mod cube_impl {
         let shared_ok = |s: usize| 32 * s * per_word * 4 <= 32 << 10;
         match layout {
             Layout::NBlocks => {
-                if split == 0 || !k_len.is_multiple_of(split) || !shared_ok(split) {
-                    split = 1;
+                let (s, g) = (split & 0xff, (split >> 8).max(1));
+                if s == 0 || !k_len.is_multiple_of(s * g) || !shared_ok(s) {
+                    split = kblock_config(1, 1);
                 }
             }
             Layout::KBlocks => {
