@@ -5,7 +5,7 @@
 //! `cargo run --release -p mummu --example spec-profile -- <gguf> [qwen2|qwen4|graph]`
 //! (`graph`: any GGUF on the onboarded graph path, MTP drafting through
 //! its MTP graph when it has one, plus end-to-end speculative vs plain.)
-//! (a 4th arg `gpu` runs on the raced GPU runtime; `MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
+//! (a 5th arg `gpu` runs on the raced GPU runtime; `MUMMU_PROFILE=1` adds the per-node scope breakdown of each phase.)
 
 use std::time::Instant;
 
