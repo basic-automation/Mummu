@@ -154,6 +154,37 @@ impl GpuWeight {
         ))
     }
 
+    /// [`Self::gemv`] `+ bias` in the same kernel.
+    #[must_use]
+    pub fn gemv_bias(&self, x: Tensor<2>, bias: Tensor<1>) -> Tensor<2> {
+        let x = x.cast(burn::tensor::FloatDType::F32);
+        let bias = bias.cast(burn::tensor::FloatDType::F32);
+        Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_gemv_bias(
+            x.into_dispatch(),
+            self.words.clone().into_dispatch(),
+            bias.into_dispatch(),
+            self.code,
+            self.out,
+        ))
+    }
+
+    /// `silu(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
+    /// weights streamed once). `None` when the shapes differ.
+    #[must_use]
+    pub fn swiglu(&self, up: &Self, x: Tensor<2>) -> Option<Tensor<2>> {
+        if (self.out, self.inp) != (up.out, up.inp) {
+            return None;
+        }
+        let x = x.cast(burn::tensor::FloatDType::F32);
+        Some(Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_swiglu(
+            x.into_dispatch(),
+            self.words.clone().into_dispatch(),
+            up.words.clone().into_dispatch(),
+            self.code | (up.code << 4),
+            self.out,
+        )))
+    }
+
     /// The weight dequantized to f32 `[out, in]` (exact to the file).
     #[must_use]
     pub fn dequantize_out_in(&self) -> Tensor<2> {
@@ -180,6 +211,10 @@ impl GpuWeight {
 pub trait KQuantGpuOps: Backend {
     /// `x [m, in]` f32 → `[m, out]` f32.
     fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
+    /// [`Self::kq_gemv`] `+ bias` (`[out]` f32) in the same kernel.
+    fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
+    /// `silu(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4.
+    fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
@@ -291,45 +326,81 @@ mod cube_impl {
         }
     }
 
-    /// `out[m, row] = Σ_k x[m, k] · w[row, k]`: one plane per row
-    /// (`UNIT_POS_Y` within the workgroup), `CUBE_POS_Y` the row of `x`.
-    #[cube(launch)]
-    fn kq_gemv_kernel(w: &Tensor<u32>, x: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] code: u32, #[comptime] rows: u32) {
-        let n_out = out.shape(1);
-        let k_len = x.shape(1);
+    /// Plane `row`'s dot product of `x` row `m` with weight `w` row `row`
+    /// (this lane's share; the caller plane-sums).
+    #[cube]
+    fn row_dot(w: &Tensor<u32>, x: &Tensor<f32>, row: usize, xrow: usize, #[comptime] code: u32) -> f32 {
         let lane = usize::cast_from(UNIT_POS_X);
-        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
-        let m = usize::cast_from(CUBE_POS_Y);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
         let nv = comptime!(if code == 3 { 4usize } else { 8usize });
         // Lanes per block, blocks per plane step.
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
-        let nb = k_len / bv;
+        let nb = x.shape(1) / bv;
         let mut acc = 0.0f32;
+        let mut vals = Array::<f32>::new(nv);
+        let mut pos = Array::<usize>::new(nv);
+        let t = lane % lpb;
+        // Rows may be pitched (the allocator pads them).
+        let row_w = row * w.stride(0);
+        let mut b = lane / lpb;
+        while b < nb {
+            decode(w, row_w + b * bw, t, &mut vals, &mut pos, code);
+            let xb = xrow + b * bv;
+            #[unroll]
+            for i in 0..nv {
+                acc += vals[i] * x[xb + pos[i]];
+            }
+            b += bps;
+        }
+        acc
+    }
+
+    /// `out[m, row] = epi(Σ_k x[m, k] · w[row, k])`: one plane per row
+    /// (`UNIT_POS_Y` within the workgroup), `CUBE_POS_Y` the row of `x`.
+    /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
+    /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`).
+    #[cube(launch)]
+    fn kq_gemv_kernel(
+        w: &Tensor<u32>,
+        w2: &Tensor<u32>,
+        aux: &Tensor<f32>,
+        x: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        #[comptime] code: u32,
+        #[comptime] code2: u32,
+        #[comptime] epi: u32,
+        #[comptime] rows: u32,
+    ) {
+        let n_out = out.shape(1);
+        let lane = usize::cast_from(UNIT_POS_X);
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        let m = usize::cast_from(CUBE_POS_Y);
+        let xrow = m * x.stride(0);
+        let mut acc = 0.0f32;
+        let mut acc2 = 0.0f32;
         if row < n_out {
-            let mut vals = Array::<f32>::new(nv);
-            let mut pos = Array::<usize>::new(nv);
-            let t = lane % lpb;
-            // Rows may be pitched (the allocator pads them).
-            let row_w = row * w.stride(0);
-            let xrow = m * x.stride(0);
-            let mut b = lane / lpb;
-            while b < nb {
-                decode(w, row_w + b * bw, t, &mut vals, &mut pos, code);
-                let xb = xrow + b * bv;
-                #[unroll]
-                for i in 0..nv {
-                    acc += vals[i] * x[xb + pos[i]];
-                }
-                b += bps;
+            acc = row_dot(w, x, row, xrow, code);
+            if comptime!(epi == 2) {
+                acc2 = row_dot(w2, x, row, xrow, code2);
             }
         }
         let total = plane_sum(acc);
+        let mut total2 = 0.0f32;
+        if comptime!(epi == 2) {
+            total2 = plane_sum(acc2);
+        }
         let out_row = m * out.stride(0);
         if row < n_out && lane == 0 {
-            out[out_row + row] = total;
+            let mut y = total;
+            if comptime!(epi == 1) {
+                y += aux[row];
+            }
+            if comptime!(epi == 2) {
+                y = total / (1.0f32 + f32::exp(-total)) * total2;
+            }
+            out[out_row + row] = y;
         }
     }
 
@@ -360,10 +431,11 @@ mod cube_impl {
         }
     }
 
-    type Cache = std::collections::HashMap<(String, usize, usize, u32), u32>;
+    type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
 
-    /// Rows (planes) per workgroup: timed once per (device, shape, kind).
-    fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32), launch: &dyn Fn(u32)) -> u32 {
+    /// Rows (planes) per workgroup: timed once per (device, shape, kinds,
+    /// epilogue).
+    fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32, u32), launch: &dyn Fn(u32)) -> u32 {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(Default::default);
         if let Some(&r) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
@@ -374,44 +446,73 @@ mod cube_impl {
             launch(rows);
             let _ = cubecl::future::block_on(client.sync());
             let t0 = std::time::Instant::now();
-            for _ in 0..8 {
+            for _ in 0..16 {
                 launch(rows);
             }
             let _ = cubecl::future::block_on(client.sync());
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 16.0;
             if ms < best.1 {
                 best = (rows, ms);
             }
         }
-        eprintln!("[mummu] k-quant gemv [{} x {}] kind {}: {} rows/workgroup at {:.3} ms", key.2, key.1, key.3, best.0, best.1);
+        eprintln!("[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup at {:.3} ms", key.2, key.1, key.3, best.0, best.1);
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
         best.0
     }
 
-    fn launch_gemv<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, out: &CubeTensor<R>, code: u32, n_out: usize, m: usize, rows: u32) {
-        let client = &x.client;
-        let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-        let grid = CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1);
-        let dim = CubeDim::new_2d(32, rows);
-        let (w, x, o) = (w.clone().into_tensor_arg(), x.clone().into_tensor_arg(), out.clone().into_tensor_arg());
-        match code {
-            0 => kq_gemv_kernel::launch::<R>(client, grid, dim, w, x, o, 0, rows),
-            1 => kq_gemv_kernel::launch::<R>(client, grid, dim, w, x, o, 1, rows),
-            2 => kq_gemv_kernel::launch::<R>(client, grid, dim, w, x, o, 2, rows),
-            _ => kq_gemv_kernel::launch::<R>(client, grid, dim, w, x, o, 3, rows),
-        }
+    /// One GEMV with epilogue `epi` (see [`kq_gemv_kernel`]); `w2`/`aux`
+    /// stand in with `w`/`x` when the epilogue does not read them.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv<R: CubeRuntime>(
+        x: CubeTensor<R>,
+        w: &CubeTensor<R>,
+        w2: Option<&CubeTensor<R>>,
+        aux: Option<&CubeTensor<R>>,
+        codes: (u32, u32),
+        epi: u32,
+        n_out: usize,
+    ) -> CubeTensor<R> {
+        let x = into_contiguous(x);
+        let [m, k_len] = x.meta.shape().dims::<2>();
+        let client = x.client.clone();
+        let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([m, n_out]));
+        let w2 = w2.unwrap_or(w);
+        let aux = aux.unwrap_or(&x);
+        let launch = |rows: u32| {
+            let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
+            kq_gemv_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
+                CubeDim::new_2d(32, rows),
+                w.clone().into_tensor_arg(),
+                w2.clone().into_tensor_arg(),
+                aux.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                codes.0,
+                codes.1,
+                epi,
+                rows,
+            );
+        };
+        let key = (format!("{:?}", x.device), n_out, k_len, codes.0 | (codes.1 << 4) | (epi << 8), u32::from(m > 1));
+        let rows = rows_for(&client, key, &launch);
+        launch(rows);
+        out
     }
 
     impl<R: CubeRuntime> KQuantGpuOps for CubeBackend<R> {
         fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
-            let x = into_contiguous(x);
-            let [m, k_len] = x.meta.shape().dims::<2>();
-            let client = x.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([m, n_out]));
-            let key = (format!("{:?}", x.device), n_out, k_len, code);
-            let rows = rows_for(&client, key, &|rows| launch_gemv(&x, &w, &out, code, n_out, m, rows));
-            launch_gemv(&x, &w, &out, code, n_out, m, rows);
-            out
+            gemv(x, &w, None, None, (code, code), 0, n_out)
+        }
+
+        fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+            let bias = into_contiguous(bias);
+            gemv(x, &w, None, Some(&bias), (code, code), 1, n_out)
+        }
+
+        fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self> {
+            gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4), 2, n_out)
         }
 
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
@@ -419,15 +520,14 @@ mod cube_impl {
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
             let lpb = if code == 3 { 8 } else { 32 };
             let units = n_out * inp / block_values(code) * lpb;
-            let grid = CubeCount::Static(u32::try_from(units.div_ceil(256)).expect("units fit u32"), 1, 1);
-            let dim = CubeDim::new_1d(256);
-            let (wa, oa) = (w.into_tensor_arg(), out.clone().into_tensor_arg());
-            match code {
-                0 => kq_dequant_kernel::launch::<R>(&client, grid, dim, wa, oa, 0),
-                1 => kq_dequant_kernel::launch::<R>(&client, grid, dim, wa, oa, 1),
-                2 => kq_dequant_kernel::launch::<R>(&client, grid, dim, wa, oa, 2),
-                _ => kq_dequant_kernel::launch::<R>(&client, grid, dim, wa, oa, 3),
-            }
+            kq_dequant_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(units.div_ceil(256)).expect("units fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                w.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                code,
+            );
             out
         }
     }
@@ -444,21 +544,49 @@ mod fusion_impl {
     };
     use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
 
+    /// Which [`KQuantGpuOps`] GEMV a stream op re-enters.
+    #[derive(Clone, Copy, Debug)]
+    enum Epi {
+        Plain,
+        Bias,
+        Swiglu,
+    }
+
     #[derive(Clone, Debug)]
     struct Gemv<B> {
         desc: CustomOpIr,
+        epi: Epi,
         code: u32,
         out: usize,
         _b: core::marker::PhantomData<B>,
     }
     impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for Gemv<B1> {
         fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
-            let ([x_ir, w_ir], [out_ir]) = self.desc.as_fixed();
-            let xt = handles.get_float_tensor::<B1>(x_ir);
-            let wt = handles.get_int_tensor::<B1>(w_ir);
-            let y = B1::kq_gemv(xt, wt, self.code, self.out);
+            let out_ir = &self.desc.outputs[0];
+            let x = handles.get_float_tensor::<B1>(&self.desc.inputs[0]);
+            let w = handles.get_int_tensor::<B1>(&self.desc.inputs[1]);
+            let y = match self.epi {
+                Epi::Plain => B1::kq_gemv(x, w, self.code, self.out),
+                Epi::Bias => {
+                    let b = handles.get_float_tensor::<B1>(&self.desc.inputs[2]);
+                    B1::kq_gemv_bias(x, w, b, self.code, self.out)
+                }
+                Epi::Swiglu => {
+                    let u = handles.get_int_tensor::<B1>(&self.desc.inputs[2]);
+                    B1::kq_swiglu(x, w, u, self.code, self.out)
+                }
+            };
             handles.register_float_tensor::<B1>(&out_ir.id, y);
         }
+    }
+
+    fn register<B: FusionBackend + KQuantGpuOps>(client: &burn_fusion::Client<B::FusionRuntime>, inputs: &[TensorIr], rows: usize, epi: Epi, code: u32, out: usize) -> FloatTensor<Fusion<B>> {
+        let stream = StreamId::current();
+        let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([rows, out]), DType::F32);
+        let desc = CustomOpIr::new("mummu_kq_gemv", inputs, &[o]);
+        client
+            .register(stream, OperationIr::Custom(desc.clone()), Gemv::<B> { desc, epi, code, out, _b: core::marker::PhantomData })
+            .output()
     }
 
     #[derive(Clone, Debug)]
@@ -479,15 +607,22 @@ mod fusion_impl {
     }
 
     impl<B: FusionBackend + KQuantGpuOps> KQuantGpuOps for Fusion<B> {
-        fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, out: usize) -> FloatTensor<Self> {
+        fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
             let client = x.client.clone();
-            let shape_out = Shape::new([x.shape[0], out]);
-            let stream = StreamId::current();
-            let o = TensorIr::uninit(client.create_empty_handle(), shape_out, DType::F32);
-            let desc = CustomOpIr::new("mummu_kq_gemv", &[x.into_ir(), w.into_ir()], &[o]);
-            client
-                .register(stream, OperationIr::Custom(desc.clone()), Gemv::<B> { desc, code, out, _b: core::marker::PhantomData })
-                .output()
+            let rows = x.shape[0];
+            register::<B>(&client, &[x.into_ir(), w.into_ir()], rows, Epi::Plain, code, n_out)
+        }
+
+        fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let rows = x.shape[0];
+            register::<B>(&client, &[x.into_ir(), w.into_ir(), bias.into_ir()], rows, Epi::Bias, code, n_out)
+        }
+
+        fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let rows = x.shape[0];
+            register::<B>(&client, &[x.into_ir(), gate.into_ir(), up.into_ir()], rows, Epi::Swiglu, codes, n_out)
         }
 
         fn kq_dequant(w: IntTensor<Self>, code: u32, out: usize, inp: usize) -> FloatTensor<Self> {
@@ -566,6 +701,22 @@ mod tests {
                         assert!((want - got).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} m{m} [{r},{o}] {want} vs {got}");
                     }
                 }
+            }
+            // The fused epilogues: bias, and SwiGLU against a second weight.
+            let xs: Vec<f32> = (0..inp).map(|i| ((i * 13 % 37) as f32 - 18.0) / 18.0).collect();
+            let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [1, inp]), &device);
+            let dot = |h: &[f32], o: usize| -> f32 { (0..inp).map(|k| xs[k] * h[o * inp + k]).sum() };
+            let bias: Vec<f32> = (0..out).map(|o| o as f32 * 0.25 - 3.0).collect();
+            let yb: Vec<f32> = g.gemv_bias(x.clone(), Tensor::<1>::from_data(TensorData::new(bias.clone(), [out]), &device)).into_data().convert::<f32>().try_into_vec().unwrap();
+            let up = random_weight(Kind::Q4K, out, inp, 99);
+            let uh = up.dequantize_out_in();
+            let ys: Vec<f32> = g.swiglu(&GpuWeight::upload(&up, &device), x).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            for o in 0..out {
+                let want = dot(&host, o) + bias[o];
+                assert!((want - yb[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} bias [{o}] {want} vs {}", yb[o]);
+                let gv = dot(&host, o);
+                let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
+                assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
             }
         }
     }

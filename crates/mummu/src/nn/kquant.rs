@@ -1500,6 +1500,13 @@ impl Site {
         }
     }
 
+    /// The accelerator blocks, while the site runs at its native precision
+    /// (the fused GEMV epilogues of [`super::linear`] read them).
+    #[must_use]
+    pub fn gpu_native(&self) -> Option<&super::kquant_gpu::GpuWeight> {
+        self.gpu.as_ref().filter(|_| self.mode.load(Ordering::Relaxed) == NATIVE)
+    }
+
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
         if let Some(g) = &self.gpu {
             return g.gemv(x);

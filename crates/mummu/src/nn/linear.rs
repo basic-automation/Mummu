@@ -24,7 +24,17 @@ pub fn linear(lin: &Linear, x: Tensor<3>) -> Tensor<3> {
 
 /// `[rows, in]` → `[rows, out]`.
 pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
-    let y = match super::kquant::site(&lin.weight.id) {
+    let site = super::kquant::site(&lin.weight.id);
+    // A decode row on an accelerator site: the bias rides the GEMV's
+    // epilogue (one kernel instead of two).
+    if let (Some(site), Some(b)) = (&site, &lin.bias)
+        && x.dims()[0] == 1
+        && !super::refarith::enabled()
+        && let Some(g) = site.gpu_native()
+    {
+        return g.gemv_bias(x, b.val());
+    }
+    let y = match site {
         Some(site) => site.forward(x),
         None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
     };
@@ -47,6 +57,21 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
 
 /// [`project`] against a `Param`: a native k-quant site
 /// ([`super::kquant`]) runs its own kernels, any other weight [`project`].
+/// `silu(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
+/// accelerator k-quant sites at native precision and `x` is a decode row,
+/// else the two projections and the elementwise tail.
+pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
+    if x.dims()[0] == 1
+        && !super::refarith::enabled()
+        && let (Some(g), Some(u)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id))
+        && let (Some(gw), Some(uw)) = (g.gpu_native(), u.gpu_native())
+        && let Some(y) = gw.swiglu(uw, x.clone())
+    {
+        return y;
+    }
+    burn::tensor::activation::silu(project_param(x.clone(), gate)).mul(project_param(x, up))
+}
+
 pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
     match super::kquant::site(&p.id) {
         Some(site) => site.forward(x),
