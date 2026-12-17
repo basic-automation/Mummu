@@ -80,94 +80,6 @@ pub enum AnyLm {
     Qwen35(qwen35::LoadedQwen35),
 }
 
-impl AnyLm {
-    async fn generate(
-        &self,
-        prompt_ids: &[u32],
-        max_tokens: usize,
-        opts: &SamplerOptions,
-        device: &Device,
-        on_token: impl OnToken,
-        constraint: Option<&mut dyn mummu::constrain::Constraint>,
-    ) -> Result<Generated, String> {
-        match self {
-            Self::Qwen2(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::Qwen3(m) => {
-                decode_captured(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::Lfm2(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::Olmoe(m) => {
-                mummu::models::generate_constrained(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-            Self::Qwen35(m) => {
-                decode_captured(
-                    m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-                )
-                .await
-            }
-        }
-    }
-}
-
-/// Decode with the step captured and replayed (`mummu::capture`) where that
-/// applies, and on the ordinary path everywhere else.
-///
-/// It applies to a model wholly on the accelerator: there a decode token is
-/// a thousand-odd kernel launches whose CPU-side cost the replay removes
-/// (the 2B: 17.1 → 11.7 ms/token in f16). The host keeps the ordinary path —
-/// no launches to save, and its fused `DeltaNet` step and packed kernels are
-/// what make CPU decode fast. A model split across the two is not on one
-/// device, so the capture driver itself falls back (`static_capturable`
-/// says no); the decode thread batches it instead. `MUMMU_GRAPH=off` turns
-/// it off.
-async fn decode_captured<M: mummu::capture::StaticDecode + Sync>(
-    m: &M,
-    prompt_ids: &[u32],
-    max_tokens: usize,
-    opts: &SamplerOptions,
-    device: &Device,
-    on_token: impl OnToken,
-    constraint: Option<&mut dyn mummu::constrain::Constraint>,
-) -> Result<Generated, String> {
-    let req = mummu::capture::DecodeRequest {
-        prompt_ids,
-        max_tokens,
-        opts,
-        device,
-        mode: mummu::capture::step_mode(),
-    };
-    if mummu::backend::is_flex(device) || !mummu::capture::applies(m, &req) {
-        return mummu::models::generate_constrained(
-            m, prompt_ids, max_tokens, opts, device, on_token, constraint,
-        )
-        .await;
-    }
-    // A graph replays on the stream of the thread that recorded it, so the
-    // whole generation stays on this thread.
-    // Boxed: the captured driver's state would otherwise sit inline in
-    // every request's future.
-    mummu::capture::on_this_thread(Box::pin(mummu::capture::generate(
-        m, req, on_token, constraint,
-    )))
-    .await
-}
-
 /// Which backend serves generations, decided once per process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendChoice {
@@ -655,9 +567,7 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    let lm = qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?;
-                    tune_qwen3_static(&lm, &tokenizer, &dir.join("config.json"), device);
-                    AnyLm::Qwen3(lm)
+                    AnyLm::Qwen3(qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
@@ -672,6 +582,7 @@ fn load_any(
                     return Err("qwen35 loads from GGUF only (no safetensors import yet)".into());
                 }
             };
+            crate::dispatch::tune_static(&lm, &tokenizer, &dir.join("config.json"), device);
             Ok((lm, tokenizer))
         }
         WeightFormat::Gguf { file } => {
@@ -684,9 +595,7 @@ fn load_any(
                     AnyLm::Qwen2(qwen2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Qwen3 => {
-                    let lm = qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?;
-                    tune_qwen3_static(&lm, &tokenizer, &path, device);
-                    AnyLm::Qwen3(lm)
+                    AnyLm::Qwen3(qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
@@ -722,6 +631,7 @@ fn load_any(
             };
             let mut lm = lm;
             auto_graph(&mut lm, &path, &tokenizer, device);
+            crate::dispatch::tune_static(&lm, &tokenizer, &path, device);
             Ok((lm, tokenizer))
         }
     }
@@ -766,17 +676,6 @@ fn auto_graph(lm: &mut AnyLm, path: &Path, tokenizer: &Tokenizer, device: &Devic
     let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
     if let Err(e) = mummu::auto::tune_graph(graph, &id, enc.get_ids().to_vec(), device) {
         eprintln!("[mummu-serve] graph pool auto-tune skipped: {e}");
-    }
-}
-
-/// The static (captured) decode step is the onboarded graph's and is on
-/// only where auto measured it faster with identical tokens (cached per
-/// weights × machine, so only a first load pays the timing).
-fn tune_qwen3_static(lm: &qwen3::LoadedQwen3, tokenizer: &Tokenizer, weights: &Path, device: &Device) {
-    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
-    match lm.tune_static(&mummu::auto::file_id(weights), enc.get_ids(), device) {
-        Ok(v) => eprintln!("[mummu-serve] static decode step: {}", if v.on { "on" } else { "off" }),
-        Err(e) => eprintln!("[mummu-serve] static decode tune skipped: {e}"),
     }
 }
 
