@@ -10,7 +10,7 @@
 //! machine load lands on both alike.
 //!
 //! With `ppl <file>` it also reports perplexity over the file the way
-//! `llama-perplexity -c 512` does: 512-token chunks (special tokens as the tokenizer adds them), the second half
+//! `llama-perplexity -c 512` does: 512-token chunks, first token replaced by BOS when the tokenizer adds one, the second half
 //! of each chunk scored.
 
 use std::time::Instant;
@@ -143,12 +143,18 @@ fn main() {
     let tg128 = 128.0 / tg(&g, 128, &dev);
     let ppl = ppl_file.map(|f| {
         let text = std::fs::read_to_string(&f).expect("ppl text");
-        let ids = tok.encode(text.as_str(), true).unwrap().get_ids().to_vec();
+        let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
+        // llama-perplexity's convention: when the tokenizer adds a BOS, every
+        // chunk's first token becomes BOS (an LFM-style attention sink needs it).
+        let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
         let (ctx, mut nll, mut cnt, mut agree) = (512usize, 0f64, 0usize, 0usize);
         let mut chunks = 0;
         let t = now();
         for chunk in ids.chunks_exact(ctx).take(4) {
-            let toks: Vec<u32> = chunk.to_vec();
+            let mut toks: Vec<u32> = chunk.to_vec();
+            if let Some(b) = bos {
+                toks[0] = b;
+            }
             let half = ctx / 2;
             let mut c = g.new_cache();
             let mut l = logits(g.forward(&toks[..half], 0, &mut c, &dev));

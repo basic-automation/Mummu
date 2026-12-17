@@ -43,19 +43,19 @@ la() { cut -d' ' -f1 /proc/loadavg; }
 run_mummu() { # model dev tag [ppl]
 	local extra=()
 	[ "${4:-}" = ppl ] && extra=(ppl "$wt")
-	/usr/bin/time -v -o "$raw/$3.time" "$mummu" "$1" "$2" "${extra[@]}" 2>"$raw/$3.err" \
+	python3 "$here/bench/timev.py" "$raw/$3.time" "$mummu" "$1" "$2" "${extra[@]}" 2>"$raw/$3.err" \
 		| sed -n 's/^COMPETE_JSON //p' > "$raw/$3.json" || echo '{}' > "$raw/$3.json"
 }
 run_llama() { # model bin dev tag
 	local ngl=0; [ "$3" = cuda ] && ngl=99
 	local la0; la0=$(la)
-	/usr/bin/time -v -o "$raw/$4.time" "$2/llama-bench" -m "$1" -ngl $ngl -p 128,512,4096 -n 128 -r 1 -o json \
+	python3 "$here/bench/timev.py" "$raw/$4.time" "$2/llama-bench" -m "$1" -ngl $ngl -p 128,512,4096 -n 128 -r 1 -o json \
 		> "$raw/$4.json" 2>"$raw/$4.err" || echo '[]' > "$raw/$4.json"
 	echo "$la0" > "$raw/$4.load"
 	# Load (cold/warm alike: whatever the page cache holds) = a 1-token run's wall.
 	local t0 t1; t0=$(date +%s.%N)
 	"$2/llama-bench" -m "$1" -ngl $ngl -p 1 -n 0 -r 1 -o json >/dev/null 2>&1 || true
-	t1=$(date +%s.%N); echo "$t1 - $t0" | bc > "$raw/$4.loadwall"
+	t1=$(date +%s.%N); python3 -c "import sys;print(float(sys.argv[2])-float(sys.argv[1]))" "$t0" "$t1" > "$raw/$4.loadwall"
 }
 
 strata=null
