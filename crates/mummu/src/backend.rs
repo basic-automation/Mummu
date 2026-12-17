@@ -86,9 +86,10 @@ fn gpu_candidates_with(vendor_ok: fn(&str) -> bool) -> Vec<GpuCandidate> {
 /// - `"cuda"`: checks `/sys/module/nvidia/version`
 /// - `"rocm"`: checks `/sys/module/amdgpu/version`
 ///
-/// Returns `true` for any unknown name (future-proofing). Always returns
-/// `true` when the file is unreadable (the probe will catch a broken
-/// runtime at race time).
+/// Returns `true` for any unknown name (future-proofing). Returns `false`
+/// when the version file is missing or unreadable, which omits that vendor's
+/// candidate: conservative by design — an unusable vendor handle would only
+/// be caught later at race/probe time, so we prefer racing on what remains.
 fn vendor_driver_present(name: &str) -> bool {
     let path = match name {
         "cuda" => "/sys/module/nvidia/version",
