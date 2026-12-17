@@ -50,17 +50,28 @@ pub struct GpuCandidate {
 /// this machine is [`gpu_race`]'s question.
 #[must_use]
 pub fn gpu_candidates() -> Vec<GpuCandidate> {
+    gpu_candidates_with(vendor_driver_present)
+}
+
+/// Like [`gpu_candidates`] but with an injectable vendor-presence predicate
+/// (`#[cfg(test)]` seam: tests pass a mock to simulate a GPU-less machine
+/// without removing hardware).
+fn gpu_candidates_with(vendor_ok: fn(&str) -> bool) -> Vec<GpuCandidate> {
     let mut v = Vec::new();
     #[cfg(feature = "cuda")]
-    v.push(GpuCandidate {
-        name: "cuda",
-        device: cuda_device(),
-    });
+    if vendor_ok("cuda") {
+        v.push(GpuCandidate {
+            name: "cuda",
+            device: cuda_device(),
+        });
+    }
     #[cfg(feature = "rocm")]
-    v.push(GpuCandidate {
-        name: "rocm",
-        device: rocm_device(),
-    });
+    if vendor_ok("rocm") {
+        v.push(GpuCandidate {
+            name: "rocm",
+            device: rocm_device(),
+        });
+    }
     if inventory().has_gpu() {
         v.push(GpuCandidate {
             name: "wgpu",
@@ -68,6 +79,24 @@ pub fn gpu_candidates() -> Vec<GpuCandidate> {
         });
     }
     v
+}
+
+/// Is the vendor's kernel driver module loaded on this machine?
+///
+/// - `"cuda"`: checks `/sys/module/nvidia/version`
+/// - `"rocm"`: checks `/sys/module/amdgpu/version`
+///
+/// Returns `true` for any unknown name (future-proofing). Returns `false`
+/// when the version file is missing or unreadable, which omits that vendor's
+/// candidate: conservative by design — an unusable vendor handle would only
+/// be caught later at race/probe time, so we prefer racing on what remains.
+fn vendor_driver_present(name: &str) -> bool {
+    let path = match name {
+        "cuda" => "/sys/module/nvidia/version",
+        "rocm" => "/sys/module/amdgpu/version",
+        _ => return true,
+    };
+    std::fs::metadata(path).is_ok()
 }
 
 /// The outcome of the runtime race.
@@ -161,8 +190,28 @@ fn gpu_race_cached() -> Option<burn::tensor::Device> {
         .map(|c| c.device)
 }
 
+/// Read the version of the first NVIDIA kernel module found
+/// (`/sys/module/nvidia/version`). Returns `None` when the module is not
+/// loaded or the file is unreadable — the key then falls back to the
+/// driver-agnostic form (a driver update after a cached race will re-race).
+fn nvidia_driver_version() -> Option<String> {
+    let v = std::fs::read_to_string("/sys/module/nvidia/version").ok()?;
+    let v = v.trim().to_string();
+    if v.is_empty() { None } else { Some(v) }
+}
+
+/// Stable key for the GPU race, scoped to candidate names, adapter identity
+/// *and* driver version (so a driver update invalidates the cached winner).
 fn race_key(names: &[&str], adapter: &str) -> String {
-    format!("gpu-race-v3-{}-{}", names.join("+"), adapter)
+    let driver = nvidia_driver_version()
+        .or_else(|| {
+            std::fs::read_to_string("/sys/module/amdgpu/version")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    format!("gpu-race-v4-{}-{}-{}", names.join("+"), adapter, driver)
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
@@ -1407,6 +1456,84 @@ mod tests {
             cpu.total_ram_bytes.map(|b| b >> 30),
         );
         eprintln!("[mummu] policy: {}", device_label());
+    }
+
+    #[test]
+    fn gpu_candidates_with_vendor_absent_omits_cuda() {
+        // Simulate a machine where CUDA's kernel module is absent.
+        let cands = gpu_candidates_with(|name| name != "cuda");
+        // cuda must not appear; wgpu may still be present (this box has a GPU).
+        assert!(
+            cands.iter().all(|c| c.name != "cuda"),
+            "cuda must be absent when vendor_driver_present('cuda') is false"
+        );
+    }
+
+    #[test]
+    fn gpu_candidates_with_all_vendors_absent_leaves_only_wgpu() {
+        // Simulate a machine with no vendor GPU driver.
+        let cands = gpu_candidates_with(|_| false);
+        // Only wgpu can appear, and only when the inventory has a GPU.
+        for c in &cands {
+            assert_eq!(
+                c.name, "wgpu",
+                "only wgpu is valid when no vendor driver is present"
+            );
+        }
+        // If the box has a GPU, wgpu must be present.
+        if inventory().has_gpu() {
+            assert!(cands.iter().any(|c| c.name == "wgpu"));
+        }
+    }
+
+    #[test]
+    fn race_key_version_updated_to_v4() {
+        // The key now includes the driver version. Assert the version bump.
+        let key = race_key(&["cuda", "wgpu"], "NVIDIA_RTX_4070-Wgpu");
+        assert!(
+            key.starts_with("gpu-race-v4-"),
+            "race_key should produce v4 keys, got: {key}"
+        );
+    }
+
+    #[test]
+    fn race_key_different_adapters_differ() {
+        let a = race_key(&["cuda", "wgpu"], "adapter-one");
+        let b = race_key(&["cuda", "wgpu"], "adapter-two");
+        assert_ne!(a, b, "different adapters must produce different keys");
+    }
+
+    #[test]
+    fn race_key_different_candidates_differ() {
+        let a = race_key(&["cuda"], "adapter");
+        let b = race_key(&["wgpu"], "adapter");
+        assert_ne!(a, b, "different candidates must produce different keys");
+    }
+
+    #[test]
+    fn vendor_driver_present_returns_true_for_known_vendor_on_this_box() {
+        // This box has an NVIDIA GPU, so cuda driver must be present.
+        assert!(vendor_driver_present("cuda"), "nvidia driver should be present on this box");
+    }
+
+    #[test]
+    fn vendor_driver_present_unknown_name_returns_true() {
+        // Unknown names are treated as "present" (future-proofing).
+        assert!(vendor_driver_present("future-gpu"));
+        assert!(vendor_driver_present(""));
+    }
+
+    #[test]
+    fn nvidia_driver_version_reads_version_on_nvidia_box() {
+        let v = nvidia_driver_version();
+        assert!(v.is_some(), "nvidia driver version should be readable on this box");
+        let v = v.unwrap();
+        assert!(!v.is_empty(), "driver version must be non-empty");
+        // Must contain a dot (semantic version or similar).
+        assert!(
+            v.contains('.'),
+            "driver version {v:?} looks like a version string"
+        );
     }
 }
 
