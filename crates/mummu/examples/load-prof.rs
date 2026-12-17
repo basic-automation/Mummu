@@ -10,6 +10,11 @@ fn hwm_mib() -> u64 {
         / 1024
 }
 fn main() {
+    // Let a sampling profiler (eu-stack) attach under Yama ptrace_scope 1.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
+    }
     let a: Vec<String> = std::env::args().collect();
     let path = std::path::PathBuf::from(&a[1]);
     let dev = match a.get(2).map_or("cpu", String::as_str) {

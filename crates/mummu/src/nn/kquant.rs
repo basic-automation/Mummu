@@ -112,6 +112,21 @@ impl std::fmt::Debug for Blocks {
     }
 }
 
+impl Blocks {
+    /// Bytes `r` of these blocks, sharing the map when mapped (an expert
+    /// of a fused GGUF bank is a window of the bank).
+    #[must_use]
+    pub fn window(&self, r: std::ops::Range<usize>) -> Self {
+        match self {
+            Self::Owned(v) => Self::Owned(v[r].to_vec()),
+            Self::Mapped(m, w) => {
+                assert!(r.end <= w.len(), "window past the blocks");
+                Self::Mapped(m.clone(), w.start + r.start..w.start + r.end)
+            }
+        }
+    }
+}
+
 impl From<Vec<u8>> for Blocks {
     fn from(v: Vec<u8>) -> Self {
         Self::Owned(v)
@@ -1766,9 +1781,18 @@ pub fn precision_setting(group: &str, mode: u8) -> Option<usize> {
     modes.iter().position(|&m| m == mode)
 }
 
+/// Most a precision alternative may hold, as a multiple of the group's
+/// native bytes. A setting is a copy of every weight: past this the race
+/// itself would multiply the model's peak memory (f32 of a 4-bit MoE is
+/// 7x the file, 28 GB for OLMoE-1B-7B) for a setting the bandwidth-bound
+/// decode cannot win. Q8 of a 4-bit file (~1.9x) and f32 of an 8-bit
+/// one (~3.8x) stay in the race.
+const MAX_ALT_OVER_NATIVE: u64 = 4;
+
 fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
     let need: u64 = sites.iter().map(|s| s.extra_bytes(mode)).sum();
-    crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
+    let native: u64 = sites.iter().map(|s| s.w.bytes() as u64).sum();
+    need <= MAX_ALT_OVER_NATIVE * native && crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
 }
 
 /// The precision `group`'s native sites run at now (`None`: no sites) —
