@@ -36,6 +36,8 @@ enum Idx {
     Kv { store: usize, at: usize },
     Delta(usize),
     Host(usize),
+    /// A short conv's rolling window, entry `j` of [`GraphStatic::conv`].
+    Conv(usize),
     /// Per-slot dynamic state, entry `j` of [`GraphStatic::per_slot`].
     PerSlot(usize),
 }
@@ -45,6 +47,9 @@ pub struct GraphStatic {
     kv: Vec<(Device, StaticKv)>,
     delta: Vec<DeltaStatic>,
     host: Vec<DeltaHost>,
+    /// Short-conv windows, `[slots, d, K-1]` each, on the node's device:
+    /// written in place, so the step stays capturable.
+    conv: Vec<Tensor<3>>,
     /// `per_slot[j][slot]`.
     per_slot: Vec<Vec<NodeState>>,
     /// Kinds of `per_slot` entries (for fresh slots).
@@ -71,6 +76,12 @@ impl GraphStatic {
             Idx::Host(h) => Err(&mut self.host[h]),
             _ => unreachable!("a DeltaNet node's state is DeltaNet"),
         }
+    }
+
+    /// The rolling window of short-conv state `state`.
+    pub(super) fn conv(&mut self, state: usize) -> &mut Tensor<3> {
+        let Idx::Conv(c) = self.index[state] else { unreachable!("a short conv's state is a conv window") };
+        &mut self.conv[c]
     }
 
     /// Slot `slot`'s dynamic state of graph state `state`.
@@ -101,6 +112,7 @@ fn snapshot_node(s: &NodeState) -> NodeState {
 pub struct GraphMark {
     delta: Vec<(Tensor<3>, Tensor<4>)>,
     host: Vec<(Vec<f32>, Vec<f32>)>,
+    conv: Vec<Tensor<3>>,
     per_slot: Vec<Vec<NodeState>>,
 }
 
@@ -117,6 +129,7 @@ impl StaticState for GraphStatic {
                 .map(|d| (crate::nn::static_kv::copy_of(&d.conv), crate::nn::static_kv::copy_of(&d.state)))
                 .collect(),
             host: self.host.iter().map(|h| (h.conv.clone(), h.state.clone())).collect(),
+            conv: self.conv.iter().map(crate::nn::static_kv::copy_of).collect(),
             per_slot: self.per_slot.iter().map(|v| v.iter().map(snapshot_node).collect()).collect(),
         }
     }
@@ -129,6 +142,9 @@ impl StaticState for GraphStatic {
         for (h, (conv, state)) in self.host.iter_mut().zip(mark.host) {
             h.conv.copy_from_slice(&conv);
             h.state.copy_from_slice(&state);
+        }
+        for (c, m) in self.conv.iter_mut().zip(mark.conv) {
+            crate::nn::static_kv::overwrite(c, m);
         }
         self.per_slot = mark.per_slot;
     }
@@ -158,6 +174,11 @@ impl StaticState for GraphStatic {
         for h in &mut self.host {
             h.resize(slots);
         }
+        for c in &mut self.conv {
+            let [_, d, taps] = c.dims();
+            *c = Tensor::<3>::zeros([slots, d, taps], (&c.device(), c.dtype()))
+                .slice_assign([0..kept, 0..d, 0..taps], c.clone().narrow(0, 0, kept));
+        }
         for (v, kind) in self.per_slot.iter_mut().zip(&self.per_slot_kind) {
             v.truncate(slots);
             v.resize_with(slots, || NodeState::fresh(*kind));
@@ -174,6 +195,9 @@ impl StaticState for GraphStatic {
         }
         for h in &mut self.host {
             h.move_slot(from, to);
+        }
+        for c in &mut self.conv {
+            crate::nn::static_kv::move_row(c, from, to);
         }
         for v in &mut self.per_slot {
             let s = snapshot_node(&v[from]);
@@ -262,7 +286,8 @@ impl Graph {
             && self.state.iter().all(|k| match k {
                 StateKind::Kv => true,
                 StateKind::Delta => !host_delta(device),
-                StateKind::Conv | StateKind::Ple | StateKind::Memory | StateKind::Index => false,
+                StateKind::Conv => true,
+                StateKind::Ple | StateKind::Memory | StateKind::Index => false,
             })
             && self.nodes.iter().all(|n| match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
@@ -283,6 +308,17 @@ impl Graph {
     fn kv_config(&self, slots: usize, max_ctx: usize, layers: usize) -> Option<StaticKvConfig> {
         let (kv_heads, head_dim, rope_dim, rope_theta) = self.static_kv_shape()??;
         Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope_dim, rope_theta })
+    }
+
+    /// Per graph state: a short conv's `(d, K-1)` window, `(0, 0)` else.
+    fn conv_dims(&self) -> Vec<(usize, usize)> {
+        let mut out = vec![(0, 0); self.state.len()];
+        for n in &self.nodes {
+            if let Block::ShortConv { conv, kernel, state } = &n.block {
+                out[*state] = (conv.conv.weight.val().dims()[0], kernel - 1);
+            }
+        }
+        out
     }
 
     fn delta_dims(&self) -> Vec<([usize; 2], [usize; 3])> {
@@ -317,7 +353,18 @@ impl Graph {
                 (slots * (c * t + h * k * v)) as u64 * width
             })
             .sum();
-        kv + delta
+        let cdims = self.conv_dims();
+        let conv: u64 = self
+            .state
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| **k == StateKind::Conv && self.state_device(*i, device) == *device)
+            .map(|(i, _)| {
+                let (d, t) = cdims[i];
+                (slots * d * t) as u64 * crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64
+            })
+            .sum();
+        kv + delta + conv
     }
 
     /// A zeroed static state for `slots` sequences of `max_ctx` positions.
@@ -334,7 +381,8 @@ impl Graph {
             kv.push((d.clone(), StaticKv::new(cfg, &d)));
         }
         let dims = self.delta_dims();
-        let (mut delta, mut host, mut per_slot, mut per_slot_kind) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let cdims = self.conv_dims();
+        let (mut delta, mut host, mut conv, mut per_slot, mut per_slot_kind) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (i, k) in self.state.iter().enumerate() {
             match k {
                 StateKind::Kv if matches!(index[i], Idx::Kv { .. }) => {}
@@ -361,6 +409,12 @@ impl Graph {
                         });
                     }
                 }
+                StateKind::Conv => {
+                    let dev = self.state_device(i, device);
+                    let (d, t) = cdims[i];
+                    index[i] = Idx::Conv(conv.len());
+                    conv.push(Tensor::<3>::zeros([slots, d, t], (&dev, crate::backend::float_dtype(&dev))));
+                }
                 kind => {
                     index[i] = Idx::PerSlot(per_slot.len());
                     per_slot.push((0..slots).map(|_| NodeState::fresh(*kind)).collect());
@@ -368,7 +422,7 @@ impl Graph {
                 }
             }
         }
-        GraphStatic { kv, delta, host, per_slot, per_slot_kind, index, shape: (slots, max_ctx) }
+        GraphStatic { kv, delta, host, conv, per_slot, per_slot_kind, index, shape: (slots, max_ctx) }
     }
 
     /// One static decode step for the state's first `k` slots (see
@@ -434,6 +488,13 @@ impl Graph {
                     let state = state.to_device(&dev).cast(sd);
                     dst.conv = dst.conv.clone().slice_assign([slot..slot + 1, 0..c, 0..t], conv);
                     dst.state = dst.state.clone().slice_assign([slot..slot + 1, 0..h, 0..k, 0..v], state);
+                }
+                (Idx::Conv(c), NodeState::Conv(window)) => {
+                    let dst = &mut st.conv[c];
+                    let [_, d, t] = dst.dims();
+                    let (dev, dt) = (dst.device(), dst.dtype());
+                    let w = window.as_ref().expect("seed_static: a prefilled conv window").clone().to_device(&dev).cast(dt);
+                    *dst = dst.clone().slice_assign([slot..slot + 1, 0..d, 0..t], w);
                 }
                 (Idx::PerSlot(j), s) => st.per_slot[j][slot] = snapshot_node(s),
                 _ => unreachable!("static index matches the graph's state kinds"),

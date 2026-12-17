@@ -84,6 +84,26 @@ impl ShortConv {
         let conv_out = conv_out.swap_dims(1, 2); // [b, t, d]
         super::linear(&self.out_proj, cc.mul(conv_out)) // output gate + proj (the one linear path: packed weights)
     }
+
+    /// One decode step over the first `k` rows of a fixed `[slots, d, K-1]`
+    /// window (the static decode): `x` is `[k, 1, d]`. The window is written
+    /// in place, so a captured step reads and rolls the same buffer on every
+    /// replay. The same weighted sum as [`causal_conv`]'s decode branch.
+    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>) -> Tensor<3> {
+        let [k, t, d] = x.dims();
+        assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
+        let kk = kernel_len;
+        let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
+        let bb = bcx.clone().narrow(2, 0, d);
+        let cc = bcx.clone().narrow(2, d, d);
+        let xx = bcx.narrow(2, 2 * d, d);
+        let bx = bb.mul(xx).swap_dims(1, 2); // [k, d, 1]
+        let full = Tensor::cat(vec![window.clone().narrow(0, 0, k).cast(bx.dtype()), bx], 2); // [k, d, K]
+        let taps = self.conv.weight.val().reshape([1, d, kk]);
+        let conv_out = full.clone().mul(taps).sum_dim(2); // [k, d, 1]
+        super::static_kv::overwrite(window, full.narrow(2, 1, kk - 1));
+        super::linear(&self.out_proj, cc.mul(conv_out.swap_dims(1, 2)))
+    }
 }
 
 /// The depthwise causal conv over `x_cm` `[b, d, t]` (channel-major), with
