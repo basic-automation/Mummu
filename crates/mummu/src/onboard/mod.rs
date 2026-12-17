@@ -17,7 +17,6 @@
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
 pub mod diag;
-pub mod exec_pool;
 pub mod ingest;
 pub mod ir;
 pub mod layers;

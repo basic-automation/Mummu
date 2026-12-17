@@ -66,11 +66,6 @@ fn main() {
     if arg3 == "auto" {
         mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(std::path::Path::new(&a[1])), tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec(), &device).expect("tune");
     }
-    // A/B: `e<N>` after the mode forces the CPU executor (0 = rayon).
-    if let Some(n) = a.get(4).and_then(|s| s.strip_prefix('e')).and_then(|s| s.parse().ok()) {
-        mummu::onboard::exec_pool::set_threads(n);
-    }
-    println!("exec threads {}", mummu::onboard::exec_pool::threads());
     let think = if g.mtp.is_some() { " thinking\n\n response\n\n" } else { "" };
     let text = format!("<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n{think}");
     let prompt = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
