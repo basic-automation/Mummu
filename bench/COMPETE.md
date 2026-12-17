@@ -59,6 +59,20 @@ Strata: endpoint not running at bench time; not started (read-only rule). No Str
 - **Load + memory:** Mummu load 27-54 s (warm) vs llama.cpp <1 s on CUDA; peak RSS 4.4-11.7 GiB vs
   1.1-1.9 GiB; Mummu CUDA VRAM 4.4 / 6.9 GiB (llama.cpp VRAM not captured). Cold vs warm load barely
   differ, so load time is compute (dequant/repack), not I/O.
-- **Quality:** Qwen PPL matches llama.cpp (9.99-10.03 vs 9.97). LFM2.5 is 21.75 vs 19.01 (+14 %)
-  on the same 4 chunks — a real quality gap to chase (the LFM mummu-cpu PPL from this run used a
-  chunking without per-chunk BOS and was dropped; CUDA was rerun with the fix).
+- **Quality:** the LFM2.5 "+14 %" (21.75 vs 19.01) was a harness artefact, not a model gap: Mummu
+  tokenized the text without the leading BOS llama-perplexity prepends, so every 512-token chunk
+  boundary was shifted by one token and different rows were scored. Token-aligned (`bench/xkl.sh`,
+  llama.cpp's own ids/chunks, its `--kl-divergence-base` log-probs; Mummu CUDA, 4 chunks, 1020 rows):
+
+  | model | Mummu PPL | llama.cpp PPL (printed) | llama.cpp PPL (from base file) | mean KL | max KL | top-1 same |
+  |---|---|---|---|---|---|---|
+  | LFM2.5-1.2B Q4_K_M | 18.76 | 19.01 | 18.88 | 0.0050 | 0.079 | 96.96 % |
+  | Qwen2.5-1.5B Q4_K_M | 9.92 | 9.97 | 9.89 | 0.0065 | 0.122 | 95.39 % |
+  | OLMoE-1B-7B Q4_K_M | 9.36 | 9.30 | 9.25 | 0.0119 | 0.281 | 95.78 % |
+
+  "printed" is llama-perplexity's exact PPL; "from base file" is recomputed from its uint16 log-probs
+  (clamped at max-16), which reads low — compare Mummu to "printed".
+
+  Tokenizers are identical to llama.cpp's on the slice for all three. `compete.rs` now chunks the
+  llama.cpp way (BOS-prefixed stream, rows `ctx/2..ctx-2`), so its `ppl` column is comparable.
+  OLMoE is the one residual (+0.6 % PPL vs printed, KL 0.012, roughly 2x the dense models): open.

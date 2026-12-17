@@ -10,8 +10,8 @@
 //! machine load lands on both alike.
 //!
 //! With `ppl <file>` it also reports perplexity over the file the way
-//! `llama-perplexity -c 512` does: 512-token chunks, first token replaced by BOS when the tokenizer adds one, the second half
-//! of each chunk scored.
+//! `llama-perplexity -c 512` does: 512-token chunks, the text tokenized with BOS, first token of each chunk replaced by BOS,
+//! positions `ctx/2..ctx-2` scored (token-aligned with llama.cpp; `xkl` checks it).
 
 use std::time::Instant;
 
@@ -143,9 +143,13 @@ fn main() {
     let tg128 = 128.0 / tg(&g, 128, &dev);
     let ppl = ppl_file.map(|f| {
         let text = std::fs::read_to_string(&f).expect("ppl text");
-        let ids = tok.encode(text.as_str(), false).unwrap().get_ids().to_vec();
-        // llama-perplexity's convention: when the tokenizer adds a BOS, every
-        // chunk's first token becomes BOS (an LFM-style attention sink needs it).
+        // llama-perplexity's convention exactly (token-aligned; see `xkl`):
+        // the whole text is tokenized with the vocab's BOS prepended, cut into
+        // `ctx`-token chunks, each chunk's first token replaced by BOS, and
+        // positions `ctx/2..ctx-2` scored against the next token. Tokenizing
+        // without the leading BOS shifts every chunk boundary by one token,
+        // which moved LFM2.5 PPL from 18.8 to 21.75 with identical logits.
+        let ids = tok.encode(text.as_str(), true).unwrap().get_ids().to_vec();
         let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
         let (ctx, mut nll, mut cnt, mut agree) = (512usize, 0f64, 0usize, 0usize);
         let mut chunks = 0;
@@ -155,16 +159,16 @@ fn main() {
             if let Some(b) = bos {
                 toks[0] = b;
             }
-            let half = ctx / 2;
+            let first = ctx / 2;
             let mut c = g.new_cache();
-            let mut l = logits(g.forward(&toks[..half], 0, &mut c, &dev));
-            for i in half..toks.len() {
-                nll -= log_softmax_at(&l, toks[i]);
-                agree += usize::from(argmax(&l) == toks[i]);
-                cnt += 1;
-                if i + 1 < toks.len() {
+            let mut l = logits(g.forward(&toks[..=first], 0, &mut c, &dev));
+            for i in first..toks.len() - 1 {
+                if i > first {
                     l = logits(g.forward(&toks[i..=i], i, &mut c, &dev));
                 }
+                nll -= log_softmax_at(&l, toks[i + 1]);
+                agree += usize::from(argmax(&l) == toks[i + 1]);
+                cnt += 1;
             }
             chunks += 1;
         }
