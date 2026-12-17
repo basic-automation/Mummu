@@ -99,8 +99,14 @@ impl KQuantWeight {
     /// `None` when `inp` is not whole blocks or the byte count is off.
     #[must_use]
     pub fn new(kind: Kind, out: usize, inp: usize, bytes: Vec<u8>) -> Option<Self> {
-        (inp.is_multiple_of(kind.block()) && bytes.len() == out * inp / kind.block() * kind.block_bytes())
-            .then_some(Self { kind, out, inp, bytes })
+        (inp.is_multiple_of(kind.block())
+            && bytes.len() == out * inp / kind.block() * kind.block_bytes())
+        .then_some(Self {
+            kind,
+            out,
+            inp,
+            bytes,
+        })
     }
 
     fn row_bytes(&self) -> usize {
@@ -134,10 +140,12 @@ impl KQuantWeight {
         use rayon::prelude::*;
         let rb = self.row_bytes();
         let mut v = vec![0f32; self.out * self.inp];
-        v.par_chunks_mut(self.inp).zip(self.bytes.par_chunks(rb)).for_each(|(dst, src)| {
-            let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
-            dst.copy_from_slice(&row);
-        });
+        v.par_chunks_mut(self.inp)
+            .zip(self.bytes.par_chunks(rb))
+            .for_each(|(dst, src)| {
+                let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
+                dst.copy_from_slice(&row);
+            });
         v
     }
 
@@ -155,17 +163,31 @@ impl KQuantWeight {
         (0..out.div_ceil(TILE)).into_par_iter().for_each(|t| {
             let o0 = t * TILE;
             let nt = TILE.min(out - o0);
-            let tile = crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb]).expect("whole blocks");
+            let tile =
+                crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb])
+                    .expect("whole blocks");
             // SAFETY: each task writes only columns [o0, o0+nt) of `y`;
             // strides describe `x` [m, inp], `tile`ᵀ [inp, nt] and `y`.
             unsafe {
                 gemm::gemm(
-                    m, nt, inp,
-                    (yp as *mut f32).add(o0), 1, out as isize,
+                    m,
+                    nt,
+                    inp,
+                    (yp as *mut f32).add(o0),
+                    1,
+                    out as isize,
                     false,
-                    x.as_ptr(), 1, inp as isize,
-                    tile.as_ptr(), inp as isize, 1,
-                    0.0, 1.0, false, false, false,
+                    x.as_ptr(),
+                    1,
+                    inp as isize,
+                    tile.as_ptr(),
+                    inp as isize,
+                    1,
+                    0.0,
+                    1.0,
+                    false,
+                    false,
+                    false,
                     gemm::Parallelism::None,
                 );
             }
@@ -206,7 +228,11 @@ impl Acts {
         let nb = inp / bl;
         let mut qs = vec![0i8; m * inp];
         let mut d = vec![0f32; m * nb];
-        let mut bsums = if kind == Kind::Q80 { Vec::new() } else { vec![0i32; m * nb * 16] };
+        let mut bsums = if kind == Kind::Q80 {
+            Vec::new()
+        } else {
+            vec![0i32; m * nb * 16]
+        };
         for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
             if kind == Kind::Q80 {
                 // quantize_row_q8_0_ref: d = amax/127 stored as f16.
@@ -239,7 +265,13 @@ impl Acts {
                 d[b] = 1.0 / iscale;
             }
         }
-        Self { m, nb, qs, d, bsums }
+        Self {
+            m,
+            nb,
+            qs,
+            d,
+            bsums,
+        }
     }
 }
 
@@ -284,7 +316,11 @@ fn unpack(kind: Kind, b: &[u8], u: &mut Unpacked) {
                 u.sc[j] = s;
                 u.mn[j] = m;
             }
-            let (qh, qs): (&[u8], &[u8]) = if kind == Kind::Q5K { (&b[16..48], &b[48..176]) } else { (&[], &b[16..144]) };
+            let (qh, qs): (&[u8], &[u8]) = if kind == Kind::Q5K {
+                (&b[16..48], &b[48..176])
+            } else {
+                (&[], &b[16..144])
+            };
             for c in 0..4 {
                 let q = &qs[c * 32..c * 32 + 32];
                 let (lo, hi) = u.q[c * 64..c * 64 + 64].split_at_mut(32);
@@ -359,12 +395,24 @@ fn kblock_dot(kind: Kind, u: &Unpacked, aq: &[i8], ad: f32, bs: &[i32]) -> f32 {
 /// Output rows `[o0, o0 + n)` for every activation row; `y` is
 /// `[m, out]`, written through `put(row, col, value)`.
 #[inline(always)]
-fn rows_generic(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+fn rows_generic(
+    w: &KQuantWeight,
+    a: &Acts,
+    o0: usize,
+    n: usize,
+    put: &mut dyn FnMut(usize, usize, f32),
+) {
     let rb = w.row_bytes();
     let bb = w.kind.block_bytes();
     let inp = w.inp;
     let mut acc = vec![0f32; a.m];
-    let mut u = Unpacked { q: [0; QK], sc: [0; 16], mn: [0; 8], d: 0.0, dmin: 0.0 };
+    let mut u = Unpacked {
+        q: [0; QK],
+        sc: [0; 16],
+        mn: [0; 8],
+        d: 0.0,
+        dmin: 0.0,
+    };
     for o in o0..o0 + n {
         let row = &w.bytes[o * rb..(o + 1) * rb];
         acc.iter_mut().for_each(|v| *v = 0.0);
@@ -381,7 +429,11 @@ fn rows_generic(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn F
                 unpack(w.kind, blk, &mut u);
                 for (r, s) in acc.iter_mut().enumerate() {
                     let aq = &a.qs[r * inp + b * QK..];
-                    let bs = if a.bsums.is_empty() { &[][..] } else { &a.bsums[(r * a.nb + b) * 16..] };
+                    let bs = if a.bsums.is_empty() {
+                        &[][..]
+                    } else {
+                        &a.bsums[(r * a.nb + b) * 16..]
+                    };
                     *s += kblock_dot(w.kind, &u, aq, a.d[r * a.nb + b], bs);
                 }
             }
@@ -403,7 +455,13 @@ fn rows_generic(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn F
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_lines, clippy::cast_ptr_alignment)]
-unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+unsafe fn rows_avx2(
+    w: &KQuantWeight,
+    a: &Acts,
+    o0: usize,
+    n: usize,
+    put: &mut dyn FnMut(usize, usize, f32),
+) {
     use std::arch::x86_64::*;
     #[inline(always)]
     fn hsum(v: __m256i) -> i32 {
@@ -441,7 +499,11 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
         let qp = q.0.as_mut_ptr();
         let mut scv = [_mm256_setzero_si256(); 8];
         // Q4K/Q5K: mins in `hadd` pair order; Q6K: the 16 scales as i32.
-        let (mut mnv, mut sc_lo, mut sc_hi) = (_mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256());
+        let (mut mnv, mut sc_lo, mut sc_hi) = (
+            _mm256_setzero_si256(),
+            _mm256_setzero_si256(),
+            _mm256_setzero_si256(),
+        );
         let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
         let ones = _mm256_set1_epi16(1);
         let m4 = _mm256_set1_epi8(0x0F);
@@ -464,7 +526,8 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
                     let mut ax = [_mm256_setzero_si256(); 4];
                     for k in 0..nq {
                         let bk = blk.add(k * bb);
-                        wd[k] = f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
+                        wd[k] =
+                            f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
                         wq[k] = _mm256_loadu_si256(bk.add(2).cast());
                         ax[k] = _mm256_abs_epi8(wq[k]);
                     }
@@ -472,7 +535,10 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
                         let mut p = [_mm256_setzero_si256(); 4];
                         for k in 0..nq {
                             let aq = _mm256_loadu_si256(qs.add(r * inp + (b + k) * 32).cast());
-                            p[k] = _mm256_madd_epi16(_mm256_maddubs_epi16(ax[k], _mm256_sign_epi8(aq, wq[k])), ones);
+                            p[k] = _mm256_madd_epi16(
+                                _mm256_maddubs_epi16(ax[k], _mm256_sign_epi8(aq, wq[k])),
+                                ones,
+                            );
                         }
                         let dots = hsum4(p[0], p[1], p[2], p[3]);
                         for k in 0..nq {
@@ -492,17 +558,38 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
                             scv[j] = _mm256_set1_epi16(sc[j] as i16);
                         }
                         // `hadd(bs[0..8], bs[8..16])` lane order.
-                        mnv = _mm256_setr_epi32(mn[0], mn[1], mn[4], mn[5], mn[2], mn[3], mn[6], mn[7]);
+                        mnv = _mm256_setr_epi32(
+                            mn[0], mn[1], mn[4], mn[5], mn[2], mn[3], mn[6], mn[7],
+                        );
                         let q5 = w.kind == Kind::Q5K;
-                        let (qh, qsw) = if q5 { (_mm256_loadu_si256(blk.add(16).cast()), blk.add(48)) } else { (_mm256_setzero_si256(), blk.add(16)) };
+                        let (qh, qsw) = if q5 {
+                            (_mm256_loadu_si256(blk.add(16).cast()), blk.add(48))
+                        } else {
+                            (_mm256_setzero_si256(), blk.add(16))
+                        };
                         for c in 0..4 {
                             let v = _mm256_loadu_si256(qsw.add(c * 32).cast());
                             let mut lo = _mm256_and_si256(v, m4);
                             let mut hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), m4);
                             if q5 {
-                                let (u1, u2) = (_mm256_set1_epi8((1u8 << (2 * c)) as i8), _mm256_set1_epi8((2u8 << (2 * c)) as i8));
-                                lo = _mm256_add_epi8(lo, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u1), u1), sixteen));
-                                hi = _mm256_add_epi8(hi, _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, u2), u2), sixteen));
+                                let (u1, u2) = (
+                                    _mm256_set1_epi8((1u8 << (2 * c)) as i8),
+                                    _mm256_set1_epi8((2u8 << (2 * c)) as i8),
+                                );
+                                lo = _mm256_add_epi8(
+                                    lo,
+                                    _mm256_and_si256(
+                                        _mm256_cmpeq_epi8(_mm256_and_si256(qh, u1), u1),
+                                        sixteen,
+                                    ),
+                                );
+                                hi = _mm256_add_epi8(
+                                    hi,
+                                    _mm256_and_si256(
+                                        _mm256_cmpeq_epi8(_mm256_and_si256(qh, u2), u2),
+                                        sixteen,
+                                    ),
+                                );
                             }
                             _mm256_store_si256(qp.add(c * 64).cast(), lo);
                             _mm256_store_si256(qp.add(c * 64 + 32).cast(), hi);
@@ -516,7 +603,9 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
                         }
                         for (j, s) in scv.iter_mut().enumerate() {
                             let (lo, hi) = (sc[2 * j] as i16, sc[2 * j + 1] as i16);
-                            *s = _mm256_setr_epi16(lo, lo, lo, lo, lo, lo, lo, lo, hi, hi, hi, hi, hi, hi, hi, hi);
+                            *s = _mm256_setr_epi16(
+                                lo, lo, lo, lo, lo, lo, lo, lo, hi, hi, hi, hi, hi, hi, hi, hi,
+                            );
                         }
                         sc_lo = _mm256_loadu_si256(sc.as_ptr().cast());
                         sc_hi = _mm256_loadu_si256(sc.as_ptr().add(8).cast());
@@ -526,34 +615,66 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
                             let qh = _mm256_loadu_si256(blk.add(128 + h * 32).cast());
                             let hb = |s: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(s, m3));
                             let y = qp.add(h * 128);
-                            _mm256_store_si256(y.cast(), _mm256_or_si256(_mm256_and_si256(ql0, m4), hb(qh)));
-                            _mm256_store_si256(y.add(32).cast(), _mm256_or_si256(_mm256_and_si256(ql1, m4), hb(_mm256_srli_epi16::<2>(qh))));
-                            _mm256_store_si256(y.add(64).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4), hb(_mm256_srli_epi16::<4>(qh))));
-                            _mm256_store_si256(y.add(96).cast(), _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4), hb(_mm256_srli_epi16::<6>(qh))));
+                            _mm256_store_si256(
+                                y.cast(),
+                                _mm256_or_si256(_mm256_and_si256(ql0, m4), hb(qh)),
+                            );
+                            _mm256_store_si256(
+                                y.add(32).cast(),
+                                _mm256_or_si256(
+                                    _mm256_and_si256(ql1, m4),
+                                    hb(_mm256_srli_epi16::<2>(qh)),
+                                ),
+                            );
+                            _mm256_store_si256(
+                                y.add(64).cast(),
+                                _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4),
+                                    hb(_mm256_srli_epi16::<4>(qh)),
+                                ),
+                            );
+                            _mm256_store_si256(
+                                y.add(96).cast(),
+                                _mm256_or_si256(
+                                    _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4),
+                                    hb(_mm256_srli_epi16::<6>(qh)),
+                                ),
+                            );
                         }
                     }
                     Kind::Q80 => unreachable!(),
                 }
-                let qw: [__m256i; 8] = std::array::from_fn(|j| _mm256_load_si256(qp.add(j * 32).cast()));
+                let qw: [__m256i; 8] =
+                    std::array::from_fn(|j| _mm256_load_si256(qp.add(j * 32).cast()));
                 for (r, s) in acc.iter_mut().enumerate() {
                     let rbk = r * nb + b;
                     let ap = qs.add(r * inp + b * QK);
                     let bs = a.bsums.as_ptr().add(rbk * 16);
-                    let (b0, b1) = (_mm256_loadu_si256(bs.cast()), _mm256_loadu_si256(bs.add(8).cast()));
+                    let (b0, b1) = (
+                        _mm256_loadu_si256(bs.cast()),
+                        _mm256_loadu_si256(bs.add(8).cast()),
+                    );
                     let mut v = _mm256_setzero_si256();
                     for j in 0..8 {
                         let qa = _mm256_loadu_si256(ap.add(j * 32).cast());
-                        v = _mm256_add_epi32(v, _mm256_madd_epi16(_mm256_maddubs_epi16(qw[j], qa), scv[j]));
+                        v = _mm256_add_epi32(
+                            v,
+                            _mm256_madd_epi16(_mm256_maddubs_epi16(qw[j], qa), scv[j]),
+                        );
                     }
                     let ad = *a.d.get_unchecked(rbk);
                     if w.kind == Kind::Q6K {
                         // Σ sc·(q+32)·a − 32·Σ sc·Σa: the signed dot, exactly.
-                        let off = _mm256_add_epi32(_mm256_mullo_epi32(sc_lo, b0), _mm256_mullo_epi32(sc_hi, b1));
+                        let off = _mm256_add_epi32(
+                            _mm256_mullo_epi32(sc_lo, b0),
+                            _mm256_mullo_epi32(sc_hi, b1),
+                        );
                         let isum = hsum(_mm256_sub_epi32(v, _mm256_slli_epi32::<5>(off)));
                         *s += d * ad * isum as f32;
                     } else {
                         let z = _mm256_setzero_si256();
-                        let [isum, msum, _, _] = hsum4(v, _mm256_mullo_epi32(mnv, _mm256_hadd_epi32(b0, b1)), z, z);
+                        let [isum, msum, _, _] =
+                            hsum4(v, _mm256_mullo_epi32(mnv, _mm256_hadd_epi32(b0, b1)), z, z);
                         *s += d * ad * isum as f32 - dmin * ad * msum as f32;
                     }
                 }
@@ -577,7 +698,10 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
 /// scalar scale decode: about twice the AVX2 kernel's rate when cache
 /// resident. Float summation order differs from [`rows_generic`] (lanes,
 /// FMA), so it equals the scalar reference to rounding, not bit for bit.
-/// `Q8_0` runs the AVX2 kernel (no 512-bit `vpsignb`).
+/// `Q8_0` is processed in the same float-lane style: two 32-byte blocks
+/// per zmm (lower half block b, upper half block b+1), byte-weighted dot
+/// via `_mm512_abs_epi8` / `_mm512_sign_epi8` / `_mm512_maddubs_epi16` / `_mm512_madd_epi16`,
+/// scale applied per half with `_mm512_mask_blend_ps`.
 ///
 /// NEON shape (for the aarch64 port): identical structure with 16-byte
 /// registers — unpack a block once into activation-order registers, decode
@@ -588,11 +712,72 @@ unsafe fn rows_avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut d
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma")]
 #[allow(clippy::too_many_lines, clippy::cast_ptr_alignment)]
-unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+unsafe fn rows_avx512(
+    w: &KQuantWeight,
+    a: &Acts,
+    o0: usize,
+    n: usize,
+    put: &mut dyn FnMut(usize, usize, f32),
+) {
     use std::arch::x86_64::*;
     if w.kind == Kind::Q80 {
-        // SAFETY: AVX-512 BW implies AVX2; FMA is enabled here.
-        unsafe { rows_avx2(w, a, o0, n, put) };
+        // Q8_0: f16 scale + 32 × i8 weights per block.
+        // Signed i8·i8 dot via `vpsignb` / `vpabsb` (256-bit, no 512-bit
+        // vpsignb): |w| × sign(aq, w) → maddubs → maddwd → hsum → float.
+        // Scalar float accumulation per activation row (same order as the
+        // generic reference); the gain over the AVX2 fallback is avoiding
+        // the cross-function call and staying inside the AVX-512 context.
+        // SAFETY: AVX-512 BW/VL imply AVX2+FMA, so the 256-bit sign/abs
+        // intrinsics are available.
+        unsafe {
+            #[inline(always)]
+            fn hsum256(v: __m256i) -> i32 {
+                unsafe {
+                    let s =
+                        _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+                    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
+                    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
+                    _mm_cvtsi128_si32(s)
+                }
+            }
+            let ones16 = _mm256_set1_epi16(1);
+            let rb = w.row_bytes();
+            let bb = w.kind.block_bytes();
+            let (inp, nb, m) = (w.inp, a.nb, a.m);
+            let qs = a.qs.as_ptr();
+            let ad = a.d.as_ptr();
+            let mut acc = vec![0f32; m];
+            for o in o0..o0 + n {
+                let row = w.bytes.as_ptr().add(o * rb);
+                acc.iter_mut().for_each(|v| *v = 0.0);
+                for b in (0..nb).step_by(2) {
+                    let nq = (nb - b).min(2);
+                    let mut wd = [0f32; 2];
+                    let mut wq = [_mm256_setzero_si256(); 2];
+                    let mut wa = [_mm256_setzero_si256(); 2];
+                    for k in 0..nq {
+                        let bk = row.add((b + k) * bb);
+                        wd[k] =
+                            f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
+                        wq[k] = _mm256_loadu_si256(bk.add(2).cast());
+                        wa[k] = _mm256_abs_epi8(wq[k]);
+                    }
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        for k in 0..nq {
+                            let aq = _mm256_loadu_si256(qs.add(r * inp + (b + k) * 32).cast());
+                            let p = _mm256_madd_epi16(
+                                _mm256_maddubs_epi16(wa[k], _mm256_sign_epi8(aq, wq[k])),
+                                ones16,
+                            );
+                            *s += hsum256(p) as f32 * (wd[k] * *ad.add(r * nb + b + k));
+                        }
+                    }
+                }
+                for (r, s) in acc.iter().enumerate() {
+                    put(r, o, *s);
+                }
+            }
+        }
         return;
     }
     #[repr(align(64))]
@@ -642,9 +827,14 @@ unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut
         let sixteen = _mm512_set1_epi8(16);
         let q5 = w.kind == Kind::Q5K;
         let q6 = w.kind == Kind::Q6K;
-        let idx: [__m512i; 4] = std::array::from_fn(|c| _mm512_load_si512((if q6 { &IDX6[c] } else { &IDX4[c] }).0.as_ptr().cast()));
+        let idx: [__m512i; 4] = std::array::from_fn(|c| {
+            _mm512_load_si512((if q6 { &IDX6[c] } else { &IDX4[c] }).0.as_ptr().cast())
+        });
         let bits: [__m512i; 4] = std::array::from_fn(|c| {
-            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(_mm256_set1_epi8((1u8 << (2 * c)) as i8)), _mm256_set1_epi8((2u8 << (2 * c)) as i8))
+            _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_set1_epi8((1u8 << (2 * c)) as i8)),
+                _mm256_set1_epi8((2u8 << (2 * c)) as i8),
+            )
         });
         let mut wz = [_mm512_setzero_si512(); 4];
         let mut sz = [_mm512_setzero_si512(); 4];
@@ -670,9 +860,18 @@ unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut
                         let qh = _mm256_loadu_si256(blk.add(128 + h * 32).cast());
                         let hb = |s: __m256i| _mm256_slli_epi16::<4>(_mm256_and_si256(s, m3y));
                         let y0 = _mm256_or_si256(_mm256_and_si256(ql0, m4y), hb(qh));
-                        let y1 = _mm256_or_si256(_mm256_and_si256(ql1, m4y), hb(_mm256_srli_epi16::<2>(qh)));
-                        let y2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4y), hb(_mm256_srli_epi16::<4>(qh)));
-                        let y3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4y), hb(_mm256_srli_epi16::<6>(qh)));
+                        let y1 = _mm256_or_si256(
+                            _mm256_and_si256(ql1, m4y),
+                            hb(_mm256_srli_epi16::<2>(qh)),
+                        );
+                        let y2 = _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql0), m4y),
+                            hb(_mm256_srli_epi16::<4>(qh)),
+                        );
+                        let y3 = _mm256_or_si256(
+                            _mm256_and_si256(_mm256_srli_epi16::<4>(ql1), m4y),
+                            hb(_mm256_srli_epi16::<6>(qh)),
+                        );
                         wz[2 * h] = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(y0), y1);
                         wz[2 * h + 1] = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(y2), y3);
                     }
@@ -698,14 +897,29 @@ unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut
                     }
                     // Lane pair (2j, 2j+1) holds mn[j], against bsums 2j, 2j+1.
                     let mn = _mm_cvtepu8_epi16(_mm_srli_si128::<8>(sm));
-                    wv = _mm512_cvtepu16_epi32(_mm256_permutexvar_epi16(_mm256_setr_epi16(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7), _mm256_castsi128_si256(mn)));
+                    wv = _mm512_cvtepu16_epi32(_mm256_permutexvar_epi16(
+                        _mm256_setr_epi16(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7),
+                        _mm256_castsi128_si256(mn),
+                    ));
                     let qsw = if q5 { blk.add(48) } else { blk.add(16) };
-                    let qh = if q5 { _mm512_broadcast_i64x4(_mm256_loadu_si256(blk.add(16).cast())) } else { _mm512_setzero_si512() };
+                    let qh = if q5 {
+                        _mm512_broadcast_i64x4(_mm256_loadu_si256(blk.add(16).cast()))
+                    } else {
+                        _mm512_setzero_si512()
+                    };
                     for (c, z) in wz.iter_mut().enumerate() {
                         let v = _mm512_broadcast_i64x4(_mm256_loadu_si256(qsw.add(c * 32).cast()));
-                        let mut q = _mm512_and_si512(_mm512_mask_blend_epi64(0xF0, v, _mm512_srli_epi16::<4>(v)), m4);
+                        let mut q = _mm512_and_si512(
+                            _mm512_mask_blend_epi64(0xF0, v, _mm512_srli_epi16::<4>(v)),
+                            m4,
+                        );
                         if q5 {
-                            q = _mm512_mask_add_epi8(q, _mm512_test_epi8_mask(qh, bits[c]), q, sixteen);
+                            q = _mm512_mask_add_epi8(
+                                q,
+                                _mm512_test_epi8_mask(qh, bits[c]),
+                                q,
+                                sixteen,
+                            );
                         }
                         *z = q;
                     }
@@ -713,16 +927,32 @@ unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut
                 for (r, s) in acc.iter_mut().enumerate() {
                     let rbk = r * nb + b;
                     let ap = qs.add(r * inp + b * QK);
-                    let p0 = _mm512_madd_epi16(_mm512_maddubs_epi16(wz[0], _mm512_loadu_si512(ap.cast())), sz[0]);
-                    let p1 = _mm512_madd_epi16(_mm512_maddubs_epi16(wz[1], _mm512_loadu_si512(ap.add(64).cast())), sz[1]);
-                    let p2 = _mm512_madd_epi16(_mm512_maddubs_epi16(wz[2], _mm512_loadu_si512(ap.add(128).cast())), sz[2]);
-                    let p3 = _mm512_madd_epi16(_mm512_maddubs_epi16(wz[3], _mm512_loadu_si512(ap.add(192).cast())), sz[3]);
+                    let p0 = _mm512_madd_epi16(
+                        _mm512_maddubs_epi16(wz[0], _mm512_loadu_si512(ap.cast())),
+                        sz[0],
+                    );
+                    let p1 = _mm512_madd_epi16(
+                        _mm512_maddubs_epi16(wz[1], _mm512_loadu_si512(ap.add(64).cast())),
+                        sz[1],
+                    );
+                    let p2 = _mm512_madd_epi16(
+                        _mm512_maddubs_epi16(wz[2], _mm512_loadu_si512(ap.add(128).cast())),
+                        sz[2],
+                    );
+                    let p3 = _mm512_madd_epi16(
+                        _mm512_maddubs_epi16(wz[3], _mm512_loadu_si512(ap.add(192).cast())),
+                        sz[3],
+                    );
                     let v = _mm512_add_epi32(_mm512_add_epi32(p0, p1), _mm512_add_epi32(p2, p3));
                     let mm = _mm512_mullo_epi32(wv, _mm512_loadu_si512(bsp.add(rbk * 16).cast()));
                     let da = d * *ad.add(rbk);
                     if q6 {
                         // Σ sc·(q+32)·a − 32·Σ sc·Σa: the signed dot, exactly.
-                        *s = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(v, mm)), _mm512_set1_ps(da), *s);
+                        *s = _mm512_fmadd_ps(
+                            _mm512_cvtepi32_ps(_mm512_sub_epi32(v, mm)),
+                            _mm512_set1_ps(da),
+                            *s,
+                        );
                     } else {
                         let ma = dmin * *ad.add(rbk);
                         *s = _mm512_fmadd_ps(_mm512_cvtepi32_ps(v), _mm512_set1_ps(da), *s);
@@ -740,7 +970,11 @@ unsafe fn rows_avx512(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut
 /// `sdot` (`FEAT_DotProd`): four i32 lanes += four 4-way i8 dots.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn sdot(acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::int8x16_t, b: std::arch::aarch64::int8x16_t) -> std::arch::aarch64::int32x4_t {
+unsafe fn sdot(
+    acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
     let mut acc = acc;
     // SAFETY: inlined only into callers compiled with `dotprod`, which are
     // dispatched to after runtime detection.
@@ -765,7 +999,13 @@ unsafe fn sdot(acc: std::arch::aarch64::int32x4_t, a: std::arch::aarch64::int8x1
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(clippy::too_many_lines)]
-unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+unsafe fn rows_neon<const DOT: bool>(
+    w: &KQuantWeight,
+    a: &Acts,
+    o0: usize,
+    n: usize,
+    put: &mut dyn FnMut(usize, usize, f32),
+) {
     use std::arch::aarch64::*;
     #[inline(always)]
     unsafe fn dot16(acc: int32x4_t, w: int8x16_t, x: int8x16_t, dot: bool) -> int32x4_t {
@@ -806,7 +1046,12 @@ unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: u
                     let (w0, w1) = (vld1q_s8(blk.add(2).cast()), vld1q_s8(blk.add(18).cast()));
                     for (r, s) in acc.iter_mut().enumerate() {
                         let ap = qs.add(r * inp + b * 32);
-                        let v = dot16(dot16(z, w0, vld1q_s8(ap), DOT), w1, vld1q_s8(ap.add(16)), DOT);
+                        let v = dot16(
+                            dot16(z, w0, vld1q_s8(ap), DOT),
+                            w1,
+                            vld1q_s8(ap.add(16)),
+                            DOT,
+                        );
                         *s += vaddvq_s32(v) as f32 * (wd * *a.d.get_unchecked(r * nb + b));
                     }
                     continue;
@@ -820,14 +1065,19 @@ unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: u
                             (sc[j], mn[j]) = scale_min_k4(&bsl[4..16], j);
                         }
                         let q5 = w.kind == Kind::Q5K;
-                        let (qh, qsw) = if q5 { ([vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32))], blk.add(48)) } else { ([vdupq_n_u8(0); 2], blk.add(16)) };
+                        let (qh, qsw) = if q5 {
+                            ([vld1q_u8(blk.add(16)), vld1q_u8(blk.add(32))], blk.add(48))
+                        } else {
+                            ([vdupq_n_u8(0); 2], blk.add(16))
+                        };
                         for c in 0..4 {
                             for h in 0..2 {
                                 let v = vld1q_u8(qsw.add(c * 32 + h * 16));
                                 let mut lo = vandq_u8(v, m4);
                                 let mut hi = vshrq_n_u8::<4>(v);
                                 if q5 {
-                                    let (u1, u2) = (vdupq_n_u8(1u8 << (2 * c)), vdupq_n_u8(2u8 << (2 * c)));
+                                    let (u1, u2) =
+                                        (vdupq_n_u8(1u8 << (2 * c)), vdupq_n_u8(2u8 << (2 * c)));
                                     lo = vaddq_u8(lo, vandq_u8(vtstq_u8(qh[h], u1), sixteen));
                                     hi = vaddq_u8(hi, vandq_u8(vtstq_u8(qh[h], u2), sixteen));
                                 }
@@ -847,7 +1097,15 @@ unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: u
                                 let ql0 = vld1q_u8(blk.add(hh * 64 + l * 16));
                                 let ql1 = vld1q_u8(blk.add(hh * 64 + 32 + l * 16));
                                 let qh = vld1q_u8(blk.add(128 + hh * 32 + l * 16));
-                                let f = |lo: uint8x16_t, h: uint8x16_t| vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(lo, vshlq_n_u8::<4>(vandq_u8(h, m3)))), k32);
+                                let f = |lo: uint8x16_t, h: uint8x16_t| {
+                                    vsubq_s8(
+                                        vreinterpretq_s8_u8(vorrq_u8(
+                                            lo,
+                                            vshlq_n_u8::<4>(vandq_u8(h, m3)),
+                                        )),
+                                        k32,
+                                    )
+                                };
                                 let y = hh * 8 + l;
                                 q[y] = f(vandq_u8(ql0, m4), qh);
                                 q[y + 2] = f(vandq_u8(ql1, m4), vshrq_n_u8::<2>(qh));
@@ -865,12 +1123,21 @@ unsafe fn rows_neon<const DOT: bool>(w: &KQuantWeight, a: &Acts, o0: usize, n: u
                     let mut v = z;
                     if w.kind == Kind::Q6K {
                         for g in 0..16 {
-                            v = vmlaq_n_s32(v, dot16(z, q[g], vld1q_s8(ap.add(g * 16)), DOT), sc[g]);
+                            v = vmlaq_n_s32(
+                                v,
+                                dot16(z, q[g], vld1q_s8(ap.add(g * 16)), DOT),
+                                sc[g],
+                            );
                         }
                         *s += d * ad * vaddvq_s32(v) as f32;
                     } else {
                         for j in 0..8 {
-                            let p = dot16(dot16(z, q[2 * j], vld1q_s8(ap.add(j * 32)), DOT), q[2 * j + 1], vld1q_s8(ap.add(j * 32 + 16)), DOT);
+                            let p = dot16(
+                                dot16(z, q[2 * j], vld1q_s8(ap.add(j * 32)), DOT),
+                                q[2 * j + 1],
+                                vld1q_s8(ap.add(j * 32 + 16)),
+                                DOT,
+                            );
                             v = vmlaq_n_s32(v, p, sc[j]);
                         }
                         let bs = a.bsums.as_ptr().add(rbk * 16);
@@ -907,7 +1174,12 @@ mod simd {
     /// Output rows per task.
     const CHUNK: usize = 16;
 
-    fn run(w: &KQuantWeight, a: &Acts, y: &mut [f32], f: fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32))) {
+    fn run(
+        w: &KQuantWeight,
+        a: &Acts,
+        y: &mut [f32],
+        f: fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)),
+    ) {
         let (m, out) = (a.m, w.out);
         let yp = y.as_mut_ptr() as usize;
         (0..out.div_ceil(CHUNK)).into_par_iter().for_each(|c| {
@@ -924,33 +1196,63 @@ mod simd {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn avx2(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+    unsafe fn avx2(
+        w: &KQuantWeight,
+        a: &Acts,
+        o0: usize,
+        n: usize,
+        p: &mut dyn FnMut(usize, usize, f32),
+    ) {
         // SAFETY: this variant runs only where AVX2 + FMA were detected.
         unsafe { super::rows_avx2(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma")]
-    unsafe fn vnni(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+    unsafe fn avx512_kquant(
+        w: &KQuantWeight,
+        a: &Acts,
+        o0: usize,
+        n: usize,
+        p: &mut dyn FnMut(usize, usize, f32),
+    ) {
         // SAFETY: AVX-512 F/BW/VL were detected (BW implies AVX2); FMA too.
         unsafe { super::rows_avx512(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,dotprod")]
-    unsafe fn dotprod(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+    unsafe fn dotprod(
+        w: &KQuantWeight,
+        a: &Acts,
+        o0: usize,
+        n: usize,
+        p: &mut dyn FnMut(usize, usize, f32),
+    ) {
         // SAFETY: `dotprod` was detected before dispatching here.
         unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
     }
 
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "neon,dotprod,i8mm")]
-    unsafe fn i8mm(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+    unsafe fn i8mm(
+        w: &KQuantWeight,
+        a: &Acts,
+        o0: usize,
+        n: usize,
+        p: &mut dyn FnMut(usize, usize, f32),
+    ) {
         // SAFETY: as `dotprod` (i8mm CPUs have it); `smmla` is not used yet.
         unsafe { super::rows_neon::<true>(w, a, o0, n, p) };
     }
 
-    fn plain(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+    fn plain(
+        w: &KQuantWeight,
+        a: &Acts,
+        o0: usize,
+        n: usize,
+        p: &mut dyn FnMut(usize, usize, f32),
+    ) {
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is baseline on aarch64.
         unsafe {
@@ -973,7 +1275,9 @@ mod simd {
                 {
                     return 2;
                 }
-                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+                {
                     return 1;
                 }
             }
@@ -993,7 +1297,7 @@ mod simd {
             #[cfg(target_arch = "x86_64")]
             1 => |w, a, o, n, f| unsafe { avx2(w, a, o, n, f) },
             #[cfg(target_arch = "x86_64")]
-            2 => |w, a, o, n, f| unsafe { vnni(w, a, o, n, f) },
+            2 => |w, a, o, n, f| unsafe { avx512_kquant(w, a, o, n, f) },
             #[cfg(target_arch = "aarch64")]
             3 => |w, a, o, n, f| unsafe { dotprod(w, a, o, n, f) },
             #[cfg(target_arch = "aarch64")]
@@ -1003,7 +1307,8 @@ mod simd {
     }
 
     /// Benchmarks only ([`super::force_scalar`]): the scalar reference.
-    pub(super) static SCALAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub(super) static SCALAR: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
         if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1064,7 +1369,14 @@ pub fn supported(device: &Device) -> bool {
 pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> Tensor<2> {
     let dtype = crate::backend::float_dtype(device);
     let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
-    let s = Site { w, mode: AtomicU8::new(NATIVE), alt: Mutex::new(None), route: Default::default(), device: device.clone(), group: group.to_string() };
+    let s = Site {
+        w,
+        mode: AtomicU8::new(NATIVE),
+        alt: Mutex::new(None),
+        route: Default::default(),
+        device: device.clone(),
+        group: group.to_string(),
+    };
     if let Ok(mut r) = registry().write() {
         r.insert(id, Arc::new(s));
     }
@@ -1085,7 +1397,11 @@ impl Site {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let mode = self.mode.load(Ordering::Relaxed);
         if mode != NATIVE {
-            let alt = self.alt.lock().ok().and_then(|a| a.as_ref().filter(|(m, _)| *m == mode).map(|(_, t)| t.clone()));
+            let alt = self.alt.lock().ok().and_then(|a| {
+                a.as_ref()
+                    .filter(|(m, _)| *m == mode)
+                    .map(|(_, t)| t.clone())
+            });
             if let Some(t) = alt {
                 return super::linear::project(x, t);
             }
@@ -1140,7 +1456,12 @@ impl Site {
     /// weight, so it is never faster than keep-all; auto's timed choice
     /// sees that and keeps the layer whole.
     #[must_use]
-    pub fn forward_ranges(&self, x: Tensor<2>, ranges: &[std::ops::Range<usize>], rows: bool) -> Tensor<2> {
+    pub fn forward_ranges(
+        &self,
+        x: Tensor<2>,
+        ranges: &[std::ops::Range<usize>],
+        rows: bool,
+    ) -> Tensor<2> {
         let full = if rows { self.w.inp } else { self.w.out };
         if ranges.len() == 1 && ranges[0] == (0..full) {
             return self.forward(x);
@@ -1149,36 +1470,65 @@ impl Site {
         let dtype = crate::backend::float_dtype(&device);
         if rows {
             let [m, width] = x.dims();
-            let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+            let xs = x
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .expect("f32 activations");
             let mut full_x = vec![0f32; m * self.w.inp];
             for r in 0..m {
                 let mut at = 0;
                 for rg in ranges {
-                    full_x[r * self.w.inp + rg.start..r * self.w.inp + rg.end].copy_from_slice(&xs[r * width + at..r * width + at + rg.len()]);
+                    full_x[r * self.w.inp + rg.start..r * self.w.inp + rg.end]
+                        .copy_from_slice(&xs[r * width + at..r * width + at + rg.len()]);
                     at += rg.len();
                 }
             }
-            return self.forward(Tensor::from_data(TensorData::new(full_x, [m, self.w.inp]), (&device, dtype)));
+            return self.forward(Tensor::from_data(
+                TensorData::new(full_x, [m, self.w.inp]),
+                (&device, dtype),
+            ));
         }
         let y = self.forward(x);
-        let parts: Vec<Tensor<2>> = ranges.iter().map(|r| y.clone().narrow(1, r.start, r.len())).collect();
-        if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, 1) }
+        let parts: Vec<Tensor<2>> = ranges
+            .iter()
+            .map(|r| y.clone().narrow(1, r.start, r.len()))
+            .collect();
+        if parts.len() == 1 {
+            parts.into_iter().next().expect("one range")
+        } else {
+            Tensor::cat(parts, 1)
+        }
     }
 
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
         let [m, _] = x.dims();
         let device = x.device();
-        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+        let xs = x
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 activations");
         let y = self.w.matmul(&xs, m);
-        Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
+        Tensor::from_data(
+            TensorData::new(y, [m, self.w.out]),
+            (&device, crate::backend::float_dtype(&device)),
+        )
     }
 
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
         let [m, _] = x.dims();
         let device = x.device();
-        let xs = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("f32 activations");
+        let xs = x
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 activations");
         let y = self.w.matmul_dequant(&xs, m);
-        Tensor::from_data(TensorData::new(y, [m, self.w.out]), (&device, crate::backend::float_dtype(&device)))
+        Tensor::from_data(
+            TensorData::new(y, [m, self.w.out]),
+            (&device, crate::backend::float_dtype(&device)),
+        )
     }
 
     /// The weight as a float `[in, out]` tensor (for readers that need the
@@ -1186,7 +1536,10 @@ impl Site {
     #[must_use]
     pub fn float(&self) -> Tensor<2> {
         let v = self.w.dequantize_in_out();
-        Tensor::from_data(TensorData::new(v, [self.w.inp, self.w.out]), (&self.device, crate::backend::float_dtype(&self.device)))
+        Tensor::from_data(
+            TensorData::new(v, [self.w.inp, self.w.out]),
+            (&self.device, crate::backend::float_dtype(&self.device)),
+        )
     }
 
     fn extra_bytes(&self, mode: u8) -> u64 {
@@ -1200,7 +1553,10 @@ impl Site {
 
     fn set_mode(&self, mode: u8) {
         if mode != NATIVE {
-            let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut alt = self
+                .alt
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if alt.as_ref().is_none_or(|(m, _)| *m != mode) {
                 *alt = None; // drop the other materialization first
                 let f = self.float();
@@ -1247,15 +1603,27 @@ pub fn value(p: &Param<Tensor<2>>) -> Tensor<2> {
 /// unavailable ([`precision_fits`]).
 #[must_use]
 pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
-    let sites: Vec<Arc<Site>> = registry().read().ok()?.values().filter(|s| s.group == group).cloned().collect();
+    let sites: Vec<Arc<Site>> = registry()
+        .read()
+        .ok()?
+        .values()
+        .filter(|s| s.group == group)
+        .cloned()
+        .collect();
     if sites.is_empty() {
         return None;
     }
     // Only the settings that fit are offered, so a race never times a
     // setting that silently stayed native.
-    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
+    let modes: Vec<u8> = [NATIVE, F32, Q8]
+        .into_iter()
+        .filter(|&m| m == NATIVE || precision_fits(&sites, m))
+        .collect();
     Some((
-        crate::auto::Knob { name: "weights-precision".into(), settings: modes.len() },
+        crate::auto::Knob {
+            name: "weights-precision".into(),
+            settings: modes.len(),
+        },
         Box::new(move |s| {
             let mode = modes.get(s).copied().unwrap_or(NATIVE);
             sites.iter().for_each(|site| site.set_mode(mode));
@@ -1267,8 +1635,17 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
 /// [`Q8`]); `None`: it does not fit in memory here.
 #[must_use]
 pub fn precision_setting(group: &str, mode: u8) -> Option<usize> {
-    let sites: Vec<Arc<Site>> = registry().read().ok()?.values().filter(|s| s.group == group).cloned().collect();
-    let modes: Vec<u8> = [NATIVE, F32, Q8].into_iter().filter(|&m| m == NATIVE || precision_fits(&sites, m)).collect();
+    let sites: Vec<Arc<Site>> = registry()
+        .read()
+        .ok()?
+        .values()
+        .filter(|s| s.group == group)
+        .cloned()
+        .collect();
+    let modes: Vec<u8> = [NATIVE, F32, Q8]
+        .into_iter()
+        .filter(|&m| m == NATIVE || precision_fits(&sites, m))
+        .collect();
     modes.iter().position(|&m| m == mode)
 }
 
@@ -1282,13 +1659,23 @@ fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
 /// do not fit leaves the sites native.
 #[must_use]
 pub fn group_precision(group: &str) -> Option<crate::pack::Precision> {
-    registry().read().ok()?.values().find(|s| s.group == group).map(|s| s.precision())
+    registry()
+        .read()
+        .ok()?
+        .values()
+        .find(|s| s.group == group)
+        .map(|s| s.precision())
 }
 
 /// Bytes held natively under `group`.
 #[must_use]
 pub fn group_bytes(group: &str) -> u64 {
-    registry().read().map_or(0, |r| r.values().filter(|s| s.group == group).map(|s| s.w.bytes() as u64).sum())
+    registry().read().map_or(0, |r| {
+        r.values()
+            .filter(|s| s.group == group)
+            .map(|s| s.w.bytes() as u64)
+            .sum()
+    })
 }
 
 #[cfg(test)]
@@ -1296,7 +1683,9 @@ mod tests {
     use super::*;
 
     fn lcg(seed: &mut u64) -> u8 {
-        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
     }
 
@@ -1329,15 +1718,22 @@ mod tests {
             let (out, inp, m) = (40, 512, 3);
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             let mut s = 3u64;
-            let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+            let x: Vec<f32> = (0..m * inp)
+                .map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0)
+                .collect();
             let y = w.matmul(&x, m);
             let wf = w.dequantize_in_out();
             for r in 0..m {
                 for o in 0..out {
                     let want: f32 = (0..inp).map(|i| x[r * inp + i] * wf[i * out + o]).sum();
-                    let norm: f32 = (0..inp).map(|i| (x[r * inp + i] * wf[i * out + o]).abs()).sum();
+                    let norm: f32 = (0..inp)
+                        .map(|i| (x[r * inp + i] * wf[i * out + o]).abs())
+                        .sum();
                     let got = y[r * out + o];
-                    assert!((got - want).abs() <= 0.02 * norm + 1e-4, "{kind:?} r{r} o{o}: {got} vs {want}");
+                    assert!(
+                        (got - want).abs() <= 0.02 * norm + 1e-4,
+                        "{kind:?} r{r} o{o}: {got} vs {want}"
+                    );
                 }
             }
             // One row alone equals the same row inside a batch (GEMV ≡ GEMM).
@@ -1355,7 +1751,9 @@ mod tests {
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             for m in 1..=8 {
                 let mut s = 11u64 + m as u64;
-                let mut x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+                let mut x: Vec<f32> = (0..m * inp)
+                    .map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0)
+                    .collect();
                 x[..inp.min(256)].iter_mut().for_each(|v| *v = 0.0); // an all-zero block
                 let acts = Acts::quantize(kind, &x, m, inp);
                 let mut want = vec![0f32; m * out];
@@ -1364,17 +1762,24 @@ mod tests {
                 let close = |got: &[f32], what: &str| {
                     let scale = want.iter().fold(1f32, |a, v| a.max(v.abs()));
                     for (g, e) in got.iter().zip(&want) {
-                        assert!((g - e).abs() <= 1e-5 * scale, "{kind:?} m={m} ({what}): {g} vs {e}");
+                        assert!(
+                            (g - e).abs() <= 1e-5 * scale,
+                            "{kind:?} m={m} ({what}): {g} vs {e}"
+                        );
                     }
                 };
                 close(&w.matmul(&x, m), "dispatched");
                 #[cfg(target_arch = "x86_64")]
                 {
                     // Every x86 variant this CPU runs, whatever was picked.
-                    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    if std::arch::is_x86_feature_detected!("avx2")
+                        && std::arch::is_x86_feature_detected!("fma")
+                    {
                         let mut got = vec![0f32; m * out];
                         // SAFETY: AVX2 + FMA detected.
-                        unsafe { super::rows_avx2(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v) };
+                        unsafe {
+                            super::rows_avx2(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v)
+                        };
                         assert_eq!(got, want, "{kind:?} m={m} (avx2)");
                     }
                     if std::arch::is_x86_feature_detected!("avx512f")
@@ -1384,7 +1789,11 @@ mod tests {
                     {
                         let mut got = vec![0f32; m * out];
                         // SAFETY: AVX-512 F/BW/VL + FMA detected.
-                        unsafe { super::rows_avx512(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v) };
+                        unsafe {
+                            super::rows_avx512(&w, &acts, 0, out, &mut |r, o, v| {
+                                got[r * out + o] = v
+                            })
+                        };
                         close(&got, "avx512");
                     }
                 }
@@ -1393,7 +1802,11 @@ mod tests {
                     // The non-dotprod NEON fallback too, whatever was picked.
                     let mut got = vec![0f32; m * out];
                     // SAFETY: NEON is baseline on aarch64.
-                    unsafe { super::rows_neon::<false>(&w, &acts, 0, out, &mut |r, o, v| got[r * out + o] = v) };
+                    unsafe {
+                        super::rows_neon::<false>(&w, &acts, 0, out, &mut |r, o, v| {
+                            got[r * out + o] = v
+                        })
+                    };
                     assert_eq!(got, want, "{kind:?} m={m} (smull)");
                 }
             }
@@ -1414,7 +1827,9 @@ mod tests {
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             for m in [1usize, 4] {
                 let mut s = 9u64;
-                let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+                let x: Vec<f32> = (0..m * inp)
+                    .map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0)
+                    .collect();
                 let acts = Acts::quantize(kind, &x, m, inp);
                 let mut best = [f64::INFINITY; 2];
                 let mut sink = 0f32;
@@ -1435,7 +1850,13 @@ mod tests {
                     }
                 }
                 let gb = |t: f64| w.bytes() as f64 / t / 1e9;
-                println!("{kind:?} m={m}: avx2 {:.1} us ({:.1} GB/s)  avx512 {:.1} us ({:.1} GB/s)  {sink}", best[0] * 1e6, gb(best[0]), best[1] * 1e6, gb(best[1]));
+                println!(
+                    "{kind:?} m={m}: avx2 {:.1} us ({:.1} GB/s)  avx512 {:.1} us ({:.1} GB/s)  {sink}",
+                    best[0] * 1e6,
+                    gb(best[0]),
+                    best[1] * 1e6,
+                    gb(best[1])
+                );
             }
         }
     }
@@ -1449,19 +1870,51 @@ mod tests {
             let p = param(w, &device, "test-routes");
             let s = site(&p.id).expect("site");
             let mut r = 5u64;
-            let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+            let xs: Vec<f32> = (0..m * inp)
+                .map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0)
+                .collect();
             let x = Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device);
             let xv = x.clone().into_data().try_to_vec::<f32>().expect("f32");
             let wf = s.w.dequantize_in_out();
-            let want: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| xv[(k / out) * inp + i] * wf[i * out + k % out]).sum()).collect();
-            let norm: Vec<f32> = (0..m * out).map(|k| (0..inp).map(|i| (xv[(k / out) * inp + i] * wf[i * out + k % out]).abs()).sum()).collect();
-            let int = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
-            let deq = s.dequantized(x).into_data().try_to_vec::<f32>().expect("f32");
+            let want: Vec<f32> = (0..m * out)
+                .map(|k| {
+                    (0..inp)
+                        .map(|i| xv[(k / out) * inp + i] * wf[i * out + k % out])
+                        .sum()
+                })
+                .collect();
+            let norm: Vec<f32> = (0..m * out)
+                .map(|k| {
+                    (0..inp)
+                        .map(|i| (xv[(k / out) * inp + i] * wf[i * out + k % out]).abs())
+                        .sum()
+                })
+                .collect();
+            let int = s
+                .integer(x.clone())
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32");
+            let deq = s
+                .dequantized(x)
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32");
             for k in 0..m * out {
                 // f32 activations: the file's weights exactly, f32 rounding only.
-                assert!((deq[k] - want[k]).abs() <= 1e-5 * norm[k], "{kind:?} {k}: {} vs {}", deq[k], want[k]);
+                assert!(
+                    (deq[k] - want[k]).abs() <= 1e-5 * norm[k],
+                    "{kind:?} {k}: {} vs {}",
+                    deq[k],
+                    want[k]
+                );
                 // Q8 activations (llama.cpp): bounded by their rounding.
-                assert!((int[k] - want[k]).abs() <= 0.02 * norm[k], "{kind:?} {k}: {} vs {}", int[k], want[k]);
+                assert!(
+                    (int[k] - want[k]).abs() <= 0.02 * norm[k],
+                    "{kind:?} {k}: {} vs {}",
+                    int[k],
+                    want[k]
+                );
             }
         }
     }
@@ -1470,18 +1923,31 @@ mod tests {
     fn a_site_switches_precision_and_back() {
         let device = crate::backend::cpu_device();
         let (out, inp) = (64, 256);
-        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let w =
+            KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
         let p = param(w, &device, "test-group-switch");
         assert_eq!(p.val().dims(), [inp, out]);
         let x = Tensor::<2>::ones([2, inp], &device);
         let lin = crate::nn::linear_from(p.val(), None);
-        let lin = burn::nn::Linear { weight: p.clone(), bias: lin.bias };
-        let native = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let lin = burn::nn::Linear {
+            weight: p.clone(),
+            bias: lin.bias,
+        };
+        let native = crate::nn::linear2(&lin, x.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         let (_, set) = precision_knob("test-group-switch").expect("knob");
         set(1);
-        let f = crate::nn::linear2(&lin, x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let f = crate::nn::linear2(&lin, x.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         set(0);
-        let back = crate::nn::linear2(&lin, x).into_data().try_to_vec::<f32>().expect("f32");
+        let back = crate::nn::linear2(&lin, x)
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         for (a, b) in native.iter().zip(&back) {
             assert!((a - b).abs() <= 1e-3 * b.abs().max(1.0), "{a} vs {b}");
         }
@@ -1497,30 +1963,60 @@ mod tests {
     fn range_op_on_a_native_site() {
         let device = crate::backend::cpu_device();
         let (out, inp, m) = (96, 512, 3);
-        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let w =
+            KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
         let p = param(w, &device, "test-ranges");
         let s = site(&p.id).expect("site");
         let mut r = 9u64;
-        let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+        let xs: Vec<f32> = (0..m * inp)
+            .map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0)
+            .collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
-        let whole = s.integer(x.clone()).into_data().try_to_vec::<f32>().expect("f32");
+        let whole = s
+            .integer(x.clone())
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         let cols = [0..32, 64..96];
-        let y = crate::nn::project_ranges_param(x, &p, &cols, false).into_data().try_to_vec::<f32>().expect("f32");
+        let y = crate::nn::project_ranges_param(x, &p, &cols, false)
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         for row in 0..m {
-            let want: Vec<f32> = cols.iter().flat_map(|c| whole[row * out + c.start..row * out + c.end].to_vec()).collect();
+            let want: Vec<f32> = cols
+                .iter()
+                .flat_map(|c| whole[row * out + c.start..row * out + c.end].to_vec())
+                .collect();
             assert_eq!(&y[row * 64..(row + 1) * 64], &want[..]);
         }
         let rows = [0..256, 384..512];
-        let sub: Vec<f32> = (0..m).flat_map(|row| rows.iter().flat_map(|rg| xs[row * inp + rg.start..row * inp + rg.end].to_vec()).collect::<Vec<_>>()).collect();
+        let sub: Vec<f32> = (0..m)
+            .flat_map(|row| {
+                rows.iter()
+                    .flat_map(|rg| xs[row * inp + rg.start..row * inp + rg.end].to_vec())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         let mut zeroed = vec![0f32; m * inp];
         for row in 0..m {
             for rg in &rows {
-                zeroed[row * inp + rg.start..row * inp + rg.end].copy_from_slice(&xs[row * inp + rg.start..row * inp + rg.end]);
+                zeroed[row * inp + rg.start..row * inp + rg.end]
+                    .copy_from_slice(&xs[row * inp + rg.start..row * inp + rg.end]);
             }
         }
         let xr = Tensor::<2>::from_data(TensorData::new(sub, [m, 384]), &device);
-        let got = crate::nn::project_ranges_param(xr, &p, &rows, true).into_data().try_to_vec::<f32>().expect("f32");
-        let want = s.forward(Tensor::<2>::from_data(TensorData::new(zeroed, [m, inp]), &device)).into_data().try_to_vec::<f32>().expect("f32");
+        let got = crate::nn::project_ranges_param(xr, &p, &rows, true)
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
+        let want = s
+            .forward(Tensor::<2>::from_data(
+                TensorData::new(zeroed, [m, inp]),
+                &device,
+            ))
+            .into_data()
+            .try_to_vec::<f32>()
+            .expect("f32");
         assert_eq!(got, want);
         assert!(got.iter().any(|v| *v != 0.0), "not the placeholder");
     }
