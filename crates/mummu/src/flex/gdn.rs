@@ -188,6 +188,12 @@ pub fn enabled() -> bool {
     env_on && !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Tests: the switch below is process-global, so a test that flips it
+/// holds this for writing, and a test whose assertion needs one path for
+/// its whole run (two forwards compared bit for bit) holds it for reading.
+#[cfg(test)]
+pub(crate) static TOGGLE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Programmatic kill switch (stronger than the env). Not per-thread —

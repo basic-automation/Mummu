@@ -2876,8 +2876,8 @@ mod tests {
     /// deliberately left unfolded: the contract is per weight.
     #[test]
     fn hadamard_folded_weights_reproduce_the_unfolded_logits() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let device = crate::backend::cpu_device();
         // Two key heads tiled over six value heads, so the permutation moves
@@ -3209,10 +3209,6 @@ mod tests {
         }
     }
 
-    /// Serializes the tests that toggle the fused-GDN force switch — it is
-    /// process-global, and the tolerant equality tests above must not have
-    /// the path flipped underneath a single run.
-    static FUSED_TOGGLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Re-enables the fused path on drop so a failing assert cannot leave
     /// the process degraded for other tests.
@@ -3229,8 +3225,8 @@ mod tests {
     /// L2 norms, gates, two-pass recurrence, gated `RMSNorm`.
     #[test]
     fn fused_gdn_decode_matches_tensor_decode() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let tensor = oracle_decode_steps(&m, false);
@@ -3243,8 +3239,8 @@ mod tests {
     /// the state the next step reads.
     #[test]
     fn fused_gdn_rows_equal_single_steps() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
@@ -3272,7 +3268,7 @@ mod tests {
 
     /// Every decode step's logits for the oracle script, with the fused
     /// host step on (`fused`) or forced off. Callers hold
-    /// `FUSED_TOGGLE_LOCK`.
+    /// `crate::flex::gdn::TOGGLE_LOCK` (write).
     fn oracle_decode_steps(m: &LoadedQwen35, fused: bool) -> Vec<Vec<f32>> {
         let device = crate::backend::cpu_device();
         crate::flex::gdn::force_disable(!fused);
@@ -3315,8 +3311,8 @@ mod tests {
     /// step.
     #[test]
     fn fused_gdn_decode_matches_tensor_decode_with_sigmoid_gate() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let silu = toy_model();
         let sigmoid = LoadedQwen35 {
@@ -3379,8 +3375,8 @@ mod tests {
     /// logits on the same weights, so a `gdn_l2` that is ignored cannot pass.
     #[test]
     fn fused_gdn_decode_matches_tensor_decode_with_add_eps_l2() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let cfg = Qwen35Config {
             rms_norm_eps: 0.25,
@@ -3452,8 +3448,8 @@ mod tests {
     /// losing the carried recurrence.
     #[test]
     fn fused_decode_then_prefill_round_trips_state() {
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
@@ -3488,8 +3484,8 @@ mod tests {
     #[test]
     fn static_step_matches_the_dynamic_decode_per_slot() {
         use crate::capture::StaticDecode;
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
@@ -3559,8 +3555,8 @@ mod tests {
     #[test]
     fn every_static_mode_decodes_the_same_tokens() {
         use crate::capture::{StepMode, generate_batch_greedy, greedy_decode};
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
@@ -3590,8 +3586,8 @@ mod tests {
     #[test]
     fn outgrowing_the_static_state_changes_nothing() {
         use crate::capture::{StepMode, greedy_decode};
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
@@ -3617,8 +3613,8 @@ mod tests {
         use crate::batch::{Planned, run};
         use crate::capture::{StepMode, greedy_decode};
         use crate::decode::SamplerOptions;
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
@@ -3699,8 +3695,8 @@ mod tests {
         use crate::batch::{Planned, run};
         use crate::capture::{StaticDecode, StepMode, greedy_decode};
         use crate::decode::SamplerOptions;
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(false);
         let _restore = RestoreFused;
@@ -3745,8 +3741,8 @@ mod tests {
         use crate::batch::{Batcher, Planned, run};
         use crate::capture::{StaticDecode, StepMode, greedy_decode};
         use crate::decode::SamplerOptions;
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(false);
         let _restore = RestoreFused;
@@ -3793,8 +3789,8 @@ mod tests {
         use crate::batch::{Admission, Batcher};
         use crate::capture::{StaticDecode, StepMode};
         use crate::decode::SamplerOptions;
-        let _serial = FUSED_TOGGLE_LOCK
-            .lock()
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;

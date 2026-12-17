@@ -1447,6 +1447,8 @@ mod tests {
     /// chunked prefill across the PLE reset token, and decode.
     #[test]
     fn graph_forward_matches_reference() {
+        // The fused-GDN switch must not flip between the two paths.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
         let (mut a, mut b) = (m.new_cache(), m.new_cache());
@@ -1468,6 +1470,8 @@ mod tests {
     /// (PLE conv + hash history: snapshot rollback).
     #[test]
     fn speculative_greedy_equals_plain_greedy() {
+        // The fused-GDN switch must not flip between the two paths.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         // The toy's EOS ids (0, 1) can end the decode before a draft is
         // possible; identity is what is asserted here.

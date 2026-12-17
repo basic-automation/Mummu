@@ -145,6 +145,12 @@ fn lower_priority() {
         let p = libc::sched_param { sched_priority: 0 };
         libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const p);
     }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: a plain call on the calling thread; background QoS keeps
+    // the tune on the E-cores.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0);
+    }
 }
 
 /// The slowest CPU cluster (a quarter of the CPUs, at least one, when all

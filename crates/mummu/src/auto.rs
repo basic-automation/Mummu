@@ -766,12 +766,93 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    if crate::backend::is_flex(device) {
+        tune_graph_threads(graph, id, &prompt, device)?;
+    }
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
     // And whether verification runs the output layer lazily.
     crate::spec::tune_lazy_head(&*graph, &prompt, device)?;
     Ok(picks)
+}
+
+/// The graph's host pool: the fastest of pinned pools over the fastest
+/// 2, 4, 8, … CPUs (V-cache CCD first, see [`crate::backend::cpus_ranked`])
+/// and the whole machine, timed on the sample's decode (cached per weights ×
+/// machine; a tune taken on a busy machine is redone on a quiet load). Run
+/// from [`crate::init`]'s idle-priority background the timing would be
+/// meaningless: there the pool is left alone and nothing is persisted.
+fn tune_graph_threads(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("threads-graph-{id}-{}", crate::persist::cpu_fingerprint());
+    let ranked = crate::backend::cpus_ranked();
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let busy = machine_busy(all);
+    let cached = crate::persist::read(&key).and_then(|v| {
+        let mut it = v.split_whitespace();
+        let n: usize = it.next()?.parse().ok()?;
+        Some((n, it.next() == Some("busy")))
+    });
+    let set = |p: Option<Arc<rayon::ThreadPool>>| {
+        if let Ok(mut g) = graph.pool.write() {
+            *g = p;
+        }
+    };
+    let n = match cached {
+        Some((n, was_busy)) if !was_busy || busy => n,
+        _ => {
+            let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
+            let mut cands: Vec<usize> =
+                std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
+            cands.push(all);
+            // Every performance-tier boundary (big | mid | little, P | E).
+            cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
+                *acc += n;
+                Some(*acc)
+            }));
+            cands.retain(|&n| n >= 1 && n <= all);
+            cands.sort_unstable();
+            cands.dedup();
+            // Warm-up (caches, kernels, the fixed continuation).
+            set(Some(Arc::new(pool_of(&ranked, all)?)));
+            sample.run(graph, device)?;
+            let mut best = (f64::MAX, all);
+            // Two rounds, best of each: the order effects of a loaded
+            // machine fall on every candidate alike.
+            let pools: Vec<(usize, Arc<rayon::ThreadPool>)> =
+                cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
+            let mut times = vec![f64::MAX; pools.len()];
+            for _ in 0..2 {
+                for (i, (_, p)) in pools.iter().enumerate() {
+                    p.broadcast(|_| ());
+                    set(Some(Arc::clone(p)));
+                    let t = std::time::Instant::now();
+                    sample.run(graph, device)?;
+                    times[i] = times[i].min(t.elapsed().as_secs_f64());
+                }
+            }
+            for (i, (n, _)) in pools.iter().enumerate() {
+                if times[i] < best.0 {
+                    best = (times[i], *n);
+                }
+            }
+            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+                eprintln!("auto: graph threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
+            }
+            crate::persist::write(&key, &if busy { format!("{} busy", best.1) } else { best.1.to_string() });
+            best.1
+        }
+    };
+    set(Some(Arc::new(pool_of(&ranked, n)?)));
+    Ok(())
 }
 
 fn tune_graph_knobs(

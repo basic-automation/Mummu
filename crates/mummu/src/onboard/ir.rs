@@ -441,6 +441,10 @@ pub struct Graph {
     /// graph then drafts through it ([`super::mtp::MtpDrafter`]) from the
     /// rows its [`Block::Tap`] records.
     pub mtp: Option<Arc<Graph>>,
+    /// The pinned pool every forward runs on, once auto has raced thread
+    /// counts for this machine ([`crate::auto::tune_graph`]); rayon's
+    /// global pool until then.
+    pub pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
 }
 
 impl Graph {
@@ -486,6 +490,7 @@ impl Graph {
             draft_head: Arc::default(),
             trim_heads: Arc::default(),
             mtp: None,
+            pool: Arc::default(),
         }
     }
 

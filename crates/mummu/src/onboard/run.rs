@@ -205,6 +205,25 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
+        // On the tuned pool, unless already on it.
+        let pool = self.pool.read().ok().and_then(|p| p.clone());
+        if let Some(p) = pool
+            && p.current_thread_index().is_none()
+        {
+            return p.install(|| self.run_from_here(ids, embeds, past, cache, device, until));
+        }
+        self.run_from_here(ids, embeds, past, cache, device, until)
+    }
+
+    fn run_from_here(
+        &self,
+        ids: &[u32],
+        embeds: Option<Tensor<3>>,
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+    ) -> Result<Tensor<2>, Tensor<3>> {
         let t = ids.len();
         assert!(t >= 1, "onboard graph: need at least one token");
         assert_eq!(cache.states.len(), self.state.len(), "onboard graph: cache from another graph");
