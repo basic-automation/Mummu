@@ -22,8 +22,8 @@
 //! speculative acceptance rule, so the output distribution is unchanged.
 
 use crate::models::lfm2::HybridKv;
-use crate::models::qwen35::{DeltaState, Qwen35Kv};
 use crate::models::qwen4exp::Qwen4expCache;
+use crate::models::qwen35::{DeltaState, Qwen35Kv};
 use crate::nn::LayerKv;
 
 /// How the driver speculates.
@@ -168,7 +168,12 @@ pub trait Drafter {
     /// `false` — a drafter that drafts one token at a time saves the rest
     /// of its work. The driver's gate weighs the expected gain against the
     /// measured cost of one more row (see [`Window::worth`]).
-    fn propose_gated(&mut self, history: &[u32], max: usize, keep: &mut dyn FnMut(usize, f32) -> bool) -> Vec<u32> {
+    fn propose_gated(
+        &mut self,
+        history: &[u32],
+        max: usize,
+        keep: &mut dyn FnMut(usize, f32) -> bool,
+    ) -> Vec<u32> {
         let mut d = self.propose(history, max);
         let n = (0..d.len()).take_while(|&i| keep(i, 1.0)).count();
         d.truncate(n);
@@ -253,7 +258,12 @@ impl Drafter for PromptLookup {
         self.propose_gated(history, max, &mut |_, _| true)
     }
 
-    fn propose_gated(&mut self, history: &[u32], max: usize, keep: &mut dyn FnMut(usize, f32) -> bool) -> Vec<u32> {
+    fn propose_gated(
+        &mut self,
+        history: &[u32],
+        max: usize,
+        keep: &mut dyn FnMut(usize, f32) -> bool,
+    ) -> Vec<u32> {
         let mut live = self.matches(history);
         let len = history.len();
         let mut out = Vec::new();
@@ -270,7 +280,10 @@ impl Drafter for PromptLookup {
                     }
                 }
             }
-            let Some(&(tok, agree)) = votes.iter().reduce(|a, b| if b.1 > a.1 { b } else { a }) else { break };
+            let Some(&(tok, agree)) = votes.iter().reduce(|a, b| if b.1 > a.1 { b } else { a })
+            else {
+                break;
+            };
             // Laplace-smoothed share of occurrences that agree.
             #[allow(clippy::cast_precision_loss)]
             let q = (agree as f32 + 1.0) / (live.len() as f32 + 2.0);
@@ -374,7 +387,10 @@ impl Window {
             dirty: false,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
-            let f: Vec<f64> = v.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+            let f: Vec<f64> = v
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
             if let [a, r, c1, pr, ref rest @ ..] = f[..] {
                 w.accepted = a;
                 w.rejected = r;
@@ -383,8 +399,14 @@ impl Window {
                 for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
                     *slot = (c > 0.0).then_some(c);
                 }
-                // A cached verdict: decided at the first step, no re-learning.
-                w.samples = MIN_SAMPLES;
+                // The cache is a prior for `cost()`/`gain()`, not a verdict.
+                // Measurements outlive the conditions that took them (a
+                // loaded tuning sweep poisons `rows_cost`; timings from a
+                // different context disagree with real decode), so forcing
+                // `samples` to MIN_SAMPLES here used to skip the test phase
+                // and hold auto off forever on stale numbers. Leaving it
+                // below MIN_SAMPLES lets this session's first steps re-measure;
+                // the hysteresis in `observe_verify` corrects any bad prior.
             }
         }
         w
@@ -412,7 +434,13 @@ impl Window {
         if let Some(c) = self.rows_cost.get(rows).copied().flatten() {
             return Some(c);
         }
-        let at = |r: usize| if r == 1 { Some(c1) } else { self.rows_cost.get(r).copied().flatten() };
+        let at = |r: usize| {
+            if r == 1 {
+                Some(c1)
+            } else {
+                self.rows_cost.get(r).copied().flatten()
+            }
+        };
         let lo = (1..rows).rev().find_map(|r| Some((r, at(r)?)))?;
         if let Some(hi) = (rows + 1..self.rows_cost.len()).find_map(|r| Some((r, at(r)?))) {
             let f = (rows - lo.0) as f64 / (hi.0 - lo.0) as f64;
@@ -421,7 +449,11 @@ impl Window {
         // Past every measured shape: continue the average slope from c1 to
         // the widest measured shape (at least what the narrower rows cost on
         // average), or the linear fallback when only c1 is known.
-        let slope = if lo.0 > 1 { (lo.1 - c1) / (lo.0 - 1) as f64 } else { self.per_row?.max(0.0) };
+        let slope = if lo.0 > 1 {
+            (lo.1 - c1) / (lo.0 - 1) as f64
+        } else {
+            self.per_row?.max(0.0)
+        };
         Some(lo.1 + slope * (rows - lo.0) as f64)
     }
 
@@ -436,7 +468,9 @@ impl Window {
     /// both acceptance and per-pass cost are measured.
     #[must_use]
     pub fn score(&self) -> Option<f64> {
-        (1..=MAX_WINDOW).filter_map(|t| self.gain(t)).reduce(f64::max)
+        (1..=MAX_WINDOW)
+            .filter_map(|t| self.gain(t))
+            .reduce(f64::max)
     }
 
     /// The window to draft now (0: decode plainly). `left` caps it at the
@@ -465,9 +499,14 @@ impl Window {
                     // Test phase (Cascade): an unmeasured window probes
                     // on consecutive steps until it has MIN_SAMPLES, so a
                     // win shows within the first tokens of a request.
-                    if !self.tested && self.samples < MIN_SAMPLES && self.probes < MIN_SAMPLES {
+                    // Gate on `samples`, not `probes`: early probes may
+                    // produce empty drafts (PromptLookup needs context
+                    // depth), so the test phase must not burn through
+                    // without any real verify measurements.
+                    if !self.tested && self.samples < MIN_SAMPLES {
                         self.probes += 1;
-                        return PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
+                        let w = PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
+                        return w;
                     }
                     // Then a cheap probe every `probe_every` steps.
                     self.since_probe += 1;
@@ -579,8 +618,19 @@ impl Window {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
-            let rows: Vec<String> = self.rows_cost[2..].iter().map(|c| c.unwrap_or(-1.0).to_string()).collect();
-            crate::persist::write(k, &format!("{} {} {c1} {pr} {}", self.accepted, self.rejected, rows.join(" ")));
+            let rows: Vec<String> = self.rows_cost[2..]
+                .iter()
+                .map(|c| c.unwrap_or(-1.0).to_string())
+                .collect();
+            crate::persist::write(
+                k,
+                &format!(
+                    "{} {} {c1} {pr} {}",
+                    self.accepted,
+                    self.rejected,
+                    rows.join(" ")
+                ),
+            );
         }
     }
 }
@@ -621,13 +671,100 @@ mod tests {
     }
 
     #[test]
+    fn test_phase_waits_for_measurements_not_just_probe_attempts() {
+        // Regression: the test phase was gated on probes < MIN_SAMPLES.
+        // When PromptLookup produced empty drafts (context too short for
+        // suffix matches), probes incremented but samples never did.
+        // After 4 empty probe attempts the test phase closed with zero
+        // measurements, permanently preventing Mode::Auto from turning on.
+        let mut w = Window::new(Mode::Auto, None);
+
+        // Burn 8 probes without any observe_verify calls.
+        for _ in 0..8 {
+            let _t = w.next(100);
+        }
+        // Without the fix, probes >= MIN_SAMPLES would close the test
+        // phase here. With the fix, the test phase keeps running because
+        // samples < MIN_SAMPLES.
+        assert!(
+            !w.tested,
+            "test phase still open after 8 empty probes: samples={}",
+            w.samples
+        );
+        assert_eq!(w.samples, 0, "no measurements yet");
+
+        // Now feed MIN_SAMPLES real measurements.
+        for _ in 0..MIN_SAMPLES {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        assert!(
+            w.samples >= MIN_SAMPLES,
+            "accumulated samples: {}",
+            w.samples
+        );
+        // The next next() call sees samples >= MIN_SAMPLES and ends the
+        // test phase (tested = true). With no c1 measured on the plain
+        // path (c1 from observe_plain is set), gain is computed.
+        // c1 ~ 0.010, alpha ~ 0.5, gain(t) = (c1*rows / secs) - 1
+        // gain(1) = (0.010*3/0.012) - 1 = 1.5
+        // With gain >= MIN_GAIN, the window turns on.
+        let next_w = w.next(100);
+        assert!(
+            next_w > 0,
+            "auto turns on after real measurements: next={}",
+            next_w
+        );
+        assert!(w.on, "window is on");
+    }
+
+    #[test]
+    fn test_phase_with_mixed_empty_and_real_probes() {
+        // Mixed scenario: some probes produce empty drafts (no verify),
+        // some produce real verify calls. The test phase should only end
+        // after MIN_SAMPLES verify calls have accumulated.
+        let mut w = Window::new(Mode::Auto, None);
+
+        // Interleave empty and real probes.
+        for _ in 0..3 {
+            let _t = w.next(100); // empty probe, no observe_verify
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        // After 3 real measurements, still in test phase (need MIN_SAMPLES).
+        assert!(
+            !w.tested && w.samples < MIN_SAMPLES,
+            "still in test phase: samples={}",
+            w.samples
+        );
+        // Add 1 more empty probe, then 1 more real one.
+        let _t = w.next(100);
+        w.observe_plain(1, 0.010);
+        w.observe_verify(3, 2, 2, 0.012);
+
+        // Now samples = 4 = MIN_SAMPLES. Next next() ends test phase.
+        assert!(w.samples >= MIN_SAMPLES);
+        let next_w = w.next(100);
+        assert!(
+            next_w > 0 || w.tested,
+            "auto evaluated after mixed probes: next={} tested={}",
+            next_w,
+            w.tested
+        );
+    }
+
+    #[test]
     fn probes_back_off_while_they_lose() {
         let mut w = Window::new(Mode::Auto, None);
         for _ in 0..8 {
             w.observe_plain(1, 0.010);
             w.observe_verify(3, 2, 0, 0.030);
         }
-        assert_eq!(w.probe_every, PROBE_EVERY * MAX_BACKOFF, "doubled per losing probe, capped");
+        assert_eq!(
+            w.probe_every,
+            PROBE_EVERY * MAX_BACKOFF,
+            "doubled per losing probe, capped"
+        );
         w.observe_verify(3, 2, 2, 0.012);
         assert_eq!(w.probe_every, PROBE_EVERY, "a winning probe resets");
     }
@@ -649,22 +786,49 @@ mod tests {
     #[test]
     fn vocab_rank_fills_by_id_after_the_counts() {
         let r = vocab_rank("test-none", 100, 5);
-        assert_eq!(r, vec![0, 1, 2, 3, 4], "no counts: lowest ids (BPE merge order)");
+        assert_eq!(
+            r,
+            vec![0, 1, 2, 3, 4],
+            "no counts: lowest ids (BPE merge order)"
+        );
     }
 
     #[test]
     fn the_window_turns_off_when_drafts_are_rejected_and_on_when_they_pay() {
         let mut w = Window::new(Mode::Auto, None);
+        // Test phase: probe windows until MIN_SAMPLES measurements arrive.
         let test: Vec<usize> = (0..MIN_SAMPLES).map(|_| w.next(100)).collect();
-        assert!(test.iter().all(|&t| (1..=4).contains(&t)), "unmeasured: a test phase of probes {test:?}");
-        assert_eq!(w.next(100), 0, "then off (probes only)");
-        // A pass of 5 rows costs about as much as one (weight-read bound),
-        // and drafts are always accepted: speculate wide.
+        assert!(
+            test.iter().all(|&t| (1..=4).contains(&t)),
+            "unmeasured: a test phase of probes {test:?}"
+        );
+        // Without any observe_verify calls, samples=0, so the test phase
+        // keeps running (the 5th call is still a probe). This is correct:
+        // probes that produce empty drafts (early PromptLookup) must not
+        // burn through the test phase without measurements.
+        let extra: Vec<usize> = (0..4).map(|_| w.next(100)).collect();
+        assert!(
+            extra.iter().all(|&t| (1..=4).contains(&t)),
+            "still in test phase until samples accumulate: {extra:?}"
+        );
+        // After MIN_SAMPLES verify calls, the test phase ends (tested
+        // is set lazily on the next next() call when samples >= MIN_SAMPLES).
+        for _ in 0..4 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        assert!(w.samples >= MIN_SAMPLES);
+        // The next next() call transitions from test phase to periodic probes.
+        // With cheap rows and full acceptance, gain >= MIN_GAIN -> auto turns on.
         for _ in 0..50 {
             w.observe_plain(1, 0.010);
             w.observe_verify(5, 4, 4, 0.011);
         }
-        assert!(w.next(100) >= 4, "cheap rows + full acceptance: {}", w.next(100));
+        assert!(
+            w.next(100) >= 4,
+            "cheap rows + full acceptance: {}",
+            w.next(100)
+        );
         assert_eq!(w.next(2), 2, "never past the budget");
         // Rows cost as much as tokens (compute bound) and nothing is
         // accepted: off.
@@ -674,8 +838,15 @@ mod tests {
             w.observe_verify(5, 4, 0, 0.050);
         }
         let ts: Vec<usize> = (0..w.probe_every).map(|_| w.next(100)).collect();
-        assert_eq!(ts.iter().filter(|&&t| t > 0).count(), 1, "off, one probe per (backed-off) interval: {ts:?}");
-        assert!(ts.iter().all(|&t| t <= 1), "the first probe is one draft: {ts:?}");
+        assert_eq!(
+            ts.iter().filter(|&&t| t > 0).count(),
+            1,
+            "off, one probe per (backed-off) interval: {ts:?}"
+        );
+        assert!(
+            ts.iter().all(|&t| t <= 1),
+            "the first probe is one draft: {ts:?}"
+        );
         // On, then one losing pass: off at once.
         let mut w = Window::new(Mode::Auto, None);
         for _ in 0..50 {
@@ -695,7 +866,49 @@ mod tests {
             w.observe_verify(5, 4, 4, 0.020);
         }
         assert!(w.score().is_some_and(|s| s > 2.0), "score {:?}", w.score());
-        assert!(w.next(100) >= 4, "wide window at a step-shaped cost: {}", w.next(100));
+        assert!(
+            w.next(100) >= 4,
+            "wide window at a step-shaped cost: {}",
+            w.next(100)
+        );
+    }
+
+    #[test]
+    fn a_cached_measurement_seeds_the_prior_but_is_not_a_verdict() {
+        // Poisoned-cache regression: numbers persisted by an earlier run under
+        // different conditions (a loaded tuning sweep, another timing context)
+        // used to decide the window outright — `samples` was forced to
+        // MIN_SAMPLES, which skipped the test phase and held auto off forever
+        // when the stale costs said "no gain". They now only seed cost()/
+        // gain(); this session's first steps re-measure and the verdict is
+        // this session's own.
+        let key = format!("spectest-prior-{}", std::process::id());
+        // A tuning run's numbers: wide rows look expensive, so every cached
+        // gain is below MIN_GAIN — the exact shape that pinned auto off.
+        crate::persist::write(&key, "6.1 0.9 0.043 0.065 0.125 0.202 -1 -1 -1 -1 -1 -1");
+        let mut w = Window::new(Mode::Auto, Some(key.clone()));
+        assert_eq!(w.c1, Some(0.043), "the cached costs still seed cost()");
+        assert!(
+            (w.alpha() - 0.87).abs() < 0.01,
+            "and the cached acceptance: {}",
+            w.alpha()
+        );
+        assert!(w.samples < MIN_SAMPLES, "but they are not a verdict");
+        // The test phase runs from step one: the first probe drafts one token.
+        assert_eq!(w.next(100), 1);
+        // Fresh measurements that pay replace the stale prior: with cheap rows
+        // and full acceptance the window turns on inside this session.
+        for _ in 0..40 {
+            w.observe_plain(1, 0.010);
+            w.observe_verify(3, 2, 2, 0.012);
+        }
+        let t = w.next(100);
+        assert!(
+            w.is_on(),
+            "re-measured wins turn auto on despite the stale prior"
+        );
+        assert!(t > 0, "and it drafts: {t}");
+        let _ = std::fs::remove_file(crate::persist::dir().join(&key));
     }
 }
 
@@ -704,7 +917,10 @@ mod tests {
 /// cached, so a later quiet run decides again.
 #[must_use]
 pub fn machine_busy() -> bool {
-    let load: f64 = std::fs::read_to_string("/proc/loadavg").ok().and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or(0.0);
+    let load: f64 = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap_or(0.0);
     load > std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f64
 }
 
@@ -720,7 +936,10 @@ pub const TRIM_SIZES: [usize; 2] = [32768, 16384];
 const VOCAB_KEEP: usize = 65536;
 
 fn vocab_key(tag: &str, vocab: usize) -> String {
-    format!("specvocab-{}-{vocab}", tag.replace(|c: char| !c.is_ascii_alphanumeric(), ""))
+    format!(
+        "specvocab-{}-{vocab}",
+        tag.replace(|c: char| !c.is_ascii_alphanumeric(), "")
+    )
 }
 
 fn vocab_counts(tag: &str, vocab: usize) -> Vec<(u32, f64)> {
@@ -771,7 +990,8 @@ pub fn record_vocab(tag: &str, vocab: usize, tokens: &[u32]) {
     if tokens.len() < 16 {
         return;
     }
-    let mut map: std::collections::HashMap<u32, f64> = vocab_counts(tag, vocab).into_iter().collect();
+    let mut map: std::collections::HashMap<u32, f64> =
+        vocab_counts(tag, vocab).into_iter().collect();
     for &t in tokens {
         if (t as usize) < vocab {
             *map.entry(t).or_default() += 1.0;
@@ -845,13 +1065,19 @@ pub fn lazy_head_pick(spec_key: &str) -> bool {
 ///
 /// # Errors
 /// A generation fails.
-pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32], device: &burn::tensor::Device) -> Result<bool, String> {
+pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
+    m: &M,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<bool, String> {
     if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return Ok(false);
     }
     let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
     let mut cache = m.new_cache();
-    if m.forward_rows_hidden(&prompt[..1], 0, &mut cache, device).is_none() {
+    if m.forward_rows_hidden(&prompt[..1], 0, &mut cache, device)
+        .is_none()
+    {
         return Ok(false);
     }
     let mut cache = m.new_cache();
@@ -860,7 +1086,9 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32]
     if let Some(v) = crate::persist::read(&key) {
         return Ok(v.trim() == "1");
     }
-    let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?;
     let opts = crate::decode::SamplerOptions::greedy();
     let run = |lazy: bool| -> Result<(f64, Vec<u32>), String> {
         LAZY_OVERRIDE.with(|c| c.set(Some(lazy)));
@@ -891,7 +1119,10 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32]
     }
     let on = same && tl > te * (1.0 + crate::auto::KNOB_SPEED_MARGIN);
     if trace {
-        eprintln!("mummu::auto: spec lazy head: {tl:.2} tok/s vs eager {te:.2} (same tokens: {same}) -> {}", if on { "on" } else { "off" });
+        eprintln!(
+            "mummu::auto: spec lazy head: {tl:.2} tok/s vs eager {te:.2} (same tokens: {same}) -> {}",
+            if on { "on" } else { "off" }
+        );
     }
     if !machine_busy() {
         crate::persist::write(&key, if on { "1" } else { "0" });
@@ -915,7 +1146,9 @@ fn accept_key(spec_key: &str) -> String {
 /// spec key (0, exact, when none).
 #[must_use]
 pub fn accept_pick(spec_key: &str) -> usize {
-    crate::persist::read(&accept_key(spec_key)).and_then(|v| v.trim().parse().ok()).map_or(0, |s: usize| s.min(ACCEPT_STEPS.len() - 1))
+    crate::persist::read(&accept_key(spec_key))
+        .and_then(|v| v.trim().parse().ok())
+        .map_or(0, |s: usize| s.min(ACCEPT_STEPS.len() - 1))
 }
 
 /// Auto's choice of lossy acceptance for `m` on this machine — speculation
@@ -930,7 +1163,11 @@ pub fn accept_pick(spec_key: &str) -> usize {
 ///
 /// # Errors
 /// A generation fails.
-pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32], device: &burn::tensor::Device) -> Result<usize, String> {
+pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
+    m: &M,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<usize, String> {
     if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return Ok(0);
     }
@@ -941,7 +1178,9 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32
     if let Some(v) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()) {
         return Ok(v.min(ACCEPT_STEPS.len() - 1));
     }
-    let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .map_err(|e| e.to_string())?;
     let opts = crate::decode::SamplerOptions::greedy();
     let run = |s: usize| -> Result<(f64, f64), String> {
         let _ = crate::decode::take_spec_regret();
@@ -957,7 +1196,10 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32
             Some(s),
         ))?;
         let n = g.ids.len().max(1) as f64;
-        Ok((n / t.elapsed().as_secs_f64(), crate::decode::take_spec_regret() / n))
+        Ok((
+            n / t.elapsed().as_secs_f64(),
+            crate::decode::take_spec_regret() / n,
+        ))
     };
     let _ = run(0)?; // warm
     let mut cur = 0;
@@ -972,7 +1214,10 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(m: &M, prompt: &[u32
         }
         let d = regret / crate::auto::LOGITS_KL_LIMIT;
         if trace {
-            eprintln!("mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, judge distance {d:.3}", ACCEPT_STEPS[s], ACCEPT_STEPS[cur]);
+            eprintln!(
+                "mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, judge distance {d:.3}",
+                ACCEPT_STEPS[s], ACCEPT_STEPS[cur]
+            );
         }
         if d > 1.0 {
             break;

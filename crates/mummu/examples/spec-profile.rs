@@ -29,11 +29,16 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
         d.observe(0, h);
     }
     let trunc = cache.can_truncate();
-    println!("prompt {past} tokens; rewind by {}", if trunc { "truncate" } else { "snapshot" });
+    println!(
+        "prompt {past} tokens; rewind by {}",
+        if trunc { "truncate" } else { "snapshot" }
+    );
     // Warm.
     for _ in 0..2 {
         let s = cache.snapshot();
-        let _ = m.forward(&[prompt[past - 1]], past, &mut cache, device).into_data();
+        let _ = m
+            .forward(&[prompt[past - 1]], past, &mut cache, device)
+            .into_data();
         cache = s;
     }
     let ids: Vec<u32> = (0..5).map(|i| prompt[(past - 1 + i * 7) % past]).collect();
@@ -50,7 +55,11 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
             snap_t.push(t0.elapsed().as_secs_f64());
             mummu::prof::reset();
             let t0 = Instant::now();
-            let r = if k == 1 { m.forward(&ids[..1], past, &mut cache, device) } else { m.forward_rows(&ids[..k], past, &mut cache, device) };
+            let r = if k == 1 {
+                m.forward(&ids[..1], past, &mut cache, device)
+            } else {
+                m.forward_rows(&ids[..k], past, &mut cache, device)
+            };
             let _ = r.into_data();
             ts[k].push(t0.elapsed().as_secs_f64());
             for l in mummu::prof::folded().lines() {
@@ -74,13 +83,27 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
     let base = min(&ts[1]);
     for k in 1..=5 {
         let t = min(&ts[k]);
-        println!("forward {k} rows: min {:7.1} ms ({:.2} steps)  median {:7.1} ms", t * 1e3, t / base, median(ts[k].clone()) * 1e3);
+        println!(
+            "forward {k} rows: min {:7.1} ms ({:.2} steps)  median {:7.1} ms",
+            t * 1e3,
+            t / base,
+            median(ts[k].clone()) * 1e3
+        );
     }
     if mummu::prof::enabled() {
         let mut keys: Vec<&String> = scopes[2].keys().chain(scopes[1].keys()).collect();
         keys.sort();
         keys.dedup();
-        let mut rows: Vec<(f64, &String)> = keys.into_iter().map(|p| (scopes[2].get(p).copied().unwrap_or(0.0) - scopes[1].get(p).copied().unwrap_or(0.0), p)).collect();
+        let mut rows: Vec<(f64, &String)> = keys
+            .into_iter()
+            .map(|p| {
+                (
+                    scopes[2].get(p).copied().unwrap_or(0.0)
+                        - scopes[1].get(p).copied().unwrap_or(0.0),
+                    p,
+                )
+            })
+            .collect();
         rows.sort_by(|a, b| b.0.total_cmp(&a.0));
         println!("mean self ms per scope: 1 row | 2 rows | 5 rows  (sorted by 2-row growth)");
         for (_, p) in rows.iter().take(14) {
@@ -88,7 +111,11 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
             println!("  {:8.1} {:8.1} {:8.1}  {p}", g(1), g(2), g(5));
         }
     }
-    println!("snapshot: {:.3} ms  restore: {:.3} ms", min(&snap_t) * 1e3, min(&restore_t) * 1e3);
+    println!(
+        "snapshot: {:.3} ms  restore: {:.3} ms",
+        min(&snap_t) * 1e3,
+        min(&restore_t) * 1e3
+    );
     if let Some(d) = drafter.as_mut() {
         // Each proposal feeds one new trunk row (as in decoding), then drafts.
         let mut history = prompt.to_vec();
@@ -122,7 +149,11 @@ fn profile<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, re
                     println!("  {ms:9.1}  {p}");
                 }
             }
-            println!("MTP propose {w}: min {:.1} ms median {:.1} ms", ts.iter().copied().fold(f64::INFINITY, f64::min) * 1e3, median(ts) * 1e3);
+            println!(
+                "MTP propose {w}: min {:.1} ms median {:.1} ms",
+                ts.iter().copied().fold(f64::INFINITY, f64::min) * 1e3,
+                median(ts) * 1e3
+            );
         }
     }
 }
@@ -131,7 +162,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = std::path::PathBuf::from(&args[1]);
     let kind = args.get(2).map_or("qwen2", String::as_str);
-    let reps: usize = std::env::var("REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let reps: usize = std::env::var("REPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
     if std::env::var_os("MUMMU_PROFILE").is_some() {
         mummu::prof::set_enabled(true);
     }
@@ -140,21 +174,36 @@ fn main() {
     match kind {
         "qwen4" => {
             let m = mummu::models::qwen4exp::load_from_gguf(&path, &device).expect("load");
-            let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
+            let prompt: Vec<u32> = vec![
+                248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455,
+                198,
+            ];
             profile(&m, &prompt, &device, reps);
         }
         "graph" => {
-            let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
+            let ob =
+                mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default())
+                    .expect("load");
             let tok = ob.tokenizer.expect("tokenizer");
             let g = ob.graph;
-            let think = if g.mtp.is_some() { "<think>\n\n</think>\n\n" } else { "" };
+            let think = if g.mtp.is_some() {
+                "<think>\n\n</think>\n\n"
+            } else {
+                ""
+            };
             let ask = match args.get(3).map(String::as_str) {
                 // Repetitive: the answer copies most of the prompt.
-                Some("code") => "Rename the variable `total` to `sum_of_items` everywhere in this Python function and return the whole function:\n```python\ndef add_items(items):\n    total = 0\n    for item in items:\n        if item is None:\n            continue\n        total = total + item.price * item.quantity\n        if total > 1000:\n            total = total - item.discount\n    print(\"total:\", total)\n    return total\n```",
+                Some("code") => {
+                    "Rename the variable `total` to `sum_of_items` everywhere in this Python function and return the whole function:\n```python\ndef add_items(items):\n    total = 0\n    for item in items:\n        if item is None:\n            continue\n        total = total + item.price * item.quantity\n        if total > 1000:\n            total = total - item.discount\n    print(\"total:\", total)\n    return total\n```"
+                }
                 _ => "Write a short paragraph about the history of the printing press.",
             };
             let text = format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n{think}");
-            let prompt = tok.encode(text.as_str(), false).expect("encode").get_ids().to_vec();
+            let prompt = tok
+                .encode(text.as_str(), false)
+                .expect("encode")
+                .get_ids()
+                .to_vec();
             if std::env::var_os("SKIP_PROFILE").is_none() {
                 profile(&g, &prompt, &device, reps);
             }
@@ -172,7 +221,12 @@ fn main() {
 }
 
 fn load_avg() -> String {
-    std::fs::read_to_string("/proc/loadavg").unwrap_or_default().split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+    std::fs::read_to_string("/proc/loadavg")
+        .unwrap_or_default()
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Plain vs speculative (MTP / n-gram auto, fixed windows 2..=4, and k=2
@@ -180,52 +234,123 @@ fn load_avg() -> String {
 /// greedy and seeded, every run interleaved
 /// with every other (best of two): tok/s, acceptance, the lossy
 /// judge's regret per token, and whether the tokens match plain.
-fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device, tok: &tokenizers::Tokenizer) {
+fn end_to_end<M: CausalLm>(
+    m: &M,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    tok: &tokenizers::Tokenizer,
+) {
     use mummu::decode::SamplerOptions;
     use mummu::spec::Mode;
-    let n = 64;
+    // MUMMU_SPEC_N overrides the generation length (long-generation
+    // acceptance runs; default keeps the historical 64-token bench).
+    let n = std::env::var("MUMMU_SPEC_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
     let reps = 2;
-    let rt = tokio::runtime::Builder::new_current_thread().build().expect("rt");
-    let run = |mode: Mode, accept: usize, opts: &SamplerOptions, arm: Option<usize>, lazy: Option<bool>| {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("rt");
+    let run = |mode: Mode,
+               accept: usize,
+               opts: &SamplerOptions,
+               arm: Option<usize>,
+               lazy: Option<bool>| {
         mummu::spec::set_bench(arm, lazy);
         let _ = mummu::decode::take_spec_stats();
         let _ = mummu::decode::take_mtp_windows();
         let _ = mummu::decode::take_spec_regret();
         let t = Instant::now();
         let g = rt
-            .block_on(mummu::decode::speculative_loop_with(m, prompt, n, opts, device, |_| std::ops::ControlFlow::Continue(()), mode, Some(accept)))
+            .block_on(mummu::decode::speculative_loop_with(
+                m,
+                prompt,
+                n,
+                opts,
+                device,
+                |_| std::ops::ControlFlow::Continue(()),
+                mode,
+                Some(accept),
+            ))
             .expect("generate");
-        (g.ids, t.elapsed().as_secs_f64(), mummu::decode::take_spec_stats(), mummu::decode::take_mtp_windows(), mummu::decode::take_spec_regret())
+        (
+            g.ids,
+            t.elapsed().as_secs_f64(),
+            mummu::decode::take_spec_stats(),
+            mummu::decode::take_mtp_windows(),
+            mummu::decode::take_spec_regret(),
+        )
     };
     // The sampler's own cost on a real row (one per plain seeded token).
     {
         let mut c = m.new_cache();
-        let row = m.forward(prompt, 0, &mut c, device).into_data().convert::<f32>().try_into_vec::<f32>().expect("row");
-        let opts = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
+        let row = m
+            .forward(prompt, 0, &mut c, device)
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("row");
+        let opts = SamplerOptions {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            seed: 11,
+        };
         let t = Instant::now();
         for i in 0..200u64 {
             let _ = mummu::decode::sample_id(&row, &opts, &mut mummu::decode::Pcg32::new(i));
         }
-        println!("sample_id over {} logits: {:.3} ms", row.len(), t.elapsed().as_secs_f64() / 200.0 * 1e3);
+        println!(
+            "sample_id over {} logits: {:.3} ms",
+            row.len(),
+            t.elapsed().as_secs_f64() / 200.0 * 1e3
+        );
     }
-    let seeded = SamplerOptions { temperature: 0.7, top_p: 0.95, top_k: 20, seed: 11 };
+    let seeded = SamplerOptions {
+        temperature: 0.7,
+        top_p: 0.95,
+        top_k: 20,
+        seed: 11,
+    };
     // (name, mode, acceptance, bench arm, lazy head)
-    let mut modes: Vec<(String, Mode, usize, Option<usize>, Option<bool>)> = vec![("plain".into(), Mode::Off, 0, None, None), ("auto".into(), Mode::Auto, 0, None, None)];
+    let mut modes: Vec<(String, Mode, usize, Option<usize>, Option<bool>)> = vec![
+        ("plain".into(), Mode::Off, 0, None, None),
+        ("auto".into(), Mode::Auto, 0, None, None),
+    ];
     for k in 2..=4 {
         modes.push((format!("k={k}"), Mode::Fixed(k), 0, None, Some(false)));
     }
     modes.push(("k=3 lazy".into(), Mode::Fixed(3), 0, None, Some(true)));
     for k in [2, 4, 8] {
-        modes.push((format!("lookup k={k}"), Mode::Fixed(k), 0, Some(usize::MAX), Some(false)));
+        modes.push((
+            format!("lookup k={k}"),
+            Mode::Fixed(k),
+            0,
+            Some(usize::MAX),
+            Some(false),
+        ));
     }
     if m.mtp_drafter().is_some_and(|d| d.variants() > 1) {
         for (v, n) in mummu::spec::TRIM_SIZES.iter().enumerate() {
-            modes.push((format!("k=3 trim {}k", n / 1024), Mode::Fixed(3), 0, Some(v + 1), Some(false)));
+            modes.push((
+                format!("k=3 trim {}k", n / 1024),
+                Mode::Fixed(3),
+                0,
+                Some(v + 1),
+                Some(false),
+            ));
         }
     }
     if std::env::var_os("LOSSY").is_some() {
         for (s, r) in mummu::spec::ACCEPT_STEPS.iter().enumerate().skip(1) {
-            modes.push((format!("k=2 lossy {r}"), Mode::Fixed(2), s, None, Some(false)));
+            modes.push((
+                format!("k=2 lossy {r}"),
+                Mode::Fixed(2),
+                s,
+                None,
+                Some(false),
+            ));
         }
     }
     let labels = [("greedy", SamplerOptions::greedy()), ("seeded", seeded)];
@@ -266,7 +391,11 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
             }
             let mut top: Vec<(f64, String)> = by.into_iter().map(|(p, ms)| (ms, p)).collect();
             top.sort_by(|a, b| b.0.total_cmp(&a.0));
-            println!("greedy {name}: {} tokens in {:.0} ms; inclusive ms per top-level scope:", ids.len(), s * 1e3);
+            println!(
+                "greedy {name}: {} tokens in {:.0} ms; inclusive ms per top-level scope:",
+                ids.len(),
+                s * 1e3
+            );
             for (ms, p) in top.iter().take(8) {
                 println!("    {ms:8.1}  {p}");
             }
@@ -275,7 +404,10 @@ fn end_to_end<M: CausalLm>(m: &M, prompt: &[u32], device: &burn::tensor::Device,
     for (li, (label, _)) in labels.iter().enumerate() {
         let c0 = li * modes.len();
         let plain = info[c0].0.clone();
-        println!("{label}: {:?}", tok.decode(&plain, false).unwrap_or_default());
+        println!(
+            "{label}: {:?}",
+            tok.decode(&plain, false).unwrap_or_default()
+        );
         for (mi, (name, ..)) in modes.iter().enumerate() {
             let c = c0 + mi;
             let (ids, (d, k), w, r) = &info[c];
