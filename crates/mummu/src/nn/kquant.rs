@@ -698,10 +698,11 @@ unsafe fn rows_avx2(
 /// scalar scale decode: about twice the AVX2 kernel's rate when cache
 /// resident. Float summation order differs from [`rows_generic`] (lanes,
 /// FMA), so it equals the scalar reference to rounding, not bit for bit.
-/// `Q8_0` is processed in the same float-lane style: two 32-byte blocks
-/// per zmm (lower half block b, upper half block b+1), byte-weighted dot
-/// via `_mm512_abs_epi8` / `_mm512_sign_epi8` / `_mm512_maddubs_epi16` / `_mm512_madd_epi16`,
-/// scale applied per half with `_mm512_mask_blend_ps`.
+/// `Q8_0` is simpler, one 34-byte block at a time: its 32 i8 weights and
+/// the row's 32 i8 activations widen to i16 (`vpmovsxbw`), dot via
+/// `_mm512_madd_epi16` into 16 i32 partial sums, then convert and FMA by
+/// `wd·ad` into a per-row ZMM accumulator; one `_mm512_reduce_add_ps`
+/// per output row.
 ///
 /// NEON shape (for the aarch64 port): identical structure with 16-byte
 /// registers — unpack a block once into activation-order registers, decode
