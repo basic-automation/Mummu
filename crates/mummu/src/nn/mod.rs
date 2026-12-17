@@ -27,7 +27,7 @@ pub mod static_kv;
 
 pub use attention::{
     GqaAttention, GqaAttentionConfig, HeadShape, attend_bidirectional, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
-    kv_f16_enabled, repeat_kv,
+    kv_dtype_knob, kv_f16_enabled, repeat_kv,
 };
 pub use conv::{
     Conv, ConvSpec, ConvState, ConvT, Pad, ShortConv, ShortConvConfig, causal_conv, conv1d, fold_batch_norm,
@@ -46,6 +46,7 @@ pub mod placement;
 pub mod packed_gemv;
 pub mod kquant;
 pub mod kquant_gpu;
+pub mod attn_gpu;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,

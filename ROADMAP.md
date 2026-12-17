@@ -1476,7 +1476,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       4096-token prompt has three such chunks). Other models keep the default (full forward,
       discarded), so nothing changes until an architecture overrides it.
 - [x] **f16 KV cache, storage-only, env-gated.** *(2026-08-28, the P2.1 slice.)* `nn::kv_append`
-      stores k/v in f16 under `MUMMU_KV_F16` while the scores keep their f32 island and the value
+      stores k/v in f16 under the `kv-cache-dtype` auto knob while the scores keep their f32 island and the value
       matmul upcasts — persistent KV at ctx 4096 on the 27B goes 2.1 → 1.05 GiB (~4 more resident
       layers) for one rounding on stored entries (SPEC P2.1's bound:
       `|Δlogit| ≤ ‖q‖·‖δk‖/√d_h`). Both attention paths (GqaAttention and qwen35's gated
