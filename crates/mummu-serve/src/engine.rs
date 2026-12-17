@@ -228,11 +228,16 @@ pub fn backend_choice() -> BackendChoice {
         }
         _ => {}
     }
-    if mummu::backend::use_gpu() {
-        BackendChoice::Wgpu
-    } else {
-        BackendChoice::Cpu
+    if !mummu::backend::use_gpu() {
+        return BackendChoice::Cpu;
     }
+    // Auto: the runtime mummu's race picked (CUDA where compiled and
+    // faster on this card, else wgpu).
+    #[cfg(feature = "cuda")]
+    if mummu::backend::gpu_race().name == "cuda" {
+        return BackendChoice::Cuda;
+    }
+    BackendChoice::Wgpu
 }
 
 /// Human label for where generation runs, honoring the env overrides.
@@ -1321,7 +1326,7 @@ pub fn device_of(backend: BackendChoice) -> Device {
     match backend {
         #[cfg(feature = "cuda")]
         BackendChoice::Cuda => mummu::backend::cuda_device(),
-        BackendChoice::Wgpu => mummu::backend::gpu_device(),
+        BackendChoice::Wgpu => mummu::backend::wgpu_device(),
         BackendChoice::IntegratedGpu => mummu::backend::integrated_gpu_device(),
         BackendChoice::Cpu => mummu::backend::cpu_device(),
     }

@@ -14,7 +14,7 @@ repository.workspace = true
 # image builds with a trimmed set (see Dockerfile MUMMU_FEATURES): mesa's
 # dzn driver — the only Vulkan reaching WSL2 containers — breaks under
 # fusion (stream-ordering panics) and the direct-SPIR-V compiler.
-default = ["fusion", "vulkan-spirv"]
+default = ["fusion", "vulkan-spirv", "cuda"]
 fusion = ["mummu/fusion"]
 vulkan-spirv = ["mummu/vulkan-spirv"]
 # CUDA backend, selected at runtime with MUMMU_BACKEND=cuda. The Docker image
