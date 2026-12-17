@@ -59,6 +59,8 @@ mod shim;
 pub mod status;
 pub mod sysmon;
 mod think;
+mod detok;
+#[allow(dead_code)] // store only; driver wiring pending (see module docs)
 pub mod trace;
 
 /// `mummu::progress` is process-wide state and `cargo test` runs this crate's

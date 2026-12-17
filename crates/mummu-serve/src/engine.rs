@@ -1043,7 +1043,7 @@ fn preserved_tokens(tok: &Tokenizer, arch: Architecture) -> Vec<u32> {
 /// `tok.decode(ids, true)`, except that the `keep` ids (see
 /// [`preserved_tokens`]) come through. The same filter-then-decode the
 /// tokenizer runs, with one more thing let past it.
-fn decode_answer(tok: &Tokenizer, ids: &[u32], keep: &[u32]) -> tokenizers::Result<String> {
+pub(crate) fn decode_answer(tok: &Tokenizer, ids: &[u32], keep: &[u32]) -> tokenizers::Result<String> {
     use tokenizers::Decoder as _;
     if keep.is_empty() {
         return tok.decode(ids, true);
@@ -4227,7 +4227,7 @@ async fn generate_batched(
 ) -> Result<ChatResult, ChatError> {
     let mut thinking = (!req.think).then(crate::think::Filter::default);
     let mut ids: Vec<u32> = Vec::new();
-    let mut emitted = String::new();
+    let mut emitted = crate::detok::Detok::default();
     let mut first_token_at: Option<Instant> = None;
     let mut finish = None;
     let mut pending = first;
@@ -4423,7 +4423,7 @@ async fn generate_on(
 
     let start = Instant::now();
     let mut ids: Vec<u32> = Vec::new();
-    let mut emitted = String::new();
+    let mut emitted = crate::detok::Detok::default();
     // The family's call tags, which this build may type special.
     let keep = preserved_tokens(&m.tokenizer, spec.architecture);
     // A reasoning model opens with `<think>…</think>`. Unless the request
@@ -4556,27 +4556,24 @@ async fn generate_on(
     })
 }
 
-/// Stream what a new token adds. Incremental decode: re-decode the whole
-/// tail and emit the suffix beyond what was already streamed. A trailing
-/// U+FFFD means we're mid-way through a multi-byte char — hold the delta
-/// until the next token completes it. Through the think filter when the
-/// request did not ask to see the thinking.
+/// Stream what a new token adds: a sliding-window incremental decode
+/// (`crate::detok`), byte-exact with re-decoding the whole answer, decoding a short window
+/// per step (O(k) where k is the run of trailing ids that decode to nothing,
+/// e.g. special/filtered ids, which the head walk-back scans over). A trailing U+FFFD means we're mid-way through a
+/// multi-byte char — the delta is held until the next token completes it.
+/// Through the think filter when the request did not ask to see the
+/// thinking.
 fn emit_delta(
     tok: &Tokenizer,
     ids: &[u32],
     keep: &[u32],
-    emitted: &mut String,
+    emitted: &mut crate::detok::Detok,
     thinking: Option<&mut crate::think::Filter>,
     on_delta: &mut impl FnMut(&str) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let Ok(text) = decode_answer(tok, ids, keep) else {
+    let Some(delta) = emitted.step(ids, crate::detok::decoder(tok, keep)) else {
         return ControlFlow::Continue(());
     };
-    if text.ends_with('\u{FFFD}') || text.len() <= emitted.len() {
-        return ControlFlow::Continue(());
-    }
-    let delta = text[emitted.len()..].to_string();
-    *emitted = text;
     let visible = match thinking {
         Some(f) => f.push(&delta),
         None => delta,
