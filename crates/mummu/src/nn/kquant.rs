@@ -722,59 +722,45 @@ unsafe fn rows_avx512(
     use std::arch::x86_64::*;
     if w.kind == Kind::Q80 {
         // Q8_0: f16 scale + 32 × i8 weights per block.
-        // Signed i8·i8 dot via `vpsignb` / `vpabsb` (256-bit, no 512-bit
-        // vpsignb): |w| × sign(aq, w) → maddubs → maddwd → hsum → float.
-        // Scalar float accumulation per activation row (same order as the
-        // generic reference); the gain over the AVX2 fallback is avoiding
-        // the cross-function call and staying inside the AVX-512 context.
-        // SAFETY: AVX-512 BW/VL imply AVX2+FMA, so the 256-bit sign/abs
-        // intrinsics are available.
+        // Signed i8·i8 dot via 512-bit float-lane accumulation (mirroring
+        // the Q4_K/Q5_K/Q6_K path): each block's 32 i8 values are expanded
+        // to i16 via `vpmovsxbw`, dotted via `vpmaddwd` (16 i32 partial
+        // sums), converted to f32 and FMA'd into a per-row ZMM
+        // accumulator. One horizontal reduction per output row at the end.
+        // SAFETY: AVX-512 BW/VL are enabled; BW implies AVX2+FMA.
         unsafe {
-            #[inline(always)]
-            fn hsum256(v: __m256i) -> i32 {
-                unsafe {
-                    let s =
-                        _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-                    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b0100_1110>(s));
-                    let s = _mm_add_epi32(s, _mm_shuffle_epi32::<0b1011_0001>(s));
-                    _mm_cvtsi128_si32(s)
-                }
-            }
-            let ones16 = _mm256_set1_epi16(1);
             let rb = w.row_bytes();
             let bb = w.kind.block_bytes();
             let (inp, nb, m) = (w.inp, a.nb, a.m);
             let qs = a.qs.as_ptr();
             let ad = a.d.as_ptr();
-            let mut acc = vec![0f32; m];
+            let mut acc = vec![_mm512_setzero_ps(); m];
             for o in o0..o0 + n {
                 let row = w.bytes.as_ptr().add(o * rb);
-                acc.iter_mut().for_each(|v| *v = 0.0);
-                for b in (0..nb).step_by(2) {
-                    let nq = (nb - b).min(2);
-                    let mut wd = [0f32; 2];
-                    let mut wq = [_mm256_setzero_si256(); 2];
-                    let mut wa = [_mm256_setzero_si256(); 2];
-                    for k in 0..nq {
-                        let bk = row.add((b + k) * bb);
-                        wd[k] =
-                            f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
-                        wq[k] = _mm256_loadu_si256(bk.add(2).cast());
-                        wa[k] = _mm256_abs_epi8(wq[k]);
-                    }
+                acc.iter_mut().for_each(|v| *v = _mm512_setzero_ps());
+                for b in 0..nb {
+                    let blk = row.add(b * bb);
+                    let wd = f32::from(half::f16::from_bits(u16::from_le_bytes([
+                        *blk,
+                        *blk.add(1),
+                    ])));
+                    let wq =
+                        _mm512_cvtepi8_epi16(_mm256_loadu_si256(blk.add(2).cast()));
+                    let ad_b = _mm512_set1_ps(wd);
                     for (r, s) in acc.iter_mut().enumerate() {
-                        for k in 0..nq {
-                            let aq = _mm256_loadu_si256(qs.add(r * inp + (b + k) * 32).cast());
-                            let p = _mm256_madd_epi16(
-                                _mm256_maddubs_epi16(wa[k], _mm256_sign_epi8(aq, wq[k])),
-                                ones16,
-                            );
-                            *s += hsum256(p) as f32 * (wd[k] * *ad.add(r * nb + b + k));
-                        }
+                        let aq = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
+                            qs.add(r * inp + b * 32).cast(),
+                        ));
+                        let dot = _mm512_madd_epi16(wq, aq);
+                        *s = _mm512_fmadd_ps(
+                            _mm512_cvtepi32_ps(dot),
+                            _mm512_mul_ps(ad_b, _mm512_set1_ps(*ad.add(r * nb + b))),
+                            *s,
+                        );
                     }
                 }
                 for (r, s) in acc.iter().enumerate() {
-                    put(r, o, *s);
+                    put(r, o, _mm512_reduce_add_ps(*s));
                 }
             }
         }
