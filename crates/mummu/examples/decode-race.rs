@@ -1,7 +1,7 @@
 //! Decode tok/s of an onboarded GGUF graph on CUDA, Dynamic vs Static vs
 //! Captured, with greedy-token agreement against the dynamic arm.
 //!
-//! `decode-race <gguf> [gen] [reps] [modes: dsc]`
+//! `decode-race <gguf> [gen] [reps] [modes: dsc] [prompt]`
 use std::time::Instant;
 
 use mummu::capture::StepMode;
@@ -22,7 +22,9 @@ fn main() {
     let tok = ob.tokenizer.expect("tok");
     let g = ob.graph;
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
-    let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n";
+    let ask = a.get(5).cloned().unwrap_or_else(|| "Write a short paragraph about the history of the printing press.".into());
+    let text = format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n");
+    let text = text.as_str();
     let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
     let mut reference: Option<Vec<u32>> = None;
     let mut rates: Vec<(char, Vec<f64>)> = modes.chars().map(|c| (c, Vec::new())).collect();

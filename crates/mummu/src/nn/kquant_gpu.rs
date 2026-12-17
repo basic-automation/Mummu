@@ -205,6 +205,30 @@ impl GpuWeight {
     }
 }
 
+/// `m.forward(x)` for an RMS norm, in one kernel on a CUDA f32 device
+/// (same math: `x / sqrt(mean(x²) + eps) · gamma` in f32); burn's module
+/// elsewhere.
+#[must_use]
+pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D> {
+    let device = x.device();
+    if !supported(&device) || x.dtype() != DType::F32 || crate::nn::refarith::enabled() {
+        return m.forward(x);
+    }
+    let dims = x.dims();
+    let d = dims[D - 1];
+    let rows: usize = dims[..D - 1].iter().product();
+    let gamma = m.gamma.val();
+    if gamma.dtype() != DType::F32 {
+        return m.forward(x);
+    }
+    let y = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::fused_rms_norm(
+        x.reshape([rows, d]).into_dispatch(),
+        gamma.into_dispatch(),
+        m.epsilon as f32,
+    ));
+    y.reshape(dims)
+}
+
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),
 /// `code` its kind ([`code`]).
@@ -215,6 +239,10 @@ pub trait KQuantGpuOps: Backend {
     fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
     /// `silu(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4.
     fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self>;
+    /// Row-wise RMS norm `x / sqrt(mean(x²) + eps) · gamma` of `x [r, d]`
+    /// in one kernel (burn's `RmsNorm` is five). Lives here for the shared
+    /// stream plumbing; it reads no k-quant weight.
+    fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
@@ -329,7 +357,7 @@ mod cube_impl {
     /// Plane `row`'s dot product of `x` row `m` with weight `w` row `row`
     /// (this lane's share; the caller plane-sums).
     #[cube]
-    fn row_dot(w: &Tensor<u32>, x: &Tensor<f32>, row: usize, xrow: usize, #[comptime] code: u32) -> f32 {
+    fn row_dot(w: &Tensor<u32>, x: &Tensor<f32>, row: usize, xrow: usize, #[comptime] code: u32, #[comptime] unroll: u32) -> f32 {
         let lane = usize::cast_from(UNIT_POS_X);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
@@ -337,22 +365,31 @@ mod cube_impl {
         // Lanes per block, blocks per plane step.
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
+        let step = comptime!(bps * unroll as usize);
         let nb = x.shape(1) / bv;
         let mut acc = 0.0f32;
-        let mut vals = Array::<f32>::new(nv);
-        let mut pos = Array::<usize>::new(nv);
         let t = lane % lpb;
         // Rows may be pitched (the allocator pads them).
         let row_w = row * w.stride(0);
         let mut b = lane / lpb;
         while b < nb {
-            decode(w, row_w + b * bw, t, &mut vals, &mut pos, code);
-            let xb = xrow + b * bv;
+            // `unroll` blocks per step, decoded before any is accumulated:
+            // more loads in flight per lane (memory-level parallelism).
             #[unroll]
-            for i in 0..nv {
-                acc += vals[i] * x[xb + pos[i]];
+            for u in 0..comptime!(unroll as usize) {
+                let bb = b + u * bps;
+                if bb < nb {
+                    let mut vals = Array::<f32>::new(nv);
+                    let mut pos = Array::<usize>::new(nv);
+                    decode(w, row_w + bb * bw, t, &mut vals, &mut pos, code);
+                    let xb = xrow + bb * bv;
+                    #[unroll]
+                    for i in 0..nv {
+                        acc += vals[i] * x[xb + pos[i]];
+                    }
+                }
             }
-            b += bps;
+            b += step;
         }
         acc
     }
@@ -372,6 +409,7 @@ mod cube_impl {
         #[comptime] code2: u32,
         #[comptime] epi: u32,
         #[comptime] rows: u32,
+        #[comptime] unroll: u32,
     ) {
         let n_out = out.shape(1);
         let lane = usize::cast_from(UNIT_POS_X);
@@ -381,9 +419,9 @@ mod cube_impl {
         let mut acc = 0.0f32;
         let mut acc2 = 0.0f32;
         if row < n_out {
-            acc = row_dot(w, x, row, xrow, code);
+            acc = row_dot(w, x, row, xrow, code, unroll);
             if comptime!(epi == 2) {
-                acc2 = row_dot(w2, x, row, xrow, code2);
+                acc2 = row_dot(w2, x, row, xrow, code2, unroll);
             }
         }
         let total = plane_sum(acc);
@@ -401,6 +439,40 @@ mod cube_impl {
                 y = total / (1.0f32 + f32::exp(-total)) * total2;
             }
             out[out_row + row] = y;
+        }
+    }
+
+    /// One workgroup (256 units, 8 planes) per row of `x`.
+    #[cube(launch)]
+    fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32) {
+        let d = x.shape(1);
+        let r = usize::cast_from(CUBE_POS_X);
+        let u = usize::cast_from(UNIT_POS_X);
+        let xr = r * x.stride(0);
+        let or = r * out.stride(0);
+        let mut acc = 0.0f32;
+        let mut i = u;
+        while i < d {
+            let v = x[xr + i];
+            acc += v * v;
+            i += 256;
+        }
+        let part = plane_sum(acc);
+        let mut sums = Shared::<[f32]>::new_slice(8usize);
+        if u % 32 == 0 {
+            sums[u / 32] = part;
+        }
+        sync_cube();
+        let mut total = 0.0f32;
+        #[unroll]
+        for p in 0..8usize {
+            total += sums[p];
+        }
+        let rms = f32::sqrt(total / f32::cast_from(d) + eps);
+        let mut j = u;
+        while j < d {
+            out[or + j] = x[xr + j] / rms * gamma[j];
+            j += 256;
         }
     }
 
@@ -433,7 +505,8 @@ mod cube_impl {
 
     type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
 
-    /// Rows (planes) per workgroup: timed once per (device, shape, kinds,
+    /// Launch shape — rows (planes) per workgroup in the low byte, blocks
+    /// per lane step above it: timed once per (device, shape, kinds,
     /// epilogue).
     fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32, u32), launch: &dyn Fn(u32)) -> u32 {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
@@ -442,7 +515,8 @@ mod cube_impl {
             return r;
         }
         let mut best = (1u32, f64::INFINITY);
-        for rows in [1u32, 2, 4, 8] {
+        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << 8))) {
+            let rows = config;
             launch(rows);
             let _ = cubecl::future::block_on(client.sync());
             let t0 = std::time::Instant::now();
@@ -455,7 +529,7 @@ mod cube_impl {
                 best = (rows, ms);
             }
         }
-        eprintln!("[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup at {:.3} ms", key.2, key.1, key.3, best.0, best.1);
+        eprintln!("[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step at {:.3} ms", key.2, key.1, key.3, best.0 & 0xff, best.0 >> 8, best.1);
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
         best.0
     }
@@ -478,7 +552,8 @@ mod cube_impl {
         let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([m, n_out]));
         let w2 = w2.unwrap_or(w);
         let aux = aux.unwrap_or(&x);
-        let launch = |rows: u32| {
+        let launch = |config: u32| {
+            let (rows, unroll) = (config & 0xff, (config >> 8).max(1));
             let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
             kq_gemv_kernel::launch::<R>(
                 &client,
@@ -493,6 +568,7 @@ mod cube_impl {
                 codes.1,
                 epi,
                 rows,
+                unroll,
             );
         };
         let key = (format!("{:?}", x.device), n_out, k_len, codes.0 | (codes.1 << 4) | (epi << 8), u32::from(m > 1));
@@ -513,6 +589,24 @@ mod cube_impl {
 
         fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self> {
             gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4), 2, n_out)
+        }
+
+        fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self> {
+            let x = into_contiguous(x);
+            let gamma = into_contiguous(gamma);
+            let [r, d] = x.meta.shape().dims::<2>();
+            let client = x.client.clone();
+            let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([r, d]));
+            rms_norm_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                x.into_tensor_arg(),
+                gamma.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                eps,
+            );
+            out
         }
 
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
@@ -590,6 +684,22 @@ mod fusion_impl {
     }
 
     #[derive(Clone, Debug)]
+    struct Norm<B> {
+        desc: CustomOpIr,
+        eps: f32,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for Norm<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([x_ir, g_ir], [out_ir]) = self.desc.as_fixed();
+            let x = handles.get_float_tensor::<B1>(x_ir);
+            let g = handles.get_float_tensor::<B1>(g_ir);
+            let y = B1::fused_rms_norm(x, g, self.eps);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
+    #[derive(Clone, Debug)]
     struct Dequant<B> {
         desc: CustomOpIr,
         code: u32,
@@ -623,6 +733,17 @@ mod fusion_impl {
             let client = x.client.clone();
             let rows = x.shape[0];
             register::<B>(&client, &[x.into_ir(), gate.into_ir(), up.into_ir()], rows, Epi::Swiglu, codes, n_out)
+        }
+
+        fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let shape = x.shape.clone();
+            let stream = StreamId::current();
+            let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
+            let desc = CustomOpIr::new("mummu_rms_norm", &[x.into_ir(), gamma.into_ir()], &[o]);
+            client
+                .register(stream, OperationIr::Custom(desc.clone()), Norm::<B> { desc, eps, _b: core::marker::PhantomData })
+                .output()
         }
 
         fn kq_dequant(w: IntTensor<Self>, code: u32, out: usize, inp: usize) -> FloatTensor<Self> {
@@ -718,6 +839,24 @@ mod tests {
                 let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
             }
+        }
+    }
+
+    /// The one-kernel RMS norm matches burn's module.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_rms_norm_matches_module() {
+        let device = crate::backend::cuda_device();
+        let d = 1536;
+        let mut m = crate::nn::rms_norm(d, 1e-6, &device);
+        let g: Vec<f32> = (0..d).map(|i| 0.5 + (i % 7) as f32 * 0.1).collect();
+        m.gamma = burn::module::Param::from_tensor(Tensor::<1>::from_data(TensorData::new(g, [d]), &device));
+        let xs: Vec<f32> = (0..3 * d).map(|i| ((i * 31 % 97) as f32 - 48.0) / 7.0).collect();
+        let x = Tensor::<3>::from_data(TensorData::new(xs, [1, 3, d]), &device);
+        let want: Vec<f32> = m.forward(x.clone()).into_data().convert::<f32>().try_into_vec().unwrap();
+        let got: Vec<f32> = rms_norm(&m, x).into_data().convert::<f32>().try_into_vec().unwrap();
+        for (a, b) in want.iter().zip(&got) {
+            assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{a} vs {b}");
         }
     }
 }
