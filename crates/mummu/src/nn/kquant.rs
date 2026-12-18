@@ -227,6 +227,10 @@ struct ActCache {
     valid: bool,
 }
 
+/// Largest input (floats) [`ActCache`] holds: a few decode rows of the
+/// widest projection inputs (bounds per-thread memory to ~1 MB with blocks).
+const ACT_CACHE_MAX_FLOATS: usize = 1 << 16;
+
 thread_local! {
     static ACT_CACHE: std::cell::RefCell<Option<ActCache>> = const { std::cell::RefCell::new(None) };
 }
@@ -252,6 +256,12 @@ impl Acts {
     /// quantization when the input is bit-identical ([`ActCache`]).
     fn with_cached<R>(kind: Kind, x: &[f32], m: usize, inp: usize, f: impl FnOnce(&Acts) -> R) -> R {
         let q80 = kind == Kind::Q80;
+        // Only decode-sized inputs are cached: a prefill-sized miss would
+        // pay a full compare and copy, and every pool thread would keep
+        // m·inp floats alive. Above the cap, quantize without the cache.
+        if x.len() > ACT_CACHE_MAX_FLOATS {
+            return f(&Self::quantize(kind, x, m, inp));
+        }
         ACT_CACHE.with(|c| {
             let Ok(mut c) = c.try_borrow_mut() else {
                 // Re-entered (cannot happen from the kernels): no cache.
@@ -1452,40 +1462,6 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
 }
 
 impl Site {
-    /// `silu(x · gate) ⊙ (x · up)` for a decode row on the host, both
-    /// sites native: the row is quantized once, both projections run in
-    /// one parallel region and the gating is applied on the host — no
-    /// tensor round trips or separate elementwise ops between them.
-    /// `None` when that does not apply (the caller takes the general path).
-    #[must_use]
-    pub fn swiglu_host(gate: &Self, up: &Self, x: &Tensor<2>) -> Option<Tensor<2>> {
-        let [m, inp] = x.dims();
-        if m != 1
-            || gate.gpu.is_some()
-            || up.gpu.is_some()
-            || gate.mode.load(Ordering::Relaxed) != NATIVE
-            || up.mode.load(Ordering::Relaxed) != NATIVE
-            || (gate.w.kind == Kind::Q80) != (up.w.kind == Kind::Q80)
-            || gate.w.inp != inp
-            || up.w.inp != inp
-            || gate.w.out != up.w.out
-        {
-            return None;
-        }
-        let device = x.device();
-        let xs = x.clone().into_data().convert::<f32>().into_vec::<f32>().ok()?;
-        let out = gate.w.out;
-        let mut yg = vec![0f32; out];
-        let mut yu = vec![0f32; out];
-        Acts::with_cached(gate.w.kind, &xs, 1, inp, |acts| {
-            rayon::join(|| simd::rows(&gate.w, acts, &mut yg), || simd::rows(&up.w, acts, &mut yu));
-        });
-        for (g, u) in yg.iter_mut().zip(&yu) {
-            *g = *g / (1.0 + (-*g).exp()) * u;
-        }
-        Some(Tensor::from_data(TensorData::new(yg, [1, out]), (&device, crate::backend::float_dtype(&device))))
-    }
-
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {

@@ -69,12 +69,6 @@ pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &bu
     {
         return y;
     }
-    if !super::refarith::enabled()
-        && let (Some(g), Some(u)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id))
-        && let Some(y) = super::kquant::Site::swiglu_host(&g, &u, &x)
-    {
-        return y;
-    }
     burn::tensor::activation::silu(project_param(x.clone(), gate)).mul(project_param(x, up))
 }
 
