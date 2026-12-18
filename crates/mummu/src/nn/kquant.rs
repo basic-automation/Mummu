@@ -1519,17 +1519,33 @@ impl Site {
             1 => self.integer(x),
             2 => self.dequantized(x),
             _ => {
-                // Race once (the second run of each, warm).
+                // Race on the device clock: warm each arm, then the best
+                // of three synced runs (a read-back alone does not bound
+                // the work on every backend, and one sample under load is
+                // a coin flip).
+                let device = x.device();
                 let t = |f: &dyn Fn() -> Tensor<2>| {
-                    let _ = f().into_data();
-                    let s = std::time::Instant::now();
-                    let y = f().into_data();
-                    (s.elapsed(), y)
+                    let _ = f();
+                    let _ = burn::tensor::Device::sync(&device);
+                    (0..3)
+                        .map(|_| {
+                            let s = std::time::Instant::now();
+                            let _ = f();
+                            let _ = burn::tensor::Device::sync(&device);
+                            s.elapsed()
+                        })
+                        .min()
+                        .unwrap_or_default()
                 };
-                let (ti, yi) = t(&|| self.integer(x.clone()));
-                let (td, _) = t(&|| self.dequantized(x.clone()));
-                self.route[b].store(if td < ti { 2 } else { 1 }, Ordering::Relaxed);
-                Tensor::from_data(yi, (&x.device(), crate::backend::float_dtype(&x.device())))
+                let ti = t(&|| self.integer(x.clone()));
+                let td = t(&|| self.dequantized(x.clone()));
+                eprintln!(
+                    "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms",
+                    self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3
+                );
+                let route = if td < ti { 2 } else { 1 };
+                self.route[b].store(route, Ordering::Relaxed);
+                if route == 2 { self.dequantized(x) } else { self.integer(x) }
             }
         }
     }
