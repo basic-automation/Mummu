@@ -342,15 +342,7 @@ impl GqaAttention {
             // reason. Scores + mask + softmax run in f32, the probabilities
             // (all in [0, 1]) return to the ambient dtype for the value
             // matmul. Every cast is a no-op on f32 backends.
-            let mut scores = query
-                .cast(DType::F32)
-                .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-                .mul_scalar(scale);
-            if let Some(mask) = pos.mask {
-                scores = scores.add(mask.clone().cast(DType::F32));
-            }
-            let probs = activation::softmax(scores, 3).cast(ambient);
-            probs.matmul(values) // [b, nh, t, hd]
+            attend_scaled(query, keys, values, pos.mask, scale, ambient) // [b, nh, t, hd]
         };
         let _s = crate::prof::scope("fa.out");
         self.output(ctx.swap_dims(1, 2), gate, had)
@@ -688,14 +680,44 @@ fn materialised(
 ) -> Tensor<4> {
     let keys = repeat_kv(k_all, group);
     let values = repeat_kv(v_all, group).cast(ambient);
-    let mut scores = query
-        .cast(DType::F32)
-        .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-        .mul_scalar(scale);
-    if let Some(mask) = mask {
-        scores = scores.add(mask.clone().cast(DType::F32));
+    attend_scaled(query, keys, values, mask, scale, ambient)
+}
+
+/// Bytes of f32 scores one materialised pass may hold: above it the query
+/// rows go through in slices (softmax is per row, so slicing is exact),
+/// bounding a long prefill's `[b, nh, t, kv]` scores and probabilities.
+const SCORE_BUDGET_BYTES: usize = 64 << 20;
+
+/// f32 scores, mask, softmax, value matmul over `query` row slices of at
+/// most [`SCORE_BUDGET_BYTES`] of scores each.
+fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, ambient: DType) -> Tensor<4> {
+    let one = |q: Tensor<4>, m: Option<Tensor<4>>| {
+        let mut scores = q.cast(DType::F32).matmul(keys.clone().cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale);
+        if let Some(m) = m {
+            scores = scores.add(m.cast(DType::F32));
+        }
+        activation::softmax(scores, 3).cast(ambient).matmul(values.clone())
+    };
+    let [b, nh, t, _] = query.dims();
+    let kv = keys.dims()[2];
+    let per_row = b * nh * kv * 4;
+    let rows = (SCORE_BUDGET_BYTES / per_row.max(1)).max(1);
+    if rows >= t {
+        return one(query, mask.cloned());
     }
-    activation::softmax(scores, 3).cast(ambient).matmul(values)
+    let parts: Vec<Tensor<4>> = (0..t)
+        .step_by(rows)
+        .map(|r0| {
+            let r1 = (r0 + rows).min(t);
+            let m = mask.map(|m| {
+                let [mb, mh, mt, mk] = m.dims();
+                if mt == t { m.clone().slice([0..mb, 0..mh, r0..r1, 0..mk]) } else { m.clone() }
+            });
+            let hd = query.dims()[3];
+            one(query.clone().slice([0..b, 0..nh, r0..r1, 0..hd]), m)
+        })
+        .collect();
+    Tensor::cat(parts, 2)
 }
 
 /// Does the fused kernel beat the materialised path at this shape? Timed
@@ -1191,12 +1213,5 @@ fn attend(
 ) -> Tensor<4> {
     let hd = query.dims()[3];
     let scale = 1.0 / f32_from_usize(hd).sqrt();
-    let mut scores = query
-        .cast(DType::F32)
-        .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-        .mul_scalar(scale);
-    if let Some(mask) = mask {
-        scores = scores.add(mask.clone().cast(DType::F32));
-    }
-    activation::softmax(scores, 3).cast(ambient).matmul(values)
+    attend_scaled(query, keys, values, mask, scale, ambient)
 }

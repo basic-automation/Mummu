@@ -103,6 +103,29 @@ impl std::ops::Deref for Blocks {
     }
 }
 
+impl Blocks {
+    /// Drop a mapped window's pages from this process's resident set (the
+    /// page cache keeps them; a later read faults them back in). Called
+    /// once the blocks live on an accelerator, so the host copy the upload
+    /// read is not charged to the process for the life of the model.
+    pub fn release_resident(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Self::Mapped(m, r) = self {
+            let page = 4096usize;
+            let base = m.as_ptr() as usize;
+            let start = (base + r.start).div_ceil(page) * page;
+            let end = (base + r.end) / page * page;
+            if end > start {
+                // SAFETY: a read-only, file-backed private map: DONTNEED
+                // only discards clean pages, which re-read from the file.
+                unsafe {
+                    libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for Blocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1472,6 +1495,9 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     let dtype = crate::backend::float_dtype(device);
     let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
     let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&w, device));
+    if gpu.is_some() {
+        w.bytes.release_resident();
+    }
     let s = Site {
         w,
         gpu,
