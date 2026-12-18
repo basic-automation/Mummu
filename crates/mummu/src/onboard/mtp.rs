@@ -72,7 +72,7 @@ impl<'a> MtpDrafter<'a> {
         let ids: Vec<i32> = tokens.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
         let n = ids.len();
         let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [n]), (&device, crate::backend::int_dtype(&device))).reshape([1, n]);
-        let e = self.embed.forward(ids);
+        let e = crate::nn::kquant::embed(&self.embed, ids);
         let d = h.dims()[1];
         Tensor::cat(vec![e, h.to_device(&device).reshape([1, n, d])], 2)
     }

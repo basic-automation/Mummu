@@ -1082,7 +1082,7 @@ impl LoadedQwen4exp {
             (&embed_device, crate::backend::int_dtype(&embed_device)),
         )
         .reshape([1, t]);
-        let x = self.model.embed_tokens.forward(input).to_device(device); // [1, t, E]
+        let x = crate::nn::kquant::embed(&self.model.embed_tokens, input).to_device(device); // [1, t, E]
         let x = crate::nn::refarith::perturb_embedding(x);
         let x = teacher::teach("model.input_embed", 0, x);
         if trace_enabled() {

@@ -660,7 +660,7 @@ impl LoadedLfm2 {
             (device, crate::backend::int_dtype(device)),
         )
         .reshape([1, t]);
-        let mut x = self.model.embed_tokens.forward(input);
+        let mut x = crate::nn::kquant::embed(&self.model.embed_tokens, input);
 
         let (cos, sin) = rope_tables(t, past, cfg.head_dim(), cfg.rope_theta, device);
         let mask = (t > 1).then(|| causal_mask(t, past, device));
@@ -687,7 +687,7 @@ impl LoadedLfm2 {
         }
         let x = self.model.embedding_norm.forward(x);
         let last = super::logit_rows(x, cfg.hidden_size);
-        let w = self.model.embed_tokens.weight.val(); // tied lm-head
+        let w = crate::nn::kquant::embed_table(&self.model.embed_tokens.weight); // tied lm-head
         last.matmul(w.swap_dims(0, 1))
     }
 }

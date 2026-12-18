@@ -2165,3 +2165,56 @@ mod tests {
         assert!(got.iter().any(|v| *v != 0.0), "not the placeholder");
     }
 }
+
+impl Site {
+    /// Rows `ids` of the weight, dequantized exactly as the file defines
+    /// them: `[ids.len(), in]` f32 (an embedding gather over the blocks).
+    #[must_use]
+    pub fn rows(&self, ids: &[u32]) -> Vec<f32> {
+        let rb = self.w.row_bytes();
+        let mut out = Vec::with_capacity(ids.len() * self.w.inp);
+        for &i in ids {
+            let i = i as usize;
+            assert!(i < self.w.out, "row {i} outside {} rows", self.w.out);
+            let row = crate::gguf::dequantize(self.w.kind.ggml(), &self.w.bytes[i * rb..(i + 1) * rb]).expect("whole blocks");
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+}
+
+/// An embedding lookup `ids [b, t]` → `[b, t, hidden]` that reads a native
+/// table's blocks (only the gathered rows are ever dequantized), else the
+/// embedding's own tensor.
+#[must_use]
+pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tensor<3> {
+    let Some(s) = site(&e.weight.id) else { return e.forward(ids) };
+    let [b, t] = ids.dims();
+    let v: Vec<u32> = ids
+        .into_data()
+        .convert::<i64>()
+        .iter::<i64>()
+        .map(|i| u32::try_from(i).expect("token id is non-negative"))
+        .collect();
+    let rows = s.rows(&v);
+    Tensor::from_data(TensorData::new(rows, [b, t, s.w.inp]), (&s.device, crate::backend::float_dtype(&s.device)))
+}
+
+/// An embedding table `[vocab, hidden]` as a float tensor: a native table
+/// dequantized (transient), else the param's own tensor.
+#[must_use]
+pub fn embed_table(p: &Param<Tensor<2>>) -> Tensor<2> {
+    site(&p.id).map_or_else(|| p.val(), |s| s.float().swap_dims(0, 1))
+}
+
+/// The tied head `rows [n, hidden]` → `[n, vocab]` over a native table
+/// (the site's kernels, as an untied k-quant head runs); `None` when the
+/// table is a plain tensor.
+#[must_use]
+pub fn tied_head(p: &Param<Tensor<2>>, rows: &Tensor<2>) -> Option<Tensor<2>> {
+    site(&p.id).map(|s| {
+        let out = rows.device();
+        let y = s.forward(if out == s.device { rows.clone() } else { rows.clone().to_device(&s.device) });
+        if y.device() == out { y } else { y.to_device(&out) }
+    })
+}

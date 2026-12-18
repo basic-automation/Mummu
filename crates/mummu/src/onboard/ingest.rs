@@ -488,7 +488,7 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
     g.push(Block::Tap, &[X], X, Origin::Exact);
     g.push(Block::LogitSpan, &[X], X, Origin::Exact);
     // No embedding node here: a tied head reads the table as a linear.
-    let head = m.model.lm_head.clone().unwrap_or_else(|| crate::nn::linear_from(m.model.embed_tokens.weight.val().transpose(), None));
+    let head = m.model.lm_head.clone().unwrap_or_else(|| crate::nn::linear_from(crate::nn::kquant::embed_table(&m.model.embed_tokens.weight).transpose(), None));
     g.push(Block::Head(Head::Linear(head)), &[X], X, Origin::Exact);
     g.finalize().expect("the qwen35 MTP graph is well-formed");
     Some(g)

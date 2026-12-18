@@ -193,11 +193,18 @@ impl Graph {
         GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None }
     }
 
+    fn embed_param(&self) -> Option<burn::module::Param<Tensor<2>>> {
+        self.nodes.iter().find_map(|n| match &n.block {
+            Block::Embed(e) => Some(e.weight.clone()),
+            _ => None,
+        })
+    }
+
     fn embed_weight(&self) -> Tensor<2> {
         self.nodes
             .iter()
             .find_map(|n| match &n.block {
-                Block::Embed(e) => Some(e.weight.val()),
+                Block::Embed(e) => Some(crate::nn::kquant::embed_table(&e.weight)),
                 _ => None,
             })
             .expect("a tied head needs an Embed node")
@@ -336,11 +343,11 @@ impl Graph {
                             (&td, crate::backend::int_dtype(&td)),
                         )
                         .reshape([1, t]);
-                        e.forward(input)
+                        crate::nn::kquant::embed(e, input)
                     }
                     Exec::Static { tokens, .. } => {
                         let td = e.weight.val().device();
-                        e.forward(if tokens.device() == td { (*tokens).clone() } else { (*tokens).clone().to_device(&td) })
+                        crate::nn::kquant::embed(e, if tokens.device() == td { (*tokens).clone() } else { (*tokens).clone().to_device(&td) })
                     }
                 },
                 Block::PosEmbed { pos, types } => {
@@ -792,6 +799,9 @@ impl Graph {
             Head::Linear(l) => crate::nn::try_q4s_head(&rows, &l.weight.val()).unwrap_or_else(|| crate::nn::linear2(l, rows)),
             // Run where the table lives; move only the logits.
             Head::Tied => {
+                if let Some(y) = self.embed_param().and_then(|p| crate::nn::kquant::tied_head(&p, &rows)) {
+                    return y;
+                }
                 let table = self.embed_weight();
                 let out = rows.device();
                 let td = table.device();
