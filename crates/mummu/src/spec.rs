@@ -394,6 +394,20 @@ impl Window {
     /// `key` (model × device × machine) when there are any.
     #[must_use]
     pub fn new(mode: Mode, key: Option<String>) -> Self {
+        // This process already measured this key: carry on from that window
+        // (test phase done, probe back-off and the on/off verdict kept)
+        // rather than re-running the start-up probes on every request — a
+        // loss each generation paid when speculation does not pay here.
+        if mode == Mode::Auto
+            && let Some(k) = key.as_deref()
+            && let Some(w) = crate::capture::lock(session_windows()).get(k)
+        {
+            let mut w = w.clone();
+            w.mode = mode;
+            w.since_probe = 0;
+            w.dirty = false;
+            return w;
+        }
         let mut w = Self {
             key,
             mode,
@@ -642,6 +656,12 @@ impl Window {
 
     /// Persist what was measured (best effort; Auto mode only).
     pub fn save(&self) {
+        if self.mode == Mode::Auto
+            && let Some(k) = &self.key
+            && self.samples > 0
+        {
+            crate::capture::lock(session_windows()).insert(k.clone(), self.clone());
+        }
         if self.mode != Mode::Auto || !self.dirty || machine_busy() {
             return;
         }
@@ -663,9 +683,38 @@ impl Window {
     }
 }
 
+/// Windows measured in this process, by key: the next generation's start.
+fn session_windows() -> &'static std::sync::Mutex<std::collections::HashMap<String, Window>> {
+    static W: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Window>>> =
+        std::sync::OnceLock::new();
+    W.get_or_init(Default::default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A second generation in the same process starts from the first's
+    /// measurements: no second start-up test phase when speculation lost.
+    #[test]
+    fn a_window_carries_over_within_the_process() {
+        let key = Some("test-carry-over-unique-key".to_owned());
+        let mut w = Window::new(Mode::Auto, key.clone());
+        w.observe_plain(1, 0.010);
+        // Every probe loses: verify costs 3x a plain step, nothing kept.
+        for _ in 0..MIN_SAMPLES {
+            let t = w.next(100);
+            assert!(t > 0, "the test phase probes");
+            w.observe_verify(t + 1, t, 0, 0.030);
+        }
+        assert!(!w.is_on());
+        w.save();
+        let mut again = Window::new(Mode::Auto, key);
+        assert!(again.samples >= MIN_SAMPLES, "measurements carried over");
+        // No consecutive probing: the first steps decode plainly.
+        assert_eq!(again.next(100), 0);
+        assert!(!again.is_on());
+    }
 
     #[test]
     fn prompt_lookup_copies_what_followed_the_latest_match() {
