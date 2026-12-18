@@ -812,12 +812,13 @@ impl DeviceExpert {
 
 impl ExpertWeights {
     /// Bytes a staged copy holds when any weight is held natively (a
-    /// k-quant site, dequantized to f32 by [`Self::copied_to`]); `None`:
+    /// k-quant site or a burn-quantized tensor, both dequantized to f32 by
+    /// [`Self::copied_to`]); `None`:
     /// the copy keeps the tensors' own storage.
     #[must_use]
     pub fn staged_bytes(&self) -> Option<u64> {
         let ws = [&self.gate, &self.up, &self.down];
-        ws.iter().any(|p| super::kquant::site(&p.id).is_some()).then(|| {
+        ws.iter().any(|p| super::kquant::site(&p.id).is_some() || matches!(p.val().dtype(), DType::QFloat(_))).then(|| {
             ws.iter().map(|p| p.val().dims().iter().product::<usize>() as u64 * 4).sum()
         })
     }
@@ -825,11 +826,24 @@ impl ExpertWeights {
     /// These weights moved onto `device` (handles, no re-rounding).
     #[must_use]
     pub fn copied_to(&self, device: &Device) -> Self {
-        Self {
-            gate: burn::module::Param::from_tensor(super::kquant::value(&self.gate).to_device(device)),
-            up: burn::module::Param::from_tensor(super::kquant::value(&self.up).to_device(device)),
-            down: burn::module::Param::from_tensor(super::kquant::value(&self.down).to_device(device)),
-        }
+        let mv = |p: &Param<Tensor<2>>| burn::module::Param::from_tensor(move_weight(super::kquant::value(p), device));
+        Self { gate: mv(&self.gate), up: mv(&self.up), down: mv(&self.down) }
+    }
+}
+
+/// `w` on `device`, the same values. A quantized (`QFloat`) tensor is
+/// dequantized before it moves: `to_device` of host Q8 storage onto CUDA
+/// (and rebuilding it there from its packed `TensorData`) computed garbage
+/// — a staged OLMoE expert returned ~1e-29 and the miss split made every
+/// logit NaN. The f32 values are exactly the host's dequantized ones, so
+/// the copy computes what the host computes (max diff ~1e-9).
+pub(crate) fn move_weight(w: Tensor<2>, device: &Device) -> Tensor<2> {
+    if w.device() == *device {
+        return w;
+    }
+    match w.dtype() {
+        DType::QFloat(_) => crate::backend::move_to(w.dequantize(), device),
+        _ => crate::backend::move_to(w, device),
     }
 }
 
@@ -2723,6 +2737,51 @@ mod tests {
     use super::*;
     use burn::tensor::TensorData;
     use mummu_num::f32_from_usize;
+
+    /// A host Q8 expert staged onto the GPU (the miss split, placement)
+    /// computes what the host computes. Moving the packed Q8 tensor across
+    /// backends returned garbage (~1e-29) and made OLMoE's logits NaN.
+    #[test]
+    fn q8_expert_copy_to_gpu_matches_host() {
+        let host = crate::backend::cpu_device();
+        let Some(gpu) = crate::auto::accelerator(&host) else { return };
+        let (h, inter) = (256usize, 128usize);
+        let det = |n: usize, seed: u32| -> Vec<f32> {
+            let mut s = 0x9E37_79B9u32 ^ seed;
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (f32_from_usize((s >> 8) as usize) / 16_777_216.0 - 0.5) * 0.2
+                })
+                .collect()
+        };
+        let q = |d: Vec<f32>, dims: [usize; 2]| {
+            Param::from_tensor(crate::quant::quantize_weight(
+                crate::quant::QuantPolicy::Q8,
+                Tensor::<2>::from_data(TensorData::new(d, dims), &host),
+            ))
+        };
+        let w = ExpertWeights { gate: q(det(h * inter, 1), [h, inter]), up: q(det(h * inter, 2), [h, inter]), down: q(det(inter * h, 3), [inter, h]) };
+        assert!(matches!(w.gate.val().dtype(), DType::QFloat(_)));
+        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::Q8 };
+        let x = DeviceExpert::new(w, host, tier, 0);
+        let y = x.copy_to(&gpu).expect("a host expert copies to the GPU");
+        let inp = det(3 * h, 4);
+        let (a, b) = (x.run(&inp, 3, h), y.run(&inp, 3, h));
+        let m = a.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        let d = a.iter().zip(&b).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+        assert!(m > 0.0 && d <= m * 1e-3, "GPU copy diverges: max diff {d} vs max |y| {m}");
+    }
+
+    /// The judge scores non-finite candidate logits as unacceptable
+    /// (`NaN.max(0.0)` used to make them a perfect 0).
+    #[test]
+    fn judge_rejects_non_finite_logits() {
+        let base = crate::auto::Output::Logits { rows: vec![1.0, 2.0, 3.0, 0.5, 0.1, 0.2], vocab: 3 };
+        let nan = crate::auto::Output::Logits { rows: vec![f32::NAN; 6], vocab: 3 };
+        assert!(!nan.acceptable(&base));
+        assert!(base.acceptable(&base));
+    }
 
     type Dev = burn::tensor::Device;
 
