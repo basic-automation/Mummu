@@ -30,19 +30,10 @@ use super::kernels::PackedQ4;
 
 /// Is the packed host path enabled?
 ///
-/// `MUMMU_VNNI_GEMV`, default on;
-/// `0`/`off`/`false` restores the i8 scalar path everywhere (the downgrade
-/// contract every fast path in this repo carries). [`force_disable`] wins
-/// over the env — tests of the baseline path use it.
+/// Always, unless [`force_disable`] — tests of the baseline i8 path use it.
 #[must_use]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let env_on = *ON.get_or_init(|| {
-        std::env::var("MUMMU_VNNI_GEMV").map_or(true, |v| {
-            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
-    });
-    env_on && !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

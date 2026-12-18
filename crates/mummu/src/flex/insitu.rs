@@ -40,15 +40,10 @@ fn f64_from_u128(v: u128) -> f64 {
     f64_from_u64(u64::try_from(v).unwrap_or(u64::MAX))
 }
 
-/// Recording on? `MUMMU_INSITU`, default on (`0`/`off`/`false` disables).
+/// Recording on? Always (the cost is microseconds against multi-ms calls).
 #[must_use]
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_INSITU").map_or(true, |v| {
-            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
-    })
+    true
 }
 
 /// Per-call samples kept per shape for quantiles (bounded ring).

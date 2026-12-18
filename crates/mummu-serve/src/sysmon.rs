@@ -531,11 +531,9 @@ pub const fn demote_current_thread() -> bool {
 ///
 /// Both front ends call it: the headless binary and the desktop app, which
 /// before this ran its herd at normal priority because it never built the
-/// pool itself. `MUMMU_GEMM_PRIORITY=normal` keeps the herd un-demoted (the
-/// in-situ ANOVA's A/B axis, SPEC P1.1).
+/// pool itself.
 pub fn install_compute_pool() {
-    let demote =
-        !std::env::var("MUMMU_GEMM_PRIORITY").is_ok_and(|v| v.eq_ignore_ascii_case("normal"));
+    let demote = true;
     let mut builder = rayon::ThreadPoolBuilder::new();
     if demote {
         builder = builder.start_handler(|_| {
@@ -553,7 +551,7 @@ pub fn install_compute_pool() {
             }
         ),
         Ok(()) => {
-            eprintln!("[mummu-serve] compute herd: normal priority (MUMMU_GEMM_PRIORITY=normal)");
+            eprintln!("[mummu-serve] compute herd: normal priority");
         }
         Err(e) => eprintln!(
             "[mummu-serve] rayon pool was already initialized ({e}); the compute herd keeps its priority"

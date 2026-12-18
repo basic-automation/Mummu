@@ -1641,11 +1641,10 @@ fn build_layered_qwen35(
 /// bar, not the first request). One zero GEMV per weight routes through
 /// `try_q4s_gemv`, whose flex path builds and registers the twin as a side
 /// effect; float-precision host layers and the accelerator's tensors
-/// decline and cost nothing. `MUMMU_VNNI_WARM=off` skips.
+/// decline and cost nothing.
 fn warm_host_twins(model: &qwen35::LoadedQwen35, from_layer: usize) {
     use burn::tensor::Tensor;
     if !mummu::flex::registry::enabled()
-        || std::env::var("MUMMU_VNNI_WARM").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
         || from_layer >= model.model.layers.len()
     {
         return;
@@ -2461,14 +2460,10 @@ fn layer_index(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
-/// Host slab at Q4? (`MUMMU_HOST_SLAB`, default `q4`; `f16` restores the
-/// widened-float slab.) Q4-resident is 1.125 B/elem on flex against the
+/// Host slab at Q4? (Always.) Q4-resident is 1.125 B/elem on flex against the
 /// f32-resident 4 — and the packed GEMV reads it without a dequant.
 fn host_slab_q4() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("MUMMU_HOST_SLAB").map_or(true, |v| !v.eq_ignore_ascii_case("f16"))
-    })
+    true
 }
 
 /// Time one real decode-shape FFN projection on `device`, in milliseconds.

@@ -174,18 +174,11 @@ impl GdnMiddle {
     }
 }
 
-/// Is the fused host path enabled? `MUMMU_FUSED_GDN`, default on;
-/// `0`/`off`/`false` restores the tensor path. [`force_disable`] wins over
-/// the env — A/B tests of the tensor path use it.
+/// Is the fused host path enabled? Always, unless [`force_disable`] —
+/// A/B tests of the tensor path use it.
 #[must_use]
 pub fn enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let env_on = *ON.get_or_init(|| {
-        std::env::var("MUMMU_FUSED_GDN").map_or(true, |v| {
-            !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
-        })
-    });
-    env_on && !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Tests: the switch below is process-global, so a test that flips it

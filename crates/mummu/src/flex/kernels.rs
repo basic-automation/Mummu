@@ -497,21 +497,13 @@ pub fn vnni_available() -> bool {
 /// An early 0.02 limit routed every production host GEMV to the slow exact
 /// path and silently gave the speedup back. 0.12 keeps the gate where it
 /// catches the genuinely pathological shape — a lone outlier owning each
-/// group predicts ~0.126 — and nothing real. `MUMMU_VNNI_QUALITY` overrides
-/// for operators chasing a quality/speed boundary.
+/// group predicts ~0.126 — and nothing real.
 pub const QUALITY_LIMIT: f32 = 0.12;
 
-/// The effective dispatch limit ([`QUALITY_LIMIT`] or `MUMMU_VNNI_QUALITY`).
+/// The effective dispatch limit ([`QUALITY_LIMIT`]).
 #[must_use]
 pub fn quality_limit() -> f32 {
-    static V: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("MUMMU_VNNI_QUALITY")
-            .ok()
-            .and_then(|v| v.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(QUALITY_LIMIT)
-    })
+    QUALITY_LIMIT
 }
 
 /// `y = x · W` over the packed representation, integer fast path when legal,
