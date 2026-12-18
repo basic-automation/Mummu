@@ -34,7 +34,7 @@
 //! `.await` breaks it.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
@@ -48,7 +48,14 @@ use crate::nn::static_kv::{BUCKET, StaticKv, bucket};
 pub trait StaticDecode: CausalLm {
     /// What the step runs over: the preallocated KV cache, plus any state a
     /// recurrent layer carries.
-    type State: StaticState + Send;
+    type State: StaticState + Send + 'static;
+
+    /// Where the one-sequence driver keeps its captured session between
+    /// requests ([`SessionSlot`]): a model without one re-allocates its
+    /// state and re-records its graphs for every request.
+    fn decode_session(&self) -> Option<&SessionSlot> {
+        None
+    }
 
     /// Whether the model, as loaded, can take the static path on `device`
     /// (not with a feature the static step does not implement) — the caller
@@ -338,6 +345,122 @@ fn ensure_room<S: StaticState>(
     lock(state).grow(*max_ctx);
 }
 
+/// The captured one-sequence decode a model keeps between requests.
+///
+/// Recording a step costs the prewarm runs, the backend's warm-up runs and
+/// the recorded run (six steps), plus the static state's allocation — paid
+/// per request and per bucket before this slot existed (60-650 ms a request
+/// on CUDA). The slot keeps the static state, the two input buffers and the
+/// graphs over them, so a later request whose bucket was already recorded
+/// replays at once. It lives in the model, so no graph outlives the weights
+/// it reads.
+#[derive(Default)]
+pub struct SessionSlot(Mutex<Option<Parked>>);
+
+/// A session parked in its slot.
+struct Parked(Box<dyn std::any::Any>);
+
+// SAFETY: a parked session is only ever *used* on the thread that recorded
+// it (`Session::thread`, checked in `take_session`); on any other thread it
+// is only dropped, and dropping a graph or a tensor is thread-safe on every
+// backend (their handles are reference counts and the backend's own
+// synchronised free).
+unsafe impl Send for Parked {}
+
+impl std::fmt::Debug for SessionSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionSlot")
+    }
+}
+
+/// How many bucket graphs a session keeps. Each holds only its step's
+/// working set (the static state is shared), and a server alternates
+/// between a few prompt lengths.
+const KEPT_GRAPHS: usize = 4;
+
+/// The model behind a recorded step, erased so the step is `'static`.
+#[derive(Clone, Copy)]
+struct ModelPtr(*const ());
+// SAFETY: only dereferenced by `forward_erased` while the model is borrowed
+// by the running generation (see `Session::owner`).
+unsafe impl Send for ModelPtr {}
+
+fn forward_erased<M: StaticDecode>(
+    model: ModelPtr,
+    tokens: &Tensor<2, Int>,
+    positions: &Tensor<1, Int>,
+    state: &mut M::State,
+    len: usize,
+) -> Tensor<2> {
+    // SAFETY: see `ModelPtr`: the step only runs inside `generate_reusing`,
+    // which holds `&M` at the address the session recorded.
+    let model = unsafe { &*model.0.cast::<M>() };
+    model.forward_static(tokens, positions, state, len)
+}
+
+struct Session<S> {
+    /// The model's address when the session was made: a model that moved
+    /// leaves its graphs' erased pointer stale, so the session is rebuilt.
+    owner: usize,
+    thread: std::thread::ThreadId,
+    device: Device,
+    kv: Arc<Mutex<S>>,
+    tokens: Arc<Mutex<Tensor<2, Int>>>,
+    positions: Arc<Mutex<Tensor<1, Int>>>,
+    max_ctx: usize,
+    graphs: Graphs<'static>,
+}
+
+impl<S> Drop for Session<S> {
+    fn drop(&mut self) {
+        drop_graphs(&mut self.graphs, &self.device);
+    }
+}
+
+/// The model's parked session when it can serve this request (same model
+/// address, same thread, same device), resized to hold `need` positions;
+/// else a fresh one.
+fn take_session<M: StaticDecode>(model: &M, need: usize, device: &Device) -> Session<M::State> {
+    let owner = std::ptr::from_ref(model) as *const () as usize;
+    let thread = std::thread::current().id();
+    let parked = model.decode_session().and_then(|slot| lock(&slot.0).take());
+    if let Some(Parked(any)) = parked
+        && let Ok(mut s) = any.downcast::<Session<M::State>>()
+        && s.owner == owner
+        && s.thread == thread
+        && s.device == *device
+    {
+        if s.max_ctx < need {
+            drop_graphs(&mut s.graphs, device);
+            s.max_ctx = need;
+            lock(&s.kv).grow(need);
+        }
+        return *s;
+    }
+    let int = crate::backend::int_dtype(device);
+    Session {
+        owner,
+        thread,
+        device: device.clone(),
+        kv: Arc::new(Mutex::new(model.static_state(1, need, device))),
+        tokens: Arc::new(Mutex::new(Tensor::<2, Int>::zeros([1, 1], (device, int)))),
+        positions: Arc::new(Mutex::new(Tensor::<1, Int>::zeros([1], (device, int)))),
+        max_ctx: need,
+        graphs: HashMap::new(),
+    }
+}
+
+/// Park `session` in the model's slot for the next request (a concurrent
+/// request that parked first wins; this one is dropped).
+fn park_session<M: StaticDecode>(model: &M, session: Session<M::State>) {
+    if let Some(slot) = model.decode_session() {
+        let mut held = lock(&slot.0);
+        if held.is_none() {
+            *held = Some(Parked(Box::new(session)));
+        }
+    }
+}
+
 /// One generation's parameters for [`generate`].
 #[derive(Clone, Copy)]
 pub struct DecodeRequest<'a> {
@@ -419,19 +542,17 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         )
         .await;
     };
-    let mut max_ctx = initial_ctx(prompt_len, ceiling);
-    let state = model.static_state(1, max_ctx, device);
-    let int = crate::backend::int_dtype(device);
-    let kv = Mutex::new(state);
-    let tokens = Mutex::new(Tensor::<2, Int>::zeros([1, 1], (device, int)));
-    let positions = Mutex::new(Tensor::<1, Int>::zeros([1], (device, int)));
+    let mut session = take_session(model, initial_ctx(prompt_len, ceiling), device);
+    let (session_kv, session_tokens, session_positions) =
+        (Arc::clone(&session.kv), Arc::clone(&session.tokens), Arc::clone(&session.positions));
+    let (kv, tokens, positions) = (&*session_kv, &*session_tokens, &*session_positions);
+    let Session { max_ctx, graphs, .. } = &mut session;
     let resumed = reuse.and_then(|r| r.resume_for(model, prompt_ids, device));
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
     let mut recorder = reuse.map(|_| {
         crate::reuse::Recorder::new(prompt_len, crate::decode::prefill_chunk_len(), dynamic.as_ref().expect("set"))
     });
-    let mut graphs: Graphs<'_> = HashMap::new();
     let step = |ids: &[u32], past: usize, need_logits: bool| -> Option<Tensor<2>> {
         if past < prompt_len {
             let cache = dynamic
@@ -454,36 +575,31 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
             return out;
         }
         if let Some(cache) = dynamic.take() {
-            model.seed_static(&mut lock(&kv), 0, &cache);
+            model.seed_static(&mut lock(kv), 0, &cache);
         }
         debug_assert_eq!(ids.len(), 1, "decode steps are one token");
-        ensure_room(&kv, &mut graphs, &mut max_ctx, past, ceiling, device);
-        write_all(&tokens, vec![index(ids[0])], [1, 1], device);
-        write_all(&positions, vec![index(past)], [1], device);
+        ensure_room(kv, graphs, max_ctx, past, ceiling, device);
+        write_all(tokens, vec![index(ids[0])], [1, 1], device);
+        write_all(positions, vec![index(past)], [1], device);
         // The refreshes are queued writes (fusion is lazy); the replay below
         // is a direct dispatch that does not wait for the queue.
         let _ = Device::sync(device);
-        let len = bucket(past, max_ctx);
+        let len = bucket(past, *max_ctx);
         if mode == StepMode::Static {
-            return Some(model.forward_static(
-                &lock(&tokens),
-                &lock(&positions),
-                &mut lock(&kv),
-                len,
-            ));
+            return Some(model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len));
         }
-        // One graph at a time: the bucket only grows within a generation, and
-        // every graph held keeps its whole working set on the card.
-        if !graphs.contains_key(&len) {
-            drop_graphs(&mut graphs, device);
+        // A few graphs at most: each keeps its working set on the card.
+        if !graphs.contains_key(&len) && graphs.len() >= KEPT_GRAPHS {
+            drop_graphs(graphs, device);
         }
         let graph = graphs.entry(len).or_insert_with(|| {
-            let (kv, tokens, positions) = (&kv, &tokens, &positions);
-            let record: Step<'_> = Box::new(move || {
-                model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len)
+            let (kv, tokens, positions) = (Arc::clone(&session_kv), Arc::clone(&session_tokens), Arc::clone(&session_positions));
+            let erased = ModelPtr(std::ptr::from_ref(model).cast::<()>());
+            let record: Step<'static> = Box::new(move || {
+                forward_erased::<M>(erased, &lock(&tokens), &lock(&positions), &mut lock(&kv), len)
             });
             let started = std::time::Instant::now();
-            let graph = capture_rewound(kv, device, record);
+            let graph = capture_rewound(&*session_kv, device, record);
             eprintln!(
                 "[mummu] decode step captured for a {len}-key bucket in {:.0} ms ({})",
                 started.elapsed().as_secs_f64() * 1e3,
@@ -496,8 +612,9 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
             graph
         });
         // SAFETY: every buffer the graph touched is alive for its whole life
-        // (the state, the two input buffers and the model outlive `graphs`,
-        // and `ensure_room` drops every graph before it replaces a buffer);
+        // (the session owns the state and the two input buffers next to the
+        // graphs, the model owns the session, and `ensure_room` /
+        // `take_session` drop every graph before they replace a buffer);
         // nothing else uses them concurrently (one sequence, one thread); and
         // the refreshes above were issued — and synced — on this thread's
         // stream before the replay. See `burn::tensor::Graph::replay`.
@@ -515,7 +632,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         constraint,
     )
     .await;
-    drop_graphs(&mut graphs, device);
+    park_session(model, session);
     out
 }
 

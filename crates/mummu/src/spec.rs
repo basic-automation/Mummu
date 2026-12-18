@@ -437,25 +437,6 @@ impl Window {
                 // the hysteresis in `observe_verify` corrects any bad prior.
             }
         }
-        // This process already measured this key: carry on from that
-        // window's costs, test phase and probe back-off rather than re-running
-        // the start-up probes on every request (a loss each generation paid
-        // where speculation does not pay). Acceptance depends on the prompt,
-        // so it and the on/off verdict restart from their priors: a
-        // repetitive earlier prompt must not start this one speculating.
-        if mode == Mode::Auto
-            && let Some(k) = w.key.as_deref()
-            && let Some(p) = crate::capture::lock(session_windows()).get(k)
-        {
-            w.c1 = p.c1;
-            w.per_row = p.per_row;
-            w.rows_cost = p.rows_cost;
-            w.draft_cost = p.draft_cost;
-            w.tested = p.tested;
-            w.probe_every = p.probe_every;
-            w.probes = p.probes;
-            w.samples = p.samples;
-        }
         w
     }
 
@@ -659,24 +640,9 @@ impl Window {
         chain * c1 >= (b - a).max(0.0) + self.draft_cost.unwrap_or(0.0)
     }
 
-    /// Keep this window's measurements as the next generation's start, in
-    /// this process (see [`Window::new`]).
-    fn remember(&self) {
-        if let Some(k) = &self.key
-            && self.samples > 0
-        {
-            crate::capture::lock(session_windows()).insert(k.clone(), self.clone());
-        }
-    }
-
     /// Persist what was measured (best effort; Auto mode only).
     pub fn save(&self) {
-        if self.mode != Mode::Auto || machine_busy() {
-            // Timings taken under load must not seed the next generation.
-            return;
-        }
-        self.remember();
-        if !self.dirty {
+        if self.mode != Mode::Auto || !self.dirty || machine_busy() {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
@@ -697,39 +663,9 @@ impl Window {
     }
 }
 
-/// Windows measured in this process, by key: the next generation's start.
-fn session_windows() -> &'static std::sync::Mutex<std::collections::HashMap<String, Window>> {
-    static W: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Window>>> =
-        std::sync::OnceLock::new();
-    W.get_or_init(Default::default)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A second generation in the same process starts from the first's
-    /// measurements: no second start-up test phase when speculation lost.
-    #[test]
-    fn a_window_carries_over_within_the_process() {
-        let key = Some("test-carry-over-unique-key".to_owned());
-        let mut w = Window::new(Mode::Auto, key.clone());
-        w.observe_plain(1, 0.010);
-        // Every probe loses: verify costs 3x a plain step, nothing kept.
-        for _ in 0..MIN_SAMPLES {
-            let t = w.next(100);
-            assert!(t > 0, "the test phase probes");
-            w.observe_verify(t + 1, t, 0, 0.030);
-        }
-        assert!(!w.is_on());
-        w.remember();
-        let mut again = Window::new(Mode::Auto, key);
-        assert!(again.samples >= MIN_SAMPLES, "measurements carried over");
-        assert_eq!(again.c1, w.c1, "costs carried over");
-        // No consecutive probing: the first steps decode plainly.
-        assert_eq!(again.next(100), 0);
-        assert!(!again.is_on());
-    }
 
     #[test]
     fn prompt_lookup_copies_what_followed_the_latest_match() {

@@ -129,7 +129,10 @@ fn main() {
     // tg128 through the real decode driver (what a user's generation runs),
     // timed from the first token to the last; EOS can end it early, so the
     // rate is over the tokens actually produced.
-    let tg_driver = {
+    // Run twice: the first request pays the decode graph's recording (as a
+    // server's first request does); the second is the steady state a server
+    // serves (llama-bench likewise discards a warm-up run).
+    let tg_driver_run = || {
         let p = tok.encode("Once upon a time", false).unwrap().get_ids().to_vec();
         let mut t0 = None;
         let mut n = 0usize;
@@ -141,6 +144,8 @@ fn main() {
         .ok();
         (n.saturating_sub(1)) as f64 / t0.map_or(f64::NAN, |t| t.elapsed().as_secs_f64())
     };
+    let tg_driver_first = tg_driver_run();
+    let tg_driver = tg_driver_run();
     let tg128 = 128.0 / tg(&g, 128, &dev);
     let ppl = ppl_file.map(|f| {
         let text = std::fs::read_to_string(&f).expect("ppl text");
@@ -191,6 +196,7 @@ fn main() {
         "tune_s": tune_s,
         "tune_ok": tune.is_ok(),
         "tg128_tps": tg_driver,
+        "tg128_first_request_tps": tg_driver_first,
         "tg128_forward_tps": tg128,
         "pp128_tps": pp[0].1,
         "pp512_tps": pp[1].1,
