@@ -355,13 +355,17 @@ mod cube_impl {
     }
 
     /// Plane `row`'s dot product of `x` row `m` with weight `w` row `row`
-    /// (this lane's share; the caller plane-sums).
+    /// (this lane's share; the caller plane-sums). `x` is read `N` floats
+    /// per load: every decoded run of 4 values is contiguous and 4-aligned,
+    /// so `N = 4` turns 4 scalar loads into one vector load (raced by
+    /// [`rows_for`]).
     #[cube]
-    fn row_dot(w: &Tensor<u32>, x: &Tensor<f32>, row: usize, xrow: usize, #[comptime] code: u32, #[comptime] unroll: u32) -> f32 {
+    fn row_dot<N: Size>(w: &Tensor<u32>, x: &Tensor<Vector<f32, N>>, row: usize, xrow: usize, #[comptime] code: u32, #[comptime] unroll: u32) -> f32 {
         let lane = usize::cast_from(UNIT_POS_X);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
         let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let vs = N::value();
         // Lanes per block, blocks per plane step.
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
@@ -384,8 +388,20 @@ mod cube_impl {
                     decode(w, row_w + bb * bw, t, &mut vals, &mut pos, code);
                     let xb = xrow + bb * bv;
                     #[unroll]
-                    for i in 0..nv {
-                        acc += vals[i] * x[xb + pos[i]];
+                    for g in 0..comptime!(nv / 4) {
+                        let base = xb + pos[4 * g];
+                        if comptime!(vs == 4) {
+                            let xv = x[base / 4];
+                            #[unroll]
+                            for i in 0..4usize {
+                                acc += vals[4 * g + i] * xv.extract(i);
+                            }
+                        } else {
+                            #[unroll]
+                            for i in 0..4usize {
+                                acc += vals[4 * g + i] * x[base + i].extract(0usize);
+                            }
+                        }
                     }
                 }
             }
@@ -399,11 +415,11 @@ mod cube_impl {
     /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
     /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`).
     #[cube(launch)]
-    fn kq_gemv_kernel(
+    fn kq_gemv_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
         aux: &Tensor<f32>,
-        x: &Tensor<f32>,
+        x: &Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
         #[comptime] code: u32,
         #[comptime] code2: u32,
@@ -419,9 +435,9 @@ mod cube_impl {
         let mut acc = 0.0f32;
         let mut acc2 = 0.0f32;
         if row < n_out {
-            acc = row_dot(w, x, row, xrow, code, unroll);
+            acc = row_dot::<N>(w, x, row, xrow, code, unroll);
             if comptime!(epi == 2) {
-                acc2 = row_dot(w2, x, row, xrow, code2, unroll);
+                acc2 = row_dot::<N>(w2, x, row, xrow, code2, unroll);
             }
         }
         let total = plane_sum(acc);
@@ -515,7 +531,8 @@ mod cube_impl {
             return r;
         }
         let mut best = (1u32, f64::INFINITY);
-        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << 8))) {
+        // Bit 16: read `x` as 4-wide vectors instead of scalars.
+        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << 8))).flat_map(|c| [c, c | (1 << 16)]) {
             let rows = config;
             launch(rows);
             let _ = cubecl::future::block_on(client.sync());
@@ -529,7 +546,16 @@ mod cube_impl {
                 best = (rows, ms);
             }
         }
-        eprintln!("[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step at {:.3} ms", key.2, key.1, key.3, best.0 & 0xff, best.0 >> 8, best.1);
+        eprintln!(
+            "[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
+            key.2,
+            key.1,
+            key.3,
+            best.0 & 0xff,
+            (best.0 >> 8) & 0xff,
+            if best.0 >> 16 == 1 { 4 } else { 1 },
+            best.1
+        );
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
         best.0
     }
@@ -553,12 +579,16 @@ mod cube_impl {
         let w2 = w2.unwrap_or(w);
         let aux = aux.unwrap_or(&x);
         let launch = |config: u32| {
-            let (rows, unroll) = (config & 0xff, (config >> 8).max(1));
+            let (rows, unroll) = (config & 0xff, ((config >> 8) & 0xff).max(1));
+            // Vector loads need 4-aligned rows of `x` (k-quant rows are
+            // whole 32/256-value blocks, so always true here).
+            let vs = if config >> 16 == 1 && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
             let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
             kq_gemv_kernel::launch::<R>(
                 &client,
                 CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
                 CubeDim::new_2d(32, rows),
+                vs,
                 w.clone().into_tensor_arg(),
                 w2.clone().into_tensor_arg(),
                 aux.clone().into_tensor_arg(),
