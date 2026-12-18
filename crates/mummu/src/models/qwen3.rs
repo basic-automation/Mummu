@@ -608,7 +608,7 @@ impl crate::capture::StaticDecode for LoadedQwen3 {
     }
 
     fn static_capturable(&self, device: &Device) -> bool {
-        self.onboarded().static_capturable(device)
+        self.onboarded().static_ok(device) && self.onboarded().static_capturable(device)
     }
 
     fn static_bounded_head(&self) -> bool {
