@@ -178,7 +178,7 @@ impl GdnMiddle {
 /// A/B tests of the tensor path use it.
 #[must_use]
 pub fn enabled() -> bool {
-    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed) && super::switches::gdn_on()
 }
 
 /// Tests: the switch below is process-global, so a test that flips it

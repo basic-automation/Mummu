@@ -33,7 +33,7 @@ use super::kernels::PackedQ4;
 /// Always, unless [`force_disable`] — tests of the baseline i8 path use it.
 #[must_use]
 pub fn enabled() -> bool {
-    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed) && super::switches::twin_on()
 }
 
 static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

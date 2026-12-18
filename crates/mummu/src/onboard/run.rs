@@ -235,9 +235,21 @@ impl Graph {
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            return p.install(|| self.run_from_here(ids, embeds, past, cache, device, until));
+            return p.install(|| self.run_scoped(ids, embeds, past, cache, device, until));
         }
-        self.run_from_here(ids, embeds, past, cache, device, until)
+        self.run_scoped(ids, embeds, past, cache, device, until)
+    }
+
+    fn run_scoped(
+        &self,
+        ids: &[u32],
+        embeds: Option<Tensor<3>>,
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+    ) -> Result<Tensor<2>, Tensor<3>> {
+        crate::flex::switches::scoped(Some(Arc::clone(&self.host)), || self.run_from_here(ids, embeds, past, cache, device, until))
     }
 
     fn run_from_here(

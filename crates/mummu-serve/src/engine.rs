@@ -2473,10 +2473,11 @@ fn layer_index(name: &str) -> Option<usize> {
 
 /// The host slab's level, auto's pick: Q4 is 1.125 B/elem resident on flex
 /// against the widened F16 slab's 4, and the packed GEMV reads it without a
-/// dequant. F16 is the quality reference (never worse), so it is kept when
-/// its resident bytes (`f16_resident`) fit the host `budget` and its real
-/// decode-shape projection races no slower than Q4's
-/// ([`mummu::auto::KNOB_SPEED_MARGIN`]); otherwise Q4. The verdict is
+/// dequant. Q4 is the shipped slab (accepted by the tier plan), so F16 is
+/// picked only when its resident bytes (`f16_resident`) fit the host
+/// `budget` and its real decode-shape projection races faster than Q4's by
+/// [`mummu::auto::KNOB_SPEED_MARGIN`]; a tie keeps Q4 and its smaller RSS.
+/// The verdict is
 /// persisted per pack × machine like every other auto pick.
 fn host_slab_level(
     pack: &mummu::pack::Pack,
@@ -2515,11 +2516,10 @@ fn slab_pick(f16_resident: u64, budget: u64, q4_ms: f64, f16_ms: f64) -> mummu::
     if f16_resident > budget || !f16_ms.is_finite() {
         return Precision::Q4;
     }
-    if q4_ms.is_finite() && q4_ms < f16_ms * (1.0 - mummu::auto::KNOB_SPEED_MARGIN) {
-        Precision::Q4
-    } else {
-        Precision::F16
-    }
+    // Q4 is the shipped slab (already judged acceptable by the tier plan)
+    // and ~3.6x smaller resident: F16 must earn its memory by racing
+    // faster by the margin. A tie keeps Q4, so RSS never grows for nothing.
+    if f16_ms < q4_ms * (1.0 - mummu::auto::KNOB_SPEED_MARGIN) { Precision::F16 } else { Precision::Q4 }
 }
 
 /// Time one real decode-shape FFN projection on `device`, in milliseconds.
@@ -5877,8 +5877,10 @@ mod slab_tests {
 
     #[test]
     fn slab_race_picks_each_side() {
-        // F16 fits and is as fast: the quality reference is kept.
-        assert_eq!(slab_pick(10, 100, 1.0, 1.0), Precision::F16);
+        // F16 fits but only ties: Q4 (the shipped, smaller slab) is kept.
+        assert_eq!(slab_pick(10, 100, 1.0, 1.0), Precision::Q4);
+        // Q4 unmeasurable, F16 measured: F16.
+        assert_eq!(slab_pick(10, 100, f64::INFINITY, 1.0), Precision::F16);
         // F16 fits and is faster: F16.
         assert_eq!(slab_pick(10, 100, 1.0, 0.5), Precision::F16);
         // Q4 measurably faster: Q4.

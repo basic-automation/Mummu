@@ -449,6 +449,9 @@ pub struct Graph {
     /// state, input buffers, recorded graphs): see
     /// [`crate::capture::SessionSlot`]. Dropped with the model.
     pub decode_session: crate::capture::SessionSlot,
+    /// This graph's host-path picks ([`crate::flex::switches`]), installed
+    /// around every run so another model's picks never apply here.
+    pub host: Arc<crate::flex::switches::Profile>,
 }
 
 impl Graph {
@@ -496,6 +499,7 @@ impl Graph {
             mtp: None,
             pool: Arc::default(),
             decode_session: crate::capture::SessionSlot::default(),
+            host: Arc::default(),
         }
     }
 

@@ -18,39 +18,109 @@
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::cell::RefCell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::auto::Knob;
 
 /// Dispatch limits `host-vnni-limit` steps through, mildest first: setting
 /// 0 sends every row to the exact path (the reference), the last sends
-/// every row to the integer path.
+/// every row to the integer path. Ordered so the judge-first search stops
+/// at the first limit the judge rejects.
 pub const VNNI_LIMIT_STEPS: [f32; 6] = [0.0, 0.03, 0.06, 0.12, 0.25, f32::INFINITY];
 
 /// The packed GEMV's limit before auto has picked one (what an untuned
-/// process runs).
+/// model, or code outside any model, runs).
 pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 
-static VNNI_LIMIT: AtomicU32 = AtomicU32::new(0x3df5_c28f); // 0.12f32
+/// One model's host-path picks. Every model (graph or pool-holding model)
+/// owns its own, auto's knobs write only that one, and the model installs
+/// it ([`scoped`]) around its own work: two models in one process never
+/// see each other's picks, so each runs only what its own judge accepted.
+#[derive(Debug)]
+pub struct Profile {
+    limit: AtomicU32,
+    no_gdn: AtomicBool,
+    no_twin: AtomicBool,
+    sdot: AtomicBool,
+}
 
-/// Current packed-GEMV quality limit (see [`crate::flex::kernels::quality_limit`]).
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            limit: AtomicU32::new(VNNI_LIMIT_DEFAULT.to_bits()),
+            no_gdn: AtomicBool::new(false),
+            no_twin: AtomicBool::new(false),
+            sdot: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Profile {
+    /// This profile's packed-GEMV quality limit.
+    #[must_use]
+    pub fn vnni_limit(&self) -> f32 {
+        f32::from_bits(self.limit.load(Ordering::Relaxed))
+    }
+    /// Set the packed-GEMV quality limit (auto's pick).
+    pub fn set_vnni_limit(&self, v: f32) {
+        self.limit.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Arc<Profile>>> = const { RefCell::new(None) };
+}
+
+/// The profile installed on this thread (None: defaults).
+#[must_use]
+pub fn current() -> Option<Arc<Profile>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Run `f` with `p` installed on this thread, restoring what was there.
+/// Parallel fan-outs that call dispatching kernels from worker threads
+/// capture [`current`] and re-install it in each task.
+pub fn scoped<R>(p: Option<Arc<Profile>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<Profile>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CURRENT.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let _restore = Restore(CURRENT.with(|c| std::mem::replace(&mut *c.borrow_mut(), p)));
+    f()
+}
+
+fn read<R>(f: impl FnOnce(&Profile) -> R, d: R) -> R {
+    CURRENT.with(|c| c.borrow().as_deref().map_or(d, f))
+}
+
+/// The running model's packed-GEMV quality limit (see
+/// [`crate::flex::kernels::quality_limit`]).
 #[must_use]
 pub fn vnni_limit() -> f32 {
-    f32::from_bits(VNNI_LIMIT.load(Ordering::Relaxed))
+    read(Profile::vnni_limit, VNNI_LIMIT_DEFAULT)
 }
 
-/// Set the packed-GEMV quality limit (auto's pick).
-pub fn set_vnni_limit(v: f32) {
-    VNNI_LIMIT.store(v.to_bits(), Ordering::Relaxed);
+/// Does the running model keep the fused host gated-delta-net?
+#[must_use]
+pub fn gdn_on() -> bool {
+    read(|p| !p.no_gdn.load(Ordering::Relaxed), true)
 }
 
-/// aarch64 conv kernel: 0 = `smmla` when the chip has `i8mm`, 1 = `sdot`.
-static CONV_KERNEL: AtomicUsize = AtomicUsize::new(0);
+/// Does the running model keep the packed twin GEMV?
+#[must_use]
+pub fn twin_on() -> bool {
+    read(|p| !p.no_twin.load(Ordering::Relaxed), true)
+}
 
-/// Does the conv prefer `sdot` over `smmla` (auto's pick)?
+/// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {
-    CONV_KERNEL.load(Ordering::Relaxed) == 1
+    read(|p| p.sdot.load(Ordering::Relaxed), false)
 }
 
 /// Does this chip have both conv kernels to choose between?
@@ -68,71 +138,69 @@ pub fn conv_kernel_choice() -> bool {
 
 type Switch = (Knob, Box<dyn Fn(usize)>);
 
-/// `host-fused-gdn`: 0 fused, 1 tensor path.
+/// `host-fused-gdn` on `p`: 0 fused, 1 tensor path.
 #[must_use]
-pub fn fused_gdn_knob() -> Switch {
-    (Knob { name: "host-fused-gdn".into(), settings: 2 }, Box::new(|s| super::gdn::force_disable(s == 1)))
+pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-fused-gdn".into(), settings: 2 }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-vnni-limit` over [`VNNI_LIMIT_STEPS`].
+/// `host-vnni-limit` on `p` over [`VNNI_LIMIT_STEPS`].
 #[must_use]
-pub fn vnni_limit_knob() -> Switch {
+pub fn vnni_limit_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
     (
         Knob { name: "host-vnni-limit".into(), settings: VNNI_LIMIT_STEPS.len() },
-        Box::new(|s| set_vnni_limit(VNNI_LIMIT_STEPS[s.min(VNNI_LIMIT_STEPS.len() - 1)])),
+        Box::new(move |s| p.set_vnni_limit(VNNI_LIMIT_STEPS[s.min(VNNI_LIMIT_STEPS.len() - 1)])),
     )
 }
 
-/// `host-twin-gemv`: 0 packed twin, 1 plain i8.
+/// `host-twin-gemv` on `p`: 0 packed twin, 1 plain i8.
 #[must_use]
-pub fn twin_gemv_knob() -> Switch {
-    (Knob { name: "host-twin-gemv".into(), settings: 2 }, Box::new(|s| super::registry::force_disable(s == 1)))
+pub fn twin_gemv_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-twin-gemv".into(), settings: 2 }, Box::new(move |s| p.no_twin.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-conv-kernel`: 0 `smmla`, 1 `sdot`.
+/// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
 #[must_use]
-pub fn conv_kernel_knob() -> Switch {
-    (Knob { name: "host-conv-kernel".into(), settings: 2 }, Box::new(|s| CONV_KERNEL.store(s.min(1), Ordering::Relaxed)))
+pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-conv-kernel".into(), settings: 2 }, Box::new(move |s| p.sdot.store(s == 1, Ordering::Relaxed)))
 }
 
-/// The host-path switches a model on `device` exposes. `has_gdn`: the
-/// model has a gated-delta-net block; `has_conv`: it runs the int8 conv.
-/// Accelerator-resident models expose none (these paths do not run there).
-#[must_use]
-pub fn host_knobs(device: &burn::tensor::Device, has_gdn: bool, has_conv: bool) -> Vec<Switch> {
+/// The host-path switches a graph on `device` exposes, writing `p`.
+/// `has_gdn`: the graph has a gated-delta-net block. Accelerator-resident
+/// graphs expose none (these paths do not run there). The conv kernel is
+/// Kokoro's ([`conv_kernel_knob`]), not a graph's.
+pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool) -> Vec<Switch> {
     if !crate::backend::is_flex(device) {
         return Vec::new();
     }
     let mut v = Vec::new();
     if has_gdn {
-        v.push(fused_gdn_knob());
+        v.push(fused_gdn_knob(p));
     }
     if super::kernels::vnni_available() || cfg!(target_arch = "aarch64") {
         // Limit first: the twin-vs-i8 race then runs at the chosen limit.
-        v.push(vnni_limit_knob());
-        v.push(twin_gemv_knob());
-    }
-    if has_conv && conv_kernel_choice() {
-        v.push(conv_kernel_knob());
+        v.push(vnni_limit_knob(p));
+        v.push(twin_gemv_knob(p));
     }
     v
 }
-
-/// Serializes tests that flip these process-global switches.
-#[cfg(test)]
-pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auto::{AutoModel, Output, QuantSite, search_knob};
-    use std::sync::Arc;
 
-    /// A model whose sample reads one real switch: `time(s)` ms and wrong
-    /// rows when `bad(s)`, where `s` is what `read` reports.
+    /// A model whose sample reads its own profile: `time(s)` ms and wrong
+    /// rows when `bad(s)`, where `s` is what `read` reports with the
+    /// profile installed.
     struct Probe {
+        profile: Arc<Profile>,
         knob: Switch,
-        read: Box<dyn Fn() -> usize>,
+        read: fn() -> usize,
         time: fn(usize) -> u64,
         bad: fn(usize) -> bool,
     }
@@ -142,7 +210,7 @@ mod tests {
             "probe".into()
         }
         fn run_sample(&self) -> Result<Output, String> {
-            let s = (self.read)();
+            let s = scoped(Some(Arc::clone(&self.profile)), self.read);
             std::thread::sleep(std::time::Duration::from_millis((self.time)(s)));
             let mut rows = vec![0f32; 100];
             for i in 0..50 {
@@ -162,77 +230,77 @@ mod tests {
         }
     }
 
-    fn pick(mut p: Probe) -> usize {
+    fn pick(mut p: Probe) -> (usize, usize) {
         (p.knob.1)(0);
         let base = p.run_sample().unwrap();
         let n = p.knob.0.settings;
-        search_knob(&mut p, 0, n, &base).unwrap()
+        let s = search_knob(&mut p, 0, n, &base).unwrap();
+        (s, scoped(Some(Arc::clone(&p.profile)), p.read))
     }
 
-    fn gdn_side() -> usize {
-        usize::from(!super::super::gdn::enabled())
+    fn probe(make: fn(&Arc<Profile>) -> Switch, read: fn() -> usize, time: fn(usize) -> u64, bad: fn(usize) -> bool) -> Probe {
+        let profile = Arc::new(Profile::default());
+        Probe { knob: make(&profile), profile, read, time, bad }
     }
-    fn twin_side() -> usize {
-        usize::from(!super::super::registry::enabled())
-    }
+
     fn limit_side() -> usize {
         VNNI_LIMIT_STEPS.iter().position(|v| v.to_bits() == vnni_limit().to_bits()).unwrap()
     }
 
     #[test]
     fn auto_picks_each_side_of_the_binary_switches() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _gdn = super::super::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _reg = super::super::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let ok = |_| false;
         for (make, read) in [
-            (fused_gdn_knob as fn() -> Switch, gdn_side as fn() -> usize),
-            (twin_gemv_knob, twin_side),
+            (fused_gdn_knob as fn(&Arc<Profile>) -> Switch, (|| usize::from(!gdn_on())) as fn() -> usize),
+            (twin_gemv_knob, || usize::from(!twin_on())),
             (conv_kernel_knob, || usize::from(conv_prefers_sdot())),
         ] {
             // The alternative is faster and as good: picked, and left applied.
-            let s = pick(Probe { knob: make(), read: Box::new(read), time: |s| if s == 1 { 8 } else { 20 }, bad: ok });
-            assert_eq!((s, read()), (1, 1));
+            assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, ok)), (1, 1));
             // The default is faster: kept.
-            let s = pick(Probe { knob: make(), read: Box::new(read), time: |s| if s == 1 { 20 } else { 8 }, bad: ok });
-            assert_eq!((s, read()), (0, 0));
+            assert_eq!(pick(probe(make, read, |s| if s == 1 { 20 } else { 8 }, ok)), (0, 0));
             // Faster but worse: the judge keeps the default.
-            let s = pick(Probe { knob: make(), read: Box::new(read), time: |s| if s == 1 { 8 } else { 20 }, bad: |s| s == 1 });
-            assert_eq!((s, read()), (0, 0));
+            assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, |s| s == 1)), (0, 0));
         }
-        super::super::gdn::force_disable(false);
-        super::super::registry::force_disable(false);
-        CONV_KERNEL.store(0, Ordering::Relaxed);
+        // Nothing leaked to this thread or the process.
+        assert!(gdn_on() && twin_on() && !conv_prefers_sdot());
     }
 
     #[test]
     fn auto_sets_the_vnni_limit_from_the_judge() {
-        let _g = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let t = |s: usize| 30 - 4 * s as u64;
         // Looser limits are faster; quality breaks past 0.12: 0.12 is picked.
-        let s = pick(Probe {
-            knob: vnni_limit_knob(),
-            read: Box::new(limit_side),
-            time: |s| 30 - 4 * s as u64,
-            bad: |s| VNNI_LIMIT_STEPS[s] > 0.12,
-        });
+        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.12));
         assert_eq!(VNNI_LIMIT_STEPS[s], 0.12);
-        assert_eq!(vnni_limit(), 0.12);
         // A model whose activations tolerate everything: no fallback at all.
-        let s = pick(Probe { knob: vnni_limit_knob(), read: Box::new(limit_side), time: |s| 30 - 4 * s as u64, bad: |_| false });
+        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |_| false));
         assert_eq!(s, VNNI_LIMIT_STEPS.len() - 1);
         // A model where only the tightest limit is good enough.
-        let s = pick(Probe {
-            knob: vnni_limit_knob(),
-            read: Box::new(limit_side),
-            time: |s| 30 - 4 * s as u64,
-            bad: |s| VNNI_LIMIT_STEPS[s] > 0.03,
-        });
-        assert_eq!(VNNI_LIMIT_STEPS[s], 0.03);
-        set_vnni_limit(VNNI_LIMIT_DEFAULT);
+        let (s, read) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.03));
+        assert_eq!((VNNI_LIMIT_STEPS[s], VNNI_LIMIT_STEPS[read]), (0.03, 0.03));
+        // The tunes never touched this thread's (or any other model's) limit.
+        assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
     }
 
     #[test]
-    fn default_limit_matches_its_bits() {
-        assert_eq!(f32::from_bits(0x3df5_c28f), VNNI_LIMIT_DEFAULT);
+    fn two_models_keep_their_own_picks() {
+        let a = Arc::new(Profile::default());
+        let b = Arc::new(Profile::default());
+        (vnni_limit_knob(&a).1)(VNNI_LIMIT_STEPS.len() - 1);
+        (twin_gemv_knob(&a).1)(1);
+        (vnni_limit_knob(&b).1)(1);
+        let on_a = scoped(Some(Arc::clone(&a)), || (vnni_limit(), twin_on()));
+        let on_b = scoped(Some(Arc::clone(&b)), || (vnni_limit(), twin_on()));
+        assert_eq!(on_a, (f32::INFINITY, false));
+        assert_eq!(on_b, (0.03, true));
+        // Nested: the inner model's, then the outer's back.
+        scoped(Some(Arc::clone(&a)), || {
+            scoped(Some(Arc::clone(&b)), || assert_eq!(vnni_limit(), 0.03));
+            assert_eq!(vnni_limit(), f32::INFINITY);
+        });
+        assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
+        // A worker thread sees only what is installed on it.
+        let got = std::thread::scope(|sc| sc.spawn(|| scoped(Some(Arc::clone(&a)), vnni_limit)).join().unwrap());
+        assert_eq!(got, f32::INFINITY);
     }
 }

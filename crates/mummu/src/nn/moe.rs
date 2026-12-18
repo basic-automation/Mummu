@@ -2157,11 +2157,13 @@ impl ExpertPool {
         // neighbours, so the split is exact).
         let threads = expert_cpu_pool().current_num_threads();
         let split = threads / active.len().max(1);
+        // Workers run the experts under the calling model's host picks.
+        let prof = crate::flex::switches::current();
         let ran: Vec<Vec<f32>> = expert_cpu_pool().install(|| {
             use rayon::prelude::*;
             order
                 .par_iter()
-                .map(|&i| {
+                .map(|&i| crate::flex::switches::scoped(prof.clone(), || {
                     let rows = &active[i].1.0;
                     let exec = match (&split_dev, send[i]) {
                         (Some(dev), true) => self.stage_unit(layer, active[i].0, dev, false),
@@ -2178,13 +2180,13 @@ impl ExpertPool {
                     if split > 1 && rows.len() >= 2 * split && exec.on_host() {
                         let per = rows.len().div_ceil(split);
                         rows.par_chunks(per)
-                            .map(|rs| exec.run(&gather(rs), rs.len(), h))
+                            .map(|rs| crate::flex::switches::scoped(prof.clone(), || exec.run(&gather(rs), rs.len(), h)))
                             .collect::<Vec<_>>()
                             .concat()
                     } else {
                         exec.run(&gather(rows), rows.len(), h)
                     }
-                })
+                }))
                 .collect()
         });
         let mut slots: Vec<Option<Vec<f32>>> = vec![None; active.len()];
@@ -2373,13 +2375,14 @@ impl ExpertPool {
         for &e in &hit {
             self.hits[layer][e].fetch_add(members[e].len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        let prof = crate::flex::switches::current();
         let run = |e: usize| -> Vec<f32> {
             let rows = &members[e];
             let mut x = Vec::with_capacity(rows.len() * h);
             for &(t, _) in rows {
                 x.extend_from_slice(&xs[t * h..(t + 1) * h]);
             }
-            self.get(layer, e).run(&x, rows.len(), h)
+            crate::flex::switches::scoped(prof.clone(), || self.get(layer, e).run(&x, rows.len(), h))
         };
         let cold_pool = self
             .cold_pool

@@ -910,12 +910,13 @@ fn tune_graph_knobs(
     // The host-path alternatives (fused GDN, packed-GEMV limit, twin vs
     // plain i8, …) race with them, judged like any knob.
     let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::Delta { .. }));
+    let host = Arc::clone(&graph.host);
     let precision = || {
         crate::nn::kquant::precision_knob(id)
             .into_iter()
             .chain(crate::nn::precision::precision_knob(&float_group))
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
-            .chain(crate::flex::switches::host_knobs(device, has_gdn, false))
+            .chain(crate::flex::switches::host_knobs(&host, device, has_gdn))
     };
     if let Some((pool, k)) = routed {
         let gid = format!("graph-{id}");
@@ -1537,7 +1538,7 @@ mod knob_tests {
     fn graph_knobs_offer_the_host_switches_on_the_host_only() {
         let cpu = crate::backend::cpu_device();
         let names: Vec<String> =
-            crate::flex::switches::host_knobs(&cpu, true, false).into_iter().map(|(k, _)| k.name).collect();
+            crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
         if crate::flex::kernels::vnni_available() {
             let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
@@ -1545,7 +1546,7 @@ mod knob_tests {
             assert!(l < t, "the limit is raced before twin vs i8");
         }
         let names: Vec<String> =
-            crate::flex::switches::host_knobs(&cpu, false, false).into_iter().map(|(k, _)| k.name).collect();
+            crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
     }
 

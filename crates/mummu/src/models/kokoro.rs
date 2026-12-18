@@ -1427,7 +1427,7 @@ impl Kokoro {
         let mut v = crate::auto::joint_pool_knobs(&self.pools, &self.device, &format!("kokoro-{}", self.id));
         // `smmla` vs `sdot` for the int8 convs, where the chip has both.
         if crate::backend::is_flex(&self.device) && crate::flex::switches::conv_kernel_choice() {
-            v.push(crate::flex::switches::conv_kernel_knob());
+            v.push(crate::flex::switches::conv_kernel_knob(self.pool.host()));
         }
         v
     }
