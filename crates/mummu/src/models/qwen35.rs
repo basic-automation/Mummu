@@ -1904,7 +1904,7 @@ impl LoadedQwen35 {
         )
         .reshape([1, t]);
         let _s = crate::prof::scope("embed");
-        let e = self.model.embed_tokens.forward(input);
+        let e = crate::nn::kquant::embed(&self.model.embed_tokens, input);
         // A rotated table stores `R e`: restore the primal basis right after
         // the gather, on the table's own device (the constants live there).
         let e = match &self.config.hadamard {
@@ -2266,7 +2266,7 @@ impl LoadedQwen35 {
             // this IS a matmul — so run it where the big tensor lives and
             // move only the `[1, vocab]` result, rather than dragging a
             // multi-GB table across the bus every token.
-            let table = self.model.embed_tokens.weight.val(); // [vocab, hidden]
+            let table = crate::nn::kquant::embed_table(&self.model.embed_tokens.weight); // [vocab, hidden]
             let out_device = last.device();
             let table_device = table.device();
             last.to_device(&table_device)
@@ -2842,7 +2842,7 @@ mod tests {
             }
         }
         fold_linear(model.lm_head.as_mut().expect("untied head"), spec, None);
-        let e = model.embed_tokens.weight.val();
+        let e = crate::nn::kquant::embed_table(&model.embed_tokens.weight);
         let [vocab, hidden] = e.dims();
         let mut v = e.into_data().try_to_vec::<f32>().expect("f32 table");
         for row in v.chunks_mut(hidden) {

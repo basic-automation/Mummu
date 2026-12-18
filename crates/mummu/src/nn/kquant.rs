@@ -103,6 +103,29 @@ impl std::ops::Deref for Blocks {
     }
 }
 
+impl Blocks {
+    /// Drop a mapped window's pages from this process's resident set (the
+    /// page cache keeps them; a later read faults them back in). Called
+    /// once the blocks live on an accelerator, so the host copy the upload
+    /// read is not charged to the process for the life of the model.
+    pub fn release_resident(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Self::Mapped(m, r) = self {
+            let page = 4096usize;
+            let base = m.as_ptr() as usize;
+            let start = (base + r.start).div_ceil(page) * page;
+            let end = (base + r.end) / page * page;
+            if end > start {
+                // SAFETY: a read-only, file-backed private map: DONTNEED
+                // only discards clean pages, which re-read from the file.
+                unsafe {
+                    libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+                }
+            }
+        }
+    }
+}
+
 impl std::fmt::Debug for Blocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -141,6 +164,24 @@ impl KQuantWeight {
             inp,
             bytes,
         })
+    }
+
+    /// Rows `r` dequantized exactly as the file defines them, GGUF layout
+    /// `[r.len(), in]`, rows in parallel.
+    #[must_use]
+    pub fn dequantize_rows(&self, r: std::ops::Range<usize>) -> Vec<f32> {
+        use rayon::prelude::*;
+        let rb = self.row_bytes();
+        let mut v = vec![0f32; r.len() * self.inp];
+        v.par_chunks_mut(self.inp)
+            .zip(self.bytes[r.start * rb..r.end * rb].par_chunks(rb))
+            .for_each(|(dst, src)| dst.copy_from_slice(&crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks")));
+        v
+    }
+
+    /// [`Blocks::release_resident`] on this weight's blocks.
+    pub fn release_resident(&self) {
+        self.bytes.release_resident();
     }
 
     fn row_bytes(&self) -> usize {
@@ -1472,6 +1513,9 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     let dtype = crate::backend::float_dtype(device);
     let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
     let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&w, device));
+    if gpu.is_some() {
+        w.bytes.release_resident();
+    }
     let s = Site {
         w,
         gpu,
@@ -2164,4 +2208,57 @@ mod tests {
         assert_eq!(got, want);
         assert!(got.iter().any(|v| *v != 0.0), "not the placeholder");
     }
+}
+
+impl Site {
+    /// Rows `ids` of the weight, dequantized exactly as the file defines
+    /// them: `[ids.len(), in]` f32 (an embedding gather over the blocks).
+    #[must_use]
+    pub fn rows(&self, ids: &[u32]) -> Vec<f32> {
+        let rb = self.w.row_bytes();
+        let mut out = Vec::with_capacity(ids.len() * self.w.inp);
+        for &i in ids {
+            let i = i as usize;
+            assert!(i < self.w.out, "row {i} outside {} rows", self.w.out);
+            let row = crate::gguf::dequantize(self.w.kind.ggml(), &self.w.bytes[i * rb..(i + 1) * rb]).expect("whole blocks");
+            out.extend_from_slice(&row);
+        }
+        out
+    }
+}
+
+/// An embedding lookup `ids [b, t]` → `[b, t, hidden]` that reads a native
+/// table's blocks (only the gathered rows are ever dequantized), else the
+/// embedding's own tensor.
+#[must_use]
+pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tensor<3> {
+    let Some(s) = site(&e.weight.id) else { return e.forward(ids) };
+    let [b, t] = ids.dims();
+    let v: Vec<u32> = ids
+        .into_data()
+        .convert::<i64>()
+        .iter::<i64>()
+        .map(|i| u32::try_from(i).expect("token id is non-negative"))
+        .collect();
+    let rows = s.rows(&v);
+    Tensor::from_data(TensorData::new(rows, [b, t, s.w.inp]), (&s.device, crate::backend::float_dtype(&s.device)))
+}
+
+/// An embedding table `[vocab, hidden]` as a float tensor: a native table
+/// dequantized (transient), else the param's own tensor.
+#[must_use]
+pub fn embed_table(p: &Param<Tensor<2>>) -> Tensor<2> {
+    site(&p.id).map_or_else(|| p.val(), |s| s.float().swap_dims(0, 1))
+}
+
+/// The tied head `rows [n, hidden]` → `[n, vocab]` over a native table
+/// (the site's kernels, as an untied k-quant head runs); `None` when the
+/// table is a plain tensor.
+#[must_use]
+pub fn tied_head(p: &Param<Tensor<2>>, rows: &Tensor<2>) -> Option<Tensor<2>> {
+    site(&p.id).map(|s| {
+        let out = rows.device();
+        let y = s.forward(if out == s.device { rows.clone() } else { rows.clone().to_device(&s.device) });
+        if y.device() == out { y } else { y.to_device(&out) }
+    })
 }

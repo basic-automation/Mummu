@@ -496,6 +496,7 @@ pub(crate) fn nativize<M: Module>(
     struct Nat<'a> {
         path: Vec<String>,
         linear: Vec<bool>,
+        embedding: Vec<bool>,
         table: std::collections::HashMap<String, &'a GgufTensorInfo>,
         taken: std::collections::HashMap<String, String>,
         f: &'a GgufFile,
@@ -506,24 +507,37 @@ pub(crate) fn nativize<M: Module>(
         fn enter_module(&mut self, name: &str, container_type: &str) {
             self.path.push(name.to_string());
             self.linear.push(container_type == "Struct:Linear");
+            self.embedding.push(container_type == "Struct:Embedding");
         }
         fn exit_module(&mut self, _: &str, _: &str) {
             self.path.pop();
             self.linear.pop();
+            self.embedding.pop();
         }
         fn map_float<const D: usize>(&mut self, param: burn::module::Param<burn::tensor::Tensor<D>>) -> burn::module::Param<burn::tensor::Tensor<D>> {
             // `enter_module` names a field with its CONTAINER's type, so a
             // Linear's `weight` arrives as ("weight", "Struct:Linear").
             let under_linear = self.linear.last().copied().unwrap_or(false);
-            if D != 2 || !under_linear || self.path.last().map(String::as_str) != Some("weight") {
+            // A token table on the host: gathers dequantize only the rows
+            // they read, and a tied head runs the native kernels over the
+            // same blocks — no f32 copy of the vocabulary is ever resident.
+            // Accelerators keep the device tensor (their gathers and graph
+            // capture read it there).
+            let in_embedding = self.embedding.last().copied().unwrap_or(false);
+            let under_embedding = in_embedding && crate::backend::is_flex(self.device);
+            if D != 2 || !(under_linear || in_embedding) || self.path.last().map(String::as_str) != Some("weight") {
                 return param;
+            }
+            if in_embedding && !under_embedding {
+                return self.device_table(param);
             }
             let key = self.path.join(".");
             let Some(&t) = self.table.get(&key) else { return param };
             let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
             // The lazy shape: checking it must not initialize the param.
             let shape = param.lazy_shape();
-            if shape.as_slice() != [inp, out] {
+            let want = if under_embedding { [out, inp] } else { [inp, out] };
+            if shape.as_slice() != want {
                 return param;
             }
             let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
@@ -531,13 +545,50 @@ pub(crate) fn nativize<M: Module>(
             let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
             let id = param.id;
             drop(param);
-            let _ = crate::nn::kquant::register(id, w, self.device, self.group);
+            // A table is its own group: the precision knob over the
+            // linears never materializes a float vocabulary.
+            let group = if under_embedding { format!("{}#embed", self.group) } else { self.group.to_string() };
+            let _ = crate::nn::kquant::register(id, w, self.device, &group);
             self.taken.insert(key, t.name.clone());
             let ph = burn::tensor::Tensor::<D>::zeros([1; D], (self.device, crate::backend::float_dtype(self.device))).expand(shape);
             burn::module::Param::initialized(id, ph)
         }
     }
-    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device };
+    impl Nat<'_> {
+        /// An accelerator's token table, dequantized from the file's blocks
+        /// a slice of rows at a time and uploaded as it goes: the host
+        /// never holds more than one slice of f32 (the store path would
+        /// hold the whole vocabulary, twice, on its way to the device).
+        fn device_table<const D: usize>(&mut self, param: burn::module::Param<burn::tensor::Tensor<D>>) -> burn::module::Param<burn::tensor::Tensor<D>> {
+            const SLICE_BYTES: usize = 32 << 20;
+            let key = self.path.join(".");
+            let Some(&t) = self.table.get(&key) else { return param };
+            let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
+            if param.lazy_shape().as_slice() != [out, inp] {
+                return param;
+            }
+            let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
+            let Ok(bytes) = self.f.tensor_mapped(&t.name) else { return param };
+            let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
+            let rows = (SLICE_BYTES / (4 * inp)).max(1);
+            let dtype = crate::backend::float_dtype(self.device);
+            let parts: Vec<burn::tensor::Tensor<2>> = (0..out)
+                .step_by(rows)
+                .map(|r0| {
+                    let r1 = (r0 + rows).min(out);
+                    let v = w.dequantize_rows(r0..r1);
+                    burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(v, [r1 - r0, inp]), (self.device, dtype))
+                })
+                .collect();
+            w.release_resident();
+            let table = burn::tensor::Tensor::cat(parts, 0).reshape(param.lazy_shape());
+            let id = param.id;
+            drop(param);
+            self.taken.insert(key, t.name.clone());
+            burn::module::Param::initialized(id, table)
+        }
+    }
+    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), embedding: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device };
     let model = model.map(&mut nat);
     (model, nat.taken)
 }

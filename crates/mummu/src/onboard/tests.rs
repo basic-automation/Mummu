@@ -89,7 +89,7 @@ impl CausalLm for Reference<'_> {
         let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
         let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (device, crate::backend::int_dtype(device)))
             .reshape([1, t]);
-        let mut x = self.embed.forward(input);
+        let mut x = crate::nn::kquant::embed(&self.embed, input);
         let (cos, sin) = crate::nn::rope_tables(t, past, self.shape.head_dim, self.theta, device);
         let mask = (t > 1).then(|| crate::nn::causal_mask(t, past, device));
         for ((n1, attn, n2, mlp), kv) in self.layers.iter().zip(cache.iter_mut()) {
@@ -101,7 +101,7 @@ impl CausalLm for Reference<'_> {
         let last = crate::models::logit_rows(self.norm.forward(x), self.hidden);
         match self.head {
             Some(h) => crate::nn::linear2(h, last),
-            None => last.matmul(self.embed.weight.val().swap_dims(0, 1)),
+            None => last.matmul(crate::nn::kquant::embed_table(&self.embed.weight).swap_dims(0, 1)),
         }
     }
 }
@@ -236,7 +236,7 @@ fn qwen3_graph_embedding_matches_the_reference_trunk() {
         let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
         let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (&device, crate::backend::int_dtype(&device)))
             .reshape([1, t]);
-        let mut x = r.embed.forward(input);
+        let mut x = crate::nn::kquant::embed(&r.embed, input);
         let (cos, sin) = crate::nn::rope_tables(t, 0, r.shape.head_dim, r.theta, &device);
         let mask = crate::nn::causal_mask(t, 0, &device);
         for (n1, attn, n2, mlp) in &r.layers {

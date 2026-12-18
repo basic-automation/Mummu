@@ -616,7 +616,7 @@ impl LoadedOlmoe {
             (device, crate::backend::int_dtype(device)),
         )
         .reshape([1, t]);
-        let mut x = self.model.embed_tokens.forward(input); // [1, t, hidden]
+        let mut x = crate::nn::kquant::embed(&self.model.embed_tokens, input); // [1, t, hidden]
 
         let (cos, sin) = rope_tables(t, past, hd, cfg.rope_theta, device);
         let mask = (t > 1).then(|| causal_mask(t, past, device));
@@ -651,7 +651,7 @@ impl LoadedOlmoe {
         if let Some(head) = &self.model.lm_head {
             crate::nn::linear2(head, last) // [1, vocab]
         } else {
-            let w = self.model.embed_tokens.weight.val(); // [vocab, hidden]
+            let w = crate::nn::kquant::embed_table(&self.model.embed_tokens.weight); // [vocab, hidden]
             last.matmul(w.swap_dims(0, 1)) // [1, vocab]
         }
     }
