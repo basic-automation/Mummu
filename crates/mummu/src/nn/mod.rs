@@ -46,6 +46,7 @@ pub mod placement;
 pub mod packed_gemv;
 pub mod kquant;
 pub mod kquant_gpu;
+pub mod attn_gpu;
 pub mod refarith;
 pub use moe::{
     DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, SeqState,

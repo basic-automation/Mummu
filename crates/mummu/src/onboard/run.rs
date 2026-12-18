@@ -364,7 +364,9 @@ impl Graph {
                     (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
                         let r = rope.expect("causal attention carries its RoPE");
                         let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
-                        let mask = pos.sparse.take().or_else(|| pos.mask.clone());
+                        let sparse = pos.sparse.take();
+                        let causal_mask = sparse.is_none();
+                        let mask = sparse.or_else(|| pos.mask.clone());
                         let (cos, sin, mask) = if nd == device {
                             (cos, sin, mask)
                         } else {
@@ -375,7 +377,7 @@ impl Graph {
                         attn.forward_folded(
                             arg(0),
                             *shape,
-                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref() },
+                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask },
                             kv,
                             lh.as_ref(),
                         )

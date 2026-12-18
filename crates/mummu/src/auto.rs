@@ -313,7 +313,7 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// on other devices.
 pub const KNOBS_KEY: &str = "knobs-v10";
 
-fn trace_on() -> bool {
+pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
 

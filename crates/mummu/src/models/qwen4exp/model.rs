@@ -1267,6 +1267,7 @@ impl LoadedQwen4exp {
             cos: &cos,
             sin: &sin,
             mask: mask.as_ref(),
+            causal_mask: true,
         };
 
         for (li, layer) in self.model.layers.iter().enumerate() {

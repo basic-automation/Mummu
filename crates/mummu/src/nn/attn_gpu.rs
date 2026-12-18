@@ -1,0 +1,674 @@
+//! Fused attention on the accelerator: `softmax(q·kᵀ·scale + causal) · v`
+//! in one tiled kernel, never materialising the `[t, kv]` score matrix.
+//!
+//! The materialised path ([`super::GqaAttention::forward_folded`]'s
+//! reference) repeats each KV head `group` times, writes `nh·t·kv` f32
+//! scores, runs softmax over them and reads them back for the value matmul:
+//! at a 4096-token prefill that is ~800 MB of scores per layer. This kernel
+//! streams K/V once per block of query rows instead (flash-attention's
+//! online softmax), in f32 throughout:
+//!
+//! - **Rows.** A workgroup owns `planes × rows_per_plane` query rows of one
+//!   KV head. Rows are numbered `i · group + h` (query position major, the
+//!   group's heads minor), so every row of a block reads the same K/V tile —
+//!   GQA/MQA sharing is the layout, not a `repeat_kv` copy — and a causal
+//!   block's rows sit at neighbouring positions, so whole tiles past the
+//!   block's last position are skipped.
+//! - **Tiles.** 32 keys per tile, one per lane: a lane computes its key's
+//!   score for each of its plane's rows (q broadcast from shared memory,
+//!   K rows padded against bank conflicts), the plane max/sum give the
+//!   online-softmax update, and the value product hands each lane `hd/32`
+//!   output dims with the probabilities shuffled across the plane.
+//! - **Split-K.** Decode has one row per head: too few workgroups to fill
+//!   the card. The key range then splits over `splits` workgroups that
+//!   write partial `(acc, max, sum)`, merged by a second kernel.
+//!
+//! Launch shape (planes, rows per plane, splits) is timed once per shape
+//! bucket on the device. Whether the fused kernel or the materialised path
+//! runs at all is a timing race too ([`super::attention`]'s
+//! `fused_wins`), and the kernel's arithmetic is checked against the exact
+//! reference in this module's tests (same math, f32, only summation order
+//! differs — `|Δ| ≲ 1e-5` relative).
+
+use burn::backend::Backend;
+use burn::backend::backend_extension;
+use burn::backend::tensor::FloatTensor;
+#[cfg(feature = "cuda")]
+use burn::backend::Cuda;
+use burn::tensor::{DType, Device, Tensor};
+
+/// Largest head width the kernel takes (shared memory: K and V tiles of
+/// 32 rows each plus the block's queries must fit 48 KiB).
+pub const MAX_HEAD_DIM: usize = 128;
+
+/// Can `device` run the fused kernel for heads of width `hd`?
+#[must_use]
+pub fn supported(device: &Device, hd: usize) -> bool {
+    super::kquant_gpu::supported(device) && hd <= MAX_HEAD_DIM && hd.is_multiple_of(32)
+}
+
+/// Fused attention: `q [b, nh, t, hd]`, `k`/`v [b, nkv, kv, hd]` (any float
+/// dtype; computed in f32) → `[b, nh, t, hd]` f32. `causal`: query `i`
+/// (at absolute position `kv - t + i`) sees keys `0..=kv - t + i`;
+/// otherwise every key.
+///
+/// # Panics
+///
+/// If `nh` is not a multiple of `nkv` or the head is wider than
+/// [`MAX_HEAD_DIM`].
+#[must_use]
+pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: bool) -> Tensor<4> {
+    let [_, nh, _, hd] = q.dims();
+    let [_, nkv, _, _] = k.dims();
+    assert!(nkv >= 1 && nh.is_multiple_of(nkv), "fused attention: {nh} heads over {nkv} KV heads");
+    assert!(hd <= MAX_HEAD_DIM && hd.is_multiple_of(32), "fused attention: head dim {hd}");
+    let f32 = burn::tensor::FloatDType::F32;
+    let (q, k, v) = (q.cast(f32), k.cast(f32), v.cast(f32));
+    debug_assert_eq!(q.dtype(), DType::F32);
+    Tensor::from_dispatch(<burn::backend::Dispatch as AttnGpuOps>::fused_attention(
+        q.into_dispatch(),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        scale,
+        causal,
+    ))
+}
+
+#[backend_extension(Cuda: cfg(feature = "cuda"))]
+/// The fused attention op.
+pub trait AttnGpuOps: Backend {
+    /// See [`attention`].
+    fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+}
+
+#[cfg(feature = "cuda")]
+mod cube_impl {
+    use super::AttnGpuOps;
+    use burn::backend::tensor::FloatTensor;
+    use burn::tensor::Shape;
+    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
+    use cubecl::prelude::*;
+
+    /// Masked-out score (finite: `exp(masked - max)` must not be `0·∞`).
+    const NEG: f32 = -1.0e30;
+
+    /// One block of rows over keys `[split·span, (split+1)·span)`.
+    ///
+    /// `q [b·nh, t, hd]`, `k`/`v [b·nkv, kv, hd]` (contiguous), `out` either
+    /// the final `[b·nh, t, hd]` (`splits == 1`) or partial accumulators
+    /// `[splits, b·nkv, rows, hd]` with `ml [splits, b·nkv, rows, 2]`.
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    fn flash_kernel(
+        q: &Tensor<f32>,
+        k: &Tensor<f32>,
+        v: &Tensor<f32>,
+        out: &mut Tensor<f32>,
+        ml: &mut Tensor<f32>,
+        scale: f32,
+        group: u32,
+        span: u32,
+        t: u32,
+        kv: u32,
+        nb: u32,
+        #[comptime] hd: u32,
+        #[comptime] planes: u32,
+        #[comptime] qr: u32,
+        #[comptime] causal: bool,
+        #[comptime] split: bool,
+    ) {
+        let hd_u = comptime!(hd as usize);
+        let qr_u = comptime!(qr as usize);
+        let br = comptime!((planes * qr) as usize);
+        let per_lane = comptime!((hd / 32) as usize);
+        let kpitch = comptime!((hd + 1) as usize);
+        let group = usize::cast_from(group);
+        let t = usize::cast_from(t);
+        let kv = usize::cast_from(kv);
+        let nb = usize::cast_from(nb);
+        let past = kv - t;
+        let rows = t * group;
+        let lane = usize::cast_from(UNIT_POS_X);
+        let plane = usize::cast_from(UNIT_POS_Y);
+        let unit = plane * 32 + lane;
+        let n_units = comptime!((planes * 32) as usize);
+        let bkv = usize::cast_from(CUBE_POS_Y);
+        let r0 = usize::cast_from(CUBE_POS_X) * br;
+        let mut qs = Shared::<[f32]>::new_slice(comptime!((planes * qr * hd) as usize));
+        let mut ks = Shared::<[f32]>::new_slice(comptime!((32 * (hd + 1)) as usize));
+        let mut vs = Shared::<[f32]>::new_slice(comptime!((32 * hd) as usize));
+
+        // Block's queries, pre-scaled.
+        let mut idx = unit;
+        while idx < br * hd_u {
+            let rl = idx / hd_u;
+            let d = idx % hd_u;
+            let r = r0 + rl;
+            let mut val = 0.0f32;
+            if r < rows {
+                let i = r / group;
+                let h = bkv * group + r % group;
+                val = q[(h * t + i) * hd_u + d] * scale;
+            }
+            qs[idx] = val;
+            idx += n_units;
+        }
+
+        // Key range: this split's span, cut at the block's last visible key.
+        let split_id = usize::cast_from(CUBE_POS_Z);
+        let span = usize::cast_from(span);
+        let k_begin = split_id * span;
+        let mut k_end = k_begin + span;
+        if k_end > kv {
+            k_end = kv;
+        }
+        if comptime!(causal) {
+            let mut last_r = r0 + br - 1;
+            if last_r >= rows {
+                last_r = rows - 1;
+            }
+            let lim = past + last_r / group + 1;
+            if k_end > lim {
+                k_end = lim;
+            }
+        }
+
+        let mut m = Array::<f32>::new(qr_u);
+        let mut l = Array::<f32>::new(qr_u);
+        let mut acc = Array::<f32>::new(comptime!(qr_u * per_lane));
+        let mut qpos = Array::<usize>::new(qr_u);
+        #[unroll]
+        for a in 0..qr_u {
+            m[a] = NEG;
+            l[a] = 0.0f32;
+            let r = r0 + plane * qr_u + a;
+            qpos[a] = past + r / group;
+            #[unroll]
+            for j in 0..per_lane {
+                acc[a * per_lane + j] = 0.0f32;
+            }
+        }
+        let kbase = bkv * kv * hd_u;
+        sync_cube();
+
+        let mut j0 = k_begin;
+        while j0 < k_end {
+            // K/V tile (zero past the end).
+            let mut e = unit;
+            while e < 32 * hd_u {
+                let key = e / hd_u;
+                let d = e % hd_u;
+                let j = j0 + key;
+                let mut kx = 0.0f32;
+                let mut vx = 0.0f32;
+                if j < k_end {
+                    kx = k[kbase + j * hd_u + d];
+                    vx = v[kbase + j * hd_u + d];
+                }
+                ks[key * kpitch + d] = kx;
+                vs[e] = vx;
+                e += n_units;
+            }
+            sync_cube();
+
+            // Scores: lane = key.
+            let mut s = Array::<f32>::new(qr_u);
+            #[unroll]
+            for a in 0..qr_u {
+                s[a] = 0.0f32;
+            }
+            let qrow = plane * qr_u * hd_u;
+            for d in 0..hd_u {
+                let kx = ks[lane * kpitch + d];
+                #[unroll]
+                for a in 0..qr_u {
+                    s[a] += qs[qrow + a * hd_u + d] * kx;
+                }
+            }
+            let j = j0 + lane;
+            let mut p = Array::<f32>::new(qr_u);
+            #[unroll]
+            for a in 0..qr_u {
+                let mut lim = k_end;
+                if comptime!(causal) {
+                    let qp = qpos[a] + 1;
+                    if qp < lim {
+                        lim = qp;
+                    }
+                }
+                let ok = j < lim;
+                let sv = select(ok, s[a], NEG);
+                let mt = plane_max(sv);
+                let m_new = f32::max(m[a], mt);
+                let corr = f32::exp(m[a] - m_new);
+                let pv = select(ok, f32::exp(sv - m_new), 0.0f32);
+                l[a] = l[a] * corr + plane_sum(pv);
+                m[a] = m_new;
+                p[a] = pv;
+                #[unroll]
+                for jj in 0..per_lane {
+                    acc[a * per_lane + jj] *= corr;
+                }
+            }
+
+            // Values: lane = output dims lane + 32·jj.
+            for key in 0..32u32 {
+                let mut pk = Array::<f32>::new(qr_u);
+                #[unroll]
+                for a in 0..qr_u {
+                    pk[a] = plane_shuffle(p[a], key);
+                }
+                let vrow = usize::cast_from(key) * hd_u + lane;
+                #[unroll]
+                for jj in 0..per_lane {
+                    let vx = vs[vrow + jj * 32];
+                    #[unroll]
+                    for a in 0..qr_u {
+                        acc[a * per_lane + jj] += pk[a] * vx;
+                    }
+                }
+            }
+            sync_cube();
+            j0 += 32;
+        }
+
+        #[unroll]
+        for a in 0..qr_u {
+            let r = r0 + plane * qr_u + a;
+            if r < rows {
+                if comptime!(split) {
+                    let prow = (split_id * nb + bkv) * rows + r;
+                    #[unroll]
+                    for jj in 0..per_lane {
+                        out[prow * hd_u + lane + jj * 32] = acc[a * per_lane + jj];
+                    }
+                    if lane == 0 {
+                        ml[prow * 2] = m[a];
+                        ml[prow * 2 + 1] = l[a];
+                    }
+                } else {
+                    let i = r / group;
+                    let h = bkv * group + r % group;
+                    let inv = 1.0f32 / l[a];
+                    #[unroll]
+                    for jj in 0..per_lane {
+                        out[(h * t + i) * hd_u + lane + jj * 32] = acc[a * per_lane + jj] * inv;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Merge `splits` partials: one unit per (row, dim).
+    #[cube(launch)]
+    fn combine_kernel(part: &Tensor<f32>, ml: &Tensor<f32>, out: &mut Tensor<f32>, splits: u32, group: u32, t: u32, #[comptime] hd: u32) {
+        let hd_u = comptime!(hd as usize);
+        let splits = usize::cast_from(splits);
+        let group = usize::cast_from(group);
+        let t = usize::cast_from(t);
+        let rows = t * group;
+        let total = ml.shape(0) / splits / 2;
+        let id = ABSOLUTE_POS;
+        if id < total * hd_u {
+            let prow = id / hd_u;
+            let d = id % hd_u;
+            let mut mx = ml[prow * 2];
+            for s in 1..splits {
+                mx = f32::max(mx, ml[(s * total + prow) * 2]);
+            }
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for s in 0..splits {
+                let row = s * total + prow;
+                let w = f32::exp(ml[row * 2] - mx);
+                num += w * part[row * hd_u + d];
+                den += w * ml[row * 2 + 1];
+            }
+            let bkv = prow / rows;
+            let r = prow % rows;
+            let i = r / group;
+            let h = bkv * group + r % group;
+            out[(h * t + i) * hd_u + d] = num / den;
+        }
+    }
+
+    /// (planes, rows per plane, splits).
+    type Config = (u32, u32, u32);
+    type Key = (String, usize, usize, usize, usize, usize, bool);
+
+    fn smem_ok(hd: u32, planes: u32, qr: u32) -> bool {
+        (planes * qr * hd + 32 * (hd + 1) + 32 * hd) * 4 <= 48 * 1024
+    }
+
+    /// Bucket a length to its power of two (the tuned config holds across
+    /// the bucket).
+    fn bucket(n: usize) -> usize {
+        n.next_power_of_two()
+    }
+
+    fn launch<R: CubeRuntime>(
+        q: &CubeTensor<R>,
+        k: &CubeTensor<R>,
+        v: &CubeTensor<R>,
+        out: &CubeTensor<R>,
+        scale: f32,
+        dims: (usize, usize, usize, usize, usize),
+        causal: bool,
+        cfg: Config,
+    ) {
+        let (bnh, t, bnkv, kv, hd) = dims;
+        let group = bnh / bnkv;
+        let (planes, qr, splits) = cfg;
+        let rows = t * group;
+        let br = (planes * qr) as usize;
+        let client = q.client.clone();
+        let span = kv.div_ceil(splits as usize).next_multiple_of(32);
+        let splits = kv.div_ceil(span).max(1) as u32;
+        let count = CubeCount::Static(u32::try_from(rows.div_ceil(br)).expect("blocks fit u32"), u32::try_from(bnkv).expect("heads fit u32"), splits);
+        let dim = CubeDim::new_2d(32, planes);
+        let hd32 = hd as u32;
+        if splits == 1 {
+            flash_kernel::launch::<R>(
+                &client,
+                count,
+                dim,
+                q.clone().into_tensor_arg(),
+                k.clone().into_tensor_arg(),
+                v.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                scale,
+                group as u32,
+                span as u32,
+                t as u32,
+                kv as u32,
+                bnkv as u32,
+                hd32,
+                planes,
+                qr,
+                causal,
+                false,
+            );
+        } else {
+            let s = splits as usize;
+            let part = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([s * bnkv * rows, hd]));
+            let ml = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([s * bnkv * rows * 2]));
+            flash_kernel::launch::<R>(
+                &client,
+                count,
+                dim,
+                q.clone().into_tensor_arg(),
+                k.clone().into_tensor_arg(),
+                v.clone().into_tensor_arg(),
+                part.clone().into_tensor_arg(),
+                ml.clone().into_tensor_arg(),
+                scale,
+                group as u32,
+                span as u32,
+                t as u32,
+                kv as u32,
+                bnkv as u32,
+                hd32,
+                planes,
+                qr,
+                causal,
+                true,
+            );
+            let units = bnkv * rows * hd;
+            combine_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(units.div_ceil(256)).expect("units fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                part.into_tensor_arg(),
+                ml.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                splits,
+                group as u32,
+                t as u32,
+                hd32,
+            );
+        }
+    }
+
+    /// The launch shape for `key`, timed once over the candidates.
+    fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config)) -> Config {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Config>>> = std::sync::OnceLock::new();
+        #[cfg(test)]
+        if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return c;
+        }
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(&c) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+            return c;
+        }
+        let (_, hd, group, t, kv, _, _) = key.clone();
+        let rows = t * group;
+        let mut cands = Vec::new();
+        for planes in [2u32, 4, 8] {
+            for qr in [1u32, 2, 4, 8] {
+                let br = (planes * qr) as usize;
+                if !smem_ok(hd as u32, planes, qr) || (br > 2 * rows && !(planes == 2 && qr == 1)) {
+                    continue;
+                }
+                let blocks = rows.div_ceil(br) * key.5;
+                // Split the keys when the blocks alone leave the card idle.
+                let mut splits = vec![1u32];
+                if blocks < 256 {
+                    for s in [4u32, 8, 16, 32, 64] {
+                        if (s as usize) * 32 < kv {
+                            splits.push(s);
+                        }
+                    }
+                }
+                for s in splits {
+                    cands.push((planes, qr, s));
+                }
+            }
+        }
+        let mut best = (cands[0], f64::INFINITY);
+        let reps = if t * kv > 1 << 22 { 2 } else { 8 };
+        for c in cands {
+            run(c);
+            let _ = cubecl::future::block_on(client.sync());
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                run(c);
+            }
+            let _ = cubecl::future::block_on(client.sync());
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
+            if ms < best.1 {
+                best = (c, ms);
+            }
+        }
+        eprintln!(
+            "[mummu] fused attention hd {} group {} t~{} kv~{}: {} planes x {} rows, {} splits at {:.3} ms",
+            key.1, key.2, key.3, key.4, best.0.0, best.0.1, best.0.2, best.1
+        );
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
+        best.0
+    }
+
+    impl<R: CubeRuntime> AttnGpuOps for CubeBackend<R> {
+        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+            let q = into_contiguous(q);
+            let k = into_contiguous(k);
+            let v = into_contiguous(v);
+            let [b, nh, t, hd] = q.meta.shape().dims::<4>();
+            let [_, nkv, kv, _] = k.meta.shape().dims::<4>();
+            let client = q.client.clone();
+            let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, nh, t, hd]));
+            let dims = (b * nh, t, b * nkv, kv, hd);
+            let run = |c: Config| launch(&q, &k, &v, &out, scale, dims, causal, c);
+            let key = (format!("{:?}", q.device), hd, nh / nkv, bucket(t), bucket(kv), b * nkv, causal);
+            let cfg = config_for(&client, key, &run);
+            run(cfg);
+            out
+        }
+    }
+}
+
+#[cfg(all(feature = "fusion", feature = "cuda"))]
+mod fusion_impl {
+    use super::AttnGpuOps;
+    use burn::backend::tensor::FloatTensor;
+    use burn::tensor::DType;
+    use burn_fusion::{
+        Fusion, FusionBackend, FusionRuntime,
+        stream::{Operation, StreamId},
+    };
+    use burn_ir::{CustomOpIr, HandleContainer, OperationIr, OperationOutput, TensorIr};
+
+    #[derive(Clone, Debug)]
+    struct Attn<B> {
+        desc: CustomOpIr,
+        scale: f32,
+        causal: bool,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + AttnGpuOps> Operation<B1::FusionRuntime> for Attn<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([q_ir, k_ir, v_ir], [out_ir]) = self.desc.as_fixed();
+            let q = handles.get_float_tensor::<B1>(q_ir);
+            let k = handles.get_float_tensor::<B1>(k_ir);
+            let v = handles.get_float_tensor::<B1>(v_ir);
+            let y = B1::fused_attention(q, k, v, self.scale, self.causal);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
+    impl<B: FusionBackend + AttnGpuOps> AttnGpuOps for Fusion<B> {
+        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+            let client = q.client.clone();
+            let shape = q.shape.clone();
+            let stream = StreamId::current();
+            let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
+            let desc = CustomOpIr::new("mummu_fused_attention", &[q.into_ir(), k.into_ir(), v.into_ir()], &[o]);
+            client
+                .register(stream, OperationIr::Custom(desc.clone()), Attn::<B> { desc, scale, causal, _b: core::marker::PhantomData })
+                .output()
+        }
+    }
+}
+
+/// Tests pin the launch shape (planes, rows per plane, splits).
+#[cfg(test)]
+static FORCE: std::sync::Mutex<Option<(u32, u32, u32)>> = std::sync::Mutex::new(None);
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use burn::tensor::TensorData;
+
+    fn host_ref(q: &[f32], k: &[f32], v: &[f32], dims: [usize; 5], scale: f32, causal: bool) -> Vec<f32> {
+        let [b, nh, nkv, t, kv] = dims;
+        let hd = q.len() / (b * nh * t);
+        let g = nh / nkv;
+        let past = kv - t;
+        let mut out = vec![0f32; q.len()];
+        for bi in 0..b {
+            for h in 0..nh {
+                let kh = bi * nkv + h / g;
+                for i in 0..t {
+                    let qo = ((bi * nh + h) * t + i) * hd;
+                    let lim = if causal { past + i + 1 } else { kv };
+                    let s: Vec<f64> = (0..lim)
+                        .map(|j| (0..hd).map(|d| f64::from(q[qo + d]) * f64::from(k[(kh * kv + j) * hd + d])).sum::<f64>() * f64::from(scale))
+                        .collect();
+                    let mx = s.iter().copied().fold(f64::MIN, f64::max);
+                    let e: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
+                    let z: f64 = e.iter().sum();
+                    for d in 0..hd {
+                        let o: f64 = (0..lim).map(|j| e[j] * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / z;
+                        out[qo + d] = o as f32;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Prefill (causal, square and with a cached past), decode (one row,
+    /// split keys) and bidirectional, GQA and MHA, two head widths: the
+    /// kernel matches the exact f64 reference to f32 rounding.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_fused_attention_matches_exact() {
+        let device = crate::backend::cuda_device();
+        let mut seed = 1u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+                })
+                .collect()
+        };
+        for &(b, nh, nkv, t, kv, hd, causal) in &[
+            (1usize, 12usize, 2usize, 70usize, 70usize, 128usize, true),
+            (1, 8, 8, 33, 100, 64, true),
+            (2, 4, 1, 1, 777, 64, true),
+            (1, 12, 2, 1, 3000, 128, true),
+            (1, 6, 3, 17, 17, 32, false),
+        ] {
+            let qv = rnd(b * nh * t * hd);
+            let kvv = rnd(b * nkv * kv * hd);
+            let vv = rnd(b * nkv * kv * hd);
+            let scale = 1.0 / (hd as f32).sqrt();
+            let want = host_ref(&qv, &kvv, &vv, [b, nh, nkv, t, kv], scale, causal);
+            let qt = Tensor::<4>::from_data(TensorData::new(qv, [b, nh, t, hd]), &device);
+            let kt = Tensor::<4>::from_data(TensorData::new(kvv, [b, nkv, kv, hd]), &device);
+            let vt = Tensor::<4>::from_data(TensorData::new(vv, [b, nkv, kv, hd]), &device);
+            let got: Vec<f32> = attention(qt, kt, vt, scale, causal).into_data().convert::<f32>().try_into_vec().unwrap();
+            for (i, (a, g)) in want.iter().zip(&got).enumerate() {
+                assert!((a - g).abs() <= 2e-5 + 2e-5 * a.abs(), "case b{b} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd}: [{i}] {a} vs {g}");
+            }
+        }
+    }
+
+    /// Every launch shape the tuner can pick, at prefill lengths that leave
+    /// partial blocks and partial key tiles: all must be exact.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_fused_attention_every_config() {
+        let device = crate::backend::cuda_device();
+        let mut seed = 7u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+                })
+                .collect()
+        };
+        let mut bad = Vec::new();
+        for &(nh, nkv, hd) in &[(12usize, 2usize, 128usize), (32, 8, 64)] {
+            for &(t, kv) in &[(5usize, 5usize), (13, 13), (16, 16), (22, 22), (37, 37), (16, 80), (1, 45)] {
+                let qv = rnd(nh * t * hd);
+                let kvv = rnd(nkv * kv * hd);
+                let vv = rnd(nkv * kv * hd);
+                let scale = 1.0 / (hd as f32).sqrt();
+                let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, true);
+                for planes in [2u32, 4, 8] {
+                    for qr in [1u32, 2, 4, 8] {
+                        if (planes * qr * hd as u32 + 32 * (hd as u32 + 1) + 32 * hd as u32) * 4 > 48 * 1024 {
+                            continue;
+                        }
+                        for splits in [1u32, 4, 8] {
+                            *FORCE.lock().unwrap() = Some((planes, qr, splits));
+                            let qt = Tensor::<4>::from_data(TensorData::new(qv.clone(), [1, nh, t, hd]), &device);
+                            let kt = Tensor::<4>::from_data(TensorData::new(kvv.clone(), [1, nkv, kv, hd]), &device);
+                            let vt = Tensor::<4>::from_data(TensorData::new(vv.clone(), [1, nkv, kv, hd]), &device);
+                            let got: Vec<f32> = attention(qt, kt, vt, scale, true).into_data().convert::<f32>().try_into_vec().unwrap();
+                            let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs() / (1.0 + a.abs())).fold(0f32, f32::max);
+                            if !(worst <= 2e-5) {
+                                bad.push(format!("hd{hd} g{} t{t} kv{kv} cfg ({planes},{qr},{splits}): {worst:e}", nh / nkv));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *FORCE.lock().unwrap() = None;
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}

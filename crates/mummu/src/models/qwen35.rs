@@ -1991,6 +1991,7 @@ impl LoadedQwen35 {
                 cos: &cos_l,
                 sin: &sin_l,
                 mask: mask_l.as_ref(),
+                causal_mask: true,
             };
             // The folded basis's constants on this layer's device (built
             // once per device, shared by every layer there).
@@ -2025,6 +2026,7 @@ impl LoadedQwen35 {
                     cos: &cos,
                     sin: &sin,
                     mask: None,
+                    causal_mask: true,
                 };
                 let spec_h2 = self.lookahead_trunk(li, &x, &ffn, &spec_pos, cache);
                 spec_carry = Some((li + 1, spec_h2));
