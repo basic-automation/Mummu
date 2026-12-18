@@ -94,6 +94,12 @@ pub fn scoped<R>(p: Option<Arc<Profile>>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// Every decision site must call this on the thread that `scoped` set up
+// (Graph::run / WorkPool::run, or the MoE fan-outs that re-install the
+// profile on their workers). A read inside a rayon worker closure that was
+// not wrapped in `scoped` silently gets the untuned defaults `d`: move such
+// a read before the `par_iter`, or wrap the closure in
+// `scoped(current(), ..)` as nn/moe.rs does.
 fn read<R>(f: impl FnOnce(&Profile) -> R, d: R) -> R {
     CURRENT.with(|c| c.borrow().as_deref().map_or(d, f))
 }
