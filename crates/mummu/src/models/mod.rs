@@ -399,7 +399,7 @@ where
         .await;
     };
     let constraint = Some(constraint);
-    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
+    let resumed = reuse.and_then(|r| r.resume_for(model, prompt_ids, device));
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let len = prompt_ids.len();

@@ -425,7 +425,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let kv = Mutex::new(state);
     let tokens = Mutex::new(Tensor::<2, Int>::zeros([1, 1], (device, int)));
     let positions = Mutex::new(Tensor::<1, Int>::zeros([1], (device, int)));
-    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
+    let resumed = reuse.and_then(|r| r.resume_for(model, prompt_ids, device));
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
     let mut recorder = reuse.map(|_| {

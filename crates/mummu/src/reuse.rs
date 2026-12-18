@@ -24,6 +24,18 @@
 //! from what the device has free (an eighth of `MemAvailable` on the host, a
 //! quarter of free VRAM on a card), evicting least recently used entries.
 //!
+//! Chosen by auto, not assumed: a store starts out judging. Its first
+//! [`JUDGE_HITS`] hits each run the prompt three ways — a whole prefill
+//! (the reference), a whole prefill with a chunk boundary moved to the
+//! resume point (the floor: the one freedom a resume exercises, which
+//! `prefill_chunk_len` already exercises), and the resume itself — and
+//! serve the whole prefill. A hit passes when the resumed last-position
+//! logits agree with the reference's argmax, their KL to the reference is
+//! no worse than the floor's (plus [`KL_EPS`] of float noise), and the
+//! resume is faster. All hits passing accepts reuse for the store; one
+//! failure rejects it (until the store is cleared). `MUMMU_AUTO=off` turns
+//! reuse off with the rest of auto.
+//!
 //! Exactness: resuming at position `p` replays the same forward over the
 //! remaining tokens that a full prefill runs over them (prefill and decode
 //! are exact continuations of each other — the invariant chunked prefill
@@ -32,10 +44,29 @@
 
 use std::any::Any;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use burn::tensor::Device;
 
+use crate::models::CausalLm;
 use crate::spec::SpecCache;
+
+/// Hits judged before a store accepts reuse.
+pub const JUDGE_HITS: u32 = 3;
+
+/// KL a resumed prefill may exceed the floor by: f32 summation noise on a
+/// floor that came out exactly 0.
+pub const KL_EPS: f64 = 1e-6;
+
+/// The auto verdict on reuse for one store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// `passed` hits judged so far, all passing.
+    Judging { passed: u32 },
+    Accepted,
+    Rejected,
+}
 
 /// Points kept per entry for a state that cannot truncate.
 pub const MAX_POINTS: usize = 8;
@@ -63,6 +94,8 @@ struct Entries<C> {
 pub struct Store {
     inner: Mutex<Option<Box<dyn Any + Send>>>,
     flex: bool,
+    verdict: Mutex<Verdict>,
+    warned: AtomicBool,
 }
 
 /// Where a prompt's prefill resumes: `cache` holds positions `[0, at)`.
@@ -88,7 +121,66 @@ pub fn point_interval(len: usize, chunk: usize) -> usize {
 impl Store {
     #[must_use]
     pub fn new(device: &Device) -> Self {
-        Self { inner: Mutex::new(None), flex: crate::backend::is_flex(device) }
+        Self::with_flex(crate::backend::is_flex(device))
+    }
+
+    fn with_flex(flex: bool) -> Self {
+        Self { inner: Mutex::new(None), flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false) }
+    }
+
+    /// Where auto stands on reuse for this store.
+    pub fn verdict(&self) -> Verdict {
+        *self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The resume point the request path uses: [`Self::resume`] once auto
+    /// has accepted reuse, nothing once it rejected it, and while judging,
+    /// nothing either — the hit is judged ([`Self::judge`]) and the request
+    /// prefills in full.
+    pub fn resume_for<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], device: &Device) -> Option<Resume<M::Cache>> {
+        if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+            return None;
+        }
+        match self.verdict() {
+            Verdict::Rejected => None,
+            Verdict::Accepted => self.resume::<M::Cache>(prompt),
+            Verdict::Judging { .. } => {
+                let r = self.lookup::<M::Cache>(prompt, false)?;
+                self.judge(model, prompt, r, device);
+                None
+            }
+        }
+    }
+
+    /// Judge one hit (see the module docs) and fold it into the verdict.
+    fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
+        let chunk = crate::decode::prefill_chunk_len();
+        let t = Instant::now();
+        let full = prefill(model, prompt, 0, model.new_cache(), &[], chunk, device);
+        let t_full = t.elapsed();
+        let floor = prefill(model, prompt, 0, model.new_cache(), &[r.at], chunk, device);
+        let t = Instant::now();
+        let resumed = prefill(model, prompt, r.at, r.cache, &[], chunk, device);
+        let t_resumed = t.elapsed();
+        let (kl_floor, _) = kl(&full, &floor);
+        let (kl_r, same) = kl(&full, &resumed);
+        let pass = same && kl_r <= kl_floor + KL_EPS && t_resumed < t_full;
+        let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next = match (*v, pass) {
+            (Verdict::Judging { passed }, true) if passed + 1 >= JUDGE_HITS => Verdict::Accepted,
+            (Verdict::Judging { passed }, true) => Verdict::Judging { passed: passed + 1 },
+            (Verdict::Judging { .. }, false) => Verdict::Rejected,
+            (done, _) => done,
+        };
+        *v = next;
+        eprintln!(
+            "[mummu] auto: prompt reuse at {} of {}: KL {kl_r:.2e} (floor {kl_floor:.2e}), argmax {}, {:.0} ms vs {:.0} ms full -> {next:?}",
+            r.at,
+            prompt.len(),
+            if same { "agrees" } else { "differs" },
+            t_resumed.as_secs_f64() * 1e3,
+            t_full.as_secs_f64() * 1e3,
+        );
     }
 
     fn budget(&self, held: u64) -> u64 {
@@ -112,6 +204,15 @@ impl Store {
     /// computed, never all of them (the last prompt token is always run, it
     /// produces the first logits). `None` when nothing is shared.
     pub fn resume<C: SpecCache + Send + 'static>(&self, prompt: &[u32]) -> Option<Resume<C>> {
+        let r = self.lookup(prompt, true)?;
+        eprintln!("[mummu] prompt reuse: resumed at {} of {} tokens", r.at, prompt.len());
+        Some(r)
+    }
+
+    /// [`Self::resume`]'s search. With `take`, a truncatable state whose
+    /// whole entry the prompt extends is moved out rather than copied: the
+    /// request's own [`Self::keep`] replaces that entry anyway.
+    fn lookup<C: SpecCache + Send + 'static>(&self, prompt: &[u32], take: bool) -> Option<Resume<C>> {
         if prompt.len() < 2 {
             return None;
         }
@@ -137,12 +238,17 @@ impl Store {
             es.clock += 1;
             let e = &mut es.list[i];
             e.used = es.clock;
+            let extends = common(&e.tokens, prompt) == e.tokens.len();
             let (pos, c) = &e.points[j];
-            let mut cache = c.snapshot();
-            if *pos > at {
+            let pos = *pos;
+            let mut cache = if take && extends && c.can_truncate() {
+                es.list.swap_remove(i).points.swap_remove(j).1
+            } else {
+                c.snapshot()
+            };
+            if pos > at {
                 cache.truncate_to(at);
             }
-            eprintln!("[mummu] prompt reuse: resumed at {at} of {} tokens", prompt.len());
             Some(Resume { at, cache })
         })
     }
@@ -195,6 +301,9 @@ impl Store {
     fn evict<C: SpecCache + Send + 'static>(&self) {
         let held = self.held::<C>();
         let budget = self.budget(held);
+        if budget == 0 && !self.warned.swap(true, Ordering::Relaxed) {
+            eprintln!("[mummu] prompt reuse: free memory unknown, keeping nothing");
+        }
         self.with::<C, _>(|es| {
             let mut total: u64 = es.list.iter().map(|e| e.bytes).sum();
             while es.list.len() > MAX_ENTRIES || (total > budget && es.list.len() > 1) || (budget == 0 && !es.list.is_empty() && total > 0) {
@@ -209,10 +318,63 @@ impl Store {
         self.with::<C, _>(|es| es.list.iter().map(|e| e.bytes).sum())
     }
 
+    /// [`Self::resume`] without moving anything out of the store and without
+    /// a log line: what a hit would resume from (diagnostics, judges).
+    pub fn peek<C: SpecCache + Send + 'static>(&self, prompt: &[u32]) -> Option<Resume<C>> {
+        self.lookup(prompt, false)
+    }
+
+    /// Drop every kept state, keeping auto's verdict.
+    pub fn forget(&self) {
+        *self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
     /// Forget everything (the model's weights or placement changed).
     pub fn clear(&self) {
         *self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Verdict::Judging { passed: 0 };
     }
+}
+
+/// Last-position logits of `prompt[start..]` prefilled onto `cache` in
+/// chunks of `chunk`, with extra chunk boundaries at `cuts`.
+fn prefill<M: CausalLm + ?Sized>(model: &M, prompt: &[u32], start: usize, mut cache: M::Cache, cuts: &[usize], chunk: usize, device: &Device) -> Vec<f32> {
+    let mut done = start;
+    loop {
+        let mut end = done.saturating_add(chunk.max(1)).min(prompt.len());
+        if let Some(&c) = cuts.iter().find(|&&c| c > done && c < end) {
+            end = c;
+        }
+        if end == prompt.len() {
+            let t = model.forward(&prompt[done..end], done, &mut cache, device);
+            return t.into_data().convert::<f32>().into_vec::<f32>().unwrap_or_default();
+        }
+        model.forward_advance(&prompt[done..end], done, &mut cache, device);
+        done = end;
+    }
+}
+
+/// KL(p || q) over softmaxed logits, and whether the argmaxes agree.
+fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
+    if p.is_empty() || p.len() != q.len() {
+        return (f64::INFINITY, false);
+    }
+    let lse = |v: &[f32]| {
+        let m = f64::from(v.iter().copied().fold(f32::MIN, f32::max));
+        m + v.iter().map(|&x| (f64::from(x) - m).exp()).sum::<f64>().ln()
+    };
+    let (lp, lq) = (lse(p), lse(q));
+    let d = p
+        .iter()
+        .zip(q)
+        .map(|(&a, &b)| {
+            let la = f64::from(a) - lp;
+            la.exp() * (la - (f64::from(b) - lq))
+        })
+        .sum::<f64>()
+        .max(0.0);
+    let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|x| x.0);
+    (if d.is_finite() { d } else { f64::INFINITY }, am(p) == am(q))
 }
 
 /// Snapshots taken during a prefill, for [`Store::keep`].
@@ -258,7 +420,7 @@ mod tests {
     }
 
     fn store() -> Store {
-        Store { inner: Mutex::new(None), flex: true }
+        Store::with_flex(true)
     }
 
     #[test]
@@ -289,6 +451,35 @@ mod tests {
         s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
         s.keep(&[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
+    }
+
+    #[test]
+    fn kl_is_zero_on_equal_logits_and_flags_argmax() {
+        let (d, same) = kl(&[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0]);
+        assert!(d.abs() < 1e-12 && same);
+        let (d, same) = kl(&[1.0, 2.0, 3.0], &[3.0, 2.0, 1.0]);
+        assert!(d > 0.1 && !same);
+    }
+
+    #[test]
+    fn a_taken_entry_is_replaced_by_the_extending_keep() {
+        let s = store();
+        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        let r = s.resume::<Toy>(&[1, 2, 3, 4]).expect("extends");
+        assert_eq!(r.at, 3);
+        assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 0);
+        // A diverging prompt copies instead: the entry stays.
+        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        let _ = s.resume::<Toy>(&[1, 2, 9]).expect("shared");
+        assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
+    }
+
+    #[test]
+    fn clear_restarts_the_judge() {
+        let s = store();
+        *s.verdict.lock().unwrap() = Verdict::Rejected;
+        s.clear();
+        assert_eq!(s.verdict(), Verdict::Judging { passed: 0 });
     }
 
     #[test]

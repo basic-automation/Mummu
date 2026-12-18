@@ -887,17 +887,13 @@ where
         mode
     };
     let is_eos = |id: u32| model.is_eos(id);
-    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
-    let mut done = resumed.as_ref().map_or(0, |r| r.at);
-    let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let mut picker = Picker::new(opts);
     let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
     // An MTP drafter reads the trunk's rows of every position; a resumed
-    // prefill never ran the shared ones here, so it starts over instead.
-    if done > 0 && mtp.is_some() {
-        done = 0;
-        cache = model.new_cache();
-    }
+    // prefill would never run the shared ones here, so it does not resume.
+    let resumed = if mtp.is_some() { None } else { reuse.and_then(|r| r.resume_for(model, prompt_ids, device)) };
+    let mut done = resumed.as_ref().map_or(0, |r| r.at);
+    let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(prompt_ids.len(), prefill_chunk_len(), &cache));
 
     // Chunked prefill, exactly as `generate_loop`.

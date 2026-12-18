@@ -98,8 +98,14 @@ fn main() {
     let mut full_t = vec![Vec::new(); turns];
     let mut reuse_t = vec![Vec::new(); turns];
     let mut same = true;
-    for rep in 0..reps {
-        let store = mummu::reuse::Store::new(&dev);
+    // One store, as a server holds one per model: rep 0 is auto's judging
+    // rep (its first hits are judged, served by full prefills) and is not
+    // timed; every later rep starts from an emptied store that keeps the
+    // verdict.
+    let store = mummu::reuse::Store::new(&dev);
+    for rep in 0..=reps {
+        store.forget();
+        let timed = rep > 0;
         let mut convo = enc(&sys);
         for turn in 0..turns {
             convo.extend(enc(&format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", questions[turn % questions.len()])));
@@ -123,7 +129,7 @@ fn main() {
                 r.0 * 1e3,
                 load()
             );
-            if rep == 0 {
+            if rep == 1 {
                 // The prompt's last-position logits three ways: two whole
                 // prefills (the run-to-run floor) and one resumed from the
                 // store, as the reuse arm just did.
@@ -144,15 +150,17 @@ fn main() {
                 // in 64-token chunks (a request with less room runs narrower).
                 let n64 = prefill_c(0, g.new_cache(), 64);
                 let b = prefill(0, g.new_cache());
-                let (at, rc) = store.resume::<<mummu::onboard::Graph as CausalLm>::Cache>(&convo).map_or((0, g.new_cache()), |r| (r.at, r.cache));
+                let (at, rc) = store.peek::<<mummu::onboard::Graph as CausalLm>::Cache>(&convo).map_or((0, g.new_cache()), |r| (r.at, r.cache));
                 let r = prefill(at, rc);
                 let (kf, af) = judge(&a, &b);
                 let (kr, ar) = judge(&a, &r);
                 let (kc, ac) = judge(&a, &n64);
                 println!("  judge turn {}: full-vs-full KL {kf:.2e} argmax {af} | full-vs-chunk64 KL {kc:.2e} argmax {ac} | full-vs-reuse(at {at}) KL {kr:.2e} argmax {ar}", turn + 1);
             }
-            full_t[turn].push(f.0);
-            reuse_t[turn].push(r.0);
+            if timed {
+                full_t[turn].push(f.0);
+                reuse_t[turn].push(r.0);
+            }
             convo.extend_from_slice(&f.1);
             convo.extend(enc("<|im_end|>\n"));
         }
@@ -164,5 +172,6 @@ fn main() {
     for t in 0..turns {
         println!("turn {} median TTFT: full {:.0} ms, reuse {:.0} ms", t + 1, med(&mut full_t[t]), med(&mut reuse_t[t]));
     }
+    println!("auto verdict: {:?}", store.verdict());
     println!("greedy tokens identical: {same}");
 }
