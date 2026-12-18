@@ -29,7 +29,7 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 reps=5
 lock=/tmp/claude-1000/s/517771085589/scratchpad/cpu-bench.lock
 bench_cpus=0-7
-tgt=/home/physics515/Projects/cargo-target-ws-sync
+tgt=/home/physics515/Projects/cargo-target-ws-sync3
 llcpu=$HOME/Projects/ext/llama.cpp/build/bin
 llcuda=$HOME/Projects/ext/llama.cpp-cuda/build/bin
 llppl=/home/physics515/Projects/cargo-target-ws-m/llama-ppl/bin/llama-perplexity
@@ -55,7 +55,7 @@ la() { cut -d' ' -f1 /proc/loadavg; }
 # CPU timing wrapper: exclusive lock, bench CCD, idle check before + after.
 cpu_iso() { # tag cmd...
 	local tag=$1; shift
-	flock "$lock" bash -c '"$@"' _ "$here/bench/compete_cpu_rep.sh" "$tag" "$raw" "$bench_cpus" "$here" "$@"
+	flock "$lock" bash "$here/bench/compete_cpu_rep.sh" "$tag" "$raw" "$bench_cpus" "$here" "$@"
 }
 run_mummu() { # model dev tag [ppl]
 	local extra=()
