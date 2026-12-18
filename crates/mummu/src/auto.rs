@@ -310,10 +310,10 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// candidate, in one bump. v10: `moe-miss-split` / placement target the
 /// GPU for a host-run row pool and the host for a sequence pool
 /// (`gpu-placement` only for row pools) — picks timed before were timed
-/// on other devices. v11: `kv-cache-dtype` joins the precision knobs.
-pub const KNOBS_KEY: &str = "knobs-v11";
+/// on other devices.
+pub const KNOBS_KEY: &str = "knobs-v10";
 
-fn trace_on() -> bool {
+pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
 
@@ -878,7 +878,6 @@ fn tune_graph_knobs(
             .into_iter()
             .chain(crate::nn::precision::precision_knob(&float_group))
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
-            .chain(std::iter::once(crate::nn::kv_dtype_knob()))
     };
     if let Some((pool, k)) = routed {
         let gid = format!("graph-{id}");

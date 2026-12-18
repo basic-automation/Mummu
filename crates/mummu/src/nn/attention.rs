@@ -120,6 +120,10 @@ pub struct PositionTables<'a> {
     pub cos: &'a Tensor<4>,
     pub sin: &'a Tensor<4>,
     pub mask: Option<&'a Tensor<4>>,
+    /// `mask` is exactly [`causal_mask`]`(t, past)` (or absent): the fused
+    /// kernel may then apply causality itself. False for any other mask
+    /// (sparse, padding, segment), which keeps the materialised path.
+    pub causal_mask: bool,
 }
 
 /// The head geometry one [`GqaAttention::forward`] call runs at: how many
@@ -266,7 +270,7 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_folded(x, shape, &PositionTables { cos, sin, mask }, kv, None)
+        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: false }, kv, None)
     }
 
     /// [`Self::forward`] with every option of the one attention path:
@@ -315,7 +319,7 @@ impl GqaAttention {
         let ctx = if super::refarith::enabled() {
             drop(prof_cache);
             super::refarith::flash_attn_f16(query, k_all, v_all, scale)
-        } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask) {
+        } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask) {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.fused");
             if fused_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
@@ -654,10 +658,10 @@ impl GqaAttention {
 
 /// The fused kernel's view of this call, when it can take it: `Some(causal)`.
 ///
-/// Every multi-row mask this crate builds is [`causal_mask`]
-/// (`[1, 1, t, past + t]`); no mask means every key is visible. Anything else (a mask of another
-/// shape) stays on the materialised path.
-fn fused_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>) -> Option<bool> {
+/// The caller says whether its mask is [`causal_mask`]
+/// ([`PositionTables::causal_mask`]); no mask means every key is visible.
+/// Any other mask stays on the materialised path.
+fn fused_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, is_causal_mask: bool) -> Option<bool> {
     let [_, _, t, hd] = query.dims();
     let kv = k_all.dims()[2];
     if !super::attn_gpu::supported(&query.device(), hd) {
@@ -667,7 +671,7 @@ fn fused_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>)
         None => Some(false),
         // A one-row mask is never `causal_mask` (callers pass none at
         // t = 1): it is a padded static cache's position mask.
-        Some(m) if t > 1 && m.dims() == [1, 1, t, kv] => Some(true),
+        Some(m) if is_causal_mask && t > 1 && m.dims() == [1, 1, t, kv] => Some(true),
         Some(_) => None,
     }
 }
@@ -712,6 +716,24 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
     let sync = || {
         let _ = device.sync();
     };
+    // Quality first: the fused output must match the reference path
+    // (relative max-abs error) or it never races. The reference's CUDA
+    // matmuls may run TF32 (~1e-3 relative), so the f32 bound is TF32's,
+    // not f32's; the kernel itself is within 2e-5 of an f64 reference
+    // (`gpu_fused_attention_matches_exact`).
+    let reference = materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, ambient).cast(DType::F32);
+    let got = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal).cast(DType::F32);
+    let err: f32 = got.sub(reference.clone()).abs().max().into_scalar();
+    let peak: f32 = reference.abs().max().into_scalar();
+    let peak = peak.max(f32::MIN_POSITIVE);
+    let tol = if ambient == DType::F32 { 2e-3 } else { 1e-2 };
+    if !(err / peak <= tol) {
+        if crate::auto::trace_on() {
+            eprintln!("auto: attention t~{} kv~{}: fused rejected, rel err {:.2e} > {tol:.0e}", key.2, key.3, err / peak);
+        }
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, false);
+        return false;
+    }
     let fused = || {
         let _ = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
         sync();
@@ -734,37 +756,22 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
         tm = tm.min(t0.elapsed().as_secs_f64());
     }
     let w = tf <= tm;
-    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+    if crate::auto::trace_on() {
         eprintln!("auto: attention t~{} kv~{} hd {hd} group {}: fused {:.3} ms vs materialised {:.3} ms", key.2, key.3, nh / nkv, tf * 1e3, tm * 1e3);
     }
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
     w
 }
 
-static KV_F16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Is the half-precision KV cache on?
+/// Is the half-precision KV cache on? Always off.
 ///
-/// Storage-only: scores keep their f32 island and the value matmul
-/// upcasts, so the change is the cache's persistent bytes (half) and one
-/// rounding on stored k/v. Default off; [`kv_dtype_knob`] lets auto turn
-/// it on when the sample's logits stay acceptable and it is faster. A cache
-/// keeps the dtype it was seeded in, so flipping the knob never mixes
-/// dtypes inside one cache; tests exercise the f16 path through
-/// [`kv_append_as`].
+/// The cache helpers keep the f16 storage path ([`kv_append_as`], which
+/// tests exercise); turning it on needs a per-session setting judged by
+/// auto. A process-global runtime toggle races other threads' cache
+/// seeding (measured as flaky exact-equality tests), so there is none.
 #[must_use]
-pub fn kv_f16_enabled() -> bool {
-    KV_F16.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// The KV-cache storage dtype as an auto knob: setting 0 f32 (exact), 1
-/// f16 — judged on the sample's logits and raced like every lossy knob.
-#[must_use]
-pub fn kv_dtype_knob() -> (crate::auto::Knob, Box<dyn Fn(usize)>) {
-    (
-        crate::auto::Knob { name: "kv-cache-dtype".into(), settings: 2 },
-        Box::new(|s| KV_F16.store(s == 1, std::sync::atomic::Ordering::Relaxed)),
-    )
+pub const fn kv_f16_enabled() -> bool {
+    false
 }
 
 /// Append this step's k/v to a [`LayerKv`] in the configured storage dtype
@@ -957,7 +964,7 @@ mod tests {
         let last_full = &full[5 * HIDDEN..];
 
         // Prefill 5 with the ordinary f32 path, then convert the cache to
-        // f16 — the state the f16 `kv-cache-dtype` knob would have built.
+        // f16 — the state an f16 cache would hold.
         let mut kv: LayerKv = None;
         let (cos, sin) = rope_tables(5, 0, HEAD_DIM, THETA, &device);
         let mask = causal_mask(5, 0, &device);
