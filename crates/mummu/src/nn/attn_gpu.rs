@@ -433,6 +433,10 @@ mod cube_impl {
     /// The launch shape for `key`, timed once over the candidates.
     fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config)) -> Config {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Config>>> = std::sync::OnceLock::new();
+        #[cfg(test)]
+        if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return c;
+        }
         let cache = CACHE.get_or_init(Default::default);
         if let Some(&c) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return c;
@@ -546,6 +550,10 @@ mod fusion_impl {
     }
 }
 
+/// Tests pin the launch shape (planes, rows per plane, splits).
+#[cfg(test)]
+static FORCE: std::sync::Mutex<Option<(u32, u32, u32)>> = std::sync::Mutex::new(None);
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
@@ -615,5 +623,52 @@ mod tests {
                 assert!((a - g).abs() <= 2e-5 + 2e-5 * a.abs(), "case b{b} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd}: [{i}] {a} vs {g}");
             }
         }
+    }
+
+    /// Every launch shape the tuner can pick, at prefill lengths that leave
+    /// partial blocks and partial key tiles: all must be exact.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_fused_attention_every_config() {
+        let device = crate::backend::cuda_device();
+        let mut seed = 7u64;
+        let mut rnd = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    ((seed >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0
+                })
+                .collect()
+        };
+        let mut bad = Vec::new();
+        for &(nh, nkv, hd) in &[(12usize, 2usize, 128usize), (32, 8, 64)] {
+            for &(t, kv) in &[(5usize, 5usize), (13, 13), (16, 16), (22, 22), (37, 37), (16, 80), (1, 45)] {
+                let qv = rnd(nh * t * hd);
+                let kvv = rnd(nkv * kv * hd);
+                let vv = rnd(nkv * kv * hd);
+                let scale = 1.0 / (hd as f32).sqrt();
+                let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, true);
+                for planes in [2u32, 4, 8] {
+                    for qr in [1u32, 2, 4, 8] {
+                        if (planes * qr * hd as u32 + 32 * (hd as u32 + 1) + 32 * hd as u32) * 4 > 48 * 1024 {
+                            continue;
+                        }
+                        for splits in [1u32, 4, 8] {
+                            *FORCE.lock().unwrap() = Some((planes, qr, splits));
+                            let qt = Tensor::<4>::from_data(TensorData::new(qv.clone(), [1, nh, t, hd]), &device);
+                            let kt = Tensor::<4>::from_data(TensorData::new(kvv.clone(), [1, nkv, kv, hd]), &device);
+                            let vt = Tensor::<4>::from_data(TensorData::new(vv.clone(), [1, nkv, kv, hd]), &device);
+                            let got: Vec<f32> = attention(qt, kt, vt, scale, true).into_data().convert::<f32>().try_into_vec().unwrap();
+                            let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs() / (1.0 + a.abs())).fold(0f32, f32::max);
+                            if !(worst <= 2e-5) {
+                                bad.push(format!("hd{hd} g{} t{t} kv{kv} cfg ({planes},{qr},{splits}): {worst:e}", nh / nkv));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *FORCE.lock().unwrap() = None;
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 }

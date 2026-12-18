@@ -716,20 +716,17 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
     let sync = || {
         let _ = device.sync();
     };
-    // Quality first: the fused output must match the reference path
-    // (relative max-abs error) or it never races. The reference's CUDA
-    // matmuls may run TF32 (~1e-3 relative), so the f32 bound is TF32's,
-    // not f32's; the kernel itself is within 2e-5 of an f64 reference
-    // (`gpu_fused_attention_matches_exact`).
-    let reference = materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, ambient).cast(DType::F32);
-    let got = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal).cast(DType::F32);
-    let err: f32 = got.sub(reference.clone()).abs().max().into_scalar();
-    let peak: f32 = reference.abs().max().into_scalar();
-    let peak = peak.max(f32::MIN_POSITIVE);
-    let tol = if ambient == DType::F32 { 2e-3 } else { 1e-2 };
-    if !(err / peak <= tol) {
+    // Quality first, judged against an exact (f64, host) reference on
+    // sampled rows: the fused path races only if it is as good as or
+    // better than the materialised path on those rows. (The materialised
+    // path is not the reference: its CUDA matmuls may run TF32, which on
+    // large attention logits moves outputs by percent.)
+    let mat_out = materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, ambient);
+    let fused_out = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal).cast(ambient);
+    let (err_f, err_m) = sampled_errors(query, k_all, v_all, &fused_out, &mat_out, scale, causal);
+    if !(err_f <= err_m * 1.05 + 1e-6) {
         if crate::auto::trace_on() {
-            eprintln!("auto: attention t~{} kv~{}: fused rejected, rel err {:.2e} > {tol:.0e}", key.2, key.3, err / peak);
+            eprintln!("auto: attention t~{} kv~{}: fused rejected, sampled rel err {err_f:.2e} vs materialised {err_m:.2e}", key.2, key.3);
         }
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, false);
         return false;
@@ -757,10 +754,66 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
     }
     let w = tf <= tm;
     if crate::auto::trace_on() {
-        eprintln!("auto: attention t~{} kv~{} hd {hd} group {}: fused {:.3} ms vs materialised {:.3} ms", key.2, key.3, nh / nkv, tf * 1e3, tm * 1e3);
+        eprintln!(
+            "auto: attention t~{} kv~{} hd {hd} group {}: fused {:.3} ms (sampled rel err {err_f:.2e}) vs materialised {:.3} ms ({err_m:.2e})",
+            key.2,
+            key.3,
+            nh / nkv,
+            tf * 1e3,
+            tm * 1e3
+        );
     }
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
     w
+}
+
+/// Max-abs error, relative to the exact output's peak, of two attention
+/// outputs `[b, nh, t, hd]` against an f64 host reference on up to 16
+/// sampled (batch 0) rows spread over heads and positions.
+fn sampled_errors(
+    query: &Tensor<4>,
+    k_all: &Tensor<4>,
+    v_all: &Tensor<4>,
+    a: &Tensor<4>,
+    b: &Tensor<4>,
+    scale: f32,
+    causal: bool,
+) -> (f64, f64) {
+    let [_, nh, t, hd] = query.dims();
+    let [_, nkv, kv, _] = k_all.dims();
+    let group = nh / nkv;
+    let past = kv - t;
+    let host = |x: Tensor<4>| -> Vec<f32> { x.narrow(0, 0, 1).cast(DType::F32).into_data().convert::<f32>().try_into_vec::<f32>().unwrap_or_default() };
+    let (q, k, v, oa, ob) = (host(query.clone()), host(k_all.clone()), host(v_all.clone()), host(a.clone()), host(b.clone()));
+    if q.is_empty() || k.is_empty() || oa.is_empty() || ob.is_empty() {
+        return (f64::INFINITY, 0.0);
+    }
+    let n = 16.min(nh * t);
+    let (mut ea, mut eb, mut peak) = (0f64, 0f64, f64::MIN_POSITIVE);
+    for s in 0..n {
+        let h = (s * 7 + s / nh) % nh;
+        let i = if t == 1 { 0 } else { (s * (t - 1)) / (n - 1).max(1) };
+        let kh = h / group;
+        let visible = if causal { past + i + 1 } else { kv };
+        let qrow = &q[(h * t + i) * hd..][..hd];
+        let scores: Vec<f64> = (0..visible)
+            .map(|j| {
+                let krow = &k[(kh * kv + j) * hd..][..hd];
+                qrow.iter().zip(krow).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum::<f64>() * f64::from(scale)
+            })
+            .collect();
+        let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = scores.iter().map(|&x| (x - mx).exp()).collect();
+        let den: f64 = w.iter().sum();
+        for d in 0..hd {
+            let exact = w.iter().enumerate().map(|(j, &wj)| wj * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / den;
+            let o = (h * t + i) * hd + d;
+            peak = peak.max(exact.abs());
+            ea = ea.max((f64::from(oa[o]) - exact).abs());
+            eb = eb.max((f64::from(ob[o]) - exact).abs());
+        }
+    }
+    (ea / peak, eb / peak)
 }
 
 /// Is the half-precision KV cache on? Always off.
