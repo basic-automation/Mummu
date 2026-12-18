@@ -217,6 +217,11 @@ pub fn logits_divergence(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64)
     let (mut kl, mut agree) = (0.0f64, 0usize);
     for i in 0..n {
         let (a, b) = (&cand[i * vocab..(i + 1) * vocab], &base[i * vocab..(i + 1) * vocab]);
+        // A non-finite candidate row where the reference is finite is
+        // infinitely wrong: `NaN.max(0.0)` below would score it 0.
+        if a.iter().any(|v| !v.is_finite()) && b.iter().all(|v| v.is_finite()) {
+            return (f64::INFINITY, 0.0);
+        }
         let (la, lb) = (log_softmax(a), log_softmax(b));
         kl += lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0);
         agree += usize::from(am(a) == am(b));
