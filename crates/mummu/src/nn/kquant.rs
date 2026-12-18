@@ -1624,6 +1624,12 @@ fn record_route(key: String, route: u8) {
 }
 
 impl Site {
+    /// The file blocks' byte count.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.w.bytes()
+    }
+
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
