@@ -1,0 +1,10 @@
+{
+ "status": "incomplete: device lost mid-run",
+ "device": "Pixel 10a (cpus 0-3 1.95 GHz, 4-6 2.6 GHz, 7 3.1 GHz), wireless adb",
+ "builds": {"mummu_compete_xkl": "ok (cargo ndk arm64-v8a, commit 3e1fdd5)", "llama_cpu": "ok (llama.cpp e1d0e16, armv8.2-a+dotprod+i8mm, OpenMP off)", "llama_vulkan": "failed: vulkan/vulkan.hpp missing (NDK and host ship only C headers); not downloaded", "mummu_gpu": "not run: compete accepts cpu|cuda only"},
+ "measured": {
+  "llama_sanity_LFM2.5_t4_f0": {"pp128_tps": 120.54, "tg32_tps": 24.58, "reps": 1, "note": "smoke test, no cool-down"},
+  "llama_ppl_LFM2.5_t4_f0": {"ppl": 18.9984, "err": 1.93807, "ctx": 512, "chunks": 4, "note": "run overlapped a Mummu tune for ~1 min; logits are deterministic so PPL holds"}
+ },
+ "mummu": {"first_tune_LFM2.5_f0": "did not finish: >80 min wall, 43 min CPU; phone at ~380 MB free RAM, swap 3.75/3.75 GB full, loadavg 13-14, compete RSS 1.6 GB; then phone went unreachable"}
+}

@@ -76,3 +76,35 @@ Strata: endpoint not running at bench time; not started (read-only rule). No Str
   Tokenizers are identical to llama.cpp's on the slice for all three. `compete.rs` now chunks the
   llama.cpp way (BOS-prefixed stream, rows `ctx/2..ctx-2`), so its `ppl` column is comparable.
   OLMoE is the one residual (+0.6 % PPL vs printed, KL 0.012, roughly 2x the dense models): open.
+## Pixel 10a (ARM) — 2026-12-17, incomplete
+
+**Status: no confirmed performance numbers; no Mummu vs llama.cpp comparison.** The run was abandoned
+because the phone (a daily-driver device) had no memory headroom (~200-380 MB free, 3.6-3.75 GB swap
+full, load average 13-28) and dropped off wireless adb when its IP changed mid-run.
+
+**Method (planned, not achieved):** `bench/phone.sh` runs each rep detached on the device, pinned
+with `taskset`, 60 s cool-down between reps, thermal-zone and screen state recorded per rep;
+`bench/phone_merge.py` gives median/min/max. Builds: Mummu `compete`/`xkl` via `cargo ndk -t
+arm64-v8a` (ok); llama.cpp CPU armv8.2-a+dotprod+i8mm, OpenMP off (ok); llama.cpp Vulkan failed
+(`vulkan/vulkan.hpp` not in NDK or host); Mummu GPU not tried (`compete` accepts `cpu|cuda` only).
+
+| metric | model | llama.cpp | Mummu | verdict |
+|---|---|---|---|---|
+| pp128 tok/s (4 thr, cores 4-7) | LFM2.5-1.2B Q4_K_M | 120.5 | — | doubtful: 1 smoke run, no cool-down, heavy swapping, raw output lost |
+| tg32 tok/s (not tg128) | LFM2.5-1.2B Q4_K_M | 24.6 | — | doubtful: same |
+| wikitext-2 PPL, ctx 512, 4 chunks | LFM2.5-1.2B Q4_K_M | 19.00 ± 1.94 | — | doubtful (raw lost); consistent with host 19.01 |
+| pp512, TTFT, load cold/warm, peak RSS | both | — | — | not measured |
+| anything | qwen2.5-1.5B Q4_K_M | — | — | not measured |
+
+**Tuning time:** Mummu's first auto-tune of LFM2.5 on 4 cores did not demonstrably finish (cache files
+written over ~41 min, last stage speculative decoding; >80 min wall, 43 min CPU) and ran under full
+swap, so it is not comparable with the earlier 23 min 10a tune. Cache deleted with the bench dir.
+
+**Thermals:** only one pre-run snapshot exists (big/mid cores 42 °C, little 43 °C, skin 35.4 °C,
+soc_therm 38.5 °C, above its 36.2 °C threshold) — the phone was not cool at start.
+
+**Fix found along the way:** loading a model by bare filename (`m.gguf`) failed with "scratch dir
+must be named" (empty parent not treated as `.`); fixed in `crates/mummu/src/import.rs`.
+
+**For a rerun:** ≥2 GB free RAM (e.g. after a reboot), USB adb or a fixed address, then ≥5
+interleaved reps per engine at 4 and 8 threads. Raw: `bench/raw-phone-2026-12-17/`.
