@@ -55,7 +55,7 @@ la() { cut -d' ' -f1 /proc/loadavg; }
 # CPU timing wrapper: exclusive lock, bench CCD, idle check before + after.
 cpu_iso() { # tag cmd...
 	local tag=$1; shift
-	flock "$lock" bash -c '"$@"' _ "$here/bench/compete_cpu_rep.sh" "$tag" "$raw" "$bench_cpus" "$here" "$@"
+	flock "$lock" bash "$here/bench/compete_cpu_rep.sh" "$tag" "$raw" "$bench_cpus" "$here" "$@"
 }
 run_mummu() { # model dev tag [ppl]
 	local extra=()
