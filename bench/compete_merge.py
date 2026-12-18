@@ -52,7 +52,14 @@ METHOD = ("CPU: exclusive cpu-bench lock, taskset -c 0-7 (CCD0, V-cache) with 8 
           "medians (min-max) over valid reps. GPU: alternated, not isolated.")
 METRICS = ["tg128_tps", "pp128_tps", "pp512_tps", "pp4096_tps", "ttft128_ms", "ttft512_ms",
            "tg128_forward_tps", "load_s", "cold_load_s", "tune_s", "peak_rss_mib", "vram_mib", "ppl"]
-prev = jload(out, {})
+prev = jload(out, None)
+if prev is None:
+    # A new date starts a new JSON: seed it from the newest earlier matrix so models
+    # and devices this run did not cover keep their rows (with their own sha/date).
+    d = os.path.dirname(out)
+    olds = sorted(f for f in os.listdir(d) if re.fullmatch(r"compete-\d{4}-\d{2}-\d{2}\.json", f)
+                  and os.path.join(d, f) != out)
+    prev = jload(os.path.join(d, olds[-1]), {}) if olds else {}
 result = {"sha": sha, "date": date, "method": METHOD, "strata": json.loads(strata) if strata != "null" else None,
           "strata_note": "Strata endpoint not running at bench time; not started (read-only rule)" if strata == "null" else "",
           "models": prev.get("models", {})}
@@ -73,7 +80,10 @@ for m in models:
                         row["ppl"] = row["ppl"]["ppl"]
                 else:
                     row = llama_row(pj)
-                    row["loadavg"] = open(f"{raw}/{b}.{eng}.{dev}.{r}.load").read().strip()
+                    try:
+                        row["loadavg"] = open(f"{raw}/{b}.{eng}.{dev}.{r}.load").read().strip()
+                    except FileNotFoundError:
+                        pass
                     try:
                         lw = float(open(f"{raw}/{b}.{eng}.{dev}.{r}.loadwall").read())
                         row["load_s"] = lw
@@ -121,7 +131,14 @@ for m in models:
         mm = re.findall(r"Final estimate: PPL = ([0-9.]+)", open(pf).read())
         if mm:
             entry.setdefault("llama-cpu", {"median": {}}).setdefault("median", {})["ppl"] = float(mm[-1])
-    result["models"].setdefault(b, {}).update(entry)
+    for k, v in entry.items():
+        old = result["models"].setdefault(b, {}).get(k)
+        if k == "llama-cpu" and set(v) == {"median"} and old:
+            old["median"]["ppl"] = v["median"]["ppl"]  # ppl-only update keeps the timed row
+        elif k == "llama-cpu" and old and "ppl" in old.get("median", {}) and "ppl" not in v.get("median", {}):
+            v["median"]["ppl"] = old["median"]["ppl"]; result["models"][b][k] = v
+        else:
+            result["models"][b][k] = v
 
 json.dump(result, open(out, "w"), indent=1)
 
@@ -152,4 +169,13 @@ for b, e in result["models"].items():
     lines.append("| sha / date | " + " | ".join(f"{e[c].get('sha', '?')} {e[c].get('date', '')}" for c in cols) + " |")
     lines.append("| loadavg (runs) | " + " | ".join(",".join(str(r.get("loadavg", "")) for r in e[c].get("runs", [])) for c in cols) + " |")
     lines.append("")
-open(md, "w").write("\n".join(lines) + "\n")
+# Hand-written notes below the marker survive regeneration.
+MARK = "<!-- end generated: notes below are kept by compete_merge.py -->"
+notes = ""
+try:
+    oldmd = open(md).read()
+    if MARK in oldmd:
+        notes = oldmd.split(MARK, 1)[1]
+except FileNotFoundError:
+    pass
+open(md, "w").write("\n".join(lines) + "\n" + MARK + notes)

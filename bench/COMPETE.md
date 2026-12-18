@@ -48,6 +48,8 @@ Strata: endpoint not running at bench time; not started (read-only rule). No Str
 | sha / date | 77af405 2026-12-17 | 77af405 2026-12-17 | 77af405 2026-12-17 | 77af405 2026-12-17 |
 | loadavg (runs) | 9.63,6.95,10.77,12.09,11.33 | 8.68,11.32,12.02,12.67,10.37 | 6.77,10.74,10.71,11.33,10.34 | 6.77,10.74,10.71,11.33,10.34 |
 
+<!-- end generated: notes below are kept by compete_merge.py -->
+
 ## Reading this run (2026-12-17/18, CCD-isolated CPU method)
 
 - **CPU numbers are valid now.** The box ran at load 7-13 the whole time, but cores 0-7 were
