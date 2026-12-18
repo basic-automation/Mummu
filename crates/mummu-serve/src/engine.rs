@@ -57,6 +57,10 @@ pub struct Loaded {
     /// them: what its clean load cleared, what its tokens vouch for, and what
     /// a failure while it runs is charged to.
     devices: Vec<DeviceKey>,
+    /// Decode states kept between requests, resumed by any later prompt
+    /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
+    /// next turn prefills only what is new. Dies with this load.
+    reuse: mummu::reuse::Store,
 }
 
 impl Loaded {
@@ -4415,7 +4419,7 @@ async fn generate_on(
         )
         .await?
     } else {
-        m.lm.generate(&prompt_ids, max_tokens, opts, device, on_token, constraint)
+        m.lm.generate(&prompt_ids, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
             .await?
     };
 
@@ -4730,6 +4734,7 @@ fn load_for_slot(
         fault_epoch: mark.global(),
         backend: plan.backend,
         devices: keys,
+        reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }
 
