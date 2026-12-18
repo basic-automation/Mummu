@@ -1279,8 +1279,6 @@ fn assign_gguf_bank(
             "bank '{name}' has {e} experts, config says {num_experts}"
         ));
     }
-    let values = f.read_tensor_f32(name).map_err(|err| err.to_string())?;
-    let stride = out * inp;
     let experts = model
         .layers
         .get_mut(layer)
@@ -1288,6 +1286,29 @@ fn assign_gguf_bank(
         .mlp
         .experts_mut()
         .ok_or("expert bank assigned to a fused layer")?;
+    // A k-quant bank keeps the file's own blocks: one native site per
+    // member (the same path qwen35's routed experts and every dense
+    // k-quant linear take), tuned by the `weights-precision` knob under the
+    // file's weights id. No f32 expansion of the bank, no Q8 re-pack.
+    let native = crate::nn::kquant::supported(device) && !crate::import::float_load();
+    if let Some(kind) = f.tensor(name).and_then(|i| crate::nn::kquant::Kind::of(i.dtype)).filter(|_| native) {
+        let raw = f.read_tensor_raw(name).map_err(|err| err.to_string())?;
+        let per = raw.len() / e;
+        let group = crate::auto::file_id(&f.path);
+        for (expert, slot) in experts.iter_mut().enumerate() {
+            let w = crate::nn::kquant::KQuantWeight::new(kind, out, inp, raw[expert * per..(expert + 1) * per].to_vec())
+                .ok_or_else(|| format!("{name}: expert {expert} is not whole {kind:?} blocks"))?;
+            let p = crate::nn::kquant::param(w, device, &group);
+            match bank_field {
+                "gate" => slot.gate = p,
+                "up" => slot.up = p,
+                _ => slot.down = p,
+            }
+        }
+        return Ok(true);
+    }
+    let values = f.read_tensor_f32(name).map_err(|err| err.to_string())?;
+    let stride = out * inp;
     // Members re-pack independently: one per core, same bytes as serial.
     let packed: Vec<Tensor<2>> = {
         use rayon::prelude::*;
@@ -1879,10 +1900,18 @@ impl LoadedOlmoe {
                         let device = g.device();
                         let precision = crate::nn::kquant::precision_of(&w.gate);
                         let [h, i] = g.dims();
-                        let bytes = (3 * h * i) as u64 * match precision {
-                            crate::pack::Precision::F32 => 4,
-                            _ => 1,
-                        };
+                        // A native site holds its file blocks; else one
+                        // byte a parameter packed, four float.
+                        let native: Option<u64> = [&w.gate, &w.up, &w.down]
+                            .iter()
+                            .map(|p| crate::nn::kquant::site(&p.id).map(|s| s.bytes() as u64))
+                            .sum();
+                        let bytes = native.unwrap_or_else(|| {
+                            (3 * h * i) as u64 * match precision {
+                                crate::pack::Precision::F32 => 4,
+                                _ => 1,
+                            }
+                        });
                         let tier = crate::tier::Tier { device: 0, precision };
                         std::sync::Arc::new(DeviceExpert::new(w.clone(), device, tier, bytes)) as std::sync::Arc<dyn ExpertExec>
                     })
