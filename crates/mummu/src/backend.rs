@@ -530,11 +530,62 @@ pub fn pinned_pool(
     cpus: Vec<usize>,
     threads: usize,
 ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    pinned_pool_with(cpus, threads, false)
+}
+
+/// [`pinned_pool`], its workers optionally demoted
+/// ([`demote_current_thread`]): auto races both priorities for a graph's
+/// pool and keeps the demoted one unless normal is measurably faster.
+///
+/// # Errors
+/// The pool cannot be built.
+pub fn pinned_pool_with(
+    cpus: Vec<usize>,
+    threads: usize,
+    demote: bool,
+) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     let n = if cpus.is_empty() { threads } else { cpus.len() };
     rayon::ThreadPoolBuilder::new()
         .num_threads(n.max(1))
-        .start_handler(move |_| pin_to(&cpus))
+        .start_handler(move |_| {
+            pin_to(&cpus);
+            if demote {
+                let _ = demote_current_thread();
+            }
+        })
         .build()
+}
+
+/// Put the calling thread in the scheduler's idle class (Linux / Android:
+/// it runs only on cycles nothing else wants), `BELOW_NORMAL` on Windows,
+/// nothing elsewhere. Lowering one's own priority needs no privilege.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[must_use]
+pub fn demote_current_thread() -> bool {
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: pid 0 is the calling thread; `param` is a valid stack local.
+    unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) == 0 }
+}
+
+/// Windows: `BELOW_NORMAL`.
+#[cfg(windows)]
+#[must_use]
+pub fn demote_current_thread() -> bool {
+    #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(handle: isize, priority: i32) -> i32;
+    }
+    // SAFETY: kernel32 calls on the current thread's pseudo handle;
+    // -1 = THREAD_PRIORITY_BELOW_NORMAL.
+    unsafe { SetThreadPriority(GetCurrentThread(), -1) != 0 }
+}
+
+/// Elsewhere: nothing to do.
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[must_use]
+pub const fn demote_current_thread() -> bool {
+    false
 }
 
 /// Sizes of the CPU performance tiers, fastest first: frequency clusters

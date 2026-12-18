@@ -799,22 +799,23 @@ fn tune_graph_threads(
     if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("threads-graph-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("threads-graph-v2-{id}-{}", crate::persist::cpu_fingerprint());
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let busy = machine_busy(all);
     let cached = crate::persist::read(&key).and_then(|v| {
         let mut it = v.split_whitespace();
         let n: usize = it.next()?.parse().ok()?;
-        Some((n, it.next() == Some("busy")))
+        let flags: Vec<&str> = it.collect();
+        Some((n, flags.contains(&"busy"), flags.contains(&"normal")))
     });
     let set = |p: Option<Arc<rayon::ThreadPool>>| {
         if let Ok(mut g) = graph.pool.write() {
             *g = p;
         }
     };
-    let n = match cached {
-        Some((n, was_busy)) if !was_busy || busy => n,
+    let (n, normal) = match cached {
+        Some((n, was_busy, normal)) if !was_busy || busy => (n, normal),
         _ => {
             let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
             let mut cands: Vec<usize> =
@@ -854,11 +855,37 @@ fn tune_graph_threads(
             if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
                 eprintln!("auto: graph threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
             }
-            crate::persist::write(&key, &if busy { format!("{} busy", best.1) } else { best.1.to_string() });
-            best.1
+            // Then the winner's priority: demoted (the compute herd's
+            // default — it yields to everything else on the machine) unless
+            // normal is measurably faster here. Interleaved, best of two.
+            let (mut td, mut tn) = (f64::MAX, f64::MAX);
+            let demoted = Arc::new(pool_of_with(&ranked, best.1, true)?);
+            let plain = Arc::new(pool_of(&ranked, best.1)?);
+            for _ in 0..2 {
+                for (p, t) in [(&demoted, &mut td), (&plain, &mut tn)] {
+                    p.broadcast(|_| ());
+                    set(Some(Arc::clone(p)));
+                    let t0 = std::time::Instant::now();
+                    sample.run(graph, device)?;
+                    *t = t.min(t0.elapsed().as_secs_f64());
+                }
+            }
+            let normal = pool_priority_normal(td, tn);
+            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+                eprintln!("auto: graph pool priority demoted {:.1} ms, normal {:.1} ms -> {}", td * 1e3, tn * 1e3, if normal { "normal" } else { "demoted" });
+            }
+            let mut v = best.1.to_string();
+            if busy {
+                v.push_str(" busy");
+            }
+            if normal {
+                v.push_str(" normal");
+            }
+            crate::persist::write(&key, &v);
+            (best.1, normal)
         }
     };
-    set(Some(Arc::new(pool_of(&ranked, n)?)));
+    set(Some(Arc::new(pool_of_with(&ranked, n, !normal)?)));
     Ok(())
 }
 
@@ -880,11 +907,15 @@ fn tune_graph_knobs(
     // load, judged like any lossy knob.
     graph.register_float_linears(&format!("graph-{id}"));
     let float_group = format!("graph-{id}");
+    // The host-path alternatives (fused GDN, packed-GEMV limit, twin vs
+    // plain i8, …) race with them, judged like any knob.
+    let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::Delta { .. }));
     let precision = || {
         crate::nn::kquant::precision_knob(id)
             .into_iter()
             .chain(crate::nn::precision::precision_knob(&float_group))
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
+            .chain(crate::flex::switches::host_knobs(device, has_gdn, false))
     };
     if let Some((pool, k)) = routed {
         let gid = format!("graph-{id}");
@@ -1384,7 +1415,17 @@ fn machine_busy(_cpus: usize) -> bool {
 }
 
 fn pool_of(ranked: &[usize], n: usize) -> Result<rayon::ThreadPool, String> {
-    crate::backend::pinned_pool(ranked.iter().take(n).copied().collect(), n)
+    pool_of_with(ranked, n, false)
+}
+
+/// The graph pool's priority race: normal priority only when it beats the
+/// demoted pool by [`KNOB_SPEED_MARGIN`] (`td`, `tn`: their best times).
+fn pool_priority_normal(td: f64, tn: f64) -> bool {
+    tn < td * (1.0 - KNOB_SPEED_MARGIN)
+}
+
+fn pool_of_with(ranked: &[usize], n: usize, demote: bool) -> Result<rayon::ThreadPool, String> {
+    crate::backend::pinned_pool_with(ranked.iter().take(n).copied().collect(), n, demote)
         .map_err(|e| format!("thread pool: {e}"))
 }
 
@@ -1481,6 +1522,31 @@ mod knob_tests {
         let mut m = Fake { s: 0, bad_from: 1, flat: false };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 0);
+    }
+
+    #[test]
+    fn pool_priority_race_picks_each_side() {
+        // Normal measurably faster (a loaded machine starves idle-class
+        // workers): normal. A tie or a demoted win: demoted.
+        assert!(pool_priority_normal(0.100, 0.080));
+        assert!(!pool_priority_normal(0.100, 0.099));
+        assert!(!pool_priority_normal(0.080, 0.100));
+    }
+
+    #[test]
+    fn graph_knobs_offer_the_host_switches_on_the_host_only() {
+        let cpu = crate::backend::cpu_device();
+        let names: Vec<String> =
+            crate::flex::switches::host_knobs(&cpu, true, false).into_iter().map(|(k, _)| k.name).collect();
+        assert!(names.contains(&"host-fused-gdn".to_string()));
+        if crate::flex::kernels::vnni_available() {
+            let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
+            let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
+            assert!(l < t, "the limit is raced before twin vs i8");
+        }
+        let names: Vec<String> =
+            crate::flex::switches::host_knobs(&cpu, false, false).into_iter().map(|(k, _)| k.name).collect();
+        assert!(!names.contains(&"host-fused-gdn".to_string()));
     }
 
     #[test]

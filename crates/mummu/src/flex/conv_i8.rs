@@ -664,7 +664,9 @@ enum Kernel {
 fn pick_kernel() -> Kernel {
     #[cfg(target_arch = "aarch64")]
     {
-        if std::arch::is_aarch64_feature_detected!("i8mm") {
+        // `smmla` vs `sdot` where the chip has both: auto's race
+        // (`flex::switches::conv_kernel_knob`).
+        if std::arch::is_aarch64_feature_detected!("i8mm") && !super::switches::conv_prefers_sdot() {
             return Kernel::Mmla;
         }
         if std::arch::is_aarch64_feature_detected!("dotprod") {

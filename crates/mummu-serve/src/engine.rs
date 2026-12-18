@@ -1763,9 +1763,16 @@ fn build_partitioned_qwen35(
     // The local slab is one tensor per projection: a single level there.
     // On a host main it plans at Q4: flex holds the slab as i8 (3.6x less
     // RAM than the F16 blob widened to f32) and the packed flex GEMV reads
-    // it directly at decode. `MUMMU_HOST_SLAB=f16` restores the old slab.
-    let slab_level = if main == BackendChoice::Cpu && host_slab_q4() {
-        mummu::pack::Precision::Q4
+    // it directly at decode; F16 only when auto's slab race says so
+    // (`host_slab_level`).
+    let slab_level = if main == BackendChoice::Cpu {
+        // Widened to f32 on flex: twice the pack's F16 bytes. A pack
+        // without F16 everywhere cannot hold an F16 slab at all.
+        let f16_resident = costs
+            .iter()
+            .try_fold(0u64, |a, c| Some(a.saturating_add(2 * *c.bytes.get(&mummu::pack::Precision::F16)?)))
+            .unwrap_or(u64::MAX);
+        host_slab_level(&pack, pack_dir, device, f16_resident, devices[main_idx].1.budget_bytes)
     } else {
         level
     };
@@ -2464,10 +2471,55 @@ fn layer_index(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
-/// Host slab at Q4? (Always.) Q4-resident is 1.125 B/elem on flex against the
-/// f32-resident 4 — and the packed GEMV reads it without a dequant.
-fn host_slab_q4() -> bool {
-    true
+/// The host slab's level, auto's pick: Q4 is 1.125 B/elem resident on flex
+/// against the widened F16 slab's 4, and the packed GEMV reads it without a
+/// dequant. F16 is the quality reference (never worse), so it is kept when
+/// its resident bytes (`f16_resident`) fit the host `budget` and its real
+/// decode-shape projection races no slower than Q4's
+/// ([`mummu::auto::KNOB_SPEED_MARGIN`]); otherwise Q4. The verdict is
+/// persisted per pack × machine like every other auto pick.
+fn host_slab_level(
+    pack: &mummu::pack::Pack,
+    pack_dir: &std::path::Path,
+    device: &burn::tensor::Device,
+    f16_resident: u64,
+    budget: u64,
+) -> mummu::pack::Precision {
+    use mummu::pack::Precision;
+    if f16_resident > budget {
+        return Precision::Q4;
+    }
+    let key = format!(
+        "host-slab-{}-{}",
+        pack_dir.display().to_string().replace(['/', '\\', ' '], "_"),
+        mummu::persist::cpu_fingerprint()
+    );
+    if let Some(v) = mummu::persist::read(&key) {
+        return if v == "f16" { Precision::F16 } else { Precision::Q4 };
+    }
+    // Interleaved, best of two each.
+    let (mut q4, mut f16) = (f64::INFINITY, f64::INFINITY);
+    for _ in 0..2 {
+        q4 = q4.min(probe_projection_ms(pack, device, Precision::Q4).unwrap_or(f64::INFINITY));
+        f16 = f16.min(probe_projection_ms(pack, device, Precision::F16).unwrap_or(f64::INFINITY));
+    }
+    let pick = slab_pick(f16_resident, budget, q4, f16);
+    mummu::persist::write(&key, if pick == Precision::F16 { "f16" } else { "q4" });
+    eprintln!("[mummu-serve] host slab race: q4 {q4:.3} ms, f16 {f16:.3} ms -> {pick:?}");
+    pick
+}
+
+/// [`host_slab_level`]'s verdict from its measurements.
+fn slab_pick(f16_resident: u64, budget: u64, q4_ms: f64, f16_ms: f64) -> mummu::pack::Precision {
+    use mummu::pack::Precision;
+    if f16_resident > budget || !f16_ms.is_finite() {
+        return Precision::Q4;
+    }
+    if q4_ms.is_finite() && q4_ms < f16_ms * (1.0 - mummu::auto::KNOB_SPEED_MARGIN) {
+        Precision::Q4
+    } else {
+        Precision::F16
+    }
 }
 
 /// Time one real decode-shape FFN projection on `device`, in milliseconds.
@@ -5815,5 +5867,25 @@ mod conclude_tests {
         let (streamed, buffered) = answer(&deltas, true, Finish::Length);
         assert_eq!(streamed, deltas.concat());
         assert_eq!(buffered, Ok(deltas.concat()));
+    }
+}
+
+#[cfg(test)]
+mod slab_tests {
+    use super::slab_pick;
+    use mummu::pack::Precision;
+
+    #[test]
+    fn slab_race_picks_each_side() {
+        // F16 fits and is as fast: the quality reference is kept.
+        assert_eq!(slab_pick(10, 100, 1.0, 1.0), Precision::F16);
+        // F16 fits and is faster: F16.
+        assert_eq!(slab_pick(10, 100, 1.0, 0.5), Precision::F16);
+        // Q4 measurably faster: Q4.
+        assert_eq!(slab_pick(10, 100, 0.5, 1.0), Precision::Q4);
+        // F16 does not fit the budget: Q4 whatever the times.
+        assert_eq!(slab_pick(200, 100, 2.0, 0.5), Precision::Q4);
+        // F16 not in the pack (no probe): Q4.
+        assert_eq!(slab_pick(10, 100, 1.0, f64::INFINITY), Precision::Q4);
     }
 }

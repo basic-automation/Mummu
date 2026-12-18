@@ -493,37 +493,9 @@ pub fn spawn() {
 /// Linux only; lowering a thread's own priority needs no privilege, so it
 /// works in an unprivileged container. Elsewhere the Windows binary keeps
 /// its own `BELOW_NORMAL` demotion.
-#[cfg(target_os = "linux")]
 #[must_use]
 pub fn demote_current_thread() -> bool {
-    let param = libc::sched_param { sched_priority: 0 };
-    // SAFETY: pid 0 is the calling thread on Linux; `param` is a valid
-    // pointer to a stack local for the duration of the call.
-    unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) == 0 }
-}
-
-/// Windows: `BELOW_NORMAL`, the measured default (fence 26.5 → 8.7 ms).
-/// There is no idle class a thread may enter by itself there that keeps
-/// a busy desktop responsive and the herd alive both; this is the old
-/// behaviour, unchanged.
-#[cfg(windows)]
-#[must_use]
-pub fn demote_current_thread() -> bool {
-    #[link(name = "kernel32.dll", kind = "raw-dylib", modifiers = "+verbatim")]
-    unsafe extern "system" {
-        fn GetCurrentThread() -> isize;
-        fn SetThreadPriority(handle: isize, priority: i32) -> i32;
-    }
-    // SAFETY: plain kernel32 calls on the current thread's pseudo handle;
-    // -1 = THREAD_PRIORITY_BELOW_NORMAL.
-    unsafe { SetThreadPriority(GetCurrentThread(), -1) != 0 }
-}
-
-/// Neither Linux nor Windows: nothing to do.
-#[cfg(not(any(target_os = "linux", windows)))]
-#[must_use]
-pub const fn demote_current_thread() -> bool {
-    false
+    mummu::backend::demote_current_thread()
 }
 
 /// Build the global rayon pool with every worker demoted
