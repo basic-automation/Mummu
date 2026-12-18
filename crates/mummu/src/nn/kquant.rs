@@ -1846,7 +1846,16 @@ const MAX_ALT_OVER_NATIVE: u64 = 4;
 fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
     let need: u64 = sites.iter().map(|s| s.extra_bytes(mode)).sum();
     let native: u64 = sites.iter().map(|s| s.w.bytes() as u64).sum();
-    need <= MAX_ALT_OVER_NATIVE * native && crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
+    // Each site's extra bytes land on its own device: host RAM against
+    // `MemAvailable`, an accelerator's against its free memory. Judging
+    // GPU sites by host RAM let OLMoE's f32 setting (~4x its Q4_K experts)
+    // be tried in 16 GB of VRAM, which aborted out of device memory.
+    let on_host = |s: &&Arc<Site>| crate::backend::is_flex(&s.device);
+    let host: u64 = sites.iter().filter(on_host).map(|s| s.extra_bytes(mode)).sum();
+    let dev: u64 = need - host;
+    need <= MAX_ALT_OVER_NATIVE * native
+        && crate::auto::mem_available_bytes().is_none_or(|a| host <= a / 2)
+        && (dev == 0 || crate::vram::memory().is_none_or(|m| dev <= m.free / 2))
 }
 
 /// The precision `group`'s native sites run at now (`None`: no sites) —
