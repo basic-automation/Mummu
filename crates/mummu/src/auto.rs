@@ -1371,13 +1371,11 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
     Ok((on, Some(base)))
 }
 
-/// Is the machine loaded enough to skew timings (1-minute load average
-/// above half the CPUs)? False where unknown.
-fn machine_busy(cpus: usize) -> bool {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .is_some_and(|l| l > cpus as f64 * 0.5)
+/// Is the machine loaded enough to skew timings? True when other work keeps
+/// over half of the CPUs this process may run on busy (measured on those
+/// cores, see [`crate::spec::others_busy`]). False where unknown.
+fn machine_busy(_cpus: usize) -> bool {
+    crate::spec::others_busy().is_some_and(|f| f > 0.5)
 }
 
 fn pool_of(ranked: &[usize], n: usize) -> Result<rayon::ThreadPool, String> {

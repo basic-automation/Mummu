@@ -912,16 +912,93 @@ mod tests {
     }
 }
 
-/// Is the machine too busy for a timing to mean anything (1-minute load
-/// above its core count)? Timed choices made then are used but not
-/// cached, so a later quiet run decides again.
+/// Is the machine too busy for a timing to mean anything? True when other
+/// work keeps the CPUs this process may run on more than 90% busy.
+/// Timed choices made then are used but not cached, so a later quiet run
+/// decides again.
 #[must_use]
 pub fn machine_busy() -> bool {
-    let load: f64 = std::fs::read_to_string("/proc/loadavg")
+    others_busy().is_some_and(|f| f > 0.9)
+}
+
+/// The CPUs this process may run on (its `sched_getaffinity` mask).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn allowed_cpus() -> Vec<usize> {
+    // SAFETY: a zeroed cpu_set_t is valid; the syscall writes at most its size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return Vec::new();
+        }
+        (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect()
+    }
+}
+
+/// (busy, total) jiffies per CPU from `/proc/stat`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cpu_jiffies() -> std::collections::HashMap<usize, (u64, u64)> {
+    let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+    s.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let cpu: usize = it.next()?.strip_prefix("cpu")?.parse().ok()?;
+            let v: Vec<u64> = it.filter_map(|x| x.parse().ok()).collect();
+            let total: u64 = v.iter().take(8).sum();
+            // idle + iowait are not busy.
+            let idle = v.get(3).copied().unwrap_or(0) + v.get(4).copied().unwrap_or(0);
+            Some((cpu, (total - idle, total)))
+        })
+        .collect()
+}
+
+/// This process's own CPU time in jiffies (utime + stime).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn self_jiffies() -> u64 {
+    std::fs::read_to_string("/proc/self/stat")
         .ok()
-        .and_then(|v| v.split_whitespace().next()?.parse().ok())
-        .unwrap_or(0.0);
-    load > std::thread::available_parallelism().map_or(1, std::num::NonZero::get) as f64
+        .and_then(|s| {
+            let rest = s.rsplit_once(')')?.1;
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            // Fields 14 and 15 of stat(5); `rest` starts at field 3.
+            Some(f.get(11)?.parse::<u64>().ok()? + f.get(12)?.parse::<u64>().ok()?)
+        })
+        .unwrap_or(0)
+}
+
+/// Fraction (0..=1) of the CPUs this process may run on that other work
+/// kept busy over a short sample — measured on exactly those cores (its
+/// affinity mask, per-CPU `/proc/stat`), not the whole machine's load
+/// average, and with this process's own CPU time taken out, so a run
+/// pinned to an isolated set of cores is not called busy by work on the
+/// others, nor by its own threads. `None` where it cannot be read.
+#[must_use]
+pub fn others_busy() -> Option<f64> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let cpus = allowed_cpus();
+        if cpus.is_empty() {
+            return None;
+        }
+        let (a, sa) = (cpu_jiffies(), self_jiffies());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let (b, sb) = (cpu_jiffies(), self_jiffies());
+        let (mut busy, mut total) = (0u64, 0u64);
+        for c in &cpus {
+            if let (Some(x), Some(y)) = (a.get(c), b.get(c)) {
+                busy += y.0.saturating_sub(x.0);
+                total += y.1.saturating_sub(x.1);
+            }
+        }
+        if total == 0 {
+            return None;
+        }
+        let busy = busy.saturating_sub(sb.saturating_sub(sa));
+        Some((busy as f64 / total as f64).clamp(0.0, 1.0))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        None
+    }
 }
 
 /// Draft-vocabulary sizes a drafter's own head is also offered at
@@ -1233,4 +1310,13 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
         crate::persist::write(&key, &cur.to_string());
     }
     Ok(cur)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod busy_tests {
+    #[test]
+    fn others_busy_reads_own_cores() {
+        let f = super::others_busy().expect("readable on linux");
+        assert!((0.0..=1.0).contains(&f), "{f}");
+    }
 }
