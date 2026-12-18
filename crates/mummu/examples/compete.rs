@@ -108,16 +108,17 @@ fn main() {
     }
     tg(&g, 8, &dev);
 
-    // TTFT: a 128-token prompt through the real decode driver to its first token.
+    // TTFT: a prompt through the real decode driver (`capture::generate_auto`,
+    // what mummu-serve runs) to its first token.
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let ttft = |n: usize| {
         let p = synth(n);
         let t = now();
         let mut first = None;
-        rt.block_on(mummu::decode::speculative_loop_with(&g, &p, 1, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+        rt.block_on(mummu::capture::generate_auto(&g, &p, 1, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
             first.get_or_insert_with(|| t.elapsed().as_secs_f64());
             std::ops::ControlFlow::Break(())
-        }, mummu::spec::Mode::Off, None))
+        }, None))
         .ok();
         first.unwrap_or_else(|| t.elapsed().as_secs_f64())
     };
@@ -132,11 +133,11 @@ fn main() {
         let p = tok.encode("Once upon a time", false).unwrap().get_ids().to_vec();
         let mut t0 = None;
         let mut n = 0usize;
-        rt.block_on(mummu::decode::speculative_loop_with(&g, &p, 129, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+        rt.block_on(mummu::capture::generate_auto(&g, &p, 129, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
             t0.get_or_insert_with(now);
             n += 1;
             std::ops::ControlFlow::Continue(())
-        }, mummu::spec::Mode::Off, None))
+        }, None))
         .ok();
         (n.saturating_sub(1)) as f64 / t0.map_or(f64::NAN, |t| t.elapsed().as_secs_f64())
     };

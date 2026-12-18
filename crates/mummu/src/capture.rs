@@ -167,17 +167,15 @@ pub enum StepMode {
     Captured,
 }
 
-/// The mode the process runs: `MUMMU_GRAPH=off` (or `0`/`false`) for the
-/// ordinary path, `static` for the uncaptured static step, anything else —
-/// unset included — captured. Read once.
+/// The mode real use runs: captured. Whether a model takes the static step
+/// at all is auto's verdict per weights x machine
+/// ([`crate::onboard::static_step::tune`], read through
+/// [`StaticDecode::static_supported`] / [`StaticDecode::static_capturable`]),
+/// not a process knob; [`StepMode::Dynamic`] / [`StepMode::Static`] remain
+/// the A/B arms the races and tests pass explicitly.
 #[must_use]
 pub fn step_mode() -> StepMode {
-    static MODE: std::sync::OnceLock<StepMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("MUMMU_GRAPH").ok().as_deref() {
-        Some("0" | "off" | "false" | "dynamic") => StepMode::Dynamic,
-        Some("static") => StepMode::Static,
-        _ => StepMode::Captured,
-    })
+    StepMode::Captured
 }
 
 /// Run `fut` to completion without leaving this thread (see the module
@@ -484,6 +482,35 @@ pub async fn generate<M: StaticDecode + Sync>(
     .await;
     drop_graphs(&mut graphs, device);
     out
+}
+
+/// The real-use one-sequence decode: the captured static step where it
+/// applies (a model wholly on the accelerator whose static step auto kept,
+/// see [`crate::onboard::static_step::tune`]), the ordinary path everywhere
+/// else (the host keeps its fused kernels). What `mummu-serve` and the
+/// benches run.
+///
+/// # Errors
+///
+/// Whatever the decode driver reports.
+pub async fn generate_auto<M: StaticDecode + Sync>(
+    model: &M,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    device: &Device,
+    on_token: impl OnToken,
+    constraint: Option<&mut dyn Constraint>,
+) -> Result<Generated, String> {
+    let req = DecodeRequest { prompt_ids, max_tokens, opts, device, mode: step_mode() };
+    if crate::backend::is_flex(device) || !applies(model, &req) {
+        return crate::models::generate_constrained(model, prompt_ids, max_tokens, opts, device, on_token, constraint)
+            .await;
+    }
+    // A graph replays on the stream of the thread that recorded it, so the
+    // whole generation stays on this thread. Boxed: the captured driver's
+    // state would otherwise sit inline in every caller's future.
+    on_this_thread(Box::pin(generate(model, req, on_token, constraint))).await
 }
 
 /// Greedy-decode several prompts together: one slot each, every decode step

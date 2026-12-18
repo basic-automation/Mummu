@@ -386,7 +386,7 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   Vulkan, a real one on CUDA), over a static state laid out so nothing a step touches moves: KV
   preallocated per slot and written in place, qwen35's `DeltaNet` state advanced in place, token
   and position read from device buffers rewritten between replays. It is the serve default for
-  Qwen3 and qwen35 models wholly on the card (`MUMMU_GRAPH=off` restores the ordinary step): the
+  Qwen3 and qwen35 models wholly on the card (auto races it against the ordinary step per weights x machine and keeps the faster): the
   Qwen3.5-2B decodes at **13 ms/token through serve, against 24-30 uncaptured** (it was 86 before
   its tied head's table moved to the card with it — `placement`), identical tokens in f32.
   `capture::generate_batch_greedy` steps N sequences in one dispatch, each exactly its solo

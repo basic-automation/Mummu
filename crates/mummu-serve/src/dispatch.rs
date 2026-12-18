@@ -65,20 +65,7 @@ async fn decode_captured<M: mummu::capture::StaticDecode + Sync>(
     on_token: impl OnToken,
     constraint: Option<&mut dyn mummu::constrain::Constraint>,
 ) -> Result<Generated, String> {
-    let req = mummu::capture::DecodeRequest {
-        prompt_ids,
-        max_tokens,
-        opts,
-        device,
-        mode: mummu::capture::step_mode(),
-    };
-    if mummu::backend::is_flex(device) || !mummu::capture::applies(m, &req) {
-        return mummu::models::generate_constrained(m, prompt_ids, max_tokens, opts, device, on_token, constraint).await;
-    }
-    // A graph replays on the stream of the thread that recorded it, so the
-    // whole generation stays on this thread. Boxed: the captured driver's
-    // state would otherwise sit inline in every request's future.
-    mummu::capture::on_this_thread(Box::pin(mummu::capture::generate(m, req, on_token, constraint))).await
+    mummu::capture::generate_auto(m, prompt_ids, max_tokens, opts, device, on_token, constraint).await
 }
 
 /// Decide the captured step for a graph-decoded LM (cached per weights ×

@@ -280,7 +280,7 @@ impl Graph {
     /// node.
     #[must_use]
     pub fn static_capturable(&self, device: &Device) -> bool {
-        self.static_form_ok(device)
+        self.static_ok(device)
             && self.nodes.iter().all(|n| node_device(n, device) == device)
             && self.nodes.iter().all(|n| !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }))
             && self.state.iter().all(|k| match k {
@@ -549,7 +549,7 @@ pub struct StaticVerdict {
 /// # Errors
 /// A decode fails.
 pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, String> {
-    let key = format!("onboard-static-v2-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("onboard-static-v3-{id}-{}", crate::persist::cpu_fingerprint());
     if let Some(v) = crate::persist::read(&key) {
         let on = v.trim() == "1";
         g.static_on.store(on, Ordering::Relaxed);
@@ -597,15 +597,63 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
             let (ids, t) = once(mode, 4 * steps)?;
             long = (ids, long.1.min(t));
         }
-        let extra = long.0.len().saturating_sub(steps).max(1) as f64;
-        Ok((long.0, ((long.1 - short) / extra).max(1e-9)))
+        let extra = long.0.len().saturating_sub(steps);
+        // A stop before the short run's length, or noise larger than the
+        // extra tokens' cost, leaves no marginal rate: use the whole run's.
+        let per = if extra > 0 && long.1 > short { (long.1 - short) / extra as f64 } else { long.1 / long.0.len().max(1) as f64 };
+        Ok((long.0, per))
     };
     // A failed arm leaves the step off: the verdict was never measured.
+    eprintln!("[mummu] static decode step: racing ordinary vs captured");
     let arms = run(crate::capture::StepMode::Dynamic).and_then(|d| Ok((d, run(crate::capture::StepMode::Captured)?)));
     let ((dyn_ids, dyn_t), (st_ids, st_t)) = arms.inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
-    let on = st_ids == dyn_ids && st_t < dyn_t * (1.0 - crate::auto::KNOB_SPEED_MARGIN);
+    // Quality: the static step's teacher-forced logits over the ordinary
+    // arm's own text, judged against the ordinary step's by auto's text
+    // judge (KL + top-1 agreement) — as good or better, not bit-identical:
+    // the static kernels sum in another order and may tip a near-tie.
+    let distance = static_distance(g, prompt, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
+    let on = distance <= 1.0 && st_t < dyn_t * (1.0 - crate::auto::KNOB_SPEED_MARGIN);
     g.static_on.store(on, Ordering::Relaxed);
     crate::persist::write(&key, if on { "1" } else { "0" });
     let rate = |t: f64| 1.0 / t;
+    eprintln!(
+        "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s, judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
+        if on { "on" } else { "off" },
+        rate(dyn_t),
+        rate(st_t),
+        st_ids == dyn_ids
+    );
     Ok(StaticVerdict { on, tok_s: Some((rate(dyn_t), rate(st_t))), cached: false })
+}
+
+/// Normalised distance ([`crate::auto::Output::distance`], <= 1 passes) of
+/// the static step's teacher-forced next-token logits from the ordinary
+/// step's, over `prompt` followed by `text` (the ordinary arm's greedy
+/// tokens). Both prefill the prompt on the ordinary path; then each feeds
+/// the same tokens one step at a time.
+fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device) -> Result<f64, String> {
+    use crate::capture::StaticDecode as _;
+    use crate::models::CausalLm as _;
+    let rows = |t: Tensor<2>| -> Result<Vec<f32>, String> {
+        t.into_data().convert::<f32>().into_vec::<f32>().map_err(|e| format!("{e:?}"))
+    };
+    let int = crate::backend::int_dtype(device);
+    let total = prompt.len() + text.len();
+    let max_ctx = total.div_ceil(crate::nn::static_kv::BUCKET).max(1) * crate::nn::static_kv::BUCKET;
+    let mut cache = g.new_cache();
+    let first = rows(g.forward(prompt, 0, &mut cache, device))?;
+    let mut st = g.static_state(1, max_ctx, device);
+    g.seed_static(&mut st, 0, &cache);
+    let (mut dynamic, mut stat) = (first.clone(), first);
+    let vocab = dynamic.len();
+    for (i, &id) in text.iter().enumerate().take(text.len().saturating_sub(1)) {
+        let past = prompt.len() + i;
+        dynamic.extend(rows(g.forward(&[id], past, &mut cache, device))?);
+        let tokens = Tensor::<2, Int>::from_data(burn::tensor::TensorData::new(vec![crate::capture::index(id)], [1, 1]), (device, int));
+        let positions = Tensor::<1, Int>::from_data(burn::tensor::TensorData::new(vec![crate::capture::index(past)], [1]), (device, int));
+        let len = crate::nn::static_kv::bucket(past, max_ctx);
+        stat.extend(rows(g.forward_static(&tokens, &positions, &mut st, len))?);
+    }
+    let out = |rows: Vec<f32>| crate::auto::Output::Logits { rows, vocab };
+    Ok(out(stat).distance(&out(dynamic)))
 }

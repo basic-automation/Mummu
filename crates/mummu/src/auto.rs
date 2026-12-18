@@ -776,6 +776,11 @@ pub fn tune_graph(
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
     // And whether verification runs the output layer lazily.
     crate::spec::tune_lazy_head(&*graph, &prompt, device)?;
+    // And on an accelerator, whether decode replays the captured static
+    // step (`capture::generate_auto`) or runs the ordinary one.
+    if !crate::backend::is_flex(device) {
+        crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
+    }
     Ok(picks)
 }
 
