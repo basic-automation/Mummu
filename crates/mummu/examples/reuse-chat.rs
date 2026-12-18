@@ -13,6 +13,26 @@
 use std::time::Instant;
 
 use mummu::decode::{Generated, SamplerOptions};
+use mummu::models::CausalLm;
+
+fn row(t: burn::tensor::Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits")
+}
+
+/// KL(p || q) over softmaxed logits, and whether the argmaxes agree.
+fn judge(p: &[f32], q: &[f32]) -> (f64, bool) {
+    let lse = |v: &[f32]| {
+        let m = v.iter().copied().fold(f32::MIN, f32::max) as f64;
+        m + v.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+    };
+    let (lp, lq) = (lse(p), lse(q));
+    let kl = p.iter().zip(q).map(|(&a, &b)| {
+        let la = a as f64 - lp;
+        la.exp() * (la - (b as f64 - lq))
+    }).sum();
+    let am = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|x| x.0);
+    (kl, am(p) == am(q))
+}
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -103,6 +123,34 @@ fn main() {
                 r.0 * 1e3,
                 load()
             );
+            if rep == 0 {
+                // The prompt's last-position logits three ways: two whole
+                // prefills (the run-to-run floor) and one resumed from the
+                // store, as the reuse arm just did.
+                let prefill_c = |from: usize, mut c: <mummu::onboard::Graph as CausalLm>::Cache, chunk: usize| {
+                    let mut done = from;
+                    loop {
+                        let end = (done + chunk).min(convo.len());
+                        if end == convo.len() {
+                            return row(g.forward(&convo[done..end], done, &mut c, &dev));
+                        }
+                        g.forward_advance(&convo[done..end], done, &mut c, &dev);
+                        done = end;
+                    }
+                };
+                let prefill = |from: usize, c| prefill_c(from, c, mummu::decode::prefill_chunk_len());
+                let a = prefill(0, g.new_cache());
+                // The engine's own chunk freedom: the same prompt prefilled
+                // in 64-token chunks (a request with less room runs narrower).
+                let n64 = prefill_c(0, g.new_cache(), 64);
+                let b = prefill(0, g.new_cache());
+                let (at, rc) = store.resume::<<mummu::onboard::Graph as CausalLm>::Cache>(&convo).map_or((0, g.new_cache()), |r| (r.at, r.cache));
+                let r = prefill(at, rc);
+                let (kf, af) = judge(&a, &b);
+                let (kr, ar) = judge(&a, &r);
+                let (kc, ac) = judge(&a, &n64);
+                println!("  judge turn {}: full-vs-full KL {kf:.2e} argmax {af} | full-vs-chunk64 KL {kc:.2e} argmax {ac} | full-vs-reuse(at {at}) KL {kr:.2e} argmax {ar}", turn + 1);
+            }
             full_t[turn].push(f.0);
             reuse_t[turn].push(r.0);
             convo.extend_from_slice(&f.1);

@@ -4,8 +4,10 @@
 //! A chat's turn `n + 1` re-sends turn `n`'s prompt and reply as its own
 //! prefix; prefilling that again is most of its time to first token. A
 //! [`Store`] (one per loaded model, owned by the caller) keeps, per finished
-//! request, the tokens its cache holds and the cache itself at one or more
-//! positions ("points"). A new prompt resumes from the entry sharing the
+//! prefill, the prompt's tokens and the state its prefill reached at one or
+//! more positions ("points"). Decode-computed states are not kept: their
+//! kernels round differently from a prefill's, and the drift shows at the
+//! next turn (see `decode::speculative_loop_reusing`). A new prompt resumes from the entry sharing the
 //! longest common prefix with it:
 //!
 //! * a truncatable state (pure attention KV) resumes from any point at or

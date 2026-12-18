@@ -840,9 +840,8 @@ pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
 
 /// [`speculative_loop_with`] resuming from, and keeping its state in, a
 /// prompt-reuse store ([`crate::reuse`]): the prefill starts where the
-/// longest shared prefix the store holds ends, and the state reached (the
-/// prompt's, and the whole sequence's at the end) is kept for the next
-/// request.
+/// longest shared prefix the store holds ends, and the prompt's prefill
+/// states are kept for the next request.
 ///
 /// # Errors
 /// As [`speculative_loop`].
@@ -1194,14 +1193,12 @@ where
     for a in &arms {
         a.window.save();
     }
-    // The whole sequence's state: the next turn of a chat re-sends this
-    // reply as part of its prompt. `cache` holds `history[..past]`.
-    if let Some(store) = reuse
-        && past > prompt_ids.len()
-        && past <= history.len()
-    {
-        store.keep(&history[..past], vec![(past, cache)]);
-    }
+    // Only prefill-computed states are kept, never the decode's: a decode
+    // step's kernels (one-row GEMV, its own activation rounding) leave
+    // states that drift from what a prefill over the same tokens computes
+    // (measured on the host: KL up to ~1e-2 at the next turn's first token,
+    // against ~3e-5 resuming from the prompt's own prefill), so the next
+    // turn re-prefills the reply instead (examples/reuse-chat judges it).
     // The frequency list a trimmed draft head ranks by.
     if mtp.as_ref().is_some_and(|m| m.variants() > 1) {
         crate::spec::record_vocab(&model.spec_tag(), vocab, &history);
