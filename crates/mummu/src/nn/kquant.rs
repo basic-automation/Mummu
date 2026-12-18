@@ -112,21 +112,6 @@ impl std::fmt::Debug for Blocks {
     }
 }
 
-impl Blocks {
-    /// Bytes `r` of these blocks, sharing the map when mapped (an expert
-    /// of a fused GGUF bank is a window of the bank).
-    #[must_use]
-    pub fn window(&self, r: std::ops::Range<usize>) -> Self {
-        match self {
-            Self::Owned(v) => Self::Owned(v[r].to_vec()),
-            Self::Mapped(m, w) => {
-                assert!(r.end <= w.len(), "window past the blocks");
-                Self::Mapped(m.clone(), w.start + r.start..w.start + r.end)
-            }
-        }
-    }
-}
-
 impl From<Vec<u8>> for Blocks {
     fn from(v: Vec<u8>) -> Self {
         Self::Owned(v)

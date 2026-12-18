@@ -1252,7 +1252,6 @@ fn assign_gguf_bank(
     num_experts: usize,
     policy: crate::quant::QuantPolicy,
     device: &Device,
-    native: Option<&str>,
 ) -> Result<bool, String> {
     use burn::module::Param;
     let Some(bank_field) = name
@@ -1280,32 +1279,6 @@ fn assign_gguf_bank(
             "bank '{name}' has {e} experts, config says {num_experts}"
         ));
     }
-    // A k-quant bank runs natively: each expert is a window of the file's
-    // own blocks (no f32 expansion, no second rounding).
-    if let Some(group) = native
-        && let Some(kind) = f.tensor(name).and_then(|t| crate::nn::kquant::Kind::of(t.dtype))
-        && inp.is_multiple_of(kind.block())
-    {
-        let bank = f.tensor_mapped(name).map_err(|err| err.to_string())?;
-        let eb = out * inp / kind.block() * kind.block_bytes();
-        let experts = model
-            .layers
-            .get_mut(layer)
-            .ok_or_else(|| format!("layer {layer} out of range"))?
-            .mlp
-            .experts_mut()
-            .ok_or("expert bank assigned to a fused layer")?;
-        for (expert, slot) in experts.iter_mut().enumerate().take(e) {
-            let w = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bank.window(expert * eb..(expert + 1) * eb)).ok_or_else(|| format!("bank '{name}': expert {expert} is not whole blocks"))?;
-            let p = crate::nn::kquant::param(w, device, group);
-            match bank_field {
-                "gate" => slot.gate = p,
-                "up" => slot.up = p,
-                _ => slot.down = p,
-            }
-        }
-        return Ok(true);
-    }
     let values = f.read_tensor_f32(name).map_err(|err| err.to_string())?;
     let stride = out * inp;
     let experts = model
@@ -1315,9 +1288,15 @@ fn assign_gguf_bank(
         .mlp
         .experts_mut()
         .ok_or("expert bank assigned to a fused layer")?;
-    for expert in 0..e {
-        let member = &values[expert * stride..(expert + 1) * stride];
-        let w = crate::import::packed_or_float(member, out, inp, policy, device); // [in, out]
+    // Members re-pack independently: one per core, same bytes as serial.
+    let packed: Vec<Tensor<2>> = {
+        use rayon::prelude::*;
+        (0..e)
+            .into_par_iter()
+            .map(|expert| crate::import::packed_or_float(&values[expert * stride..(expert + 1) * stride], out, inp, policy, device)) // [in, out]
+            .collect()
+    };
+    for (expert, w) in packed.into_iter().enumerate() {
         let slot = &mut experts[expert];
         match bank_field {
             "gate" => slot.gate = Param::from_tensor(w),
@@ -1539,18 +1518,7 @@ pub fn load_from_gguf_quantized(
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = OlmoeConfig::from_gguf(&f).map_err(parse)?;
     let untied = f.tensor("output.weight").is_some();
-    let model = build(&config, untied, Experts::PerExpert, device);
-    // The file's own k-quant blocks run natively (attention, head, expert
-    // banks); the `weights-precision` knob may still pick f32 or Q8 per
-    // machine. Those tensors are never read as f32 below.
-    let group = crate::auto::file_id(path);
-    let native_on = !crate::import::float_load() && crate::nn::kquant::supported(device);
-    let (mut model, native) = if native_on {
-        crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &group, device)
-    } else {
-        (model, std::collections::HashMap::new())
-    };
-    let native: std::collections::HashSet<String> = native.into_values().collect();
+    let mut model = build(&config, untied, Experts::PerExpert, device);
 
     // The counted bar for the OLMoE streaming import. One line per tensor,
     // three relaxed stores each — see `crate::progress`. Bytes are the GGUF's
@@ -1579,13 +1547,8 @@ pub fn load_from_gguf_quantized(
                 ))
             })?;
         let name = &info.name;
-        if native.contains(name) {
-            assigned += 1;
-            continue;
-        }
 
-        // The fused banks: split into per-expert members, quantize each
-        // (or hold each natively).
+        // The fused banks: split into per-expert members, quantize each.
         if assign_gguf_bank(
             &f,
             name,
@@ -1594,7 +1557,6 @@ pub fn load_from_gguf_quantized(
             config.num_experts,
             policy,
             device,
-            native_on.then_some(group.as_str()),
         )
         .map_err(parse)?
         {

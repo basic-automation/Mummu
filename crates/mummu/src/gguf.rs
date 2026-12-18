@@ -1456,6 +1456,22 @@ impl Reader {
 /// exactly one block wide (`chunks_exact` guarantees it) and the output
 /// holds exactly `blocks × block_size` values.
 pub fn dequantize(dtype: GgmlType, bytes: &[u8]) -> Result<Vec<f32>, String> {
+    // Blocks are independent: a large payload dequantizes in whole-block
+    // chunks across the cores, concatenated in order (the same values as
+    // one serial pass).
+    const CHUNK_BLOCKS: usize = 4096;
+    let bpb = usize::try_from(dtype.bytes_per_block()).unwrap_or(0);
+    if bpb > 0 && bytes.len().is_multiple_of(bpb) && bytes.len() / bpb > 2 * CHUNK_BLOCKS {
+        use rayon::prelude::*;
+        let parts: Vec<Vec<f32>> = bytes.par_chunks(bpb * CHUNK_BLOCKS).map(|c| dequantize_serial(dtype, c)).collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        parts.iter().for_each(|p| out.extend_from_slice(p));
+        return Ok(out);
+    }
+    dequantize_serial(dtype, bytes)
+}
+
+fn dequantize_serial(dtype: GgmlType, bytes: &[u8]) -> Result<Vec<f32>, String> {
     let bpb = usize::try_from(dtype.bytes_per_block()).map_err(|_| {
         format!(
             "{dtype:?} block is {} bytes, wider than usize",
