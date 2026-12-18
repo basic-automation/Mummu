@@ -280,7 +280,7 @@ impl Graph {
     /// node.
     #[must_use]
     pub fn static_capturable(&self, device: &Device) -> bool {
-        self.static_ok(device)
+        self.static_form_ok(device)
             && self.nodes.iter().all(|n| node_device(n, device) == device)
             && self.nodes.iter().all(|n| !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }))
             && self.state.iter().all(|k| match k {
@@ -509,8 +509,10 @@ impl StaticDecode for Graph {
     fn static_supported(&self, device: &Device) -> bool {
         self.static_ok(device)
     }
+    /// The form allows capture AND auto kept the static step
+    /// ([`Graph::static_on`]): the one-sequence driver honours the race.
     fn static_capturable(&self, device: &Device) -> bool {
-        Graph::static_capturable(self, device)
+        self.static_on.load(Ordering::Relaxed) && Graph::static_capturable(self, device)
     }
     fn static_bounded_head(&self) -> bool {
         Graph::static_bounded_head(self)
