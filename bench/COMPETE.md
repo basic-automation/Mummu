@@ -100,3 +100,47 @@ must be named" (empty parent not treated as `.`); fixed in `crates/mummu/src/imp
 
 **For a rerun:** ≥2 GB free RAM (e.g. after a reboot), USB adb or a fixed address, then ≥5
 interleaved reps per engine at 4 and 8 threads. Raw: `bench/raw-phone-2026-12-17/`.
+
+## WS-A3 CUDA real-use path (2026-12-18, branch claude/ws-a3)
+
+Method: GPU only, `examples/compete <gguf> cuda` alternated with `llama-bench -ngl 99 -p 128,512,4096 -n 128 -r 3`
+(CUDA build), 3 rounds per model, medians. Load average was 42-47 for every run (other streams building), so both
+engines are depressed and noisy (llama.cpp pp ± up to 40 %); these are not quiet-machine numbers.
+`tg128_tps` and TTFT now run `capture::generate_auto`, the driver mummu-serve uses; `tg128_forward_tps` is the bare
+uncaptured forward loop (CPU-launch bound, collapses under load).
+
+| metric | qwen2.5 mummu | qwen2.5 llama | LFM2.5 mummu | LFM2.5 llama |
+|---|---|---|---|---|
+| tg128 (driver) | 87 (82-104) | 415 (411-428) | 34 (20-43) | 647 (646-650) |
+| tg128 bare forward | 39 (38-44) | - | 70 (35-81) | - |
+| pp128 | 2491 (924-3861) | 12978 (10920-13834) | 4793 (1073-5196) | 4160 (2053-4185) |
+| pp512 | 6955 (6939-7123) | 9623 (9270-9786) | 7432 (5249-10395) | 9749 (6048-9847) |
+| pp4096 | 5973 (5900-6001) | 13045 (11335-14574) | 9330 (8976-9353) | 10872 (8717-11357) |
+| ttft128 ms | 254 (138-271) | - | 82 (70-148) | - |
+| ttft512 ms | 78 (76-78) | - | 50 (49-53) | - |
+
+Before (same box, load 27-45, single runs, main a74e1aa): qwen2.5 pp128/512/4096 822-874 / 857-896 / 615-881,
+TTFT512 ~650 ms, tg128 driver 41-68.
+
+Why it was slow (both are fixed on the branch):
+- **Prefill flat ~800-1100 tok/s:** each k-quant site races "integer" (one GEMV pass per row, so m passes over the
+  weight) against "dequantize + matmul" once per batch bucket, timed by one `into_data()` sample. That sample did not
+  bound the GPU work (0.012 ms for a 512-row [1536x8960] GEMV), so every site picked at random and most prefill ran as
+  m repeated GEMVs. Not a #131-#138 regression in code; the race was unsound since native k-quant sites landed, and the
+  earlier 4509 pp128 was a lucky draw. Now: warm + best of three `Device::sync`-bounded runs.
+- **Driver tg 68 vs captured ~265:** compete timed `speculative_loop_with(Mode::Off)`, which no real caller runs, and
+  never raced the static step (only mummu-serve did). Real use (`generate_constrained`) is speculation `Mode::Auto`,
+  which on CUDA measured 22-28 tok/s on qwen2.5 against 60-85 for the bare loop. The static-step race also demanded
+  bit-identical greedy tokens and so rejected a captured step measured 3-5x faster on qwen2.5 for a single near-tie
+  flip (teacher-forced judge distance 0.000). It now uses auto's text judge (KL + top-1), runs inside
+  `auto::tune_graph`, and the one-sequence driver honours its verdict.
+
+Still open (see the branch report): the captured graph is re-recorded every generation (60-650 ms, paid inside each
+request: why qwen driver tg is 87 against a race-measured 218-260); speculation Auto loses on CUDA when the static step
+is off (LFM2.5 above: verdict off under load, driver 34 vs bare 70); one site race at m~128 still mispicks under load
+(the 924 / 1073 outliers); prefill stays f32 dequantize+matmul (llama.cpp uses int8 MMQ / tensor cores).
+
+**OLMoE (CUDA):** llama.cpp pp128/512/4096 1901 / 7816 / 5320, tg128 500 (load ~45). Mummu: the static race measured
+ordinary 6.8 vs captured 11.1 tok/s, then pp4096 prefill ran out of device memory (a 2.0 GB allocation in the MoE
+prefill, VRAM peak 15.9 GB) and the run aborted, so there is no Mummu row. Not caused by this branch (OLMoE's experts do
+not go through the k-quant site race); not fixed.
