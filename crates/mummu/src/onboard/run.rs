@@ -71,6 +71,24 @@ impl SpecCache for GraphCache {
         }
     }
 
+    fn bytes(&self) -> u64 {
+        use crate::spec::{kv_bytes, tensor_bytes};
+        self.states
+            .iter()
+            .map(|s| match s {
+                NodeState::Kv(kv) | NodeState::Memory(kv) => kv_bytes(kv),
+                NodeState::Conv(c) => c.as_ref().map_or(0, |t| tensor_bytes(t)),
+                NodeState::Delta(d) => {
+                    d.conv.as_ref().map_or(0, |t| tensor_bytes(t))
+                        + d.state.as_ref().map_or(0, |t| tensor_bytes(t))
+                        + d.host_conv.as_ref().map_or(0, |v| 4 * v.len() as u64)
+                        + d.host_state.as_ref().map_or(0, |v| 4 * v.len() as u64)
+                }
+                _ => 0,
+            })
+            .sum()
+    }
+
     fn snapshot(&self) -> Self {
         Self {
             states: self

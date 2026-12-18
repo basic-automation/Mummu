@@ -34,7 +34,7 @@ pub const MAX_WARM_UP_STEPS: usize = 256;
 pub trait CausalLm {
     /// Per-generation decode state (KV cache, conv state, …). Rewindable
     /// ([`SpecCache`]) so the shared driver can speculate over it.
-    type Cache: SpecCache;
+    type Cache: SpecCache + Send + 'static;
 
     /// A fresh (empty) cache for one generation.
     fn new_cache(&self) -> Self::Cache;
@@ -353,6 +353,28 @@ pub async fn generate_constrained<M>(
     constraint: Option<&mut dyn crate::constrain::Constraint>,
 ) -> Result<Generated, String>
 where
+    M: CausalLm + Sync,
+{
+    generate_reusing(model, None, prompt_ids, max_tokens, opts, device, on_token, constraint).await
+}
+
+/// [`generate_constrained`] resuming its prefill from, and keeping its
+/// state in, a prompt-reuse store ([`crate::reuse`]) when one is given.
+///
+/// # Errors
+/// As [`generate_constrained`].
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_reusing<M>(
+    model: &M,
+    reuse: Option<&crate::reuse::Store>,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    device: &Device,
+    on_token: impl OnToken,
+    constraint: Option<&mut dyn crate::constrain::Constraint>,
+) -> Result<Generated, String>
+where
     // `Sync`, not `Send`: the future holds `&M` across every await, and
     // `&M: Send` is exactly `M: Sync`. Stating it here is what makes the
     // `Send` guarantee above checkable instead of hoped for — every model in
@@ -363,7 +385,7 @@ where
     // Unconstrained decoding speculates (exact: see `decode::speculative_loop`);
     // a grammar vetoes per token, so it keeps the one-token loop.
     let Some(constraint) = constraint else {
-        return crate::decode::speculative_loop(
+        return crate::decode::speculative_loop_reusing(
             model,
             prompt_ids,
             max_tokens,
@@ -371,28 +393,45 @@ where
             device,
             on_token,
             crate::spec::Mode::Auto,
+            Some(usize::MAX),
+            reuse,
         )
         .await;
     };
     let constraint = Some(constraint);
-    let mut cache = model.new_cache();
-    generate_loop(
+    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
+    let start = resumed.as_ref().map_or(0, |r| r.at);
+    let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
+    let len = prompt_ids.len();
+    let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(len, crate::decode::prefill_chunk_len(), &cache));
+    let out = crate::decode::generate_loop_from(
         |ids, past, need_logits| {
-            if need_logits {
+            let out = if need_logits {
                 Some(model.forward(ids, past, &mut cache, device))
             } else {
                 model.forward_advance(ids, past, &mut cache, device);
                 None
+            };
+            if let Some(r) = recorder.as_mut()
+                && past < len
+            {
+                r.at(past + ids.len(), len, &cache);
             }
+            out
         },
         prompt_ids,
+        start,
         max_tokens,
         opts,
         |id| model.is_eos(id),
         on_token,
         constraint,
     )
-    .await
+    .await;
+    if let (Some(store), Some(r)) = (reuse, recorder) {
+        store.keep(prompt_ids, r.points);
+    }
+    out
 }
 
 /// What [`generate_multimodal`] decodes over: the prompt, the image rows

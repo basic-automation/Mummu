@@ -39,7 +39,7 @@ use std::sync::Mutex;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use crate::constrain::Constraint;
-use crate::decode::{Generated, OnToken, SamplerOptions, generate_loop};
+use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::models::CausalLm;
 use crate::nn::MAX_CONTEXT_TOKENS;
 use crate::nn::static_kv::{BUCKET, StaticKv, bucket};
@@ -385,6 +385,25 @@ pub async fn generate<M: StaticDecode + Sync>(
     on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
+    generate_reusing(model, req, None, on_token, constraint).await
+}
+
+/// [`generate`] with its prefill resumed from, and kept in, a prompt-reuse
+/// store ([`crate::reuse`]). The prefill runs on the dynamic cache either
+/// way; the captured steps start from it as before.
+///
+/// # Errors
+/// As [`generate`].
+///
+/// # Panics
+/// As [`generate`].
+pub async fn generate_reusing<M: StaticDecode + Sync>(
+    model: &M,
+    req: DecodeRequest<'_>,
+    reuse: Option<&crate::reuse::Store>,
+    on_token: impl OnToken,
+    constraint: Option<&mut dyn Constraint>,
+) -> Result<Generated, String> {
     let DecodeRequest {
         prompt_ids,
         max_tokens,
@@ -395,8 +414,8 @@ pub async fn generate<M: StaticDecode + Sync>(
     let prompt_len = prompt_ids.len();
     let ceiling = ceiling(model, prompt_len.saturating_add(max_tokens));
     let (true, Some(ceiling)) = (applies(model, &req), ceiling) else {
-        return crate::models::generate_constrained(
-            model, prompt_ids, max_tokens, opts, device, on_token, constraint,
+        return crate::models::generate_reusing(
+            model, reuse, prompt_ids, max_tokens, opts, device, on_token, constraint,
         )
         .await;
     };
@@ -406,18 +425,33 @@ pub async fn generate<M: StaticDecode + Sync>(
     let kv = Mutex::new(state);
     let tokens = Mutex::new(Tensor::<2, Int>::zeros([1, 1], (device, int)));
     let positions = Mutex::new(Tensor::<1, Int>::zeros([1], (device, int)));
-    let mut dynamic = Some(model.new_cache());
+    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
+    let start = resumed.as_ref().map_or(0, |r| r.at);
+    let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
+    let mut recorder = reuse.map(|_| {
+        crate::reuse::Recorder::new(prompt_len, crate::decode::prefill_chunk_len(), dynamic.as_ref().expect("set"))
+    });
     let mut graphs: Graphs<'_> = HashMap::new();
     let step = |ids: &[u32], past: usize, need_logits: bool| -> Option<Tensor<2>> {
         if past < prompt_len {
             let cache = dynamic
                 .as_mut()
                 .expect("prefill runs before the first decode step");
-            if need_logits {
-                return Some(model.forward(ids, past, cache, device));
+            let out = if need_logits {
+                Some(model.forward(ids, past, cache, device))
+            } else {
+                model.forward_advance(ids, past, cache, device);
+                None
+            };
+            if let Some(r) = recorder.as_mut() {
+                r.at(past + ids.len(), prompt_len, cache);
+                if past + ids.len() == prompt_len
+                    && let (Some(store), Some(r)) = (reuse, recorder.take())
+                {
+                    store.keep(prompt_ids, r.points);
+                }
             }
-            model.forward_advance(ids, past, cache, device);
-            return None;
+            return out;
         }
         if let Some(cache) = dynamic.take() {
             model.seed_static(&mut lock(&kv), 0, &cache);
@@ -470,9 +504,10 @@ pub async fn generate<M: StaticDecode + Sync>(
         let out = unsafe { graph.replay() };
         Some(out.clone())
     };
-    let out = generate_loop(
+    let out = crate::decode::generate_loop_from(
         step,
         prompt_ids,
+        start,
         max_tokens,
         opts,
         |id| model.is_eos(id),

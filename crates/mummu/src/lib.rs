@@ -88,6 +88,7 @@ pub mod registry;
 /// Cross-encoder reranking with the Qwen3-Reranker family.
 ///
 pub mod rerank;
+pub mod reuse;
 pub mod safetensors;
 /// Scheduler A — dividing work across devices (crate `mummu-schedule`).
 pub use mummu_schedule as schedule;

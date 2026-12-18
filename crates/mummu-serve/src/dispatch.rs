@@ -32,16 +32,17 @@ impl AnyLm {
         max_tokens: usize,
         opts: &SamplerOptions,
         device: &Device,
+        reuse: Option<&mummu::reuse::Store>,
         on_token: impl OnToken,
         constraint: Option<&mut dyn mummu::constrain::Constraint>,
     ) -> Result<Generated, String> {
         if let Some(g) = self.decode_graph() {
-            return decode_captured(g, prompt_ids, max_tokens, opts, device, on_token, constraint).await;
+            return decode_captured(g, prompt_ids, max_tokens, opts, device, reuse, on_token, constraint).await;
         }
         match self {
-            Self::Qwen35(m) => decode_captured(m, prompt_ids, max_tokens, opts, device, on_token, constraint).await,
+            Self::Qwen35(m) => decode_captured(m, prompt_ids, max_tokens, opts, device, reuse, on_token, constraint).await,
             Self::Olmoe(m) => {
-                mummu::models::generate_constrained(m, prompt_ids, max_tokens, opts, device, on_token, constraint).await
+                mummu::models::generate_reusing(m, reuse, prompt_ids, max_tokens, opts, device, on_token, constraint).await
             }
             Self::Qwen2(_) | Self::Qwen3(_) | Self::Lfm2(_) => unreachable!("graph families return above"),
         }
@@ -56,16 +57,31 @@ impl AnyLm {
 /// The host keeps the ordinary path — no launches to save, and its fused
 /// kernels are what make CPU decode fast. A model split across devices is
 /// not capturable (`static_capturable` says no) and falls back here.
+#[allow(clippy::too_many_arguments)]
 async fn decode_captured<M: mummu::capture::StaticDecode + Sync>(
     m: &M,
     prompt_ids: &[u32],
     max_tokens: usize,
     opts: &SamplerOptions,
     device: &Device,
+    reuse: Option<&mummu::reuse::Store>,
     on_token: impl OnToken,
     constraint: Option<&mut dyn mummu::constrain::Constraint>,
 ) -> Result<Generated, String> {
-    mummu::capture::generate_auto(m, prompt_ids, max_tokens, opts, device, on_token, constraint).await
+    let req = mummu::capture::DecodeRequest {
+        prompt_ids,
+        max_tokens,
+        opts,
+        device,
+        mode: mummu::capture::step_mode(),
+    };
+    if mummu::backend::is_flex(device) || !mummu::capture::applies(m, &req) {
+        return mummu::models::generate_reusing(m, reuse, prompt_ids, max_tokens, opts, device, on_token, constraint).await;
+    }
+    // A graph replays on the stream of the thread that recorded it, so the
+    // whole generation stays on this thread. Boxed: the captured driver's
+    // state would otherwise sit inline in every request's future.
+    mummu::capture::on_this_thread(Box::pin(mummu::capture::generate_reusing(m, req, reuse, on_token, constraint))).await
 }
 
 /// Decide the captured step for a graph-decoded LM (cached per weights ×

@@ -565,14 +565,38 @@ pub struct Generated {
 /// for logits. The vocabulary width is also converted to `u32`, which
 /// cannot fail for any model this crate loads.
 pub async fn generate_loop(
+    step: impl FnMut(&[u32], usize, bool) -> Option<Tensor<2>>,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    is_eos: impl Fn(u32) -> bool,
+    on_token: impl OnToken,
+    constraint: Option<&mut dyn Constraint>,
+) -> Result<Generated, String> {
+    generate_loop_from(step, prompt_ids, 0, max_tokens, opts, is_eos, on_token, constraint).await
+}
+
+/// [`generate_loop`] over a cache that already holds the prompt's first
+/// `start` positions (a resumed prefill, [`crate::reuse`]): the prefill
+/// runs `prompt_ids[start..]` only. `start < prompt_ids.len()`.
+///
+/// # Errors
+/// As [`generate_loop`].
+///
+/// # Panics
+/// As [`generate_loop`], and when `start` is not before the prompt's end.
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_loop_from(
     mut step: impl FnMut(&[u32], usize, bool) -> Option<Tensor<2>>,
     prompt_ids: &[u32],
+    start: usize,
     max_tokens: usize,
     opts: &SamplerOptions,
     is_eos: impl Fn(u32) -> bool,
     mut on_token: impl OnToken,
     mut constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
+    assert!(start < prompt_ids.len(), "generate_loop_from: nothing left to prefill");
     opts.validate();
     assert!(!prompt_ids.is_empty(), "generate_loop: empty prompt");
     assert!(max_tokens >= 1, "generate_loop: max_tokens must be >= 1");
@@ -591,7 +615,7 @@ pub async fn generate_loop(
         // model with a skip-head mode never computes their throwaway
         // lm_head projections (the 27B's host head is ~68 ms per chunk).
         let chunk = prefill_chunk_len();
-        let mut done = 0usize;
+        let mut done = start;
         let mut last = None;
         while done < prompt_ids.len() {
             // Each chunk of a long prompt is minutes of blocking compute on a
@@ -807,10 +831,39 @@ pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
     max_tokens: usize,
     opts: &SamplerOptions,
     device: &burn::tensor::Device,
-    mut on_token: impl OnToken,
+    on_token: impl OnToken,
     mode: crate::spec::Mode,
     accept: Option<usize>,
 ) -> Result<Generated, String> {
+    speculative_loop_reusing(model, prompt_ids, max_tokens, opts, device, on_token, mode, accept, None).await
+}
+
+/// [`speculative_loop_with`] resuming from, and keeping its state in, a
+/// prompt-reuse store ([`crate::reuse`]): the prefill starts where the
+/// longest shared prefix the store holds ends, and the state reached (the
+/// prompt's, and the whole sequence's at the end) is kept for the next
+/// request.
+///
+/// # Errors
+/// As [`speculative_loop`].
+///
+/// # Panics
+/// As [`speculative_loop`].
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+pub async fn speculative_loop_reusing<M: crate::models::CausalLm + ?Sized>(
+    model: &M,
+    prompt_ids: &[u32],
+    max_tokens: usize,
+    opts: &SamplerOptions,
+    device: &burn::tensor::Device,
+    mut on_token: impl OnToken,
+    mode: crate::spec::Mode,
+    accept: Option<usize>,
+    reuse: Option<&crate::reuse::Store>,
+) -> Result<Generated, String>
+where
+    M::Cache: Send + 'static,
+{
     use crate::spec::{Drafter, Mode, PromptLookup, SpecCache, Window};
 
     // Hand the trunk's hidden rows of the forward just run to the MTP
@@ -835,15 +888,23 @@ pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
         mode
     };
     let is_eos = |id: u32| model.is_eos(id);
-    let mut cache = model.new_cache();
+    let resumed = reuse.and_then(|r| r.resume::<M::Cache>(prompt_ids));
+    let mut done = resumed.as_ref().map_or(0, |r| r.at);
+    let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let mut picker = Picker::new(opts);
     let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
+    // An MTP drafter reads the trunk's rows of every position; a resumed
+    // prefill never ran the shared ones here, so it starts over instead.
+    if done > 0 && mtp.is_some() {
+        done = 0;
+        cache = model.new_cache();
+    }
+    let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(prompt_ids.len(), prefill_chunk_len(), &cache));
 
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
         let _s = crate::prof::scope("prefill");
         let chunk = prefill_chunk_len();
-        let mut done = 0usize;
         let mut last = None;
         while done < prompt_ids.len() {
             if on_token.abandoned() {
@@ -861,9 +922,15 @@ pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
             }
             feed(model, &cache, &mut mtp, done, end - done);
             done = end;
+            if let Some(r) = recorder.as_mut() {
+                r.at(done, prompt_ids.len(), &cache);
+            }
         }
         last.expect("non-empty prompt")
     };
+    if let (Some(store), Some(r)) = (reuse, recorder.take()) {
+        store.keep(prompt_ids, r.points);
+    }
     let vocab = logits.dims()[1];
     let accept = match accept {
         Some(usize::MAX) => crate::spec::accept_pick(&spec_key(model, vocab, device)),
@@ -1126,6 +1193,14 @@ pub async fn speculative_loop_with<M: crate::models::CausalLm + ?Sized>(
     };
     for a in &arms {
         a.window.save();
+    }
+    // The whole sequence's state: the next turn of a chat re-sends this
+    // reply as part of its prompt. `cache` holds `history[..past]`.
+    if let Some(store) = reuse
+        && past > prompt_ids.len()
+        && past <= history.len()
+    {
+        store.keep(&history[..past], vec![(past, cache)]);
     }
     // The frequency list a trimmed draft head ranks by.
     if mtp.as_ref().is_some_and(|m| m.variants() > 1) {

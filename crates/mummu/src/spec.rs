@@ -48,6 +48,23 @@ pub trait SpecCache: Sized {
     /// A copy to restore after a rejected draft (tensors are shared
     /// handles, so this is cheap for device state).
     fn snapshot(&self) -> Self;
+    /// Bytes this state holds (what a kept copy costs; see
+    /// [`crate::reuse`]). 0 when unknown.
+    fn bytes(&self) -> u64 {
+        0
+    }
+}
+
+/// Bytes of one tensor's storage.
+#[must_use]
+pub fn tensor_bytes<const D: usize>(t: &burn::tensor::Tensor<D>) -> u64 {
+    (t.shape().num_elements() * t.dtype().size()) as u64
+}
+
+/// Bytes of one layer's KV.
+#[must_use]
+pub fn kv_bytes(kv: &LayerKv) -> u64 {
+    kv.as_ref().map_or(0, |(k, v)| tensor_bytes(k) + tensor_bytes(v))
 }
 
 fn truncate_kv(kv: &mut LayerKv, len: usize) {
@@ -65,6 +82,9 @@ impl SpecCache for Vec<LayerKv> {
     fn can_truncate(&self) -> bool {
         true
     }
+    fn bytes(&self) -> u64 {
+        self.iter().map(kv_bytes).sum()
+    }
     fn truncate_to(&mut self, len: usize) {
         self.iter_mut().for_each(|kv| truncate_kv(kv, len));
     }
@@ -76,6 +96,14 @@ impl SpecCache for Vec<LayerKv> {
 impl SpecCache for Vec<HybridKv> {
     fn can_truncate(&self) -> bool {
         self.iter().all(|l| matches!(l, HybridKv::Attn(_)))
+    }
+    fn bytes(&self) -> u64 {
+        self.iter()
+            .map(|l| match l {
+                HybridKv::Attn(kv) => kv_bytes(kv),
+                HybridKv::Conv(c) => c.as_ref().as_ref().map_or(0, |t| tensor_bytes(t)),
+            })
+            .sum()
     }
     fn truncate_to(&mut self, len: usize) {
         for l in self.iter_mut() {
