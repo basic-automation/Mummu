@@ -166,6 +166,24 @@ impl KQuantWeight {
         })
     }
 
+    /// Rows `r` dequantized exactly as the file defines them, GGUF layout
+    /// `[r.len(), in]`, rows in parallel.
+    #[must_use]
+    pub fn dequantize_rows(&self, r: std::ops::Range<usize>) -> Vec<f32> {
+        use rayon::prelude::*;
+        let rb = self.row_bytes();
+        let mut v = vec![0f32; r.len() * self.inp];
+        v.par_chunks_mut(self.inp)
+            .zip(self.bytes[r.start * rb..r.end * rb].par_chunks(rb))
+            .for_each(|(dst, src)| dst.copy_from_slice(&crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks")));
+        v
+    }
+
+    /// [`Blocks::release_resident`] on this weight's blocks.
+    pub fn release_resident(&self) {
+        self.bytes.release_resident();
+    }
+
     fn row_bytes(&self) -> usize {
         self.inp / self.kind.block() * self.kind.block_bytes()
     }
