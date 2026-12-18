@@ -765,6 +765,49 @@ impl GgufFile {
         Ok(bytes)
     }
 
+    /// Tensor `name`'s payload as a window of the memory-mapped file: no
+    /// read, no copy (the page cache holds the only copy). One map per
+    /// payload file, shared by every tensor and every loader in the process
+    /// while any window is alive.
+    ///
+    /// # Errors
+    ///
+    /// [`GgufError::BadValue`] when no tensor is called `name`;
+    /// [`GgufError::Io`] when the payload file cannot be opened or mapped,
+    /// or is shorter than the table claims.
+    pub fn tensor_mapped(&self, name: &str) -> Result<crate::nn::kquant::Blocks, GgufError> {
+        static MAPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<memmap2::Mmap>>>> = std::sync::OnceLock::new();
+        let index = self.tensor_index(name).ok_or_else(|| GgufError::BadValue {
+            path: self.path.display().to_string(),
+            key: name.to_string(),
+            reason: "no such tensor".into(),
+        })?;
+        let info = &self.tensors[index];
+        let (payload_path, payload_base) = self.payload_location(index);
+        let payload_path = payload_path.to_path_buf();
+        let io = |source: std::io::Error| GgufError::Io { path: payload_path.display().to_string(), source };
+        let map = {
+            let mut maps = MAPS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(m) = maps.get(&payload_path).and_then(std::sync::Weak::upgrade) {
+                m
+            } else {
+                let file = File::open(&payload_path).map_err(io)?;
+                // SAFETY: the map is read-only; a GGUF is not rewritten while
+                // a model built from it is alive (the same contract as
+                // llama.cpp's mmap load).
+                let m = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
+                maps.insert(payload_path.clone(), std::sync::Arc::downgrade(&m));
+                m
+            }
+        };
+        let start = usize::try_from(payload_base + info.offset).unwrap_or(usize::MAX);
+        let end = usize::try_from(info.byte_len()).ok().and_then(|l| start.checked_add(l)).unwrap_or(usize::MAX);
+        if end > map.len() {
+            return Err(io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("{name}: payload ends past the file"))));
+        }
+        Ok(crate::nn::kquant::Blocks::Mapped(map, start..end))
+    }
+
     /// [`Self::read_tensor_raw`], dequantized to f32 (row-major, the
     /// reversed GGUF dims).
     ///
@@ -1413,6 +1456,22 @@ impl Reader {
 /// exactly one block wide (`chunks_exact` guarantees it) and the output
 /// holds exactly `blocks × block_size` values.
 pub fn dequantize(dtype: GgmlType, bytes: &[u8]) -> Result<Vec<f32>, String> {
+    // Blocks are independent: a large payload dequantizes in whole-block
+    // chunks across the cores, concatenated in order (the same values as
+    // one serial pass).
+    const CHUNK_BLOCKS: usize = 4096;
+    let bpb = usize::try_from(dtype.bytes_per_block()).unwrap_or(0);
+    if bpb > 0 && bytes.len().is_multiple_of(bpb) && bytes.len() / bpb > 2 * CHUNK_BLOCKS {
+        use rayon::prelude::*;
+        let parts: Vec<Vec<f32>> = bytes.par_chunks(bpb * CHUNK_BLOCKS).map(|c| dequantize_serial(dtype, c)).collect::<Result<_, _>>()?;
+        let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        parts.iter().for_each(|p| out.extend_from_slice(p));
+        return Ok(out);
+    }
+    dequantize_serial(dtype, bytes)
+}
+
+fn dequantize_serial(dtype: GgmlType, bytes: &[u8]) -> Result<Vec<f32>, String> {
     let bpb = usize::try_from(dtype.bytes_per_block()).map_err(|_| {
         format!(
             "{dtype:?} block is {} bytes, wider than usize",

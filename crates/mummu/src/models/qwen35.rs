@@ -675,7 +675,17 @@ pub fn load_from_gguf_quantized(
     // NextN blocks load for dense and routed files alike: either drafts
     // through the shared MTP graph.
     let mtp = mtp_layers(&f);
-    let mut model = build_routed(&config, device, untied, routed.map(|r| r.0), mtp);
+    let model = build_routed(&config, device, untied, routed.map(|r| r.0), mtp);
+    // The file's own k-quant blocks run natively (the `weights-precision`
+    // knob may still pick f32 or Q8 per machine); those tensors are never
+    // read as f32 below.
+    let (mut model, native) = if policy == QuantPolicy::Off {
+        let routed_map = routed.is_some();
+        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)
+    } else {
+        (model, std::collections::HashMap::new())
+    };
+    let native: std::collections::HashSet<String> = native.into_values().collect();
 
     // The pack-less path: every tensor is read and quantized straight out of
     // the GGUF, which on a spinning array is the slowest load there is. Bytes
@@ -700,6 +710,12 @@ pub fn load_from_gguf_quantized(
             GgufMap::Rename(name) => (name, dims_usize(info.dims.iter().rev()).map_err(parse)?),
             GgufMap::Reshape(name, shape) => (name, dims_usize(shape.iter()).map_err(parse)?),
         };
+        if native.contains(&info.name) {
+            assigned += 1;
+            bytes_read += info.byte_len();
+            crate::progress::advance(assigned as u64, bytes_read);
+            continue;
+        }
         let values = f
             .read_tensor_f32(&info.name)
             .map_err(|e| parse(e.to_string()))?;
@@ -724,14 +740,6 @@ pub fn load_from_gguf_quantized(
             "GGUF supplied {assigned} trunk tensors, the architecture needs {expected}"
         )));
     }
-    // The file's own k-quant blocks run natively (the `weights-precision`
-    // knob may still pick f32 or Q8 per machine).
-    let model = if policy == QuantPolicy::Off {
-        let routed_map = routed.is_some();
-        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)?
-    } else {
-        model
-    };
     let experts = match routed {
         None => None,
         Some((n_experts, top_k)) => {

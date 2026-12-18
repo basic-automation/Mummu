@@ -310,8 +310,10 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// candidate, in one bump. v10: `moe-miss-split` / placement target the
 /// GPU for a host-run row pool and the host for a sequence pool
 /// (`gpu-placement` only for row pools) — picks timed before were timed
-/// on other devices.
-pub const KNOBS_KEY: &str = "knobs-v10";
+/// on other devices. v12 (v11 is another branch's): `weights-precision`
+/// no longer offers a setting holding more than 4x the native bytes, so a
+/// 4-bit group's setting 1 is now Q8, not f32.
+pub const KNOBS_KEY: &str = "knobs-v12";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")

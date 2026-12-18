@@ -5132,6 +5132,7 @@ dependencies = [
  "image",
  "inferno",
  "libc",
+ "memmap2",
  "mummu-mix",
  "mummu-num",
  "mummu-schedule",

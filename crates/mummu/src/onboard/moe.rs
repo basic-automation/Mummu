@@ -237,10 +237,8 @@ fn host(t: Tensor<2>) -> Vec<f32> {
 /// k-means over whole [`CLUSTER_BLOCK`]-neuron blocks (each block's feature
 /// is its neurons' mean `gate ‖ up` vector). Returns neuron lists.
 fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<usize>> {
-    let gate = host(crate::nn::kquant::value(&w.gate));
-    let up = host(crate::nn::kquant::value(&w.up));
-    let inter = w.gate.val().dims()[1];
-    let hidden = gate.len() / inter;
+    // Shapes only: a persisted clustering never dequantizes the weights.
+    let [hidden, inter] = w.gate.val().dims();
     let blocks = inter / CLUSTER_BLOCK;
     let count = crate::partition::cluster_count(blocks, want, 1);
     let key = format!("onboard-blocks-v{PASS_VERSION}-{id}-c{count}-l{layer}");
@@ -248,6 +246,9 @@ fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<u
         .and_then(|s| serde_json::from_str::<Vec<usize>>(&s).ok())
         .filter(|p| p.len() == blocks)
         .unwrap_or_else(|| {
+            let gate = host(crate::nn::kquant::value(&w.gate));
+            let up = host(crate::nn::kquant::value(&w.up));
+            debug_assert_eq!(gate.len(), hidden * inter, "gate is [hidden, inter]");
             // Mean feature per block.
             let mean = |m: &[f32]| -> Vec<f32> {
                 let mut out = vec![0f32; hidden * blocks];

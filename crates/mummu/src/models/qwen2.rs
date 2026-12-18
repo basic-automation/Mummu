@@ -19,7 +19,7 @@ use burn::tensor::{Device, Tensor};
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
 use crate::import::{
-    DequantSink, FloatCastAdapter, ImportError, gguf_store, load_checked, required_file,
+    FloatCastAdapter, ImportError, load_checked, required_file,
 };
 use crate::models::CausalLm;
 use crate::nn::{GqaAttention, GqaAttentionConfig, LayerKv, SwiGluMlp, SwiGluMlpConfig};
@@ -432,18 +432,12 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = Qwen2Config::from_gguf(&f).map_err(parse)?;
-    // The scratch guard (Some only when the payload went to disk) must
-    // outlive `load_checked`: the store reads that file lazily.
-    let (base, _scratch) = gguf_store(&f, &gguf_tensor_to_hf, DequantSink::Auto, device, crate::import::Native::Nativized)?;
-
-    let mut model = build(&config, device);
-    let mut store = base
-        .with_key_remapping(r"^model\.", "")
-        .with_key_remapping(r"(input_layernorm)\.weight$", "$1.gamma")
-        .with_key_remapping(r"(post_attention_layernorm)\.weight$", "$1.gamma")
-        .with_key_remapping(r"^norm\.weight$", "norm.gamma");
-    load_checked(&mut model, &mut store, path)?;
-    let model = crate::import::nativize(model, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device)?;
+    let model = crate::import::load_gguf(build(&config, device), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, |base| {
+        base.with_key_remapping(r"^model\.", "")
+            .with_key_remapping(r"(input_layernorm)\.weight$", "$1.gamma")
+            .with_key_remapping(r"(post_attention_layernorm)\.weight$", "$1.gamma")
+            .with_key_remapping(r"^norm\.weight$", "norm.gamma")
+    })?;
     // A GGUF is self-contained — no sibling tokenizer_config.json in this path.
     Ok(LoadedQwen2 {
         model,
