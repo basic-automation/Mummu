@@ -664,10 +664,7 @@ enum Kernel {
 fn pick_kernel() -> Kernel {
     #[cfg(target_arch = "aarch64")]
     {
-        // `MUMMU_NO_I8MM=1` forces the `sdot` kernel (A/B and fallback check).
-        if std::arch::is_aarch64_feature_detected!("i8mm")
-            && std::env::var_os("MUMMU_NO_I8MM").is_none()
-        {
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
             return Kernel::Mmla;
         }
         if std::arch::is_aarch64_feature_detected!("dotprod") {

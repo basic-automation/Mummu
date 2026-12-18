@@ -192,12 +192,8 @@ fn weight_2d(
 /// decode from ~0.83 to ~2.3 s/token, for text requests too).
 ///
 /// Casting back to f16 is lossless here: the values came from f16 in the
-/// file. `MUMMU_VISION_F32=1` keeps the wide copy for a numerics
-/// investigation.
+/// file.
 fn half_precision<const D: usize>(t: Tensor<D>) -> Tensor<D> {
-    if std::env::var("MUMMU_VISION_F32").is_ok_and(|v| v != "0") {
-        return t;
-    }
     t.cast(burn::tensor::FloatDType::F16)
 }
 
