@@ -741,7 +741,7 @@ pub fn gguf_store(
         DequantSink::Scratch => {
             // Beside the gguf, so the scratch write lands on the volume the
             // weights already live on.
-            let scratch = ScratchFile::new(f.path.parent().unwrap_or_else(|| Path::new(".")))?;
+            let scratch = ScratchFile::new(f.path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")))?;
             let bytes = f
                 .dequant_to_safetensors_file(map, scratch.path())
                 .map_err(|e| parse(e.to_string()))?;
