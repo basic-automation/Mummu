@@ -205,11 +205,34 @@ impl KQuantWeight {
     #[must_use]
     pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
         assert_eq!(x.len(), m * self.inp, "activation shape");
-        let acts = Acts::quantize(self.kind, x, m, self.inp);
         let mut y = vec![0f32; m * self.out];
-        simd::rows(self, &acts, &mut y);
+        Acts::with_cached(self.kind, x, m, self.inp, |acts| simd::rows(self, acts, &mut y));
         y
     }
+}
+
+/// The last activation rows this thread quantized, with the f32 input they
+/// came from. Projections that read the same input back to back (q/k/v,
+/// gate/up, every expert of a token) quantize it once: the next call
+/// compares the input bit for bit (cheaper than re-quantizing) and reuses
+/// the blocks, which are a pure function of that input. The buffers are
+/// kept between calls, so the decode hot path does not allocate them.
+struct ActCache {
+    /// `true`: `Q8_0` blocks; `false`: `Q8_K`.
+    q80: bool,
+    m: usize,
+    inp: usize,
+    x: Vec<f32>,
+    acts: Acts,
+    valid: bool,
+}
+
+/// Largest input (floats) [`ActCache`] holds: a few decode rows of the
+/// widest projection inputs (bounds per-thread memory to ~1 MB with blocks).
+const ACT_CACHE_MAX_FLOATS: usize = 1 << 16;
+
+thread_local! {
+    static ACT_CACHE: std::cell::RefCell<Option<ActCache>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Q8 activation rows (`Q8_K` for the k-quants, `Q8_0` for `Q8_0`).
@@ -229,16 +252,71 @@ fn nearest_int(v: f32) -> i32 {
 }
 
 impl Acts {
+    /// Runs `f` on `x` quantized for `kind`, reusing this thread's last
+    /// quantization when the input is bit-identical ([`ActCache`]).
+    fn with_cached<R>(kind: Kind, x: &[f32], m: usize, inp: usize, f: impl FnOnce(&Acts) -> R) -> R {
+        let q80 = kind == Kind::Q80;
+        // Only decode-sized inputs are cached: a prefill-sized miss would
+        // pay a full compare and copy, and every pool thread would keep
+        // m·inp floats alive. Above the cap, quantize without the cache.
+        if x.len() > ACT_CACHE_MAX_FLOATS {
+            return f(&Self::quantize(kind, x, m, inp));
+        }
+        ACT_CACHE.with(|c| {
+            let Ok(mut c) = c.try_borrow_mut() else {
+                // Re-entered (cannot happen from the kernels): no cache.
+                return f(&Self::quantize(kind, x, m, inp));
+            };
+            let hit = c.as_ref().is_some_and(|c| {
+                c.valid && c.q80 == q80 && c.m == m && c.inp == inp && c.x.len() == x.len()
+                    && c.x.iter().zip(x).all(|(a, b)| a.to_bits() == b.to_bits())
+            });
+            if !hit {
+                match c.as_mut() {
+                    Some(e) => {
+                        e.valid = false;
+                        e.x.clear();
+                        e.x.extend_from_slice(x);
+                        e.acts.requantize(kind, x, m, inp);
+                        e.q80 = q80;
+                        e.m = m;
+                        e.inp = inp;
+                        e.valid = true;
+                    }
+                    None => {
+                        *c = Some(ActCache { q80, m, inp, x: x.to_vec(), acts: Self::quantize(kind, x, m, inp), valid: true });
+                    }
+                }
+            }
+            f(&c.as_ref().expect("filled above").acts)
+        })
+    }
+
     fn quantize(kind: Kind, x: &[f32], m: usize, inp: usize) -> Self {
+        let mut a = Self { m: 0, nb: 0, qs: Vec::new(), d: Vec::new(), bsums: Vec::new() };
+        a.requantize(kind, x, m, inp);
+        a
+    }
+
+    /// [`Self::quantize`] into this value's buffers (grown, never shrunk).
+    fn requantize(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
         let bl = kind.block();
         let nb = inp / bl;
-        let mut qs = vec![0i8; m * inp];
-        let mut d = vec![0f32; m * nb];
-        let mut bsums = if kind == Kind::Q80 {
-            Vec::new()
-        } else {
-            vec![0i32; m * nb * 16]
-        };
+        fn reset<T: Copy>(v: &mut Vec<T>, n: usize, z: T) {
+            v.clear();
+            v.resize(n, z);
+        }
+        reset(&mut self.qs, m * inp, 0i8);
+        reset(&mut self.d, m * nb, 0f32);
+        reset(&mut self.bsums, if kind == Kind::Q80 { 0 } else { m * nb * 16 }, 0i32);
+        self.m = m;
+        self.nb = nb;
+        let (qs, d, bsums) = (&mut self.qs, &mut self.d, &mut self.bsums);
+        Self::fill(kind, x, qs, d, bsums);
+    }
+
+    fn fill(kind: Kind, x: &[f32], qs: &mut [i8], d: &mut [f32], bsums: &mut [i32]) {
+        let bl = kind.block();
         for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
             if kind == Kind::Q80 {
                 // quantize_row_q8_0_ref: d = amax/127 stored as f16.
@@ -270,13 +348,6 @@ impl Acts {
                 }
                 d[b] = 1.0 / iscale;
             }
-        }
-        Self {
-            m,
-            nb,
-            qs,
-            d,
-            bsums,
         }
     }
 }
