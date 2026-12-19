@@ -308,48 +308,7 @@ impl SparseMoePerExpert {
     /// router produced an index outside `0..num_experts`.
     #[must_use]
     pub fn route(&self, xt: Tensor<2>, top_k: usize, norm_topk_prob: bool) -> Routing {
-        let [bt, _h] = xt.dims();
-        let e = self.experts.len();
-        assert!(
-            (1..=e).contains(&top_k),
-            "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
-        );
-
-        let logits = super::linear2(&self.gate, xt); // [bt, e]
-        let probs = activation::softmax(logits.cast(DType::F32), 1);
-        let (vals, idx) = probs.topk_with_indices(top_k, 1); // both [bt, k]
-        let vals = if norm_topk_prob {
-            vals.clone().div(vals.sum_dim(1))
-        } else {
-            vals
-        };
-
-        // Host routing: which tokens each expert serves, with what weight.
-        let idx_host: Vec<i64> = idx
-            .into_data()
-            .convert::<i64>()
-            .try_to_vec::<i64>()
-            .expect("routing indices read back");
-        let vals_host: Vec<f32> = vals
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("routing weights read back");
-        let mut routed: Vec<(Vec<i32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); e];
-        for token in 0..bt {
-            for slot in 0..top_k {
-                let expert = usize::try_from(idx_host[token * top_k + slot])
-                    .expect("router indices are in 0..e");
-                routed[expert]
-                    .0
-                    .push(i32::try_from(token).expect("token row fits i32"));
-                routed[expert].1.push(vals_host[token * top_k + slot]);
-            }
-        }
-        Routing {
-            tokens: bt,
-            per_expert: routed,
-        }
+        softmax_route(&self.gate, xt, self.experts.len(), top_k, norm_topk_prob)
     }
 
     /// The decode step (one token) of [`Self::run_local`] with every active
@@ -533,6 +492,57 @@ impl MoeFfn {
             Self::Fused(_) => None,
             Self::PerExpert(m) => Some(&mut m.experts),
         }
+    }
+}
+
+/// The softmax router of a native `MoE`: `gate` (`hidden → e`) through the
+/// shared linear path, softmax → top-k → (optionally renormalized) weights,
+/// read back as per-expert (token rows, weights) lists.
+///
+/// # Panics
+/// `top_k` outside `1..=e`, or a readback failure.
+#[must_use]
+pub fn softmax_route(gate: &Linear, xt: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: bool) -> Routing {
+    let [bt, _h] = xt.dims();
+    assert!(
+        (1..=e).contains(&top_k),
+        "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
+    );
+
+    let logits = super::linear2(gate, xt); // [bt, e]
+    let probs = activation::softmax(logits.cast(DType::F32), 1);
+    let (vals, idx) = probs.topk_with_indices(top_k, 1); // both [bt, k]
+    let vals = if norm_topk_prob {
+        vals.clone().div(vals.sum_dim(1))
+    } else {
+        vals
+    };
+
+    // Host routing: which tokens each expert serves, with what weight.
+    let idx_host: Vec<i64> = idx
+        .into_data()
+        .convert::<i64>()
+        .try_to_vec::<i64>()
+        .expect("routing indices read back");
+    let vals_host: Vec<f32> = vals
+        .into_data()
+        .convert::<f32>()
+        .try_to_vec::<f32>()
+        .expect("routing weights read back");
+    let mut routed: Vec<(Vec<i32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); e];
+    for token in 0..bt {
+        for slot in 0..top_k {
+            let expert = usize::try_from(idx_host[token * top_k + slot])
+                .expect("router indices are in 0..e");
+            routed[expert]
+                .0
+                .push(i32::try_from(token).expect("token row fits i32"));
+            routed[expert].1.push(vals_host[token * top_k + slot]);
+        }
+    }
+    Routing {
+        tokens: bt,
+        per_expert: routed,
     }
 }
 

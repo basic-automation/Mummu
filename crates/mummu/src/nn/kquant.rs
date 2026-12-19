@@ -32,7 +32,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 const QK: usize = 256;
 
 /// A block format this module computes on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Q4K,
     Q5K,
@@ -1511,11 +1511,18 @@ pub fn supported(device: &Device) -> bool {
 /// The prefill route table shared by sites of `w`'s shape and kind on
 /// `device` ([`Site::route`]).
 fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 12]> {
-    type Key = (usize, usize, String, String);
-    static R: OnceLock<Mutex<HashMap<Key, Arc<[AtomicU8; 12]>>>> = OnceLock::new();
-    let key = (w.inp, w.out, format!("{:?}", w.kind), format!("{device:?}"));
+    // Keyed by value (shape, kind) and by device equality — no Debug strings.
+    type Key = (usize, usize, Kind);
+    type Row = Vec<(Device, Arc<[AtomicU8; 12]>)>;
+    static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
     let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    m.entry(key).or_default().clone()
+    let row = m.entry((w.inp, w.out, w.kind)).or_default();
+    if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
+        return Arc::clone(r);
+    }
+    let r: Arc<[AtomicU8; 12]> = Arc::default();
+    row.push((device.clone(), Arc::clone(&r)));
+    r
 }
 
 /// Register `w` under `id` in `group` (the weights id its precision knob
