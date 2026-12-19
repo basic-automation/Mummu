@@ -517,6 +517,9 @@ impl StaticDecode for Graph {
     fn static_bounded_head(&self) -> bool {
         Graph::static_bounded_head(self)
     }
+    fn decode_session(&self) -> Option<&crate::capture::SessionSlot> {
+        Some(&self.decode_session)
+    }
     fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
         Self::static_bytes(self, slots, max_ctx, device)
     }

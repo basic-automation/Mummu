@@ -445,6 +445,10 @@ pub struct Graph {
     /// counts for this machine ([`crate::auto::tune_graph`]); rayon's
     /// global pool until then.
     pub pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    /// The one-sequence captured decode kept between requests (static
+    /// state, input buffers, recorded graphs): see
+    /// [`crate::capture::SessionSlot`]. Dropped with the model.
+    pub decode_session: crate::capture::SessionSlot,
 }
 
 impl Graph {
@@ -491,6 +495,7 @@ impl Graph {
             trim_heads: Arc::default(),
             mtp: None,
             pool: Arc::default(),
+            decode_session: crate::capture::SessionSlot::default(),
         }
     }
 
