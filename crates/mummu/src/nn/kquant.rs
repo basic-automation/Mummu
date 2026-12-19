@@ -1616,9 +1616,9 @@ impl Site {
                 );
                 let route = if td < ti { 2 } else { 1 };
                 self.route[b].store(route, Ordering::Relaxed);
-                // The racing call answers with the integer arm (the reference),
-                // so the first output never depends on which arm won.
-                self.integer(x)
+                // The racing call answers with the arm it picked, so the
+                // first call gives the same bits as every later call.
+                if route == 2 { self.dequantized(x) } else { self.integer(x) }
             }
         }
     }
