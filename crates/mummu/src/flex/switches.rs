@@ -27,8 +27,13 @@ use crate::auto::Knob;
 /// Dispatch limits `host-vnni-limit` steps through, mildest first: setting
 /// 0 sends every row to the exact path (the reference), the last sends
 /// every row to the integer path. Ordered so the judge-first search stops
-/// at the first limit the judge rejects.
-pub const VNNI_LIMIT_STEPS: [f32; 6] = [0.0, 0.03, 0.06, 0.12, 0.25, f32::INFINITY];
+/// at the first limit the judge rejects. The first loose step is the limit
+/// PR #139 shipped as a constant: [`crate::auto::search_knob`] drops the
+/// whole family when its mildest step is not measurably faster than exact,
+/// and limits below it (0.03, 0.06) route so few rows that they never
+/// were, so on qwen2.5 auto fell back to exact everywhere (all 2026-12-18
+/// traces: 0.03 at 1677.2 ms vs exact 1676.9 ms) and never tried 0.12.
+pub const VNNI_LIMIT_STEPS: [f32; 5] = [0.0, 0.12, 0.25, 0.5, f32::INFINITY];
 
 /// The packed GEMV's limit before auto has picked one (what an untuned
 /// model, or code outside any model, runs).
@@ -281,9 +286,15 @@ mod tests {
         // A model whose activations tolerate everything: no fallback at all.
         let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |_| false));
         assert_eq!(s, VNNI_LIMIT_STEPS.len() - 1);
-        // A model where only the tightest limit is good enough.
-        let (s, read) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.03));
-        assert_eq!((VNNI_LIMIT_STEPS[s], VNNI_LIMIT_STEPS[read]), (0.03, 0.03));
+        // A model where only the tightest loose limit is good enough.
+        let (s, read) = pick(probe(vnni_limit_knob, limit_side, t, |s| VNNI_LIMIT_STEPS[s] > 0.12));
+        assert_eq!((VNNI_LIMIT_STEPS[s], VNNI_LIMIT_STEPS[read]), (0.12, 0.12));
+        // A model where no loose limit is good enough: exact everywhere.
+        let (s, _) = pick(probe(vnni_limit_knob, limit_side, t, |s| s > 0));
+        assert_eq!(VNNI_LIMIT_STEPS[s], 0.0);
+        // Integer rows buy nothing on this chip: exact (the reference) kept.
+        let (s, _) = pick(probe(vnni_limit_knob, limit_side, |_| 20, |_| false));
+        assert_eq!(VNNI_LIMIT_STEPS[s], 0.0);
         // The tunes never touched this thread's (or any other model's) limit.
         assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
     }
@@ -298,10 +309,10 @@ mod tests {
         let on_a = scoped(Some(Arc::clone(&a)), || (vnni_limit(), twin_on()));
         let on_b = scoped(Some(Arc::clone(&b)), || (vnni_limit(), twin_on()));
         assert_eq!(on_a, (f32::INFINITY, false));
-        assert_eq!(on_b, (0.03, true));
+        assert_eq!(on_b, (0.12, true));
         // Nested: the inner model's, then the outer's back.
         scoped(Some(Arc::clone(&a)), || {
-            scoped(Some(Arc::clone(&b)), || assert_eq!(vnni_limit(), 0.03));
+            scoped(Some(Arc::clone(&b)), || assert_eq!(vnni_limit(), 0.12));
             assert_eq!(vnni_limit(), f32::INFINITY);
         });
         assert_eq!(vnni_limit(), VNNI_LIMIT_DEFAULT);
