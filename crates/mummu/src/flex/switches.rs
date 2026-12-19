@@ -15,6 +15,11 @@
 //!   0 = exact everywhere). The judge sets it per model.
 //! - `host-twin-gemv`: the packed (VNNI / NEON) twin GEMV vs the plain i8
 //!   path.
+//! - `host-prefill-int`: whether a native k-quant site's multi-row
+//!   (prefill) product may run an activation-quantizing arm (the Q8_K
+//!   integer kernel or its panel GEMM) where that arm races faster, or must
+//!   stay on the exact f32-activation arm (dequantized weights). Setting 0
+//!   (exact) is the reference; the integer arms win only through the judge.
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -49,6 +54,7 @@ pub struct Profile {
     no_gdn: AtomicBool,
     no_twin: AtomicBool,
     sdot: AtomicBool,
+    int_prefill: AtomicBool,
 }
 
 impl Default for Profile {
@@ -58,6 +64,7 @@ impl Default for Profile {
             no_gdn: AtomicBool::new(false),
             no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
+            int_prefill: AtomicBool::new(false),
         }
     }
 }
@@ -128,6 +135,14 @@ pub fn twin_on() -> bool {
     read(|p| !p.no_twin.load(Ordering::Relaxed), true)
 }
 
+/// May the running model's native k-quant prefill run an
+/// activation-quantizing arm (auto's judged pick; untuned: no, the exact
+/// f32-activation arm)?
+#[must_use]
+pub fn int_prefill_on() -> bool {
+    read(|p| p.int_prefill.load(Ordering::Relaxed), false)
+}
+
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {
@@ -153,7 +168,7 @@ type Switch = (Knob, Box<dyn Fn(usize)>);
 #[must_use]
 pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "host-fused-gdn".into(), settings: 2 }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "host-fused-gdn".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-vnni-limit` on `p` over [`VNNI_LIMIT_STEPS`].
@@ -161,7 +176,7 @@ pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
 pub fn vnni_limit_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
     (
-        Knob { name: "host-vnni-limit".into(), settings: VNNI_LIMIT_STEPS.len() },
+        Knob { name: "host-vnni-limit".into(), settings: VNNI_LIMIT_STEPS.len(), raced_inside: false },
         Box::new(move |s| p.set_vnni_limit(VNNI_LIMIT_STEPS[s.min(VNNI_LIMIT_STEPS.len() - 1)])),
     )
 }
@@ -170,14 +185,22 @@ pub fn vnni_limit_knob(p: &Arc<Profile>) -> Switch {
 #[must_use]
 pub fn twin_gemv_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "host-twin-gemv".into(), settings: 2 }, Box::new(move |s| p.no_twin.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "host-twin-gemv".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_twin.store(s == 1, Ordering::Relaxed)))
+}
+
+/// `host-prefill-int` on `p`: 0 exact f32-activation prefill, 1 the
+/// timed race may pick the integer / panel arms.
+#[must_use]
+pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-prefill-int".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.int_prefill.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
 #[must_use]
 pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "host-conv-kernel".into(), settings: 2 }, Box::new(move |s| p.sdot.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "host-conv-kernel".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.sdot.store(s == 1, Ordering::Relaxed)))
 }
 
 /// The host-path switches a graph on `device` exposes, writing `p`.
@@ -188,7 +211,7 @@ pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool
     if !crate::backend::is_flex(device) {
         return Vec::new();
     }
-    let mut v = Vec::new();
+    let mut v = vec![int_prefill_knob(p)];
     if has_gdn {
         v.push(fused_gdn_knob(p));
     }
@@ -275,6 +298,17 @@ mod tests {
         }
         // Nothing leaked to this thread or the process.
         assert!(gdn_on() && twin_on() && !conv_prefers_sdot());
+    }
+
+    #[test]
+    fn prefill_int_is_judged_on_quality_alone() {
+        let read = || usize::from(int_prefill_on());
+        // The sample cannot time the prefill arms (they race per site):
+        // an acceptable setting is taken even when the sample is no faster.
+        assert_eq!(pick(probe(int_prefill_knob, read, |_| 5, |_| false)), (1, 1));
+        // A worse one is never taken, however fast.
+        assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
+        assert!(!int_prefill_on());
     }
 
     #[test]

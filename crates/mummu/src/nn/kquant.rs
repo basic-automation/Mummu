@@ -1599,6 +1599,13 @@ impl Site {
         if m == 1 {
             return self.integer(x);
         }
+        // Host prefill: the activation-quantizing arms (integer, panels)
+        // only where the model's judge accepted them
+        // ([`crate::flex::switches::int_prefill_on`]); otherwise the exact
+        // f32-activation arm, whatever the clock says.
+        if self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
+            return self.dequantized(x);
+        }
         let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
         match self.route[b].load(Ordering::Relaxed) {
             1 => self.integer(x),
@@ -1872,6 +1879,7 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
         crate::auto::Knob {
             name: "weights-precision".into(),
             settings: modes.len(),
+            raced_inside: false,
         },
         Box::new(move |s| {
             let mode = modes.get(s).copied().unwrap_or(NATIVE);

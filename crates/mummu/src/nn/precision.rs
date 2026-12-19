@@ -131,7 +131,7 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
         return None;
     }
     Some((
-        crate::auto::Knob { name: "float-linears".into(), settings: 3 },
+        crate::auto::Knob { name: "float-linears".into(), settings: 3, raced_inside: false },
         Box::new(move |s| {
             let mode = match s {
                 1 => Q8,

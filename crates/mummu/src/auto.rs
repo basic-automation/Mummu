@@ -56,6 +56,11 @@ pub enum Output {
     /// Per-probe correctness of a task set ([`crate::eval::run_probes`]):
     /// at most [`TASK_MAX_DROP`] fewer probes right than full precision.
     Task { correct: Vec<bool> },
+    /// Several outputs of one sample judged separately, the worst one
+    /// deciding: a loss confined to one part (e.g. a causal LM's batched
+    /// prefill rows vs its one-token decode rows) is never averaged away by
+    /// the parts it does not touch.
+    Parts(Vec<Output>),
 }
 
 /// Largest acceptable rise in speech word error rate (absolute, 5 points).
@@ -85,6 +90,9 @@ impl Output {
                 let items: Vec<_> =
                     a.iter().zip(b).enumerate().map(|(i, (a, b))| (a, b, texts.get(i).map(String::as_str))).collect();
                 audio_distance(&items, *rate)
+            }
+            (Self::Parts(a), Self::Parts(b)) if a.len() == b.len() => {
+                a.iter().zip(b).map(|(a, b)| a.distance(b)).fold(0.0, f64::max)
             }
             (Self::Task { correct: a }, Self::Task { correct: b }) => {
                 let n = |v: &[bool]| v.iter().filter(|c| **c).count();
@@ -299,6 +307,12 @@ pub struct Knob {
     pub name: String,
     /// Number of settings (≥ 1).
     pub settings: usize,
+    /// The settings only unlock alternatives that race themselves where
+    /// they run (per site, on the shapes that site sees), so the sample
+    /// race would time the wrong thing (a short prompt cannot show a
+    /// prefill arm's gain): the knob is judged on quality alone and an
+    /// acceptable setting is taken without a sample race.
+    pub raced_inside: bool,
 }
 
 /// A setting must beat the incumbent by this share of its time to count as
@@ -314,7 +328,9 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
 /// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
-pub const KNOBS_KEY: &str = "knobs-v13";
+/// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
+/// integer / panel arms).
+pub const KNOBS_KEY: &str = "knobs-v14";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -404,6 +420,7 @@ pub fn search_knob_ordered<M: AutoModel>(
     let mut cur = 0;
     // Race-first: outputs of settings raced but not yet judged, in order.
     let mut pending: Vec<(usize, Output)> = Vec::new();
+    let inside = m.knobs().get(knob).is_some_and(|k| k.raced_inside);
     for s in 1..settings {
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
@@ -420,8 +437,13 @@ pub fn search_knob_ordered<M: AutoModel>(
             }
             d > 1.0
         };
-        if order == JudgeOrder::JudgeFirst && unacceptable(m, s, &out) {
+        if (order == JudgeOrder::JudgeFirst || inside) && unacceptable(m, s, &out) {
             break;
+        }
+        if inside {
+            // Speed is raced where the setting runs; quality was judged.
+            cur = s;
+            continue;
         }
         let (tc, t) = race(m, knob, cur, s)?;
         if trace {
@@ -594,6 +616,15 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// call, which [`tune_knobs`] makes with every knob exact) fed one token at
 /// a time; one logits row per position. Teacher-forced, so one changed
 /// token never cascades.
+///
+/// Two parts, judged separately ([`Output::Parts`]): the decode rows (the
+/// prompt's last row, then one row per continuation token) and the batched
+/// rows (prompt and continuation in one multi-row forward from an empty
+/// cache, every position's logits). The second is what prefill-only
+/// alternatives (activation-quantizing prefill kernels, …) change, so they
+/// are judged on the rows they produce, not only through the cache the
+/// decode rows read; a decode-only loss is not diluted by unaffected
+/// prefill rows either.
 pub struct LmSample {
     pub prompt: Vec<u32>,
     pub steps: usize,
@@ -624,6 +655,7 @@ impl LmSample {
         let mut cache = m.new_cache();
         let mut rows = host(m.forward(&self.prompt, 0, &mut cache, device))?;
         let vocab = rows.len();
+        let recorded = self.seq.get().is_some();
         let cont: Vec<u32> = match self.seq.get() {
             Some(s) => s.clone(),
             None => {
@@ -635,14 +667,23 @@ impl LmSample {
                     last = argmax(&r);
                     rows.extend(r);
                 }
-                let _ = self.seq.set(s);
-                return Ok(Output::Logits { rows, vocab });
+                let _ = self.seq.set(s.clone());
+                s
             }
         };
-        for (i, t) in cont.iter().enumerate() {
-            rows.extend(host(m.forward(&[*t], self.prompt.len() + i, &mut cache, device))?);
+        if recorded {
+            for (i, t) in cont.iter().enumerate() {
+                rows.extend(host(m.forward(&[*t], self.prompt.len() + i, &mut cache, device))?);
+            }
         }
-        Ok(Output::Logits { rows, vocab })
+        let decode = Output::Logits { rows, vocab };
+        // The batched part: one multi-row forward over prompt + continuation.
+        let all: Vec<u32> = self.prompt.iter().chain(&cont).copied().collect();
+        let batched = host(m.forward_rows(&all, 0, &mut m.new_cache(), device))?;
+        if batched.len() != all.len() * vocab {
+            return Ok(decode); // the model has no all-rows head: decode rows only
+        }
+        Ok(Output::Parts(vec![decode, Output::Logits { rows: batched, vocab }]))
     }
 }
 
@@ -699,7 +740,7 @@ pub const FFN_PROBE_STEPS: [usize; 4] = [1, 2, 4, 8];
 #[must_use]
 pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len() },
+        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len(), raced_inside: false },
         Box::new(move |s| pool.set_probe_stride(FFN_PROBE_STEPS[s.min(FFN_PROBE_STEPS.len() - 1)])),
     )
 }
@@ -708,7 +749,7 @@ pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
 #[must_use]
 pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len() },
+        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len(), raced_inside: false },
         Box::new(move |s| pool.set_keep_fraction(FFN_KEEP_STEPS[s.min(FFN_KEEP_STEPS.len() - 1)])),
     )
 }
@@ -1018,7 +1059,7 @@ fn tune_graph_knobs(
 #[must_use]
 pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "lookahead-prefetch".into(), settings: 2 },
+        Knob { name: "lookahead-prefetch".into(), settings: 2, raced_inside: false },
         Box::new(move |s| pool.set_prefetch(s == 1)),
     )
 }
@@ -1029,7 +1070,7 @@ pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usiz
 #[must_use]
 pub fn miss_split_knob(pool: Arc<crate::nn::ExpertPool>, device: burn::tensor::Device) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "moe-miss-split".into(), settings: 2 },
+        Knob { name: "moe-miss-split".into(), settings: 2, raced_inside: false },
         Box::new(move |s| pool.set_miss_split((s == 1).then(|| device.clone()))),
     )
 }
@@ -1073,7 +1114,7 @@ pub fn placement_knob_on(
     id: String,
 ) -> (Knob, Arc<dyn Fn(usize)>) {
     (
-        Knob { name: "hot-placement".into(), settings: tiers.len() + 1 },
+        Knob { name: "hot-placement".into(), settings: tiers.len() + 1, raced_inside: false },
         Arc::new(move |s| {
             pool.detach_placement();
             pool.set_cold_pool(None);
@@ -1168,7 +1209,7 @@ pub fn pool_knobs(
                         g[i] = s == 1;
                         set(if g[1] { 2 } else { usize::from(g[0]) });
                     });
-                    knobs.push((Knob { name: name.into(), settings: 2 }, set));
+                    knobs.push((Knob { name: name.into(), settings: 2, raced_inside: false }, set));
                 }
             }
             None => knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget)),
@@ -1566,7 +1607,7 @@ mod knob_tests {
         }
         fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
         fn knobs(&self) -> Vec<Knob> {
-            vec![Knob { name: "k".into(), settings: 5 }]
+            vec![Knob { name: "k".into(), settings: 5, raced_inside: false }]
         }
         fn set_knob(&mut self, _: usize, s: usize) {
             self.s = s;
@@ -1610,6 +1651,7 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
+        assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
         if crate::flex::kernels::vnni_available() {
             let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
             let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
