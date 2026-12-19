@@ -497,13 +497,15 @@ pub fn vnni_available() -> bool {
 /// An early 0.02 limit routed every production host GEMV to the slow exact
 /// path and silently gave the speedup back. 0.12 keeps the gate where it
 /// catches the genuinely pathological shape — a lone outlier owning each
-/// group predicts ~0.126 — and nothing real.
-pub const QUALITY_LIMIT: f32 = 0.12;
+/// group predicts ~0.126 — and nothing real. It is only the untuned
+/// default: auto sets the limit per model from its judge
+/// ([`super::switches::vnni_limit_knob`]).
+pub const QUALITY_LIMIT: f32 = super::switches::VNNI_LIMIT_DEFAULT;
 
-/// The effective dispatch limit ([`QUALITY_LIMIT`]).
+/// The effective dispatch limit (auto's pick, else [`QUALITY_LIMIT`]).
 #[must_use]
 pub fn quality_limit() -> f32 {
-    QUALITY_LIMIT
+    super::switches::vnni_limit()
 }
 
 /// `y = x · W` over the packed representation, integer fast path when legal,

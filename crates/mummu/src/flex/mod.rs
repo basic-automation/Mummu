@@ -11,3 +11,4 @@ pub mod head;
 pub mod insitu;
 pub mod kernels;
 pub mod registry;
+pub mod switches;
