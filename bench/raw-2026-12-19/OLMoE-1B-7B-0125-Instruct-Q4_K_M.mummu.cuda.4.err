@@ -1,0 +1,93 @@
+[mummu] gemv split for [2048 x 2048] (per_word 4, NBlocks): 0x810 at 0.011 ms
+[mummu] fused attention hd 128 group 1 t~1 kv~1: 2 planes x 1 rows, 1 splits at 0.013 ms
+[mummu] gemv split for [2048 x 1024] (per_word 4, NBlocks): 0x820 at 0.014 ms
+[mummu] gemv split for [1024 x 2048] (per_word 4, NBlocks): 0x120 at 0.012 ms
+[mummu] gemv split for [2048 x 50304] (per_word 4, NBlocks): 0x104 at 0.207 ms
+[mummu] fused attention hd 128 group 1 t~128 kv~128: 4 planes x 4 rows, 1 splits at 0.035 ms
+[mummu] fused attention hd 128 group 1 t~512 kv~512: 4 planes x 4 rows, 1 splits at 0.260 ms
+[mummu] fused attention hd 128 group 1 t~4096 kv~4096: 4 planes x 4 rows, 1 splits at 10.898 ms
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 536870912 bytes of device memory: out of device memory allocating 2045874176 bytes
+No backtrace available
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-common-0.11.0-pre.3/src/device/handle/channel.rs:94:14:
+Can't have an error when submitting a task: CallError(task panicked on device runner thread: failed to reserve 536870912 bytes of device memory: out of device memory allocating 2045874176 bytes
+No backtrace available)
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 536870912 bytes of device memory: out of device memory allocating 2045874176 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-common-0.11.0-pre.3/src/device/handle/channel.rs:94:14:
+Can't have an error when submitting a task: CallError(task panicked on device runner thread: failed to reserve 536870912 bytes of device memory: out of device memory allocating 2045874176 bytes
+No backtrace available)
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 8388608 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 8388608 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 798720 bytes of device memory: out of device memory allocating 16344576 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 8388608 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 8388608 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 19521536 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-common-0.11.0-pre.3/src/device/handle/channel.rs:94:14:
+Can't have an error when submitting a task: CallError(task panicked on device runner thread: failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available)
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-common-0.11.0-pre.3/src/device/handle/channel.rs:94:14:
+Can't have an error when submitting a task: CallError(task panicked on device runner thread: failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available)
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-common-0.11.0-pre.3/src/device/handle/channel.rs:94:14:
+Can't have an error when submitting a task: CallError(task panicked on device runner thread: failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available)
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread 'DSD-0-0' (420169) panicked at /home/physics515/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/cubecl-cuda-0.11.0-pre.3/src/compute/server.rs:244:35:
+failed to reserve 9760768 bytes of device memory: out of device memory allocating 261508096 bytes
+No backtrace available
+
+thread '<unnamed>' (422699) panicked at crates/mummu/src/nn/moe.rs:882:14:
+expert output read back: StorageAccess(Read("The server is in an invalid state\nCaused by:\n  An IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available"))
+
+thread '<unnamed>' (422692) panicked at crates/mummu/src/nn/moe.rs:882:14:
+expert output read back: StorageAccess(Read("The server is in an invalid state\nCaused by:\n  An IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  out of device memory allocating 16344576 bytes\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available"))
+
+thread '<unnamed>' (422690) panicked at crates/mummu/src/nn/moe.rs:882:14:
+expert output read back: StorageAccess(Read("The server is in an invalid state\nCaused by:\n  An IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  out of device memory allocating 16344576 bytes\nNo backtrace available"))
+
+thread '<unnamed>' (422694) panicked at crates/mummu/src/nn/moe.rs:882:14:
+expert output read back: StorageAccess(Read("The server is in an invalid state\nCaused by:\n  An IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available\nAn IO error happened\nCaused by:\n  couldn't find resource for that handle: Memory location was never initialized\nNo backtrace available"))
