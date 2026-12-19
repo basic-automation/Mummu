@@ -2237,6 +2237,32 @@ mod tests {
     /// The grouped range op on a native site: columns are the whole
     /// projection's columns; a row subset equals the projection of an input
     /// zeroed off those rows; the param's placeholder is never read.
+    /// The activation-quantizing prefill arms (Q8_K integer dot, panel
+    /// GEMM) stay within a bounded error of the exact f32-activation arm:
+    /// what the auto judge then prices in PPL is a small, not a broken,
+    /// difference.
+    #[test]
+    fn integer_prefill_arms_stay_close_to_exact() {
+        let device = crate::backend::cpu_device();
+        let (out, inp, m) = (64, 1024, 37);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "test-int-arms");
+        let s = site(&p.id).expect("site");
+        let mut r = 5u64;
+        let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+        let x = || Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        let v = |t: Tensor<2>| t.into_data().try_to_vec::<f32>().expect("f32");
+        let exact = v(s.dequantized(x()));
+        let norm = (exact.iter().map(|e| e * e).sum::<f32>() / exact.len() as f32).sqrt();
+        assert!(norm > 0.0);
+        for (name, got) in [("integer", v(s.integer(x()))), ("panels", v(s.panels(x())))] {
+            let rms = (got.iter().zip(&exact).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / exact.len() as f32).sqrt();
+            // Q8_K activations: ~1/127 of each 256-block's range.
+            assert!(rms / norm < 0.02, "{name}: relative RMS error {}", rms / norm);
+            assert!(got.iter().all(|g| g.is_finite()), "{name}: non-finite");
+        }
+    }
+
     #[test]
     fn range_op_on_a_native_site() {
         let device = crate::backend::cpu_device();

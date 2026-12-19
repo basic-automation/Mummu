@@ -103,8 +103,10 @@ impl Output {
                 // divergence from the reference, per token. A flipped
                 // near-tie top-1 costs what it costs in probability, not the
                 // whole budget (one flip in 50 rows used to score 1.0).
-                let (kl, agree) = logits_divergence(a, b, *vocab);
-                (kl / LOGITS_KL_LIMIT).max((1.0 - agree) / LOGITS_AGREE_SLACK)
+                // The 3% PPL budget ([`QUALITY_BUDGET`]); a loss inside
+                // one paired sigma is a tie (noise check, not tolerance).
+                let (loss, sigma) = logits_ppl_loss(a, b, *vocab);
+                if loss <= sigma { 0.0 } else { loss / QUALITY_BUDGET }
             }
             (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
                 let n = a.len() / dim;
@@ -125,7 +127,71 @@ impl Output {
     }
 }
 
-/// The text judge's divergence budget: mean KL(reference ‖ candidate) in
+impl Output {
+    /// Estimated relative perplexity loss of `self` against `base` and its
+    /// paired one-sigma noise, for outputs measured in log-probs (logits,
+    /// or parts of them: the worst part). `None` for other outputs.
+    #[must_use]
+    pub fn ppl_loss(&self, base: &Self) -> Option<(f64, f64)> {
+        match (self, base) {
+            (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => Some(logits_ppl_loss(a, b, *vocab)),
+            (Self::Parts(a), Self::Parts(b)) if a.len() == b.len() => {
+                let mut worst: Option<(f64, f64)> = None;
+                for (x, y) in a.iter().zip(b) {
+                    let l = x.ppl_loss(y)?;
+                    if worst.is_none_or(|w| l.0 - l.1 > w.0 - w.1) {
+                        worst = Some(l);
+                    }
+                }
+                worst
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Quality budget (user rule, 2026-12-19): accumulated quality loss may
+/// raise perplexity by at most 3%. The exact reference is Mummu's own
+/// full-precision path, which `examples/xkl` measures at parity with
+/// llama.cpp on the same file (within its paired sigma), so the budget
+/// against the reference is the budget against llama.cpp.
+pub const QUALITY_BUDGET: f64 = 0.03;
+
+/// Speed budget (the same rule, vice versa): accumulated end-to-end speed
+/// given up for quality is at most 3% of the fastest arm.
+pub const SPEED_BUDGET: f64 = 0.03;
+
+/// Teacher-forced relative perplexity loss of `cand` vs `base` and its
+/// paired sigma. Under the reference's own next-token distribution the
+/// expected rise in mean NLL per token is exactly KL(base ‖ cand), so the
+/// expected PPL ratio is `exp(mean KL)`; sigma is the paired standard
+/// error of that mean over rows (same tokens on both sides).
+#[must_use]
+pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
+    let rows = logits_kl_rows(cand, base, vocab);
+    let n = rows.len().max(1) as f64;
+    let mean = rows.iter().sum::<f64>() / n;
+    let var = rows.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    (mean.exp() - 1.0, mean.exp() * (var / n).sqrt())
+}
+
+/// Per-row KL(base ‖ cand) in nats.
+fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
+    let n = (base.len() / vocab.max(1)).min(cand.len() / vocab.max(1));
+    let log_softmax = |r: &[f32]| -> Vec<f64> {
+        let m = r.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let z = r.iter().map(|&v| (f64::from(v) - m).exp()).sum::<f64>().ln() + m;
+        r.iter().map(|&v| f64::from(v) - z).collect()
+    };
+    (0..n)
+        .map(|i| {
+            let (la, lb) = (log_softmax(&cand[i * vocab..(i + 1) * vocab]), log_softmax(&base[i * vocab..(i + 1) * vocab]));
+            lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0)
+        })
+        .collect()
+}
+
+/// Speculation's divergence budget ([`crate::spec`]): mean KL(reference ‖ candidate) in
 /// nats per teacher-forced token. Set from measured noise (the sample
 /// below, 2026-12-13): near-lossless changes measure 0.0003 (Q8 linears of
 /// Qwen3.5-2B, BF16 and Q8_0 sources) to 0.0057 (a Q4_K_M file's native
@@ -135,9 +201,6 @@ impl Output {
 /// reading and 15x under the lossy one.
 pub const LOGITS_KL_LIMIT: f64 = 0.01;
 
-/// Top-1 agreement may fall this far below 1 before it alone rejects
-/// (near-lossless settings measured 0.96-0.98; Q4 linears 0.80-0.84).
-pub const LOGITS_AGREE_SLACK: f64 = 0.10;
 
 /// Teacher-forced next-token divergence of `cand` from `base` (rows of
 /// `vocab` logits over the same token sequence): the mean KL(base ‖ cand)
@@ -319,6 +382,12 @@ pub struct Knob {
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
+thread_local! {
+    /// End-to-end speed given up for quality so far this tune (share of the
+    /// faster arm), against [`SPEED_BUDGET`].
+    static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
 /// Prefix of the persisted knob picks (bump when their meaning changes).
 /// v9: `weights-precision` plus `ffn-router-sample` and keep-all as a timed
 /// candidate, in one bump. v10: `moe-miss-split` / placement target the
@@ -329,8 +398,9 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
 /// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
 /// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
-/// integer / panel arms).
-pub const KNOBS_KEY: &str = "knobs-v14";
+/// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
+/// budgets and the % speed vs % quality trade (picks judged by mean KL before).
+pub const KNOBS_KEY: &str = "knobs-v15";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -421,6 +491,8 @@ pub fn search_knob_ordered<M: AutoModel>(
     // Race-first: outputs of settings raced but not yet judged, in order.
     let mut pending: Vec<(usize, Output)> = Vec::new();
     let inside = m.knobs().get(knob).is_some_and(|k| k.raced_inside);
+    // The incumbent's (PPL loss, sigma) vs `base`: setting 0 is the reference.
+    let mut cur_loss = (0.0f64, 0.0f64);
     for s in 1..settings {
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
@@ -440,12 +512,48 @@ pub fn search_knob_ordered<M: AutoModel>(
         if (order == JudgeOrder::JudgeFirst || inside) && unacceptable(m, s, &out) {
             break;
         }
-        if inside {
-            // Speed is raced where the setting runs; quality was judged.
+        // Quality of this setting and of the incumbent (relative PPL loss
+        // beyond one paired sigma; `None` for non-log-prob outputs).
+        let loss = out.ppl_loss(base);
+        let dq = match loss {
+            Some((l, sg)) => {
+                let (lc, sc) = cur_loss;
+                let d = l - lc;
+                // Inside one paired sigma: a tie (goes to the faster arm).
+                if d.abs() <= sg.max(sc) { Some(0.0) } else { Some(d) }
+            }
+            None => None,
+        };
+        if inside && dq.is_none_or(|d| d <= 0.0) {
+            // Speed is raced where the setting runs (a short sample cannot
+            // show a prefill arm's gain); quality tied or better.
             cur = s;
+            cur_loss = loss.unwrap_or(cur_loss);
             continue;
         }
         let (tc, t) = race(m, knob, cur, s)?;
+        // The trade (user rule, 2026-12-19): % speed vs % quality.
+        let gain = tc / t - 1.0;
+        let take = match dq {
+            Some(d) if d > 0.0 && t < tc => {
+                let left = SPEED_BUDGET - SPEED_GIVEN_UP.with(std::cell::Cell::get);
+                let take = gain > d || gain > left;
+                if trace {
+                    eprintln!(
+                        "mummu::auto: knob {knob} {}: speed +{:.2}% vs quality -{:.2}% -> {}",
+                        m.describe_knob(knob, s),
+                        gain * 100.0,
+                        d * 100.0,
+                        if take { "faster" } else { "better quality" },
+                    );
+                }
+                if !take {
+                    SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
+                }
+                Some(take)
+            }
+            _ => None,
+        };
         if trace {
             eprintln!(
                 "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms",
@@ -455,7 +563,10 @@ pub fn search_knob_ordered<M: AutoModel>(
                 tc * 1e3,
             );
         }
-        if t < tc * (1.0 - KNOB_SPEED_MARGIN) {
+        if take == Some(false) {
+            continue;
+        }
+        if take == Some(true) || t < tc * (1.0 - KNOB_SPEED_MARGIN) {
             if order == JudgeOrder::RaceFirst {
                 pending.push((s, out));
                 // Judge the skipped milder settings first, then this one:
@@ -467,6 +578,7 @@ pub fn search_knob_ordered<M: AutoModel>(
                 pending.clear();
             }
             cur = s;
+            cur_loss = loss.unwrap_or(cur_loss);
         } else if s == 1 && t >= tc {
             break; // the mildest step buys nothing: skip the family
         } else if order == JudgeOrder::RaceFirst {
@@ -543,6 +655,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
     }
     let t0 = std::time::Instant::now();
+    SPEED_GIVEN_UP.with(|c| c.set(0.0));
     (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
     // Full-precision reference: the quality bar every knob is judged by.
     let base = match (quant, reference) {
@@ -1620,6 +1733,73 @@ mod knob_tests {
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 3);
         assert_eq!(m.s, 3);
+    }
+
+    /// Setting 1 loses ~2.7% PPL (every row's logit gap 1 -> 0.5) at
+    /// `ms[s]` ms per sample.
+    struct Trade {
+        s: usize,
+        ms: [u64; 2],
+    }
+
+    impl AutoModel for Trade {
+        fn weights_id(&self) -> String {
+            "trade".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            let gap = if self.s == 1 { 0.5 } else { 1.0 };
+            let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
+            Ok(Output::Logits { rows, vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    #[test]
+    fn ppl_loss_is_exp_kl_and_ties_inside_sigma() {
+        let base = Trade { s: 0, ms: [0, 0] }.run_sample().unwrap();
+        let worse = Trade { s: 1, ms: [0, 0] }.run_sample().unwrap();
+        let (l, sg) = worse.ppl_loss(&base).unwrap();
+        assert!((0.02..0.03).contains(&l), "loss {l}");
+        assert!(sg < 1e-9, "identical rows have no spread");
+        // Inside the 3% budget.
+        assert!(worse.acceptable(&base));
+        assert_eq!(base.distance(&base), 0.0);
+    }
+
+    #[test]
+    fn trade_takes_faster_arm_when_gain_beats_loss() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        // +150% speed for -2.7% quality: faster arm.
+        let mut m = Trade { s: 0, ms: [20_000, 8_000] };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    #[test]
+    fn trade_keeps_quality_when_loss_beats_gain() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        // +1% speed for -2.7% quality: better-quality arm, and the 1% given
+        // up is charged to the speed budget.
+        let mut m = Trade { s: 0, ms: [40_400, 40_000] };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        let used = SPEED_GIVEN_UP.with(std::cell::Cell::get);
+        assert!(used > 0.0 && used < 0.03, "speed given up {used}");
+        // With the speed budget spent, the faster arm wins inside the
+        // quality budget.
+        SPEED_GIVEN_UP.with(|c| c.set(0.03));
+        let mut m = Trade { s: 0, ms: [40_400, 40_000] };
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
     }
 
     #[test]

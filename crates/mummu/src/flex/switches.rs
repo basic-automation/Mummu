@@ -304,7 +304,8 @@ mod tests {
     fn prefill_int_is_judged_on_quality_alone() {
         let read = || usize::from(int_prefill_on());
         // The sample cannot time the prefill arms (they race per site):
-        // an acceptable setting is taken even when the sample is no faster.
+        // a setting tied on quality is taken even when the sample is no
+        // faster (a quality tie goes to the faster arm, raced per site).
         assert_eq!(pick(probe(int_prefill_knob, read, |_| 5, |_| false)), (1, 1));
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
