@@ -355,13 +355,17 @@ mod cube_impl {
     }
 
     /// Plane `row`'s dot product of `x` row `m` with weight `w` row `row`
-    /// (this lane's share; the caller plane-sums).
+    /// (this lane's share; the caller plane-sums). `x` is read `N` floats
+    /// per load: every decoded run of 4 values is contiguous and 4-aligned,
+    /// so `N = 4` turns 4 scalar loads into one vector load (raced by
+    /// [`rows_for`]).
     #[cube]
-    fn row_dot(w: &Tensor<u32>, x: &Tensor<f32>, row: usize, xrow: usize, #[comptime] code: u32, #[comptime] unroll: u32) -> f32 {
+    fn row_dot<N: Size>(w: &Tensor<u32>, x: &Tensor<Vector<f32, N>>, row: usize, xrow: usize, #[comptime] code: u32, #[comptime] unroll: u32) -> f32 {
         let lane = usize::cast_from(UNIT_POS_X);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
         let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let vs = N::value();
         // Lanes per block, blocks per plane step.
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
@@ -384,8 +388,20 @@ mod cube_impl {
                     decode(w, row_w + bb * bw, t, &mut vals, &mut pos, code);
                     let xb = xrow + bb * bv;
                     #[unroll]
-                    for i in 0..nv {
-                        acc += vals[i] * x[xb + pos[i]];
+                    for g in 0..comptime!(nv / 4) {
+                        let base = xb + pos[4 * g];
+                        if comptime!(vs == 4) {
+                            let xv = x[base / 4];
+                            #[unroll]
+                            for i in 0..4usize {
+                                acc += vals[4 * g + i] * xv.extract(i);
+                            }
+                        } else {
+                            #[unroll]
+                            for i in 0..4usize {
+                                acc += vals[4 * g + i] * x[base + i].extract(0usize);
+                            }
+                        }
                     }
                 }
             }
@@ -399,11 +415,11 @@ mod cube_impl {
     /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
     /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`).
     #[cube(launch)]
-    fn kq_gemv_kernel(
+    fn kq_gemv_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
         aux: &Tensor<f32>,
-        x: &Tensor<f32>,
+        x: &Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
         #[comptime] code: u32,
         #[comptime] code2: u32,
@@ -419,9 +435,9 @@ mod cube_impl {
         let mut acc = 0.0f32;
         let mut acc2 = 0.0f32;
         if row < n_out {
-            acc = row_dot(w, x, row, xrow, code, unroll);
+            acc = row_dot::<N>(w, x, row, xrow, code, unroll);
             if comptime!(epi == 2) {
-                acc2 = row_dot(w2, x, row, xrow, code2, unroll);
+                acc2 = row_dot::<N>(w2, x, row, xrow, code2, unroll);
             }
         }
         let total = plane_sum(acc);
@@ -505,17 +521,42 @@ mod cube_impl {
 
     type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
 
+    /// Launch config packing: rows per workgroup in bits 0..8, blocks per
+    /// lane step in bits 8..16, and [`CFG_VEC4`] for 4-wide `x` loads.
+    const CFG_ROWS_MASK: u32 = 0xff;
+    const CFG_UNROLL_SHIFT: u32 = 8;
+    const CFG_VEC4: u32 = 1 << 16;
+
+    fn cfg_rows(c: u32) -> u32 {
+        c & CFG_ROWS_MASK
+    }
+    fn cfg_unroll(c: u32) -> u32 {
+        ((c >> CFG_UNROLL_SHIFT) & 0xff).max(1)
+    }
+    fn cfg_vec4(c: u32) -> bool {
+        c & CFG_VEC4 != 0
+    }
+
+    /// Tests force one launch config (bypassing the race and its cache) so
+    /// the scalar and vector paths are both exercised deterministically.
+    #[cfg(test)]
+    pub(super) static FORCE_CONFIG: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
     /// Launch shape — rows (planes) per workgroup in the low byte, blocks
     /// per lane step above it: timed once per (device, shape, kinds,
     /// epilogue).
     fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32, u32), launch: &dyn Fn(u32)) -> u32 {
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+        #[cfg(test)]
+        if let Some(c) = *FORCE_CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return c;
+        }
         let cache = CACHE.get_or_init(Default::default);
         if let Some(&r) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return r;
         }
         let mut best = (1u32, f64::INFINITY);
-        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << 8))) {
+        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]) {
             let rows = config;
             launch(rows);
             let _ = cubecl::future::block_on(client.sync());
@@ -529,7 +570,16 @@ mod cube_impl {
                 best = (rows, ms);
             }
         }
-        eprintln!("[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step at {:.3} ms", key.2, key.1, key.3, best.0 & 0xff, best.0 >> 8, best.1);
+        eprintln!(
+            "[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
+            key.2,
+            key.1,
+            key.3,
+            cfg_rows(best.0),
+            cfg_unroll(best.0),
+            if cfg_vec4(best.0) { 4 } else { 1 },
+            best.1
+        );
         cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
         best.0
     }
@@ -553,12 +603,21 @@ mod cube_impl {
         let w2 = w2.unwrap_or(w);
         let aux = aux.unwrap_or(&x);
         let launch = |config: u32| {
-            let (rows, unroll) = (config & 0xff, (config >> 8).max(1));
+            let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+            // Vector loads read x[base / 4] where base = row * stride + the
+            // start of a decoded 4-run. Every k-quant layout decodes runs
+            // of 4 consecutive values starting at a multiple of 4 inside a
+            // 32/256-value block, so base is 4-aligned whenever the row
+            // stride is; `x` is made contiguous above, so its row stride is
+            // k_len. Fall back to scalar loads otherwise.
+            debug_assert_eq!(x.meta.strides()[0], k_len, "x is contiguous");
+            let vs = if cfg_vec4(config) && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
             let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
             kq_gemv_kernel::launch::<R>(
                 &client,
                 CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
                 CubeDim::new_2d(32, rows),
+                vs,
                 w.clone().into_tensor_arg(),
                 w2.clone().into_tensor_arg(),
                 aux.clone().into_tensor_arg(),
@@ -814,6 +873,17 @@ mod tests {
             for m in [1usize, 3] {
                 let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
                 let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+                // Scalar and 4-wide loads do the same multiply-adds in the
+                // same order: force each and require identical output.
+                let forced = |c: u32| -> Vec<f32> {
+                    *super::cube_impl::FORCE_CONFIG.lock().unwrap() = Some(c);
+                    let y = g.gemv(x.clone()).into_data().convert::<f32>().try_into_vec().unwrap();
+                    *super::cube_impl::FORCE_CONFIG.lock().unwrap() = None;
+                    y
+                };
+                for c in [0x0101u32, 0x0402] {
+                    assert_eq!(forced(c), forced(c | (1 << 16)), "{kind:?} m{m} config {c:#x}: vector loads match scalar");
+                }
                 let y: Vec<f32> = g.gemv(x).into_data().convert::<f32>().try_into_vec().unwrap();
                 for r in 0..m {
                     for o in 0..out {
