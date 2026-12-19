@@ -271,6 +271,57 @@ pub struct LoadedOlmoe {
 }
 
 impl LoadedOlmoe {
+    /// Every layer's experts as rows of executors for the shared
+    /// [`ExpertPool`]: a per-expert layer's triples as loaded (one resident
+    /// [`crate::nn::DeviceExpert`] each, at the precision they were loaded
+    /// at — no re-rounding); a fused bank's members sliced out of it (f32).
+    #[must_use]
+    pub fn expert_rows(&self) -> Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>> {
+        use crate::nn::{DeviceExpert, ExpertExec};
+        use std::sync::Arc;
+        let exec = |w: ExpertWeights| -> Arc<dyn ExpertExec> {
+            let g = w.gate.val();
+            let device = g.device();
+            let precision = crate::nn::kquant::precision_of(&w.gate);
+            let [h, i] = g.dims();
+            // A native site holds its file blocks; else one byte a
+            // parameter packed, four float.
+            let native: Option<u64> =
+                [&w.gate, &w.up, &w.down].iter().map(|p| crate::nn::kquant::site(&p.id).map(|s| s.bytes() as u64)).sum();
+            let bytes = native.unwrap_or_else(|| {
+                (3 * h * i) as u64
+                    * match precision {
+                        crate::pack::Precision::F32 => 4,
+                        _ => 1,
+                    }
+            });
+            let tier = crate::tier::Tier { device: 0, precision };
+            Arc::new(DeviceExpert::new(w, device, tier, bytes))
+        };
+        self.model
+            .layers
+            .iter()
+            .map(|l| match &l.mlp {
+                MoeFfn::PerExpert(m) => m.experts.iter().cloned().map(exec).collect(),
+                MoeFfn::Fused(bank) => {
+                    let member = |t: &burn::module::Param<Tensor<3>>, e: usize| {
+                        let [_, out, inp] = t.dims();
+                        burn::module::Param::from_tensor(t.val().narrow(0, e, 1).reshape([out, inp]).swap_dims(0, 1))
+                    };
+                    (0..bank.experts.gate.dims()[0])
+                        .map(|e| {
+                            exec(ExpertWeights {
+                                gate: member(&bank.experts.gate, e),
+                                up: member(&bank.experts.up, e),
+                                down: member(&bank.experts.down, e),
+                            })
+                        })
+                        .collect()
+                }
+            })
+            .collect()
+    }
+
     /// The model as an onboarded graph — the path every forward runs.
     pub fn onboarded(&self) -> &crate::onboard::Graph {
         self.graph.get_or_init(|| crate::onboard::ingest::olmoe(self))
@@ -658,7 +709,7 @@ impl LoadedOlmoe {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Speculative decoding through the shared driver equals plain greedy
@@ -700,6 +751,12 @@ mod tests {
         let (mut a, mut b) = (m.new_cache(), m.new_cache());
         let prompt: Vec<u32> = vec![50279, 29, 4537, 49651, 187, 1276, 310, 253, 5347, 273, 6181, 32, 187, 29, 93, 515, 5567, 49651, 187];
         crate::onboard::tests::real_parity("olmoe q4", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
+    }
+
+    /// A fused toy model ([`toy_config`]).
+    pub(crate) fn toy_for_tests(device: &Device) -> LoadedOlmoe {
+        let cfg = toy_config();
+        LoadedOlmoe { model: build(&cfg, true, Experts::Fused, device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
     }
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
@@ -1882,42 +1939,11 @@ impl LoadedOlmoe {
     /// the pool's knobs (top-k, prefetch, placement) apply. A fused or
     /// already-pooled model is returned as is.
     #[must_use]
-    pub fn pooled(mut self) -> Self {
-        use crate::nn::{DeviceExpert, ExpertExec};
+    pub fn pooled(self) -> Self {
         if self.pool.is_some() || !self.model.layers.iter().all(|l| matches!(l.mlp, MoeFfn::PerExpert(_))) {
             return self;
         }
-        let rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = self
-            .model
-            .layers
-            .iter_mut()
-            .map(|l| {
-                let experts = l.mlp.experts_mut().expect("per-expert layer");
-                experts
-                    .iter()
-                    .map(|w| {
-                        let g = w.gate.val();
-                        let device = g.device();
-                        let precision = crate::nn::kquant::precision_of(&w.gate);
-                        let [h, i] = g.dims();
-                        // A native site holds its file blocks; else one
-                        // byte a parameter packed, four float.
-                        let native: Option<u64> = [&w.gate, &w.up, &w.down]
-                            .iter()
-                            .map(|p| crate::nn::kquant::site(&p.id).map(|s| s.bytes() as u64))
-                            .sum();
-                        let bytes = native.unwrap_or_else(|| {
-                            (3 * h * i) as u64 * match precision {
-                                crate::pack::Precision::F32 => 4,
-                                _ => 1,
-                            }
-                        });
-                        let tier = crate::tier::Tier { device: 0, precision };
-                        std::sync::Arc::new(DeviceExpert::new(w.clone(), device, tier, bytes)) as std::sync::Arc<dyn ExpertExec>
-                    })
-                    .collect()
-            })
-            .collect();
+        let rows = self.expert_rows();
         self.with_pool(std::sync::Arc::new(crate::nn::ExpertPool::new(rows)))
     }
 

@@ -11,7 +11,7 @@ use super::ir::{AttnKind, Block, Folds, Graph, Head, Modality, Origin, Rope, Rot
 use crate::models::qwen2::LoadedQwen2;
 use crate::models::minilm::LoadedMiniLm;
 use crate::models::qwen3::{LoadedQwen3, Qwen3, Qwen3Config};
-use crate::nn::{ExpertPool, MoeFfn, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv, SwiGluMlp};
+use crate::nn::{ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv, SwiGluMlp};
 
 /// The residual stream.
 const X: usize = 0;
@@ -46,9 +46,6 @@ struct PreNormLayer {
 enum Ffn {
     /// Dense `SwiGLU` — converted to experts on ingest.
     Dense(SwiGluMlp),
-    /// A checkpoint's own `MoE` (router + experts), its expert compute in
-    /// the model's [`crate::nn::ExpertPool`] row when it has one.
-    Moe { ffn: MoeFfn, top_k: usize, norm_topk_prob: bool, pool: Option<(Arc<ExpertPool>, usize)> },
     /// A routed mixture whose routed and shared experts are one row of a
     /// shared pool ([`Block::Routed`]).
     Routed(super::ir::RoutedFfn),
@@ -97,7 +94,7 @@ impl PreNormDecoder {
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Dense(m) => Some(m.clone()),
-                Ffn::Moe { .. } | Ffn::Routed(_) => None,
+                Ffn::Routed(_) => None,
             })
             .collect();
         let folds: Vec<Option<crate::nn::hadamard::LayerHadamard>> = self
@@ -142,10 +139,6 @@ impl PreNormDecoder {
                     // A far tier also reads the residual (probe, lookahead verify).
                     let inputs: &[usize] = if part.pool.has_far(part.layer) { &[H, X] } else { &[H] };
                     let f = g.push(Block::Ffn(part), inputs, H, Origin::Partitioned { score: 1.0 });
-                    g.tag(f, Tag::new(format!("ffn_out-{li}")));
-                }
-                Ffn::Moe { ffn, top_k, norm_topk_prob, pool } => {
-                    let f = g.push(Block::Moe { ffn, top_k, norm_topk_prob, pool }, &[H], H, Origin::Exact);
                     g.tag(f, Tag::new(format!("ffn_out-{li}")));
                 }
                 Ffn::Routed(r) => {
@@ -422,7 +415,7 @@ fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwe
         router: l.router.clone().expect("a routed layer has a router"),
         n_experts: x.n_experts,
         top_k: x.top_k,
-        route: crate::models::qwen4exp::experts::route_members,
+        route: super::ir::Gate::Host(crate::models::qwen4exp::experts::route_members),
         pool: Arc::clone(&x.pool),
         layer: li,
         shared_gate: l.shared_gate.clone(),
@@ -495,11 +488,14 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
 }
 
 /// An `OLMoE` checkpoint (GQA with q/k norm + a softmax top-k `MoE`) as a
-/// graph. Its experts stay where the loader put them — in the model's
-/// [`ExpertPool`] when it has one.
+/// graph. Its experts are rows of the shared [`ExpertPool`] (the model's
+/// own pool, or one built here from its experts), routed like every other
+/// native `MoE` ([`Block::Routed`]).
 #[must_use]
 pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
     let c = &m.config;
+    let pool = m.pool.clone().unwrap_or_else(|| Arc::new(ExpertPool::new(m.expert_rows())));
+    let n = m.model.layers.len();
     PreNormDecoder {
         embed: m.model.embed_tokens.clone(),
         layers: m
@@ -511,12 +507,16 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
                 attn_norm: l.input_layernorm.clone(),
                 attn: Mixer::Attn(l.self_attn.clone()),
                 ffn_norm: l.post_attention_layernorm.clone(),
-                ffn: Ffn::Moe {
-                    ffn: l.mlp.clone(),
+                ffn: Ffn::Routed(super::ir::RoutedFfn {
+                    router: l.mlp.router().clone(),
+                    n_experts: c.num_experts,
                     top_k: c.num_experts_per_tok,
-                    norm_topk_prob: c.norm_topk_prob,
-                    pool: m.pool.as_ref().map(|p| (Arc::clone(p), li)),
-                },
+                    route: super::ir::Gate::Softmax { norm_topk_prob: c.norm_topk_prob },
+                    pool: Arc::clone(&pool),
+                    layer: li,
+                    shared_gate: None,
+                    next_router: (li + 1 < n).then(|| m.model.layers[li + 1].mlp.router().clone()),
+                }),
                 had: None,
                 device: None,
                 remote: None,
@@ -624,7 +624,7 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
                 router: l.router.clone(),
                 n_experts: c.expert_count,
                 top_k: c.expert_used_count,
-                route: crate::models::qwen4exp::experts::route_members,
+                route: super::ir::Gate::Host(crate::models::qwen4exp::experts::route_members),
                 pool: Arc::clone(&m.pool),
                 layer: li,
                 shared_gate: Some(l.shared_expert_gate.clone()),
@@ -712,7 +712,7 @@ pub fn qwen4exp_mtp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Option<Graph
             router: l.router.clone(),
             n_experts: c.expert_count,
             top_k: c.expert_used_count,
-            route: crate::models::qwen4exp::experts::route_members,
+            route: super::ir::Gate::Host(crate::models::qwen4exp::experts::route_members),
             pool: Arc::clone(&m.pool),
             layer: li,
             shared_gate: Some(l.shared_expert_gate.clone()),
