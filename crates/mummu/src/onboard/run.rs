@@ -218,7 +218,73 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        self.run_from(ids, None, past, cache, device, until)
+        let chunk = self.prefill_chunk(ids.len(), past, device);
+        if chunk >= ids.len() {
+            return self.run_from(ids, None, past, cache, device, until);
+        }
+        // A long prefill whose one-shot transients would not fit the
+        // accelerator's free memory runs through the cache a piece at a
+        // time (attention `chunk x (past + chunk)`; the same math as one
+        // shot). Rows the head or hidden output kept per piece are joined;
+        // a last-row-only output keeps the final piece's.
+        let mut outs = Vec::new();
+        let mut at = past;
+        for piece in ids.chunks(chunk) {
+            outs.push((piece.len(), self.run_from(piece, None, at, cache, device, until)));
+            at += piece.len();
+        }
+        let every = outs.iter().all(|(n, r)| match r {
+            Ok(t) => t.dims()[0] == *n,
+            Err(t) => t.dims()[1] == *n,
+        });
+        if !every {
+            return outs.pop().expect("at least one piece").1;
+        }
+        let (oks, errs): (Vec<_>, Vec<_>) = outs.into_iter().map(|(_, r)| r).partition(Result::is_ok);
+        if errs.is_empty() {
+            Ok(Tensor::cat(oks.into_iter().map(|r| r.ok().expect("ok")).collect(), 0))
+        } else {
+            Err(Tensor::cat(errs.into_iter().map(|r| r.err().expect("err")).collect(), 1))
+        }
+    }
+
+    /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
+    /// transients (every attention node's scores, softmax and mask over
+    /// `t x (past + t)`, and the head's logits rows) would exceed half the
+    /// accelerator's free memory, then the largest power of two that fits
+    /// (at least 64). Host runs and graphs whose state cannot advance a
+    /// piece at a time run in one shot.
+    fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
+        if t <= 64 || crate::backend::is_flex(device) || self.state.is_empty() {
+            return t;
+        }
+        if !self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta)) {
+            return t;
+        }
+        let heads = self
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.block {
+                Block::Attn { shape, .. } => Some(shape.num_heads),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0) as u64;
+        let bytes = |c: usize| -> u64 {
+            let c = c as u64;
+            4 * c * ((past as u64 + c) * (3 * heads + 1) + self.vocab as u64)
+        };
+        let Some(free) = crate::vram::memory().map(|m| m.free / 2) else {
+            return t;
+        };
+        if bytes(t) <= free {
+            return t;
+        }
+        let mut c = t.next_power_of_two() / 2;
+        while c > 64 && bytes(c) > free {
+            c /= 2;
+        }
+        c.max(64)
     }
 
     /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).

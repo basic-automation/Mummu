@@ -1520,8 +1520,11 @@ pub struct Site {
     /// Per row-count bucket (`m` rounded up to a power of two): 0 not yet
     /// known, 1 the integer kernel, 2 dequantize-then-matmul (transient
     /// f32; both exact to the file's blocks, the second without the Q8
-    /// activation rounding). Read from [`route_verdict`] on first use.
-    route: [AtomicU8; 12],
+    /// activation rounding). Raced once per bucket on first use, and
+    /// shared by every site of the same shape, block kind and device (an
+    /// expert bank's members, a model's repeated layers): the kernels'
+    /// cost depends on nothing else, so one race answers for all of them.
+    route: Arc<[AtomicU8; 12]>,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1547,6 +1550,16 @@ pub fn supported(device: &Device) -> bool {
     crate::backend::is_flex(device) || super::kquant_gpu::supported(device)
 }
 
+/// The prefill route table shared by sites of `w`'s shape and kind on
+/// `device` ([`Site::route`]).
+fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 12]> {
+    type Key = (usize, usize, String, String);
+    static R: OnceLock<Mutex<HashMap<Key, Arc<[AtomicU8; 12]>>>> = OnceLock::new();
+    let key = (w.inp, w.out, format!("{:?}", w.kind), format!("{device:?}"));
+    let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    m.entry(key).or_default().clone()
+}
+
 /// Register `w` under `id` in `group` (the weights id its precision knob
 /// is tuned under) and return the param's placeholder value: a zero-stride
 /// `[in, out]` tensor (the shape, no bytes).
@@ -1558,12 +1571,13 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     if gpu.is_some() {
         w.bytes.release_resident();
     }
+    let route = shared_route(&w, device);
     let s = Site {
         w,
         gpu,
         mode: AtomicU8::new(NATIVE),
         alt: Mutex::new(None),
-        route: Default::default(),
+        route,
         device: device.clone(),
         group: group.to_string(),
     };
