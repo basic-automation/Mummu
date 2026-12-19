@@ -112,10 +112,6 @@ fn keep_all_on_real_weights() {
         assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
         // Packed experts: the grouped routed decode vs the per-expert loop.
         let q = mummu::models::olmoe::load_from_gguf_quantized(&p, &device, mummu::quant::QuantPolicy::Q4).expect("olmoe q4");
-        // One settling run first: the k-quant prefill route race answers
-        // its first call with the integer arm and later calls with the
-        // winner, so both compared runs must come after it.
-        let _ = run(&q);
         let grouped = run(&q);
         mummu::nn::set_experts_only(true);
         let alone = run(&q);

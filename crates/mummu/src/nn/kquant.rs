@@ -1614,11 +1614,17 @@ impl Site {
                     "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms",
                     self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3
                 );
-                let route = if td < ti { 2 } else { 1 };
-                self.route[b].store(route, Ordering::Relaxed);
-                // The racing call answers with the integer arm (the reference),
-                // so the first output never depends on which arm won.
-                self.integer(x)
+                let mine = if td < ti { 2 } else { 1 };
+                // One route per bucket: the first racer to finish decides
+                // (sites of one shape share the route, and their races can
+                // run concurrently). Every call, the racing one included,
+                // answers with the decided route, so a site's bits never
+                // depend on which call raced.
+                let route = match self.route[b].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => mine,
+                    Err(r) => r,
+                };
+                if route == 2 { self.dequantized(x) } else { self.integer(x) }
             }
         }
     }
