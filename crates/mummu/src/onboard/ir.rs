@@ -452,6 +452,11 @@ pub struct Graph {
     /// This graph's host-path picks ([`crate::flex::switches`]), installed
     /// around every run so another model's picks never apply here.
     pub host: Arc<crate::flex::switches::Profile>,
+    /// The pool a multi-token forward (a prompt) runs on,
+    /// raced separately on a prefill: a prompt is compute-bound where a
+    /// decode step is bandwidth-bound, so their best thread counts differ.
+    /// [`Self::pool`] until auto has raced it.
+    pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
 }
 
 impl Graph {
@@ -500,6 +505,7 @@ impl Graph {
             pool: Arc::default(),
             decode_session: crate::capture::SessionSlot::default(),
             host: Arc::default(),
+            prefill_pool: Arc::default(),
         }
     }
 

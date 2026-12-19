@@ -785,12 +785,16 @@ pub fn tune_graph(
     Ok(picks)
 }
 
-/// The graph's host pool: the fastest of pinned pools over the fastest
+/// The graph's host pools: the fastest of pinned pools over the fastest
 /// 2, 4, 8, … CPUs (V-cache CCD first, see [`crate::backend::cpus_ranked`])
-/// and the whole machine, timed on the sample's decode (cached per weights ×
-/// machine; a tune taken on a busy machine is redone on a quiet load). Run
-/// from [`crate::init`]'s idle-priority background the timing would be
-/// meaningless: there the pool is left alone and nothing is persisted.
+/// and the whole machine, raced twice: on the sample's decode for
+/// [`crate::onboard::Graph::pool`] and on a prompt-sized prefill for
+/// [`crate::onboard::Graph::prefill_pool`] (a decode step is bandwidth-bound
+/// and may tie at half the cores; a prompt is compute-bound and must not
+/// inherit that verdict). Cached per weights × machine; a tune taken on a
+/// busy machine is redone on a quiet load. Run from [`crate::init`]'s
+/// idle-priority background the timing would be meaningless: there the
+/// pools are left alone and nothing is persisted.
 fn tune_graph_threads(
     graph: &crate::onboard::Graph,
     id: &str,
@@ -800,94 +804,159 @@ fn tune_graph_threads(
     if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("threads-graph-v2-{id}-{}", crate::persist::cpu_fingerprint());
+    let fp = crate::persist::cpu_fingerprint();
+    let ranked = crate::backend::cpus_ranked();
+    let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
+    let (n, normal) = race_threads(graph, &graph.pool, &format!("threads-graph-v2-{id}-{fp}"), "decode", &|| {
+        sample.run(graph, device).map(|_| ())
+    })?;
+    graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
+    // A prompt of PREFILL_SAMPLE tokens (the sample prompt repeated): the
+    // shape whose throughput prefill needs.
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(PREFILL_SAMPLE).collect();
+    let (n, normal) =
+        race_threads(graph, &graph.prefill_pool, &format!("threads-prefill-graph-v2-{id}-{fp}"), "prefill", &|| {
+            use crate::models::CausalLm as _;
+            let mut c = graph.new_cache();
+            graph
+                .forward(&long, 0, &mut c, device)
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        })?;
+    graph.set_pool(&graph.prefill_pool, pool_of_with(&ranked, n, !normal)?);
+    Ok(())
+}
+
+/// Prompt length the prefill pool is raced on.
+const PREFILL_SAMPLE: usize = 128;
+
+/// The thread count and priority (`true` = normal) `slot` should run `work`
+/// on: cached under `key`, else raced (best of two rounds per candidate,
+/// `slot` set to each in turn), then the winner's priority raced: demoted
+/// (the compute herd's default) unless normal is measurably faster.
+fn race_threads(
+    graph: &crate::onboard::Graph,
+    slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>,
+    key: &str,
+    what: &str,
+    work: &dyn Fn() -> Result<(), String>,
+) -> Result<(usize, bool), String> {
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let busy = machine_busy(all);
-    let cached = crate::persist::read(&key).and_then(|v| {
+    let cached = crate::persist::read(key).and_then(|v| {
         let mut it = v.split_whitespace();
         let n: usize = it.next()?.parse().ok()?;
         let flags: Vec<&str> = it.collect();
         Some((n, flags.contains(&"busy"), flags.contains(&"normal")))
     });
-    let set = |p: Option<Arc<rayon::ThreadPool>>| {
-        if let Ok(mut g) = graph.pool.write() {
-            *g = p;
+    if let Some((n, was_busy, normal)) = cached
+        && (!was_busy || busy)
+    {
+        return Ok((n, normal));
+    }
+    let set = |p: &Arc<rayon::ThreadPool>| {
+        if let Ok(mut g) = slot.write() {
+            *g = Some(Arc::clone(p));
         }
     };
-    let (n, normal) = match cached {
-        Some((n, was_busy, normal)) if !was_busy || busy => (n, normal),
-        _ => {
-            let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
-            let mut cands: Vec<usize> =
-                std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
-            cands.push(all);
-            // Every performance-tier boundary (big | mid | little, P | E).
-            cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
-                *acc += n;
-                Some(*acc)
-            }));
-            cands.retain(|&n| n >= 1 && n <= all);
-            cands.sort_unstable();
-            cands.dedup();
-            // Warm-up (caches, kernels, the fixed continuation).
-            set(Some(Arc::new(pool_of(&ranked, all)?)));
-            sample.run(graph, device)?;
-            let mut best = (f64::MAX, all);
-            // Two rounds, best of each: the order effects of a loaded
-            // machine fall on every candidate alike.
-            let pools: Vec<(usize, Arc<rayon::ThreadPool>)> =
-                cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
-            let mut times = vec![f64::MAX; pools.len()];
-            for _ in 0..2 {
-                for (i, (_, p)) in pools.iter().enumerate() {
-                    p.broadcast(|_| ());
-                    set(Some(Arc::clone(p)));
-                    let t = std::time::Instant::now();
-                    sample.run(graph, device)?;
-                    times[i] = times[i].min(t.elapsed().as_secs_f64());
-                }
+    let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
+    cands.push(all);
+    // Every performance-tier boundary (big | mid | little, P | E).
+    cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
+        *acc += n;
+        Some(*acc)
+    }));
+    cands.retain(|&n| n >= 1 && n <= all);
+    cands.sort_unstable();
+    cands.dedup();
+    // Warm-up (caches, kernels, the fixed continuation).
+    graph.set_pool(slot, pool_of(&ranked, all)?);
+    work()?;
+    let mut best = (f64::MAX, all);
+    // Two rounds, best of each: the order effects of a loaded machine fall
+    // on every candidate alike.
+    let pools: Vec<(usize, Arc<rayon::ThreadPool>)> =
+        cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
+    // Each candidate's best time so far, persisted as it lands so a tune
+    // killed part-way resumes where it stopped instead of starting over.
+    let partial = format!("{key}-partial{}", if busy { "-busy" } else { "" });
+    let mut times = vec![f64::MAX; pools.len()];
+    let mut rounds = vec![0u8; pools.len()];
+    if let Some(v) = crate::persist::read(&partial) {
+        for e in v.split_whitespace() {
+            let mut f = e.split(':');
+            if let (Some(n), Some(r), Some(t)) = (f.next(), f.next(), f.next())
+                && let (Ok(n), Ok(r), Ok(t)) = (n.parse::<usize>(), r.parse::<u8>(), t.parse::<f64>())
+                && let Some(i) = pools.iter().position(|(c, _)| *c == n)
+            {
+                rounds[i] = r;
+                times[i] = t;
             }
-            for (i, (n, _)) in pools.iter().enumerate() {
-                if times[i] < best.0 {
-                    best = (times[i], *n);
-                }
-            }
-            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
-                eprintln!("auto: graph threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
-            }
-            // Then the winner's priority: demoted (the compute herd's
-            // default — it yields to everything else on the machine) unless
-            // normal is measurably faster here. Interleaved, best of two.
-            let (mut td, mut tn) = (f64::MAX, f64::MAX);
-            let demoted = Arc::new(pool_of_with(&ranked, best.1, true)?);
-            let plain = Arc::new(pool_of(&ranked, best.1)?);
-            for _ in 0..2 {
-                for (p, t) in [(&demoted, &mut td), (&plain, &mut tn)] {
-                    p.broadcast(|_| ());
-                    set(Some(Arc::clone(p)));
-                    let t0 = std::time::Instant::now();
-                    sample.run(graph, device)?;
-                    *t = t.min(t0.elapsed().as_secs_f64());
-                }
-            }
-            let normal = pool_priority_normal(td, tn);
-            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
-                eprintln!("auto: graph pool priority demoted {:.1} ms, normal {:.1} ms -> {}", td * 1e3, tn * 1e3, if normal { "normal" } else { "demoted" });
-            }
-            let mut v = best.1.to_string();
-            if busy {
-                v.push_str(" busy");
-            }
-            if normal {
-                v.push_str(" normal");
-            }
-            crate::persist::write(&key, &v);
-            (best.1, normal)
         }
+    }
+    let save = |rounds: &[u8], times: &[f64]| {
+        let v: Vec<String> =
+            pools.iter().enumerate().filter(|(i, _)| rounds[*i] > 0).map(|(i, (n, _))| format!("{n}:{}:{}", rounds[i], times[i])).collect();
+        crate::persist::write(&partial, &v.join(" "));
     };
-    set(Some(Arc::new(pool_of_with(&ranked, n, !normal)?)));
-    Ok(())
+    for round in 1..=2u8 {
+        for (i, (_, p)) in pools.iter().enumerate() {
+            if rounds[i] >= round {
+                continue;
+            }
+            p.broadcast(|_| ());
+            set(p);
+            let t = std::time::Instant::now();
+            work()?;
+            times[i] = times[i].min(t.elapsed().as_secs_f64());
+            rounds[i] = round;
+            save(&rounds, &times);
+        }
+    }
+    for (i, (n, _)) in pools.iter().enumerate() {
+        if times[i] < best.0 {
+            best = (times[i], *n);
+        }
+    }
+    if trace_on() {
+        eprintln!("auto: graph {what} threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
+    }
+    // Then the winner's priority. Interleaved, best of two.
+    let (mut td, mut tn) = (f64::MAX, f64::MAX);
+    let demoted = Arc::new(pool_of_with(&ranked, best.1, true)?);
+    let plain = Arc::new(pool_of(&ranked, best.1)?);
+    for _ in 0..2 {
+        for (p, t) in [(&demoted, &mut td), (&plain, &mut tn)] {
+            p.broadcast(|_| ());
+            set(p);
+            let t0 = std::time::Instant::now();
+            work()?;
+            *t = t.min(t0.elapsed().as_secs_f64());
+        }
+    }
+    let normal = pool_priority_normal(td, tn);
+    if trace_on() {
+        eprintln!(
+            "auto: graph {what} pool priority demoted {:.1} ms, normal {:.1} ms -> {}",
+            td * 1e3,
+            tn * 1e3,
+            if normal { "normal" } else { "demoted" }
+        );
+    }
+    let mut v = best.1.to_string();
+    if busy {
+        v.push_str(" busy");
+    }
+    if normal {
+        v.push_str(" normal");
+    }
+    crate::persist::write(key, &v);
+    crate::persist::remove(&partial);
+    Ok((best.1, normal))
 }
 
 fn tune_graph_knobs(

@@ -78,3 +78,8 @@ pub fn cpu_fingerprint() -> String {
     std::thread::available_parallelism().map_or(0, std::num::NonZero::get).hash(&mut h);
     format!("{:016x}", h.finish())
 }
+
+/// Drop the cached value for `key` (best effort).
+pub fn remove(key: &str) {
+    let _ = std::fs::remove_file(path(key));
+}
