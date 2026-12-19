@@ -641,6 +641,13 @@ pub trait ExpertExec: Send + Sync {
         false
     }
 
+    /// The host-packed Q4 twins of `[gate, up, down]` when this expert runs
+    /// on the host over packed weights: the pool's one-token decode then
+    /// runs every such active expert in one grouped call per stage.
+    fn host_twins(&self) -> Option<[std::sync::Arc<crate::flex::kernels::PackedQ4>; 3]> {
+        None
+    }
+
     /// `SwiGLU` on `[rows, hidden]` **as a tensor**: burn 0.22 has one tensor
     /// type across devices, so this moves data only when the caller's device
     /// differs from the expert's — and not at all when they match, which is
@@ -937,6 +944,14 @@ where
 
     fn on_host(&self) -> bool {
         crate::backend::is_flex(&self.device)
+    }
+
+    fn host_twins(&self) -> Option<[std::sync::Arc<crate::flex::kernels::PackedQ4>; 3]> {
+        if !self.on_host() {
+            return None;
+        }
+        let t = |p: &Param<Tensor<2>>| super::packed_gemv::host_twin(&p.val());
+        Some([t(&self.weights.gate)?, t(&self.weights.up)?, t(&self.weights.down)?])
     }
 
     fn disable_native(&self) {
@@ -2162,6 +2177,37 @@ impl ExpertPool {
         // serving the most rows first) is staged onto the split device
         // inside its own task, so those transfers + device runs overlap the
         // host computing the rest. They go back after the layer.
+        // One-token decode over host-packed experts: every active expert's
+        // gate/up GEMVs in one grouped call, then their down GEMVs in one —
+        // the per-expert `swiglu`'s kernels and activation ops, so the same
+        // bits (the `set_experts_only` hook runs them one by one instead).
+        if bt == 1
+            && !experts_only()
+            && !super::refarith::enabled()
+            && self.miss_device().is_none()
+            && let Some(twins) = execs.iter().map(|e| e.host_twins()).collect::<Option<Vec<_>>>()
+        {
+            let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
+                twins.iter().flat_map(|t| [(&*t[0], &host[..]), (&*t[1], &host[..])]).collect();
+            let gu = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+            let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&device, crate::backend::float_dtype(&device)));
+            let acts: Vec<Vec<f32>> = gu
+                .chunks(2)
+                .map(|p| activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
+                .collect();
+            let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> = twins.iter().zip(&acts).map(|(t, a)| (&*t[2], &a[..])).collect();
+            let ys = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
+            let mut out = vec![0f32; h];
+            for ((_, (_, weights)), y) in active.iter().zip(&ys) {
+                for (d, &v) in out.iter_mut().zip(y) {
+                    // Two roundings, as the scatter below.
+                    let scaled = weights[0] * v;
+                    *d += scaled;
+                }
+            }
+            self.release_transient(layer);
+            return Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [1, h]), (&device, crate::backend::float_dtype(&device)));
+        }
         let started = std::time::Instant::now();
         let split_dev = self.miss_device();
         let mut send = vec![false; active.len()];
