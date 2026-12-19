@@ -1272,7 +1272,7 @@ pub fn pooled_moe_knobs(
 pub fn moe_top_k_knob(pool: Arc<crate::nn::ExpertPool>, k: usize) -> (Knob, Box<dyn Fn(usize)>) {
     let k = k.max(1);
     (
-        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1) },
+        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1), raced_inside: false },
         Box::new(move |s| pool.set_top_k_cap(if s == 0 { 0 } else { (k - s).max(1) })),
     )
 }

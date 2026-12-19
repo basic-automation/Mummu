@@ -2251,7 +2251,7 @@ mod tests {
             .collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
         let whole = s
-            .integer(x.clone())
+            .forward(x.clone())
             .into_data()
             .try_to_vec::<f32>()
             .expect("f32");
