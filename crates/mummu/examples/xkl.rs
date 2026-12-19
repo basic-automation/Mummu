@@ -80,12 +80,17 @@ fn main() {
 
     let (mut nll, mut nll_base, mut kld, mut same, mut cnt) = (0f64, 0f64, 0f64, 0usize, 0usize);
     let mut kld_max = 0f64;
+    // Paired difference d = nll_mummu - nll_llama on identical tokens: the PPL
+    // ratio is exp(mean d); its standard error comes from per-chunk means
+    // (tokens within a chunk are correlated, chunks are not).
+    let mut chunk_d: Vec<f64> = Vec::new();
     let t = std::time::Instant::now();
     for c in 0..want {
         let mut toks = tokens[c * ctx..(c + 1) * ctx].to_vec();
         if let Some(b) = bos {
             toks[0] = b;
         }
+        let (nll0, base0, cnt0) = (nll, nll_base, cnt);
         let mut cache = g.new_cache();
         let mut l = logits(g.forward(&toks[..=first], 0, &mut cache, &dev));
         for k in 0..per_chunk {
@@ -123,12 +128,19 @@ fn main() {
             same += usize::from(ib == imax);
             cnt += 1;
         }
+        let k = (cnt - cnt0).max(1) as f64;
+        chunk_d.push(((nll - nll0) - (nll_base - base0)) / k);
     }
+    let m = chunk_d.len().max(1) as f64;
+    let dmean = chunk_d.iter().sum::<f64>() / m;
+    let dvar = chunk_d.iter().map(|d| (d - dmean).powi(2)).sum::<f64>() / (m - 1.0).max(1.0);
+    let ratio_se = dmean.exp() * (dvar / m).sqrt();
     let n = cnt.max(1) as f64;
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
         "device": which, "ctx": ctx, "chunks": want, "scored": cnt,
         "ppl_mummu": (nll / n).exp(), "ppl_llama": (nll_base / n).exp(),
+        "ppl_ratio": dmean.exp(), "ppl_ratio_paired_se": ratio_se,
         "kld_mean": kld / n, "kld_max": kld_max, "top1_same": same as f64 / n,
         "seconds": t.elapsed().as_secs_f64(), "tokenizer": tokenizer,
     });
