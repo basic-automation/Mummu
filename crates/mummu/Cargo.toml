@@ -61,6 +61,13 @@ gemm = { version = "0.19", default-features = false, features = ["std", "rayon"]
 # Zero-copy GGUF tensor blocks for the native k-quant kernels; already in
 # the tree via burn-store.
 memmap2 = "0.9"
+# Small bounded per-step lists (per-row accumulators, per-token expert ids,
+# shapes) on the hot path stay on the stack; burn's transitive smallvec
+# shares this 1.x. smallvec 2.0.0-rc.1/rc.2 (the newest on crates.io) do not
+# build on this toolchain: they name `alloc::alloc::Global`/`Allocator`
+# without enabling the unstable `allocator_api` feature (E0658), so the
+# stable 1.x line is used until a 2.0 release builds.
+smallvec = { version = "1.15", features = ["const_generics"] }
 inferno = { version = "0.12", optional = true, default-features = false }
 # The async runtime: mummu's model runtime is async (burn 0.22 readbacks,
 # cancellable decode loops), so the library owns a tokio dependency rather

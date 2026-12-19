@@ -22,6 +22,7 @@
 //! native (default), f32 (dequantized from the same blocks: lossless to
 //! the file) or block-32 Q8 (judged) — the fastest that fits wins.
 
+use smallvec::{SmallVec, smallvec};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -557,7 +558,7 @@ fn rows_generic(
     let rb = w.row_bytes();
     let bb = w.kind.block_bytes();
     let inp = w.inp;
-    let mut acc = vec![0f32; a.m];
+    let mut acc: SmallVec<[f32; 8]> = smallvec![0f32; a.m];
     let mut u = Unpacked {
         q: [0; QK],
         sc: [0; 16],
@@ -644,7 +645,7 @@ unsafe fn rows_avx2(
         let bb = w.kind.block_bytes();
         let (inp, nb, m) = (w.inp, a.nb, a.m);
         let qs = a.qs.as_ptr();
-        let mut acc = vec![0f32; m];
+        let mut acc: SmallVec<[f32; 8]> = smallvec![0f32; m];
         #[repr(align(32))]
         struct Q([u8; QK]);
         let mut q = Q([0; QK]);
@@ -887,7 +888,7 @@ unsafe fn rows_avx512(
             let (inp, nb, m) = (w.inp, a.nb, a.m);
             let qs = a.qs.as_ptr();
             let ad = a.d.as_ptr();
-            let mut acc = vec![_mm512_setzero_ps(); m];
+            let mut acc: SmallVec<[__m512; 8]> = smallvec![_mm512_setzero_ps(); m];
             for o in o0..o0 + n {
                 let row = w.bytes.as_ptr().add(o * rb);
                 acc.iter_mut().for_each(|v| *v = _mm512_setzero_ps());
@@ -959,7 +960,7 @@ unsafe fn rows_avx512(
         let qs = a.qs.as_ptr();
         let ad = a.d.as_ptr();
         let bsp = a.bsums.as_ptr();
-        let mut acc = vec![_mm512_setzero_ps(); m];
+        let mut acc: SmallVec<[__m512; 8]> = smallvec![_mm512_setzero_ps(); m];
         let m4 = _mm512_set1_epi8(0x0F);
         let m4y = _mm256_set1_epi8(0x0F);
         let m3y = _mm256_set1_epi8(3);
@@ -1166,7 +1167,7 @@ unsafe fn rows_neon<const DOT: bool>(
         let bb = w.kind.block_bytes();
         let (inp, nb, m) = (w.inp, a.nb, a.m);
         let qs = a.qs.as_ptr();
-        let mut acc = vec![0f32; m];
+        let mut acc: SmallVec<[f32; 8]> = smallvec![0f32; m];
         let mut q = [vdupq_n_s8(0); 16];
         let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
         let m4 = vdupq_n_u8(0x0F);
