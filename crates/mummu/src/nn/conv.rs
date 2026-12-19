@@ -89,18 +89,21 @@ impl ShortConv {
     /// window (the static decode): `x` is `[k, 1, d]`. The window is written
     /// in place, so a captured step reads and rolls the same buffer on every
     /// replay. The same weighted sum as [`causal_conv`]'s decode branch.
-    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>) -> Tensor<3> {
+    ///
+    /// `fused`: take the one-kernel accelerator step where the backend has
+    /// it (auto's timed pick, [`crate::onboard::ir::Graph::fused_conv`]).
+    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>, fused: bool) -> Tensor<3> {
         let [k, t, d] = x.dims();
         assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
         let kk = kernel_len;
         let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
         // One kernel on the accelerator: gate, FIR, output gate and the
         // window roll (the tensor path below is ~9 dispatches).
-        if let Some((y, rolled)) = super::kquant_gpu::short_conv_step(
+        if let Some((y, rolled)) = fused.then(|| super::kquant_gpu::short_conv_step(
             &bcx.clone().reshape([k, 3 * d]),
             &window.clone().narrow(0, 0, k),
             &self.conv.weight.val().reshape([d, kk]),
-        ) {
+        )).flatten() {
             super::static_kv::overwrite(window, rolled);
             return super::linear(&self.out_proj, y.reshape([k, 1, d]));
         }

@@ -429,6 +429,11 @@ pub struct Graph {
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
+    /// The static step's short convs run the one-kernel accelerator step
+    /// ([`crate::nn::conv::ShortConv::forward_static`]) rather than the
+    /// tensor path: auto's timed pick, raced in
+    /// [`super::static_step::tune`] (the two are the same math).
+    pub fused_conv: Arc<AtomicBool>,
     /// A drafting-only copy of the head (Q4 on the host), made on first
     /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
     /// has no such copy. Never used for an output token.
@@ -494,6 +499,7 @@ impl Graph {
             eos,
             max_positions: None,
             static_on: Arc::new(AtomicBool::new(false)),
+            fused_conv: Arc::new(AtomicBool::new(true)),
             draft_head: Arc::default(),
             trim_heads: Arc::default(),
             mtp: None,
