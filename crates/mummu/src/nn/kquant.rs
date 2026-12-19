@@ -1716,15 +1716,27 @@ impl Site {
                     self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
                     tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
                 ); }
-                let mut route = if td < ti { 2 } else { 1 };
+                let mut mine = if td < ti { 2 } else { 1 };
                 if tp.is_some_and(|tp| tp < ti.min(td)) {
-                    route = 3;
+                    mine = 3;
                 }
-                self.route[b].store(route, Ordering::Relaxed);
-                record_route(key, route);
-                // The racing call answers with the integer arm (the reference),
-                // so the first output never depends on which arm won.
-                self.integer(x)
+                // One route per bucket: the first racer to finish decides
+                // (sites of one shape share the route, and their races can
+                // run concurrently). Every call, the racing one included,
+                // answers with the decided route, so a site's bits never
+                // depend on which call raced.
+                let route = match self.route[b].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        record_route(key, mine);
+                        mine
+                    }
+                    Err(r) => r,
+                };
+                match route {
+                    2 => self.dequantized(x),
+                    3 => self.panels(x),
+                    _ => self.integer(x),
+                }
             }
         }
     }
