@@ -663,10 +663,10 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
         if let Ok(((t_ids, t_t), (f_ids, f_t))) = raced {
             let take_tensor = t_ids == f_ids && t_t < f_t;
             eprintln!(
-                "[mummu] short conv on the captured step: fused {:.1} tok/s, tensor path {:.1} tok/s ({:+.1}%), picked {}",
+                "[mummu] short conv on the captured step: fused {:.1} tok/s, tensor path {:.1} tok/s (fused {:+.1}%), picked {}",
                 1.0 / f_t,
                 1.0 / t_t,
-                (f_t / t_t - 1.0) * 100.0,
+                (t_t / f_t - 1.0) * 100.0,
                 if take_tensor { "tensor path" } else { "fused" }
             );
             g.fused_conv.store(!take_tensor, Ordering::Relaxed);
