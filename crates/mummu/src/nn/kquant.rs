@@ -2373,6 +2373,8 @@ mod tests {
             .map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0)
             .collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        // `forward` first: it settles the bucket's route, which the range
+        // op then shares.
         let whole = s
             .forward(x.clone())
             .into_data()
