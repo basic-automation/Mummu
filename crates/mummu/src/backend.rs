@@ -27,12 +27,35 @@ use once_cell::sync::OnceCell;
 /// is not a candidate.
 #[must_use]
 pub fn gpu_device() -> burn::tensor::Device {
+    configure_runtime();
     gpu_race().winner.clone()
+}
+
+/// Settle `CubeCL`'s runtime configuration before any GPU client reads it:
+/// the one discovered from `cubecl.toml` / `burn.toml` and the environment,
+/// with the compiled-kernel cache on. Without it every process recompiles
+/// each kernel it meets (NVRTC / shader compile), and a prompt length whose
+/// fused kernels this process has not built yet pays that at its first
+/// request: measured 1.5-3 s of time to first token on CUDA for a new
+/// length, every process. With it the compile happens once per machine and
+/// driver. Keeps an application's own earlier `CubeClRuntimeConfig::set`.
+pub fn configure_runtime() {
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", target_os = "android"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
+            let mut c = CubeClRuntimeConfig::from_current_dir().override_from_env();
+            c.compilation.cache = true;
+            let _ = CubeClRuntimeConfig::try_set(c);
+        });
+    }
 }
 
 /// The wgpu (Vulkan / DX12 / Metal) device — every GPU vendor and platform.
 #[must_use]
 pub fn wgpu_device() -> burn::tensor::Device {
+    configure_runtime();
     burn::tensor::Device::wgpu(burn::tensor::DeviceKind::default())
 }
 
@@ -226,6 +249,7 @@ fn race_key(names: &[&str], adapter: &str) -> String {
 /// Race the compiled GPU runtimes once (per machine + adapter + driver,
 /// persisted) and keep the fastest.
 pub fn gpu_race() -> &'static GpuRace {
+    configure_runtime();
     static RACE: OnceCell<GpuRace> = OnceCell::new();
     RACE.get_or_init(|| {
         let cands = gpu_candidates();
@@ -409,6 +433,7 @@ fn is_accelerator(device: &burn::tensor::Device) -> bool {
 /// "the GPU", however much idle capacity it has.
 #[must_use]
 pub fn integrated_gpu_device() -> burn::tensor::Device {
+    configure_runtime();
     burn::tensor::Device::wgpu(burn::tensor::DeviceKind::IntegratedGpu(0))
 }
 
@@ -655,6 +680,7 @@ pub fn is_flex(device: &burn::tensor::Device) -> bool {
 #[cfg(feature = "cuda")]
 #[must_use]
 pub fn cuda_device() -> burn::tensor::Device {
+    configure_runtime();
     burn::tensor::Device::cuda(0)
 }
 
@@ -663,6 +689,7 @@ pub fn cuda_device() -> burn::tensor::Device {
 #[cfg(feature = "rocm")]
 #[must_use]
 pub fn rocm_device() -> burn::tensor::Device {
+    configure_runtime();
     burn::tensor::Device::rocm(0)
 }
 
@@ -716,6 +743,7 @@ pub fn int_dtype(device: &burn::tensor::Device) -> burn::tensor::DType {
 /// Only on an internal invariant that cannot fail: the device handed back
 /// is asserted to be f16, and both branches above return early otherwise.
 pub fn gpu_device_f16() -> Result<burn::tensor::Device, burn::tensor::DeviceError> {
+    configure_runtime();
     // Not `gpu_device()`: an unraced process would lock the winner at f32
     // while racing. The persisted winner when there is one, else wgpu.
     let mut device = gpu_race_cached().unwrap_or_else(wgpu_device);
