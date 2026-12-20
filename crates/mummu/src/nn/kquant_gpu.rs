@@ -229,28 +229,6 @@ pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D
     y.reshape(dims)
 }
 
-/// One short-conv decode step on a CUDA f32 device, one kernel (see
-/// [`KQuantGpuOps::fused_short_conv`]); `None` elsewhere so the caller
-/// keeps the tensor path. `bcx [k, 3d]`, `win [k, d, K-1]`, `taps [d, K]`.
-/// Returns `(C ⊙ conv [k, d], rolled window [k, d, K-1])`.
-#[must_use]
-pub fn short_conv_step(bcx: &Tensor<2>, win: &Tensor<3>, taps: &Tensor<2>) -> Option<(Tensor<2>, Tensor<3>)> {
-    let device = bcx.device();
-    if !supported(&device) || crate::nn::refarith::enabled() || [bcx.dtype(), win.dtype(), taps.dtype()].iter().any(|t| *t != DType::F32) {
-        return None;
-    }
-    let [k, _] = bcx.dims();
-    let [d, kk] = taps.dims();
-    let out = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::fused_short_conv(
-        bcx.clone().into_dispatch(),
-        win.clone().into_dispatch(),
-        taps.clone().into_dispatch(),
-    ));
-    let y = out.clone().narrow(1, 0, d);
-    let w = out.narrow(1, d, d * (kk - 1)).reshape([k, d, kk - 1]);
-    Some((y, w))
-}
-
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),
 /// `code` its kind ([`code`]).
@@ -265,11 +243,6 @@ pub trait KQuantGpuOps: Backend {
     /// in one kernel (burn's `RmsNorm` is five). Lives here for the shared
     /// stream plumbing; it reads no k-quant weight.
     fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self>;
-    /// One short-conv decode step for `k` rows: `bcx [k, 3d]` (the in
-    /// projection: B | C | x), `win [k, d, K-1]` (the rolling window),
-    /// `taps [d, K]`. Returns `[k, d·K]`: columns `0..d` are
-    /// `C ⊙ conv([win, B ⊙ x])`, the rest the rolled window `[d, K-1]`.
-    fn fused_short_conv(bcx: FloatTensor<Self>, win: FloatTensor<Self>, taps: FloatTensor<Self>) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
@@ -519,37 +492,6 @@ mod cube_impl {
         }
     }
 
-    /// One unit per (row, channel): the gated FIR and the window roll.
-    #[cube(launch)]
-    fn short_conv_kernel(bcx: &Tensor<f32>, win: &Tensor<f32>, taps: &Tensor<f32>, out: &mut Tensor<f32>) {
-        // Rows may be pitched: index every tensor through its strides.
-        let d = taps.shape(0);
-        let kk = taps.shape(1);
-        let rows = out.shape(0);
-        let id = usize::cast_from(ABSOLUTE_POS);
-        if id < rows * d {
-            let r = id / d;
-            let c = id % d;
-            let br = r * bcx.stride(0);
-            let bx = bcx[br + c] * bcx[br + 2 * d + c];
-            let wr = r * win.stride(0) + c * win.stride(1);
-            let ws = win.stride(2);
-            let tr = c * taps.stride(0);
-            let orow = r * out.stride(0);
-            let mut acc = 0.0f32;
-            for j in 0..kk - 1 {
-                let v = win[wr + j * ws];
-                acc += v * taps[tr + j];
-                if j > 0 {
-                    out[orow + d + c * (kk - 1) + j - 1] = v;
-                }
-            }
-            acc += bx * taps[tr + kk - 1];
-            out[orow + d + c * (kk - 1) + kk - 2] = bx;
-            out[orow + c] = bcx[br + d + c] * acc;
-        }
-    }
-
     /// `out [out, in]` f32: one unit per (row, block, lane).
     #[cube(launch)]
     fn kq_dequant_kernel(w: &Tensor<u32>, out: &mut Tensor<f32>, #[comptime] code: u32) {
@@ -726,26 +668,6 @@ mod cube_impl {
             out
         }
 
-        fn fused_short_conv(bcx: FloatTensor<Self>, win: FloatTensor<Self>, taps: FloatTensor<Self>) -> FloatTensor<Self> {
-            let bcx = into_contiguous(bcx);
-            let win = into_contiguous(win);
-            let taps = into_contiguous(taps);
-            let [k, _] = bcx.meta.shape().dims::<2>();
-            let [d, kk] = taps.meta.shape().dims::<2>();
-            let client = bcx.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), bcx.device.clone(), Shape::new([k, d * kk]));
-            short_conv_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from((k * d).div_ceil(256)).expect("units fit u32"), 1, 1),
-                CubeDim::new_1d(256),
-                bcx.into_tensor_arg(),
-                win.into_tensor_arg(),
-                taps.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-            );
-            out
-        }
-
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
@@ -853,35 +775,7 @@ mod fusion_impl {
         }
     }
 
-    #[derive(Clone, Debug)]
-    struct ShortConv<B> {
-        desc: CustomOpIr,
-        _b: core::marker::PhantomData<B>,
-    }
-    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for ShortConv<B1> {
-        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
-            let ([b_ir, w_ir, t_ir], [out_ir]) = self.desc.as_fixed();
-            let b = handles.get_float_tensor::<B1>(b_ir);
-            let w = handles.get_float_tensor::<B1>(w_ir);
-            let t = handles.get_float_tensor::<B1>(t_ir);
-            let y = B1::fused_short_conv(b, w, t);
-            handles.register_float_tensor::<B1>(&out_ir.id, y);
-        }
-    }
-
     impl<B: FusionBackend + KQuantGpuOps> KQuantGpuOps for Fusion<B> {
-        fn fused_short_conv(bcx: FloatTensor<Self>, win: FloatTensor<Self>, taps: FloatTensor<Self>) -> FloatTensor<Self> {
-            let client = bcx.client.clone();
-            let k = bcx.shape[0];
-            let (d, kk) = (taps.shape[0], taps.shape[1]);
-            let stream = StreamId::current();
-            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([k, d * kk]), DType::F32);
-            let desc = CustomOpIr::new("mummu_short_conv", &[bcx.into_ir(), win.into_ir(), taps.into_ir()], &[o]);
-            client
-                .register(stream, OperationIr::Custom(desc.clone()), ShortConv::<B> { desc, _b: core::marker::PhantomData })
-                .output()
-        }
-
         fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
             let client = x.client.clone();
             let rows = x.shape[0];
@@ -1016,31 +910,6 @@ mod tests {
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
             }
         }
-    }
-
-    /// The one-kernel short-conv step matches the tensor path: output and
-    /// rolled window, over two rows and a 3-tap filter
-    /// (row 1 catches stride/pitch indexing mistakes).
-    #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_short_conv_matches_tensor_path() {
-        let device = crate::backend::cuda_device();
-        let (k, d, kk) = (2usize, 300usize, 3usize);
-        let f = |n: usize, m: usize| -> Vec<f32> { (0..n).map(|i| ((i * m % 97) as f32 - 48.0) / 31.0).collect() };
-        let bcx = Tensor::<2>::from_data(TensorData::new(f(k * 3 * d, 31), [k, 3 * d]), &device);
-        let win = Tensor::<3>::from_data(TensorData::new(f(k * d * (kk - 1), 17), [k, d, kk - 1]), &device);
-        let taps = Tensor::<2>::from_data(TensorData::new(f(d * kk, 13), [d, kk]), &device);
-        let (y, rolled) = short_conv_step(&bcx, &win, &taps).expect("cuda f32");
-        let bb = bcx.clone().narrow(1, 0, d);
-        let cc = bcx.clone().narrow(1, d, d);
-        let xx = bcx.narrow(1, 2 * d, d);
-        let bx = bb.mul(xx).reshape([k, d, 1]);
-        let full = Tensor::cat(vec![win, bx], 2);
-        let want_y = cc.mul(full.clone().mul(taps.reshape([1, d, kk])).sum_dim(2).reshape([k, d]));
-        let want_w = full.narrow(2, 1, kk - 1);
-        let v = |t: Vec<f32>, u: Vec<f32>| for (a, b) in t.iter().zip(&u) { assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{a} vs {b}") };
-        v(want_y.into_data().convert::<f32>().try_into_vec().unwrap(), y.into_data().convert::<f32>().try_into_vec().unwrap());
-        v(want_w.into_data().convert::<f32>().try_into_vec().unwrap(), rolled.into_data().convert::<f32>().try_into_vec().unwrap());
     }
 
     /// The one-kernel RMS norm matches burn's module.

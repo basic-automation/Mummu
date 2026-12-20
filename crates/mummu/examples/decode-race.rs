@@ -22,7 +22,6 @@ fn main() {
     let tok = ob.tokenizer.expect("tok");
     let g = ob.graph;
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
-    eprintln!("capturable: {:?}", g.static_uncapturable(&device).map_or_else(|| "yes".to_string(), |w| format!("no ({w})")));
     let ask = a.get(5).cloned().unwrap_or_else(|| "Write a short paragraph about the history of the printing press.".into());
     let text = format!("<|im_start|>user\n{ask}<|im_end|>\n<|im_start|>assistant\n");
     let text = text.as_str();

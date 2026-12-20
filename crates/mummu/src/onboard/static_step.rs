@@ -280,43 +280,21 @@ impl Graph {
     /// node.
     #[must_use]
     pub fn static_capturable(&self, device: &Device) -> bool {
-        self.static_uncapturable(device).is_none()
-    }
-
-    /// Why [`Self::static_capturable`] fails on `device`, `None` when it
-    /// holds.
-    #[must_use]
-    pub fn static_uncapturable(&self, device: &Device) -> Option<String> {
-        if !self.static_form_ok(device) {
-            return Some("no static form".into());
-        }
-        for (i, n) in self.nodes.iter().enumerate() {
-            if node_device(n, device) != device {
-                return Some(format!("node {i} on another device"));
-            }
-            if matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }) {
-                return Some(format!("node {i}: causal attention without rope"));
-            }
-            match &n.block {
-                Block::Embed(e) if e.weight.val().device() != *device => return Some(format!("node {i}: embedding off device")),
-                Block::Moe { .. } | Block::Routed(_) | Block::PosSlice(_) | Block::Expand { .. } => return Some(format!("node {i}: routed/sliced block")),
-                Block::Ffn(p) if !(p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer)) => {
-                    return Some(format!("node {i}: FFN layer {} not whole on device", p.layer));
-                }
-                _ => {}
-            }
-        }
-        for (i, k) in self.state.iter().enumerate() {
-            let ok = match k {
-                StateKind::Kv | StateKind::Conv => true,
+        self.static_form_ok(device)
+            && self.nodes.iter().all(|n| node_device(n, device) == device)
+            && self.nodes.iter().all(|n| !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }))
+            && self.state.iter().all(|k| match k {
+                StateKind::Kv => true,
                 StateKind::Delta => !host_delta(device),
+                StateKind::Conv => true,
                 StateKind::Ple | StateKind::Memory | StateKind::Index => false,
-            };
-            if !ok {
-                return Some(format!("state {i}: {k:?} not on device"));
-            }
-        }
-        None
+            })
+            && self.nodes.iter().all(|n| match &n.block {
+                Block::Embed(e) => e.weight.val().device() == *device,
+                Block::Moe { .. } | Block::Routed(_) | Block::PosSlice(_) | Block::Expand { .. } => false,
+                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
+                _ => true,
+            })
     }
 
     /// Whether a one-sequence step reads its logits through the bounded

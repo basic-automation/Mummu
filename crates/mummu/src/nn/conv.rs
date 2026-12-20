@@ -94,16 +94,6 @@ impl ShortConv {
         assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
         let kk = kernel_len;
         let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
-        // One kernel on the accelerator: gate, FIR, output gate and the
-        // window roll (the tensor path below is ~9 dispatches).
-        if let Some((y, rolled)) = super::kquant_gpu::short_conv_step(
-            &bcx.clone().reshape([k, 3 * d]),
-            &window.clone().narrow(0, 0, k),
-            &self.conv.weight.val().reshape([d, kk]),
-        ) {
-            super::static_kv::overwrite(window, rolled);
-            return super::linear(&self.out_proj, y.reshape([k, 1, d]));
-        }
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
