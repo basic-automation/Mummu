@@ -62,6 +62,7 @@ impl Default for Options {
 /// # Errors
 /// An unsupported architecture or a load failure.
 pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboarded, String> {
+    crate::backend::configure_runtime();
     let f = crate::gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
     let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
     let graph = match f.architecture() {

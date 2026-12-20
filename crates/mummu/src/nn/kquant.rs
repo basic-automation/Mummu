@@ -1477,9 +1477,9 @@ pub struct Site {
     /// The materialized tensor of the current non-native mode.
     alt: Mutex<Option<(u8, Tensor<2>)>>,
     /// Per row-count bucket (`m` rounded up to a power of two): 0 not yet
-    /// raced, 1 the integer kernel, 2 dequantize-then-matmul (transient
+    /// known, 1 the integer kernel, 2 dequantize-then-matmul (transient
     /// f32; both exact to the file's blocks, the second without the Q8
-    /// activation rounding). Raced once per bucket on first use.
+    /// activation rounding). Read from [`route_verdict`] on first use.
     route: [AtomicU8; 12],
     device: Device,
     group: String,
@@ -1540,6 +1540,48 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
     Param::initialized(id, ph)
 }
 
+/// The race key of a site's prefill route: what the two arms' timing
+/// depends on (block kind, shape, row bucket, machine and device), not
+/// which layer the site is. Every site of one shape shares one race, and
+/// the verdict persists ([`crate::persist`]) so the next process on this
+/// machine does not race again at its first prompt of a new size.
+fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
+    static MACHINE: OnceLock<String> = OnceLock::new();
+    let machine = MACHINE.get_or_init(|| {
+        let gpus: Vec<String> = crate::backend::inventory().gpus.iter().map(|g| g.name.clone()).collect();
+        format!("{}-{}", crate::persist::cpu_fingerprint(), gpus.join("+"))
+    });
+    format!("kq-route-v1-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
+}
+
+fn routes() -> &'static RwLock<HashMap<String, u8>> {
+    static R: OnceLock<RwLock<HashMap<String, u8>>> = OnceLock::new();
+    R.get_or_init(RwLock::default)
+}
+
+/// The route already raced for `key`, in this process or persisted.
+fn route_verdict(key: &str) -> Option<u8> {
+    if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
+        return Some(r);
+    }
+    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1 | 2))?;
+    if let Ok(mut m) = routes().write() {
+        m.insert(key.to_string(), r);
+    }
+    Some(r)
+}
+
+/// Keep a fresh race's verdict for every site of the shape; persist it
+/// unless the machine was busy (a loaded race is not a machine fact).
+fn record_route(key: String, route: u8) {
+    if !crate::spec::machine_busy() {
+        crate::persist::write(&key, &route.to_string());
+    }
+    if let Ok(mut m) = routes().write() {
+        m.insert(key, route);
+    }
+}
+
 impl Site {
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
@@ -1564,6 +1606,11 @@ impl Site {
             1 => self.integer(x),
             2 => self.dequantized(x),
             _ => {
+                let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
+                if let Some(r) = route_verdict(&key) {
+                    self.route[b].store(r, Ordering::Relaxed);
+                    return if r == 2 { self.dequantized(x) } else { self.integer(x) };
+                }
                 // Race on the device clock: warm each arm, then the best
                 // of three synced runs (a read-back alone does not bound
                 // the work on every backend, and one sample under load is
@@ -1590,6 +1637,7 @@ impl Site {
                 );
                 let route = if td < ti { 2 } else { 1 };
                 self.route[b].store(route, Ordering::Relaxed);
+                record_route(key, route);
                 // The racing call answers with the integer arm (the reference),
                 // so the first output never depends on which arm won.
                 self.integer(x)
