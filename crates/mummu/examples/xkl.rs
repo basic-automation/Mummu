@@ -1,6 +1,9 @@
 //! Token-aligned cross-engine quality check against llama.cpp.
 //!
-//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file]`
+//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file] [tuned]`
+//!
+//! With `tuned` the graph is tuned by [`mummu::auto::tune_graph`] as real use
+//! tunes it (its judged picks); without, every knob is exact.
 //!
 //! With `text-file` it also tokenizes the text with Mummu and reports where its
 //! ids first diverge from llama.cpp's.
@@ -57,7 +60,12 @@ fn main() {
 
     let ob = mummu::onboard::onboard_gguf(&path, &dev, mummu::onboard::Options::default()).expect("load");
     let tok = ob.tokenizer.expect("tokenizer");
-    let g = ob.graph;
+    let mut g = ob.graph;
+    let tuned = a.get(6).is_some_and(|s| s == "tuned");
+    if tuned {
+        let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+        mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(&path), sample, &dev).expect("tune");
+    }
     let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
     // Optional: the source text, to check Mummu's tokenizer against llama.cpp's ids.
     let tokenizer = a.get(5).map(|f| {
@@ -140,7 +148,7 @@ fn main() {
     let ratio = md.exp();
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
-        "device": which, "ctx": ctx, "chunks": want, "scored": cnt,
+        "device": which, "tuned": tuned, "ctx": ctx, "chunks": want, "scored": cnt,
         "ppl_mummu": (nll / n).exp(), "ppl_llama": (nll_base / n).exp(),
         "ppl_ratio": ratio, "ppl_ratio_se": ratio * se,
         "ppl_ratio_se_token": ratio * se_tok, "ppl_ratio_se_chunk": ratio * se_chunk,
