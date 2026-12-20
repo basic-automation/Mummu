@@ -1,0 +1,233 @@
+[mummu-time] window open 01:36:58 load=9.21 rustc=0
++ cd /tmp/claude-1000/s/517771085589/scratchpad/b35
++ M=/home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf
++ B=/home/physics515/Projects/ext/llama.cpp-cuda/build/bin
++ for cfg in "28 1" "24 1" "28 0"
++ set -- 28 1
+++ vram l3_28_1.vram
+++ echo 107687
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=107687
++ timeout 600 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l3_28_1.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 28 -mmp 1 -t 16 -p 128,512,4096 -n 128 -r 2 -o json
+++ sleep 0.5
++ kill 107687
++ for cfg in "28 1" "24 1" "28 0"
++ set -- 24 1
+++ vram l3_24_1.vram
+++ echo 107711
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=107711
++ timeout 600 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l3_24_1.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 24 -mmp 1 -t 16 -p 128,512,4096 -n 128 -r 2 -o json
+++ sleep 0.5
++ kill 107711
++ for cfg in "28 1" "24 1" "28 0"
++ set -- 28 0
+++ vram l3_28_0.vram
+++ echo 107738
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=107738
++ timeout 600 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l3_28_0.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 28 -mmp 0 -t 16 -p 128,512,4096 -n 128 -r 2 -o json
+++ sleep 0.5
++ kill 107738
++ for r in 2 3
+++ vram m_gpu_2.vram
+++ echo 107747
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=107747
++ timeout 600 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py m_gpu_2.time /home/physics515/Projects/cargo-target-ws-sync5/release/examples/q4exp-bench /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf gpu 32
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 107747
++ for r in 2 3
+++ vram m_gpu_3.vram
+++ echo 109157
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=109157
++ timeout 600 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py m_gpu_3.time /home/physics515/Projects/cargo-target-ws-sync5/release/examples/q4exp-bench /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf gpu 32
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 109157
+[mummu-time] window closed 01:37:31

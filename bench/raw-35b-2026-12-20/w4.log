@@ -1,0 +1,1110 @@
+[mummu-time] window open 01:44:49 load=12.85 rustc=0
++ cd /tmp/claude-1000/s/517771085589/scratchpad/b35
++ M=/home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf
++ B=/home/physics515/Projects/ext/llama.cpp-cuda/build/bin
++ for cfg in "28 auto 16" "24 auto 16" "28 none 16" "28 auto 8"
++ set -- 28 auto 16
+++ vram l4_28_auto_16.vram
+++ echo 141733
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=141733
++ timeout 400 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l4_28_auto_16.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 28 -lm auto -t 16 -p 512,4096 -n 64 -r 1 -o json
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 141733
++ for cfg in "28 auto 16" "24 auto 16" "28 none 16" "28 auto 8"
++ set -- 24 auto 16
+++ vram l4_24_auto_16.vram
+++ echo 145804
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=145804
++ timeout 400 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l4_24_auto_16.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 24 -lm auto -t 16 -p 512,4096 -n 64 -r 1 -o json
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 145804
++ for cfg in "28 auto 16" "24 auto 16" "28 none 16" "28 auto 8"
++ set -- 28 none 16
+++ vram l4_28_none_16.vram
+++ echo 149252
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=149252
++ timeout 400 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l4_28_none_16.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 28 -lm none -t 16 -p 512,4096 -n 64 -r 1 -o json
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 149252
++ for cfg in "28 auto 16" "24 auto 16" "28 none 16" "28 auto 8"
++ set -- 28 auto 8
+++ vram l4_28_auto_8.vram
+++ echo 153204
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ v=153204
++ timeout 400 python3 /mnt/deepmem/Development/mummu-wt-ws-sync5/bench/timev.py l4_28_auto_8.time /home/physics515/Projects/ext/llama.cpp-cuda/build/bin/llama-bench -m /home/physics515/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf -ngl 99 -ncmoe 28 -lm auto -t 8 -p 512,4096 -n 64 -r 1 -o json
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
+++ :
+++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
+++ sleep 0.5
++ kill 153204
+[mummu-time] window closed 01:47:57
