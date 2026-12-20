@@ -1,0 +1,175 @@
+[mummu-time] window open 01:15:53 load=11.37 rustc=0
++ cd /tmp/claude-1000/s/517771085589/scratchpad/b35
++ rm -f /run/user/1000/strata-hold
++ systemctl --user start strata.service
+++ date +%s
++ t0=1797750953
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 2 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 4 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 6 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 8 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 10 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 12 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 14 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 16 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 18 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 20 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 22 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 24 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 26 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 28 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 30 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
++ sleep 2
+++ date +%s
++ '[' 32 -gt 600 ']'
++ curl -s -m 2 http://127.0.0.1:8080/v1/models
+++ date +%s
++ echo 'strata_ready_s 32'
++ journalctl --user -u strata.service --since -15min --no-pager
++ tail -40
++ V=13620
++ for r in 1 2 3
++ timeout 900 python3 /tmp/claude-1000/s/517771085589/scratchpad/b35/strata_client.py
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ for r in 1 2 3
++ timeout 900 python3 /tmp/claude-1000/s/517771085589/scratchpad/b35/strata_client.py
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ for r in 1 2 3
++ timeout 900 python3 /tmp/claude-1000/s/517771085589/scratchpad/b35/strata_client.py
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ :
++ nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits
++ sleep 0.5
++ kill 13620
++ cat /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/strata.slice/strata.service/memory.peak
++ systemctl --user show strata.service -p MemoryPeak
++ systemctl --user stop strata.service
++ touch /run/user/1000/strata-hold
+[mummu-time] window closed 01:16:45
