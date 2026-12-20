@@ -1148,17 +1148,27 @@ fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
         super::ir::Gate::Softmax { norm_topk_prob } => {
             // Router on the device through the shared linear path; the
             // members run in the pool row (placement, miss split, staging).
-            let routing = crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob);
-            r.pool.score_prediction(r.layer, &routing);
-            if r.pool.prefetching()
-                && let Some(next) = &r.next_router
-            {
-                let logits = crate::nn::linear2(next, xt.clone()).cast(burn::tensor::DType::F32);
-                let scores: Vec<f32> =
-                    burn::tensor::activation::softmax(logits, 1).sum_dim(0).into_data().convert::<f32>().try_to_vec::<f32>().unwrap_or_default();
-                r.pool.predict_and_stage(r.layer + 1, &scores, k, r.pool.prefetch_budget(), &device);
+            let per_expert = |xt: Tensor<2>| {
+                let routing = crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob);
+                r.pool.score_prediction(r.layer, &routing);
+                if r.pool.prefetching()
+                    && let Some(next) = &r.next_router
+                {
+                    let logits = crate::nn::linear2(next, xt.clone()).cast(burn::tensor::DType::F32);
+                    let scores: Vec<f32> =
+                        burn::tensor::activation::softmax(logits, 1).sum_dim(0).into_data().convert::<f32>().try_to_vec::<f32>().unwrap_or_default();
+                    r.pool.predict_and_stage(r.layer + 1, &scores, k, r.pool.prefetch_budget(), &device);
+                }
+                r.pool.run_layer(r.layer, xt, &routing)
+            };
+            // The llama.cpp design on the device when the row's experts are
+            // native accelerator blocks (raced against `per_expert`).
+            let routed = if r.pool.prefetching() {
+                per_expert(xt.clone())
+            } else {
+                r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert)
             }
-            let routed = r.pool.run_layer(r.layer, xt.clone(), &routing).reshape([b, t, e]);
+            .reshape([b, t, e]);
             let Some(gate) = &r.shared_gate else { return routed };
             let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
             let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
