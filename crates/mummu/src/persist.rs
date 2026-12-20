@@ -62,6 +62,11 @@ pub fn write(key: &str, value: &str) {
     }
 }
 
+/// Drop the cached value for `key` (best effort), so the next tune reruns.
+pub fn forget(key: &str) {
+    let _ = std::fs::remove_file(path(key));
+}
+
 /// A short fingerprint of this machine's CPU (model, count, frequencies):
 /// tunes keyed by it are redone on different hardware.
 #[must_use]

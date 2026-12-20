@@ -546,15 +546,26 @@ pub struct StaticVerdict {
     pub cached: bool,
 }
 
-/// Decide the static step for `g`: decode `steps` greedy tokens from
-/// `prompt` both ways (best of two each), keep static only when its tokens
-/// are identical and it is at least [`crate::auto::KNOB_SPEED_MARGIN`]
+fn verdict_key(id: &str) -> String {
+    format!("onboard-static-v5-{id}-{}", crate::persist::cpu_fingerprint())
+}
+
+/// Drop the cached static-step verdict for `id`, so the next [`tune`]
+/// races again.
+pub fn forget(id: &str) {
+    crate::persist::forget(&verdict_key(id));
+}
+
+/// Decide the static step for `g`: time steady greedy decode from `prompt`
+/// both ways (marginal per-token cost between `steps` and `8 * steps`
+/// tokens, warmed, three alternating reps, median), keep static only when
+/// auto's quality judge passes it and it is at least [`crate::auto::KNOB_SPEED_MARGIN`]
 /// faster. Cached per `id` × machine.
 ///
 /// # Errors
 /// A decode fails.
 pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, String> {
-    let key = format!("onboard-static-v3-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = verdict_key(id);
     if let Some(v) = crate::persist::read(&key) {
         let on = v.trim() == "1";
         g.static_on.store(on, Ordering::Relaxed);
@@ -569,7 +580,7 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // One greedy decode of `n` tokens in `mode`: the dynamic arm on the
     // ordinary graph runner (the batcher only drives the static step), the
     // others through the batcher.
-    let once = |mode: crate::capture::StepMode, n: usize| -> Result<(Vec<u32>, f64), String> {
+    let once = |prompt: &[u32], mode: crate::capture::StepMode, n: usize| -> Result<(Vec<u32>, f64), String> {
         let t = std::time::Instant::now();
         let ids = if mode == crate::capture::StepMode::Dynamic {
             let greedy = crate::decode::SamplerOptions::greedy();
@@ -590,33 +601,67 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
         };
         Ok((ids, t.elapsed().as_secs_f64()))
     };
-    // Steady-state decode rate: the marginal cost of `3 * steps` extra
-    // tokens (best of two each), so prefill and the one-time recording of
-    // the captured step — paid once per serve, not per token — do not
-    // decide the race.
-    let run = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
-        let mut short = f64::MAX;
-        let mut long = (Vec::new(), f64::MAX);
-        for _ in 0..2 {
-            short = short.min(once(mode, steps)?.1);
-            let (ids, t) = once(mode, 4 * steps)?;
-            long = (ids, long.1.min(t));
+    // The race needs a decode that runs its full length: a prompt the model
+    // answers in a few tokens (an instruct model on raw text stops at once)
+    // leaves only prefill and recording to time — measured on LFM2.5: 3
+    // tokens, "22 vs 35 tok/s" against a real 158 vs 324. Repeating the
+    // prompt makes any LM continue the pattern instead of stopping; take the
+    // first repetition whose greedy decode runs the whole `8 * steps`.
+    let mut timed = prompt.to_vec();
+    for _ in 0..3 {
+        let (ids, _) = once(&timed, crate::capture::StepMode::Dynamic, 8 * steps).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
+        if ids.len() >= 8 * steps {
+            break;
         }
-        let extra = long.0.len().saturating_sub(steps);
+        timed.extend_from_slice(prompt);
+    }
+    // Steady-state decode rate, measured the way `examples/decode-race`
+    // does: the marginal cost per token between a `steps` run and an
+    // `8 * steps` run, so prefill and the per-call recording of the
+    // captured step (paid once per request, not per token) do not decide
+    // the race. Each arm is warmed once first (JIT, autotune, allocator),
+    // then the arms alternate for three reps and each keeps its median, so
+    // a transient stall on one rep cannot flip the verdict.
+    let marginal = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
+        let (_, short) = once(&timed, mode, steps)?;
+        let (ids, long) = once(&timed, mode, 8 * steps)?;
+        let extra = ids.len().saturating_sub(steps);
         // A stop before the short run's length, or noise larger than the
         // extra tokens' cost, leaves no marginal rate: use the whole run's.
-        let per = if extra > 0 && long.1 > short { (long.1 - short) / extra as f64 } else { long.1 / long.0.len().max(1) as f64 };
-        Ok((long.0, per))
+        let per = if extra > 0 && long > short { (long - short) / extra as f64 } else { long / ids.len().max(1) as f64 };
+        Ok((ids, per))
+    };
+    let race = || -> Result<((Vec<u32>, f64), (Vec<u32>, f64)), String> {
+        use crate::capture::StepMode::{Captured, Dynamic};
+        marginal(Dynamic)?;
+        marginal(Captured)?;
+        let (mut d, mut c) = (Vec::new(), Vec::new());
+        let (mut d_ids, mut c_ids) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            let (ids, t) = marginal(Dynamic)?;
+            eprintln!("[mummu] static tune rep: ordinary {:.1} tok/s over {} tokens", 1.0 / t, ids.len());
+            d.push(t);
+            d_ids = ids;
+            let (ids, t) = marginal(Captured)?;
+            eprintln!("[mummu] static tune rep: captured {:.1} tok/s over {} tokens", 1.0 / t, ids.len());
+            c.push(t);
+            c_ids = ids;
+        }
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        Ok(((d_ids, median(d)), (c_ids, median(c))))
     };
     // A failed arm leaves the step off: the verdict was never measured.
     eprintln!("[mummu] static decode step: racing ordinary vs captured");
-    let arms = run(crate::capture::StepMode::Dynamic).and_then(|d| Ok((d, run(crate::capture::StepMode::Captured)?)));
+    let arms = race();
     let ((dyn_ids, dyn_t), (st_ids, st_t)) = arms.inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     // Quality: the static step's teacher-forced logits over the ordinary
     // arm's own text, judged against the ordinary step's by auto's text
     // judge (KL + top-1 agreement) — as good or better, not bit-identical:
     // the static kernels sum in another order and may tip a near-tie.
-    let distance = static_distance(g, prompt, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
+    let distance = static_distance(g, &timed, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     let on = distance <= 1.0 && st_t < dyn_t * (1.0 - crate::auto::KNOB_SPEED_MARGIN);
     g.static_on.store(on, Ordering::Relaxed);
     crate::persist::write(&key, if on { "1" } else { "0" });
