@@ -327,6 +327,12 @@ impl GqaAttention {
             } else {
                 materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient)
             }
+        } else if let Some(causal) = host_applies(&query, &k_all, pos.mask, pos.causal_mask)
+            && host_wins(&query, &k_all, &v_all, pos.mask, scale, causal)
+        {
+            drop(prof_cache);
+            let _s = crate::prof::scope("fa.host");
+            super::attn_host::attention(query, k_all, v_all, scale, causal)
         } else {
             let group = nh / nkv;
             let keys = repeat_kv(k_all, group);
@@ -785,6 +791,73 @@ fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opt
             tm * 1e3
         );
     }
+    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
+    w
+}
+
+/// The host tiled kernel's view of this call ([`super::attn_host`]), when
+/// it can take it: `Some(causal)`. CPU tensors only; masks as for
+/// [`fused_applies`] (none, or exactly [`causal_mask`]).
+fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, is_causal_mask: bool) -> Option<bool> {
+    let [_, _, t, _] = query.dims();
+    let kv = k_all.dims()[2];
+    if !crate::backend::is_flex(&query.device()) || query.dims()[3] > super::attn_host::MAX_HEAD_DIM {
+        return None;
+    }
+    match mask {
+        None => Some(false),
+        Some(m) if is_causal_mask && t > 1 && kv >= t && m.dims() == [1, 1, t, kv] => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// Does the host tiled kernel beat the materialised path at this shape?
+/// Auto's race, as [`fused_wins`]: quality first against the exact f64
+/// reference on sampled rows (no worse than the materialised path), then
+/// time, interleaved, best of three, once per (head shape, power-of-two
+/// `t` and `kv`, causal).
+fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
+    type Key = ([usize; 4], usize, usize, bool);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
+    let [b, nh, t, hd] = query.dims();
+    let [_, nkv, kv, _] = k_all.dims();
+    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        return w;
+    }
+    let ambient = query.dtype();
+    let group = nh / nkv;
+    let mat = || materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, group, ambient);
+    let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
+    let (mat_out, host_out) = (mat(), host());
+    let (err_h, err_m) = sampled_errors(query, k_all, v_all, &host_out, &mat_out, scale, causal);
+    let w = if err_h <= err_m * 1.05 + 1e-6 {
+        let (mut th, mut tm) = (f64::MAX, f64::MAX);
+        for _ in 0..3 {
+            let t0 = std::time::Instant::now();
+            drop(host());
+            th = th.min(t0.elapsed().as_secs_f64());
+            let t0 = std::time::Instant::now();
+            drop(mat());
+            tm = tm.min(t0.elapsed().as_secs_f64());
+        }
+        if crate::auto::trace_on() {
+            eprintln!(
+                "auto: host attention t~{} kv~{} hd {hd} group {group}: tiled {:.3} ms (sampled rel err {err_h:.2e}) vs materialised {:.3} ms ({err_m:.2e})",
+                key.1,
+                key.2,
+                th * 1e3,
+                tm * 1e3
+            );
+        }
+        th <= tm
+    } else {
+        if crate::auto::trace_on() {
+            eprintln!("auto: host attention t~{} kv~{}: tiled rejected, sampled rel err {err_h:.2e} vs materialised {err_m:.2e}", key.1, key.2);
+        }
+        false
+    };
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
     w
 }

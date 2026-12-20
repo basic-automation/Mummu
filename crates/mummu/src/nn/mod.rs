@@ -6,6 +6,7 @@
 //! per-model files own only architecture wiring and weight-key remaps.
 
 mod attention;
+pub mod attn_host;
 pub mod conv;
 pub mod conv_moe;
 pub mod expand;
