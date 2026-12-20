@@ -382,10 +382,18 @@ pub struct Knob {
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
+/// The speed trade's noise floor: an end-to-end gain below this share is
+/// not a gain (a best-of-two interleaved race repeats within ~0.5%).
+/// Finer than [`KNOB_SPEED_MARGIN`], which guards lossless picks: with a 3%
+/// floor no measurable gain could ever lose to a loss inside the 3% budget.
+pub const TRADE_SPEED_NOISE: f64 = 0.01;
+
 thread_local! {
     /// End-to-end speed given up for quality so far this tune (share of the
     /// faster arm), against [`SPEED_BUDGET`].
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// Relative PPL loss of the picks so far this tune (vs the reference).
+    static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
 }
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
@@ -492,7 +500,9 @@ pub fn search_knob_ordered<M: AutoModel>(
     let mut pending: Vec<(usize, Output)> = Vec::new();
     let inside = m.knobs().get(knob).is_some_and(|k| k.raced_inside);
     // The incumbent's (PPL loss, sigma) vs `base`: setting 0 is the reference.
-    let mut cur_loss = (0.0f64, 0.0f64);
+    // Earlier knobs' picks are applied, so setting 0 here already carries
+    // their accumulated loss: start from it, not from zero.
+    let mut cur_loss = (QUALITY_USED.with(std::cell::Cell::get), 0.0f64);
     for s in 1..settings {
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
@@ -537,7 +547,9 @@ pub fn search_knob_ordered<M: AutoModel>(
         let take = match dq {
             Some(d) if d > 0.0 && t < tc => {
                 let left = SPEED_BUDGET - SPEED_GIVEN_UP.with(std::cell::Cell::get);
-                let take = gain > d || gain > left;
+                // A gain inside timing noise is no gain: the faster arm must
+                // be measurably faster ([`TRADE_SPEED_NOISE`]) to trade.
+                let take = gain >= TRADE_SPEED_NOISE && (gain > d || gain > left);
                 if trace {
                     eprintln!(
                         "mummu::auto: knob {knob} {}: speed +{:.2}% vs quality -{:.2}% -> {}",
@@ -547,7 +559,7 @@ pub fn search_knob_ordered<M: AutoModel>(
                         if take { "faster" } else { "better quality" },
                     );
                 }
-                if !take {
+                if !take && gain >= TRADE_SPEED_NOISE {
                     SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
                 }
                 Some(take)
@@ -586,6 +598,7 @@ pub fn search_knob_ordered<M: AutoModel>(
         }
     }
     m.set_knob(knob, cur);
+    QUALITY_USED.with(|c| c.set(cur_loss.0));
     Ok(cur)
 }
 
@@ -656,6 +669,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     }
     let t0 = std::time::Instant::now();
     SPEED_GIVEN_UP.with(|c| c.set(0.0));
+    QUALITY_USED.with(|c| c.set(0.0));
     (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
     // Full-precision reference: the quality bar every knob is judged by.
     let base = match (quant, reference) {
@@ -1779,6 +1793,7 @@ mod knob_tests {
     #[test]
     fn trade_takes_faster_arm_when_gain_beats_loss() {
         SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
         // +150% speed for -2.7% quality: faster arm.
         let mut m = Trade { s: 0, ms: [20_000, 8_000] };
         let base = m.run_sample().unwrap();
@@ -1788,9 +1803,10 @@ mod knob_tests {
     #[test]
     fn trade_keeps_quality_when_loss_beats_gain() {
         SPEED_GIVEN_UP.with(|c| c.set(0.0));
-        // +1% speed for -2.7% quality: better-quality arm, and the 1% given
+        QUALITY_USED.with(|c| c.set(0.0));
+        // +2% speed for -2.7% quality: better-quality arm, and the 2% given
         // up is charged to the speed budget.
-        let mut m = Trade { s: 0, ms: [40_400, 40_000] };
+        let mut m = Trade { s: 0, ms: [40_800, 40_000] };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
         let used = SPEED_GIVEN_UP.with(std::cell::Cell::get);
@@ -1798,7 +1814,8 @@ mod knob_tests {
         // With the speed budget spent, the faster arm wins inside the
         // quality budget.
         SPEED_GIVEN_UP.with(|c| c.set(0.03));
-        let mut m = Trade { s: 0, ms: [40_400, 40_000] };
+        QUALITY_USED.with(|c| c.set(0.0));
+        let mut m = Trade { s: 0, ms: [40_800, 40_000] };
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
     }
 
