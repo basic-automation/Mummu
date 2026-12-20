@@ -2184,8 +2184,9 @@ impl ExpertPool {
                 let sites: Vec<[std::sync::Arc<super::kquant::Site>; 3]> =
                     (0..n).map(|e| self.home(layer, e).kquant_sites()).collect::<Option<_>>()?;
                 let need: u64 = sites.iter().flat_map(|s| s.iter().map(|x| x.bytes() as u64)).sum();
-                // The banks are a second copy of the layer's blocks: only
-                // when the card has room to spare (half its free memory).
+                // Stacking frees each expert's own upload (the weights become
+                // views into the bank), so the peak is one layer twice over:
+                // only when the card has that room transiently.
                 if crate::vram::memory().is_some_and(|m| need > m.free / 2) {
                     return None;
                 }
@@ -2259,9 +2260,12 @@ impl ExpertPool {
             let ma = med(s.iter().map(|x| x.0 as f64).collect());
             let mf = med(s.iter().map(|x| x.1 as f64).collect());
             let me = med(s.iter().map(|x| f64::from(x.2)).collect());
-            // Agreement: the two differ in summation order and, on a
-            // near-tie router row, in which expert is picked; the median
-            // call must agree to 1e-3 (the kernels' own tolerance).
+            // Correctness check, not a quality trade: both arms compute the
+            // same math (they differ only in summation order and, on a
+            // near-tie router row, in which expert is picked), so the median
+            // call must agree to 1e-3, the kernels' own parity tolerance. A
+            // disagreement means a broken kernel and the arm is rejected;
+            // lossy choices go through the paired quality judge instead.
             let wins = mf < ma && me <= 1e-3;
             eprintln!(
                 "[mummu] routed experts: per-expert {:.3} ms, device-routed {:.3} ms, median rel diff {me:.2e} -> {}",

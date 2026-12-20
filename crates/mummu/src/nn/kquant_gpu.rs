@@ -114,7 +114,9 @@ fn push_block(code: u32, b: &[u8], out: &mut Vec<u32>) {
 /// A k-quant linear held on the accelerator in its own blocks.
 #[derive(Debug, Clone)]
 pub struct GpuWeight {
-    words: Tensor<2, Int>,
+    /// Behind a lock so a stacked [`GpuBank`] can take the blocks over and
+    /// leave this weight a zero-copy row view into it (one device copy).
+    words: std::sync::Arc<std::sync::RwLock<Tensor<2, Int>>>,
     code: u32,
     out: usize,
     inp: usize,
@@ -133,7 +135,12 @@ impl GpuWeight {
         }
         debug_assert_eq!(words.len(), w.out * nb * bw);
         let words = Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, nb * bw]), (device, DType::U32));
-        Self { words, code, out: w.out, inp: w.inp }
+        Self { words: std::sync::Arc::new(std::sync::RwLock::new(words)), code, out: w.out, inp: w.inp }
+    }
+
+    /// The blocks (a cheap handle clone).
+    fn w(&self) -> Tensor<2, Int> {
+        self.words.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Device bytes held.
@@ -148,7 +155,7 @@ impl GpuWeight {
         let x = x.cast(burn::tensor::FloatDType::F32);
         Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_gemv(
             x.into_dispatch(),
-            self.words.clone().into_dispatch(),
+            self.w().into_dispatch(),
             self.code,
             self.out,
         ))
@@ -161,7 +168,7 @@ impl GpuWeight {
         let bias = bias.cast(burn::tensor::FloatDType::F32);
         Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_gemv_bias(
             x.into_dispatch(),
-            self.words.clone().into_dispatch(),
+            self.w().into_dispatch(),
             bias.into_dispatch(),
             self.code,
             self.out,
@@ -178,8 +185,8 @@ impl GpuWeight {
         let x = x.cast(burn::tensor::FloatDType::F32);
         Some(Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_swiglu(
             x.into_dispatch(),
-            self.words.clone().into_dispatch(),
-            up.words.clone().into_dispatch(),
+            self.w().into_dispatch(),
+            up.w().into_dispatch(),
             self.code | (up.code << 4),
             self.out,
         )))
@@ -189,7 +196,7 @@ impl GpuWeight {
     #[must_use]
     pub fn dequantize_out_in(&self) -> Tensor<2> {
         Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_dequant(
-            self.words.clone().into_dispatch(),
+            self.w().into_dispatch(),
             self.code,
             self.out,
             self.inp,
@@ -224,7 +231,14 @@ impl GpuBank {
         if ws.iter().any(|w| (w.code, w.out, w.inp) != (f.code, f.out, f.inp)) {
             return None;
         }
-        let words = Tensor::cat(ws.iter().map(|w| w.words.clone()).collect(), 0);
+        let words = Tensor::cat(ws.iter().map(|w| w.w()).collect(), 0);
+        // Pointer table, not a second copy: every expert's weight now
+        // reads its rows of the bank (a dim-0 slice is a view at an
+        // offset), so its own upload is freed.
+        for (e, w) in ws.iter().enumerate() {
+            let rows = words.clone().slice([e * f.out..(e + 1) * f.out]);
+            *w.words.write().unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
+        }
         Some(Self { words, code: f.code, out: f.out, inp: f.inp })
     }
 
@@ -1194,7 +1208,7 @@ mod tests {
             let w = random_weight(kind, out, inp, 7 + code(kind) as u64);
             let host = w.dequantize_out_in();
             let g = GpuWeight::upload(&w, &device);
-            let back: Vec<u32> = g.words.clone().into_data().convert::<u32>().try_into_vec().unwrap();
+            let back: Vec<u32> = g.w().into_data().convert::<u32>().try_into_vec().unwrap();
             let mut want_words = Vec::new();
             for b in w.raw().chunks(kind.block_bytes()) {
                 push_block(code(kind), b, &mut want_words);
