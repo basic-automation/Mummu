@@ -408,7 +408,9 @@ thread_local! {
 /// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
-pub const KNOBS_KEY: &str = "knobs-v15";
+/// v16: the trade carries the accumulated loss across knobs (v15 charged
+/// each knob with the earlier picks' loss).
+pub const KNOBS_KEY: &str = "knobs-v16";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
