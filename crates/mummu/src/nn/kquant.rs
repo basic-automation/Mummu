@@ -1521,7 +1521,9 @@ pub struct Site {
     /// known, 1 the integer kernel, 2 dequantize-then-matmul (transient
     /// f32; both exact to the file's blocks, the second without the Q8
     /// activation rounding). Read from [`route_verdict`] on first use.
-    route: [AtomicU8; 12],
+    /// Raced route per batch bucket: 0..12 exact arms, 12..24 with the
+    /// half arm allowed.
+    route: [AtomicU8; 24],
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1605,7 +1607,7 @@ fn route_verdict(key: &str) -> Option<u8> {
     if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
         return Some(r);
     }
-    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1 | 2))?;
+    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1 | 2) || (*r == 4 && key.ends_with("-h")))?;
     if let Ok(mut m) = routes().write() {
         m.insert(key.to_string(), r);
     }
@@ -1650,15 +1652,26 @@ impl Site {
             return self.dequantized(x);
         }
         let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
-        match self.route[b].load(Ordering::Relaxed) {
+        // Accelerator prefill: the f16 tensor-core arm only where the
+        // model's judge accepted it ([`crate::flex::switches::half_prefill_on`]);
+        // its verdicts live in their own route slots (the exact arms'
+        // race never sees it).
+        let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on();
+        let slot = if half { b + 12 } else { b };
+        match self.route[slot].load(Ordering::Relaxed) {
             1 => self.integer(x),
             2 => self.dequantized(x),
             3 => self.panels(x),
+            4 => self.half(x),
             _ => {
-                let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
+                let key = format!("{}{}", route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device), if half { "-h" } else { "" });
                 if let Some(r) = route_verdict(&key) {
-                    self.route[b].store(r, Ordering::Relaxed);
-                    return if r == 2 { self.dequantized(x) } else { self.integer(x) };
+                    self.route[slot].store(r, Ordering::Relaxed);
+                    return match r {
+                        2 => self.dequantized(x),
+                        4 => self.half(x),
+                        _ => self.integer(x),
+                    };
                 }
                 // Race on the device clock: warm each arm, then the best
                 // of three synced runs (a read-back alone does not bound
@@ -1689,11 +1702,20 @@ impl Site {
                     self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
                     tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
                 ); }
+                let th = half.then(|| t(&|| self.half(x.clone())));
+                if crate::auto::trace_on() {
+                    if let Some(th) = th {
+                        eprintln!("[mummu] k-quant prefill [{} x {}] m~{}: half {:.3} ms", self.w.inp, self.w.out, 1usize << b, th.as_secs_f64() * 1e3);
+                    }
+                }
                 let mut route = if td < ti { 2 } else { 1 };
                 if tp.is_some_and(|tp| tp < ti.min(td)) {
                     route = 3;
                 }
-                self.route[b].store(route, Ordering::Relaxed);
+                if th.is_some_and(|th| th < ti.min(td).min(tp.unwrap_or(std::time::Duration::MAX))) {
+                    route = 4;
+                }
+                self.route[slot].store(route, Ordering::Relaxed);
                 record_route(key, route);
                 // The racing call answers with the integer arm (the reference),
                 // so the first output never depends on which arm won.
@@ -1816,6 +1838,15 @@ impl Site {
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
         )
+    }
+
+    /// The accelerator's f16 tensor-core arm (only offered with a GPU
+    /// weight; see [`Self::forward`]).
+    fn half(&self, x: Tensor<2>) -> Tensor<2> {
+        match &self.gpu {
+            Some(g) => g.half(x),
+            None => self.dequantized(x),
+        }
     }
 
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {

@@ -20,6 +20,12 @@
 //!   integer kernel or its panel GEMM) where that arm races faster, or must
 //!   stay on the exact f32-activation arm (dequantized weights). Setting 0
 //!   (exact) is the reference; the integer arms win only through the judge.
+//! - `gpu-prefill-half` (accelerator graphs): whether a native k-quant
+//!   site's multi-row product on the accelerator may run the tensor-core
+//!   arm (weights decoded to f16, activations rounded to f16, f32
+//!   accumulation) where it races faster, or must stay on the exact f32
+//!   arms. Setting 0 (exact) is the reference; the half arm wins only
+//!   through the judge.
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -55,6 +61,7 @@ pub struct Profile {
     no_twin: AtomicBool,
     sdot: AtomicBool,
     int_prefill: AtomicBool,
+    half_prefill: AtomicBool,
 }
 
 impl Default for Profile {
@@ -65,6 +72,7 @@ impl Default for Profile {
             no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
+            half_prefill: AtomicBool::new(false),
         }
     }
 }
@@ -143,6 +151,13 @@ pub fn int_prefill_on() -> bool {
     read(|p| p.int_prefill.load(Ordering::Relaxed), false)
 }
 
+/// May the running model's accelerator k-quant prefill run the f16
+/// tensor-core arm (auto's judged pick; untuned: no, the exact f32 arms)?
+#[must_use]
+pub fn half_prefill_on() -> bool {
+    read(|p| p.half_prefill.load(Ordering::Relaxed), false)
+}
+
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {
@@ -196,6 +211,14 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-prefill-int".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.int_prefill.store(s == 1, Ordering::Relaxed)))
 }
 
+/// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
+/// pick the f16 tensor-core arm.
+#[must_use]
+pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "gpu-prefill-half".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s == 1, Ordering::Relaxed)))
+}
+
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
 #[must_use]
 pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
@@ -205,11 +228,11 @@ pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
 
 /// The host-path switches a graph on `device` exposes, writing `p`.
 /// `has_gdn`: the graph has a gated-delta-net block. Accelerator-resident
-/// graphs expose none (these paths do not run there). The conv kernel is
-/// Kokoro's ([`conv_kernel_knob`]), not a graph's.
+/// graphs expose only the accelerator prefill switch ([`half_prefill_knob`]).
+/// The conv kernel is Kokoro's ([`conv_kernel_knob`]), not a graph's.
 pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool) -> Vec<Switch> {
     if !crate::backend::is_flex(device) {
-        return Vec::new();
+        return if crate::nn::kquant_gpu::supported(device) { vec![half_prefill_knob(p)] } else { Vec::new() };
     }
     let mut v = vec![int_prefill_knob(p)];
     if has_gdn {
@@ -310,6 +333,10 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
+        let read = || usize::from(half_prefill_on());
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (1, 1));
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
+        assert!(!half_prefill_on());
     }
 
     #[test]
