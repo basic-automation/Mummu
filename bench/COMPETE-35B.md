@@ -36,13 +36,13 @@ and the window scripts are in `bench/raw-35b-2026-12-20/`.
 
 | Metric | Mummu CPU | Mummu CUDA | llama.cpp CPU | llama.cpp CUDA (ncmoe 24) | Strata (CUDA + host experts) |
 |---|---|---|---|---|---|
-| decode tok/s | 2.56 (2.55-2.64) | 4.59 (1 of 3 runs completed) | 10.9 (10.5-11.2) | 44.7 (42.6-46.2) | 54.7 (46.1-69.9), short-prompt tg128 |
-| prefill tok/s pp128 | ~26 (from TTFT) | ~9 | 113 (113-114) | 451 (430-455) | n/a (HTTP) |
-| prefill tok/s pp512 | ~32 | ~37 | 126 (125-127) | 1333 (1317-1357) | n/a |
-| prefill tok/s pp4096 | not run | not run | 111 (110-112) | 1429 (1424-1434) | n/a |
-| TTFT 128 ms | 4847 (4732-7661) | 14964 | ~1220 (derived) | ~310 (derived) | 496 (461-937) |
-| TTFT 512 ms | 15769 (15743-16993) | 13789 | ~4150 | ~405 | 648 (527-709) |
-| TTFT 4096 ms | not run | not run | ~37000 | ~2890 | 1070 (1005-1098) |
+| decode tok/s | 2.56 (2.55-2.64) | 4.59 (1 of 3 runs completed) | 11.2 (10.5-11.4) | 44.7 (42.6-46.2) | 54.7 (46.1-69.9), short-prompt tg128 |
+| prefill tok/s pp128 | ~26 (from TTFT) | ~9 | 114 (113-115) | 451 (430-455) | n/a (HTTP) |
+| prefill tok/s pp512 | ~32 | ~37 | 125 (125-127) | 1333 (1317-1357) | n/a |
+| prefill tok/s pp4096 | not run | not run | 112 (110-112) | 1429 (1424-1434) | n/a |
+| TTFT 128 ms | 4847 (4732-7661) | 14964 | ~1210 (derived) | ~310 (derived) | 496 (461-937) |
+| TTFT 512 ms | 15769 (15743-16993) | 13789 | ~4190 | ~405 | 648 (527-709) |
+| TTFT 4096 ms | not run | not run | ~36700 | ~2890 | 1070 (1005-1098) |
 | 2nd-turn TTFT ms (prefix reuse, ~500-token history) | no server path | no server path | n/a | n/a | 216 (194-311) |
 | load s | 9.15 (9.0-10.2) | 12.3 | ~ (llama-bench, not split out) | ~ | 24 s to ready |
 | peak RSS MiB | 13416 | 6567 | 27560 | 21886 | 39200 (cgroup, incl. page cache) |
