@@ -624,8 +624,12 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // `8 * steps` run, so prefill and the per-call recording of the
     // captured step (paid once per request, not per token) do not decide
     // the race. Each arm is warmed once first (JIT, autotune, allocator),
-    // then the arms alternate for three reps and each keeps its median, so
-    // a transient stall on one rep cannot flip the verdict.
+    // then the race below alternates them for 5..15 pairs and each keeps
+    // its median, so a transient stall on one rep cannot flip the verdict.
+    // The ordinary arm is the real request path (`generate_constrained`,
+    // speculation included) timed on prose, while the captured arm is the
+    // bare static step: intended — the verdict is what a real request
+    // gets, so it depends on how well speculation is accepted on prose.
     let marginal = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
         let (_, short) = once(&timed, mode, steps)?;
         let (ids, long) = once(&timed, mode, 8 * steps)?;
@@ -640,9 +644,9 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // its median per-token time beats the other's by more than the noise
     // floor (the larger of `NOISE_FLOOR` and the arms' relative
     // interquartile spread) AND it won at least two thirds of the pairs.
-    // A race that never resolves is a tie and goes to the faster median
-    // (the user's rule: ties go to the faster arm) — but only a resolved
-    // win for the captured step is cached as "on"; see `Race::decided`.
+    // A race that never resolves within `MAX_PAIRS` is a tie and goes to
+    // the faster median (the user's rule: ties go to the faster arm); see
+    // `Race::captured_wins`.
     const MIN_PAIRS: usize = 5;
     const MAX_PAIRS: usize = 15;
     const NOISE_FLOOR: f64 = 0.01;
@@ -735,12 +739,12 @@ impl Race {
         Self { d_med, c_med, pairs, c_won, noise, resolved, ..Self::default() }
     }
 
-    /// The captured step is kept only on a resolved win: a tie (the arms
-    /// inside each other's noise) keeps the ordinary step, which needs no
-    /// recording and no static state, so an unresolved race cannot cache
-    /// "on" one tune and "off" the next.
+    /// The captured step wins on the faster median. A resolved race is a
+    /// clear win; an unresolved one (15 pairs inside each other's noise) is
+    /// a tie, and ties go to the faster arm (the user's rule). Pairs keep
+    /// running until resolved, so a tie is only reached after `MAX_PAIRS`.
     fn captured_wins(&self) -> bool {
-        self.resolved && self.c_med < self.d_med
+        self.c_med < self.d_med
     }
 }
 
@@ -774,4 +778,24 @@ fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device) -> 
     }
     let out = |rows: Vec<f32>| crate::auto::Output::Logits { rows, vocab };
     Ok(out(stat).distance(&out(dynamic)))
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::Race;
+
+    #[test]
+    fn resolved_win_and_tie_go_to_faster_median() {
+        // Captured clearly faster on every pair: resolved, on.
+        let r = Race::judge(&[2.0; 5], &[1.0; 5], 0.01);
+        assert!(r.resolved && r.captured_wins());
+        // Ordinary clearly faster: resolved, off.
+        let r = Race::judge(&[1.0; 5], &[2.0; 5], 0.01);
+        assert!(r.resolved && !r.captured_wins());
+        // Inside the noise floor: a tie, which goes to the faster median.
+        let r = Race::judge(&[1.000, 1.002, 0.998, 1.001, 1.003], &[0.999, 0.998, 0.997, 0.999, 1.0], 0.01);
+        assert!(!r.resolved && r.captured_wins());
+        let r = Race::judge(&[0.999, 0.998, 0.997, 0.999, 1.0], &[1.000, 1.002, 0.998, 1.001, 1.003], 0.01);
+        assert!(!r.resolved && !r.captured_wins());
+    }
 }
