@@ -56,6 +56,11 @@ pub enum Output {
     /// Per-probe correctness of a task set ([`crate::eval::run_probes`]):
     /// at most [`TASK_MAX_DROP`] fewer probes right than full precision.
     Task { correct: Vec<bool> },
+    /// Several outputs of one sample judged separately, the worst one
+    /// deciding: a loss confined to one part (e.g. a causal LM's batched
+    /// prefill rows vs its one-token decode rows) is never averaged away by
+    /// the parts it does not touch.
+    Parts(Vec<Output>),
 }
 
 /// Largest acceptable rise in speech word error rate (absolute, 5 points).
@@ -86,6 +91,9 @@ impl Output {
                     a.iter().zip(b).enumerate().map(|(i, (a, b))| (a, b, texts.get(i).map(String::as_str))).collect();
                 audio_distance(&items, *rate)
             }
+            (Self::Parts(a), Self::Parts(b)) if a.len() == b.len() => {
+                a.iter().zip(b).map(|(a, b)| a.distance(b)).fold(0.0, f64::max)
+            }
             (Self::Task { correct: a }, Self::Task { correct: b }) => {
                 let n = |v: &[bool]| v.iter().filter(|c| **c).count();
                 n(b).saturating_sub(n(a)) as f64 / TASK_MAX_DROP as f64
@@ -95,8 +103,10 @@ impl Output {
                 // divergence from the reference, per token. A flipped
                 // near-tie top-1 costs what it costs in probability, not the
                 // whole budget (one flip in 50 rows used to score 1.0).
-                let (kl, agree) = logits_divergence(a, b, *vocab);
-                (kl / LOGITS_KL_LIMIT).max((1.0 - agree) / LOGITS_AGREE_SLACK)
+                // The 3% PPL budget ([`QUALITY_BUDGET`]); a loss inside
+                // one paired sigma is a tie (noise check, not tolerance).
+                let (loss, sigma) = logits_ppl_loss(a, b, *vocab);
+                if loss <= sigma { 0.0 } else { loss / QUALITY_BUDGET }
             }
             (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
                 let n = a.len() / dim;
@@ -117,7 +127,71 @@ impl Output {
     }
 }
 
-/// The text judge's divergence budget: mean KL(reference ‖ candidate) in
+impl Output {
+    /// Estimated relative perplexity loss of `self` against `base` and its
+    /// paired one-sigma noise, for outputs measured in log-probs (logits,
+    /// or parts of them: the worst part). `None` for other outputs.
+    #[must_use]
+    pub fn ppl_loss(&self, base: &Self) -> Option<(f64, f64)> {
+        match (self, base) {
+            (Self::Logits { rows: a, vocab }, Self::Logits { rows: b, .. }) => Some(logits_ppl_loss(a, b, *vocab)),
+            (Self::Parts(a), Self::Parts(b)) if a.len() == b.len() => {
+                let mut worst: Option<(f64, f64)> = None;
+                for (x, y) in a.iter().zip(b) {
+                    let l = x.ppl_loss(y)?;
+                    if worst.is_none_or(|w| l.0 - l.1 > w.0 - w.1) {
+                        worst = Some(l);
+                    }
+                }
+                worst
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Quality budget (user rule, 2026-12-19): accumulated quality loss may
+/// raise perplexity by at most 3%. The exact reference is Mummu's own
+/// full-precision path, which `examples/xkl` measures at parity with
+/// llama.cpp on the same file (within its paired sigma), so the budget
+/// against the reference is the budget against llama.cpp.
+pub const QUALITY_BUDGET: f64 = 0.03;
+
+/// Speed budget (the same rule, vice versa): accumulated end-to-end speed
+/// given up for quality is at most 3% of the fastest arm.
+pub const SPEED_BUDGET: f64 = 0.03;
+
+/// Teacher-forced relative perplexity loss of `cand` vs `base` and its
+/// paired sigma. Under the reference's own next-token distribution the
+/// expected rise in mean NLL per token is exactly KL(base ‖ cand), so the
+/// expected PPL ratio is `exp(mean KL)`; sigma is the paired standard
+/// error of that mean over rows (same tokens on both sides).
+#[must_use]
+pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
+    let rows = logits_kl_rows(cand, base, vocab);
+    let n = rows.len().max(1) as f64;
+    let mean = rows.iter().sum::<f64>() / n;
+    let var = rows.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+    (mean.exp() - 1.0, mean.exp() * (var / n).sqrt())
+}
+
+/// Per-row KL(base ‖ cand) in nats.
+fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
+    let n = (base.len() / vocab.max(1)).min(cand.len() / vocab.max(1));
+    let log_softmax = |r: &[f32]| -> Vec<f64> {
+        let m = r.iter().fold(f32::MIN, |a, &b| a.max(b)) as f64;
+        let z = r.iter().map(|&v| (f64::from(v) - m).exp()).sum::<f64>().ln() + m;
+        r.iter().map(|&v| f64::from(v) - z).collect()
+    };
+    (0..n)
+        .map(|i| {
+            let (la, lb) = (log_softmax(&cand[i * vocab..(i + 1) * vocab]), log_softmax(&base[i * vocab..(i + 1) * vocab]));
+            lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0)
+        })
+        .collect()
+}
+
+/// Speculation's divergence budget ([`crate::spec`]): mean KL(reference ‖ candidate) in
 /// nats per teacher-forced token. Set from measured noise (the sample
 /// below, 2026-12-13): near-lossless changes measure 0.0003 (Q8 linears of
 /// Qwen3.5-2B, BF16 and Q8_0 sources) to 0.0057 (a Q4_K_M file's native
@@ -127,9 +201,6 @@ impl Output {
 /// reading and 15x under the lossy one.
 pub const LOGITS_KL_LIMIT: f64 = 0.01;
 
-/// Top-1 agreement may fall this far below 1 before it alone rejects
-/// (near-lossless settings measured 0.96-0.98; Q4 linears 0.80-0.84).
-pub const LOGITS_AGREE_SLACK: f64 = 0.10;
 
 /// Teacher-forced next-token divergence of `cand` from `base` (rows of
 /// `vocab` logits over the same token sequence): the mean KL(base ‖ cand)
@@ -299,11 +370,31 @@ pub struct Knob {
     pub name: String,
     /// Number of settings (≥ 1).
     pub settings: usize,
+    /// The settings only unlock alternatives that race themselves where
+    /// they run (per site, on the shapes that site sees), so the sample
+    /// race would time the wrong thing (a short prompt cannot show a
+    /// prefill arm's gain): the knob is judged on quality alone and an
+    /// acceptable setting is taken without a sample race.
+    pub raced_inside: bool,
 }
 
 /// A setting must beat the incumbent by this share of its time to count as
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
+
+/// The speed trade's noise floor: an end-to-end gain below this share is
+/// not a gain (a best-of-two interleaved race repeats within ~0.5%).
+/// Finer than [`KNOB_SPEED_MARGIN`], which guards lossless picks: with a 3%
+/// floor no measurable gain could ever lose to a loss inside the 3% budget.
+pub const TRADE_SPEED_NOISE: f64 = 0.01;
+
+thread_local! {
+    /// End-to-end speed given up for quality so far this tune (share of the
+    /// faster arm), against [`SPEED_BUDGET`].
+    static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// Relative PPL loss of the picks so far this tune (vs the reference).
+    static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
 /// v9: `weights-precision` plus `ffn-router-sample` and keep-all as a timed
@@ -314,7 +405,12 @@ pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
 /// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
-pub const KNOBS_KEY: &str = "knobs-v13";
+/// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
+/// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
+/// budgets and the % speed vs % quality trade (picks judged by mean KL before).
+/// v16: the trade carries the accumulated loss across knobs (v15 charged
+/// each knob with the earlier picks' loss).
+pub const KNOBS_KEY: &str = "knobs-v16";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -404,6 +500,11 @@ pub fn search_knob_ordered<M: AutoModel>(
     let mut cur = 0;
     // Race-first: outputs of settings raced but not yet judged, in order.
     let mut pending: Vec<(usize, Output)> = Vec::new();
+    let inside = m.knobs().get(knob).is_some_and(|k| k.raced_inside);
+    // The incumbent's (PPL loss, sigma) vs `base`: setting 0 is the reference.
+    // Earlier knobs' picks are applied, so setting 0 here already carries
+    // their accumulated loss: start from it, not from zero.
+    let mut cur_loss = (QUALITY_USED.with(std::cell::Cell::get), 0.0f64);
     for s in 1..settings {
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
@@ -420,10 +521,53 @@ pub fn search_knob_ordered<M: AutoModel>(
             }
             d > 1.0
         };
-        if order == JudgeOrder::JudgeFirst && unacceptable(m, s, &out) {
+        if (order == JudgeOrder::JudgeFirst || inside) && unacceptable(m, s, &out) {
             break;
         }
+        // Quality of this setting and of the incumbent (relative PPL loss
+        // beyond one paired sigma; `None` for non-log-prob outputs).
+        let loss = out.ppl_loss(base);
+        let dq = match loss {
+            Some((l, sg)) => {
+                let (lc, sc) = cur_loss;
+                let d = l - lc;
+                // Inside one paired sigma: a tie (goes to the faster arm).
+                if d.abs() <= sg.max(sc) { Some(0.0) } else { Some(d) }
+            }
+            None => None,
+        };
+        if inside && dq.is_none_or(|d| d <= 0.0) {
+            // Speed is raced where the setting runs (a short sample cannot
+            // show a prefill arm's gain); quality tied or better.
+            cur = s;
+            cur_loss = loss.unwrap_or(cur_loss);
+            continue;
+        }
         let (tc, t) = race(m, knob, cur, s)?;
+        // The trade (user rule, 2026-12-19): % speed vs % quality.
+        let gain = tc / t - 1.0;
+        let take = match dq {
+            Some(d) if d > 0.0 && t < tc => {
+                let left = SPEED_BUDGET - SPEED_GIVEN_UP.with(std::cell::Cell::get);
+                // A gain inside timing noise is no gain: the faster arm must
+                // be measurably faster ([`TRADE_SPEED_NOISE`]) to trade.
+                let take = gain >= TRADE_SPEED_NOISE && (gain > d || gain > left);
+                if trace {
+                    eprintln!(
+                        "mummu::auto: knob {knob} {}: speed +{:.2}% vs quality -{:.2}% -> {}",
+                        m.describe_knob(knob, s),
+                        gain * 100.0,
+                        d * 100.0,
+                        if take { "faster" } else { "better quality" },
+                    );
+                }
+                if !take && gain >= TRADE_SPEED_NOISE {
+                    SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
+                }
+                Some(take)
+            }
+            _ => None,
+        };
         if trace {
             eprintln!(
                 "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms",
@@ -433,7 +577,10 @@ pub fn search_knob_ordered<M: AutoModel>(
                 tc * 1e3,
             );
         }
-        if t < tc * (1.0 - KNOB_SPEED_MARGIN) {
+        if take == Some(false) {
+            continue;
+        }
+        if take == Some(true) || t < tc * (1.0 - KNOB_SPEED_MARGIN) {
             if order == JudgeOrder::RaceFirst {
                 pending.push((s, out));
                 // Judge the skipped milder settings first, then this one:
@@ -445,6 +592,7 @@ pub fn search_knob_ordered<M: AutoModel>(
                 pending.clear();
             }
             cur = s;
+            cur_loss = loss.unwrap_or(cur_loss);
         } else if s == 1 && t >= tc {
             break; // the mildest step buys nothing: skip the family
         } else if order == JudgeOrder::RaceFirst {
@@ -452,6 +600,7 @@ pub fn search_knob_ordered<M: AutoModel>(
         }
     }
     m.set_knob(knob, cur);
+    QUALITY_USED.with(|c| c.set(cur_loss.0));
     Ok(cur)
 }
 
@@ -521,6 +670,8 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
     }
     let t0 = std::time::Instant::now();
+    SPEED_GIVEN_UP.with(|c| c.set(0.0));
+    QUALITY_USED.with(|c| c.set(0.0));
     (0..knobs.len()).for_each(|i| m.set_knob(i, 0));
     // Full-precision reference: the quality bar every knob is judged by.
     let base = match (quant, reference) {
@@ -594,6 +745,15 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// call, which [`tune_knobs`] makes with every knob exact) fed one token at
 /// a time; one logits row per position. Teacher-forced, so one changed
 /// token never cascades.
+///
+/// Two parts, judged separately ([`Output::Parts`]): the decode rows (the
+/// prompt's last row, then one row per continuation token) and the batched
+/// rows (prompt and continuation in one multi-row forward from an empty
+/// cache, every position's logits). The second is what prefill-only
+/// alternatives (activation-quantizing prefill kernels, …) change, so they
+/// are judged on the rows they produce, not only through the cache the
+/// decode rows read; a decode-only loss is not diluted by unaffected
+/// prefill rows either.
 pub struct LmSample {
     pub prompt: Vec<u32>,
     pub steps: usize,
@@ -624,6 +784,7 @@ impl LmSample {
         let mut cache = m.new_cache();
         let mut rows = host(m.forward(&self.prompt, 0, &mut cache, device))?;
         let vocab = rows.len();
+        let recorded = self.seq.get().is_some();
         let cont: Vec<u32> = match self.seq.get() {
             Some(s) => s.clone(),
             None => {
@@ -635,14 +796,23 @@ impl LmSample {
                     last = argmax(&r);
                     rows.extend(r);
                 }
-                let _ = self.seq.set(s);
-                return Ok(Output::Logits { rows, vocab });
+                let _ = self.seq.set(s.clone());
+                s
             }
         };
-        for (i, t) in cont.iter().enumerate() {
-            rows.extend(host(m.forward(&[*t], self.prompt.len() + i, &mut cache, device))?);
+        if recorded {
+            for (i, t) in cont.iter().enumerate() {
+                rows.extend(host(m.forward(&[*t], self.prompt.len() + i, &mut cache, device))?);
+            }
         }
-        Ok(Output::Logits { rows, vocab })
+        let decode = Output::Logits { rows, vocab };
+        // The batched part: one multi-row forward over prompt + continuation.
+        let all: Vec<u32> = self.prompt.iter().chain(&cont).copied().collect();
+        let batched = host(m.forward_rows(&all, 0, &mut m.new_cache(), device))?;
+        if batched.len() != all.len() * vocab {
+            return Ok(decode); // the model has no all-rows head: decode rows only
+        }
+        Ok(Output::Parts(vec![decode, Output::Logits { rows: batched, vocab }]))
     }
 }
 
@@ -699,7 +869,7 @@ pub const FFN_PROBE_STEPS: [usize; 4] = [1, 2, 4, 8];
 #[must_use]
 pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len() },
+        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len(), raced_inside: false },
         Box::new(move |s| pool.set_probe_stride(FFN_PROBE_STEPS[s.min(FFN_PROBE_STEPS.len() - 1)])),
     )
 }
@@ -708,7 +878,7 @@ pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
 #[must_use]
 pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len() },
+        Knob { name: "ffn-keep".into(), settings: FFN_KEEP_STEPS.len(), raced_inside: false },
         Box::new(move |s| pool.set_keep_fraction(FFN_KEEP_STEPS[s.min(FFN_KEEP_STEPS.len() - 1)])),
     )
 }
@@ -785,12 +955,16 @@ pub fn tune_graph(
     Ok(picks)
 }
 
-/// The graph's host pool: the fastest of pinned pools over the fastest
+/// The graph's host pools: the fastest of pinned pools over the fastest
 /// 2, 4, 8, … CPUs (V-cache CCD first, see [`crate::backend::cpus_ranked`])
-/// and the whole machine, timed on the sample's decode (cached per weights ×
-/// machine; a tune taken on a busy machine is redone on a quiet load). Run
-/// from [`crate::init`]'s idle-priority background the timing would be
-/// meaningless: there the pool is left alone and nothing is persisted.
+/// and the whole machine, raced twice: on the sample's decode for
+/// [`crate::onboard::Graph::pool`] and on a prompt-sized prefill for
+/// [`crate::onboard::Graph::prefill_pool`] (a decode step is bandwidth-bound
+/// and may tie at half the cores; a prompt is compute-bound and must not
+/// inherit that verdict). Cached per weights × machine; a tune taken on a
+/// busy machine is redone on a quiet load. Run from [`crate::init`]'s
+/// idle-priority background the timing would be meaningless: there the
+/// pools are left alone and nothing is persisted.
 fn tune_graph_threads(
     graph: &crate::onboard::Graph,
     id: &str,
@@ -800,94 +974,159 @@ fn tune_graph_threads(
     if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("threads-graph-v2-{id}-{}", crate::persist::cpu_fingerprint());
+    let fp = crate::persist::cpu_fingerprint();
+    let ranked = crate::backend::cpus_ranked();
+    let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
+    let (n, normal) = race_threads(graph, &graph.pool, &format!("threads-graph-v2-{id}-{fp}"), "decode", &|| {
+        sample.run(graph, device).map(|_| ())
+    })?;
+    graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
+    // A prompt of PREFILL_SAMPLE tokens (the sample prompt repeated): the
+    // shape whose throughput prefill needs.
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(PREFILL_SAMPLE).collect();
+    let (n, normal) =
+        race_threads(graph, &graph.prefill_pool, &format!("threads-prefill-graph-v2-{id}-{fp}"), "prefill", &|| {
+            use crate::models::CausalLm as _;
+            let mut c = graph.new_cache();
+            graph
+                .forward(&long, 0, &mut c, device)
+                .into_data()
+                .convert::<f32>()
+                .try_into_vec::<f32>()
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"))
+        })?;
+    graph.set_pool(&graph.prefill_pool, pool_of_with(&ranked, n, !normal)?);
+    Ok(())
+}
+
+/// Prompt length the prefill pool is raced on.
+const PREFILL_SAMPLE: usize = 128;
+
+/// The thread count and priority (`true` = normal) `slot` should run `work`
+/// on: cached under `key`, else raced (best of two rounds per candidate,
+/// `slot` set to each in turn), then the winner's priority raced: demoted
+/// (the compute herd's default) unless normal is measurably faster.
+fn race_threads(
+    graph: &crate::onboard::Graph,
+    slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>,
+    key: &str,
+    what: &str,
+    work: &dyn Fn() -> Result<(), String>,
+) -> Result<(usize, bool), String> {
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let busy = machine_busy(all);
-    let cached = crate::persist::read(&key).and_then(|v| {
+    let cached = crate::persist::read(key).and_then(|v| {
         let mut it = v.split_whitespace();
         let n: usize = it.next()?.parse().ok()?;
         let flags: Vec<&str> = it.collect();
         Some((n, flags.contains(&"busy"), flags.contains(&"normal")))
     });
-    let set = |p: Option<Arc<rayon::ThreadPool>>| {
-        if let Ok(mut g) = graph.pool.write() {
-            *g = p;
+    if let Some((n, was_busy, normal)) = cached
+        && (!was_busy || busy)
+    {
+        return Ok((n, normal));
+    }
+    let set = |p: &Arc<rayon::ThreadPool>| {
+        if let Ok(mut g) = slot.write() {
+            *g = Some(Arc::clone(p));
         }
     };
-    let (n, normal) = match cached {
-        Some((n, was_busy, normal)) if !was_busy || busy => (n, normal),
-        _ => {
-            let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
-            let mut cands: Vec<usize> =
-                std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
-            cands.push(all);
-            // Every performance-tier boundary (big | mid | little, P | E).
-            cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
-                *acc += n;
-                Some(*acc)
-            }));
-            cands.retain(|&n| n >= 1 && n <= all);
-            cands.sort_unstable();
-            cands.dedup();
-            // Warm-up (caches, kernels, the fixed continuation).
-            set(Some(Arc::new(pool_of(&ranked, all)?)));
-            sample.run(graph, device)?;
-            let mut best = (f64::MAX, all);
-            // Two rounds, best of each: the order effects of a loaded
-            // machine fall on every candidate alike.
-            let pools: Vec<(usize, Arc<rayon::ThreadPool>)> =
-                cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
-            let mut times = vec![f64::MAX; pools.len()];
-            for _ in 0..2 {
-                for (i, (_, p)) in pools.iter().enumerate() {
-                    p.broadcast(|_| ());
-                    set(Some(Arc::clone(p)));
-                    let t = std::time::Instant::now();
-                    sample.run(graph, device)?;
-                    times[i] = times[i].min(t.elapsed().as_secs_f64());
-                }
+    let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
+    cands.push(all);
+    // Every performance-tier boundary (big | mid | little, P | E).
+    cands.extend(crate::backend::core_tiers().iter().scan(0, |acc, &n| {
+        *acc += n;
+        Some(*acc)
+    }));
+    cands.retain(|&n| n >= 1 && n <= all);
+    cands.sort_unstable();
+    cands.dedup();
+    // Warm-up (caches, kernels, the fixed continuation).
+    graph.set_pool(slot, pool_of(&ranked, all)?);
+    work()?;
+    let mut best = (f64::MAX, all);
+    // Two rounds, best of each: the order effects of a loaded machine fall
+    // on every candidate alike.
+    let pools: Vec<(usize, Arc<rayon::ThreadPool>)> =
+        cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
+    // Each candidate's best time so far, persisted as it lands so a tune
+    // killed part-way resumes where it stopped instead of starting over.
+    let partial = format!("{key}-partial{}", if busy { "-busy" } else { "" });
+    let mut times = vec![f64::MAX; pools.len()];
+    let mut rounds = vec![0u8; pools.len()];
+    if let Some(v) = crate::persist::read(&partial) {
+        for e in v.split_whitespace() {
+            let mut f = e.split(':');
+            if let (Some(n), Some(r), Some(t)) = (f.next(), f.next(), f.next())
+                && let (Ok(n), Ok(r), Ok(t)) = (n.parse::<usize>(), r.parse::<u8>(), t.parse::<f64>())
+                && let Some(i) = pools.iter().position(|(c, _)| *c == n)
+            {
+                rounds[i] = r;
+                times[i] = t;
             }
-            for (i, (n, _)) in pools.iter().enumerate() {
-                if times[i] < best.0 {
-                    best = (times[i], *n);
-                }
-            }
-            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
-                eprintln!("auto: graph threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
-            }
-            // Then the winner's priority: demoted (the compute herd's
-            // default — it yields to everything else on the machine) unless
-            // normal is measurably faster here. Interleaved, best of two.
-            let (mut td, mut tn) = (f64::MAX, f64::MAX);
-            let demoted = Arc::new(pool_of_with(&ranked, best.1, true)?);
-            let plain = Arc::new(pool_of(&ranked, best.1)?);
-            for _ in 0..2 {
-                for (p, t) in [(&demoted, &mut td), (&plain, &mut tn)] {
-                    p.broadcast(|_| ());
-                    set(Some(Arc::clone(p)));
-                    let t0 = std::time::Instant::now();
-                    sample.run(graph, device)?;
-                    *t = t.min(t0.elapsed().as_secs_f64());
-                }
-            }
-            let normal = pool_priority_normal(td, tn);
-            if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
-                eprintln!("auto: graph pool priority demoted {:.1} ms, normal {:.1} ms -> {}", td * 1e3, tn * 1e3, if normal { "normal" } else { "demoted" });
-            }
-            let mut v = best.1.to_string();
-            if busy {
-                v.push_str(" busy");
-            }
-            if normal {
-                v.push_str(" normal");
-            }
-            crate::persist::write(&key, &v);
-            (best.1, normal)
         }
+    }
+    let save = |rounds: &[u8], times: &[f64]| {
+        let v: Vec<String> =
+            pools.iter().enumerate().filter(|(i, _)| rounds[*i] > 0).map(|(i, (n, _))| format!("{n}:{}:{}", rounds[i], times[i])).collect();
+        crate::persist::write(&partial, &v.join(" "));
     };
-    set(Some(Arc::new(pool_of_with(&ranked, n, !normal)?)));
-    Ok(())
+    for round in 1..=2u8 {
+        for (i, (_, p)) in pools.iter().enumerate() {
+            if rounds[i] >= round {
+                continue;
+            }
+            p.broadcast(|_| ());
+            set(p);
+            let t = std::time::Instant::now();
+            work()?;
+            times[i] = times[i].min(t.elapsed().as_secs_f64());
+            rounds[i] = round;
+            save(&rounds, &times);
+        }
+    }
+    for (i, (n, _)) in pools.iter().enumerate() {
+        if times[i] < best.0 {
+            best = (times[i], *n);
+        }
+    }
+    if trace_on() {
+        eprintln!("auto: graph {what} threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
+    }
+    // Then the winner's priority. Interleaved, best of two.
+    let (mut td, mut tn) = (f64::MAX, f64::MAX);
+    let demoted = Arc::new(pool_of_with(&ranked, best.1, true)?);
+    let plain = Arc::new(pool_of(&ranked, best.1)?);
+    for _ in 0..2 {
+        for (p, t) in [(&demoted, &mut td), (&plain, &mut tn)] {
+            p.broadcast(|_| ());
+            set(p);
+            let t0 = std::time::Instant::now();
+            work()?;
+            *t = t.min(t0.elapsed().as_secs_f64());
+        }
+    }
+    let normal = pool_priority_normal(td, tn);
+    if trace_on() {
+        eprintln!(
+            "auto: graph {what} pool priority demoted {:.1} ms, normal {:.1} ms -> {}",
+            td * 1e3,
+            tn * 1e3,
+            if normal { "normal" } else { "demoted" }
+        );
+    }
+    let mut v = best.1.to_string();
+    if busy {
+        v.push_str(" busy");
+    }
+    if normal {
+        v.push_str(" normal");
+    }
+    crate::persist::write(key, &v);
+    crate::persist::remove(&partial);
+    Ok((best.1, normal))
 }
 
 fn tune_graph_knobs(
@@ -949,7 +1188,7 @@ fn tune_graph_knobs(
 #[must_use]
 pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "lookahead-prefetch".into(), settings: 2 },
+        Knob { name: "lookahead-prefetch".into(), settings: 2, raced_inside: false },
         Box::new(move |s| pool.set_prefetch(s == 1)),
     )
 }
@@ -960,7 +1199,7 @@ pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usiz
 #[must_use]
 pub fn miss_split_knob(pool: Arc<crate::nn::ExpertPool>, device: burn::tensor::Device) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "moe-miss-split".into(), settings: 2 },
+        Knob { name: "moe-miss-split".into(), settings: 2, raced_inside: false },
         Box::new(move |s| pool.set_miss_split((s == 1).then(|| device.clone()))),
     )
 }
@@ -1004,7 +1243,7 @@ pub fn placement_knob_on(
     id: String,
 ) -> (Knob, Arc<dyn Fn(usize)>) {
     (
-        Knob { name: "hot-placement".into(), settings: tiers.len() + 1 },
+        Knob { name: "hot-placement".into(), settings: tiers.len() + 1, raced_inside: false },
         Arc::new(move |s| {
             pool.detach_placement();
             pool.set_cold_pool(None);
@@ -1099,7 +1338,7 @@ pub fn pool_knobs(
                         g[i] = s == 1;
                         set(if g[1] { 2 } else { usize::from(g[0]) });
                     });
-                    knobs.push((Knob { name: name.into(), settings: 2 }, set));
+                    knobs.push((Knob { name: name.into(), settings: 2, raced_inside: false }, set));
                 }
             }
             None => knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget)),
@@ -1162,7 +1401,7 @@ pub fn pooled_moe_knobs(
 pub fn moe_top_k_knob(pool: Arc<crate::nn::ExpertPool>, k: usize) -> (Knob, Box<dyn Fn(usize)>) {
     let k = k.max(1);
     (
-        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1) },
+        Knob { name: format!("moe-top-k-{k}"), settings: k - k / 2 + usize::from(k > 1), raced_inside: false },
         Box::new(move |s| pool.set_top_k_cap(if s == 0 { 0 } else { (k - s).max(1) })),
     )
 }
@@ -1497,7 +1736,7 @@ mod knob_tests {
         }
         fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
         fn knobs(&self) -> Vec<Knob> {
-            vec![Knob { name: "k".into(), settings: 5 }]
+            vec![Knob { name: "k".into(), settings: 5, raced_inside: false }]
         }
         fn set_knob(&mut self, _: usize, s: usize) {
             self.s = s;
@@ -1510,6 +1749,76 @@ mod knob_tests {
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 5, &base).unwrap(), 3);
         assert_eq!(m.s, 3);
+    }
+
+    /// Setting 1 loses ~2.7% PPL (every row's logit gap 1 -> 0.5) at
+    /// `ms[s]` ms per sample.
+    struct Trade {
+        s: usize,
+        ms: [u64; 2],
+    }
+
+    impl AutoModel for Trade {
+        fn weights_id(&self) -> String {
+            "trade".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            let gap = if self.s == 1 { 0.5 } else { 1.0 };
+            let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
+            Ok(Output::Logits { rows, vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    #[test]
+    fn ppl_loss_is_exp_kl_and_ties_inside_sigma() {
+        let base = Trade { s: 0, ms: [0, 0] }.run_sample().unwrap();
+        let worse = Trade { s: 1, ms: [0, 0] }.run_sample().unwrap();
+        let (l, sg) = worse.ppl_loss(&base).unwrap();
+        assert!((0.02..0.03).contains(&l), "loss {l}");
+        assert!(sg < 1e-9, "identical rows have no spread");
+        // Inside the 3% budget.
+        assert!(worse.acceptable(&base));
+        assert_eq!(base.distance(&base), 0.0);
+    }
+
+    #[test]
+    fn trade_takes_faster_arm_when_gain_beats_loss() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        // +150% speed for -2.7% quality: faster arm.
+        let mut m = Trade { s: 0, ms: [20_000, 8_000] };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    #[test]
+    fn trade_keeps_quality_when_loss_beats_gain() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        // +2% speed for -2.7% quality: better-quality arm, and the 2% given
+        // up is charged to the speed budget.
+        let mut m = Trade { s: 0, ms: [40_800, 40_000] };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        let used = SPEED_GIVEN_UP.with(std::cell::Cell::get);
+        assert!(used > 0.0 && used < 0.03, "speed given up {used}");
+        // With the speed budget spent, the faster arm wins inside the
+        // quality budget.
+        SPEED_GIVEN_UP.with(|c| c.set(0.03));
+        QUALITY_USED.with(|c| c.set(0.0));
+        let mut m = Trade { s: 0, ms: [40_800, 40_000] };
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
     }
 
     #[test]
@@ -1541,6 +1850,7 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
+        assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
         if crate::flex::kernels::vnni_available() {
             let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
             let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();

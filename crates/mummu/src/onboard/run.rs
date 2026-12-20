@@ -221,6 +221,13 @@ impl Graph {
         self.run_from(ids, None, past, cache, device, until)
     }
 
+    /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
+    pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
+        if let Ok(mut g) = slot.write() {
+            *g = Some(Arc::new(pool));
+        }
+    }
+
     fn run_from(
         &self,
         ids: &[u32],
@@ -230,8 +237,13 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        // On the tuned pool, unless already on it.
-        let pool = self.pool.read().ok().and_then(|p| p.clone());
+        // On the tuned pool (the prefill one for a prompt), unless
+        // already on a pool.
+        let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
+        // Speculative verification (at most a window plus one rows) is
+        // bandwidth-bound like decode and stays on the decode pool.
+        let prefill = (rows > crate::spec::MAX_WINDOW + 1).then(|| self.prefill_pool.read().ok().and_then(|p| p.clone())).flatten();
+        let pool = prefill.or_else(|| self.pool.read().ok().and_then(|p| p.clone()));
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {

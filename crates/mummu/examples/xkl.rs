@@ -1,6 +1,9 @@
 //! Token-aligned cross-engine quality check against llama.cpp.
 //!
-//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file]`
+//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file] [tuned]`
+//!
+//! With `tuned` the graph is tuned by [`mummu::auto::tune_graph`] as real use
+//! tunes it (its judged picks); without, every knob is exact.
 //!
 //! With `text-file` it also tokenizes the text with Mummu and reports where its
 //! ids first diverge from llama.cpp's.
@@ -15,7 +18,9 @@
 //!
 //! Mummu runs a prefill of the first `ctx/2 + 1` tokens then single-token
 //! decode steps (the real decode path). Reports Mummu PPL, llama.cpp PPL on
-//! the same rows, mean KL(llama || mummu), and top-1 agreement — the numbers
+//! the same rows, the paired PPL ratio mummu/llama with its paired standard
+//! error (per token and per chunk cluster; `resolved` when <= 1%, a third
+//! of the 3% quality budget), mean KL(llama || mummu), and top-1 agreement — the numbers
 //! llama-perplexity `--kl-divergence` prints. Output: one `XKL_JSON {...}` line.
 
 use std::io::Read;
@@ -55,7 +60,12 @@ fn main() {
 
     let ob = mummu::onboard::onboard_gguf(&path, &dev, mummu::onboard::Options::default()).expect("load");
     let tok = ob.tokenizer.expect("tokenizer");
-    let g = ob.graph;
+    let mut g = ob.graph;
+    let tuned = a.get(6).is_some_and(|s| s == "tuned");
+    if tuned {
+        let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+        mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(&path), sample, &dev).expect("tune");
+    }
     let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
     // Optional: the source text, to check Mummu's tokenizer against llama.cpp's ids.
     let tokenizer = a.get(5).map(|f| {
@@ -70,12 +80,15 @@ fn main() {
 
     let (mut nll, mut nll_base, mut kld, mut same, mut cnt) = (0f64, 0f64, 0f64, 0usize, 0usize);
     let mut kld_max = 0f64;
+    // Paired per-token NLL differences (mummu - llama), by chunk.
+    let mut diffs: Vec<Vec<f64>> = Vec::new();
     let t = std::time::Instant::now();
     for c in 0..want {
         let mut toks = tokens[c * ctx..(c + 1) * ctx].to_vec();
         if let Some(b) = bos {
             toks[0] = b;
         }
+        diffs.push(Vec::with_capacity(per_chunk));
         let mut cache = g.new_cache();
         let mut l = logits(g.forward(&toks[..=first], 0, &mut cache, &dev));
         for k in 0..per_chunk {
@@ -89,7 +102,8 @@ fn main() {
             // Mummu log-softmax.
             let (imax, &mx) = l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
             let lse = (mx as f64) + l.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
-            nll += lse - l[target] as f64;
+            let nm = lse - l[target] as f64;
+            nll += nm;
             // llama.cpp quantised base log-probs for this row.
             let o = lp0 + 2 * nv * ((c * per_chunk) + k);
             let scale = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
@@ -97,6 +111,7 @@ fn main() {
             let q = |i: usize| u16::from_le_bytes(raw[o + 8 + 2 * i..o + 10 + 2 * i].try_into().unwrap());
             let base = |i: usize| (scale * f32::from(q(i)) + minlp) as f64;
             nll_base -= base(target);
+            diffs.last_mut().unwrap().push(nm + base(target));
             let (mut s, mut ib, mut bmax) = (0f64, 0usize, f64::NEG_INFINITY);
             for i in 0..n_vocab {
                 let pb = base(i);
@@ -115,10 +130,29 @@ fn main() {
         }
     }
     let n = cnt.max(1) as f64;
+    // Paired SE of mean log PPL ratio. Tokens inside one chunk share context
+    // and are correlated, so the SE is the larger of the per-token SE and
+    // the chunk-cluster SE (chunk means, needs >= 2 chunks).
+    let all: Vec<f64> = diffs.iter().flatten().copied().collect();
+    let md = all.iter().sum::<f64>() / n;
+    let se_tok = (all.iter().map(|d| (d - md).powi(2)).sum::<f64>() / (n - 1.0).max(1.0) / n).sqrt();
+    let cm: Vec<f64> = diffs.iter().map(|c| c.iter().sum::<f64>() / c.len().max(1) as f64).collect();
+    let k = cm.len() as f64;
+    let se_chunk = if cm.len() >= 2 {
+        let mc = cm.iter().sum::<f64>() / k;
+        (cm.iter().map(|d| (d - mc).powi(2)).sum::<f64>() / (k - 1.0) / k).sqrt()
+    } else {
+        f64::NAN
+    };
+    let se = if se_chunk.is_nan() { se_tok } else { se_tok.max(se_chunk) };
+    let ratio = md.exp();
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
-        "device": which, "ctx": ctx, "chunks": want, "scored": cnt,
+        "device": which, "tuned": tuned, "ctx": ctx, "chunks": want, "scored": cnt,
         "ppl_mummu": (nll / n).exp(), "ppl_llama": (nll_base / n).exp(),
+        "ppl_ratio": ratio, "ppl_ratio_se": ratio * se,
+        "ppl_ratio_se_token": ratio * se_tok, "ppl_ratio_se_chunk": ratio * se_chunk,
+        "budget_left": 0.03 - (ratio - 1.0), "resolved": ratio * se <= 0.01,
         "kld_mean": kld / n, "kld_max": kld_max, "top1_same": same as f64 / n,
         "seconds": t.elapsed().as_secs_f64(), "tokenizer": tokenizer,
     });

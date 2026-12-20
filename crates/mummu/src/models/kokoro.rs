@@ -1333,7 +1333,7 @@ impl crate::auto::AutoModel for Kokoro {
     fn knobs(&self) -> Vec<crate::auto::Knob> {
         self.level_knobs()
             .iter()
-            .map(|k| crate::auto::Knob { name: k.name.into(), settings: k.count })
+            .map(|k| crate::auto::Knob { name: k.name.into(), settings: k.count, raced_inside: false })
             .chain(self.pool_knobs().into_iter().map(|(k, _)| k))
             .collect()
     }

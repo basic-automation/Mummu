@@ -32,6 +32,9 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 const QK: usize = 256;
 
+#[path = "kquant_gemm.rs"]
+mod panel;
+
 /// A block format this module computes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -277,6 +280,25 @@ impl KQuantWeight {
         y
     }
 
+    /// [`Self::matmul`] through the panel GEMM ([`panel`]), when this CPU
+    /// and block kind have one.
+    #[must_use]
+    pub fn matmul_gemm(&self, x: &[f32], m: usize) -> Option<Vec<f32>> {
+        assert_eq!(x.len(), m * self.inp, "activation shape");
+        if !panel::covers(self.kind) {
+            return None;
+        }
+        let mut y = vec![0f32; m * self.out];
+        let a = Acts::quantize(self.kind, x, m, self.inp);
+        panel::gemm(self, &a, &mut y).then_some(y)
+    }
+
+    /// Does [`Self::matmul_gemm`] run here?
+    #[must_use]
+    pub fn has_gemm(&self) -> bool {
+        panel::covers(self.kind) && panel::available()
+    }
+
     /// `y[m, out] = x[m, in] · Wᵀ` on the host.
     #[must_use]
     pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
@@ -388,6 +410,25 @@ impl Acts {
         self.m = m;
         self.nb = nb;
         let (qs, d, bsums) = (&mut self.qs, &mut self.d, &mut self.bsums);
+        // Prefill-sized inputs: rows in parallel (each row's blocks are
+        // independent; the values are the same as the serial fill).
+        if m > 1 && m * inp >= 1 << 16 {
+            use rayon::prelude::*;
+            let nbs = if kind == Kind::Q80 { 0 } else { nb * 16 };
+            if nbs == 0 {
+                x.par_chunks(inp)
+                    .zip(qs.par_chunks_mut(inp))
+                    .zip(d.par_chunks_mut(nb))
+                    .for_each(|((x, q), d)| Self::fill(kind, x, q, d, &mut []));
+            } else {
+                x.par_chunks(inp)
+                    .zip(qs.par_chunks_mut(inp))
+                    .zip(d.par_chunks_mut(nb))
+                    .zip(bsums.par_chunks_mut(nbs))
+                    .for_each(|(((x, q), d), bs)| Self::fill(kind, x, q, d, bs));
+            }
+            return;
+        }
         Self::fill(kind, x, qs, d, bsums);
     }
 
@@ -1601,10 +1642,18 @@ impl Site {
         if m == 1 {
             return self.integer(x);
         }
+        // Host prefill: the activation-quantizing arms (integer, panels)
+        // only where the model's judge accepted them
+        // ([`crate::flex::switches::int_prefill_on`]); otherwise the exact
+        // f32-activation arm, whatever the clock says.
+        if self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
+            return self.dequantized(x);
+        }
         let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
         match self.route[b].load(Ordering::Relaxed) {
             1 => self.integer(x),
             2 => self.dequantized(x),
+            3 => self.panels(x),
             _ => {
                 let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
                 if let Some(r) = route_verdict(&key) {
@@ -1631,11 +1680,19 @@ impl Site {
                 };
                 let ti = t(&|| self.integer(x.clone()));
                 let td = t(&|| self.dequantized(x.clone()));
-                eprintln!(
-                    "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms",
-                    self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3
-                );
-                let route = if td < ti { 2 } else { 1 };
+                // The panel GEMM (host only): the integer arm's own sums,
+                // tiled; raced like the other two.
+                let tp = (self.gpu.is_none() && self.w.has_gemm())
+                    .then(|| t(&|| self.panels(x.clone())));
+                if crate::auto::trace_on() { eprintln!(
+                    "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms, panels {}",
+                    self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
+                    tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
+                ); }
+                let mut route = if td < ti { 2 } else { 1 };
+                if tp.is_some_and(|tp| tp < ti.min(td)) {
+                    route = 3;
+                }
                 self.route[b].store(route, Ordering::Relaxed);
                 record_route(key, route);
                 // The racing call answers with the integer arm (the reference),
@@ -1735,6 +1792,26 @@ impl Site {
             .try_into_vec::<f32>()
             .expect("f32 activations");
         let y = self.w.matmul(&xs, m);
+        Tensor::from_data(
+            TensorData::new(y, [m, self.w.out]),
+            (&device, crate::backend::float_dtype(&device)),
+        )
+    }
+
+    /// The panel GEMM ([`KQuantWeight::matmul_gemm`]); the integer arm
+    /// where it does not run.
+    fn panels(&self, x: Tensor<2>) -> Tensor<2> {
+        if self.gpu.is_some() || !self.w.has_gemm() {
+            return self.integer(x);
+        }
+        let [m, _] = x.dims();
+        let device = x.device();
+        let xs = x
+            .into_data()
+            .convert::<f32>()
+            .try_into_vec::<f32>()
+            .expect("f32 activations");
+        let y = self.w.matmul_gemm(&xs, m).expect("gemm available");
         Tensor::from_data(
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
@@ -1851,6 +1928,7 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
         crate::auto::Knob {
             name: "weights-precision".into(),
             settings: modes.len(),
+            raced_inside: false,
         },
         Box::new(move |s| {
             let mode = modes.get(s).copied().unwrap_or(NATIVE);
@@ -1919,7 +1997,7 @@ pub fn group_bytes(group: &str) -> u64 {
 mod tests {
     use super::*;
 
-    fn lcg(seed: &mut u64) -> u8 {
+    pub(crate) fn lcg(seed: &mut u64) -> u8 {
         *seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -1927,7 +2005,7 @@ mod tests {
     }
 
     /// Random but valid blocks of `kind` (finite f16 scales).
-    fn blocks(kind: Kind, out: usize, inp: usize) -> Vec<u8> {
+    pub(crate) fn blocks(kind: Kind, out: usize, inp: usize) -> Vec<u8> {
         let mut s = 7u64;
         let n = out * inp / kind.block();
         let mut b = Vec::with_capacity(n * kind.block_bytes());
@@ -2132,12 +2210,24 @@ mod tests {
                 .into_data()
                 .try_to_vec::<f32>()
                 .expect("f32");
+            let pan = s
+                .panels(x.clone())
+                .into_data()
+                .try_to_vec::<f32>()
+                .expect("f32");
             let deq = s
                 .dequantized(x)
                 .into_data()
                 .try_to_vec::<f32>()
                 .expect("f32");
             for k in 0..m * out {
+                // The panel GEMM: the integer arm's sums, float order aside.
+                assert!(
+                    (pan[k] - int[k]).abs() <= 1e-5 * norm[k] + 1e-6,
+                    "{kind:?} {k}: panels {} vs integer {}",
+                    pan[k],
+                    int[k]
+                );
                 // f32 activations: the file's weights exactly, f32 rounding only.
                 assert!(
                     (deq[k] - want[k]).abs() <= 1e-5 * norm[k],
@@ -2196,6 +2286,32 @@ mod tests {
     /// The grouped range op on a native site: columns are the whole
     /// projection's columns; a row subset equals the projection of an input
     /// zeroed off those rows; the param's placeholder is never read.
+    /// The activation-quantizing prefill arms (Q8_K integer dot, panel
+    /// GEMM) stay within a bounded error of the exact f32-activation arm:
+    /// what the auto judge then prices in PPL is a small, not a broken,
+    /// difference.
+    #[test]
+    fn integer_prefill_arms_stay_close_to_exact() {
+        let device = crate::backend::cpu_device();
+        let (out, inp, m) = (64, 1024, 37);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let p = param(w, &device, "test-int-arms");
+        let s = site(&p.id).expect("site");
+        let mut r = 5u64;
+        let xs: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0).collect();
+        let x = || Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        let v = |t: Tensor<2>| t.into_data().try_to_vec::<f32>().expect("f32");
+        let exact = v(s.dequantized(x()));
+        let norm = (exact.iter().map(|e| e * e).sum::<f32>() / exact.len() as f32).sqrt();
+        assert!(norm > 0.0);
+        for (name, got) in [("integer", v(s.integer(x()))), ("panels", v(s.panels(x())))] {
+            let rms = (got.iter().zip(&exact).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / exact.len() as f32).sqrt();
+            // Q8_K activations: ~1/127 of each 256-block's range.
+            assert!(rms / norm < 0.02, "{name}: relative RMS error {}", rms / norm);
+            assert!(got.iter().all(|g| g.is_finite()), "{name}: non-finite");
+        }
+    }
+
     #[test]
     fn range_op_on_a_native_site() {
         let device = crate::backend::cpu_device();
@@ -2210,7 +2326,7 @@ mod tests {
             .collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
         let whole = s
-            .integer(x.clone())
+            .forward(x.clone())
             .into_data()
             .try_to_vec::<f32>()
             .expect("f32");
