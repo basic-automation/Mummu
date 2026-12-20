@@ -648,6 +648,13 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// The native k-quant sites of `[gate, up, down]` when this expert's
+    /// weights are file blocks on an accelerator: the pool's device-routed
+    /// path stacks a layer's sites into banks one launch indexes by id.
+    fn kquant_sites(&self) -> Option<[std::sync::Arc<super::kquant::Site>; 3]> {
+        None
+    }
+
     /// `SwiGLU` on `[rows, hidden]` **as a tensor**: burn 0.22 has one tensor
     /// type across devices, so this moves data only when the caller's device
     /// differs from the expert's — and not at all when they match, which is
@@ -954,6 +961,14 @@ where
         Some([t(&self.weights.gate)?, t(&self.weights.up)?, t(&self.weights.down)?])
     }
 
+    fn kquant_sites(&self) -> Option<[std::sync::Arc<super::kquant::Site>; 3]> {
+        if self.on_host() {
+            return None;
+        }
+        let s = |p: &Param<Tensor<2>>| super::kquant::site(&p.id);
+        Some([s(&self.weights.gate)?, s(&self.weights.up)?, s(&self.weights.down)?])
+    }
+
     fn disable_native(&self) {
         self.native_ok
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1044,7 +1059,25 @@ pub struct ExpertPool {
     /// Per layer and kept-fraction quarter: measured ns of a partial
     /// sequence layer gathered / whole-then-picked, and calls so far.
     seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
+    /// Per layer, its experts' native accelerator blocks stacked into one
+    /// bank per projection ([`Self::run_routed_device`]); `None` once found
+    /// not to apply (host experts, mixed kinds, no room).
+    banks: Vec<std::sync::OnceLock<Option<std::sync::Arc<[super::kquant_gpu::GpuBank; 3]>>>>,
+    /// The device-routed race ([`Self::run_routed_device`]).
+    grouped: GroupedRace,
 }
+
+/// The device-routed path's race against the per-expert path, decided once
+/// per pool: 0 racing, 1 device-routed, 2 per-expert.
+#[derive(Default)]
+struct GroupedRace {
+    verdict: std::sync::atomic::AtomicU8,
+    /// (per-expert ns, device-routed ns, relative L2 difference) per raced call.
+    samples: std::sync::Mutex<Vec<(u64, u64, f32)>>,
+}
+
+/// Calls the device-routed race samples before it decides.
+const GROUPED_RACE_CALLS: usize = 48;
 
 impl ExpertPool {
     /// Build from `[layer][expert]` executors (every layer the same width).
@@ -1090,6 +1123,8 @@ impl ExpertPool {
             miss_device: std::sync::RwLock::new(None),
             miss_ctl: std::sync::Mutex::new(std::collections::HashMap::new()),
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
+            banks: (0..slots.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            grouped: GroupedRace::default(),
             slots: slots
                 .into_iter()
                 .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
@@ -2139,6 +2174,104 @@ impl ExpertPool {
                     .map(|h| h.swap(0, std::sync::atomic::Ordering::Relaxed))
             })
             .collect()
+    }
+
+    /// `layer`'s expert banks ([`Self::banks`]), stacked on first use.
+    fn device_banks(&self, layer: usize) -> Option<std::sync::Arc<[super::kquant_gpu::GpuBank; 3]>> {
+        self.banks[layer]
+            .get_or_init(|| {
+                let n = self.row_len(layer);
+                let sites: Vec<[std::sync::Arc<super::kquant::Site>; 3]> =
+                    (0..n).map(|e| self.home(layer, e).kquant_sites()).collect::<Option<_>>()?;
+                let need: u64 = sites.iter().flat_map(|s| s.iter().map(|x| x.bytes() as u64)).sum();
+                // The banks are a second copy of the layer's blocks: only
+                // when the card has room to spare (half its free memory).
+                if crate::vram::memory().is_some_and(|m| need > m.free / 2) {
+                    return None;
+                }
+                let bank = |p: usize| {
+                    let ws: Vec<&super::kquant_gpu::GpuWeight> = sites.iter().map(|s| s[p].gpu_native()).collect::<Option<_>>()?;
+                    super::kquant_gpu::GpuBank::stack(&ws)
+                };
+                Some(std::sync::Arc::new([bank(0)?, bank(1)?, bank(2)?]))
+            })
+            .clone()
+            .filter(|_| self.home(layer, 0).kquant_sites().is_some_and(|s| s.iter().all(|x| x.gpu_native().is_some())))
+    }
+
+    /// A routed layer the llama.cpp way, when its experts are native
+    /// k-quant blocks on the accelerator: router logits → one fused
+    /// softmax/top-k/renorm kernel → grouped gate+up GEMV over the device
+    /// ids → grouped down GEMV with the weighted combine fused. Nothing is
+    /// read back to the host, so the step can be captured. `per_expert` is
+    /// the pool's host-routed path: the two race (time, and the relative
+    /// difference of their outputs) over the first calls, which answer
+    /// with `per_expert`; the faster wins when it agrees.
+    ///
+    /// # Panics
+    /// A readback failure while racing.
+    pub fn run_routed_device(
+        &self,
+        layer: usize,
+        router: &burn::nn::Linear,
+        xt: Tensor<2>,
+        k: usize,
+        norm_topk_prob: bool,
+        per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
+    ) -> Tensor<2> {
+        use std::sync::atomic::Ordering;
+        let verdict = self.grouped.verdict.load(Ordering::Relaxed);
+        let [bt, _] = xt.dims();
+        if verdict == 2 || bt != 1 || super::refarith::enabled() {
+            return per_expert(xt);
+        }
+        let Some(banks) = self.device_banks(layer) else { return per_expert(xt) };
+        let device_routed = |x: Tensor<2>| {
+            let logits = super::linear2(router, x.clone());
+            let route = super::kquant_gpu::moe_route(logits, k, norm_topk_prob);
+            super::kquant_gpu::moe_swiglu(&banks[0], &banks[1], &banks[2], x, &route, k)
+        };
+        if verdict == 1 {
+            return device_routed(xt.clone()).unwrap_or_else(|| per_expert(xt));
+        }
+        let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("race readback");
+        let t0 = std::time::Instant::now();
+        let a = per_expert(xt.clone());
+        let av = host(a.clone());
+        let ta = t0.elapsed();
+        let t1 = std::time::Instant::now();
+        let Some(f) = device_routed(xt) else {
+            self.grouped.verdict.store(2, Ordering::Relaxed);
+            return a;
+        };
+        let fv = host(f);
+        let tf = t1.elapsed();
+        let num: f32 = av.iter().zip(&fv).map(|(p, q)| (p - q) * (p - q)).sum();
+        let den: f32 = av.iter().map(|p| p * p).sum::<f32>().max(f32::MIN_POSITIVE);
+        let rel = (num / den).sqrt();
+        let mut s = self.grouped.samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.push((u64::try_from(ta.as_nanos()).unwrap_or(u64::MAX), u64::try_from(tf.as_nanos()).unwrap_or(u64::MAX), if rel.is_finite() { rel } else { f32::INFINITY }));
+        if s.len() >= GROUPED_RACE_CALLS && self.grouped.verdict.load(Ordering::Relaxed) == 0 {
+            let med = |mut v: Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let ma = med(s.iter().map(|x| x.0 as f64).collect());
+            let mf = med(s.iter().map(|x| x.1 as f64).collect());
+            let me = med(s.iter().map(|x| f64::from(x.2)).collect());
+            // Agreement: the two differ in summation order and, on a
+            // near-tie router row, in which expert is picked; the median
+            // call must agree to 1e-3 (the kernels' own tolerance).
+            let wins = mf < ma && me <= 1e-3;
+            eprintln!(
+                "[mummu] routed experts: per-expert {:.3} ms, device-routed {:.3} ms, median rel diff {me:.2e} -> {}",
+                ma / 1e6,
+                mf / 1e6,
+                if wins { "device-routed" } else { "per-expert" }
+            );
+            self.grouped.verdict.store(if wins { 1 } else { 2 }, Ordering::Relaxed);
+        }
+        a
     }
 
     /// Run one layer's routed experts: gather the routed rows on the host,

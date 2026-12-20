@@ -205,6 +205,83 @@ impl GpuWeight {
     }
 }
 
+/// A layer's experts' blocks for one projection, stacked `[e·out, words]`
+/// so one launch reads any expert by its device id.
+#[derive(Clone, Debug)]
+pub struct GpuBank {
+    words: Tensor<2, Int>,
+    code: u32,
+    out: usize,
+    inp: usize,
+}
+
+impl GpuBank {
+    /// Stack `ws` (one per expert, in expert order). `None` when they
+    /// differ in kind or shape.
+    #[must_use]
+    pub fn stack(ws: &[&GpuWeight]) -> Option<Self> {
+        let f = ws.first()?;
+        if ws.iter().any(|w| (w.code, w.out, w.inp) != (f.code, f.out, f.inp)) {
+            return None;
+        }
+        let words = Tensor::cat(ws.iter().map(|w| w.words.clone()).collect(), 0);
+        Some(Self { words, code: f.code, out: f.out, inp: f.inp })
+    }
+
+    /// Device bytes held.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let [r, c] = self.words.dims();
+        (r * c * 4) as u64
+    }
+
+    /// Rows per expert.
+    #[must_use]
+    pub const fn out(&self) -> usize {
+        self.out
+    }
+}
+
+/// Router logits `[t, e]` → device routing `[t, 2k]` (weights, then ids as
+/// f32): softmax, top-k, optional renormalization in one kernel.
+#[must_use]
+pub fn moe_route(logits: Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
+    let l = logits.cast(burn::tensor::FloatDType::F32);
+    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, u32::from(norm)))
+}
+
+/// The routed `SwiGLU` experts of `x [t, in]` → `[t, out]` over device
+/// `route` (from [`moe_route`]): grouped gate+up, grouped down with the
+/// weighted combine fused. Three launches, no host sync. `None` on a shape
+/// mismatch.
+#[must_use]
+pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
+    if (gate.out, gate.inp) != (up.out, up.inp) || down.inp != gate.out || x.dims()[1] != gate.inp {
+        return None;
+    }
+    let x = x.cast(burn::tensor::FloatDType::F32);
+    let act = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
+        x.into_dispatch(),
+        gate.words.clone().into_dispatch(),
+        up.words.clone().into_dispatch(),
+        route.clone().into_dispatch(),
+        gate.code | (up.code << 4),
+        gate.out,
+        k,
+        3,
+    ));
+    Some(Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
+        act.into_dispatch(),
+        down.words.clone().into_dispatch(),
+        down.words.clone().into_dispatch(),
+        route.clone().into_dispatch(),
+        down.code | (down.code << 4),
+        down.out,
+        k,
+        4,
+    )))
+}
+
 /// `m.forward(x)` for an RMS norm, in one kernel on a CUDA f32 device
 /// (same math: `x / sqrt(mean(x²) + eps) · gamma` in f32); burn's module
 /// elsewhere.
@@ -245,6 +322,19 @@ pub trait KQuantGpuOps: Backend {
     fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
+    /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k softmax
+    /// weights (renormalized over the k when `norm != 0`) then the k expert
+    /// ids as f32 (exact below 2^24). One plane per row, nothing leaves the
+    /// device (llama.cpp's fused `topk_moe`).
+    fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self>;
+    /// Grouped GEMV over an expert bank (`w`/`w2` = every expert's blocks
+    /// stacked, `[e·out, words]`) indexed by `route`'s device ids.
+    /// `epi` 3: `x [t, in]` → `[t·k, out]`, slot `(i, s)` =
+    /// `silu(x_i · gate_id) ⊙ (x_i · up_id)`; `epi` 4: `x [t·k, in]` →
+    /// `[t, out]`, `Σ_s weight_s · (x_(i,s) · down_id)` (the weighted
+    /// combine fused, fixed slot order).
+    #[allow(clippy::too_many_arguments)]
+    fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
@@ -458,6 +548,139 @@ mod cube_impl {
         }
     }
 
+    /// [`KQuantGpuOps::kq_moe_route`]: one plane per router row.
+    #[cube(launch)]
+    fn moe_route_kernel(logits: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] norm: u32) {
+        let r = usize::cast_from(CUBE_POS_X);
+        let lane = usize::cast_from(UNIT_POS_X);
+        let ne_u = comptime!(ne as usize);
+        let kk = comptime!(k as usize);
+        let lr = r * logits.stride(0);
+        // Each lane owns experts lane, lane + 32, …: it alone reads and
+        // writes them, so the plane needs no barrier.
+        let mut p = Shared::<[f32]>::new_slice(comptime!(ne as usize));
+        let mut m = f32::new(-3.0e38);
+        let mut i = lane;
+        while i < ne_u {
+            let v = logits[lr + i];
+            p[i] = v;
+            m = f32::max(m, v);
+            i += 32;
+        }
+        let mx = plane_max(m);
+        let mut sum = 0.0f32;
+        let mut i = lane;
+        while i < ne_u {
+            let e = f32::exp(p[i] - mx);
+            p[i] = e;
+            sum += e;
+            i += 32;
+        }
+        let tot = plane_sum(sum);
+        let mut i = lane;
+        while i < ne_u {
+            p[i] = p[i] / tot;
+            i += 32;
+        }
+        let orow = r * out.stride(0);
+        let mut wsum = 0.0f32;
+        let mut picked = Array::<f32>::new(comptime!(k as usize));
+        #[unroll]
+        for j in 0..kk {
+            // Lane-local best (lowest index on ties), then the plane's.
+            let mut bv = f32::new(-2.0);
+            let mut bi = 0usize;
+            let mut i = lane;
+            while i < ne_u {
+                if p[i] > bv {
+                    bv = p[i];
+                    bi = i;
+                }
+                i += 32;
+            }
+            let best = plane_max(bv);
+            let cand = select(bv == best, u32::cast_from(bi), 0xFFFF_FFFFu32);
+            let win = plane_min(cand);
+            let wi = usize::cast_from(win);
+            if lane == wi % 32 {
+                p[wi] = f32::new(-1.0);
+            }
+            picked[j] = best;
+            wsum += best;
+            if lane == 0 {
+                out[orow + kk + j] = f32::cast_from(win);
+            }
+        }
+        if lane == 0 {
+            #[unroll]
+            for j in 0..kk {
+                let mut v = picked[j];
+                if comptime!(norm != 0) {
+                    v /= wsum;
+                }
+                out[orow + j] = v;
+            }
+        }
+    }
+
+    /// [`KQuantGpuOps::kq_moe_gemv`]: one plane per output row,
+    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4.
+    #[cube(launch)]
+    fn kq_moe_kernel<N: Size>(
+        w: &Tensor<u32>,
+        w2: &Tensor<u32>,
+        route: &Tensor<f32>,
+        x: &Tensor<Vector<f32, N>>,
+        out: &mut Tensor<f32>,
+        #[comptime] code: u32,
+        #[comptime] code2: u32,
+        #[comptime] epi: u32,
+        #[comptime] rows: u32,
+        #[comptime] unroll: u32,
+        #[comptime] k: u32,
+    ) {
+        let n_out = out.shape(1);
+        let lane = usize::cast_from(UNIT_POS_X);
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        let cy = usize::cast_from(CUBE_POS_Y);
+        let kk = comptime!(k as usize);
+        if comptime!(epi == 3) {
+            let token = cy / kk;
+            let slot = cy % kk;
+            let id = usize::cast_from(u32::cast_from(route[token * route.stride(0) + kk + slot]));
+            let xrow = token * x.stride(0);
+            let mut acc = 0.0f32;
+            let mut acc2 = 0.0f32;
+            if row < n_out {
+                acc = row_dot::<N>(w, x, id * n_out + row, xrow, code, unroll);
+                acc2 = row_dot::<N>(w2, x, id * n_out + row, xrow, code2, unroll);
+            }
+            let g = plane_sum(acc);
+            let u = plane_sum(acc2);
+            let os = out.stride(0);
+            if row < n_out && lane == 0 {
+                out[cy * os + row] = g / (1.0f32 + f32::exp(-g)) * u;
+            }
+        } else {
+            let rr = cy * route.stride(0);
+            let mut total = 0.0f32;
+            #[unroll]
+            for s in 0..kk {
+                let id = usize::cast_from(u32::cast_from(route[rr + kk + s]));
+                let wt = route[rr + s];
+                let mut acc = 0.0f32;
+                if row < n_out {
+                    acc = row_dot::<N>(w, x, id * n_out + row, (cy * kk + s) * x.stride(0), code, unroll);
+                }
+                total += wt * plane_sum(acc);
+            }
+            let os = out.stride(0);
+            if row < n_out && lane == 0 {
+                out[cy * os + row] = total;
+            }
+        }
+    }
+
     /// One workgroup (256 units, 8 planes) per row of `x`.
     #[cube(launch)]
     fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32) {
@@ -668,6 +891,60 @@ mod cube_impl {
             out
         }
 
+        fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self> {
+            let logits = into_contiguous(logits);
+            let [t, e] = logits.meta.shape().dims::<2>();
+            let client = logits.client.clone();
+            let out = empty_device::<R, f32>(client.clone(), logits.device.clone(), Shape::new([t, 2 * k]));
+            moe_route_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
+                CubeDim::new_1d(32),
+                logits.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                u32::try_from(e).expect("experts fit u32"),
+                u32::try_from(k).expect("k fits u32"),
+                norm,
+            );
+            out
+        }
+
+        fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self> {
+            let x = into_contiguous(x);
+            let route = into_contiguous(route);
+            let [m, k_len] = x.meta.shape().dims::<2>();
+            let t = route.meta.shape().dims::<2>()[0];
+            let rows_out = if epi == 3 { t * k } else { t };
+            let client = x.client.clone();
+            let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([rows_out, n_out]));
+            let launch = |config: u32| {
+                let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+                let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
+                let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
+                kq_moe_kernel::launch::<R>(
+                    &client,
+                    CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
+                    CubeDim::new_2d(32, rows),
+                    vs,
+                    w.clone().into_tensor_arg(),
+                    w2.clone().into_tensor_arg(),
+                    route.clone().into_tensor_arg(),
+                    x.clone().into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    codes & 0xF,
+                    codes >> 4,
+                    epi,
+                    rows,
+                    unroll,
+                    u32::try_from(k).expect("k fits u32"),
+                );
+            };
+            let key = (format!("{:?}", x.device), n_out, k_len, codes | (epi << 8) | ((k as u32) << 12), u32::from(m > k));
+            let rows = rows_for(&client, key, &launch);
+            launch(rows);
+            out
+        }
+
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
@@ -775,7 +1052,67 @@ mod fusion_impl {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct MoeRoute<B> {
+        desc: CustomOpIr,
+        k: usize,
+        norm: u32,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for MoeRoute<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([l_ir], [out_ir]) = self.desc.as_fixed();
+            let l = handles.get_float_tensor::<B1>(l_ir);
+            let y = B1::kq_moe_route(l, self.k, self.norm);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct MoeGemv<B> {
+        desc: CustomOpIr,
+        codes: u32,
+        out: usize,
+        k: usize,
+        epi: u32,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for MoeGemv<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([x_ir, w_ir, w2_ir, r_ir], [out_ir]) = self.desc.as_fixed();
+            let x = handles.get_float_tensor::<B1>(x_ir);
+            let w = handles.get_int_tensor::<B1>(w_ir);
+            let w2 = handles.get_int_tensor::<B1>(w2_ir);
+            let r = handles.get_float_tensor::<B1>(r_ir);
+            let y = B1::kq_moe_gemv(x, w, w2, r, self.codes, self.out, self.k, self.epi);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
     impl<B: FusionBackend + KQuantGpuOps> KQuantGpuOps for Fusion<B> {
+        fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self> {
+            let client = logits.client.clone();
+            let t = logits.shape[0];
+            let stream = StreamId::current();
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([t, 2 * k]), DType::F32);
+            let desc = CustomOpIr::new("mummu_moe_route", &[logits.into_ir()], &[o]);
+            client
+                .register(stream, OperationIr::Custom(desc.clone()), MoeRoute::<B> { desc, k, norm, _b: core::marker::PhantomData })
+                .output()
+        }
+
+        fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let t = route.shape[0];
+            let rows = if epi == 3 { t * k } else { t };
+            let stream = StreamId::current();
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([rows, n_out]), DType::F32);
+            let desc = CustomOpIr::new("mummu_moe_gemv", &[x.into_ir(), w.into_ir(), w2.into_ir(), route.into_ir()], &[o]);
+            client
+                .register(stream, OperationIr::Custom(desc.clone()), MoeGemv::<B> { desc, codes, out: n_out, k, epi, _b: core::marker::PhantomData })
+                .output()
+        }
+
         fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
             let client = x.client.clone();
             let rows = x.shape[0];
@@ -908,6 +1245,56 @@ mod tests {
                 let gv = dot(&host, o);
                 let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
+            }
+        }
+    }
+
+    /// Device routing + grouped experts match the host reference: softmax
+    /// top-k (renormalized) picks the same experts and weights, and the
+    /// grouped gate/up/down with the fused combine equals the per-expert
+    /// `SwiGLU` sum to summation order.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_moe_routed_matches_per_expert() {
+        let device = crate::backend::cuda_device();
+        let (e, k, hidden, inter) = (40usize, 4usize, 512usize, 256usize);
+        let gates: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q4K, inter, hidden, 100 + i as u64)).collect();
+        let ups: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q4K, inter, hidden, 300 + i as u64)).collect();
+        let downs: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q6K, hidden, inter, 500 + i as u64)).collect();
+        let up_dev = |ws: &[KQuantWeight]| ws.iter().map(|w| GpuWeight::upload(w, &device)).collect::<Vec<_>>();
+        let (g, u, d) = (up_dev(&gates), up_dev(&ups), up_dev(&downs));
+        let bank = |v: &[GpuWeight]| GpuBank::stack(&v.iter().collect::<Vec<_>>()).unwrap();
+        let (gb, ub, db) = (bank(&g), bank(&u), bank(&d));
+        let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
+        for norm in [false, true] {
+            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, norm);
+            let rv: Vec<f32> = route.clone().into_data().convert::<f32>().try_into_vec().unwrap();
+            let m = logits.iter().copied().fold(f32::MIN, f32::max);
+            let ex: Vec<f32> = logits.iter().map(|v| (v - m).exp()).collect();
+            let z: f32 = ex.iter().sum();
+            let mut order: Vec<usize> = (0..e).collect();
+            order.sort_by(|&a, &b| ex[b].total_cmp(&ex[a]).then(a.cmp(&b)));
+            let top = &order[..k];
+            let s: f32 = top.iter().map(|&i| ex[i] / z).sum();
+            for (j, &i) in top.iter().enumerate() {
+                assert_eq!(rv[k + j] as usize, i, "slot {j} expert");
+                let want = if norm { ex[i] / z / s } else { ex[i] / z };
+                assert!((rv[j] - want).abs() <= 1e-5, "slot {j} weight {} vs {want}", rv[j]);
+            }
+            let xs: Vec<f32> = (0..hidden).map(|i| ((i * 13 % 37) as f32 - 18.0) / 18.0).collect();
+            let x = Tensor::<2>::from_data(TensorData::new(xs, [1, hidden]), &device);
+            let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            let mut want = vec![0f32; hidden];
+            for (j, &i) in top.iter().enumerate() {
+                let act = g[i].swiglu(&u[i], x.clone()).unwrap();
+                let yi: Vec<f32> = d[i].gemv(act).into_data().convert::<f32>().try_into_vec().unwrap();
+                for (w, v) in want.iter_mut().zip(&yi) {
+                    *w += rv[j] * v;
+                }
+            }
+            let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1.0);
+            for (a, b) in want.iter().zip(&y) {
+                assert!((a - b).abs() <= 1e-4 * scale, "combined {a} vs {b}");
             }
         }
     }
