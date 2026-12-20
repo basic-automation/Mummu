@@ -2192,7 +2192,8 @@ impl ExpertPool {
                 }
                 let bank = |p: usize| {
                     let ws: Vec<&super::kquant_gpu::GpuWeight> = sites.iter().map(|s| s[p].gpu_native()).collect::<Option<_>>()?;
-                    super::kquant_gpu::GpuBank::stack(&ws)
+                    // No room for the stack: the row keeps its per-expert path.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::kquant_gpu::GpuBank::stack(&ws))).ok().flatten()
                 };
                 Some(std::sync::Arc::new([bank(0)?, bank(1)?, bank(2)?]))
             })
@@ -2241,11 +2242,13 @@ impl ExpertPool {
         let av = host(a.clone());
         let ta = t0.elapsed();
         let t1 = std::time::Instant::now();
-        let Some(f) = device_routed(xt) else {
+        // An arm that cannot run here (no room for its scratch, a launch
+        // the device rejects) loses the race instead of aborting.
+        let fv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device_routed(xt).map(host)));
+        let Ok(Some(fv)) = fv else {
             self.grouped.verdict.store(2, Ordering::Relaxed);
             return a;
         };
-        let fv = host(f);
         let tf = t1.elapsed();
         let num: f32 = av.iter().zip(&fv).map(|(p, q)| (p - q) * (p - q)).sum();
         let den: f32 = av.iter().map(|p| p * p).sum::<f32>().max(f32::MIN_POSITIVE);

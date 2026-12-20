@@ -105,8 +105,10 @@ impl Output {
                 // whole budget (one flip in 50 rows used to score 1.0).
                 // The 3% PPL budget ([`QUALITY_BUDGET`]); a loss inside
                 // one paired sigma is a tie (noise check, not tolerance).
+                // A sample too short to resolve the budget (sigma above
+                // [`RESOLVED_SIGMA`]) is judged at its one-sigma upper bound.
                 let (loss, sigma) = logits_ppl_loss(a, b, *vocab);
-                if loss <= sigma { 0.0 } else { loss / QUALITY_BUDGET }
+                if loss <= sigma && sigma <= RESOLVED_SIGMA { 0.0 } else { (loss + sigma) / QUALITY_BUDGET }
             }
             (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
                 let n = a.len() / dim;
@@ -160,6 +162,15 @@ pub const QUALITY_BUDGET: f64 = 0.03;
 /// Speed budget (the same rule, vice versa): accumulated end-to-end speed
 /// given up for quality is at most 3% of the fastest arm.
 pub const SPEED_BUDGET: f64 = 0.03;
+
+/// The paired sigma at which a sample resolves the quality budget (user
+/// rule: the paired standard error of the PPL ratio at most one third of
+/// the budget). Inside one sigma of a resolved sample is a tie (goes to
+/// the faster arm); an unresolved sample cannot call a tie, so a loss it
+/// measures is charged at its one-sigma upper bound. Without this a short
+/// tuning sample (sigma of several percent) "tied" a 4.5% loss (OLMoE's
+/// `moe-top-k` 8 -> 7 on the host, 2026-12-20).
+pub const RESOLVED_SIGMA: f64 = QUALITY_BUDGET / 3.0;
 
 /// Teacher-forced relative perplexity loss of `cand` vs `base` and its
 /// paired sigma. Under the reference's own next-token distribution the
@@ -414,16 +425,23 @@ thread_local! {
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
 /// v16: the trade carries the accumulated loss across knobs (v15 charged
-/// each knob with the earlier picks' loss).
-pub const KNOBS_KEY: &str = "knobs-v16";
+/// each knob with the earlier picks' loss). v17: an unresolved sample
+/// (sigma above [`RESOLVED_SIGMA`]) no longer calls a loss a tie.
+pub const KNOBS_KEY: &str = "knobs-v17";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
 
+/// One sample run and its wall time. A panicking sample (an arm that cannot
+/// allocate on the device, a kernel the device lacks) is an `Err`, so the
+/// search rejects that arm and falls back instead of aborting the process.
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
     let t = std::time::Instant::now();
-    let o = m.run_sample()?;
+    let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run_sample())).map_err(|p| {
+        let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()));
+        format!("sample panicked: {}", msg.unwrap_or_default())
+    })??;
     Ok((t.elapsed().as_secs_f64(), o))
 }
 
@@ -518,7 +536,18 @@ pub fn search_knob_ordered<M: AutoModel>(
             continue;
         }
         m.set_knob(knob, s);
-        let (_, out) = timed(m)?;
+        // A setting whose sample fails (cannot allocate, panics) is not a
+        // candidate: back to the incumbent, try the next.
+        let out = match timed(m) {
+            Ok((_, out)) => out,
+            Err(e) => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: failed ({e})", m.describe_knob(knob, s));
+                }
+                m.set_knob(knob, cur);
+                continue;
+            }
+        };
         let unacceptable = |m: &M, s: usize, out: &Output| {
             let d = out.distance(base);
             if d > 1.0 && trace {
@@ -536,8 +565,17 @@ pub fn search_knob_ordered<M: AutoModel>(
             Some((l, sg)) => {
                 let (lc, sc) = cur_loss;
                 let d = l - lc;
-                // Inside one paired sigma: a tie (goes to the faster arm).
-                if d.abs() <= sg.max(sc) { Some(0.0) } else { Some(d) }
+                let sigma = sg.max(sc);
+                // Inside one paired sigma of a resolved sample: a tie (goes
+                // to the faster arm). Unresolved: a loss is charged at its
+                // one-sigma upper bound ([`RESOLVED_SIGMA`]).
+                if d.abs() <= sigma && sigma <= RESOLVED_SIGMA {
+                    Some(0.0)
+                } else if d > 0.0 && sigma > RESOLVED_SIGMA {
+                    Some(d + sigma)
+                } else {
+                    Some(d)
+                }
             }
             None => None,
         };
@@ -548,7 +586,16 @@ pub fn search_knob_ordered<M: AutoModel>(
             cur_loss = loss.unwrap_or(cur_loss);
             continue;
         }
-        let (tc, t) = race(m, knob, cur, s)?;
+        let (tc, t) = match race(m, knob, cur, s) {
+            Ok(r) => r,
+            Err(e) => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: race failed ({e})", m.describe_knob(knob, s));
+                }
+                m.set_knob(knob, cur);
+                continue;
+            }
+        };
         // The trade (user rule, 2026-12-19): % speed vs % quality.
         let gain = tc / t - 1.0;
         let take = match dq {
@@ -1782,6 +1829,53 @@ mod knob_tests {
         fn set_knob(&mut self, _: usize, s: usize) {
             self.s = s;
         }
+    }
+
+    /// Setting 1 is faster but its sample panics (an arm that cannot
+    /// allocate); setting 2 is faster still and works.
+    struct Oom {
+        s: usize,
+    }
+
+    impl AutoModel for Oom {
+        fn weights_id(&self) -> String {
+            "oom".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            assert!(self.s != 1, "out of device memory");
+            std::thread::sleep(std::time::Duration::from_millis(if self.s == 0 { 20 } else { 2 }));
+            Ok(Output::Logits { rows: vec![1.0, 0.0, 0.0, 1.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 3, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    #[test]
+    fn an_arm_that_panics_is_rejected_not_fatal() {
+        let mut m = Oom { s: 0 };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 3, &base).unwrap(), 2);
+    }
+
+    #[test]
+    fn unresolved_sample_charges_the_upper_bound() {
+        // Eight rows, one of them far off: a mean loss under the budget, but
+        // a paired sigma above a third of it. No tie; judged at loss + sigma.
+        let base = Output::Logits { rows: vec![0.0; 16], vocab: 2 };
+        let mut rows = vec![0.0; 16];
+        rows[15] = 1.0;
+        let cand = Output::Logits { rows, vocab: 2 };
+        let (l, sg) = cand.ppl_loss(&base).unwrap();
+        assert!(l < QUALITY_BUDGET && sg > RESOLVED_SIGMA, "loss {l} sigma {sg}");
+        assert!((cand.distance(&base) - (l + sg) / QUALITY_BUDGET).abs() < 1e-12);
     }
 
     #[test]
