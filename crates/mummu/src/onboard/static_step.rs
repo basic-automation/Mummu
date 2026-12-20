@@ -604,16 +604,19 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // The race needs a decode that runs its full length: a prompt the model
     // answers in a few tokens (an instruct model on raw text stops at once)
     // leaves only prefill and recording to time — measured on LFM2.5: 3
-    // tokens, "22 vs 35 tok/s" against a real 158 vs 324. Repeating the
-    // prompt makes any LM continue the pattern instead of stopping; take the
-    // first repetition whose greedy decode runs the whole `8 * steps`.
+    // tokens, "22 vs 35 tok/s" against a real 158 vs 324. Cut mid-sentence,
+    // the same text makes any LM go on writing prose; take the longest cut
+    // whose greedy decode runs the whole `8 * steps`. (Not a repeated
+    // prompt: a model copying it lets the ordinary arm's speculation accept
+    // whole windows — 690 tok/s against a real 234 — and flips the race.)
     let mut timed = prompt.to_vec();
-    for _ in 0..3 {
-        let (ids, _) = once(&timed, crate::capture::StepMode::Dynamic, 8 * steps).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
+    for cut in [prompt.len(), prompt.len() * 2 / 3, prompt.len() / 2, prompt.len() / 3] {
+        let cut = cut.max(prompt.len().min(4));
+        let (ids, _) = once(&prompt[..cut], crate::capture::StepMode::Dynamic, 8 * steps).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
         if ids.len() >= 8 * steps {
+            timed = prompt[..cut].to_vec();
             break;
         }
-        timed.extend_from_slice(prompt);
     }
     // Steady-state decode rate, measured the way `examples/decode-race`
     // does: the marginal cost per token between a `steps` run and an
