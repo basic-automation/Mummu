@@ -1,8 +1,7 @@
 //! Decode tok/s of an onboarded GGUF graph on CUDA, Dynamic vs Static vs
 //! Captured, with greedy-token agreement against the dynamic arm.
 //!
-//! `decode-race <gguf> [gen] [reps] [modes: dsct] [prompt]` (`t`: captured
-//! with the short conv's tensor path instead of its fused kernel)
+//! `decode-race <gguf> [gen] [reps] [modes: dsc] [prompt]`
 use std::time::Instant;
 
 use mummu::capture::StepMode;
@@ -33,7 +32,6 @@ fn main() {
     // Warm each mode once, then alternate reps.
     for r in 0..=reps {
         for (c, v) in &mut rates {
-            g.fused_conv.store(*c != 't', std::sync::atomic::Ordering::Relaxed);
             let mode = match c {
                 'd' => StepMode::Dynamic,
                 's' => StepMode::Static,

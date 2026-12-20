@@ -479,7 +479,7 @@ impl Graph {
                         let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         conv.forward(arg(0), *kernel, c)
                     }
-                    Exec::Static { st, .. } => conv.forward_static(arg(0), *kernel, st.conv(*state), self.fused_conv.load(std::sync::atomic::Ordering::Relaxed)),
+                    Exec::Static { st, .. } => conv.forward_static(arg(0), *kernel, st.conv(*state)),
                 },
                 Block::Ffn(p) => {
                     let x = arg(0);

@@ -576,11 +576,9 @@ pub struct StaticVerdict {
 /// # Errors
 /// A decode fails.
 pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, String> {
-    let key = format!("onboard-static-v4-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("onboard-static-v3-{id}-{}", crate::persist::cpu_fingerprint());
     if let Some(v) = crate::persist::read(&key) {
-        let mut w = v.split_whitespace();
-        let on = w.next() == Some("1");
-        g.fused_conv.store(w.next() != Some("tensor-conv"), Ordering::Relaxed);
+        let on = v.trim() == "1";
         g.static_on.store(on, Ordering::Relaxed);
         return Ok(StaticVerdict { on, tok_s: None, cached: true });
     }
@@ -643,39 +641,7 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     let distance = static_distance(g, prompt, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     let on = distance <= 1.0 && st_t < dyn_t * (1.0 - crate::auto::KNOB_SPEED_MARGIN);
     g.static_on.store(on, Ordering::Relaxed);
-    // The short conv's one-kernel step vs its tensor path, raced on the
-    // captured step itself (the arm above ran fused). Same math, so the
-    // quality judge has nothing to weigh: the faster arm wins, and a
-    // tensor arm whose greedy tokens differ is not taken.
-    let mut verdict = if on { "1".to_string() } else { "0".to_string() };
-    let has_conv = g.nodes.iter().any(|n| matches!(n.block, Block::ShortConv { .. }));
-    if on && has_conv && crate::nn::kquant_gpu::supported(device) {
-        // Alternate the arms (tensor, fused, tensor, fused): best of each.
-        let arm = |fused: bool| {
-            g.fused_conv.store(fused, Ordering::Relaxed);
-            run(crate::capture::StepMode::Captured)
-        };
-        let raced = (|| -> Result<_, String> {
-            let (t1, f1, t2, f2) = (arm(false)?, arm(true)?, arm(false)?, arm(true)?);
-            Ok(((t1.0, t1.1.min(t2.1)), (f1.0, f1.1.min(f2.1))))
-        })();
-        g.fused_conv.store(true, Ordering::Relaxed);
-        if let Ok(((t_ids, t_t), (f_ids, f_t))) = raced {
-            let take_tensor = t_ids == f_ids && t_t < f_t;
-            eprintln!(
-                "[mummu] short conv on the captured step: fused {:.1} tok/s, tensor path {:.1} tok/s ({:+.1}%), picked {}",
-                1.0 / f_t,
-                1.0 / t_t,
-                (f_t / t_t - 1.0) * 100.0,
-                if take_tensor { "tensor path" } else { "fused" }
-            );
-            g.fused_conv.store(!take_tensor, Ordering::Relaxed);
-            if take_tensor {
-                verdict.push_str(" tensor-conv");
-            }
-        }
-    }
-    crate::persist::write(&key, &verdict);
+    crate::persist::write(&key, if on { "1" } else { "0" });
     let rate = |t: f64| 1.0 / t;
     eprintln!(
         "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s, judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
