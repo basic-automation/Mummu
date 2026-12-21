@@ -1997,13 +1997,8 @@ impl LoadedOlmoe {
             return Ok(Vec::new());
         };
         let id = format!("olmoe-{id}");
-        let mut m = crate::auto::LmKnobs {
-            model: self,
-            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
-            device: device.clone(),
-            knobs: crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id),
-            id,
-        };
+        let knobs = crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id);
+        let mut m = crate::auto::LmKnobs::new(self, id, prompt, device.clone(), knobs);
         crate::auto::tune_knobs(&mut m)
     }
 }

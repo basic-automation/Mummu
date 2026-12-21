@@ -886,13 +886,7 @@ impl LoadedQwen4exp {
     pub fn auto_tune(&self, id: String, prompt: Vec<u32>, device: &Device) -> Result<Vec<usize>, String> {
         let id = format!("qwen4exp-{id}");
         let knobs = crate::auto::pool_knobs(&self.pool, Some(self.config.expert_used_count), device, &id);
-        let mut m = crate::auto::LmKnobs {
-            model: self,
-            id,
-            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
-            device: device.clone(),
-            knobs,
-        };
+        let mut m = crate::auto::LmKnobs::new(self, id, prompt, device.clone(), knobs);
         crate::auto::tune_knobs(&mut m)
     }
 }
