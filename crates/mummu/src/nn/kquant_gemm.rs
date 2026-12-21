@@ -652,8 +652,6 @@ mod arm {
 mod tests {
     use super::*;
 
-    /// Every kernel equals the portable reference over the same panels,
-    /// and the reference equals the row kernel to float rounding.
     #[test]
     fn concurrent_narrow_gemms_do_not_deadlock() {
         // Narrow output, many rows: the shared-panel path. Many concurrent
@@ -680,6 +678,8 @@ mod tests {
         assert!(all.iter().all(|y| *y == one));
     }
 
+    /// Every kernel equals the portable reference over the same panels,
+    /// and the reference equals the row kernel to float rounding.
     #[test]
     fn gemm_matches_row_kernel() {
         for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K] {
