@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::auto::Knob;
 
@@ -44,6 +44,15 @@ pub const VNNI_LIMIT_STEPS: [f32; 5] = [0.0, 0.12, 0.25, 0.5, f32::INFINITY];
 /// model, or code outside any model, runs).
 pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 
+/// Prompt micro-batches auto races on a host graph
+/// ([`crate::auto::tune_graph`]): the rows of one walk over the layers.
+/// Fewer rows keep a layer's activations in cache between its ops, more
+/// rows spread each weight tile's unpacking over more products.
+pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
+
+/// The prompt micro-batch before auto has raced one.
+pub const MICRO_BATCH_DEFAULT: usize = 512;
+
 /// One model's host-path picks. Every model (graph or pool-holding model)
 /// owns its own, auto's knobs write only that one, and the model installs
 /// it ([`scoped`]) around its own work: two models in one process never
@@ -55,6 +64,8 @@ pub struct Profile {
     no_twin: AtomicBool,
     sdot: AtomicBool,
     int_prefill: AtomicBool,
+    micro_batch: AtomicUsize,
+    team: AtomicBool,
 }
 
 impl Default for Profile {
@@ -65,6 +76,8 @@ impl Default for Profile {
             no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
+            micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
+            team: AtomicBool::new(false),
         }
     }
 }
@@ -74,6 +87,24 @@ impl Profile {
     #[must_use]
     pub fn vnni_limit(&self) -> f32 {
         f32::from_bits(self.limit.load(Ordering::Relaxed))
+    }
+    /// Prompt rows one host forward walks the graph with at a time.
+    #[must_use]
+    pub fn micro_batch(&self) -> usize {
+        self.micro_batch.load(Ordering::Relaxed).max(1)
+    }
+    /// Set the prompt micro-batch (auto's pick).
+    pub fn set_micro_batch(&self, n: usize) {
+        self.micro_batch.store(n, Ordering::Relaxed);
+    }
+    /// Do decode steps run as one [`crate::flex::team`] region?
+    #[must_use]
+    pub fn team(&self) -> bool {
+        self.team.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::team`] (auto's pick).
+    pub fn set_team(&self, on: bool) {
+        self.team.store(on, Ordering::Relaxed);
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {

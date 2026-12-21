@@ -98,6 +98,9 @@ pub fn apply_rope(x: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
         cos.dims() == sin.dims(),
         "apply_rope: cos/sin shape mismatch"
     );
+    if let Some(y) = crate::flex::elementwise::rope(&x, cos, sin) {
+        return y;
+    }
     let rh = rotate_half(x.clone());
     x.mul(cos.clone()).add(rh.mul(sin.clone()))
 }

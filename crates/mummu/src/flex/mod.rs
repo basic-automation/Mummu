@@ -6,9 +6,11 @@
 //! everywhere else). See the module docs in [`kernels`].
 
 pub mod conv_i8;
+pub mod elementwise;
 pub mod gdn;
 pub mod head;
 pub mod insitu;
 pub mod kernels;
 pub mod registry;
 pub mod switches;
+pub mod team;

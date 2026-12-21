@@ -16,13 +16,22 @@
 //! auto's call ([`super::attention`] races it against the materialised path
 //! with the same quality check the GPU fused kernel goes through).
 
-use burn::tensor::{DType, Tensor, TensorData};
+use burn::backend::tensor::FloatTensor;
+use burn::backend::{Backend, Flex, backend_extension};
+use burn::tensor::{DType, Tensor};
 use rayon::prelude::*;
+
+use crate::flex::elementwise::exp;
 
 /// Query rows per tile (ggml uses 32-64 on x86).
 const QT: usize = 32;
 /// Keys per block.
 const KB: usize = 64;
+/// Query rows per KV head below which the keys are read as stored: the
+/// transpose costs about as much as this many rows' dots.
+const DIRECT_ROWS: usize = 16;
+/// Multiplies below which one thread beats waking others.
+const SERIAL_MACS: usize = 1 << 17;
 
 /// Attention on the host: `q [b, nh, t, hd]`, `k`/`v [b, nkv, kv, hd]` →
 /// `[b, nh, t, hd]` in `q`'s dtype. `causal`: query `i` sees keys
@@ -32,18 +41,43 @@ const KB: usize = 64;
 ///
 /// If `nh` is not a multiple of `nkv` or `kv < t` under `causal`.
 pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: bool) -> Tensor<4> {
-    let device = q.device();
     let dt = q.dtype();
-    let [b, nh, t, hd] = q.dims();
+    let [_, nh, t, _] = q.dims();
     let [_, nkv, kv, _] = k.dims();
     assert!(nkv >= 1 && nh.is_multiple_of(nkv), "host attention: {nh} heads over {nkv} kv heads");
     assert!(!causal || kv >= t, "host attention: causal with fewer keys ({kv}) than queries ({t})");
-    let host = |x: Tensor<4>| -> Vec<f32> {
-        x.cast(DType::F32).into_data().convert::<f32>().try_into_vec::<f32>().expect("host attention readback")
-    };
-    let (qv, kvv, vv) = (host(q), host(k), host(v));
-    let out = attend_host(&qv, &kvv, &vv, [b, nh, t, hd], [nkv, kv], scale, causal);
-    Tensor::<4>::from_data(TensorData::new(out, [b, nh, t, hd]), (&device, DType::F32)).cast(dt)
+    let f = |x: Tensor<4>| x.cast(DType::F32).into_dispatch();
+    Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention(f(q), f(k), f(v), scale, causal)).cast(dt)
+}
+
+#[backend_extension(Flex)]
+/// The tiled attention over the host tensors' own buffers: the KV cache is
+/// read in place (it is shared with the cache entry, so taking its data
+/// would copy every cached key and value on every step).
+pub trait HostAttnOps: Backend {
+    /// [`attention`] in f32.
+    fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+}
+
+mod flex_impl {
+    use burn::backend::Flex;
+    use burn::backend::tensor::FloatTensor;
+    use burn::tensor::TensorData;
+    use burn_flex::FlexTensor;
+
+    impl super::HostAttnOps for Flex {
+        fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+            let (q, k, v) = (q.to_contiguous(), k.to_contiguous(), v.to_contiguous());
+            let dims: [usize; 4] = q.layout().shape().dims();
+            let [_, nkv, kv, _]: [usize; 4] = k.layout().shape().dims();
+            let (qs, ks, vs) = (
+                q.as_slice::<f32>().expect("contiguous f32"),
+                k.as_slice::<f32>().expect("contiguous f32"),
+                v.as_slice::<f32>().expect("contiguous f32"),
+            );
+            FlexTensor::from_data(TensorData::new(super::attend_host(qs, ks, vs, dims, [nkv, kv], scale, causal), dims))
+        }
+    }
 }
 
 /// Host body of [`attention`] over row-major slices.
@@ -59,11 +93,36 @@ pub fn attend_host(
 ) -> Vec<f32> {
     let group = nh / nkv;
     let past = kv - t.min(kv);
+    // Key rows of the transpose below, padded to whole key blocks so the
+    // score loop has a fixed trip count (its accumulators stay in registers).
+    let kvp = kv.next_multiple_of(KB);
+    // A few query rows (decode, a verify window) cannot pay for transposing
+    // the whole cache: they dot the keys as stored.
+    let direct = t * group < DIRECT_ROWS;
+    if direct {
+        let mut out = vec![0f32; b * nh * t * hd];
+        let op = out.as_mut_ptr() as usize;
+        let tiles = t.div_ceil(QT);
+        let one = |i: usize| {
+            let (bh, r0) = (i / tiles, i % tiles * QT);
+            let rows = QT.min(t - r0);
+            let kh = bh / nh * nkv + bh % nh / group;
+            // SAFETY: each task owns the rows `[bh][r0..r0 + rows]` of
+            // `out`, which outlives the loop.
+            let ot = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add((bh * t + r0) * hd), rows * hd) };
+            let range = kh * kv * hd..(kh + 1) * kv * hd;
+            let p = Tile { r0, rows, hd, kv, kvp, past, scale, causal, direct };
+            tile(&q[(bh * t + r0) * hd..][..rows * hd], &k[range.clone()], &v[range], ot, p);
+        };
+        if b * nh * t * kv * hd < SERIAL_MACS {
+            (0..b * nh * tiles).for_each(one);
+        } else {
+            crate::flex::team::each(b * nh * tiles, one);
+        }
+        return out;
+    }
     // K transposed per KV head, `[b, nkv, hd, kv]`: the score loop then
     // runs along contiguous keys (vectorises over a key block).
-    // Rows are padded to whole key blocks so the score loop has a fixed
-    // trip count (its accumulators stay in registers).
-    let kvp = kv.next_multiple_of(KB);
     let mut kt = vec![0f32; b * nkv * hd * kvp];
     kt.par_chunks_mut(hd * kvp).enumerate().for_each(|(bh, dst)| {
         let src = &k[bh * kv * hd..][..kv * hd];
@@ -87,7 +146,7 @@ pub fn attend_host(
             let r0 = ti * QT;
             let rows = ot.len() / hd;
             debug_assert!(ti < tiles);
-            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, causal });
+            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, causal, direct });
         });
     });
     out
@@ -103,6 +162,8 @@ struct Tile {
     past: usize,
     scale: f32,
     causal: bool,
+    /// `k` is `[kv, hd]` as stored, not transposed.
+    direct: bool,
 }
 
 fn tile(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Tile) {
@@ -154,7 +215,7 @@ const RG: usize = 4;
 #[inline(always)]
 #[allow(clippy::many_single_char_names, clippy::needless_range_loop)]
 fn body<const HD: usize>(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Tile) {
-    let Tile { r0, rows, kv, kvp, past, scale, causal, .. } = p;
+    let Tile { r0, rows, kv, kvp, past, scale, causal, direct, .. } = p;
     let hd = if HD == MAX_HEAD_DIM { p.hd } else { HD };
     debug_assert!(hd <= HD);
     let mut m = [f32::NEG_INFINITY; QT];
@@ -169,6 +230,22 @@ fn body<const HD: usize>(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Til
         // Scores: S[r][j] = q_r . k_j over a padded key block, RG rows per
         // pass (rows past the tile repeat the last row and are dropped).
         let mut r = 0;
+        while direct && r < rows {
+            let qr = &q[r * hd..][..hd];
+            for (jj, x) in s[r][..nb].iter_mut().enumerate() {
+                let kr = &kt[(j0 + jj) * hd..][..hd];
+                let mut lanes = [0f32; 32];
+                let (qc, kc) = (qr.chunks_exact(32), kr.chunks_exact(32));
+                let tail: f32 = qc.remainder().iter().zip(kc.remainder()).map(|(a, b)| a * b).sum();
+                for (a, b) in qc.zip(kc) {
+                    for i in 0..32 {
+                        lanes[i] = a[i].mul_add(b[i], lanes[i]);
+                    }
+                }
+                *x = lanes.iter().sum::<f32>() + tail;
+            }
+            r += 1;
+        }
         while r < rows {
             let mut acc = [[0f32; KB]; RG];
             for d in 0..hd {
@@ -240,28 +317,6 @@ fn body<const HD: usize>(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Til
     }
 }
 
-/// `e^x` for `x <= 0` (scores minus the running max), branch-free so the
-/// loops above vectorise; `-inf` → 0. Cephes-style range reduction and a
-/// degree-6 polynomial: relative error ~2 ulp over the range softmax uses.
-#[inline(always)]
-fn exp(x: f32) -> f32 {
-    let x = x.max(-87.0);
-    let n = (x * std::f32::consts::LOG2_E).round();
-    let r = n.mul_add(-0.693_359_4, x);
-    let r = n.mul_add(2.121_944_4e-4, r);
-    let mut y = 1.987_569_1e-4_f32;
-    y = y.mul_add(r, 1.398_199_9e-3);
-    y = y.mul_add(r, 8.333_452e-3);
-    y = y.mul_add(r, 4.166_579_6e-2);
-    y = y.mul_add(r, 1.666_666_5e-1);
-    y = y.mul_add(r, 5e-1);
-    y = (y * r).mul_add(r, r) + 1.0;
-    // n in [-126, 0]: build 2^n from the exponent bits.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let bits = ((n as i32 + 127) as u32) << 23;
-    y * f32::from_bits(bits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +368,8 @@ mod tests {
             (1, 2, 2, 9, 9, 96, true),
             (1, 4, 2, 33, 200, 32, true),
             (2, 2, 1, 1, 130, 16, false),
+            (1, 12, 2, 1, 700, 128, true),
+            (1, 4, 4, 9, 90, 40, true),
             (1, 6, 3, 5, 5, 8, false),
         ] {
             let q = data(b * nh * t * hd, 1);
@@ -323,15 +380,6 @@ mod tests {
             let want = reference(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, causal);
             let err = got.iter().zip(&want).map(|(&g, &w)| (f64::from(g) - w).abs()).fold(0f64, f64::max);
             assert!(err < 2e-5, "shape {:?}: max err {err}", (b, nh, nkv, t, kv, hd, causal));
-        }
-    }
-
-    #[test]
-    fn exp_is_accurate() {
-        for i in 0..2000 {
-            let x = -(i as f32) * 0.05;
-            let rel = ((f64::from(exp(x)) - f64::from(x).exp()) / f64::from(x).exp()).abs();
-            assert!(rel < 1e-6 || x < -80.0, "exp({x}) rel err {rel}");
         }
     }
 }

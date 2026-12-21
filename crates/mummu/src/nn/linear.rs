@@ -55,8 +55,6 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
 }
 
-/// [`project`] against a `Param`: a native k-quant site
-/// ([`super::kquant`]) runs its own kernels, any other weight [`project`].
 /// `silu(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
 /// accelerator k-quant sites at native precision and `x` is a decode row,
 /// else the two projections and the elementwise tail.
@@ -69,9 +67,11 @@ pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &bu
     {
         return y;
     }
-    burn::tensor::activation::silu(project_param(x.clone(), gate)).mul(project_param(x, up))
+    crate::flex::elementwise::silu_mul(project_param(x.clone(), gate), project_param(x, up))
 }
 
+/// [`project`] against a `Param`: a native k-quant site
+/// ([`super::kquant`]) runs its own kernels, any other weight [`project`].
 pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
     match super::kquant::site(&p.id) {
         Some(site) => site.forward(x),

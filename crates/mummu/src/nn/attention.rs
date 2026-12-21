@@ -273,6 +273,25 @@ impl GqaAttention {
         self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: false }, kv, None)
     }
 
+    /// [`Self::forward`] where `mask` is exactly [`causal_mask`] of this call
+    /// (or `None`): the masked keys need not be scored, so the fused kernels
+    /// may run, as they do in the graph.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::forward`].
+    pub fn forward_causal(
+        &self,
+        x: Tensor<3>,
+        shape: HeadShape,
+        cos: &Tensor<4>,
+        sin: &Tensor<4>,
+        mask: Option<&Tensor<4>>,
+        kv: &mut LayerKv,
+    ) -> Tensor<3> {
+        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: true }, kv, None)
+    }
+
     /// [`Self::forward`] with every option of the one attention path:
     /// partial `RoPE` (tables narrower than the head), the output gate (a
     /// double-width `q_proj`), and projections stored in a folded Hadamard
@@ -814,7 +833,7 @@ fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, 
 /// Does the host tiled kernel beat the materialised path at this shape?
 /// Auto's race, as [`fused_wins`]: quality first against the exact f64
 /// reference on sampled rows (no worse than the materialised path), then
-/// time, interleaved, best of three, once per (head shape, power-of-two
+/// time, interleaved, up to three pairs, once per (head shape, power-of-two
 /// `t` and `kv`, causal).
 fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
     type Key = ([usize; 4], usize, usize, bool);
@@ -841,6 +860,11 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
             let t0 = std::time::Instant::now();
             drop(mat());
             tm = tm.min(t0.elapsed().as_secs_f64());
+            // A gap this wide has never reversed: a live prompt pays for
+            // the race, so stop.
+            if (th - tm).abs() >= th.max(tm) * crate::auto::RACE_CLEAR_GAP {
+                break;
+            }
         }
         if crate::auto::trace_on() {
             eprintln!(
@@ -858,8 +882,8 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
         }
         false
     };
-    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
-    w
+    // Two calls that raced at once both answer with the first verdict in.
+    *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w)
 }
 
 /// Max-abs error, relative to the exact output's peak, of two attention
