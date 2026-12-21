@@ -1657,6 +1657,9 @@ impl Site {
         // its verdicts live in their own route slots (the exact arms'
         // race never sees it).
         let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on();
+        if half && crate::flex::switches::half_prefill_forced() {
+            return self.half(x);
+        }
         let slot = if half { b + 12 } else { b };
         match self.route[slot].load(Ordering::Relaxed) {
             1 => self.integer(x),
@@ -1679,14 +1682,19 @@ impl Site {
                 // a coin flip).
                 let device = x.device();
                 let t = |f: &dyn Fn() -> Tensor<2>| {
-                    let _ = f();
+                    // Outputs live until after the sync: a fusion backend
+                    // may drop work whose result is never held.
+                    let y = f();
                     let _ = burn::tensor::Device::sync(&device);
+                    drop(y);
                     (0..3)
                         .map(|_| {
                             let s = std::time::Instant::now();
-                            let _ = f();
+                            let y = f();
                             let _ = burn::tensor::Device::sync(&device);
-                            s.elapsed()
+                            let e = s.elapsed();
+                            drop(y);
+                            e
                         })
                         .min()
                         .unwrap_or_default()

@@ -77,7 +77,7 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: b
 /// Can the tensor-core kernel ([`attention_mma`]) take heads of width `hd`?
 #[must_use]
 pub fn mma_supported(device: &Device, hd: usize) -> bool {
-    supported(device, hd) && hd.is_multiple_of(16)
+    supported(device, hd)
 }
 
 /// [`attention`] on the tensor cores: q (pre-scaled), K and V rounded to

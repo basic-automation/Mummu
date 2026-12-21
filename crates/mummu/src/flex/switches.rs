@@ -158,6 +158,32 @@ pub fn half_prefill_on() -> bool {
     read(|p| p.half_prefill.load(Ordering::Relaxed), false)
 }
 
+/// Set while auto judges a [`Knob::raced_inside`] setting.
+static JUDGING: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` with every accepted accelerator half-precision arm forced on:
+/// the arms are raced where they run, so at the judge's short sample the
+/// exact arm may win the clock (and a racing call answers with the exact
+/// arm) and the judge would score an output the lossy arm never touched.
+/// Process-wide: another model reading it only runs an arm its own switch
+/// already allows.
+pub fn judged<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            JUDGING.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let _restore = Restore(JUDGING.swap(true, Ordering::Relaxed));
+    f()
+}
+
+/// Must an allowed half-precision arm run without a race (see [`judged`])?
+#[must_use]
+pub fn half_prefill_forced() -> bool {
+    JUDGING.load(Ordering::Relaxed) && half_prefill_on()
+}
+
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
 #[must_use]
 pub fn conv_prefers_sdot() -> bool {

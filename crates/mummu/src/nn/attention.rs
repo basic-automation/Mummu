@@ -322,7 +322,7 @@ impl GqaAttention {
         } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask) {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.fused");
-            if mma_wins(&query, &k_all, &v_all, scale, causal) {
+            if mma_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
                 super::attn_gpu::attention_mma(query, k_all, v_all, scale, causal).cast(ambient)
             } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
                 super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient)
@@ -723,11 +723,12 @@ fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Opt
 }
 
 /// May the tensor-core kernel ([`super::attn_gpu::attention_mma`]) take
-/// this call, and does it beat the f32 fused kernel here? Only multi-row
+/// this call, and does it beat the f32 path that would run here (the
+/// fused kernel or the materialised one, [`fused_wins`]'s pick)? Only multi-row
 /// (prefill) calls of a model whose judge accepted `gpu-prefill-half`.
 /// Timed once per (device, head shape, power-of-two `t` and `kv`),
 /// interleaved, best of three; a non-finite output never wins.
-fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, scale: f32, causal: bool) -> bool {
+fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
     type Key = (String, [usize; 4], usize, usize, bool);
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
     let [b, nh, t, hd] = query.dims();
@@ -736,13 +737,24 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, scale: f32,
     if t < 16 || !super::attn_gpu::mma_supported(&device, hd) || !crate::flex::switches::half_prefill_on() {
         return false;
     }
+    // While auto judges the switch the arm must be what the judge sees.
+    if crate::flex::switches::half_prefill_forced() {
+        return true;
+    }
     let key: Key = (format!("{device:?}"), [b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return w;
     }
+    let exact_fused = fused_wins(query, k_all, v_all, mask, scale, causal);
     let mma = || super::attn_gpu::attention_mma(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
-    let fused = || super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
+    let exact = || {
+        if exact_fused {
+            super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal)
+        } else {
+            materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, query.dtype())
+        }
+    };
     // NaN or overflow anywhere makes the f32 sum non-finite.
     let finite = mma().abs().sum().into_data().convert::<f32>().try_into_vec::<f32>().is_ok_and(|v| v.first().is_some_and(|x| x.is_finite()));
     let mut w = false;
@@ -763,10 +775,10 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, scale: f32,
                 .fold(f64::MAX, f64::min)
         };
         let tm = time(&mma);
-        let tf = time(&fused);
+        let tf = time(&exact);
         w = tm < tf;
         if crate::auto::trace_on() {
-            eprintln!("auto: attention t~{} kv~{} hd {hd} group {}: mma {:.3} ms vs fused f32 {:.3} ms", key.2, key.3, nh / nkv, tm * 1e3, tf * 1e3);
+            eprintln!("auto: attention t~{} kv~{} hd {hd} group {}: mma {:.3} ms vs {} f32 {:.3} ms", key.2, key.3, nh / nkv, tm * 1e3, if exact_fused { "fused" } else { "materialised" }, tf * 1e3);
         }
     }
     cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
