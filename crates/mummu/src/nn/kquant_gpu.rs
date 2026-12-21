@@ -196,6 +196,14 @@ impl GpuWeight {
         ))
     }
 
+    /// Rows `ids [n]` of the weight, dequantized exactly (an embedding
+    /// gather): `[n, in]` f32.
+    #[must_use]
+    pub fn rows(&self, ids: Tensor<1, Int>) -> Tensor<2> {
+        let ids = ids.cast(burn::tensor::IntDType::I32);
+        Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_rows(self.words.clone().into_dispatch(), ids.into_dispatch(), self.code, self.inp))
+    }
+
     /// `x · w` through the dequantized weight (one f32 transient).
     #[must_use]
     pub fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
@@ -243,6 +251,8 @@ pub trait KQuantGpuOps: Backend {
     /// in one kernel (burn's `RmsNorm` is five). Lives here for the shared
     /// stream plumbing; it reads no k-quant weight.
     fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self>;
+    /// Rows `ids [n]` i32 of the weight: `[n, in]` f32.
+    fn kq_rows(w: IntTensor<Self>, ids: IntTensor<Self>, code: u32, inp: usize) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
@@ -519,6 +529,33 @@ mod cube_impl {
         }
     }
 
+    /// `out[i] = weight row ids[i]`, f32: one unit per (i, block, lane).
+    #[cube(launch)]
+    fn kq_rows_kernel(w: &Tensor<u32>, ids: &Tensor<i32>, out: &mut Tensor<f32>, #[comptime] code: u32) {
+        let k_len = out.shape(1);
+        let bw = comptime!(block_words(code));
+        let bv = comptime!(block_values(code));
+        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nb = k_len / bv;
+        let id = ABSOLUTE_POS;
+        let t = id % lpb;
+        let blk = id / lpb;
+        if blk < out.shape(0) * nb {
+            let i = blk / nb;
+            let b = blk % nb;
+            let row = usize::cast_from(ids[i]);
+            let mut vals = Array::<f32>::new(nv);
+            let mut pos = Array::<usize>::new(nv);
+            decode(w, row * w.stride(0) + b * bw, t, &mut vals, &mut pos, code);
+            let base = i * out.stride(0) + b * bv;
+            #[unroll]
+            for v in 0..nv {
+                out[base + pos[v]] = vals[v];
+            }
+        }
+    }
+
     type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
 
     /// Launch config packing: rows per workgroup in bits 0..8, blocks per
@@ -668,6 +705,25 @@ mod cube_impl {
             out
         }
 
+        fn kq_rows(w: IntTensor<Self>, ids: IntTensor<Self>, code: u32, inp: usize) -> FloatTensor<Self> {
+            let ids = into_contiguous(ids);
+            let [n] = ids.meta.shape().dims::<1>();
+            let client = w.client.clone();
+            let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n, inp]));
+            let lpb = if code == 3 { 8 } else { 32 };
+            let units = n * inp / block_values(code) * lpb;
+            kq_rows_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(units.div_ceil(256)).expect("units fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                w.into_tensor_arg(),
+                ids.into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                code,
+            );
+            out
+        }
+
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
@@ -759,6 +815,23 @@ mod fusion_impl {
     }
 
     #[derive(Clone, Debug)]
+    struct Rows<B> {
+        desc: CustomOpIr,
+        code: u32,
+        inp: usize,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for Rows<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([w_ir, i_ir], [out_ir]) = self.desc.as_fixed();
+            let w = handles.get_int_tensor::<B1>(w_ir);
+            let ids = handles.get_int_tensor::<B1>(i_ir);
+            let y = B1::kq_rows(w, ids, self.code, self.inp);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
+    #[derive(Clone, Debug)]
     struct Dequant<B> {
         desc: CustomOpIr,
         code: u32,
@@ -802,6 +875,16 @@ mod fusion_impl {
             let desc = CustomOpIr::new("mummu_rms_norm", &[x.into_ir(), gamma.into_ir()], &[o]);
             client
                 .register(stream, OperationIr::Custom(desc.clone()), Norm::<B> { desc, eps, _b: core::marker::PhantomData })
+                .output()
+        }
+
+        fn kq_rows(w: IntTensor<Self>, ids: IntTensor<Self>, code: u32, inp: usize) -> FloatTensor<Self> {
+            let client = w.client.clone();
+            let n = ids.shape[0];
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([n, inp]), DType::F32);
+            let desc = CustomOpIr::new("mummu_kq_rows", &[w.into_ir(), ids.into_ir()], &[o]);
+            client
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Rows::<B> { desc, code, inp, _b: core::marker::PhantomData })
                 .output()
         }
 
@@ -870,6 +953,11 @@ mod tests {
             }
             let dev: Vec<f32> = g.dequantize_out_in().into_data().convert::<f32>().try_into_vec().unwrap();
             assert_eq!(host, dev, "{kind:?} dequantize is exact to the host decode");
+            // Gathered rows are those rows, repeats and order included.
+            let ids = [7i32, 0, 39, 7];
+            let got: Vec<f32> = g.rows(Tensor::<1, Int>::from_data(TensorData::new(ids.to_vec(), [4]), (&device, DType::I32))).into_data().convert::<f32>().try_into_vec().unwrap();
+            let want: Vec<f32> = ids.iter().flat_map(|&i| host[i as usize * inp..(i as usize + 1) * inp].to_vec()).collect();
+            assert_eq!(want, got, "{kind:?} gathered rows are exact");
             for m in [1usize, 3] {
                 let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
                 let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);

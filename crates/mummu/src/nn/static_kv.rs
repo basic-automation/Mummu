@@ -69,6 +69,11 @@ pub struct StepInputs {
     pub mask: Tensor<4>,
     /// Keys attended this step (the bucket).
     pub len: usize,
+    /// Each stepped slot's position, `[slots]`.
+    pub positions: Tensor<1, Int>,
+    /// `mask` hides exactly the keys past each slot's position (false: a
+    /// sparse indexer dropped others too, and only `mask` says which).
+    pub causal: bool,
 }
 
 /// The preallocated cache and constants of a static decode.
@@ -247,6 +252,8 @@ impl StaticKv {
             write_rows,
             mask,
             len,
+            positions: positions.clone(),
+            causal: true,
         }
     }
 

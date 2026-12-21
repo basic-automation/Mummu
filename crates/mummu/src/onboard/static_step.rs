@@ -547,7 +547,7 @@ pub struct StaticVerdict {
 }
 
 fn verdict_key(id: &str) -> String {
-    format!("onboard-static-v6-{id}-{}", crate::persist::cpu_fingerprint())
+    format!("onboard-static-v7-{id}-{}", crate::persist::cpu_fingerprint())
 }
 
 /// Drop the cached static-step verdict for `id`, so the next [`tune`]
@@ -556,12 +556,12 @@ pub fn forget(id: &str) {
     crate::persist::forget(&verdict_key(id));
 }
 
-/// Decide the static step for `g`: time steady greedy decode from `prompt`
-/// both ways (marginal per-token cost between `steps` and `8 * steps`
-/// tokens, warmed, 5..15 alternating pairs until one arm wins consistently;
-/// see [`Race`]), keep static only when
-/// auto's quality judge passes it and it wins the race resolved
-/// (beyond the noise floor). Cached per `id` × machine.
+/// Decide the static step for `g`: time steady greedy decode both ways on
+/// several continuations of `prompt` (marginal per-token cost between
+/// `steps` and `8 * steps` tokens, warmed, 5..15 alternating pairs, each
+/// over its own text, until one arm wins consistently; see [`Race`]), keep
+/// static only when auto's quality judge passes it and it wins the race.
+/// Cached per `id` × machine.
 ///
 /// # Errors
 /// A decode fails.
@@ -579,8 +579,8 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
         return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
     }
     // One greedy decode of `n` tokens in `mode`: the dynamic arm on the
-    // ordinary graph runner (the batcher only drives the static step), the
-    // others through the batcher.
+    // ordinary graph runner, the captured one through the captured driver:
+    // each is what a real request runs.
     let once = |prompt: &[u32], mode: crate::capture::StepMode, n: usize| -> Result<(Vec<u32>, f64), String> {
         let t = std::time::Instant::now();
         let ids = if mode == crate::capture::StepMode::Dynamic {
@@ -595,44 +595,49 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
                 None,
             ))?
             .ids
+        } else if !Graph::static_capturable(g, device) {
+            // Only the batcher steps such a graph statically.
+            crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?.pop().unwrap_or_default()
         } else {
-            crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?
-                .pop()
-                .unwrap_or_default()
+            let greedy = crate::decode::SamplerOptions::greedy();
+            let req = crate::capture::DecodeRequest { prompt_ids: prompt, max_tokens: n, opts: &greedy, device, mode };
+            cubecl::future::block_on(crate::capture::generate(g, req, |_| std::ops::ControlFlow::Continue(()), None))?.ids
         };
         Ok((ids, t.elapsed().as_secs_f64()))
     };
-    // The race needs a decode that runs its full length: a prompt the model
-    // answers in a few tokens (an instruct model on raw text stops at once)
-    // leaves only prefill and recording to time — measured on LFM2.5: 3
-    // tokens, "22 vs 35 tok/s" against a real 158 vs 324. Cut mid-sentence,
-    // the same text makes any LM go on writing prose; take the longest cut
-    // whose greedy decode runs the whole `8 * steps`. (Not a repeated
-    // prompt: a model copying it lets the ordinary arm's speculation accept
-    // whole windows — 690 tok/s against a real 234 — and flips the race.)
-    let mut timed = prompt.to_vec();
-    for cut in [prompt.len(), prompt.len() * 2 / 3, prompt.len() / 2, prompt.len() / 3] {
-        let cut = cut.max(prompt.len().min(4));
-        let (ids, _) = once(&prompt[..cut], crate::capture::StepMode::Dynamic, 8 * steps).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
-        if ids.len() >= 8 * steps {
-            timed = prompt[..cut].to_vec();
-            break;
-        }
-    }
+    const MIN_PAIRS: usize = 5;
+    const MAX_PAIRS: usize = 15;
+    // What the race decodes: several different texts, one per pair. The
+    // ordinary arm speculates, and how much that pays is a property of the
+    // text: on one looping continuation LFM2.5 reads 540 tok/s ordinary
+    // against 333 captured, while on five chat prompts it is 187-249
+    // against 299-333 (examples/decode-race). One text decides for its own
+    // luck, so each pair starts from the prompt continued by a draw of the
+    // model's own (temperature 1, its own seed). A draw the model ends
+    // early leaves nothing to time and is skipped.
+    let texts = (0..2 * MAX_PAIRS as u64).filter_map(|seed| {
+        let draw = crate::decode::SamplerOptions { temperature: 1.0, seed, ..crate::decode::SamplerOptions::greedy() };
+        let more = |_| std::ops::ControlFlow::Continue(());
+        let cont = cubecl::future::block_on(crate::models::generate_constrained(g, prompt, 2 * steps, &draw, device, more, None)).ok()?.ids;
+        let text: Vec<u32> = prompt.iter().copied().chain(cont).collect();
+        let runs = once(&text, crate::capture::StepMode::Dynamic, 8 * steps).ok()?.0.len() >= 8 * steps;
+        runs.then_some(text)
+    });
+    let mut texts = texts.peekable();
     // Steady-state decode rate, measured the way `examples/decode-race`
     // does: the marginal cost per token between a `steps` run and an
     // `8 * steps` run, so prefill and the per-call recording of the
     // captured step (paid once per request, not per token) do not decide
     // the race. Each arm is warmed once first (JIT, autotune, allocator),
-    // then the race below alternates them for 5..15 pairs and each keeps
-    // its median, so a transient stall on one rep cannot flip the verdict.
+    // then the race below alternates them for 5..15 pairs and judges the
+    // median of the pairs' ratios, so a transient stall on one rep cannot
+    // flip the verdict.
     // The ordinary arm is the real request path (`generate_constrained`,
-    // speculation included) timed on prose, while the captured arm is the
-    // bare static step: intended — the verdict is what a real request
-    // gets, so it depends on how well speculation is accepted on prose.
-    let marginal = |mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
-        let (_, short) = once(&timed, mode, steps)?;
-        let (ids, long) = once(&timed, mode, 8 * steps)?;
+    // speculation included), the captured arm the bare static step: the
+    // verdict is which of the two a real request should get.
+    let marginal = |text: &[u32], mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
+        let (_, short) = once(text, mode, steps)?;
+        let (ids, long) = once(text, mode, 8 * steps)?;
         let extra = ids.len().saturating_sub(steps);
         // A stop before the short run's length, or noise larger than the
         // extra tokens' cost, leaves no marginal rate: use the whole run's.
@@ -641,27 +646,29 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     };
     // The arms alternate in pairs. After `MIN_PAIRS` (and every pair up
     // to `MAX_PAIRS`) the race stops once one arm wins it consistently:
-    // its median per-token time beats the other's by more than the noise
-    // floor (the larger of `NOISE_FLOOR` and the arms' relative
-    // interquartile spread) AND it won at least two thirds of the pairs.
-    // A race that never resolves within `MAX_PAIRS` is a tie and goes to
-    // the faster median (the user's rule: ties go to the faster arm); see
-    // `Race::captured_wins`.
-    const MIN_PAIRS: usize = 5;
-    const MAX_PAIRS: usize = 15;
+    // the median ratio of the pairs' per-token times is beyond the noise
+    // floor (the larger of `NOISE_FLOOR` and the standard error of that
+    // median) AND the arm won at least two thirds of the pairs. A race
+    // that never resolves is a tie and goes to the faster median (the
+    // user's rule: ties go to the faster arm); see `Race::captured_wins`.
     const NOISE_FLOOR: f64 = 0.01;
-    let race = || -> Result<Race, String> {
+    let mut race = || -> Result<Race, String> {
         use crate::capture::StepMode::{Captured, Dynamic};
-        marginal(Dynamic)?;
-        marginal(Captured)?;
+        let first = texts.peek().cloned().ok_or("every sampled continuation ended early")?;
+        marginal(&first, Dynamic)?;
+        marginal(&first, Captured)?;
         let (mut d, mut c) = (Vec::new(), Vec::new());
         let (mut d_ids, mut c_ids) = (Vec::new(), Vec::new());
         loop {
+            // Out of fresh texts: judge what was measured.
+            let Some(text) = texts.next() else {
+                return Ok(Race { text: first, d_ids, c_ids, ..Race::judge(&d, &c, NOISE_FLOOR) });
+            };
             // Alternate which arm goes first, so neither always runs on
             // the clocks/caches the other left behind.
             let first_dyn = d.len() % 2 == 0;
             for arm in if first_dyn { [Dynamic, Captured] } else { [Captured, Dynamic] } {
-                let (ids, t) = marginal(arm)?;
+                let (ids, t) = marginal(&text, arm)?;
                 eprintln!("[mummu] static tune rep: {} {:.1} tok/s over {} tokens", if arm == Dynamic { "ordinary" } else { "captured" }, 1.0 / t, ids.len());
                 if arm == Dynamic {
                     d.push(t);
@@ -673,7 +680,7 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
             }
             let r = Race::judge(&d, &c, NOISE_FLOOR);
             if (d.len() >= MIN_PAIRS && r.resolved) || d.len() >= MAX_PAIRS {
-                return Ok(Race { d_ids, c_ids, ..r });
+                return Ok(Race { text, d_ids, c_ids, ..r });
             }
         }
     };
@@ -685,17 +692,18 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // arm's own text, judged against the ordinary step's by auto's text
     // judge (KL + top-1 agreement) — as good or better, not bit-identical:
     // the static kernels sum in another order and may tip a near-tie.
-    let distance = static_distance(g, &timed, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
+    let distance = static_distance(g, &r.text, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     let on = distance <= 1.0 && r.captured_wins();
     g.static_on.store(on, Ordering::Relaxed);
     crate::persist::write(&key, if on { "1" } else { "0" });
     let rate = |t: f64| 1.0 / t;
     eprintln!(
-        "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} pairs (captured won {}, noise {:.1}%, {}), judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
+        "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} texts (captured x{:.2}, won {}, noise {:.1}%, {}), judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
         if on { "on" } else { "off" },
         rate(dyn_t),
         rate(st_t),
         r.pairs,
+        r.ratio,
         r.c_won,
         r.noise * 100.0,
         if r.resolved { "resolved" } else { "tie" },
@@ -707,6 +715,8 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
 /// The static-step speed race over alternating pairs of per-token times.
 #[derive(Debug, Clone, Default)]
 struct Race {
+    /// The last pair's text and both arms' tokens after it.
+    text: Vec<u32>,
     d_ids: Vec<u32>,
     c_ids: Vec<u32>,
     /// Median per-token seconds, ordinary and captured.
@@ -715,28 +725,34 @@ struct Race {
     pairs: usize,
     /// Pairs the captured arm was faster in.
     c_won: usize,
-    /// Relative noise: max(floor, interquartile spread / median, each arm).
+    /// Median of the pairs' `ordinary / captured` times: above 1 the
+    /// captured step is faster. Paired, because the pairs' texts differ.
+    ratio: f64,
+    /// Relative noise: max(floor, the median ratio's standard error, from
+    /// the pairs' interquartile spread).
     noise: f64,
-    /// One arm wins by more than `noise` on the medians and in >= 2/3 of
-    /// the pairs.
+    /// One arm wins by more than `noise` on the median ratio and in >= 2/3
+    /// of the pairs.
     resolved: bool,
 }
 
 impl Race {
     fn judge(d: &[f64], c: &[f64], floor: f64) -> Self {
-        let q = |v: &[f64]| {
-            let mut v = v.to_vec();
+        let sorted = |mut v: Vec<f64>| {
             v.sort_by(f64::total_cmp);
-            let at = |f: f64| v[((v.len() - 1) as f64 * f).round() as usize];
-            (at(0.5), (at(0.75) - at(0.25)) / at(0.5).max(f64::MIN_POSITIVE))
+            v
         };
-        let ((d_med, d_iqr), (c_med, c_iqr)) = (q(d), q(c));
-        let pairs = d.len().min(c.len());
-        let c_won = d.iter().zip(c).filter(|(x, y)| y < x).count();
-        let noise = floor.max(d_iqr).max(c_iqr);
-        let gain = d_med / c_med - 1.0;
-        let resolved = (gain > noise && 3 * c_won >= 2 * pairs) || (-gain > noise && 3 * (pairs - c_won) >= 2 * pairs);
-        Self { d_med, c_med, pairs, c_won, noise, resolved, ..Self::default() }
+        let at = |v: &[f64], f: f64| v.get((v.len().saturating_sub(1) as f64 * f).round() as usize).copied().unwrap_or(1.0);
+        let (ds, cs) = (sorted(d.to_vec()), sorted(c.to_vec()));
+        let ratios = sorted(d.iter().zip(c).map(|(x, y)| x / y.max(f64::MIN_POSITIVE)).collect());
+        let pairs = ratios.len();
+        let c_won = ratios.iter().filter(|&&r| r > 1.0).count();
+        let ratio = at(&ratios, 0.5);
+        // sigma ~ IQR / 1.349; the median's standard error 1.253 sigma / sqrt(n).
+        let se = (at(&ratios, 0.75) - at(&ratios, 0.25)) / 1.349 * 1.253 / (pairs.max(1) as f64).sqrt();
+        let noise = floor.max(se / ratio);
+        let resolved = (ratio - 1.0 > noise && 3 * c_won >= 2 * pairs) || (1.0 / ratio - 1.0 > noise && 3 * (pairs - c_won) >= 2 * pairs);
+        Self { d_med: at(&ds, 0.5), c_med: at(&cs, 0.5), pairs, c_won, ratio, noise, resolved, ..Self::default() }
     }
 
     /// The captured step wins on the faster median. A resolved race is a
@@ -744,7 +760,7 @@ impl Race {
     /// a tie, and ties go to the faster arm (the user's rule). Pairs keep
     /// running until resolved, so a tie is only reached after `MAX_PAIRS`.
     fn captured_wins(&self) -> bool {
-        self.c_med < self.d_med
+        self.ratio > 1.0
     }
 }
 
@@ -797,5 +813,9 @@ mod race_tests {
         assert!(!r.resolved && r.captured_wins());
         let r = Race::judge(&[0.999, 0.998, 0.997, 0.999, 1.0], &[1.000, 1.002, 0.998, 1.001, 1.003], 0.01);
         assert!(!r.resolved && !r.captured_wins());
+        // Pairs over different texts: the one where speculation runs away
+        // must not decide, whatever its margin.
+        let r = Race::judge(&[1.9, 5.1, 5.0, 5.3, 4.0], &[3.0; 5], 0.01);
+        assert!(r.resolved && r.captured_wins() && r.c_won == 4);
     }
 }

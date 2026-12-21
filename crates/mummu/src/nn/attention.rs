@@ -213,9 +213,9 @@ fn qk_norm_forward(norm: &RmsNorm, x: Tensor<4>) -> Tensor<4> {
         n * hd
     );
     if gamma == n * hd && n > 1 {
-        norm.forward(x.reshape([b, t, n * hd])).reshape([b, t, n, hd])
+        super::kquant_gpu::rms_norm(norm, x.reshape([b, t, n * hd])).reshape([b, t, n, hd])
     } else {
-        norm.forward(x)
+        super::kquant_gpu::rms_norm(norm, x)
     }
 }
 
@@ -545,6 +545,17 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
         } = self.project(x, shape, had);
+        // One kernel for RoPE, the KV write and the attention where the
+        // accelerator runs it: the same f32 arithmetic as below.
+        let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
+        if step.causal
+            && all_f32
+            && let Some(cache) = kv.take_if(|(k, _)| super::step_gpu::attention_supported(&k.device(), hd, nh / nkv, k.dtype()))
+        {
+            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len);
+            *kv = Some(cache);
+            return self.output(ctx.reshape([b, t, nh, hd]), gate, had);
+        }
         let query = rope_heads(query, &step.cos, &step.sin);
         let k_new = rope_heads(k_new, &step.cos, &step.sin);
 

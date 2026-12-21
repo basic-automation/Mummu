@@ -325,6 +325,10 @@ impl Graph {
         diag: &mut Diag,
     ) -> Option<Result<Tensor<2>, Tensor<3>>> {
         let mut spliced = false;
+        // The output of the node named here, already computed: a norm over
+        // the residual sum before it runs in the sum's own kernel.
+        let mut ahead: Option<(usize, Tensor<3>)> = None;
+        let end = span.end;
         for ni in span {
             let n = &self.nodes[ni];
             let _s = crate::prof::scope(n.block.name());
@@ -396,7 +400,13 @@ impl Graph {
                     }
                 }
                 Block::Gelu => burn::tensor::activation::gelu(arg(0)),
-                Block::RmsNorm(m) => crate::nn::kquant_gpu::rms_norm(m, arg(0)),
+                Block::RmsNorm(m) => {
+                    let x = arg(0);
+                    match ahead.take_if(|(at, _)| *at == ni) {
+                        Some((_, y)) => y,
+                        None => crate::nn::kquant_gpu::rms_norm(m, x),
+                    }
+                }
                 Block::LayerNorm(m) => m.forward(arg(0)),
                 Block::Linear(l) => crate::nn::linear(l, arg(0)),
                 Block::Rotate { rot, inverse } => {
@@ -452,6 +462,8 @@ impl Graph {
                                     write_rows: step.write_rows.clone(),
                                     mask: mask.to_device(&step.mask.device()),
                                     len: step.len,
+                                    positions: step.positions.clone(),
+                                    causal: false,
                                 };
                                 attn.forward_static_folded(arg(0), *shape, &step, kv, lh.as_ref())
                             }
@@ -706,7 +718,19 @@ impl Graph {
                     }
                     x
                 }
-                Block::Add => arg(0).add(arg(1)),
+                Block::Add => {
+                    let (a, b) = (arg(0), arg(1));
+                    let norm = self.nodes[..end].get(ni + 1).filter(|m| {
+                        n.tag.is_none() && m.inputs[..] == [n.output] && m.device.as_ref().unwrap_or(device) == nd
+                    });
+                    match norm.map(|m| &m.block) {
+                        Some(Block::RmsNorm(m)) if let Some((sum, normed)) = crate::nn::step_gpu::add_norm(m, &a, &b) => {
+                            ahead = Some((ni + 1, normed));
+                            sum
+                        }
+                        _ => a.add(b),
+                    }
+                }
                 Block::Mul => arg(0).mul(arg(1)),
                 Block::Head(head) => {
                     let x = arg(0);
