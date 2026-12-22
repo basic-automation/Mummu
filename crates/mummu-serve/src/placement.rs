@@ -2453,7 +2453,7 @@ pub(super) fn before_request(
             // not fit even at the narrowest chunk makes the repair below move
             // layers to the host.
             live.fit_prefill_chunk(ctx, needs_tower);
-            if let Err(e) = replan_and_apply(live, lm, ctx, needs_tower, false) {
+            if let Err(e) = mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, needs_tower, false)) {
                 eprintln!("[mummu-serve] placement: could not re-place before the request: {e}");
             }
             (live.backend != BackendChoice::Cpu).then(|| pool(live.backend).1)
@@ -2670,7 +2670,7 @@ fn tick() {
             .map(|live| {
                 live.reprobe(open);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    replan_and_apply(live, lm, ctx, false, true)
+                    mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, false, true))
                 }));
                 (live.model.clone(), live.backend, outcome)
             });

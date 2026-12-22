@@ -5109,6 +5109,7 @@ dependencies = [
  "burn-ir",
  "burn-store",
  "cubecl",
+ "cubecl-environment",
  "cubecl-runtime",
  "cudarc",
  "derive-new",
