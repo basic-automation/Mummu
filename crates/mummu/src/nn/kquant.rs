@@ -1603,7 +1603,7 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     if gpu.is_some() {
         w.bytes.release_resident();
     }
-    insert(id, w, gpu, device, group);
+    insert(id, w, gpu, device, group, NATIVE);
     ph
 }
 
@@ -1613,38 +1613,92 @@ fn placeholder(w: &KQuantWeight, device: &Device) -> Tensor<2> {
 }
 
 /// A bank of `n` equal weights stored back to back in `whole` (`[n·out,
-/// in]`, a GGUF expert tensor) as `n` params, one site each. The host reads
-/// every member in place; an accelerator gets ONE stacked upload whose
-/// members are row views, so a grouped launch can index the bank by member
-/// id and nothing is ever held twice.
+/// in]`, a GGUF expert tensor) as `n` host params, one site each, every one
+/// a window of the same bytes: nothing is copied. A device gets them from
+/// [`resident`], once placement has decided which.
 ///
 /// # Panics
 /// `whole` is not `n` equal weights.
 #[must_use]
-pub fn bank_params(whole: &KQuantWeight, n: usize, device: &Device, group: &str) -> Vec<Param<Tensor<2>>> {
+pub fn bank_params(whole: &KQuantWeight, n: usize, group: &str) -> Vec<Param<Tensor<2>>> {
     assert!(n > 0 && whole.out.is_multiple_of(n), "a bank of {n} over {} rows", whole.out);
+    let device = crate::backend::cpu_device();
     let out = whole.out / n;
-    let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuBank::upload(whole, n, device));
-    if gpu.is_some() {
-        whole.bytes.release_resident();
-    }
-    let mut gpu = gpu.map(|b| b.members().into_iter());
     let mut ph = None;
     (0..n)
         .map(|e| {
             let w = whole.split_rows(e * out..(e + 1) * out);
-            let ph = ph.get_or_insert_with(|| placeholder(&w, device)).clone();
+            let ph = ph.get_or_insert_with(|| placeholder(&w, &device)).clone();
             let id = ParamId::new();
-            insert(id, w, gpu.as_mut().map(|g| g.next().expect("one view per member")), device, group);
+            insert(id, w, None, &device, group, NATIVE);
             Param::initialized(id, ph)
         })
         .collect()
 }
 
-/// Sites that live as long as this guard: a staged copy's. (A model's own
-/// sites live as long as the process, as its params may be cloned freely.)
+/// The weights of `homes` (equal in kind and shape) in one checked upload
+/// on `device`: the bank, and a param per slot that reads its rows of it.
+/// The new sites run at their home's precision, join its group (so the
+/// precision knob covers them) and live until `guard` drops.
+///
+/// # Errors
+/// Unequal weights, or an upload that did not land.
+pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGuard) -> Result<(Arc<super::kquant_gpu::GpuBank>, Vec<Param<Tensor<2>>>), String> {
+    let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
+    let bank = super::kquant_gpu::GpuBank::upload(&ws, device)?;
+    let ph = placeholder(ws[0], device);
+    let ps = homes
+        .iter()
+        .zip(bank.members())
+        .map(|(h, g)| {
+            // The upload read the blocks; the device serves them now.
+            h.w.release_resident();
+            let id = ParamId::new();
+            insert(id, h.w.clone(), Some(g), device, &h.group, h.mode.load(Ordering::Relaxed));
+            guard.0.push(id);
+            Param::initialized(id, ph.clone())
+        })
+        .collect();
+    Ok((bank, ps))
+}
+
+/// `p`'s site moved to `device`, keeping its id, blocks, group and
+/// precision: every clone of the param follows. The file's blocks stay its
+/// home, so moving back to the host uploads and allocates nothing. `None`:
+/// not a site, or `device` has no native kernels (the site stays).
+#[must_use]
+pub(crate) fn rehome(p: &Param<Tensor<2>>, device: &Device) -> Option<Param<Tensor<2>>> {
+    let s = site(&p.id).filter(|_| supported(device))?;
+    if s.device != *device {
+        let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&s.w, device));
+        if gpu.is_some() {
+            s.w.release_resident();
+        }
+        insert(p.id, s.w.clone(), gpu, device, &s.group, s.mode.load(Ordering::Relaxed));
+    }
+    Some(Param::initialized(p.id, placeholder(&s.w, device)))
+}
+
+/// Forget `id`'s site (its weight went elsewhere as a plain tensor).
+pub(crate) fn forget(id: &ParamId) {
+    if let Ok(mut r) = registry().write() {
+        r.remove(id);
+    }
+}
+
+/// Sites that live as long as this guard: a resident expert's, or a whole
+/// model's (held by its graph, so unloading frees its blocks).
 #[derive(Debug, Default)]
 pub struct SiteGuard(Vec<ParamId>);
+
+impl SiteGuard {
+    /// Free `id`'s site with this guard, if it is one.
+    pub fn add(&mut self, id: ParamId) {
+        if site(&id).is_some() {
+            self.0.push(id);
+        }
+    }
+}
 
 impl Drop for SiteGuard {
     fn drop(&mut self) {
@@ -1654,30 +1708,12 @@ impl Drop for SiteGuard {
     }
 }
 
-/// A copy of `p`'s native site on `device`, in the file's own blocks (the
-/// same bytes, no re-rounding), alive until the returned guard drops.
-/// `None`: not a site, not at its native precision, or `device` has no
-/// native kernels.
-#[must_use]
-pub fn copy_site(p: &Param<Tensor<2>>, device: &Device, guard: &mut SiteGuard) -> Option<Param<Tensor<2>>> {
-    let s = site(&p.id).filter(|s| s.is_native() && supported(device))?;
-    let q = param(s.w.clone(), device, &format!("{}#staged", s.group));
-    guard.0.push(q.id);
-    Some(q)
-}
-
-/// Device bytes [`copy_site`] would take for `p` on an accelerator.
-#[must_use]
-pub fn copy_site_bytes(p: &Param<Tensor<2>>) -> Option<u64> {
-    site(&p.id).filter(|s| s.is_native()).map(|s| super::kquant_gpu::device_bytes(&s.w))
-}
-
-fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight>, device: &Device, group: &str) {
+fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight>, device: &Device, group: &str, mode: u8) {
     let route = shared_route(&w, device);
     let s = Site {
         w,
         gpu,
-        mode: AtomicU8::new(NATIVE),
+        mode: AtomicU8::new(mode),
         alt: Mutex::new(None),
         route,
         device: device.clone(),
@@ -1756,14 +1792,7 @@ impl Site {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let mode = self.mode.load(Ordering::Relaxed);
         if mode != NATIVE {
-            let alt = self.alt.lock().ok().and_then(|a| {
-                a.as_ref()
-                    .filter(|(m, _)| *m == mode)
-                    .map(|(_, t)| t.clone())
-            });
-            if let Some(t) = alt {
-                return super::linear::project(x, t);
-            }
+            return super::linear::project(x, self.materialized(mode));
         }
         let [m, _] = x.dims();
         if m == 1 {
@@ -1999,23 +2028,28 @@ impl Site {
         }
     }
 
+    /// The weight as `mode`'s tensor, made on first use: a site that never
+    /// runs (the home of an expert resident elsewhere) holds nothing extra.
+    fn materialized(&self, mode: u8) -> Tensor<2> {
+        let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, t)) = alt.as_ref().filter(|(m, _)| *m == mode) {
+            return t.clone();
+        }
+        *alt = None; // drop the other materialization first
+        let f = self.float();
+        let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
+            crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
+        } else {
+            f
+        };
+        *alt = Some((mode, t.clone()));
+        t
+    }
+
     fn set_mode(&self, mode: u8) {
-        if mode != NATIVE {
-            let mut alt = self
-                .alt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if alt.as_ref().is_none_or(|(m, _)| *m != mode) {
-                *alt = None; // drop the other materialization first
-                let f = self.float();
-                let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
-                    crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
-                } else {
-                    f
-                };
-                *alt = Some((mode, t));
-            }
-        } else if let Ok(mut alt) = self.alt.lock() {
+        if let Ok(mut alt) = self.alt.lock()
+            && alt.as_ref().is_some_and(|(m, _)| *m != mode)
+        {
             *alt = None;
         }
         self.mode.store(mode, Ordering::Relaxed);
@@ -2061,6 +2095,7 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
     if sites.is_empty() {
         return None;
     }
+    let group = group.to_string();
     // Only the settings that fit are offered, so a race never times a
     // setting that silently stayed native.
     let modes: Vec<u8> = [NATIVE, F32, Q8]
@@ -2075,7 +2110,9 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
         },
         Box::new(move |s| {
             let mode = modes.get(s).copied().unwrap_or(NATIVE);
-            sites.iter().for_each(|site| site.set_mode(mode));
+            // The group as it is now: placement may have moved sites since.
+            let now: Vec<Arc<Site>> = registry().read().map_or_else(|_| Vec::new(), |r| r.values().filter(|s| s.group == group).cloned().collect());
+            now.iter().for_each(|site| site.set_mode(mode));
         }),
     ))
 }
@@ -2163,7 +2200,7 @@ pub(crate) mod tests {
         let device = crate::backend::cpu_device();
         let (n, out, inp) = (3, 32, 256);
         let whole = KQuantWeight::new(Kind::Q5K, n * out, inp, blocks(Kind::Q5K, n * out, inp)).unwrap();
-        let ps = bank_params(&whole, n, &device, "bank-test");
+        let ps = bank_params(&whole, n, "bank-test");
         let x = Tensor::<2>::from_data(TensorData::new((0..inp).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(), [1, inp]), &device);
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         let all = v(Tensor::from_data(TensorData::new(whole.matmul(&v(x.clone()), 1), [1, n * out]), &device));
@@ -2172,11 +2209,10 @@ pub(crate) mod tests {
             assert_eq!(y, all[e * out..(e + 1) * out], "member {e}");
         }
         let mut guard = SiteGuard::default();
-        let copy = copy_site(&ps[1], &device, &mut guard).expect("native copy");
-        assert_eq!(v(site(&copy.id).unwrap().forward(x)), all[out..2 * out]);
+        guard.add(ps[1].id);
         drop(guard);
-        assert!(site(&copy.id).is_none(), "the copy's site is freed");
-        assert!(site(&ps[1].id).is_some(), "the original stays");
+        assert!(site(&ps[1].id).is_none(), "freed with its guard");
+        assert!(site(&ps[0].id).is_some(), "the others stay");
     }
 
     /// Random but valid blocks of `kind` (finite f16 scales).

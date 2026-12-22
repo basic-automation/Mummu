@@ -114,15 +114,11 @@ fn push_block(code: u32, b: &[u8], out: &mut Vec<u32>) {
 /// A k-quant linear held on the accelerator in its own blocks.
 #[derive(Debug, Clone)]
 pub struct GpuWeight {
-    /// Behind a lock so a stacked [`GpuBank`] can take the blocks over and
-    /// leave this weight a zero-copy row view into it (one device copy).
-    words: std::sync::Arc<std::sync::RwLock<Tensor<2, Int>>>,
+    /// Its own upload, or a zero-copy row view of a [`GpuBank`].
+    words: Tensor<2, Int>,
     code: u32,
     out: usize,
     inp: usize,
-    /// The bank this weight is a row view of, and its index there
-    /// ([`GpuBank::members`]).
-    bank: Option<(std::sync::Arc<GpuBank>, usize)>,
 }
 
 /// Device bytes of `w`'s blocks ([`GpuWeight::upload`]).
@@ -135,17 +131,26 @@ pub fn device_bytes(w: &KQuantWeight) -> u64 {
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
 /// in parallel and uploaded.
 fn upload_words(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
+    let (words, row) = layout_words(&[w]);
+    Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32))
+}
+
+/// The device words of equal weights `ws` back to back, and words per row.
+fn layout_words(ws: &[&KQuantWeight]) -> (Vec<u32>, usize) {
     use rayon::prelude::*;
+    let w = ws[0];
     let code = code(w.kind);
     let row = w.inp / block_values(code) * block_words(code);
     let row_bytes = w.inp / block_values(code) * w.kind.block_bytes();
-    let mut words = vec![0u32; w.out * row];
-    words.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
-        let mut v = Vec::with_capacity(dst.len());
-        src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
-        dst.copy_from_slice(&v);
+    let mut words = vec![0u32; ws.len() * w.out * row];
+    words.par_chunks_mut(w.out * row).zip(ws.par_iter()).for_each(|(dst, w)| {
+        dst.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
+            let mut v = Vec::with_capacity(dst.len());
+            src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
+            dst.copy_from_slice(&v);
+        });
     });
-    Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32))
+    (words, row)
 }
 
 impl GpuWeight {
@@ -153,12 +158,12 @@ impl GpuWeight {
     #[must_use]
     pub fn upload(w: &KQuantWeight, device: &Device) -> Self {
         let words = upload_words(w, device);
-        Self { words: std::sync::Arc::new(std::sync::RwLock::new(words)), code: code(w.kind), out: w.out, inp: w.inp, bank: None }
+        Self { words, code: code(w.kind), out: w.out, inp: w.inp }
     }
 
     /// The blocks (a cheap handle clone).
     fn w(&self) -> Tensor<2, Int> {
-        self.words.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.words.clone()
     }
 
     /// Device bytes held.
@@ -241,61 +246,43 @@ pub struct GpuBank {
 }
 
 impl GpuBank {
-    /// `whole` (`[n·out, in]`: `n` weights back to back) in one upload.
-    #[must_use]
-    pub fn upload(whole: &KQuantWeight, n: usize, device: &Device) -> std::sync::Arc<Self> {
-        let words = upload_words(whole, device);
-        std::sync::Arc::new(Self { words, code: code(whole.kind), out: whole.out / n, inp: whole.inp })
+    /// `ws` (equal in kind and shape, one per slot) in one upload that is
+    /// read back: a failed device allocation reports nothing by itself (the
+    /// handle is just never bound), so the last word is compared with what
+    /// was sent. `Err`: nothing usable is on the device.
+    ///
+    /// # Errors
+    /// Unequal weights, or an upload that did not land.
+    pub fn upload(ws: &[&KQuantWeight], device: &Device) -> Result<std::sync::Arc<Self>, String> {
+        let f = *ws.first().ok_or("an empty bank")?;
+        if ws.iter().any(|w| (w.kind, w.out, w.inp) != (f.kind, f.out, f.inp)) {
+            return Err("experts of one row differ in kind or shape".into());
+        }
+        let (words, row) = layout_words(ws);
+        let rows = ws.len() * f.out;
+        let last = words.last().copied();
+        let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let t = crate::backend::persistent(device, move || Tensor::<2, Int>::from_data(TensorData::new(words, [rows, row]), (device, DType::U32)));
+            let back = t.clone().slice([rows - 1..rows, row - 1..row]).into_data().try_into_vec::<u32>().ok().and_then(|v| v.first().copied());
+            (t, back)
+        }));
+        match landed {
+            Ok((words, back)) if back == last => Ok(std::sync::Arc::new(Self { words, code: code(f.kind), out: f.out, inp: f.inp })),
+            Ok(_) => Err("the upload did not land on the device".into()),
+            Err(_) => Err("the upload failed on the device".into()),
+        }
     }
 
     /// The bank's weights, each a zero-copy row view of it.
     #[must_use]
-    pub fn members(self: &std::sync::Arc<Self>) -> Vec<GpuWeight> {
+    pub fn members(&self) -> Vec<GpuWeight> {
         let [rows, _] = self.words.dims();
         (0..rows / self.out)
             .map(|e| {
                 let view = self.words.clone().slice([e * self.out..(e + 1) * self.out]);
-                GpuWeight {
-                    words: std::sync::Arc::new(std::sync::RwLock::new(view)),
-                    code: self.code,
-                    out: self.out,
-                    inp: self.inp,
-                    bank: Some((std::sync::Arc::clone(self), e)),
-                }
+                GpuWeight { words: view, code: self.code, out: self.out, inp: self.inp }
             })
             .collect()
-    }
-
-    /// The bank `ws` already are, in order ([`Self::members`]): nothing to
-    /// stack.
-    #[must_use]
-    pub fn of(ws: &[&GpuWeight]) -> Option<Self> {
-        let (bank, _) = ws.first()?.bank.as_ref()?;
-        let whole = bank.words.dims()[0] == ws.len() * bank.out
-            && ws.iter().enumerate().all(|(i, w)| w.bank.as_ref().is_some_and(|(b, e)| std::sync::Arc::ptr_eq(b, bank) && *e == i));
-        whole.then(|| (**bank).clone())
-    }
-
-    /// Stack `ws` (one per expert, in expert order). `None` when they
-    /// differ in kind or shape.
-    #[must_use]
-    pub fn stack(ws: &[&GpuWeight]) -> Option<Self> {
-        if let Some(b) = Self::of(ws) {
-            return Some(b);
-        }
-        let f = ws.first()?;
-        if ws.iter().any(|w| (w.code, w.out, w.inp) != (f.code, f.out, f.inp)) {
-            return None;
-        }
-        let words = Tensor::cat(ws.iter().map(|w| w.w()).collect(), 0);
-        // Pointer table, not a second copy: every expert's weight now
-        // reads its rows of the bank (a dim-0 slice is a view at an
-        // offset), so its own upload is freed.
-        for (e, w) in ws.iter().enumerate() {
-            let rows = words.clone().slice([e * f.out..(e + 1) * f.out]);
-            *w.words.write().unwrap_or_else(std::sync::PoisonError::into_inner) = rows;
-        }
-        Some(Self { words, code: f.code, out: f.out, inp: f.inp })
     }
 
     /// Device bytes held.
@@ -1331,10 +1318,9 @@ mod tests {
         let gates: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q4K, inter, hidden, 100 + i as u64)).collect();
         let ups: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q4K, inter, hidden, 300 + i as u64)).collect();
         let downs: Vec<KQuantWeight> = (0..e).map(|i| random_weight(Kind::Q6K, hidden, inter, 500 + i as u64)).collect();
-        let up_dev = |ws: &[KQuantWeight]| ws.iter().map(|w| GpuWeight::upload(w, &device)).collect::<Vec<_>>();
-        let (g, u, d) = (up_dev(&gates), up_dev(&ups), up_dev(&downs));
-        let bank = |v: &[GpuWeight]| GpuBank::stack(&v.iter().collect::<Vec<_>>()).unwrap();
-        let (gb, ub, db) = (bank(&g), bank(&u), bank(&d));
+        let bank = |ws: &[KQuantWeight]| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap();
+        let (gb, ub, db) = (bank(&gates), bank(&ups), bank(&downs));
+        let (g, u, d) = (gb.members(), ub.members(), db.members());
         let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
         for norm in [false, true] {
             let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, norm);
