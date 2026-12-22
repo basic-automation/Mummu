@@ -3,7 +3,7 @@
 //! greedily (does it generate correctly?), then time load, prefill (TTFT =
 //! prefill plus one decode step) at 128/512 tokens and decode steps.
 //!
-//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned]` -> the answer on
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof]` -> the answer on
 //! stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use synthetic token ids
 //! (vocab-safe, repeating 1000..21000 pattern).
 
@@ -36,7 +36,7 @@ fn main() {
     let load_s = t0.elapsed().as_secs_f64();
     let mut m = ob.graph;
     let tok = ob.tokenizer.expect("tokenizer");
-    if a.get(4).is_some_and(|s| s == "tuned") {
+    if a.iter().any(|s| s == "tuned") {
         let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
         mummu::auto::tune_graph(&mut m, &mummu::auto::file_id(&path), sample, &device).expect("tune");
     }
@@ -60,11 +60,26 @@ fn main() {
     let mut c = m.new_cache();
     let _ = m.forward(&p, 0, &mut c, &device).into_data();
     let _ = m.forward(&[p[1]], 16, &mut c, &device).into_data();
-    let t = Instant::now();
-    for i in 0..steps {
-        let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
+    let mut run = |m: &mummu::onboard::Graph, at: usize| {
+        let t = Instant::now();
+        for i in 0..steps {
+            let _ = m.forward(&[p[i % 16]], at + i, &mut c, &device).into_data();
+        }
+        steps as f64 / t.elapsed().as_secs_f64()
+    };
+    let tg = run(&m, 17);
+    if a.iter().any(|s| s == "prof") {
+        #[cfg(feature = "cuda")]
+        if a.get(2).is_some_and(|d| d == "cuda") {
+            mummu::prof::set_sync(|| {
+                let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());
+            });
+        }
+        mummu::prof::set_enabled(true);
+        let slow = run(&m, 17 + steps);
+        mummu::prof::set_enabled(false);
+        eprintln!("[q4exp-bench] {steps} steps profiled at {slow:.2} tok/s (self time, us):\n{}", mummu::prof::folded());
     }
-    let tg = steps as f64 / t.elapsed().as_secs_f64();
     println!(
         "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_ms\":{:.1},\"ttft512_ms\":{:.1},\"tg\":{tg:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&128],

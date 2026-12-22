@@ -224,14 +224,36 @@ impl GpuWeight {
         ))
     }
 
-    /// `x · w` through the dequantized weight (one f32 transient).
+    /// `x · w` through the dequantized weight, at most
+    /// [`DEQUANT_SLAB_BYTES`] of it as f32 at a time: a vocabulary head
+    /// (2 GB at f32 on a 248k x 2048 one) never needs room for itself.
     #[must_use]
     pub fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
-        let w = self.dequantize_out_in();
+        self.dequantized_by(x, (DEQUANT_SLAB_BYTES / (4 * self.inp)).max(1))
+    }
+
+    /// [`Self::dequantized`], `rows` output rows of the weight at a time.
+    fn dequantized_by(&self, x: Tensor<2>, rows: usize) -> Tensor<2> {
         let x = x.cast(burn::tensor::FloatDType::F32);
-        x.matmul(w.transpose())
+        if self.out <= rows {
+            return x.matmul(self.dequantize_out_in().transpose());
+        }
+        let words = self.w();
+        let ys = (0..self.out)
+            .step_by(rows)
+            .map(|r0| {
+                let r1 = (r0 + rows).min(self.out);
+                let part = words.clone().slice([r0..r1]);
+                let slab = Self { words: std::sync::Arc::new(std::sync::RwLock::new(part)), code: self.code, out: r1 - r0, inp: self.inp, bank: None };
+                x.clone().matmul(slab.dequantize_out_in().transpose())
+            })
+            .collect();
+        Tensor::cat(ys, 1)
     }
 }
+
+/// Most f32 bytes [`GpuWeight::dequantized`] holds at once.
+const DEQUANT_SLAB_BYTES: usize = 128 << 20;
 
 /// A layer's experts' blocks for one projection, stacked `[e·out, words]`
 /// so one launch reads any expert by its device id.
@@ -1294,6 +1316,11 @@ mod tests {
                 for c in [0x0101u32, 0x0402] {
                     assert_eq!(forced(c), forced(c | (1 << 16)), "{kind:?} m{m} config {c:#x}: vector loads match scalar");
                 }
+                // The weight a slab of rows at a time is the weight.
+                let f = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+                let (whole, slabs) = (f(g.dequantized(x.clone())), f(g.dequantized_by(x.clone(), 7)));
+                assert_eq!(slabs.len(), m * out, "{kind:?} m{m}");
+                assert!(whole.iter().zip(&slabs).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(1.0)), "{kind:?} m{m}: slabs agree with one piece");
                 let y: Vec<f32> = g.gemv(x).into_data().convert::<f32>().try_into_vec().unwrap();
                 for r in 0..m {
                     for o in 0..out {
