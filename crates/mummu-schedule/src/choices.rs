@@ -2,10 +2,7 @@
 //! per item, under one VRAM budget (SPEC P2.4/P2.5) — with the `lm_head` as a
 //! first-class item (SPEC P4.1).**
 //!
-//! [`placement::place`](crate::placement) answers "which contiguous run of
-//! layers lives on the GPU" with every layer offered exactly two shapes
-//! (host or GPU at fixed precision). This module answers the finer question
-//! the VRAM work opens up: each *item* (a layer, the `lm_head`, a KV pool)
+//! Each *item* (a layer, the `lm_head`, a KV pool)
 //! offers several **options** — (GPU @ Q4), (GPU @ F16), (host), (GPU with
 //! f16 KV), … — each with its own VRAM bytes and per-token cost, and the
 //! plan picks exactly one option per item to minimize total cost under the
@@ -24,8 +21,48 @@
 //! that today's measured numbers put at "68 ms / 0.7 GiB ≈ 97 ms/GiB vs a
 //! host layer's ~22 ms/GiB, so the head outranks ~4 layers the moment the
 //! bytes exist" — so the decision is a computation, not a rule of thumb.
+//!
+//! **What the budget has to leave free.** [`MemModel`] prices the memory a
+//! prompt chunk needs while it runs, so a caller subtracts the real peak from
+//! the budget before planning instead of a guessed share.
+//!
+//! **What this does not model.** Costs add up as if items ran one after
+//! another. When devices work at the same time the true cost is nearer the
+//! slowest device's, so treat the plan as a candidate to time, not a verdict.
 
-use mummu_num::f64_from_u64;
+use mummu_num::{f64_from_u64, f64_from_usize};
+
+/// Peak activation memory model `M(c) = a0 + a1*c + a2*c^2`, coefficients
+/// in bytes (per token, per token squared).
+///
+/// All coefficients must be nonnegative and finite — the peak of a real
+/// kernel does not shrink as its input grows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemModel {
+    pub a0: f64,
+    pub a1: f64,
+    pub a2: f64,
+}
+
+impl MemModel {
+    /// `M(c)` in bytes.
+    #[must_use]
+    pub fn peak_bytes(&self, c: usize) -> f64 {
+        let c = f64_from_usize(c);
+        (self.a2 * c).mul_add(c, self.a1.mul_add(c, self.a0))
+    }
+}
+
+/// The `SwiGLU` three-live-buffer peak per prefill token: gate, up, and
+/// their elementwise product, each `intermediate` f32 lanes wide.
+///
+/// This is the `a1` coefficient of the [`MemModel`] a caller builds from its
+/// model's intermediate size: 3 * 17408 * 4 bytes for a 27B, about 855 MB
+/// for a 4096-token prompt read in one piece.
+#[must_use]
+pub const fn activation_peak_per_token_bytes(intermediate: usize) -> u64 {
+    3 * intermediate as u64 * 4
+}
 
 /// One way an item can be realized: `bytes` of the shared budget (0 for a
 /// host-resident option), `cost_ms` per token.
@@ -342,5 +379,15 @@ mod tests {
         // And exactly two layers fit beside it.
         let gpu_layers = plan.chosen[..4].iter().filter(|&&c| c == 0).count();
         assert_eq!(gpu_layers, 2);
+    }
+
+    /// A prompt chunk's peak is what the plan's budget must leave free.
+    #[test]
+    fn the_chunk_peak_follows_the_model() {
+        assert_eq!(activation_peak_per_token_bytes(17408), 3 * 17408 * 4);
+        assert_eq!(activation_peak_per_token_bytes(0), 0);
+        let mem = MemModel { a0: 100.0, a1: f64_from_u64(activation_peak_per_token_bytes(8)), a2: 2.0 };
+        assert!((mem.peak_bytes(0) - 100.0).abs() < 1e-9);
+        assert!((mem.peak_bytes(10) - (100.0 + 960.0 + 200.0)).abs() < 1e-9);
     }
 }
