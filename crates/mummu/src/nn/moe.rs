@@ -640,6 +640,11 @@ pub trait ExpertExec: Send + Sync {
     fn on_host(&self) -> bool {
         false
     }
+    /// Do this expert's weights live on `device`, so that
+    /// [`Self::run_tensor_resident`] moves nothing? Default: unknown, no.
+    fn resident_on(&self, _device: &Device) -> bool {
+        false
+    }
 
     /// The host-packed Q4 twins of `[gate, up, down]` when this expert runs
     /// on the host over packed weights: the pool's one-token decode then
@@ -951,6 +956,10 @@ where
 
     fn on_host(&self) -> bool {
         crate::backend::is_flex(&self.device)
+    }
+
+    fn resident_on(&self, device: &Device) -> bool {
+        self.device == *device
     }
 
     fn host_twins(&self) -> Option<[std::sync::Arc<crate::flex::kernels::PackedQ4>; 3]> {
@@ -2281,6 +2290,65 @@ impl ExpertPool {
         a
     }
 
+    /// The routed experts of one layer where every active one lives on
+    /// `xt`'s device: one gather of all routed rows (grouped by expert),
+    /// each expert over its slice, one regroup by token and a weighted sum
+    /// over the slots. Two small uploads per layer, no read-back.
+    ///
+    /// On the calling thread: a cubecl stream (and its memory pool) belongs
+    /// to an OS thread, so one task per expert on a worker pool made every
+    /// worker hold its own pool of transient weights, which ran `OLMoE` out
+    /// of a 16 GB card, and the device runs them one after another anyway.
+    /// `None` when tokens do not all have the same number of experts.
+    fn run_layer_resident(
+        xt: &Tensor<2>,
+        active: &[(usize, &(Vec<i32>, Vec<f32>))],
+        execs: &[std::sync::Arc<dyn ExpertExec>],
+    ) -> Option<Tensor<2>> {
+        use burn::tensor::{Int, TensorData};
+        let [bt, h] = xt.dims();
+        let device = xt.device();
+        let total: usize = active.iter().map(|(_, (rows, _))| rows.len()).sum();
+        let k = total / bt.max(1);
+        // Position of (token, slot) among the rows grouped by expert, and
+        // its weight; slots fill in expert order (the host path's sum order).
+        let mut rows_by_expert = Vec::with_capacity(total);
+        let mut at = vec![0i32; bt * k];
+        let mut w = vec![0f32; bt * k];
+        let mut filled = vec![0usize; bt];
+        for (_, (rows, weights)) in active {
+            for (&r, &v) in rows.iter().zip(weights) {
+                let t = usize::try_from(r).ok()?;
+                let s = *filled.get(t)?;
+                if s >= k {
+                    return None;
+                }
+                at[t * k + s] = i32::try_from(rows_by_expert.len()).ok()?;
+                w[t * k + s] = v;
+                filled[t] = s + 1;
+                rows_by_expert.push(r);
+            }
+        }
+        if k == 0 || filled.iter().any(|&f| f != k) {
+            return None;
+        }
+        let ints = |v: Vec<i32>| Tensor::<1, Int>::from_data(TensorData::new(v, [total]), (&device, crate::backend::int_dtype(&device)));
+        let xs = xt.clone().select(0, ints(rows_by_expert));
+        let mut from = 0;
+        let ys: Vec<Tensor<2>> = active
+            .iter()
+            .zip(execs)
+            .map(|((_, (rows, _)), exec)| {
+                let x = xs.clone().narrow(0, from, rows.len());
+                from += rows.len();
+                exec.run_tensor_resident(x)
+            })
+            .collect();
+        let y = Tensor::cat(ys, 0).select(0, ints(at)).reshape([bt, k, h]);
+        let w = Tensor::<3>::from_data(TensorData::new(w, [bt, k, 1]), (&device, y.dtype()));
+        Some(y.mul(w).sum_dim(1).reshape([bt, h]))
+    }
+
     /// Run one layer's routed experts: gather the routed rows on the host,
     /// execute every in-service expert concurrently on its own device,
     /// scatter-add the weighted outputs, upload once. `[bt, h]` → `[bt, h]`.
@@ -2293,11 +2361,6 @@ impl ExpertPool {
         type Routed<'a> = (usize, &'a (Vec<i32>, Vec<f32>));
         let [bt, h] = xt.dims();
         let device = xt.device();
-        let host: Vec<f32> = xt
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("MoE input read back");
         let active: Vec<Routed<'_>> = routing
             .per_expert
             .iter()
@@ -2309,6 +2372,21 @@ impl ExpertPool {
         for (e, (rows, _)) in &active {
             self.hits[layer][*e].fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        // Every active expert already lives on the caller's accelerator:
+        // nothing needs to come to the host.
+        if !crate::backend::is_flex(&device)
+            && !experts_only()
+            && execs.iter().all(|e| e.resident_on(&device))
+            && let Some(y) = Self::run_layer_resident(&xt, &active, &execs)
+        {
+            self.release_transient(layer);
+            return y;
+        }
+        let host: Vec<f32> = xt
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("MoE input read back");
         // Resident-first: staged / pinned executors are queued ahead of
         // host-overflow ones, so device work starts before host work
         // occupies the pool. Outputs are put back in expert order, so the
@@ -3712,6 +3790,36 @@ mod tests {
             .collect();
         let local = SparseMoePerExpert { gate: dense.gate.clone(), experts: (0..EXPERTS).map(split).collect() };
         (ExpertPool::new(rows), local)
+    }
+
+    /// The all-resident device path (one gather, one regroup, a weighted
+    /// slot sum) equals the per-expert reference; uneven routing declines.
+    #[test]
+    fn resident_layer_matches_the_reference() {
+        let device = crate::backend::cpu_device();
+        let (pool, local) = staged_pool(&device, 1);
+        for bt in [1usize, 5, 33] {
+            let x = input(bt, 7.0, &device);
+            let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([bt, HIDDEN]));
+            let xt = x.reshape([bt, HIDDEN]);
+            let mut routing = softmax_route(&local.gate, xt.clone(), EXPERTS, TOP_K, true);
+            let run = |r: &Routing| {
+                let active: Vec<_> = r.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
+                let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
+                assert!(execs.iter().all(|e| e.resident_on(&device)));
+                ExpertPool::run_layer_resident(&xt, &active, &execs)
+            };
+            let got = vec2(run(&routing).expect("every token has k experts"));
+            for (a, b) in want.iter().zip(&got) {
+                assert!((a - b).abs() < 1e-5, "bt {bt}: {a} vs {b}");
+            }
+            if bt > 1 {
+                let r = routing.per_expert.iter_mut().find(|(r, _)| !r.is_empty()).unwrap();
+                r.0.pop();
+                r.1.pop();
+                assert!(run(&routing).is_none());
+            }
+        }
     }
 
     #[test]

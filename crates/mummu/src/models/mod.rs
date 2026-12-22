@@ -294,7 +294,18 @@ pub(crate) struct AllRows(bool);
 
 impl AllRows {
     pub(crate) fn enter() -> Self {
-        Self(ALL_ROWS.with(|c| c.replace(true)))
+        Self::carry(true)
+    }
+
+    /// Set this thread's scope to `on`: how a forward that moves to a pool
+    /// worker takes the caller's [`Self::active`] with it.
+    pub(crate) fn carry(on: bool) -> Self {
+        Self(ALL_ROWS.with(|c| c.replace(on)))
+    }
+
+    /// Is this thread inside [`CausalLm::forward_rows`]?
+    pub(crate) fn active() -> bool {
+        ALL_ROWS.with(std::cell::Cell::get)
     }
 }
 
