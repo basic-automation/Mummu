@@ -169,6 +169,9 @@ pub const SPEED_BUDGET: f64 = 0.03;
 #[must_use]
 pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
     let rows = logits_kl_rows(cand, base, vocab);
+    if rows.iter().any(|k| !k.is_finite()) {
+        return (f64::INFINITY, 0.0);
+    }
     let n = rows.len().max(1) as f64;
     let mean = rows.iter().sum::<f64>() / n;
     let var = rows.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
@@ -185,7 +188,13 @@ fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
     };
     (0..n)
         .map(|i| {
-            let (la, lb) = (log_softmax(&cand[i * vocab..(i + 1) * vocab]), log_softmax(&base[i * vocab..(i + 1) * vocab]));
+            let (a, b) = (&cand[i * vocab..(i + 1) * vocab], &base[i * vocab..(i + 1) * vocab]);
+            // Broken output, not zero divergence: every NaN comparison below
+            // is false, and `max(0.0)` drops a NaN sum.
+            if a.iter().any(|v| !v.is_finite()) && b.iter().all(|v| v.is_finite()) {
+                return f64::INFINITY;
+            }
+            let (la, lb) = (log_softmax(a), log_softmax(b));
             lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0)
         })
         .collect()
@@ -1883,6 +1892,16 @@ mod knob_tests {
         // Inside the 3% budget.
         assert!(worse.acceptable(&base));
         assert_eq!(base.distance(&base), 0.0);
+    }
+
+    /// Non-finite logits are the worst output, never a zero-KL match.
+    #[test]
+    fn non_finite_logits_are_not_acceptable() {
+        let out = |rows: Vec<f32>| Output::Logits { rows, vocab: 2 };
+        let base = out(vec![0.0, 1.0, 1.0, 0.0]);
+        assert!(!out(vec![f32::NAN; 4]).acceptable(&base));
+        assert!(!out(vec![0.0, 1.0, f32::INFINITY, 0.0]).acceptable(&base));
+        assert!(base.acceptable(&base));
     }
 
     #[test]
