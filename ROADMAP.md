@@ -1326,7 +1326,7 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       restores one-shot) — exact by the same cached-decode ≡ full-forward invariant every cache
       already passes, GDN state and conv window included. `computed_reserve_bytes` prices the
       activation peak at the chunk, not the context, so the reserve frees two-to-three more GPU
-      layers at ctx 4096 (`mummu_schedule::prefill::best_chunk` solves the general trade; its 27B
+      layers at ctx 4096 (the 27B
       case: peak 816→272 MiB for +6.5% prefill time). Cost: each non-final chunk computes one
       throwaway lm_head projection — a skip-head forward flag is the follow-up.
       *(2026-08-28) **CORRECTION: the "conv window included" claim was wrong.** Both causal-conv
@@ -1502,12 +1502,14 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       **threads: +0.71 ms from 4→16** (4 th 26.3 GB/s, 8 th ~30, 16 th 37.4) — and the deployed
       launcher pins `RAYON 8`, a ~20% bandwidth tax at these kernel speeds. The old "8-vs-16 is a
       null" verdict was measured through the pre-VNNI path (60.75 vs 60.98 s end-to-end); at
-      roofline speeds the width matters again. Next: lift the launcher's pin (or hand it to
-      `governor::ThreadTuner`), then re-run `MUMMU_INSITU_REPORT=1` under real serve — with
+      roofline speeds the width matters again. Next: lift the launcher's pin (auto races thread counts), then re-run `MUMMU_INSITU_REPORT=1` under real serve — with
       priority, contention and width ruled out or fixed, the remaining suspects for live 5.2 ms
       vs quiet 1.4-1.6 are wgpu-interleave effects the contender thread does not model.
 - [ ] **The scheduling/allocation library grew five planned-but-unwired solvers; wiring is
-      measurement-gated.** *(2026-08-28, the planning half of the specs — every solver is
+      measurement-gated.** *(2026-12-21: the user chose to use (2) `choices` in the one expert
+      placement, with `prefill`'s memory formula moved into it, and to delete `governor`,
+      `placement` and `prefill`, so (1) and (5) below are gone; auto measures thread counts and
+      chunk sizes instead. The code is in git history.)* *(2026-08-28, the planning half of the specs — every solver is
       brute-force- or KKT-pinned, dependency-free, and waiting on serve numbers, not on code.)*
       (1) `mummu-schedule::governor` (P1.5): proportionally-fair waterfilling
       (`x_j = B·√W_j/Σ√W_k`, the KKT optimum), the online shadow-price dual, least-squares

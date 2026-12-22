@@ -350,8 +350,7 @@ pub fn best_allowed(logits: &[f32], allowed: impl Fn(u32) -> bool) -> Option<u32
 /// The default 1024 keeps the peak `SwiGLU` activation
 /// (`3 · chunk · intermediate · 4 B`) near 200 MiB on the 27B — the number
 /// the accelerator reserve in mummu-serve is derived from, so the two must
-/// move together. `mummu_schedule::prefill::best_chunk` solves for the
-/// optimum from measured constants; this is its memory-feasible default.
+/// move together (`mummu_schedule::choices::MemModel` is the formula).
 ///
 /// A server may narrow it for one request ([`set_prefill_chunk_override`]):
 /// a long prompt's attention scores grow with `chunk · context`, so a
