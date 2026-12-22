@@ -850,15 +850,14 @@ impl LmSample {
 /// (the arm itself is still raced per shape bucket where it runs).
 const PREFILL_AFFECTED: usize = 1024;
 
-/// [`AutoModel`] for a causal LM whose only tunables are knobs (closures
-/// over the model's shared pools): what qwen35 and qwen4exp hand to
-/// [`tune_knobs`].
-pub struct LmKnobs<'a, M: crate::models::CausalLm> {
-    pub model: &'a M,
-    pub id: String,
-    pub sample: LmSample,
-    pub device: burn::tensor::Device,
-    pub knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+/// [`AutoModel`] for a graph-run language model, whose only tunables are
+/// knobs. Private: [`tune_graph`] is the one way to tune a language model.
+struct LmKnobs<'a, M: crate::models::CausalLm> {
+    model: &'a M,
+    id: String,
+    sample: LmSample,
+    device: burn::tensor::Device,
+    knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
 }
 
 impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
@@ -925,24 +924,6 @@ pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(us
     )
 }
 
-/// Tune a model's shared expert pool: every knob [`pool_knobs`] offers for
-/// it, judged by the standard text judge on the model's own sample (the
-/// one call every causal LM with a pool makes).
-///
-/// # Errors
-/// The sample fails.
-pub fn tune_ffn_router<M: crate::models::CausalLm>(
-    model: &M,
-    pool: Arc<crate::nn::ExpertPool>,
-    id: String,
-    prompt: Vec<u32>,
-    device: &burn::tensor::Device,
-) -> Result<Vec<usize>, String> {
-    let knobs = pool_knobs(&pool, None, device, &id);
-    let mut m = LmKnobs { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-    tune_knobs(&mut m)
-}
-
 /// The setting auto chose (and cached on this machine) for knob `knob` of
 /// the weights tuned under `id` (`None`: not tuned here yet).
 #[must_use]
@@ -995,6 +976,68 @@ pub fn tune_graph(
         crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
     }
     Ok(picks)
+}
+
+/// [`tune_graph`] for a model about to serve, without holding up its first
+/// load for a full tune. Weights this machine has tuned: the cached choices
+/// are applied to `graph` (a knob the cache lacks, because this graph offers
+/// one the tuned copy did not, is raced on `graph` itself). Untuned weights:
+/// `queue` puts the full tune in the background ([`crate::init`]) unless one
+/// is already pending, and `graph` serves exact settings until the next load;
+/// only the captured-step race (seconds, accelerators only) runs now.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_served(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+    queue: impl FnOnce(),
+) -> Result<(), String> {
+    if knobs_cached(&format!("graph-{id}")) {
+        return tune_graph(graph, id, prompt, device).map(|_| ());
+    }
+    if !background_pending(id) {
+        queue();
+    }
+    if !crate::backend::is_flex(device) {
+        crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
+    }
+    Ok(())
+}
+
+/// The settings [`tune_graph`] leaves on a graph, to carry over to one
+/// rebuilt from the same model (e.g. after its layers moved device).
+pub(crate) struct GraphTune {
+    static_on: Arc<std::sync::atomic::AtomicBool>,
+    pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    host: Arc<crate::flex::switches::Profile>,
+    ffn: Option<(f32, usize)>,
+}
+
+impl GraphTune {
+    pub(crate) fn of(g: &crate::onboard::Graph) -> Self {
+        Self {
+            static_on: Arc::clone(&g.static_on),
+            pool: Arc::clone(&g.pool),
+            prefill_pool: Arc::clone(&g.prefill_pool),
+            host: Arc::clone(&g.host),
+            ffn: crate::onboard::moe::pool(g).map(|p| (p.keep_fraction(), p.probe_stride())),
+        }
+    }
+
+    pub(crate) fn apply(self, g: &mut crate::onboard::Graph) {
+        g.static_on = self.static_on;
+        g.pool = self.pool;
+        g.prefill_pool = self.prefill_pool;
+        g.host = self.host;
+        if let (Some((keep, stride)), Some(p)) = (self.ffn, crate::onboard::moe::pool(g)) {
+            p.set_keep_fraction(keep);
+            p.set_probe_stride(stride);
+        }
+    }
 }
 
 /// The graph's host pools: the fastest of pinned pools over the fastest
@@ -1200,29 +1243,28 @@ fn tune_graph_knobs(
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
             .chain(crate::flex::switches::host_knobs(&host, device, has_gdn))
     };
-    if let Some((pool, k)) = routed {
-        let gid = format!("graph-{id}");
-        let knobs = precision().chain(pooled_moe_knobs(&pool, k, device, &gid)).collect();
-        let id = gid;
-        let mut m = LmKnobs { model: &*graph, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-        return tune_knobs(&mut m);
-    }
-    let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
-    if pool.num_layers() > 0 && (0..pool.num_layers()).all(|l| pool.has_whole(l)) {
-        crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
-    }
-    let Some(pool) = crate::onboard::moe::pool(graph) else {
-        let knobs: Vec<_> = precision().collect();
-        if knobs.is_empty() {
-            return Ok(Vec::new());
+    // Routed experts with their top-k, else the converted dense FFNs (clustered
+    // first, so a keep-fraction has units to drop), else no pool at all.
+    let pool = match routed {
+        Some((pool, k)) => Some((pool, Some(k))),
+        None => {
+            if crate::onboard::moe::pool(graph).is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.has_whole(l))) {
+                crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
+            }
+            crate::onboard::moe::pool(graph).map(|p| (p, None))
         }
-        let mut m = LmKnobs { model: &*graph, id: format!("graph-{id}"), sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-        return tune_knobs(&mut m);
     };
-    let gid = format!("graph-{id}");
-    let knobs = precision().chain(pool_knobs(&pool, None, device, &gid)).collect();
-    let mut m = LmKnobs { model: &*graph, id: gid, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-    tune_knobs(&mut m)
+    let mut knobs: Vec<_> = precision().collect();
+    if let Some((pool, top_k)) = &pool {
+        knobs.extend(pool_knobs(pool, *top_k, device, &float_group));
+    }
+    tune_knobs(&mut LmKnobs {
+        model: &*graph,
+        id: float_group,
+        sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
+        device: device.clone(),
+        knobs,
+    })
 }
 
 /// Router-lookahead prefetch over `pool` (lossless; on only when faster):
@@ -1284,12 +1326,24 @@ pub fn placement_knob_on(
     tiers: Vec<(burn::tensor::Device, u64)>,
     id: String,
 ) -> (Knob, Arc<dyn Fn(usize)>) {
+    // A pool loaded with a placement of its own (tiers reloaded from a pack)
+    // keeps it at setting 0: that is what the fast tier has to beat.
+    let loaded = std::sync::Mutex::new(None);
     (
         Knob { name: "hot-placement".into(), settings: tiers.len() + 1, raced_inside: false },
         Arc::new(move |s| {
+            let mut loaded = loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(p) = pool.take_loaded_placement() {
+                *loaded = Some(p);
+            }
             pool.detach_placement();
             pool.set_cold_pool(None);
-            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else { return };
+            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else {
+                if let Some(p) = loaded.take() {
+                    pool.attach_placement(p);
+                }
+                return;
+            };
             // Seed the hotness from what ran so far (merged into what is
             // persisted), so the first plan already reflects the traffic.
             let _ = hotness_for(&pool, &id);
@@ -1425,17 +1479,6 @@ pub fn joint_pool_knobs(
             (k, set)
         })
         .collect()
-}
-
-/// [`pool_knobs`] for a pooled routed `MoE` of top-k `k`.
-#[must_use]
-pub fn pooled_moe_knobs(
-    pool: &Arc<crate::nn::ExpertPool>,
-    k: usize,
-    device: &burn::tensor::Device,
-    id: &str,
-) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    pool_knobs(pool, Some(k), device, id)
 }
 
 /// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.

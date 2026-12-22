@@ -548,6 +548,8 @@ pub fn resident_dirs() -> Vec<std::path::PathBuf> {
     SLOT.loaded_key().into_iter().collect()
 }
 
+/// Load the model and leave its graph tuned: the one exit every served
+/// architecture goes through ([`tune_loaded`]).
 fn load_any(
     spec: &ModelSpec,
     models_root: &Path,
@@ -562,32 +564,12 @@ fn load_any(
     // harness's, and it never sets this. `MUMMU_HEAD_BOUND=0` vetoes.
     mummu::flex::head::set_enabled(true);
     let dir = spec.dir(models_root);
-    match &spec.format {
+    let (mut lm, tokenizer, weights) = match &spec.format {
         WeightFormat::Safetensors => {
             let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("tokenizer.json: {e}"))?;
-            let lm = match spec.architecture {
-                Architecture::Qwen2 => {
-                    AnyLm::Qwen2(qwen2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Lfm2 => {
-                    AnyLm::Lfm2(lfm2::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Olmoe => {
-                    AnyLm::Olmoe(olmoe::load_from_dir(&dir, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
-                    return Err(not_chat_servable(spec));
-                }
-                Architecture::Qwen35 => {
-                    return Err("qwen35 loads from GGUF only (no safetensors import yet)".into());
-                }
-            };
-            crate::dispatch::tune_static(&lm, &tokenizer, &dir.join("config.json"), device);
-            Ok((lm, tokenizer))
+            let weights = first_safetensors(&dir)?;
+            (load_safetensors(spec, &dir, device)?, tokenizer, weights)
         }
         WeightFormat::Gguf { file } => {
             let path = dir.join(file);
@@ -604,133 +586,104 @@ fn load_any(
                 Architecture::Lfm2 => {
                     AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
                 }
-                Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, policy, backend)?,
-                Architecture::Qwen35 => {
-                    let lm = load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?;
-                    // A partitioned pack's FFN clusters run through the shared
-                    // pool: let `auto` choose the router's keep-fraction by
-                    // sample quality and measured speed (exact unless both pass).
-                    // The pool is the graph's: the remote clusters are its
-                    // rows' far tier.
-                    if let AnyLm::Qwen35(m) = &lm
-                        && m.ffn_pool.is_some()
-                        && let Some(pool) = mummu::onboard::moe::pool(m.onboarded())
-                        && pool.keep_fraction() >= 1.0
-                        && let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false)
-                        && let Err(e) = mummu::auto::tune_ffn_router(
-                            m,
-                            pool,
-                            format!("qwen35-{}", mummu::auto::file_id(&path)),
-                            enc.get_ids().to_vec(),
-                            device,
-                        )
-                    {
-                        eprintln!("[mummu-serve] FFN router auto-tune skipped: {e}");
-                    }
-                    lm
-                }
+                Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, backend)?,
+                Architecture::Qwen35 => load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?,
                 Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
                     return Err(not_chat_servable(spec));
                 }
             };
-            let mut lm = lm;
-            auto_graph(&mut lm, &path, &tokenizer, device);
-            crate::dispatch::tune_static(&lm, &tokenizer, &path, device);
-            Ok((lm, tokenizer))
+            (lm, tokenizer, path)
         }
-    }
-}
-
-/// A graph-runner LM's expert pool, tuned by `mummu::auto` like every
-/// model's: applied from the cache when this machine has tuned these
-/// weights; otherwise the tune is queued on `mummu::init`'s background
-/// thread (exact until then) and lands at the next load.
-fn auto_graph(lm: &mut AnyLm, path: &Path, tokenizer: &Tokenizer, device: &Device) {
-    let graph = match lm {
-        AnyLm::Qwen2(m) => {
-            m.onboarded();
-            m.graph.get_mut()
-        }
-        AnyLm::Qwen3(m) => {
-            m.onboarded();
-            m.graph.get_mut()
-        }
-        AnyLm::Lfm2(m) => {
-            m.onboarded();
-            m.graph.get_mut()
-        }
-        // qwen35 runs its own placed path; its onboarded graph is tuned in
-        // the background so the planner can take the per-cluster path at
-        // the next load when a keep-fraction below 1 passes the judge
-        // (`cluster_granular`).
-        AnyLm::Qwen35(_) => {
-            if !mummu::auto::knobs_cached(&format!("graph-{}", mummu::auto::file_id(path))) {
-                drop(mummu::init(None, vec![mummu::InitModel::Lm(path.to_path_buf())]));
-            }
-            return;
-        }
-        AnyLm::Olmoe(_) => return, // tuned by its own pool
     };
-    let Some(graph) = graph else { return };
-    let id = mummu::auto::file_id(path);
-    if !mummu::auto::knobs_cached(&format!("graph-{id}")) {
-        drop(mummu::init(None, vec![mummu::InitModel::Lm(path.to_path_buf())]));
-        return;
+    let prompt = tokenizer
+        .encode(mummu::auto::LM_SAMPLE_TEXT, false)
+        .map_err(|e| format!("tokenizer: {e}"))?
+        .get_ids()
+        .to_vec();
+    let id = mummu::auto::file_id(&weights);
+    let queue = || match spec.format {
+        WeightFormat::Gguf { .. } => drop(mummu::init(None, vec![mummu::InitModel::Lm(weights.clone())])),
+        // No GGUF for the library to onboard: it tunes a host copy from the
+        // same loader.
+        WeightFormat::Safetensors => {
+            let (spec, dir, id, prompt) = (spec.clone(), dir.clone(), id.clone(), prompt.clone());
+            mummu::init::tune_in_background(&id.clone(), move || {
+                let host = mummu::backend::cpu_device();
+                let mut lm = load_safetensors(&spec, &dir, &host)?;
+                mummu::auto::tune_graph(lm.graph_mut(), &id, prompt, &host).map(|_| ())
+            });
+        }
+    };
+    if let Err(e) = tune_loaded(&mut lm, &id, prompt.clone(), device, queue) {
+        eprintln!("[mummu-serve] auto-tune skipped: {e}");
     }
-    let Ok(enc) = tokenizer.encode(mummu::auto::LM_SAMPLE_TEXT, false) else { return };
-    if let Err(e) = mummu::auto::tune_graph(graph, &id, enc.get_ids().to_vec(), device) {
-        eprintln!("[mummu-serve] graph pool auto-tune skipped: {e}");
-    }
+    Ok((lm, tokenizer))
 }
 
-/// An `OLMoE` GGUF: from its pack (experts tiered across every device, or
-/// all on this backend at the planned level), else the streaming importer.
+/// The one tuner call of a served model, whatever its architecture:
+/// [`mummu::auto::tune_served`] on the graph it decodes with.
+pub(crate) fn tune_loaded(
+    lm: &mut AnyLm,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &Device,
+    queue: impl FnOnce(),
+) -> Result<(), String> {
+    mummu::auto::tune_served(lm.graph_mut(), id, prompt, device, queue)
+}
+
+/// The first weights shard of a safetensors checkpoint, whose content
+/// identifies the weights ([`mummu::auto::file_id`]).
+fn first_safetensors(dir: &Path) -> Result<std::path::PathBuf, String> {
+    std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+        .min()
+        .ok_or_else(|| format!("{} holds no .safetensors file", dir.display()))
+}
+
+fn load_safetensors(spec: &ModelSpec, dir: &Path, device: &Device) -> Result<AnyLm, String> {
+    Ok(match spec.architecture {
+        Architecture::Qwen2 => {
+            AnyLm::Qwen2(qwen2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
+        }
+        Architecture::Qwen3 => {
+            AnyLm::Qwen3(qwen3::load_from_dir(dir, device).map_err(|e| e.to_string())?)
+        }
+        Architecture::Lfm2 => {
+            AnyLm::Lfm2(lfm2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
+        }
+        Architecture::Olmoe => {
+            AnyLm::Olmoe(olmoe::load_from_dir(dir, device).map_err(|e| e.to_string())?)
+        }
+        Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
+            return Err(not_chat_servable(spec));
+        }
+        Architecture::Qwen35 => {
+            return Err("qwen35 loads from GGUF only (no safetensors import yet)".into());
+        }
+    })
+}
+
+/// An `OLMoE` GGUF, from its pack: the trunk on this backend, the experts
+/// tiered across every device present.
 fn load_olmoe_gguf(
     dir: &Path,
     path: &Path,
     spec: &ModelSpec,
     device: &Device,
-    policy: mummu::quant::QuantPolicy,
     backend: BackendChoice,
 ) -> Result<AnyLm, String> {
-    let lm = if let Some(pack_dir) = ensure_pack(dir, path, spec)? {
-        {
-            // P9 stage 3b: trunk on this backend, experts
-            // tiered across every device present.
-            clear_tiers();
-            let pool = build_tiered_experts(&pack_dir, backend)?;
-            let lm = olmoe::load_trunk_from_pack(&pack_dir, device)
-                .map_err(|e| e.to_string())?
-                .with_pool(pool);
-            // The pooled MoE's auto knobs (top-k, and for staging pools
-            // lookahead prefetch / miss split / hot placement).
-            if let Ok(tok) = mummu::tokenizer::tokenizer_from_gguf(
-                &GgufFile::open(path).map_err(|e| e.to_string())?,
-            ) && let Ok(enc) = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false)
-                && let Err(e) = lm.auto_tune(
-                    &mummu::auto::file_id(path),
-                    enc.get_ids().to_vec(),
-                    device,
-                )
-            {
-                eprintln!("[mummu-serve] olmoe auto-tune skipped: {e}");
-            }
-            AnyLm::Olmoe(lm)
-        }
-    } else if policy == mummu::quant::QuantPolicy::Off {
-        AnyLm::Olmoe(olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?)
-    } else {
-        // P9 MoE: per-expert quantized experts, routed compute.
-        AnyLm::Olmoe(
-            olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?,
-        )
-    };
-    Ok(lm)
+    let pack_dir = ensure_pack(dir, path, spec)?;
+    clear_tiers();
+    let pool = build_tiered_experts(&pack_dir, backend)?;
+    let lm = olmoe::load_trunk_from_pack(&pack_dir, device).map_err(|e| e.to_string())?;
+    Ok(AnyLm::Olmoe(lm.with_pool(pool)))
 }
 
-/// A qwen35 GGUF: from its pack — whole layers placed live, partitioned FFN
-/// clusters tiered, or one device at a per-tensor precision mix — else the
-/// streaming importer at the fit-planned policy.
+/// A qwen35 GGUF, from its pack: whole layers placed live, or partitioned
+/// FFN clusters tiered.
 fn load_qwen35_gguf(
     dir: &Path,
     path: &Path,
@@ -739,69 +692,23 @@ fn load_qwen35_gguf(
     policy: mummu::quant::QuantPolicy,
     backend: BackendChoice,
 ) -> Result<AnyLm, String> {
-    let Some(pack_dir) = ensure_pack(dir, path, spec)? else {
-        // Streaming importer with the fit-planned policy.
-        return Ok(AnyLm::Qwen35(
-            qwen35::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?,
-        ));
+    let pack_dir = ensure_pack(dir, path, spec)?;
+    let partitioned = mummu::pack::Pack::open(&pack_dir)?
+        .manifest
+        .ffn_partition
+        .is_some();
+    clear_tiers();
+    // qwen35 is DENSE: every FFN cluster runs on every token, so splitting a
+    // layer across devices buys nothing and costs a crossing. Place whole
+    // layers unless the planner says the FFN is selective
+    // (`cluster_granular`: a tuned keep-fraction). A Hadamard-folded pack is
+    // never partitioned (`ensure_partition`) and always takes whole layers.
+    let lm = if partitioned && cluster_granular(path) {
+        build_partitioned_qwen35(&pack_dir, device, backend, policy)?
+    } else {
+        build_layered_qwen35(&pack_dir, backend, policy)?
     };
-    let level = precision_for(policy);
-    let (partitioned, folded) =
-        mummu::pack::Pack::open(&pack_dir)
-            .ok()
-            .map_or((false, false), |p| {
-                (
-                    p.manifest.ffn_partition.is_some(),
-                    mummu::partition::pack_is_hadamard_folded(&p).unwrap_or(false),
-                )
-            });
-    let clustered = cluster_granular(path);
-    let lm = match () {
-        // qwen35 is DENSE: every FFN cluster runs on every
-        // token, so splitting a layer across devices buys
-        // nothing and costs a crossing. Place whole layers
-        // unless the planner says the FFN is selective
-        // (`cluster_granular`: a tuned keep-fraction). A
-        // Hadamard-folded pack is never partitioned and
-        // takes the whole-layer path unconditionally.
-        () if (partitioned && !clustered) || folded => {
-            clear_tiers();
-            AnyLm::Qwen35(build_layered_qwen35(&pack_dir, backend, policy)?)
-        }
-        () if partitioned => {
-            // P9 stage 3c: trunk + local FFN clusters here,
-            // the other clusters tiered across devices.
-            clear_tiers();
-            AnyLm::Qwen35(build_partitioned_qwen35(
-                &pack_dir, device, backend, policy,
-            )?)
-        }
-        _ => {
-            // Per-tensor precision rather than one level
-            // for the whole model — see `mixed_precision`.
-            // The fit planner's policy is the *lowest*
-            // precision that fits wholesale; the mix
-            // starts from the best a pack stores and
-            // demotes only as far as the budget forces,
-            // so spare VRAM is spent rather than left.
-            let ceiling = match policy {
-                mummu::quant::QuantPolicy::Off => mummu::quant::QuantPolicy::Off,
-                _ => mummu::quant::QuantPolicy::Q8,
-            };
-            let mix = mummu::pack::Pack::open(&pack_dir)
-                .ok()
-                .map(|p| mixed_precision(&p, backend, ceiling, &|_| true));
-            let choose = |e: &mummu::pack::TensorEntry| {
-                mix.as_ref()
-                    .and_then(|m| m.get(&e.name).copied())
-                    .unwrap_or(level)
-            };
-            AnyLm::Qwen35(
-                qwen35::load_from_pack(&pack_dir, device, &choose).map_err(|e| e.to_string())?,
-            )
-        }
-    };
-    Ok(lm)
+    Ok(AnyLm::Qwen35(lm))
 }
 
 /// Lifts every call out of a whole answer, with the prose around them.
@@ -1277,8 +1184,6 @@ static TIERS: std::sync::Mutex<Option<TierRuntime>> = std::sync::Mutex::new(None
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-static REBALANCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 fn clear_tiers() {
     *TIERS
         .lock()
@@ -1515,11 +1420,7 @@ fn load_ffn_group_on(
 /// selective FFN — since a dense one touches every cluster each token.
 fn cluster_granular(path: &Path) -> bool {
     let id = mummu::auto::file_id(path);
-    // `graph-{id}`: the background tune of the onboarded graph
-    // (`mummu::init`'s `InitModel::Lm`), the same judge as every model's.
-    let selective = [format!("qwen35-{id}"), format!("graph-qwen35-{id}"), format!("graph-{id}")]
-        .iter()
-        .any(|k| mummu::auto::cached_pick(k, "ffn-keep").is_some_and(|s| s > 0));
+    let selective = mummu::auto::cached_pick(&format!("graph-{id}"), "ffn-keep").is_some_and(|s| s > 0);
     mummu::nn::placement::cluster_tiers(selective)
 }
 
@@ -1836,7 +1737,7 @@ fn build_partitioned_qwen35(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // The keep-fraction is auto's (`tune_ffn_router`, judged like every
+    // The keep-fraction is auto's (`auto::tune_graph`, judged like every
     // lossy knob); nothing here sets it.
     // A dense model's placement is static — every cluster runs each token in
     // exact mode, so there is nothing to re-tier at runtime (the calibrated
@@ -2164,190 +2065,11 @@ fn load_expert_rows(
     Ok(slots)
 }
 
-/// After a request: one placement-controller pass over the tiered pool on a
-/// background thread (the pool swaps are atomic per expert; generation keeps
-/// running). One pass at a time; the rest of a large shift lands over the
-/// following requests.
-fn rebalance_tiers() {
-    use std::sync::atomic::Ordering;
-    if REBALANCING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        if let Err(e) = rebalance_inner() {
-            eprintln!("[mummu-serve] re-tier skipped: {e}");
-        }
-        REBALANCING.store(false, Ordering::SeqCst);
-    });
-}
-
 /// The persistence id of a pack's routing hotness.
 fn hotness_id(pack_dir: &Path) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(&pack_dir, &mut h);
     format!("pack-{:016x}", std::hash::Hasher::finish(&h))
-}
-
-/// One pass of the tiered pool's placement controller (the library's
-/// re-tier loop: smoothed hotness, re-plan, hysteresis, bounded moves).
-fn rebalance_inner() -> Result<(), String> {
-    let pool = TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map(|rt| rt.pool.clone());
-    let Some(pool) = pool else { return Ok(()) };
-    let started = Instant::now();
-    if let Some(m) = pool.placement_step()? {
-        eprintln!(
-            "[mummu-serve] re-tiered {} experts in {:.1}s ({} more pending)",
-            m.moves.len(),
-            started.elapsed().as_secs_f32(),
-            m.pending
-        );
-    }
-    Ok(())
-}
-
-/// Per-tensor precision for a pack about to be loaded onto `backend`.
-///
-/// The fit planner picks ONE precision for a whole model, which is the
-/// coarsest possible answer: at Q8 this 27B needs ~13 GiB and does not fit a
-/// 16 GiB card with activation headroom, while at Q4 it needs ~7 GiB and
-/// leaves ~6 GiB of the budget unspent. Neither is right. This spends that
-/// headroom where it buys the most accuracy — attention projections, the LM
-/// head, and the first and last layers ride at Q8 while the bulk FFN slabs
-/// sit at Q4 — so the card holds the whole model AND the tensors that need
-/// precision keep it. See [`mummu::mix`] for the ranking and its error model.
-///
-/// Returns a name -> precision map; names absent from it fall back to the
-/// planner's single policy, so a pack this cannot classify still loads.
-fn mixed_precision(
-    pack: &mummu::pack::Pack,
-    backend: BackendChoice,
-    ceiling: mummu::quant::QuantPolicy,
-    on_device: &dyn Fn(&mummu::pack::TensorEntry) -> bool,
-) -> std::collections::HashMap<String, mummu::pack::Precision> {
-    use mummu::mix::{Kind, TensorFacts};
-    use mummu::pack::Role;
-    use mummu::quant::QuantPolicy;
-
-    let layers = pack
-        .manifest
-        .tensors
-        .iter()
-        .filter_map(|t| layer_index(&t.name))
-        .max()
-        .map_or(0, |n| n + 1);
-
-    // Only tensors that will actually occupy this device may spend its
-    // budget. The embedding is the reason this matters rather than being a
-    // technicality: `token_embd.weight` is 1.27 G parameters and never
-    // quantized, so charging its 5.09 GiB of f32 against a 12 GiB card
-    // declared the model unfittable while the loader was putting it on the
-    // host all along.
-    let counted: Vec<&mummu::pack::TensorEntry> = pack
-        .manifest
-        .tensors
-        .iter()
-        .filter(|t| on_device(t))
-        .collect();
-
-    let facts: Vec<TensorFacts> = counted
-        .iter()
-        .map(|t| TensorFacts {
-            params: t.shape.iter().product(),
-            kind: match &t.role {
-                // The embedding is a gather and the vectors anchor the
-                // numerics; neither is ever quantized here.
-                Role::Embedding | Role::Vector | Role::Conv => Kind::Fixed,
-                // `output.weight` is the LM head — it writes the logits
-                // directly, so it is graded with attention rather than with
-                // the feed-forward bulk it superficially resembles.
-                Role::Linear if t.name.contains("attn") || t.name == "output.weight" => {
-                    Kind::Attention
-                }
-                Role::Linear | Role::Expert { .. } => Kind::Ffn,
-            },
-            layer: layer_index(&t.name),
-        })
-        .collect();
-
-    // Never store more precision than the SOURCE carries. `source_bytes` over
-    // the parameter count gives the checkpoint's bits/param — 4.55 for this
-    // 27B (Q4_K_S), so its f32 is an upcast of 4-bit data and f16 holds it
-    // exactly (measured 0.0000 relative error, `ladder-probe.rs`). Spending
-    // 4 B/param there would be twice the bytes for none of the information,
-    // which is also the answer to "why not f64": the ceiling is the source,
-    // and the source is nowhere near it.
-    let source_bits = source_bits_per_param(pack);
-    let source_cap = mummu::quant::QuantPolicy::ceiling_for_source(source_bits);
-    let ceiling = if ceiling.bits() > source_cap.bits() {
-        eprintln!(
-            "[mummu-serve] source is {source_bits:.2} bits/param — capping the ladder at {source_cap:?} (asked {ceiling:?})"
-        );
-        source_cap
-    } else {
-        ceiling
-    };
-
-    let budget = backend_budget(backend).saturating_sub(placement::nonweight_estimate());
-    // Floor at Q4: it is the least precise thing any pack stores, so it is as
-    // far as a *load* can go. Q2 exists below it but is reachable only by
-    // requantizing a resident tensor, which is the rebalancer's job.
-    let plan = mummu::mix::plan(&facts, layers, budget, ceiling, QuantPolicy::Q4);
-
-    let summary: Vec<String> = plan
-        .histogram()
-        .iter()
-        .map(|(p, n)| format!("{n} @ {p:?}"))
-        .collect();
-    eprintln!(
-        "[mummu-serve] precision mix on {}: {} — {:.2} GiB of {:.2} GiB budget{}",
-        label_of(backend),
-        summary.join(", "),
-        gib(plan.bytes),
-        gib(budget),
-        if plan.over_budget {
-            " (OVER — will spill)"
-        } else {
-            ""
-        },
-    );
-
-    let mut chosen: std::collections::HashMap<String, mummu::pack::Precision> = counted
-        .iter()
-        .zip(&plan.precision)
-        .map(|(t, &p)| (t.name.clone(), precision_for(p)))
-        .collect();
-    // Everything else lives on the host, where RAM is not the scarce
-    // resource: give it the ceiling rather than a pressure-driven rung.
-    for t in &pack.manifest.tensors {
-        chosen.entry(t.name.clone()).or_insert_with(|| {
-            match t.role {
-                // The embedding lands in host RAM at the backend's float
-                // dtype either way — the stored level only sets the bytes
-                // off the disk that a cold load is bound by, and f16 holds
-                // a quantization-born source's values to well under its own
-                // quant error (measured 0.0000 relative on the 4-bit-born
-                // 27B; ~2^-12 worst case for an 8-bit-born one, an order
-                // below the Q8 rung — see `precision_for`): 2.55 GiB read
-                // instead of 5.09. A float-born source (f16/bf16/f32
-                // checkpoint) keeps f32 — f16's narrower exponent could
-                // clip a bf16 outlier — and so does a pack whose
-                // `source_bytes` is 0 (unknown source, below 1 bit/param).
-                Role::Embedding
-                    if (1.0..16.0).contains(&source_bits)
-                        && t.precisions.contains_key(&mummu::pack::Precision::F16) =>
-                {
-                    mummu::pack::Precision::F16
-                }
-                Role::Embedding | Role::Vector | Role::Conv => mummu::pack::Precision::F32,
-                Role::Linear | Role::Expert { .. } => precision_for(ceiling),
-            }
-        });
-    }
-    chosen
 }
 
 /// Tell the scheduler what the trunk already costs the device that holds it.
@@ -2898,12 +2620,12 @@ const fn precision_for(policy: mummu::quant::QuantPolicy) -> mummu::pack::Precis
 /// managed models dir), importing it on first use. Mummu manages it: every
 /// level is stored (q2 only for a ternary source) so the placement planner
 /// can pick any rung, and the pack is the only expert-tiering source.
-/// Always `Some`; errors if the import fails.
+/// Errors if the import fails or the family has no pack form.
 fn ensure_pack(
     model_dir: &Path,
     gguf_path: &Path,
     spec: &ModelSpec,
-) -> Result<Option<std::path::PathBuf>, String> {
+) -> Result<std::path::PathBuf, String> {
     use mummu::pack::{Pack, Precision};
     type ActionMap = Box<dyn Fn(&mummu::gguf::GgufTensorInfo) -> Option<mummu::pack::ImportAction>>;
     let pack_dir = model_dir.join("pack");
@@ -2930,7 +2652,7 @@ fn ensure_pack(
             }
         }
         ensure_partition(&pack_dir, spec)?;
-        return Ok(Some(pack_dir));
+        return Ok(pack_dir);
     }
     eprintln!(
         "[mummu-serve] importing {} to a .mummu pack ({precisions:?}) at {} — one-time",
@@ -2946,7 +2668,7 @@ fn ensure_pack(
             Box::new(move |info| qwen35::pack_actions(info, trunk))
         }
         Architecture::Olmoe => Box::new(olmoe::pack_actions),
-        _ => return Ok(None), // other families stay on their classic paths
+        _ => return Err(format!("{} has no pack form", spec.name)),
     };
     // Bytes per tensor index, as a prefix sum, while the header is still
     // open. `import_gguf` reports (index, total, name) and the numbers it
@@ -3009,7 +2731,7 @@ fn ensure_pack(
     // begun. Uncounted `loading` (an honest sweep) beats leaving a finished
     // count standing under a label nothing is working on.
     mummu::progress::phase(mummu::progress::Phase::Loading);
-    Ok(Some(pack_dir))
+    Ok(pack_dir)
 }
 
 /// P9 stage 3(c): a dense qwen35 pack gets its FFNs partitioned into neuron
@@ -4238,8 +3960,6 @@ async fn generate_batched(
     let text = decode_answer(&info.tokenizer, &ids, keep).map_err(|e| format!("decode: {e}"))?;
     let text = conclude(thinking, text, req.max_tokens, finish, on_delta)?;
     let elapsed_ms = crate::millis(started.elapsed());
-    let _ = elapsed_ms;
-    rebalance_tiers();
     let generation_done = Instant::now();
     let first = first_token_at.unwrap_or(generation_done);
     let timings = crate::trace::Timings {
@@ -4482,7 +4202,7 @@ async fn generate_on(
     // Not a sample of anything, nor a re-tier, on a model a device failed
     // under: `serve_held` evicts it.
     if !m.condemned() {
-        after_generation(m, out.len(), elapsed_ms);
+        after_generation(m);
     }
     let generation_done = Instant::now();
     let first = first_token_at.unwrap_or(generation_done);
@@ -4572,8 +4292,7 @@ fn encode_images(
 
 /// What every completed generation owes: the in-situ bandwidth ledger, and
 /// one pass of every expert pool's placement controller.
-fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
-    let _ = (tokens, elapsed_ms);
+fn after_generation(m: &Loaded) {
     // The in-situ bandwidth ledger (SPEC P1.1): per-shape
     // beta_hat = bytes/dt on the production GEMV/GEMM path — the
     // instrument for the live ~2-3x inflation over the quiet
@@ -4595,18 +4314,12 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
 /// The expert pools `lm` runs on: its routed pool and the graph's FFN
 /// pool (a qwen35 pack's remote clusters are that pool's far tier).
 fn pools_of(lm: &AnyLm) -> Vec<std::sync::Arc<mummu::nn::ExpertPool>> {
-    let graph = match lm {
-        AnyLm::Qwen2(m) => m.graph.get(),
-        AnyLm::Qwen3(m) => m.graph.get(),
-        AnyLm::Lfm2(m) => m.graph.get(),
-        AnyLm::Olmoe(m) => m.graph.get(),
-        AnyLm::Qwen35(m) => m.graph.get(),
-    };
+    let graph = lm.graph();
     let own = match lm {
         AnyLm::Olmoe(m) => m.pool.clone(),
         _ => None,
     };
-    let mut out: Vec<_> = own.into_iter().chain(graph.and_then(mummu::onboard::moe::pool)).collect();
+    let mut out: Vec<_> = own.into_iter().chain(mummu::onboard::moe::pool(graph)).collect();
     out.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
     out
 }

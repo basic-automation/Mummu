@@ -281,6 +281,13 @@ impl ExpertPool {
         }
     }
 
+    /// Take off the placement this pool was loaded with (its moves reload
+    /// units); `None`, and nothing changed, for a staged one or none.
+    pub fn take_loaded_placement(&self) -> Option<Placement> {
+        let mut g = self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.as_ref().is_some_and(|p| p.loader.is_some()) { g.take() } else { None }
+    }
+
     /// Is a placement attached?
     #[must_use]
     pub fn placed(&self) -> bool {

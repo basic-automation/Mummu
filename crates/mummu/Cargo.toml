@@ -50,9 +50,8 @@ jinja-template = ["dep:hf-chat-template"]
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
 flamegraph = ["dep:inferno"]
-# burn autodiff for the offline vocoder pruning / distillation tool
-# (`examples/vocoder-distill.rs`). Off by default: inference never needs it.
-distill = ["burn/autodiff"]
+# Random-weight toy models of every family, for other crates' tests.
+toy-models = []
 
 [dependencies]
 # f32 micro-GEMM over dequantized k-quant tiles (nn/kquant.rs prefill route);
@@ -129,7 +128,3 @@ libc = { workspace = true }
 # VRAM walk binds its own frozen COM ABI in backend.rs — windows-sys 0.60+
 # dropped COM interface bindings entirely.)
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
-
-[[example]]
-name = "vocoder-distill"
-required-features = ["distill"]

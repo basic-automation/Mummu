@@ -10,7 +10,6 @@
 
 use mummu::hub;
 use mummu::models::minilm;
-use mummu_num::f32_from_u32;
 use tokenizers::Tokenizer;
 
 /// Small enough to download in seconds, real enough to prove the pipeline.
@@ -56,14 +55,11 @@ fn hub_download_then_load_then_embed() {
     let enc = tok
         .encode("Downloads that verify themselves.", true)
         .expect("encodes");
-    let mask: Vec<f32> = enc
-        .get_attention_mask()
-        .iter()
-        .map(|&m| f32_from_u32(m))
-        .collect();
-    let embedding = loaded
-        .embed_ids(enc.get_ids(), &mask, &device)
-        .expect("embeds");
+    let embedding = mummu::onboard::pool::embed(&mummu::onboard::ingest::minilm(&loaded), enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .expect("embeds");
     let norm: f32 = embedding.iter().map(|v| v * v).sum::<f32>().sqrt();
     eprintln!(
         "[real_hub] embedding dims {}, norm {norm:.6}",
