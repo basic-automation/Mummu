@@ -33,7 +33,7 @@ pub fn gpu_device() -> burn::tensor::Device {
 
 /// Settle `CubeCL`'s runtime configuration before any GPU client reads it:
 /// the one discovered from `cubecl.toml` / `burn.toml` and the environment,
-/// with the compiled-kernel cache on. Without it every process recompiles
+/// with the compiled-kernel cache on and unbounded kernel tuning. Without the cache every process recompiles
 /// each kernel it meets (NVRTC / shader compile), and a prompt length whose
 /// fused kernels this process has not built yet pays that at its first
 /// request: measured 1.5-3 s of time to first token on CUDA for a new
@@ -47,6 +47,13 @@ pub fn configure_runtime() {
             use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
             let mut c = CubeClRuntimeConfig::from_current_dir().override_from_env();
             c.compilation.cache = true;
+            // Every candidate kernel is timed, none cut short by a bound on
+            // the device's peak rate: computing that bound allocates two
+            // 512 MiB buffers at EVERY tune, its cached value notwithstanding
+            // (cubecl-std `MemoryProbe`). A model that fills the card has no
+            // such room, and the failed allocation is an error on the device
+            // thread (Qwen4-35B-A3B on 16 GB: 20 of them in one short run).
+            c.autotune.level = cubecl_runtime::config::autotune::AutotuneLevel::Full;
             let _ = CubeClRuntimeConfig::try_set(c);
         });
     }

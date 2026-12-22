@@ -956,7 +956,7 @@ impl Graph {
     /// weight `[hidden, n]` (Q4 on the host, like [`Self::draft_head`]).
     /// Never blocks: the first call starts every size of
     /// [`crate::spec::TRIM_SIZES`] building on a background thread (the
-    /// full head is read once for all of them) and returns `None` until
+    /// head is read once per size) and returns `None` until
     /// that size is ready. `None` for a tied head.
     pub fn trim_head(&self, n: usize, tag: &str) -> Option<(Arc<Vec<u32>>, Tensor<2>)> {
         let mut map = self.trim_heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -967,15 +967,30 @@ impl Graph {
         if !sizes.contains(&n) {
             return None;
         }
-        // The head as `[hidden, vocab]` floats, read on the builder thread.
-        let src: Box<dyn FnOnce() -> Tensor<2> + Send> = match self.head()? {
-            Head::Linear(l) => match crate::nn::kquant::site(&l.weight.id) {
-                Some(site) => Box::new(move || site.float()),
-                None => {
-                    let w = l.weight.val();
-                    Box::new(move || if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w })
+        // The chosen columns of the head as `[hidden, n]` floats, read on the
+        // builder thread. A native head's come row by row from its blocks:
+        // no f32 copy of the vocabulary, on the host or the accelerator.
+        type Pick = Box<dyn Fn(&[u32]) -> Tensor<2> + Send>;
+        let pick: Pick = match self.head()? {
+            Head::Linear(l) => {
+                let device = l.weight.val().device();
+                match crate::nn::kquant::site(&l.weight.id) {
+                    Some(site) => Box::new(move |ids| {
+                        let v = site.rows(ids);
+                        let hidden = v.len() / ids.len().max(1);
+                        Tensor::<2>::from_data(TensorData::new(v, [ids.len(), hidden]), (&device, crate::backend::float_dtype(&device))).swap_dims(0, 1)
+                    }),
+                    None => {
+                        let w = l.weight.val();
+                        Box::new(move |ids| {
+                            let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
+                            let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [ids.len()]), (&device, crate::backend::int_dtype(&device)));
+                            let w = w.clone();
+                            if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w }.select(1, idx)
+                        })
+                    }
                 }
-            },
+            }
             Head::Tied => return None,
         };
         for &s in &sizes {
@@ -984,14 +999,10 @@ impl Graph {
         drop(map);
         let (vocab, tag, slots) = (self.vocab, tag.to_string(), Arc::clone(&self.trim_heads));
         let spawned = std::thread::Builder::new().name("mummu-trim-head".into()).spawn(move || {
-            let full = src();
-            let device = full.device();
             for s in sizes {
                 let ids = crate::spec::vocab_rank(&tag, vocab, s);
-                let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
-                let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [s]), (&device, crate::backend::int_dtype(&device)));
-                let w = full.clone().select(1, idx);
-                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&device) && crate::nn::packed_gemv_enabled() {
+                let w = pick(&ids);
+                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled() {
                     crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w)
                 } else {
                     w
