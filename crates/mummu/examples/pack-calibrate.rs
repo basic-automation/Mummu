@@ -109,6 +109,7 @@ fn measurement_pool(pack: &Pack, layers: usize, epl: usize, device: &Device) -> 
                         },
                         bytes: 0,
                         native_ok: std::sync::atomic::AtomicBool::new(true),
+                        sites: mummu::nn::kquant::SiteGuard::default(),
                     }) as Arc<dyn ExpertExec>
                 })
                 .collect()

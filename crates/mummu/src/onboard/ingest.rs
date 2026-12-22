@@ -396,7 +396,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
         hidden: c.hidden_size,
         vocab: c.vocab_size,
         eos: c.eos_token_id.to_vec(),
-        max_positions: None,
+        max_positions: c.context_length,
         embed_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.embed_inverse)),
         head_rot: rot.clone().filter(|_| c.hadamard.as_ref().is_some_and(|h| h.head)),
         head_device: Some(m.model.norm.gamma.val().device()),
@@ -415,7 +415,7 @@ fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwe
         router: l.router.clone().expect("a routed layer has a router"),
         n_experts: x.n_experts,
         top_k: x.top_k,
-        route: super::ir::Gate::Host(crate::nn::routing::route_members),
+        route: super::ir::Gate::Softmax { norm_topk_prob: true },
         pool: Arc::clone(&x.pool),
         layer: li,
         shared_gate: l.shared_gate.clone(),
@@ -624,7 +624,7 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
                 router: l.router.clone(),
                 n_experts: c.expert_count,
                 top_k: c.expert_used_count,
-                route: super::ir::Gate::Host(crate::nn::routing::route_members),
+                route: super::ir::Gate::Softmax { norm_topk_prob: true },
                 pool: Arc::clone(&m.pool),
                 layer: li,
                 shared_gate: Some(l.shared_expert_gate.clone()),
@@ -648,7 +648,9 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
     let n = g.push(Block::HcMix(m.model.output_hc.clone()), &[res], inp, Origin::Exact);
     g.tag(n, Tag::new("result_norm"));
     g.push(Block::Head(Head::Linear(m.model.lm_head.clone())), &[inp], inp, Origin::Exact);
+    g.max_positions = c.context_length;
     g.finalize().expect("the qwen4exp graph is well-formed");
+    g.mtp = qwen4exp_mtp(m).map(Arc::new);
     g
 }
 
@@ -712,7 +714,7 @@ pub fn qwen4exp_mtp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Option<Graph
             router: l.router.clone(),
             n_experts: c.expert_count,
             top_k: c.expert_used_count,
-            route: super::ir::Gate::Host(crate::nn::routing::route_members),
+            route: super::ir::Gate::Softmax { norm_topk_prob: true },
             pool: Arc::clone(&m.pool),
             layer: li,
             shared_gate: Some(l.shared_expert_gate.clone()),

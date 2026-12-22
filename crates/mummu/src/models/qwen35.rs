@@ -73,6 +73,8 @@ use crate::nn::{causal_mask, layer_trace, rope_tables, trace_tensor};
 #[derive(Debug, Clone)]
 pub struct Qwen35Config {
     pub vocab_size: usize,
+    /// Trained context (`context_length`; `None`: the source does not say).
+    pub context_length: Option<usize>,
     pub hidden_size: usize,
     /// Trunk layers only — `block_count - nextn_predict_layers`.
     pub num_layers: usize,
@@ -248,6 +250,7 @@ impl Qwen35Config {
 
         let mut cfg = Self {
             vocab_size,
+            context_length: meta_usize("qwen35.context_length").ok(),
             hidden_size: meta_usize("qwen35.embedding_length")?,
             num_layers: block_count - nextn,
             num_attention_heads: meta_usize("qwen35.attention.head_count")?,
@@ -555,7 +558,7 @@ fn build_routed(cfg: &Qwen35Config, device: &Device, untied_head: bool, routed: 
 /// parameter paths. Blocks from `trunk_layers` on are the `NextN`/MTP
 /// blocks, mapped to `model.mtp.{i}.*` (dense or routed); a routed file
 /// (`routed`) leaves its expert banks to the pool
-/// ([`routed_experts`]).
+/// ([`crate::onboard::bank`]).
 fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bool) -> Option<GgufMap> {
     match info.name.as_str() {
         "token_embd.weight" => {
@@ -681,7 +684,7 @@ pub fn load_from_gguf_quantized(
     // read as f32 below.
     let (mut model, native) = if policy == QuantPolicy::Off {
         let routed_map = routed.is_some();
-        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)
+        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device, routed.is_some())
     } else {
         (model, std::collections::HashMap::new())
     };
@@ -744,7 +747,7 @@ pub fn load_from_gguf_quantized(
         None => None,
         Some((n_experts, top_k)) => {
             let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
-            let rows = routed_experts(&f, trunk + mtp, n_experts, device).map_err(parse)?;
+            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, device).map_err(parse)?;
             let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
             Some(Qwen35Experts { n_experts, top_k, pool })
         }
@@ -779,73 +782,6 @@ fn mtp_layers(f: &GgufFile) -> usize {
         .and_then(GgufValue::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0)
-}
-
-/// Every routed expert of blocks `0..layers` as pool units
-/// (`[layer][expert]`), each projection the file's own blocks: a native
-/// k-quant site ([`crate::nn::kquant`], tuned under the file's weights id
-/// by the `weights-precision` knob) where the host runs them, else
-/// dequantized f32 ([`crate::import::with_float_load`], other devices).
-fn routed_experts(
-    f: &GgufFile,
-    layers: usize,
-    n_experts: usize,
-    device: &Device,
-) -> Result<Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>>, String> {
-    use crate::nn::kquant::{self, KQuantWeight, Kind};
-    use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
-    let group = crate::auto::file_id(&f.path);
-    let native = kquant::supported(device) && !crate::import::float_load();
-    let mut rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = Vec::with_capacity(layers);
-    for layer in 0..layers {
-        // Per projection: one param per expert.
-        let mut banks: Vec<Vec<(Param<Tensor<2>>, u64)>> = Vec::with_capacity(3);
-        for part in ["gate", "up", "down"] {
-            let name = format!("blk.{layer}.ffn_{part}_exps.weight");
-            let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
-            let &[inp, out, e] = info.dims.as_slice() else {
-                return Err(format!("{name}: dims {:?}, want 3", info.dims));
-            };
-            let (inp, out, e) = (usize::try_from(inp).map_err(|e| e.to_string())?, usize::try_from(out).map_err(|e| e.to_string())?, usize::try_from(e).map_err(|e| e.to_string())?);
-            if e != n_experts {
-                return Err(format!("{name}: {e} experts, the header says {n_experts}"));
-            }
-            let kind = Kind::of(info.dtype).filter(|_| native);
-            let mut ws = Vec::with_capacity(e);
-            if let Some(kind) = kind {
-                let raw = f.read_tensor_raw(&name).map_err(|e| e.to_string())?;
-                let per = raw.len() / e;
-                for x in 0..e {
-                    let w = KQuantWeight::new(kind, out, inp, raw[x * per..(x + 1) * per].to_vec())
-                        .ok_or_else(|| format!("{name}: expert {x} is not whole {kind:?} blocks"))?;
-                    ws.push((kquant::param(w, device, &group), per as u64));
-                }
-            } else {
-                let values = f.read_tensor_f32(&name).map_err(|e| e.to_string())?;
-                let per = out * inp;
-                for x in 0..e {
-                    let w = device_tensor::<2>(values[x * per..(x + 1) * per].to_vec(), [out, inp], device).transpose();
-                    ws.push((Param::from_tensor(w), (per * 4) as u64));
-                }
-            }
-            banks.push(ws);
-        }
-        let mut down = banks.pop().expect("down").into_iter();
-        let mut up = banks.pop().expect("up").into_iter();
-        let gate = banks.pop().expect("gate");
-        let row = gate
-            .into_iter()
-            .map(|(g, gb)| {
-                let (u, ub) = up.next().expect("one up per expert");
-                let (d, db) = down.next().expect("one down per expert");
-                let precision = kquant::precision_of(&g);
-                let tier = crate::tier::Tier { device: 0, precision };
-                std::sync::Arc::new(DeviceExpert::new(ExpertWeights { gate: g, up: u, down: d }, device.clone(), tier, gb + ub + db)) as std::sync::Arc<dyn ExpertExec>
-            })
-            .collect();
-        rows.push(row);
-    }
-    Ok(rows)
 }
 
 /// How many trunk tensors a checkpoint must supply (the completeness gate's
@@ -2305,7 +2241,7 @@ impl crate::capture::StaticDecode for LoadedQwen35 {
     }
 
     fn trained_context(&self) -> Option<usize> {
-        None
+        self.config.context_length
     }
 
     fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, state: &mut Self::State, len: usize) -> Tensor<2> {
@@ -2531,6 +2467,7 @@ mod tests {
     fn toy_config() -> Qwen35Config {
         Qwen35Config {
             vocab_size: 64,
+            context_length: None,
             hidden_size: 16,
             num_layers: 3,
             num_attention_heads: 2,

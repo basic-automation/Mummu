@@ -216,9 +216,23 @@ pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: 
     (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
 }
 
-/// The pool of `g`'s FFNs (all FFN nodes share one).
+/// The pool `g` runs its experts on: its routed mixtures' (one row per
+/// layer, routed and shared experts alike) when it has them, else its
+/// converted dense FFNs' ([`ffn_pool`]).
 #[must_use]
 pub fn pool(g: &Graph) -> Option<Arc<ExpertPool>> {
+    g.nodes
+        .iter()
+        .find_map(|n| match &n.block {
+            Block::Routed(r) => Some(Arc::clone(&r.pool)),
+            _ => None,
+        })
+        .or_else(|| ffn_pool(g))
+}
+
+/// The pool of `g`'s converted dense FFNs (all FFN nodes share one).
+#[must_use]
+pub fn ffn_pool(g: &Graph) -> Option<Arc<ExpertPool>> {
     g.nodes.iter().find_map(|n| match &n.block {
         Block::Ffn(p) => Some(Arc::clone(&p.pool)),
         _ => None,
@@ -282,7 +296,7 @@ fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<u
 /// Keep-all is unchanged (the whole layer, fused). `id` keys the cache.
 pub fn partition(g: &mut Graph, id: &str, want: usize) {
     let ffns = g.ffn_nodes();
-    let Some(old) = pool(g) else { return };
+    let Some(old) = ffn_pool(g) else { return };
     let layers: Vec<ExpertWeights> = (0..old.num_layers())
         .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
         .collect();

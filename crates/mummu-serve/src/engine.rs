@@ -1502,6 +1502,7 @@ fn load_ffn_group_on(
     let weights = qwen35::load_ffn_clusters(pack, layer, clusters, tier.precision, &device)?;
     Ok(std::sync::Arc::new(mummu::nn::DeviceExpert {
         native_ok: std::sync::atomic::AtomicBool::new(true),
+        sites: mummu::nn::kquant::SiteGuard::default(),
         weights,
         device,
         tier,
@@ -4928,6 +4929,7 @@ mod plan_fit_tests {
 const fn cfg_27b_for_tests() -> qwen35::Qwen35Config {
     qwen35::Qwen35Config {
         vocab_size: 248_320,
+        context_length: None,
         hidden_size: 5120,
         num_layers: 64,
         num_attention_heads: 24,

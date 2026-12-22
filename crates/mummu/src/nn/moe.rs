@@ -824,27 +824,45 @@ pub struct DeviceExpert {
     /// (the width-dependent cubecl kernel gap); afterwards every multiply
     /// dequantizes first. Per GROUP, because the gap is per shape.
     pub native_ok: std::sync::atomic::AtomicBool,
+    /// Native sites this expert alone holds (a staged copy's blocks), freed
+    /// with it.
+    pub sites: super::kquant::SiteGuard,
 }
 
 impl DeviceExpert {
     /// `weights` resident on `device` at `tier`, holding `bytes`.
     #[must_use]
-    pub const fn new(weights: ExpertWeights, device: Device, tier: crate::tier::Tier, bytes: u64) -> Self {
-        Self { weights, device, tier, bytes, native_ok: std::sync::atomic::AtomicBool::new(true) }
+    pub fn new(weights: ExpertWeights, device: Device, tier: crate::tier::Tier, bytes: u64) -> Self {
+        Self { weights, device, tier, bytes, native_ok: std::sync::atomic::AtomicBool::new(true), sites: super::kquant::SiteGuard::default() }
     }
 }
 
 impl ExpertWeights {
-    /// Bytes a staged copy holds when any weight is held natively (a
-    /// k-quant site or a burn-quantized tensor, both dequantized to f32 by
-    /// [`Self::copied_to`]); `None`:
-    /// the copy keeps the tensors' own storage.
+    /// Bytes a staged copy holds: a native k-quant site keeps its file
+    /// blocks ([`Self::copied_native`]); any other native weight (a site at
+    /// another precision, a burn-quantized tensor) is dequantized to f32 by
+    /// [`Self::copied_to`]; `None`: the copy keeps the tensors' own storage.
     #[must_use]
     pub fn staged_bytes(&self) -> Option<u64> {
         let ws = [&self.gate, &self.up, &self.down];
+        if let Some(b) = ws.iter().map(|p| super::kquant::copy_site_bytes(p)).sum::<Option<u64>>() {
+            return Some(b);
+        }
         ws.iter().any(|p| super::kquant::site(&p.id).is_some() || matches!(p.val().dtype(), DType::QFloat(_))).then(|| {
             ws.iter().map(|p| p.val().dims().iter().product::<usize>() as u64 * 4).sum()
         })
+    }
+
+    /// These weights' own k-quant blocks on `device`, when all three are
+    /// native sites it has kernels for; the copies live until the guard
+    /// drops.
+    #[must_use]
+    pub fn copied_native(&self, device: &Device) -> Option<(Self, super::kquant::SiteGuard)> {
+        let mut g = super::kquant::SiteGuard::default();
+        let gate = super::kquant::copy_site(&self.gate, device, &mut g)?;
+        let up = super::kquant::copy_site(&self.up, device, &mut g)?;
+        let down = super::kquant::copy_site(&self.down, device, &mut g)?;
+        Some((Self { gate, up, down }, g))
     }
 
     /// These weights moved onto `device` (handles, no re-rounding).
@@ -899,6 +917,11 @@ where
 
     fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
         let bytes = self.weights.staged_bytes().unwrap_or(self.bytes);
+        if let Some((w, sites)) = self.weights.copied_native(device) {
+            let mut copy = Self::new(w, device.clone(), self.tier, bytes);
+            copy.sites = sites;
+            return Some(std::sync::Arc::new(copy));
+        }
         Some(std::sync::Arc::new(Self::new(self.weights.copied_to(device), device.clone(), self.tier, bytes)))
     }
 
@@ -2180,9 +2203,15 @@ impl ExpertPool {
     fn device_banks(&self, layer: usize) -> Option<std::sync::Arc<[super::kquant_gpu::GpuBank; 3]>> {
         self.banks[layer]
             .get_or_init(|| {
-                let n = self.row_len(layer);
-                let sites: Vec<[std::sync::Arc<super::kquant::Site>; 3]> =
-                    (0..n).map(|e| self.home(layer, e).kquant_sites()).collect::<Option<_>>()?;
+                // The routed units only: a shared expert joined to the row
+                // is a view of its whole weights and never routed to.
+                let routed = (0..self.row_len(layer)).map(|e| self.home(layer, e)).take_while(|u| u.view_ranges().is_none());
+                let sites: Vec<[std::sync::Arc<super::kquant::Site>; 3]> = routed.map(|u| u.kquant_sites()).collect::<Option<_>>()?;
+                let of = |p: usize| super::kquant_gpu::GpuBank::of(&sites.iter().map(|s| s[p].gpu_native()).collect::<Option<Vec<_>>>()?);
+                // Loaded as banks already ([`super::kquant::bank_params`]).
+                if let (Some(g), Some(u), Some(d)) = (of(0), of(1), of(2)) {
+                    return Some(std::sync::Arc::new([g, u, d]));
+                }
                 let need: u64 = sites.iter().flat_map(|s| s.iter().map(|x| x.bytes() as u64)).sum();
                 // Stacking frees each expert's own upload (the weights become
                 // views into the bank), so the peak is one layer twice over:
@@ -3099,6 +3128,7 @@ mod tests {
         let exec = |e: usize, tier: Tier| -> Arc<dyn ExpertExec> {
             Arc::new(DeviceExpert {
                 native_ok: std::sync::atomic::AtomicBool::new(true),
+                sites: super::super::kquant::SiteGuard::default(),
                 weights: split(e),
                 device: device.clone(),
                 tier,
@@ -3802,6 +3832,7 @@ mod tests {
             .map(|e| {
                 Arc::new(DeviceExpert {
                     native_ok: std::sync::atomic::AtomicBool::new(true),
+                    sites: super::super::kquant::SiteGuard::default(),
                     weights: split(e),
                     device: device.clone(),
                     tier,

@@ -39,7 +39,7 @@ use burn::nn::Linear;
 use burn::tensor::{Device, Tensor, TensorData, activation};
 use mummu_num::f32_from_usize;
 
-use super::hyper::{grouped_rms, linear_from, linear3};
+use super::hyper::{grouped_rms, linear3};
 use crate::gguf::{GgmlType, GgufFile, GgufValue};
 
 /// The name of the PLE table tensor in a qwen4exp GGUF.
@@ -830,13 +830,13 @@ pub struct PleBlock {
 }
 
 /// The six tensors of one PLE block, ready for [`PleBlock::from_weights`]:
-/// linear weights are burn `[in, out]` and may be packed; the vectors are
-/// float.
+/// the projections as `Linear`s (a natively held weight is found by its
+/// param's id, which a bare tensor would lose); the vectors are float.
 pub struct PleWeights {
     /// `E_ple → H·E` (GGUF `ple_key`).
-    pub key: Tensor<2>,
+    pub key: Linear,
     /// `E_ple → E` (GGUF `ple_value`).
-    pub value: Tensor<2>,
+    pub value: Linear,
     /// Grouped-norm gammas `[H·E]`, stream-major, already `1 + w`.
     pub norm_key: Tensor<1>,
     pub norm_query: Tensor<1>,
@@ -846,8 +846,7 @@ pub struct PleWeights {
 }
 
 impl PleBlock {
-    /// Assemble from ready weights; linear weights are burn `[in, out]` and
-    /// may be packed.
+    /// Assemble from ready weights.
     ///
     /// # Panics
     ///
@@ -870,9 +869,9 @@ impl PleBlock {
             conv,
         } = weights;
         let width = hidden * streams;
-        let [e_ple, key_out] = key.dims();
+        let [e_ple, key_out] = key.weight.val().dims();
         assert_eq!(key_out, width, "ple key maps E_ple -> H*E");
-        assert_eq!(value.dims(), [e_ple, hidden], "ple value maps E_ple -> E");
+        assert_eq!(value.weight.val().dims(), [e_ple, hidden], "ple value maps E_ple -> E");
         for (name, n) in [
             ("norm_key", &norm_key),
             ("norm_query", &norm_query),
@@ -883,8 +882,8 @@ impl PleBlock {
         assert!(kernel >= 1 && dilation >= 1, "degenerate conv");
         assert_eq!(conv.dims(), [kernel * width], "ple conv is [kernel*H*E]");
         Self {
-            key: linear_from(key),
-            value: linear_from(value),
+            key,
+            value,
             norm_key: Param::from_tensor(norm_key),
             norm_query: Param::from_tensor(norm_query),
             norm_conv: Param::from_tensor(norm_conv),
@@ -1432,7 +1431,7 @@ mod tests {
     fn build(t: &Toy, device: &Device) -> PleBlock {
         // GGUF row-major [out, in] → burn [in, out].
         let w = |v: &[f32], out: usize, inp: usize| {
-            Tensor::<2>::from_data(TensorData::new(v.to_vec(), [out, inp]), device).swap_dims(0, 1)
+            super::super::hyper::linear_from(Tensor::<2>::from_data(TensorData::new(v.to_vec(), [out, inp]), device).swap_dims(0, 1))
         };
         let v1 = |v: &[f32]| Tensor::<1>::from_data(TensorData::new(v.to_vec(), [v.len()]), device);
         PleBlock::from_weights(

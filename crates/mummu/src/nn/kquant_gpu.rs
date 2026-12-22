@@ -120,22 +120,40 @@ pub struct GpuWeight {
     code: u32,
     out: usize,
     inp: usize,
+    /// The bank this weight is a row view of, and its index there
+    /// ([`GpuBank::members`]).
+    bank: Option<(std::sync::Arc<GpuBank>, usize)>,
+}
+
+/// Device bytes of `w`'s blocks ([`GpuWeight::upload`]).
+#[must_use]
+pub fn device_bytes(w: &KQuantWeight) -> u64 {
+    let c = code(w.kind);
+    (w.out * w.inp / block_values(c) * block_words(c) * 4) as u64
+}
+
+/// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
+/// in parallel and uploaded.
+fn upload_words(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
+    use rayon::prelude::*;
+    let code = code(w.kind);
+    let row = w.inp / block_values(code) * block_words(code);
+    let row_bytes = w.inp / block_values(code) * w.kind.block_bytes();
+    let mut words = vec![0u32; w.out * row];
+    words.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
+        let mut v = Vec::with_capacity(dst.len());
+        src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
+        dst.copy_from_slice(&v);
+    });
+    Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32))
 }
 
 impl GpuWeight {
     /// Upload `w`'s blocks to `device`.
     #[must_use]
     pub fn upload(w: &KQuantWeight, device: &Device) -> Self {
-        let code = code(w.kind);
-        let nb = w.inp / block_values(code);
-        let bw = block_words(code);
-        let mut words = Vec::with_capacity(w.out * nb * bw);
-        for b in w.raw().chunks(w.kind.block_bytes()) {
-            push_block(code, b, &mut words);
-        }
-        debug_assert_eq!(words.len(), w.out * nb * bw);
-        let words = Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, nb * bw]), (device, DType::U32));
-        Self { words: std::sync::Arc::new(std::sync::RwLock::new(words)), code, out: w.out, inp: w.inp }
+        let words = upload_words(w, device);
+        Self { words: std::sync::Arc::new(std::sync::RwLock::new(words)), code: code(w.kind), out: w.out, inp: w.inp, bank: None }
     }
 
     /// The blocks (a cheap handle clone).
@@ -223,10 +241,48 @@ pub struct GpuBank {
 }
 
 impl GpuBank {
+    /// `whole` (`[n·out, in]`: `n` weights back to back) in one upload.
+    #[must_use]
+    pub fn upload(whole: &KQuantWeight, n: usize, device: &Device) -> std::sync::Arc<Self> {
+        let words = upload_words(whole, device);
+        std::sync::Arc::new(Self { words, code: code(whole.kind), out: whole.out / n, inp: whole.inp })
+    }
+
+    /// The bank's weights, each a zero-copy row view of it.
+    #[must_use]
+    pub fn members(self: &std::sync::Arc<Self>) -> Vec<GpuWeight> {
+        let [rows, _] = self.words.dims();
+        (0..rows / self.out)
+            .map(|e| {
+                let view = self.words.clone().slice([e * self.out..(e + 1) * self.out]);
+                GpuWeight {
+                    words: std::sync::Arc::new(std::sync::RwLock::new(view)),
+                    code: self.code,
+                    out: self.out,
+                    inp: self.inp,
+                    bank: Some((std::sync::Arc::clone(self), e)),
+                }
+            })
+            .collect()
+    }
+
+    /// The bank `ws` already are, in order ([`Self::members`]): nothing to
+    /// stack.
+    #[must_use]
+    pub fn of(ws: &[&GpuWeight]) -> Option<Self> {
+        let (bank, _) = ws.first()?.bank.as_ref()?;
+        let whole = bank.words.dims()[0] == ws.len() * bank.out
+            && ws.iter().enumerate().all(|(i, w)| w.bank.as_ref().is_some_and(|(b, e)| std::sync::Arc::ptr_eq(b, bank) && *e == i));
+        whole.then(|| (**bank).clone())
+    }
+
     /// Stack `ws` (one per expert, in expert order). `None` when they
     /// differ in kind or shape.
     #[must_use]
     pub fn stack(ws: &[&GpuWeight]) -> Option<Self> {
+        if let Some(b) = Self::of(ws) {
+            return Some(b);
+        }
         let f = ws.first()?;
         if ws.iter().any(|w| (w.code, w.out, w.inp) != (f.code, f.out, f.inp)) {
             return None;

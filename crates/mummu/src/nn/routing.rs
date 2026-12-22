@@ -136,3 +136,72 @@ pub fn members(routing: &Routing, n_experts: usize) -> Result<Vec<Vec<(usize, f3
     }
     Ok(m)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_router_picks_the_most_probable_and_renormalizes_without_scale() {
+        let logits = [0.0f32, 3.0, 1.0, 2.5, -2.0, 2.0, 0.5, 2.9];
+        let r = route(&logits, 1, 8, 3).unwrap();
+        assert_eq!(r.ids, vec![1, 7, 3], "descending probability");
+        let e = |l: f64| l.exp();
+        let z = e(3.0) + e(2.9) + e(2.5);
+        let want = [e(3.0) / z, e(2.9) / z, e(2.5) / z];
+        for (g, w) in r.weights.iter().zip(want) {
+            assert!((f64::from(*g) - w).abs() < 1e-6, "{g} vs {w}");
+        }
+        let sum: f32 = r.weights.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "weights sum to 1: {sum}");
+    }
+
+    #[test]
+    fn router_ties_go_to_the_lowest_expert_id() {
+        let r = route(&[0.5; 8], 1, 8, 3).unwrap();
+        assert_eq!(r.ids, vec![0, 1, 2]);
+        assert!(r.weights.iter().all(|w| (w - 1.0 / 3.0).abs() < 1e-6));
+        // A tie AT the boundary keeps the lower id.
+        let r = route(&[1.0, 0.0, 2.0, 1.0], 1, 4, 2).unwrap();
+        assert_eq!(r.ids, vec![2, 0]);
+    }
+
+    #[test]
+    fn router_is_stable_for_huge_logits_and_many_tokens() {
+        let mut logits = vec![-1000.0f32; 3 * 16];
+        logits[5] = 1000.0; // token 0
+        logits[16 + 9] = 999.0; // token 1
+        logits[16 + 3] = 998.0;
+        logits[32 + 15] = 30.0; // token 2
+        let r = route(&logits, 3, 16, 2).unwrap();
+        assert_eq!(r.ids[0], 5);
+        assert_eq!(&r.ids[2..4], &[9, 3]);
+        assert_eq!(r.ids[4], 15);
+        for t in 0..3 {
+            let w = &r.weights[t * 2..t * 2 + 2];
+            assert!(w.iter().all(|v| v.is_finite()), "finite: {w:?}");
+            assert!((w[0] + w[1] - 1.0).abs() < 1e-6, "sum to 1: {w:?}");
+        }
+        let e = 1f64.exp();
+        assert!((f64::from(r.weights[2]) - e / (e + 1.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn router_refuses_non_finite_logits_and_bad_k() {
+        let err = route(&[0.0, f32::NAN, 1.0, 2.0], 2, 2, 1).unwrap_err();
+        assert!(err.contains("token 0 expert 1"), "{err}");
+        assert!(route(&[0.0; 4], 1, 4, 0).is_err());
+        assert!(route(&[0.0; 4], 1, 4, 5).is_err());
+        assert!(route(&[0.0; 5], 1, 4, 2).is_err());
+    }
+
+    #[test]
+    fn a_vanishing_weight_sum_is_clamped_like_llama_cpp() {
+        let mut w = [1e-6f32, 2e-6];
+        renormalize(&mut w);
+        assert!((w[0] - 1e-6 / WEIGHT_SUM_FLOOR).abs() < 1e-9);
+        let mut w = [0.25f32, 0.25];
+        renormalize(&mut w);
+        assert_eq!(w, [0.5, 0.5]);
+    }
+}

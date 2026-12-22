@@ -1899,6 +1899,7 @@ pub fn load_expert_from_pack(
     };
     Ok(crate::nn::DeviceExpert {
         native_ok: std::sync::atomic::AtomicBool::new(true),
+        sites: crate::nn::kquant::SiteGuard::default(),
         weights: ExpertWeights { gate, up, down },
         device: device.clone(),
         tier,

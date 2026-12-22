@@ -44,6 +44,9 @@ struct PreSpec {
     regex: &'static str,
     /// Whether the pipeline NFC-normalizes first.
     nfc: bool,
+    /// Whether a pre-token that is itself a vocabulary entry is taken whole,
+    /// merges or not (`ignore_merges` in HF and llama.cpp).
+    whole_words: bool,
 }
 
 /// The per-family registry, keyed by `tokenizer.ggml.pre` — the same registry
@@ -56,18 +59,23 @@ fn pre_spec(pre: &str) -> Option<PreSpec> {
         "qwen2" => Some(PreSpec {
             regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             nfc: true,
+            whole_words: false,
         }),
         // Qwen3.5/3.8: qwen2's pattern with combining marks (\p{M}) folded
         // into the letter class (llama.cpp PRE_TYPE_QWEN35, from the
         // family's tokenizer.json).
-        "qwen35" => Some(PreSpec {
+        // Qwen4 keeps the pattern but takes whole vocabulary words first
+        // (llama.cpp: PRE_TYPE_QWEN35 with `ignore_merges`).
+        "qwen35" | "qwen4" => Some(PreSpec {
             regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             nfc: true,
+            whole_words: pre == "qwen4",
         }),
         // LFM2/LFM2.5: digits split in groups of ≤3, no normalizer.
         "lfm2" => Some(PreSpec {
             regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
             nfc: false,
+            whole_words: false,
         }),
         // OLMo/OLMoE (GPT-NeoX lineage): the stock GPT-2 regex, contractions
         // case-SENSITIVE — the family's tokenizer.json is ByteLevel with
@@ -75,6 +83,7 @@ fn pre_spec(pre: &str) -> Option<PreSpec> {
         "olmo" => Some(PreSpec {
             regex: r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
             nfc: true,
+            whole_words: false,
         }),
         _ => None,
     }
@@ -232,6 +241,7 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
 
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)
+        .ignore_merges(spec.whole_words)
         .build()
         .map_err(|e| format!("BPE build: {e}"))?;
     let mut tok = Tokenizer::new(bpe);

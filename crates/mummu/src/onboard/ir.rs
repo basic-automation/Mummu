@@ -117,17 +117,9 @@ pub enum Dir {
     Bi,
 }
 
-/// Expert routing of a [`RoutedFfn`]: router logits `[n, n_experts]`
-/// (host, row-major), `n`, `n_experts`, `k` → per expert its `(row, weight)`
-/// list (the pool's `run_routed_host` members).
-pub type RouteFn = fn(&[f32], usize, usize, usize) -> Result<Vec<Vec<(usize, f32)>>, String>;
-
 /// How a [`RoutedFfn`] turns router logits into expert members.
 #[derive(Clone, Copy)]
 pub enum Gate {
-    /// A host routing function over plain f32 router logits; members run
-    /// through [`ExpertPool::run_routed_host`].
-    Host(RouteFn),
     /// Softmax → top-k (optionally renormalized), on the router's device
     /// through the shared linear path; members run through
     /// [`ExpertPool::run_layer`] (placement, miss split).

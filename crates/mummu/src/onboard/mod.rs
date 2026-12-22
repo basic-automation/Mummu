@@ -16,6 +16,7 @@
 //! 5. [`layers`] — every conv, transposed conv, LSTM and projection
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
+pub mod bank;
 pub mod diag;
 pub mod ingest;
 pub mod ir;
@@ -57,7 +58,8 @@ impl Default for Options {
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3, lfm2, olmoe, qwen35, qwen35moe.
+/// qwen2, qwen3, lfm2, olmoe, qwen35, qwen35moe, qwen4exp (a split set by
+/// its first shard).
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -90,6 +92,10 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
         Some("qwen35" | "qwen35moe") => {
             let m = crate::models::qwen35::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::qwen35(&m)
+        }
+        Some("qwen4exp") => {
+            let m = crate::models::qwen4exp::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            ingest::qwen4exp(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
     };
