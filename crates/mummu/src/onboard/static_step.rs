@@ -486,15 +486,16 @@ impl Graph {
                     let (cd, sd) = (dst.conv.dtype(), dst.state.dtype());
                     let conv = conv.to_device(&dev).cast(cd);
                     let state = state.to_device(&dev).cast(sd);
-                    dst.conv = dst.conv.clone().slice_assign([slot..slot + 1, 0..c, 0..t], conv);
-                    dst.state = dst.state.clone().slice_assign([slot..slot + 1, 0..h, 0..k, 0..v], state);
+                    crate::nn::static_kv::overwrite_slot(&mut dst.conv, slot, conv);
+                    crate::nn::static_kv::overwrite_slot(&mut dst.state, slot, state);
                 }
                 (Idx::Conv(c), NodeState::Conv(window)) => {
                     let dst = &mut st.conv[c];
                     let [_, d, t] = dst.dims();
                     let (dev, dt) = (dst.device(), dst.dtype());
                     let w = window.as_ref().expect("seed_static: a prefilled conv window").clone().to_device(&dev).cast(dt);
-                    *dst = dst.clone().slice_assign([slot..slot + 1, 0..d, 0..t], w);
+                    debug_assert_eq!(w.dims(), [1, d, t], "one slot's window");
+                    crate::nn::static_kv::overwrite_slot(dst, slot, w);
                 }
                 (Idx::PerSlot(j), s) => st.per_slot[j][slot] = snapshot_node(s),
                 _ => unreachable!("static index matches the graph's state kinds"),

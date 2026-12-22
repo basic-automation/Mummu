@@ -672,13 +672,18 @@ mod cube_impl {
         let nv = comptime!(if code == 3 { 4usize } else { 8usize });
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
-        let id = ABSOLUTE_POS;
-        let t = id % lpb;
-        let blk = id / lpb;
+        let unit = ABSOLUTE_POS;
+        let t = unit % lpb;
+        let blk = unit / lpb;
         if blk < out.shape(0) * nb {
             let i = blk / nb;
             let b = blk % nb;
-            let row = usize::cast_from(ids[i]);
+            // A NaN row's argmax is an id past the table, and a captured step
+            // feeds it straight back: read the last row, not foreign memory
+            // (the driver reports the id itself).
+            let id = usize::cast_from(ids[i]);
+            let last = w.shape(0) - 1;
+            let row = select(id < last, id, last);
             let mut vals = Array::<f32>::new(nv);
             let mut pos = Array::<usize>::new(nv);
             decode(w, row * w.stride(0) + b * bw, t, &mut vals, &mut pos, code);

@@ -448,6 +448,30 @@ pub fn overwrite<const D: usize>(dst: &mut Tensor<D>, src: Tensor<D>) {
     dst.inplace(|t| t.slice_assign(at, src.cast(store)));
 }
 
+/// Overwrite slot `slot` (dim 0) of `dst` with `src` (one row), in place.
+///
+/// In place is what a parked session needs: its graphs replay on the buffer
+/// they recorded, so a seed that made a new one would leave them reading the
+/// previous request's state.
+///
+/// # Panics
+///
+/// As [`overwrite`]: when `dst` is shared or the shapes disagree.
+pub fn overwrite_slot<const D: usize>(dst: &mut Tensor<D>, slot: usize, src: Tensor<D>) {
+    assert!(
+        dst.can_mut(),
+        "a static state buffer is shared, so it cannot be written in place"
+    );
+    let (shape, one) = (dst.dims(), src.dims());
+    assert!(
+        one[0] == 1 && slot < shape[0] && one[1..] == shape[1..],
+        "overwrite_slot: {one:?} does not fit slot {slot} of {shape:?}"
+    );
+    let at: [std::ops::Range<usize>; D] =
+        core::array::from_fn(|d| if d == 0 { slot..slot + 1 } else { 0..shape[d] });
+    dst.inplace(|t| t.slice_assign(at, src));
+}
+
 /// Copy row `from` of `t` (along dim 0) over row `to`, in place.
 ///
 /// # Panics

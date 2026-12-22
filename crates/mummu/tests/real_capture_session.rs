@@ -3,7 +3,8 @@
 //! state and graphs decodes exactly what a fresh session decodes — even
 //! after another, longer request left its keys in the state.
 //!
-//! Needs a qwen2.5 GGUF (`MUMMU_QWEN2_GGUF`) and a CUDA card.
+//! Needs a CUDA card, a qwen2.5 GGUF (`MUMMU_QWEN2_GGUF`: attention state)
+//! and an LFM2 GGUF (`MUMMU_LFM2_GGUF`: short-conv windows too).
 
 #![cfg(feature = "cuda")]
 
@@ -29,9 +30,20 @@ fn greedy(g: &Graph, prompt: &[u32], n: usize, dev: &burn::tensor::Device) -> Ve
 #[test]
 #[ignore = "needs a local qwen2.5 GGUF (MUMMU_QWEN2_GGUF) + a CUDA card"]
 fn reused_session_decodes_what_a_fresh_one_does() {
-    let path = std::env::var("MUMMU_QWEN2_GGUF").expect("MUMMU_QWEN2_GGUF");
+    reuse_equals_fresh(&std::env::var("MUMMU_QWEN2_GGUF").expect("MUMMU_QWEN2_GGUF"));
+}
+
+/// Recurrent state is seeded into the buffers the parked graphs read, not
+/// into new ones.
+#[test]
+#[ignore = "needs a local LFM2 GGUF (MUMMU_LFM2_GGUF) + a CUDA card"]
+fn reused_session_reseeds_recurrent_state() {
+    reuse_equals_fresh(&std::env::var("MUMMU_LFM2_GGUF").expect("MUMMU_LFM2_GGUF"));
+}
+
+fn reuse_equals_fresh(path: &str) {
     let dev = mummu::backend::cuda_device();
-    let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
+    let ob = mummu::onboard::onboard_gguf(std::path::Path::new(path), &dev, mummu::onboard::Options::default()).expect("load");
     let g = Box::new(ob.graph);
     g.static_on.store(true, Ordering::Relaxed);
     let short: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
