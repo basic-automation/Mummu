@@ -114,6 +114,8 @@ burn-store = { version = "0.22.0-pre.3", default-features = false, features = [
 # unified, so this adds no compile time; hardcoding the discovery rule instead
 # would drift from cubecl's the first time it changes.
 cubecl-runtime = "0.11.0-pre.3"
+# The per-model device stream (`mummu::home`).
+cubecl-environment = "=0.11.0-pre.3"
 
 # Direct handle on wgpu (the same version Burn resolves) for the cheap startup
 # adapter probe: enumerate GPUs to decide GPU vs CPU before building a backend.

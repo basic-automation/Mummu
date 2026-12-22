@@ -20,7 +20,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
-use cubecl::environment::stream::StreamId;
+use cubecl_environment::stream::StreamId;
 
 /// A device stream that belongs to a model, not to a thread.
 pub struct Home {
