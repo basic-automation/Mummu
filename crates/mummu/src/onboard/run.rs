@@ -180,6 +180,9 @@ fn per_slot(x: Tensor<3>, mut f: impl FnMut(usize, Tensor<3>) -> Tensor<3>) -> T
     Tensor::cat((0..k).map(|s| f(s, x.clone().narrow(0, s, 1))).collect(), 0)
 }
 
+/// A walk's values, by slot.
+pub(super) type Slots = Vec<Option<Tensor<3>>>;
+
 /// What a run stops at.
 pub(super) enum Until {
     /// Through the head: logits.
@@ -427,6 +430,59 @@ impl Graph {
             t.report();
         }
         out.unwrap_or_else(|| Err(slots[diag.last].take().expect("graph wrote its last slot")))
+    }
+
+    /// One token through `spans` in order, `reps` times on fresh state: the
+    /// seconds each span took per run (each waited for), and the slots as
+    /// they were before each span in the last run. Nodes run where they are.
+    pub(super) fn time_spans(&self, spans: &[std::ops::Range<usize>], device: &Device, reps: usize) -> (Vec<Vec<f64>>, Vec<Slots>) {
+        let mut took = vec![Vec::with_capacity(reps); spans.len()];
+        let mut before = Vec::new();
+        for _ in 0..reps {
+            before.clear();
+            let mut cache = self.fresh_cache();
+            let mut slots: Slots = vec![None; self.num_slots];
+            for (s, span) in spans.iter().enumerate() {
+                before.push(slots.clone());
+                let t = std::time::Instant::now();
+                self.one_token(span.clone(), &mut slots, &mut cache, device);
+                took[s].push(t.elapsed().as_secs_f64());
+            }
+        }
+        (took, before)
+    }
+
+    /// Seconds `span` takes for one token entering with `slots`, over
+    /// `steps` runs in a row, waited for once at the end.
+    pub(super) fn time_span(&self, span: &std::ops::Range<usize>, slots: &Slots, device: &Device, steps: usize) -> f64 {
+        let t = std::time::Instant::now();
+        for i in 0..steps {
+            let (mut slots, mut cache) = (slots.clone(), self.fresh_cache());
+            let last = self.one_token_from(span.clone(), &mut slots, &mut cache, device);
+            if i + 1 == steps {
+                drop(last);
+            }
+        }
+        let _ = Device::sync(device);
+        t.elapsed().as_secs_f64() / steps.max(1) as f64
+    }
+
+    /// [`Self::one_token_from`], its result waited for.
+    fn one_token(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) {
+        if let Some(y) = self.one_token_from(span, slots, cache, device) {
+            let _ = Device::sync(&y);
+        }
+    }
+
+    /// Nodes `span` for a one-token prompt; the device its output is on.
+    fn one_token_from(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) -> Option<Device> {
+        let last = self.nodes.get(span.end.checked_sub(1)?)?.output;
+        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None };
+        match self.walk_span(&mut cx, device, &Until::Logits, slots, span, &mut Diag::default()) {
+            Some(Ok(y)) => Some(y.device()),
+            Some(Err(y)) => Some(y.device()),
+            None => slots[last].as_ref().map(Tensor::device),
+        }
     }
 
     /// Nodes `span` over `slots`: `Some` when a head returned (or the

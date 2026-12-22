@@ -44,7 +44,6 @@ pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;
 pub mod residency;
-pub mod retier;
 pub mod packed_gemv;
 pub mod kquant;
 pub mod kquant_gpu;

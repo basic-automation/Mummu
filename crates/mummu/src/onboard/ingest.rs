@@ -405,7 +405,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
     }
     .into_graph();
     g.mtp = qwen35_mtp(m).map(Arc::new);
-    super::place::place(&g);
+    super::place::place_loaded(&mut g);
     g
 }
 
@@ -493,7 +493,7 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
 pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
     let c = &m.config;
     let pool = m.pool.clone().unwrap_or_else(|| Arc::new(ExpertPool::new(m.expert_rows())));
-    let g = PreNormDecoder {
+    let mut g = PreNormDecoder {
         embed: m.model.embed_tokens.clone(),
         layers: m
             .model
@@ -538,7 +538,7 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
         logit_span: false,
     }
     .into_graph();
-    super::place::place(&g);
+    super::place::place_loaded(&mut g);
     g
 }
 
@@ -648,7 +648,7 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
     g.max_positions = c.context_length;
     g.finalize().expect("the qwen4exp graph is well-formed");
     g.mtp = qwen4exp_mtp(m).map(Arc::new);
-    super::place::place(&g);
+    super::place::place_loaded(&mut g);
     g
 }
 

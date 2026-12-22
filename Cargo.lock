@@ -5165,6 +5165,7 @@ name = "mummu-mix"
 version = "0.6.1"
 dependencies = [
  "mummu-num",
+ "mummu-schedule",
 ]
 
 [[package]]

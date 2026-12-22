@@ -566,7 +566,6 @@ pub(crate) fn nativize<M: Module>(
         /// never holds more than one slice of f32 (the store path would
         /// hold the whole vocabulary, twice, on its way to the device).
         fn device_table<const D: usize>(&mut self, param: burn::module::Param<burn::tensor::Tensor<D>>) -> burn::module::Param<burn::tensor::Tensor<D>> {
-            const SLICE_BYTES: usize = 32 << 20;
             let key = self.path.join(".");
             let Some(&t) = self.table.get(&key) else { return param };
             let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
@@ -576,18 +575,7 @@ pub(crate) fn nativize<M: Module>(
             let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
             let Ok(bytes) = self.f.tensor_mapped(&t.name) else { return param };
             let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
-            let rows = (SLICE_BYTES / (4 * inp)).max(1);
-            let dtype = crate::backend::float_dtype(self.device);
-            let parts: Vec<burn::tensor::Tensor<2>> = (0..out)
-                .step_by(rows)
-                .map(|r0| {
-                    let r1 = (r0 + rows).min(out);
-                    let v = w.dequantize_rows(r0..r1);
-                    burn::tensor::Tensor::<2>::from_data(burn::tensor::TensorData::new(v, [r1 - r0, inp]), (self.device, dtype))
-                })
-                .collect();
-            w.release_resident();
-            let table = burn::tensor::Tensor::cat(parts, 0).reshape(param.lazy_shape());
+            let table = crate::nn::kquant::table_on(&w, self.device).reshape(param.lazy_shape());
             let id = param.id;
             drop(param);
             self.taken.insert(key, t.name.clone());

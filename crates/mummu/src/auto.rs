@@ -379,6 +379,15 @@ pub trait AutoModel {
     /// # Errors
     /// The model fails.
     fn run_sample(&self) -> Result<Output, String>;
+    /// Run the work a [`Knob::raced_inside`] setting speeds up (a prefill
+    /// arm: a long prompt), for timing its end-to-end gain when the judge
+    /// finds a loss to trade it against. Default: the sample.
+    ///
+    /// # Errors
+    /// The model fails.
+    fn run_affected(&self) -> Result<(), String> {
+        self.run_sample().map(|_| ())
+    }
     /// Layers that may run in int8 (empty: none), each with a group id:
     /// [`tune`] keeps or drops whole groups (layers that must switch
     /// together, or a block).
@@ -447,8 +456,9 @@ pub struct Knob {
     /// The settings only unlock alternatives that race themselves where
     /// they run (per site, on the shapes that site sees), so the sample
     /// race would time the wrong thing (a short prompt cannot show a
-    /// prefill arm's gain): the knob is judged on quality alone and an
-    /// acceptable setting is taken without a sample race.
+    /// prefill arm's gain): a setting whose quality ties is taken without a
+    /// race; one with a loss is traded against its gain on the work it
+    /// affects ([`AutoModel::run_affected`]).
     pub raced_inside: bool,
 }
 
@@ -576,13 +586,31 @@ pub const RACE_CLEAR_GAP: f64 = 5.0 * KNOB_SPEED_MARGIN;
 /// (a, b, a, b): load on a shared machine drifts between trials, so each
 /// pair sees the same conditions. Sequential: when the first pair already
 /// differs by [`RACE_CLEAR_GAP`], the second is not run.
-fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize) -> Result<(f64, f64), String> {
+///
+/// `inside` ([`Knob::raced_inside`]): the work timed is the one the setting
+/// speeds up ([`AutoModel::run_affected`]), after one untimed run of each
+/// side so that the setting's own per-shape races are not in the timing.
+fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) -> Result<(f64, f64), String> {
+    let run = |m: &M| -> Result<f64, String> {
+        if !inside {
+            return Ok(timed(m)?.0);
+        }
+        let t = std::time::Instant::now();
+        m.run_affected()?;
+        Ok(t.elapsed().as_secs_f64())
+    };
+    if inside {
+        for s in [a, b] {
+            m.set_knob(knob, s);
+            run(m)?;
+        }
+    }
     let (mut ta, mut tb) = (f64::MAX, f64::MAX);
     for pair in 0..2 {
         m.set_knob(knob, a);
-        ta = ta.min(timed(m)?.0);
+        ta = ta.min(run(m)?);
         m.set_knob(knob, b);
-        tb = tb.min(timed(m)?.0);
+        tb = tb.min(run(m)?);
         if pair == 0 && (ta - tb).abs() >= ta.max(tb) * RACE_CLEAR_GAP {
             break;
         }
@@ -660,7 +688,10 @@ pub fn search_knob_ordered<M: AutoModel>(
         // A setting whose sample fails (cannot allocate, panics) is not a
         // candidate: back to the incumbent, try the next.
         let hopeless = HOPELESS_SLOWDOWN * INCUMBENT_S.with(std::cell::Cell::get);
-        let sampled = timed(m).and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
+        // A setting raced where it runs is judged with its lossy arm forced
+        // on: the sample's short shapes might otherwise never run it.
+        let first = if inside { crate::flex::switches::judged(|| timed(m)) } else { timed(m) };
+        let sampled = first.and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
         let out = match sampled {
             Ok((t, _)) if !inside && t > hopeless => {
                 if trace {
@@ -690,7 +721,8 @@ pub fn search_knob_ordered<M: AutoModel>(
         // Quality of this setting and of the incumbent (relative PPL loss
         // beyond one paired sigma; `None` for non-log-prob outputs).
         let loss = if order == JudgeOrder::JudgeFirst || inside {
-            match judge(m, &out, base) {
+            let judged = if inside { crate::flex::switches::judged(|| judge(m, &out, base)) } else { judge(m, &out, base) };
+            match judged {
                 Ok((d, _)) if unacceptable(m, s, d) => break,
                 Ok((_, loss)) => loss,
                 Err(e) => {
@@ -729,7 +761,7 @@ pub fn search_knob_ordered<M: AutoModel>(
             cur_loss = loss.unwrap_or(cur_loss);
             continue;
         }
-        let (tc, t) = match race(m, knob, cur, s) {
+        let (tc, t) = match race(m, knob, cur, s, inside) {
             Ok(r) => r,
             Err(e) => {
                 if trace {
@@ -907,8 +939,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // itself must pass. While it does not, the latest non-zero pick goes
     // back to exact.
     while picks.iter().any(|&s| s > 0) {
-        let out = m.run_sample()?;
-        let d = judge(m, &out, &base)?.0;
+        let d = crate::flex::switches::judged(|| m.run_sample().and_then(|out| judge(m, &out, &base)))?.0;
         if d <= 1.0 {
             break;
         }
@@ -1176,6 +1207,10 @@ impl LmSample {
     }
 }
 
+/// Prompt length an accelerator prefill arm's end-to-end gain is timed on
+/// (the arm itself is still raced per shape bucket where it runs).
+const PREFILL_AFFECTED: usize = 1024;
+
 /// [`AutoModel`] for a causal LM whose only tunables are knobs (closures
 /// over the model's shared pools): what qwen35 and qwen4exp hand to
 /// [`tune_knobs`].
@@ -1213,6 +1248,14 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
     }
     fn run_sample(&self) -> Result<Output, String> {
         self.sample.run(self.model, &self.device)
+    }
+    fn run_affected(&self) -> Result<(), String> {
+        if crate::backend::is_flex(&self.device) {
+            return self.run_sample().map(|_| ());
+        }
+        let long: Vec<u32> = self.sample.prompt.iter().copied().cycle().take(PREFILL_AFFECTED).collect();
+        let y = self.model.forward(&long, 0, &mut self.model.new_cache(), &self.device);
+        y.into_data().convert::<f32>().try_into_vec::<f32>().map(|_| ()).map_err(|e| format!("{e:?}"))
     }
     fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
         Vec::new()
@@ -1341,12 +1384,15 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    // Where the weights run comes first: every later race times the model as
+    // it will be served.
+    tune_placement(graph, id, &prompt, device)?;
+    // Host threads matter to whatever has work on the host.
     if crate::backend::is_flex(device) {
         tune_graph_threads(graph, id, &prompt, device)?;
+    } else if crate::onboard::place::split(graph) {
+        tune_graph_threads(graph, &format!("{id}-split"), &prompt, device)?;
     }
-    // Where the pool's rows run comes first: every later race times the
-    // model as it will be served.
-    tune_placement(graph, id, &prompt, device)?;
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
@@ -1534,26 +1580,65 @@ fn race_threads(
     Ok((best.1, normal))
 }
 
-/// Race the placements worth it ([`crate::onboard::place::knob`]) end to
+/// Race the placements worth it ([`crate::onboard::place::set_arm`]) end to
 /// end, on `graph` itself: a copy of a model that does not fit the card
 /// could not be timed beside it. Nothing to do when everything fits.
 ///
 /// The use the hottest experts are chosen by is measured on drawn texts, not
 /// on the sample the arms are timed on, and nothing moves while they are.
-fn tune_placement(graph: &crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
-    let Some((knob, set, may)) = crate::onboard::place::knob(graph) else { return Ok(()) };
-    let mut m = LmKnobs::new(graph, format!("graph-{id}-place2-{}", crate::backend::gpu_race().name), prompt.to_vec(), device.clone(), vec![(knob, set)]);
-    m.may = Some(may);
-    let key = format!("{KNOBS_KEY}-{}-{}", m.id, crate::persist::cpu_fingerprint());
-    if crate::persist::read(&key).is_none() {
+/// The pick saved here is the one the next load starts from.
+fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
+    use crate::onboard::place;
+    let settings = place::arms(graph);
+    if settings == 0 {
+        return Ok(());
+    }
+    let id = place::race_id(id);
+    if !knobs_cached(&id) {
+        let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
         for chunk in 0..PLACEMENT_CHUNKS {
-            m.sample.draw_chunk(graph, JUDGE_CHUNKS + chunk, device)?;
+            sample.draw_chunk(&*graph, JUDGE_CHUNKS + chunk, device)?;
         }
     }
-    crate::onboard::place::hold(graph, true);
+    place::hold(graph, true);
+    // Setting an arm moves the graph's own weights, between runs of it.
+    let cell = Moving(std::sync::RwLock::new(&mut *graph));
+    let knob = Knob { name: place::KNOB.into(), settings, raced_inside: false };
+    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| place::set_arm(&mut cell.write(), s)))]);
+    m.may = Some(Box::new(|s| place::worth(&cell.read(), s)));
     let r = tune_knobs(&mut m);
-    crate::onboard::place::hold(graph, false);
+    drop(m);
+    drop(cell);
+    place::hold(graph, false);
     r.map(|_| ())
+}
+
+/// A graph whose weights a knob moves while a sample runner holds it.
+struct Moving<'a>(std::sync::RwLock<&'a mut crate::onboard::Graph>);
+
+impl<'a> Moving<'a> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, &'a mut crate::onboard::Graph> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, &'a mut crate::onboard::Graph> {
+        self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl crate::models::CausalLm for Moving<'_> {
+    type Cache = crate::onboard::GraphCache;
+    fn new_cache(&self) -> Self::Cache {
+        self.read().new_cache()
+    }
+    fn forward(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) -> burn::tensor::Tensor<2> {
+        self.read().forward(ids, past, cache, device)
+    }
+    fn forward_advance(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) {
+        self.read().forward_advance(ids, past, cache, device);
+    }
+    fn is_eos(&self, id: u32) -> bool {
+        self.read().is_eos(id)
+    }
 }
 
 /// Drawn texts (of [`JUDGE_CHUNK`] tokens) expert use is first measured on.
@@ -1581,7 +1666,7 @@ fn tune_graph_knobs(
     let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::Delta { .. }));
     let host = Arc::clone(&graph.host);
     // Experts at home on the host run its kernels, whatever the trunk's device.
-    let split = crate::onboard::place::rows_at_home(graph);
+    let split = crate::onboard::place::split(graph);
     let host_side = if split { crate::backend::cpu_device() } else { device.clone() };
     let precision = || {
         crate::nn::kquant::precision_knob(id)
@@ -2222,6 +2307,41 @@ mod knob_tests {
         QUALITY_USED.with(|c| c.set(0.0));
         // +150% speed for -2.7% quality: faster arm.
         let mut m = Trade { s: 0, ms: [20_000, 8_000] };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    /// A setting raced where it runs (its sample is slower, the work it
+    /// speeds up is faster): judged on the sample, traded on that work.
+    struct Inside(Trade);
+    impl AutoModel for Inside {
+        fn weights_id(&self) -> String {
+            self.0.weights_id()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            self.0.run_sample()
+        }
+        fn run_affected(&self) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
+            Ok(())
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: true }]
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            self.0.set_knob(k, s);
+        }
+    }
+
+    #[test]
+    fn inside_knob_trades_on_the_work_it_affects() {
+        SPEED_GIVEN_UP.with(|c| c.set(0.0));
+        QUALITY_USED.with(|c| c.set(0.0));
+        let mut m = Inside(Trade { s: 0, ms: [8_000, 20_000] });
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
     }

@@ -611,6 +611,12 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// This view over `whole`, the same weights on another device; `None`
+    /// for a unit that holds weights of its own.
+    fn follow(&self, _whole: &ExpertWeights) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        None
+    }
+
     /// Sequence form: the output channels (indices into the layer's output)
     /// this expert writes, in the order [`Self::run_seq`] emits them. Empty
     /// for a row expert of a pool that never runs sequences.
@@ -833,10 +839,6 @@ pub struct ExpertPool {
     slots: Vec<Vec<std::sync::RwLock<std::sync::Arc<dyn ExpertExec>>>>,
     /// Per row, the copies of its experts on a device ([`super::residency`]).
     pub(super) banks: Vec<std::sync::RwLock<Option<std::sync::Arc<super::residency::RowBank>>>>,
-    /// Where the rows run and why ([`crate::onboard::place`]).
-    pub(crate) placed: std::sync::Mutex<Option<crate::onboard::place::State>>,
-    /// The pack-tier controller of mummu-serve's pack loaders.
-    pub(super) retier: std::sync::Mutex<Option<super::retier::Reloading>>,
     pub(super) hits: Vec<Vec<std::sync::atomic::AtomicU64>>,
     /// Per row, the tokens `hits` was counted over.
     pub(super) counted: Vec<std::sync::atomic::AtomicU64>,
@@ -901,8 +903,6 @@ impl ExpertPool {
         let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
         let near = slots.iter().map(|l| std::sync::atomic::AtomicUsize::new(l.len())).collect();
         Self {
-            placed: std::sync::Mutex::new(None),
-            retier: std::sync::Mutex::new(None),
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             whole,
             near,
@@ -963,6 +963,18 @@ impl ExpertPool {
         *self.whole[layer]
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((weights, had));
+    }
+
+    /// `layer`'s whole weights are `weights` now, the same values on another
+    /// device; its views follow.
+    pub fn move_whole(&self, layer: usize, weights: ExpertWeights) {
+        for slot in &self.slots[layer] {
+            let mut u = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(v) = u.follow(&weights) {
+                *u = v;
+            }
+        }
+        self.set_whole(layer, weights);
     }
 
     /// `layer`'s fold argument, when its whole weights are folded.

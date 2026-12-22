@@ -480,15 +480,6 @@ fn inventory_vram() -> Option<u64> {
         .max()
 }
 
-/// Non-weight bytes a planner without a model config should hold back: the
-/// measured residual, but never less than its prior. ε̂ no longer covers the
-/// prefill transients ([`transient_bytes_at`]), and such a planner cannot add
-/// them — it has no context and no shapes to add them from.
-pub(super) fn nonweight_estimate() -> u64 {
-    let card = inventory_vram();
-    residual_for(card).max(residual_prior(card))
-}
-
 /// Where ε̂ is kept between processes: a recovery restart must not forget
 /// what the card taught it and repeat the load that failed.
 static RESIDUAL_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -2440,6 +2431,15 @@ pub(super) fn before_request(
     set_request(ctx, needs_tower);
     // This request's prefill high-water starts here (`after_request`).
     let _ = mummu::backend::take_pool_peak();
+    if !layered(key) {
+        // The library's placement: weights go home until this context, and
+        // the tower if it is still to come, fit beside the rest.
+        let tower = if needs_tower && !super::tower_resident() { super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst) } else { 0 };
+        if m.backend != BackendChoice::Cpu && mummu::onboard::place::before_request(super::graph_mut(&mut m.lm), ctx, tower) {
+            weights_moved();
+        }
+        return None;
+    }
     let AnyLm::Qwen35(lm) = &mut m.lm else {
         return None;
     };
@@ -2593,6 +2593,18 @@ impl Live {
 }
 
 /// Make `live` the placement of the model now resident.
+/// Is the model under `key` a pack whose layers this module places?
+fn layered(key: &Path) -> bool {
+    LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|l| l.pack_dir.starts_with(key))
+}
+
+/// Weights of the resident model are on another device now: what was
+/// recorded over them, and state kept from earlier requests, goes.
+fn weights_moved() {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    super::decoder::release();
+}
+
 pub(super) fn adopt(live: Live) {
     *LIVE
         .lock()
@@ -2629,8 +2641,8 @@ fn tick() {
         // cached graphs and state leave the card.
         super::decoder::release();
     }
-    // A chat model whose loader cannot move layers (qwen2/qwen3/lfm2) is
-    // moved whole: unloaded, so its next request loads it where the plan
+    // A chat model the library places is moved whole when the card changes
+    // hands: unloaded, so its next request loads it where the plan
     // then says — the host while yielding, the card again after.
     let mut move_whole: Option<&'static str> = None;
     // Idle tower: its VRAM goes back to layers.
@@ -2650,12 +2662,20 @@ fn tick() {
                 TOWER_IDLE.as_secs()
             );
         }
-        if matches!(m.lm, AnyLm::Qwen2(_) | AnyLm::Qwen3(_) | AnyLm::Lfm2(_)) {
+        if !layered(key) {
             let on_card = m.backend != BackendChoice::Cpu;
             if yielded && on_card {
                 move_whole = Some("another process is using the GPU's compute");
             } else if !yielded && !on_card && super::backend_choice() != BackendChoice::Cpu {
                 move_whole = Some("the GPU is free again");
+            } else if on_card {
+                // Idle: follow the card's room and the measured use.
+                let (lm, backend) = (&mut m.lm, m.backend);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::onboard::place::idle(super::graph_mut(lm)))) {
+                    Ok(true) => weights_moved(),
+                    Ok(false) => {}
+                    Err(p) => failure = Some((key.display().to_string(), backend, crate::recovery::payload_text(&*p))),
+                }
             }
             return;
         }

@@ -367,6 +367,13 @@ struct Parked(Box<dyn std::any::Any>);
 // synchronised free).
 unsafe impl Send for Parked {}
 
+impl SessionSlot {
+    /// Drop the kept session: what it recorded no longer holds.
+    pub fn clear(&self) {
+        drop(self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+    }
+}
+
 impl std::fmt::Debug for SessionSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SessionSlot")

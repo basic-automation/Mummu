@@ -92,6 +92,12 @@ impl ExpertExec for ClusterView {
         Some(&self.ranges)
     }
 
+    fn follow(&self, whole: &ExpertWeights) -> Option<Arc<dyn ExpertExec>> {
+        let v = Self::new(whole, &self.ranges.iter().cloned().flatten().collect::<Vec<_>>());
+        v.set_probe_stride(self.stride.load(std::sync::atomic::Ordering::Relaxed));
+        Some(Arc::new(v))
+    }
+
     fn set_probe_stride(&self, stride: usize) {
         self.stride.store(stride, std::sync::atomic::Ordering::Relaxed);
     }

@@ -13,3 +13,4 @@ repository.workspace = true
 # `mummu::quant`, which depends on THIS crate rather than the other way round.
 [dependencies]
 mummu-num = { workspace = true }
+mummu-schedule = { workspace = true }

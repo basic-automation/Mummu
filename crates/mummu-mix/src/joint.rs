@@ -52,20 +52,13 @@
 //!
 //! # The solver
 //!
-//! A multiple-choice knapsack across devices; greedy by ratio, which is the
-//! standard approximation (the exact answer is not worth its time inside a
-//! rebalance that runs while a model serves, and greedy's error is bounded
-//! by one step):
-//!
-//! 1. Every layer starts on the fallback device (the host) at the level each
-//!    part runs FASTEST there — measured, so the host can pick a float level
-//!    for one part and an integer level for another if that is what its
-//!    kernels say.
-//! 2. **Place**: repeatedly move the layer whose move saves the most time per
-//!    byte of the destination's capacity, at the destination's fastest
-//!    levels, while it fits and saves time.
-//! 3. **Spend**: fill what capacity is left with precision upgrades, most
-//!    error removed per byte first, within the time tolerance.
+//! There is none here: every layer is one item of
+//! [`mummu_schedule::choices::place_chain`], the planner every placement in
+//! Mummu goes through. Its options are each device at each level its parts
+//! can take there; bytes are (3), seconds are (1), and `κ` is the chain's
+//! switch cost. Precision is part of the option: the solve is repeated with
+//! the error term priced in seconds, dearest first, until the time it costs
+//! is within the tolerance.
 //!
 //! # Changing a live placement
 //!
@@ -74,9 +67,8 @@
 //! therefore separates two cases:
 //!
 //! * **Repair** — the current placement violates (3) because ambient grew or
-//!   this request needs more state. It must change now, and minimally: the
-//!   cheapest relief per byte freed, which is a precision demotion or a move
-//!   to the host, whichever loses less time.
+//!   this request needs more state. It must change now; every option other
+//!   than what a layer has costs its re-read, so what need not move stays.
 //! * **Improve** — the placement is feasible but a better one exists. It is
 //!   adopted only if the time it saves over the expected remaining tokens
 //!   pays for the bytes it re-reads:
@@ -136,10 +128,6 @@ impl Part {
     /// May this part take `p` under `floor`? Its exact level always may.
     fn allows(&self, p: QuantPolicy, floor: QuantPolicy) -> bool {
         self.exact == Some(p) || level_ok(p, floor)
-    }
-
-    fn stores(&self, p: QuantPolicy) -> bool {
-        self.bytes(p).is_some()
     }
 }
 
@@ -250,6 +238,7 @@ fn part_bytes(part: &Part, p: QuantPolicy) -> u64 {
     part.bytes(p).unwrap_or(u64::MAX / 1024)
 }
 
+#[cfg(test)]
 /// The level at which `part` runs fastest on `dev`, among the stored levels
 /// the device can execute at or above the floor; ties go to the more
 /// precise level (same time, less error).
@@ -267,6 +256,7 @@ fn fastest(part: &Part, dev: &Device, floor: QuantPolicy) -> Option<QuantPolicy>
         .map(|(p, _)| p)
 }
 
+#[cfg(test)]
 /// The layer at its fastest levels on `dev`, if every part can run there.
 fn fastest_choice(
     layer: &Layer,
@@ -417,172 +407,100 @@ const fn sensitivity(kind: Kind) -> f64 {
     }
 }
 
-/// The best placement from scratch — used at load, and as the target a live
-/// placement is compared against in [`replan`].
+
+/// Granules a solve is done at: a 64-layer model stays in milliseconds.
+const GRANULES: u64 = 4096;
+
+/// Prices of the whole error, as multiples of the fastest plan's time,
+/// dearest first: the first whose plan stays within the tolerance is taken.
+const ERROR_PRICES: [f64; 9] = [256.0, 64.0, 16.0, 4.0, 1.0, 0.5, 0.25, 0.125, 0.0625];
+
+/// The best placement for `pb`: the fastest that fits, then the most precise
+/// one that is at most `tolerance` slower (module docs).
 #[must_use]
 pub fn solve(pb: &Problem) -> Outcome {
-    let layer_count = pb.layers.len();
-    let Some(start) = pb
-        .layers
-        .iter()
-        .map(|l| fastest_choice(l, 0, &pb.devices[0], pb.floor))
-        .collect::<Option<Vec<_>>>()
-    else {
-        // A part the fallback cannot run at any stored level: nothing sane
-        // can be placed, and the caller must say so.
-        let assignment = Assignment {
-            layers: pb
-                .layers
-                .iter()
-                .map(|l| Choice {
-                    device: 0,
-                    levels: l.parts.iter().map(|p| p.levels[0].0).collect(),
-                })
-                .collect(),
-        };
-        let mut out = outcome(pb, assignment);
-        out.feasible = false;
-        return out;
-    };
-    let mut assignment = Assignment { layers: start };
-
-    // 2. Place: the change that saves the most time per byte it adds. A
-    //    change is any (device, levels) for one layer — a move at ANY level
-    //    the destination runs, not just its fastest per byte: a level that is
-    //    slower per byte but half the size can put twice the layers on a
-    //    card, and a card with room left can then trade a layer up to its
-    //    faster level in place. Each step strictly lowers T, so this ends.
-    //    Moves first, in-place level changes after: a greedy that mixes them
-    //    spends the room a whole layer needed on making a resident one a
-    //    little faster.
-    for in_place in [false, true] {
-        loop {
-            let used = used_of(pb, &assignment);
-            let base = time_of(pb, &assignment);
-            let mut best: Option<(f64, usize, Choice)> = None;
-            for li in 0..layer_count {
-                for di in 0..pb.devices.len() {
-                    if in_place != (assignment.layers[li].device == di) {
-                        continue;
-                    }
-                    for choice in choices(&pb.layers[li], di, &pb.devices[di], pb.floor) {
-                        if choice == assignment.layers[li] {
-                            continue;
-                        }
-                        let mut trial = assignment.clone();
-                        trial.layers[li] = choice.clone();
-                        let after = used_of(pb, &trial);
-                        if after
-                            .iter()
-                            .zip(&pb.devices)
-                            .zip(&used)
-                            .any(|((&u, dev), &before)| u > dev.capacity && u > before)
-                        {
-                            continue;
-                        }
-                        let saved = base - time_of(pb, &trial);
-                        if saved <= 0.0 {
-                            continue;
-                        }
-                        // The device's working set is charged once, by the
-                        // capacity check above; counting it in the ratio would
-                        // make the first layer's biggest level look cheapest.
-                        let newly = !assignment.layers.iter().any(|c| c.device == di);
-                        let add = after[di]
-                            .saturating_sub(used[di])
-                            .saturating_sub(if newly { pb.devices[di].fixed } else { 0 })
-                            .max(1);
-                        let ratio = saved / f64_from_u64(add);
-                        // Ties go to the lower layer: a prefix keeps crossings at one.
-                        if best.as_ref().is_none_or(|(r, bl, _)| {
-                            ratio > *r * (1.0 + 1e-9) || (ratio >= *r * (1.0 - 1e-9) && li < *bl)
-                        }) {
-                            best = Some((ratio, li, choice));
-                        }
-                    }
-                }
-            }
-            match best {
-                Some((_, li, choice)) => assignment.layers[li] = choice,
-                None => break,
-            }
-        }
-    }
-
-    // 3. Spend: leftover capacity on precision, within the time tolerance.
-    spend(pb, &mut assignment);
-    outcome(pb, assignment)
+    solve_from(pb, None)
 }
 
-/// Precision upgrades with what no layer move could use: most error removed
-/// per byte first, while every device stays within capacity and the total
-/// time stays within `tolerance` of where placement left it.
-fn spend(pb: &Problem, a: &mut Assignment) {
-    let budget_s = time_of(pb, a) * (1.0 + pb.tolerance.max(0.0));
-    loop {
-        let used = used_of(pb, a);
-        let now = time_of(pb, a);
-        let mut best: Option<(f64, usize, usize, QuantPolicy)> = None;
-        for (li, (layer, c)) in pb.layers.iter().zip(&a.layers).enumerate() {
-            let dev = &pb.devices[c.device];
-            for (pi, (part, &q)) in layer.parts.iter().zip(&c.levels).enumerate() {
-                let Some(up) = q.promote() else { continue };
-                if !part.stores(up) || dev.rate_of(up).is_none() {
-                    continue;
-                }
-                let add = dev.occupies(part, up).saturating_sub(dev.occupies(part, q));
-                if used[c.device] + add > dev.capacity {
-                    continue;
-                }
-                let dt = part_time(part, dev, up).unwrap_or(f64::INFINITY)
-                    - part_time(part, dev, q).unwrap_or(f64::INFINITY);
-                if now + dt.max(0.0) > budget_s {
-                    continue;
-                }
-                let gain = sensitivity(part.kind)
-                    * (part.error(q) - part.error(up))
-                    * f64_from_usize(part.params);
-                if gain <= 0.0 {
-                    continue;
-                }
-                let ratio = gain / f64_from_u64(add.max(1));
-                if best.as_ref().is_none_or(|(r, ..)| ratio > *r) {
-                    best = Some((ratio, li, pi, up));
-                }
-            }
-        }
-        match best {
-            Some((_, li, pi, up)) => a.layers[li].levels[pi] = up,
-            None => break,
-        }
+/// [`solve`], charging every change from `current` its re-read over the
+/// horizon.
+fn solve_from(pb: &Problem, current: Option<&Assignment>) -> Outcome {
+    let options: Vec<Vec<Choice>> = pb
+        .layers
+        .iter()
+        .map(|l| {
+            // The card's first: among equals it takes the first layers, so
+            // the split is one crossing.
+            (0..pb.devices.len().min(2)).rev().flat_map(|d| choices(l, d, &pb.devices[d], pb.floor)).collect()
+        })
+        .collect();
+    if options.iter().any(|o: &Vec<Choice>| o.iter().all(|c| c.device != 0)) {
+        // A part the fallback cannot run at any stored level: nothing sane
+        // can be placed, and the caller must say so.
+        let layers = pb.layers.iter().map(|l| Choice { device: 0, levels: l.parts.iter().map(|p| p.levels[0].0).collect() }).collect();
+        return Outcome { feasible: false, ..outcome(pb, Assignment { layers }) };
     }
+    let fastest = chain(pb, &options, current, 0.0);
+    let within = fastest.time_s * (1.0 + pb.tolerance.max(0.0));
+    if pb.tolerance <= 0.0 {
+        return fastest;
+    }
+    ERROR_PRICES
+        .iter()
+        .map(|x| chain(pb, &options, current, x * fastest.time_s))
+        .find(|o| o.time_s <= within)
+        .unwrap_or(fastest)
+}
+
+/// One solve: `error_s` is what the whole of [`error_of`] costs in seconds.
+fn chain(pb: &Problem, options: &[Vec<Choice>], current: Option<&Assignment>, error_s: f64) -> Outcome {
+    use mummu_schedule::choices::{ChainItem, Choice as Priced, Sided, granule, place_chain};
+    let weight: f64 = pb.layers.iter().flat_map(|l| &l.parts).map(|p| sensitivity(p.kind) * f64_from_usize(p.params)).sum();
+    let bytes_of = |l: &Layer, c: &Choice| if c.device == 0 { 0 } else { layer_bytes(pb, l, c) };
+    let items: Vec<ChainItem> = pb
+        .layers
+        .iter()
+        .zip(options)
+        .enumerate()
+        .map(|(i, (l, cs))| ChainItem {
+            name: format!("layer {i}"),
+            options: cs
+                .iter()
+                .map(|c| {
+                    let error: f64 =
+                        l.parts.iter().zip(&c.levels).map(|(p, &q)| sensitivity(p.kind) * f64_from_usize(p.params) * p.error(q)).sum::<f64>() / weight.max(1.0);
+                    let moved = current.map_or(0.0, |a| f64_from_u64(change_bytes(l, &a.layers[i], c)) * pb.disk_s_per_byte / pb.horizon_tokens.max(1.0));
+                    Sided {
+                        choice: Priced { bytes: bytes_of(l, c), cost_ms: (layer_time(pb, l, c) + error_s * error + moved) * 1e3 },
+                        on_card: c.device != 0,
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    // Never more than everything at its largest: an unbounded capacity is
+    // not a reason for a coarse grid.
+    let largest: u64 = items.iter().map(|i| i.options.iter().map(|o| o.choice.bytes).max().unwrap_or(0)).sum();
+    let budget = pb.devices.get(1).map_or(0, |d| d.capacity.saturating_sub(d.fixed)).min(largest);
+    let grain = granule(items.iter().flat_map(|i| i.options.iter().map(|o| o.choice.bytes)), budget, GRANULES);
+    let plan = place_chain(&items, pb.crossing_s * 1e3, budget, grain);
+    outcome(pb, Assignment { layers: options.iter().zip(plan.chosen).map(|(o, c)| o[c].clone()).collect() })
 }
 
 /// Bytes that change between two placements — what (4) charges for.
 #[must_use]
 pub fn changed_bytes(pb: &Problem, from: &Assignment, to: &Assignment) -> u64 {
-    pb.layers
-        .iter()
-        .zip(from.layers.iter().zip(&to.layers))
-        .map(|(l, (f, t))| {
-            if f.device == t.device {
-                l.parts
-                    .iter()
-                    .zip(f.levels.iter().zip(&t.levels))
-                    .filter(|(_, (a, b))| a != b)
-                    .map(|(p, (_, &q))| part_bytes(p, q))
-                    .sum()
-            } else {
-                // The whole layer is re-read on its new device.
-                l.parts
-                    .iter()
-                    .zip(&t.levels)
-                    .map(|(p, &q)| part_bytes(p, q))
-                    .sum::<u64>()
-                    + l.fixed_bytes
-            }
-        })
-        .sum()
+    pb.layers.iter().zip(from.layers.iter().zip(&to.layers)).map(|(l, (f, t))| change_bytes(l, f, t)).sum()
+}
+
+/// Bytes re-read to take `l` from `f` to `t`.
+fn change_bytes(l: &Layer, f: &Choice, t: &Choice) -> u64 {
+    if f.device == t.device {
+        l.parts.iter().zip(f.levels.iter().zip(&t.levels)).filter(|(_, (a, b))| a != b).map(|(p, (_, &q))| part_bytes(p, q)).sum()
+    } else {
+        // The whole layer is re-read on its new device.
+        l.parts.iter().zip(&t.levels).map(|(p, &q)| part_bytes(p, q)).sum::<u64>() + l.fixed_bytes
+    }
 }
 
 /// Why [`replan`] returned what it did.
@@ -602,7 +520,7 @@ pub enum Verdict {
 pub fn replan(pb: &Problem, current: &Assignment) -> (Verdict, Outcome) {
     let now = outcome(pb, current.clone());
     if !now.feasible {
-        return (Verdict::Repair, repair(pb, current.clone()));
+        return (Verdict::Repair, solve_from(pb, Some(current)));
     }
     // The dead band: an improvement must fit with one layer to spare on
     // every accelerator, while a repair fires only on a real violation. A
@@ -615,7 +533,7 @@ pub fn replan(pb: &Problem, current: &Assignment) -> (Verdict, Outcome) {
         let margin = band(pb, d);
         banded.devices[d].capacity = banded.devices[d].capacity.saturating_sub(margin);
     }
-    let target = solve(&banded);
+    let target = solve_from(&banded, Some(current));
     if !target.feasible {
         return (Verdict::Hold, now);
     }
@@ -717,70 +635,6 @@ fn band(pb: &Problem, d: usize) -> u64 {
         .unwrap_or(0)
 }
 
-/// Bring an over-capacity placement back inside (3) with the least time lost
-/// per byte freed: demote a part a rung on its device, or move a layer to the
-/// fallback at its fastest levels there.
-fn repair(pb: &Problem, mut a: Assignment) -> Outcome {
-    loop {
-        let used = used_of(pb, &a);
-        let Some(d) = over(pb, &used) else { break };
-        if d == 0 {
-            break; // nothing can move off the fallback
-        }
-        let base = time_of(pb, &a);
-        let mut best: Option<(f64, Assignment)> = None;
-        for (li, c) in a.layers.iter().enumerate() {
-            if c.device != d {
-                continue;
-            }
-            // (a) evict the layer to the fallback.
-            if let Some(to) = fastest_choice(&pb.layers[li], 0, &pb.devices[0], pb.floor) {
-                let mut trial = a.clone();
-                trial.layers[li] = to;
-                let freed = used[d] - used_of(pb, &trial)[d];
-                let lost = time_of(pb, &trial) - base;
-                if freed > 0 {
-                    let r = lost / f64_from_u64(freed);
-                    if best.as_ref().is_none_or(|(b, _)| r < *b) {
-                        best = Some((r, trial));
-                    }
-                }
-            }
-            // (b) demote one part a rung in place.
-            for (pi, &q) in c.levels.iter().enumerate() {
-                let Some(down) = q.demote() else { continue };
-                let part = &pb.layers[li].parts[pi];
-                if !part.allows(down, pb.floor)
-                    || !part.stores(down)
-                    || pb.devices[d].rate_of(down).is_none()
-                {
-                    continue;
-                }
-                let mut trial = a.clone();
-                trial.layers[li].levels[pi] = down;
-                let freed = used[d] - used_of(pb, &trial)[d];
-                // Faster at fewer bits is common on a bandwidth-bound device;
-                // then only the quality is lost, and it is charged as a tiny
-                // time so the cheapest precision goes first.
-                let lost = (1e-12 * sensitivity(part.kind)).mul_add(
-                    part.error(down) - part.error(q),
-                    (time_of(pb, &trial) - base).max(0.0),
-                );
-                if freed > 0 {
-                    let r = lost / f64_from_u64(freed);
-                    if best.as_ref().is_none_or(|(b, _)| r < *b) {
-                        best = Some((r, trial));
-                    }
-                }
-            }
-        }
-        match best {
-            Some((_, next)) => a = next,
-            None => break,
-        }
-    }
-    outcome(pb, a)
-}
 
 #[cfg(test)]
 mod tests {

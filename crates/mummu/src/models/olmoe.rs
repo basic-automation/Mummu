@@ -1536,43 +1536,6 @@ fn load_from_pack_inner(
     })
 }
 
-/// The experts of a pack, in the tier planner's flat order
-/// (`layer * num_experts + index`).
-///
-/// Each entry sums its three projections' resident bytes per stored level
-/// (values + scales; float levels as the f32 a float backend holds).
-///
-/// # Errors
-///
-/// Returns an error when the pack header cannot be read or fails
-/// [`OlmoeConfig::from_gguf`], or when an expert entry addresses a
-/// `(layer, index)` outside what the config declares.
-pub fn pack_expert_costs(pack: &crate::pack::Pack) -> Result<Vec<crate::tier::ExpertCost>, String> {
-    use crate::pack::{Precision, Role};
-    let header = pack.header()?;
-    let config = OlmoeConfig::from_gguf(&header)?;
-    let n = config.num_hidden_layers * config.num_experts;
-    let mut costs = vec![crate::tier::ExpertCost::default(); n];
-    for entry in &pack.manifest.tensors {
-        let Role::Expert { layer, index, .. } = &entry.role else {
-            continue;
-        };
-        let flat = layer * config.num_experts + index;
-        let numel: u64 = entry.shape.iter().product::<usize>() as u64;
-        let cost = costs.get_mut(flat).ok_or_else(|| {
-            format!("expert ({layer}, {index}) outside the {n} the config declares")
-        })?;
-        for (&p, blob) in &entry.precisions {
-            let bytes = match p {
-                Precision::Q2 | Precision::Q4 | Precision::Q8 => blob.values_len + blob.scales_len,
-                Precision::F16 | Precision::F32 => numel * 4,
-            };
-            *cost.bytes.entry(p).or_insert(0) += bytes;
-        }
-    }
-    Ok(costs)
-}
-
 /// One expert's three projections from a pack at `precision`, on `device`,
 /// as a tier-tagged [`crate::nn::DeviceExpert`]. The planner's hot-swap
 /// path: load the replacement, then swap it into the pool.

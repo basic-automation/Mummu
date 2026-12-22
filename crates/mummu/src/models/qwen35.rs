@@ -3627,6 +3627,56 @@ mod tests {
         Some((m, card))
     }
 
+    /// The graph's parts cover every weight but the gathered table, in order,
+    /// once; wherever each of them runs, the logits are the host's, and
+    /// bringing them home gives the host's bits back.
+    #[test]
+    fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
+        use crate::onboard::{Block, Graph, rehome};
+        let host = crate::backend::cpu_device();
+        for (name, m) in [("dense", toy_model()), ("routed", toy_routed())] {
+            let mut g = crate::onboard::ingest::qwen35(&m);
+            rehome::movable(&g).expect("every block of it moves");
+            let parts = rehome::parts(&g);
+            assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");
+            assert_eq!(parts.last().unwrap().nodes.end, g.nodes.len());
+            let ahead = &g.nodes[..parts[0].nodes.start];
+            assert!(ahead.iter().all(|n| matches!(n.block, Block::Embed(_))), "{name}: only the gather stays out");
+            assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| matches!(n.block, Block::Routed(_))).count());
+            let run = |g: &Graph, on: &Device| -> Vec<Vec<f32>> {
+                let mut c = g.new_cache();
+                [(vec![3u32, 14, 15, 9], 0usize), (vec![7], 4), (vec![1], 5)]
+                    .into_iter()
+                    .map(|(ids, past)| g.forward(&ids, past, &mut c, on).into_data().convert::<f32>().try_into_vec::<f32>().unwrap())
+                    .collect()
+            };
+            let want = run(&g, &host);
+            if !crate::backend::inventory().has_gpu() {
+                return;
+            }
+            let card = crate::backend::gpu_device();
+            for (what, on) in [("all", 0usize), ("every other", 1), ("the last half", 2)] {
+                let mut copies = rehome::Copies::default();
+                let mut away = Vec::new();
+                for (i, p) in parts.iter().enumerate() {
+                    if on == 0 || on == 1 && i % 2 == 0 || on == 2 && i >= parts.len() / 2 {
+                        assert!(rehome::bytes(&g, p, &card) > 0);
+                        away.push((i, rehome::send(&mut g, p, &card, &mut copies).expect("it fits")));
+                    } else {
+                        rehome::run_on(&mut g, p, &host);
+                    }
+                }
+                for (a, b) in run(&g, &card).iter().flatten().zip(want.iter().flatten()) {
+                    assert!((a - b).abs() < 2e-3 * b.abs().max(1.0), "{name}, {what} on the card: {a} vs {b}");
+                }
+                for (i, a) in away {
+                    rehome::recall(&mut g, &parts[i], a);
+                }
+                assert_eq!(run(&g, &host), want, "{name}: home again");
+            }
+        }
+    }
+
     /// A model wholly on the host with the fused `DeltaNet` step on keeps
     /// that step's state for every slot ([`DeltaHost`]): it batches, but its
     /// step is host memory a graph cannot record, so it is never captured.

@@ -25,6 +25,7 @@ pub mod moe;
 pub mod mtp;
 pub mod place;
 pub mod pool;
+pub mod rehome;
 pub mod static_step;
 pub mod teacher;
 pub mod run;
@@ -68,7 +69,21 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
     crate::backend::configure_runtime();
     let f = crate::gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
     let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
-    let graph = match f.architecture() {
+    // Loading maps the file; what goes to an accelerator is decided once the
+    // whole graph is known ([`place`]).
+    let host = crate::backend::cpu_device();
+    let later = !crate::backend::is_flex(device) && crate::nn::kquant::supported(device);
+    let mut graph = load(&f, path, if later { &host } else { device }, opts)?;
+    if later && let Err(e) = place::place(&mut graph, &crate::auto::file_id(path), device) {
+        eprintln!("[mummu] placement: {e}; the whole model is loaded on the accelerator");
+        graph = load(&f, path, device, opts)?;
+    }
+    Ok(Onboarded { graph, tokenizer })
+}
+
+/// The file through its family's loader onto `device`, as a graph.
+fn load(f: &crate::gguf::GgufFile, path: &Path, device: &Device, opts: Options) -> Result<Graph, String> {
+    Ok(match f.architecture() {
         Some("qwen2") => {
             let mut m = crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             m.quantize_linears(opts.quant);
@@ -96,8 +111,7 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
             ingest::qwen4exp(&m)
         }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
-    };
-    Ok(Onboarded { graph, tokenizer })
+    })
 }
 
 #[cfg(test)]
