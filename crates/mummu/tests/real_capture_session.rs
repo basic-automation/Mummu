@@ -49,6 +49,15 @@ fn reuse_equals_fresh(path: &str) {
     let short: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
     let long: Vec<u32> = (0..300).map(|i| 2000 + (i * 13) % 5000).collect();
 
+    // Settle the prefill's timing races first: the call that races a shape
+    // answers with the reference arm, later calls with the winner, and the
+    // two sum in another order. Then move the model for a fresh session.
+    for _ in 0..2 {
+        let _ = greedy(&g, &short, 4, &dev);
+        let _ = greedy(&g, &long, 4, &dev);
+    }
+    let g = Box::new(*g);
+
     let short_fresh = greedy(&g, &short, 48, &dev);
     // The long request leaves keys past the short prompt in the parked state.
     let long_reused = greedy(&g, &long, 32, &dev);
