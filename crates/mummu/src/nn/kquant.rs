@@ -1551,6 +1551,8 @@ pub struct Site {
     /// expert bank's members, a model's repeated layers): the kernels'
     /// cost depends on nothing else, so one race answers for all of them.
     route: Arc<[AtomicU8; 12]>,
+    /// The accelerator had room for this weight's f32 arm ([`Self::float_fits`]).
+    float_ok: std::sync::atomic::AtomicBool,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1692,6 +1694,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         mode: AtomicU8::new(mode),
         alt: Mutex::new(None),
         route,
+        float_ok: std::sync::atomic::AtomicBool::new(false),
         device: device.clone(),
         group: group.to_string(),
     };
@@ -1804,7 +1807,15 @@ impl Site {
         if self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
             return self.dequantized(x);
         }
+        // An accelerator's f32 arm holds the whole weight as floats while it
+        // runs. Without that room it is no arm: an allocation that fails
+        // there poisons the device, it does not lose a race. (An output
+        // layer of 248320 tokens takes 2 GB beside a model that fills the
+        // card.) Nothing is recorded, as another load may have the room.
         let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
+        if self.gpu.is_some() && self.route[b].load(Ordering::Relaxed) != 1 && !self.float_fits() {
+            return self.integer(x);
+        }
         match self.route[b].load(Ordering::Relaxed) {
             1 => self.integer(x),
             2 => self.dequantized(x),
@@ -2016,6 +2027,21 @@ impl Site {
             TensorData::new(v, [self.w.inp, self.w.out]),
             (&self.device, crate::backend::float_dtype(&self.device)),
         )
+    }
+
+    /// Room on the site's accelerator for a transient f32 copy of the
+    /// weight, twice over (an f16 kernel's, a transpose). Small weights are
+    /// not asked about: the reading costs more than they do.
+    fn float_fits(&self) -> bool {
+        const SMALL: u64 = 64 << 20;
+        let need = 8 * (self.w.inp * self.w.out) as u64;
+        // Asked once: the allocator keeps the pages the first run took.
+        if need <= SMALL || self.float_ok.load(Ordering::Relaxed) {
+            return true;
+        }
+        let fits = crate::vram::memory().is_none_or(|m| need <= m.free);
+        self.float_ok.store(fits, Ordering::Relaxed);
+        fits
     }
 
     fn extra_bytes(&self, mode: u8) -> u64 {

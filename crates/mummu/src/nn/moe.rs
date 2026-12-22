@@ -2058,9 +2058,15 @@ impl ExpertPool {
         // The input first: the routing was just read back, so the device is
         // idle and this waits for nothing. Read after the residents' launch
         // it would wait for them, and nothing would overlap.
-        let host: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("MoE input read back");
+        let host: Vec<f32> = {
+            let _s = crate::prof::scope("moe.read");
+            xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("MoE input read back")
+        };
         let on_device = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active));
-        let out = Self::run_homes(&host, [bt, h], &away, &homes, &device);
+        let out = {
+            let _s = crate::prof::scope("moe.home");
+            Self::run_homes(&host, [bt, h], &away, &homes, &device)
+        };
         let out = |d: &Device| Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [bt, h]), (d, crate::backend::float_dtype(d)));
         match on_device {
             Some(y) => {

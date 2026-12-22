@@ -76,7 +76,7 @@ impl State {
 
     /// Bytes the rows may take in all, from the card as it is now.
     fn room(&self) -> Option<u64> {
-        let (total, free) = card(&self.device)?;
+        let (total, free) = card()?;
         let mine = self.held_bytes();
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + mine) };
         Some((free + mine).saturating_sub(total / GUARD_SHARE + self.reserve.saturating_sub(used_since)))
@@ -99,12 +99,18 @@ impl State {
     }
 }
 
-/// `device`'s total and free bytes. What this process's own allocator holds
-/// empty counts as free: a cleanup hands it back.
-pub(super) fn card(device: &Device) -> Option<(u64, u64)> {
-    let m = crate::vram::memory()?;
-    let spare = device.memory_pool_usage().map_or(0, |u| u.bytes_reserved.saturating_sub(u.bytes_in_use));
-    Some((m.total, (m.free + spare).min(m.total)))
+/// The card's total and free bytes, by the driver. Pages this process's
+/// allocator holds empty are not free: they are the wrong size for a row or
+/// a head's logits, and counting them left 331 MiB of a 2.2 GiB reserve
+/// (Qwen4-35B). What is to be counted is handed back first ([`hand_back`]).
+fn card() -> Option<(u64, u64)> {
+    crate::vram::memory().map(|m| (m.total, m.free))
+}
+
+/// Return the empty pages of this thread's pool and of the worker's.
+fn hand_back(device: &Device) {
+    crate::backend::return_memory(device);
+    worker().install(|| crate::backend::return_memory(device));
 }
 
 /// The one thread device copies are made and dropped on: an allocator pool
@@ -131,7 +137,7 @@ impl Devices for Card<'_> {
     fn room(&mut self, d: usize) -> Option<u64> {
         (d == 0).then(|| {
             // The plan's budget and the card's own word, whichever is less.
-            let free = card(&self.device).map_or(0, |(total, free)| free.saturating_sub(total / GUARD_SHARE));
+            let free = card().map_or(0, |(total, free)| free.saturating_sub(total / GUARD_SHARE));
             self.room.saturating_sub(self.bytes).min(free)
         })
     }
@@ -155,8 +161,7 @@ impl Devices for Card<'_> {
     }
 
     fn settle(&mut self) {
-        let device = &self.device;
-        worker().install(|| crate::backend::return_memory(device));
+        hand_back(&self.device);
     }
 }
 
@@ -299,6 +304,7 @@ pub fn place(g: &Graph) {
     }
     // The trunk has to have landed to be counted.
     let _ = Device::sync(&device);
+    hand_back(&device);
     let rows = describe(g, pool);
     let id = pool.home(0, 0).kquant_sites().map_or_else(|| "float".into(), |s| s[0].group().to_string());
     let units: Vec<usize> = rows.iter().map(|r| r.units).collect();
@@ -324,7 +330,7 @@ pub fn place(g: &Graph) {
     let rows = st.problem_rows();
     let arm = read(&arm_key(&st.id)).unwrap_or(Arm::Mixed);
     let plan = plan::decide(&rows, &[room], arm, || {
-        let key = rates_key(&st.id, card(&st.device).map_or(0, |c| c.0));
+        let key = rates_key(&st.id, card().map_or(0, |c| c.0));
         let classes = rows.iter().map(|r| r.class + 1).max().unwrap_or(0);
         st.rates = read(&key).filter(|r: &Vec<Rates>| r.len() == classes).unwrap_or_else(|| {
             let mut card = Card { pool: pool.as_ref(), device: st.device.clone(), rows: &rows, room, bytes: 0, sent: (0, 0.0) };
@@ -365,10 +371,11 @@ fn settle(pool: &ExpertPool, st: &mut State, plan: Plan, room: u64) {
     if card.sent.1 > 0.0 {
         st.upload_bps = card.sent.0 as f64 / card.sent.1;
     }
+    hand_back(&st.device);
     let now = st.problem_rows();
     st.predicted_s = if st.rates.is_empty() { 0.0 } else { plan::predict(&now, &st.rates, &st.held) };
     st.arm = plan.arm;
-    st.settled = self::card(&st.device).map_or(0, |c| c.1 + st.held_bytes());
+    st.settled = self::card().map_or(0, |c| c.1 + st.held_bytes());
 }
 
 /// Bytes a request of `ctx` tokens may need beside the weights: the graph's

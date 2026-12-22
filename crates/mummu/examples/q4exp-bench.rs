@@ -65,6 +65,22 @@ fn main() {
         let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
     }
     let tg = steps as f64 / t.elapsed().as_secs_f64();
+    // Where a decode step goes, by scope (`prof` as the last argument): the
+    // same steps again, so every page and kernel they touch is warm.
+    if a.last().is_some_and(|s| s == "prof") {
+        mummu::prof::set_enabled(true);
+        mummu::prof::reset();
+        let mut c = m.new_cache();
+        let _ = m.forward(&p, 0, &mut c, &device).into_data();
+        mummu::prof::reset();
+        let t = Instant::now();
+        for i in 0..steps {
+            let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
+        }
+        eprintln!("[q4exp-bench] warm steps: {:.2} tok/s", steps as f64 / t.elapsed().as_secs_f64());
+        eprintln!("{}", mummu::prof::folded());
+        mummu::prof::set_enabled(false);
+    }
     if let Some(p) = mummu::onboard::place::describe_placement(&m) {
         eprintln!("[q4exp-bench] placement {p}");
     }

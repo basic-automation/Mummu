@@ -317,7 +317,7 @@ impl Graph {
         super::place::make_room(self, past + t);
         let model = self.piece_memory(past);
         let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let Some(free) = super::place::card(device).map(|(_, free)| free / 2) else {
+        let Some(free) = crate::vram::memory().map(|m| m.free / 2) else {
             return t;
         };
         if bytes(t) <= free {
@@ -1173,7 +1173,10 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
-        let routing = crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob);
+        let routing = {
+            let _s = crate::prof::scope("moe.route");
+            crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob)
+        };
         r.pool.run_layer(r.layer, xt, &routing)
     };
     let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
