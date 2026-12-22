@@ -269,6 +269,9 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
+        if crate::backend::is_flex(device) {
+            crate::flex::keep_large_blocks();
+        }
         // On the tuned pool (the prefill one for a prompt), unless
         // already on a pool.
         let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
