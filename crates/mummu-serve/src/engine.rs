@@ -599,6 +599,12 @@ fn load_any(
     if let Err(e) = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue) {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
     }
+    // A model split across devices batches whatever the static step's race
+    // said: that raced one sequence, and here several share each host layer's
+    // weight read, which is where a split model's token goes.
+    if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
+        lm.graph.static_on.store(true, SeqCst);
+    }
     Ok((lm, tokenizer))
 }
 
@@ -3525,24 +3531,22 @@ fn head_k_for(req: &GenerationRequest<'_>) -> usize {
     }
 }
 
-/// The rendered prompt, tokenized for `spec`'s family.
-///
-/// `ChatML` renderers leave specials to the tokenizer; the Tulu render already
-/// embeds its own BOS (the `real_olmoe.rs` pattern), so Olmoe is the one
-/// family that does not ask for them again.
-fn encode_prompt(m: &Loaded, spec: &ModelSpec, prompt: &str) -> Result<Vec<u32>, ChatError> {
-    encode_with(&m.tokenizer, spec, prompt)
-}
-
-/// [`encode_prompt`] with the tokenizer in hand (a request that joins a
-/// decode session has the session's, not the model).
-fn encode_with(tok: &Tokenizer, spec: &ModelSpec, prompt: &str) -> Result<Vec<u32>, ChatError> {
-    let add_special = spec.architecture != Architecture::Olmoe;
-    let ids = tok
-        .encode(prompt, add_special)
-        .map_err(|e| format!("prompt encode: {e}"))?
-        .get_ids()
-        .to_vec();
+/// The rendered prompt's tokens. The tokenizer adds its own specials, except
+/// where a template already opened with the same one.
+fn encode_prompt(tok: &Tokenizer, prompt: &str) -> Result<Vec<u32>, ChatError> {
+    let encode = |special| {
+        tok.encode(prompt, special)
+            .map(|e| e.get_ids().to_vec())
+            .map_err(|e| format!("prompt encode: {e}"))
+    };
+    let mut ids = encode(true)?;
+    if let [a, b, ..] = ids[..]
+        && a == b
+        && encode(false)?.first() == Some(&a)
+        && tok.get_added_tokens_decoder().get(&a).is_some_and(|t| t.special)
+    {
+        ids.remove(0);
+    }
     if ids.is_empty() {
         return Err("prompt encoded to zero tokens".into());
     }
@@ -3574,7 +3578,7 @@ fn prepare(
     prompt: &str,
 ) -> Result<Prepared, ChatError> {
     let spec = req.spec;
-    let prompt_ids = encode_with(tok, spec, prompt)?;
+    let prompt_ids = encode_prompt(tok, prompt)?;
     let constraint = req.format.map(|f| match f {
         crate::OutputFormat::Json => Box::new(mummu::constrain::JsonConstraint::new(
             token_bytes_for(&spec.name, tok),
@@ -3811,7 +3815,7 @@ async fn generate_on(
     on_delta: &mut impl FnMut(&str) -> ControlFlow<()>,
 ) -> Result<ChatResult, ChatError> {
     let (spec, opts, max_tokens) = (req.spec, req.opts, req.max_tokens);
-    let prompt_ids = encode_prompt(m, spec, prompt)?;
+    let prompt_ids = encode_prompt(&m.tokenizer, prompt)?;
     // Where the incident's read failed: the first forward over a model
     // whose weights the device never initialized.
     #[cfg(feature = "fault-injection")]

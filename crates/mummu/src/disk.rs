@@ -874,18 +874,18 @@ pub fn import_action(t: &GgufTensorInfo, trunk: usize) -> Option<ImportAction> {
     }
 }
 
-/// Whether a GGUF should be served from a pack: its matrices are not blocks
-/// the kernels run as stored (a float or ternary source), or it has expert
-/// banks to place one by one.
+/// Whether a GGUF should be served from a pack: some matrix worth packing is
+/// not in blocks the kernels run as stored (a float or ternary source), or
+/// it has expert banks to place one by one.
 #[must_use]
 pub fn wants_pack(f: &GgufFile) -> bool {
-    f.tensors.iter().any(|t| {
-        layer_of(&t.name).is_some()
-            && match t.dims.len() {
-                3 => t.name.contains("_exps."),
-                2 => t.name.ends_with(".weight") && !t.name.contains("conv") && !t.name.contains("ffn_gate_inp") && kquant::Kind::of(t.dtype).is_none(),
-                _ => false,
-            }
+    f.tensors.iter().filter(|t| layer_of(&t.name).is_some()).any(|t| match t.dims.as_slice() {
+        [_, _, _] => t.name.contains("_exps."),
+        &[inp, out] => {
+            let dims = [inp, out].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
+            kquant::Kind::of(t.dtype).is_none() && crate::quant::QuantPolicy::Q8.eligible(&dims)
+        }
+        _ => false,
     })
 }
 
@@ -991,6 +991,8 @@ mod tests {
 
     const H: u64 = 64;
     const VOCAB: u64 = 96;
+    /// Wide enough that its matrices are worth packing.
+    const FFN: u64 = 1024;
 
     /// How a toy file stores its matrices.
     #[derive(Clone, Copy, PartialEq)]
@@ -1049,13 +1051,13 @@ mod tests {
             }
             if arch == "olmoe" {
                 t("ffn_gate_inp.weight", &[H, 4]);
-                t("ffn_gate_exps.weight", &[H, 128, 4]);
-                t("ffn_up_exps.weight", &[H, 128, 4]);
-                t("ffn_down_exps.weight", &[128, H, 4]);
+                t("ffn_gate_exps.weight", &[H, FFN, 4]);
+                t("ffn_up_exps.weight", &[H, FFN, 4]);
+                t("ffn_down_exps.weight", &[FFN, H, 4]);
             } else {
-                t("ffn_gate.weight", &[H, 128]);
-                t("ffn_up.weight", &[H, 128]);
-                t("ffn_down.weight", &[128, H]);
+                t("ffn_gate.weight", &[H, FFN]);
+                t("ffn_up.weight", &[H, FFN]);
+                t("ffn_down.weight", &[FFN, H]);
             }
         }
         out
@@ -1069,7 +1071,7 @@ mod tests {
             .kv_u32("tokenizer.ggml.eos_token_id", 0)
             .kv_u32(&k("block_count"), 2)
             .kv_u32(&k("embedding_length"), H as u32)
-            .kv_u32(&k("feed_forward_length"), 128)
+            .kv_u32(&k("feed_forward_length"), FFN as u32)
             .kv_u32(&k("attention.head_count"), 2)
             .kv_u32(&k("context_length"), 512)
             .kv_f32(&k("attention.layer_norm_rms_epsilon"), 1e-6)
@@ -1232,12 +1234,12 @@ mod tests {
         let of = |arch| Facts::of(&GgufFile::open(&toy(arch, Store::F32)).unwrap()).unwrap();
         let kv = LayerState { per_token: 64, fixed: 0 };
         let q = of("qwen2");
-        assert_eq!((q.hidden, q.heads, q.ffn, q.widest), (64, 2, 128, 64 * 128));
+        assert_eq!((q.hidden, q.heads, q.ffn, q.widest), (64, 2, 1024, 64 * 1024));
         assert_eq!(q.layers, [kv, kv]);
         assert_eq!(of("lfm2").layers, [LayerState { per_token: 0, fixed: 2 * 64 }, kv]);
         // The conv's three taps, and two heads of 32².
         assert_eq!(of("qwen35").layers, [LayerState { per_token: 0, fixed: 3 * 192 + 2 * 32 * 32 }, kv]);
-        assert_eq!(of("olmoe").ffn, 128);
+        assert_eq!(of("olmoe").ffn, 1024);
     }
 
     /// Whatever the model, serving it queues the full tune once, and the

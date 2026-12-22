@@ -1197,44 +1197,13 @@ impl LoadedQwen35 {
         self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self))
     }
 
-    /// The shared body of `forward` / `forward_advance`: runs the trunk,
-    /// and computes the final norm + `lm_head` only when `need_logits` —
-    /// a non-final prefill chunk advances every cache without paying the
-    /// head projection (~68 ms/call on the 27B's host head).
-    /// The forward over rows already in hidden space (image patches
-    /// spliced into a prompt), on the onboarded graph.
-    ///
-    /// # Panics
-    ///
-    /// On an empty span or a `cache` whose length is not the layer count.
-    pub fn forward_embeds(
-        &self,
-        x: Tensor<3>,
-        past: usize,
-        cache: &mut [Qwen35Kv],
-        device: &Device,
-        need_logits: bool,
-    ) -> Option<Tensor<2>> {
-        crate::onboard::run::forward_embeds_mapped(
-            self.onboarded(),
-            x,
-            past,
-            cache,
-            device,
-            need_logits,
-            hybrid_into,
-            hybrid_back,
-            || Qwen35Kv::Attn(None),
-        )
-    }
-
     /// Look `new_ids` up in the embedding table: `[1, t, hidden]` on
     /// `device`.
     ///
     /// Split out of [`Self::forward_impl`] so a caller can splice non-text
     /// rows into the sequence — image tokens from the vision tower — and
-    /// hand the result to [`Self::forward_embeds`]. Text-only decoding goes
-    /// through exactly the same code as before.
+    /// hand the result to the trunk. The parity reference's half of
+    /// [`crate::disk::token_rows`].
     ///
     /// # Panics
     ///
@@ -1242,8 +1211,8 @@ impl LoadedQwen35 {
     /// `i32`, so an id at or above 2^31 has no representation. Every real
     /// vocabulary is orders of magnitude below that, so this is a
     /// corrupt-id guard rather than a workload condition.
-    #[must_use]
-    pub fn embed(&self, new_ids: &[u32], device: &Device) -> Tensor<3> {
+    #[cfg(test)]
+    fn embed(&self, new_ids: &[u32], device: &Device) -> Tensor<3> {
         let t = new_ids.len();
         // The embedding may live on a different device from the rest of the
         // model (it is a gather, so it is often left on the host to keep VRAM
@@ -1544,48 +1513,6 @@ impl LoadedQwen35 {
                 .matmul(table.swap_dims(0, 1))
                 .to_device(&out_device)
         }
-    }
-}
-
-/// The static step is the onboarded graph's ([`crate::onboard::static_step`]):
-/// folds, split devices, the fused host `DeltaNet` step and the bounded head
-/// are graph nodes' static forms. This adapter maps the per-layer cache onto
-/// the graph's state. Like the dynamic path it is the plain forward (no
-/// `static_on` tuning gate), so a supported model always may take it.
-impl crate::capture::StaticDecode for LoadedQwen35 {
-    type State = crate::onboard::static_step::GraphStatic;
-
-    fn static_supported(&self, device: &Device) -> bool {
-        self.onboarded().static_form_ok(device)
-    }
-
-    fn static_capturable(&self, device: &Device) -> bool {
-        self.onboarded().static_capturable(device)
-    }
-
-    fn static_bounded_head(&self) -> bool {
-        self.onboarded().static_bounded_head()
-    }
-
-    fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        self.onboarded().static_bytes(slots, max_ctx, device)
-    }
-
-    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
-        self.onboarded().new_static(slots, max_ctx, device)
-    }
-
-    fn trained_context(&self) -> Option<usize> {
-        None
-    }
-
-    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, state: &mut Self::State, len: usize) -> Tensor<2> {
-        self.onboarded().step_static(tokens, positions, state, len)
-    }
-
-    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
-        let states: Vec<crate::onboard::NodeState> = crate::spec::SpecCache::snapshot(cache).into_iter().map(hybrid_into).collect();
-        self.onboarded().seed_static_states(state, slot, &states);
     }
 }
 
@@ -2599,6 +2526,13 @@ mod tests {
         }
     }
 
+    /// The graph a server decodes `m` with, its static step kept on.
+    fn served(m: &LoadedQwen35) -> crate::onboard::Graph {
+        let g = crate::onboard::ingest::qwen35(m);
+        g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        g
+    }
+
     /// The static step (both block kinds, several slots at once) computes
     /// the dynamic decode's logits: each slot prefilled on the dynamic path
     /// and seeded, then teacher-forced through the same tokens as a
@@ -2612,7 +2546,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
-        let m = toy_model();
+        let m = served(&toy_model());
         let device = crate::backend::cpu_device();
         let int = crate::backend::int_dtype(&device);
         let prompts: [&[u32]; 2] = [&[3, 17, 42], &[9, 60, 11, 5, 23]];
@@ -2645,7 +2579,7 @@ mod tests {
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap();
-            let vocab = m.config.vocab_size;
+            let vocab = m.vocab;
             for (slot, cache) in dynamic.iter_mut().enumerate() {
                 let want = m
                     .forward(
@@ -2685,6 +2619,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let prompt = [3u32, 14, 15, 9, 26];
         let runs: Vec<Vec<u32>> = [StepMode::Dynamic, StepMode::Static, StepMode::Captured]
@@ -2716,6 +2651,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let prompt = [3u32, 14, 15, 9, 26];
         let dynamic = greedy_decode(&m, &prompt, 1100, &device, StepMode::Dynamic);
@@ -2743,6 +2679,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let p = |at, prompt, max_tokens, cancel_at| Planned {
             at,
@@ -2825,6 +2762,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         assert!(m.static_supported(&device));
         assert!(
@@ -2872,6 +2810,7 @@ mod tests {
         let Some((m, card)) = split_toy() else {
             return;
         };
+        let m = served(&m);
         let host = crate::backend::cpu_device();
         assert!(m.static_supported(&card), "card and host");
         assert!(!m.static_capturable(&card), "layers on the host");
@@ -2919,6 +2858,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let greedy = SamplerOptions::greedy();
         let mut batch = Batcher::new(&m, &device, 4, StepMode::Static).expect("static path");
@@ -2961,6 +2901,7 @@ mod tests {
         use crate::decode::{Cancel, Finish, SamplerOptions};
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let greedy = SamplerOptions::greedy();
         let mut batch = Batcher::new(&m, &device, 4, StepMode::Static).expect("static path");
