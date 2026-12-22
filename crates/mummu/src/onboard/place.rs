@@ -52,8 +52,11 @@ pub struct State {
     settled: u64,
     /// Bytes per second uploads ran at (0: none measured).
     upload_bps: f64,
-    /// Auto is timing arms: nothing may move under it.
-    frozen: bool,
+    /// Auto is timing arms: nothing may move under it, and every arm is
+    /// solved for this one room. Read anew for each, two arms that are the
+    /// same plan differ by what the allocator held at that moment, and the
+    /// race compares noise (Qwen3.6-35B: 12 rows lost to 10).
+    racing: Option<u64>,
 }
 
 impl State {
@@ -331,7 +334,7 @@ pub fn place(g: &Graph) {
         predicted_s: 0.0,
         settled: 0,
         upload_bps: 0.0,
-        frozen: false,
+        racing: None,
     };
     // No reading, no room: a row always runs at home, an allocation that
     // fails cannot be taken back.
@@ -370,7 +373,7 @@ pub fn place(g: &Graph) {
 }
 
 fn arm_key(id: &str) -> String {
-    format!("place-arm-v1-{id}-{}", crate::backend::gpu_race().name)
+    format!("place-arm-v2-{id}-{}", crate::backend::gpu_race().name)
 }
 
 /// Apply `plan` and record what came of it.
@@ -423,7 +426,7 @@ pub fn knob(g: &Graph) -> Option<(crate::auto::Knob, Box<dyn Fn(usize)>, Box<dyn
         Box::new(move |s| {
             let mut slot = set.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(st) = slot.as_mut() else { return };
-            let (arm, room) = (plan::RACED[s.min(plan::RACED.len() - 1)], st.room().unwrap_or(0));
+            let (arm, room) = (plan::RACED[s.min(plan::RACED.len() - 1)], st.racing.or_else(|| st.room()).unwrap_or(0));
             let rows = st.problem_rows();
             let p = Problem { rows: &rows, rooms: &[room] }.solve(arm, &st.rates);
             settle(&set, st, p, room);
@@ -432,7 +435,7 @@ pub fn knob(g: &Graph) -> Option<(crate::auto::Knob, Box<dyn Fn(usize)>, Box<dyn
             let slot = may.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let st = slot.as_ref().ok_or("not placed")?;
             let arm = plan::RACED[s.min(plan::RACED.len() - 1)];
-            let (rows, room) = (st.problem_rows(), st.room().unwrap_or(0));
+            let (rows, room) = (st.problem_rows(), st.racing.or_else(|| st.room()).unwrap_or(0));
             let c = Problem { rows: &rows, rooms: &[room] }.candidates(&st.rates);
             if c.iter().any(|p| p.arm == arm) { Ok(()) } else { Err(format!("{arm:?} is the same plan as another, or far slower")) }
         }),
@@ -452,7 +455,7 @@ pub fn hold(g: &Graph, on: bool) {
         write(&arm_key(&st.id), &st.arm);
         st.say();
     }
-    st.frozen = on;
+    st.racing = on.then(|| st.room().unwrap_or(0));
 }
 
 fn fold(pool: &ExpertPool, st: &mut State) {
@@ -470,7 +473,7 @@ fn fold(pool: &ExpertPool, st: &mut State) {
 pub fn after_request(pool: &ExpertPool) {
     let mut slot = pool.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(st) = slot.as_mut() else { return };
-    if st.frozen {
+    if st.racing.is_some() {
         return;
     }
     fold(pool, st);

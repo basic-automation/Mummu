@@ -48,7 +48,7 @@ fn main() {
 
     let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
     let mut ttft = std::collections::BTreeMap::new();
-    for n in [128usize, 512] {
+    for n in [128usize, 512, 4096] {
         let p = ids(n);
         let mut c = m.new_cache();
         let t = Instant::now();
@@ -85,9 +85,10 @@ fn main() {
         eprintln!("[q4exp-bench] placement {p}");
     }
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_ms\":{:.1},\"ttft512_ms\":{:.1},\"tg\":{tg:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&128],
         ttft[&512],
+        ttft[&4096],
         status_mib("VmHWM:"),
         status_mib("RssAnon:"),
         mummu::vram::memory().map_or(0, |v| v.used >> 20)

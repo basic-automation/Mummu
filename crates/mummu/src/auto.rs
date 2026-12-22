@@ -1542,7 +1542,7 @@ fn race_threads(
 /// on the sample the arms are timed on, and nothing moves while they are.
 fn tune_placement(graph: &crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
     let Some((knob, set, may)) = crate::onboard::place::knob(graph) else { return Ok(()) };
-    let mut m = LmKnobs::new(graph, format!("graph-{id}-place-{}", crate::backend::gpu_race().name), prompt.to_vec(), device.clone(), vec![(knob, set)]);
+    let mut m = LmKnobs::new(graph, format!("graph-{id}-place2-{}", crate::backend::gpu_race().name), prompt.to_vec(), device.clone(), vec![(knob, set)]);
     m.may = Some(may);
     let key = format!("{KNOBS_KEY}-{}-{}", m.id, crate::persist::cpu_fingerprint());
     if crate::persist::read(&key).is_none() {
