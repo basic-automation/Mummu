@@ -195,6 +195,22 @@ fn ppl_loss_of(rows: &[f64]) -> (f64, f64) {
     (mean.exp() - 1.0, mean.exp() * (var / n).sqrt())
 }
 
+/// [`ppl_loss_of`] over several texts: rows of one text share its context
+/// and are correlated, so sigma is the larger of the per-row standard error
+/// and the one between texts (as `examples/xkl` measures it).
+fn ppl_loss_clustered(texts: &[Vec<f64>]) -> (f64, f64) {
+    let rows = texts.concat();
+    let (loss, by_row) = ppl_loss_of(&rows);
+    let c = texts.len() as f64;
+    if !loss.is_finite() || texts.len() < 2 {
+        return (loss, by_row);
+    }
+    let mean = rows.iter().sum::<f64>() / rows.len() as f64;
+    let ss = texts.iter().map(|t| t.iter().map(|k| k - mean).sum::<f64>().powi(2)).sum::<f64>();
+    let by_text = mean.exp() * (ss * c / (c - 1.0)).sqrt() / rows.len() as f64;
+    (loss, by_row.max(by_text))
+}
+
 /// Teacher-forced relative perplexity loss of `cand` vs `base` and its
 /// paired sigma. Under the reference's own next-token distribution the
 /// expected rise in mean NLL per token is exactly KL(base ‖ cand), so the
@@ -398,6 +414,14 @@ pub trait AutoModel {
     fn prepare_knobs(&mut self, _cached: Option<&str>) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Take the reference for [`Self::more_rows`]: called once per tune,
+    /// before any knob leaves exact (default: nothing to take).
+    ///
+    /// # Errors
+    /// The model fails.
+    fn prepare_judge(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// More judged rows, for a sample too short to resolve the quality
     /// budget: per-row KL(reference ‖ current settings) of part `part` of
     /// the sample ([`Output::Parts`]) on extra chunk `chunk`. `None`: the
@@ -460,8 +484,10 @@ thread_local! {
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
 /// v16: the trade carries the accumulated loss across knobs (v15 charged
 /// each knob with the earlier picks' loss). v17: an unresolved sample
-/// (sigma above [`RESOLVED_SIGMA`]) no longer calls a loss a tie. v18: such
-/// a sample is enlarged until it resolves ([`AutoModel::more_rows`]), and a
+/// (sigma above [`RESOLVED_SIGMA`]) no longer calls a loss a tie. v18: every
+/// lossy decision is judged on several drawn texts until its sigma resolves
+/// the budget ([`AutoModel::more_rows`]), batched rows included on the host
+/// (they were silently missing on a tuned pool), and a
 /// non-finite row is infinitely wrong (it scored as no loss).
 pub const KNOBS_KEY: &str = "knobs-v18";
 
@@ -483,34 +509,47 @@ fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
 
 /// `out` judged against `base`: its normalised distance (≤ 1 acceptable)
 /// and, for log-prob outputs, its `(relative PPL loss, paired sigma)`. A
-/// log-prob part whose sample does not resolve the quality budget (sigma
-/// above [`RESOLVED_SIGMA`]) is measured on more rows
-/// ([`AutoModel::more_rows`]), chunk by chunk, until it does, or until the
-/// loss is over the budget by more than a sigma, or no rows are left.
+/// log-prob part that shows any loss is measured on more texts
+/// ([`AutoModel::more_rows`]): at least [`JUDGE_MIN_CHUNKS`], then until
+/// sigma resolves the budget ([`RESOLVED_SIGMA`]) or the loss is over it by
+/// more than a sigma, at most [`JUDGE_CHUNKS`].
 fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Option<(f64, f64)>), String> {
     let pairs: Vec<(&Output, &Output)> = match (out, base) {
         (Output::Parts(a), Output::Parts(b)) if a.len() == b.len() => a.iter().zip(b).collect(),
         _ => vec![(out, base)],
     };
     let mut worst: Option<(f64, f64)> = None;
+    let clearly_over = |l: (f64, f64)| l.0 - l.1 > QUALITY_BUDGET;
     for (part, (a, b)) in pairs.into_iter().enumerate() {
         let (Output::Logits { rows: a, vocab }, Output::Logits { rows: b, .. }) = (a, b) else {
             return Ok((out.distance(base), out.ppl_loss(base)));
         };
-        let mut rows = logits_kl_rows(a, b, *vocab);
-        let mut l = ppl_loss_of(&rows);
+        // The sample is one easy text (the model's greedy answer to one
+        // prompt): it screens (no loss at all, or clearly over the budget),
+        // the drawn texts decide, when the model has them.
+        let screen = logits_kl_rows(a, b, *vocab);
+        let mut l = ppl_loss_of(&screen);
+        let mut rows = screen.len();
+        let mut texts: Vec<Vec<f64>> = Vec::new();
         for chunk in 0..JUDGE_CHUNKS {
-            if l.1 <= RESOLVED_SIGMA || l.0 - l.1 > QUALITY_BUDGET {
+            if screen.iter().all(|k| *k == 0.0) || clearly_over(l) && (texts.is_empty() || texts.len() >= JUDGE_MIN_CHUNKS) {
+                break;
+            }
+            if texts.len() >= JUDGE_MIN_CHUNKS && l.1 <= RESOLVED_SIGMA {
                 break;
             }
             let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.more_rows(part, chunk)))
                 .map_err(|_| "judging more rows panicked".to_string())??;
             let Some(more) = more else { break };
-            rows.extend(more);
-            l = ppl_loss_of(&rows);
+            if more.is_empty() {
+                break;
+            }
+            texts.push(more);
+            l = ppl_loss_clustered(&texts);
+            rows = texts.iter().map(Vec::len).sum();
         }
         if trace_on() && (l.0 > 0.0 || l.1 > 0.0) {
-            eprintln!("mummu::auto: part {part}: loss {:.3}% +/- {:.3}% on {} rows", l.0 * 100.0, l.1 * 100.0, rows.len());
+            eprintln!("mummu::auto: part {part}: loss {:.3}% +/- {:.3}% on {} rows of {} drawn texts", l.0 * 100.0, l.1 * 100.0, rows, texts.len());
         }
         if worst.is_none_or(|w| charged(l) > charged(w)) {
             worst = Some(l);
@@ -822,6 +861,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
         (None, None) => m.run_sample()?,
     };
+    m.prepare_judge()?;
     let busy = machine_busy(all);
     // One sample run's and one judgement's cost decide the check order
     // (the self-judgement also warms the judge's memo of the reference).
@@ -905,6 +945,12 @@ pub struct LmSample {
 /// rows, enough to resolve a loss near the 3% budget to 1%.
 const JUDGE_CHUNK: usize = 128;
 const JUDGE_CHUNKS: usize = 8;
+
+/// Independent texts any lossy decision needs, however tight its per-row
+/// sigma: one text's rows agree with each other, not with other texts.
+/// OLMoE's `moe-top-k` 7 read 1.1% +/- 0.3% on one greedy answer and cost
+/// 4.5% on wikitext.
+const JUDGE_MIN_CHUNKS: usize = 3;
 
 /// Tokens of a reference row kept individually ([`RefRow`]).
 const REF_TOP: usize = 1024;
@@ -1033,14 +1079,19 @@ impl LmSample {
         exact: &dyn Fn(&mut dyn FnMut()),
     ) -> Result<Vec<f64>, String> {
         let mut more = self.more.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while more.len() <= chunk {
+        if more.len() <= chunk {
+            // Going exact and back can be dear (a precision knob rebuilds
+            // every weight): once, for all the chunks a judgement may use.
             let mut drawn = Err(String::new());
             // Caught here so `exact` always puts the knobs back.
             exact(&mut || {
-                drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.draw_chunk(m, more.len(), device)))
-                    .unwrap_or_else(|_| Err("drawing a judge chunk panicked".into()));
+                let rest = more.len()..JUDGE_CHUNKS;
+                drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rest.map(|c| self.draw_chunk(m, c, device)).collect::<Result<Vec<_>, _>>()
+                }))
+                .unwrap_or_else(|_| Err("drawing a judge chunk panicked".into()));
             });
-            more.push(drawn?);
+            more.extend(drawn?);
         }
         let c = &more[chunk];
         if part == 1 {
@@ -1153,6 +1204,14 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
             f(setting);
             self.set.borrow_mut()[knob] = setting;
         }
+    }
+    fn prepare_judge(&self) -> Result<(), String> {
+        let mut more = self.sample.more.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while more.len() < JUDGE_MIN_CHUNKS {
+            let c = self.sample.draw_chunk(self.model, more.len(), &self.device)?;
+            more.push(c);
+        }
+        Ok(())
     }
     fn more_rows(&self, part: usize, chunk: usize) -> Result<Option<Vec<f64>>, String> {
         let exact = |work: &mut dyn FnMut()| {
@@ -2167,6 +2226,16 @@ mod knob_tests {
         }
     }
 
+    #[test]
+    fn sigma_counts_texts_not_only_rows() {
+        // Two texts that agree inside and differ from each other.
+        let t = [vec![0.0; 100], vec![0.04; 100]];
+        let (l, s) = ppl_loss_clustered(&t);
+        assert!((l - (0.02f64.exp() - 1.0)).abs() < 1e-12);
+        assert!((s - 0.02 * 0.02f64.exp()).abs() < 1e-9, "{s}");
+        assert!(ppl_loss_of(&t.concat()).1 < 0.1 * s);
+    }
+
     /// Setting 1 is faster and truly loses `loss`; the short sample (two
     /// rows, one far off) cannot tell, the extra rows can.
     struct Short {
@@ -2208,7 +2277,7 @@ mod knob_tests {
             let mut m = Short { s: 0, loss, chunks: std::cell::Cell::new(0) };
             let base = m.run_sample().unwrap();
             assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), pick, "loss {loss}");
-            assert!((1..JUDGE_CHUNKS).contains(&m.chunks.get()));
+            assert!((JUDGE_MIN_CHUNKS..=JUDGE_CHUNKS).contains(&m.chunks.get()));
         }
     }
 

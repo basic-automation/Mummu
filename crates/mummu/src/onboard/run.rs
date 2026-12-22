@@ -349,7 +349,13 @@ impl Graph {
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            return p.install(|| self.run_scoped(ids, embeds, past, cache, device, until));
+            // The worker is another thread: the every-row scope of
+            // `forward_rows` (a thread-local) goes with the forward.
+            let all = crate::models::AllRows::active();
+            return p.install(|| {
+                let _rows = crate::models::AllRows::carry(all);
+                self.run_scoped(ids, embeds, past, cache, device, until)
+            });
         }
         self.run_scoped(ids, embeds, past, cache, device, until)
     }

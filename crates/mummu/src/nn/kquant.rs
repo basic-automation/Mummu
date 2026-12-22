@@ -228,13 +228,19 @@ impl KQuantWeight {
     /// `[in, out]` (row-major).
     #[must_use]
     pub fn dequantize_in_out(&self) -> Vec<f32> {
-        let rows = crate::gguf::dequantize(self.kind.ggml(), &self.bytes).expect("whole blocks");
+        use rayon::prelude::*;
+        // Transposed in parallel, a few input columns at a time (a straight
+        // double loop misses the cache on every store).
+        const COLS: usize = 16;
+        let rows = self.dequantize_out_in();
         let mut t = vec![0f32; rows.len()];
-        for (o, row) in rows.chunks_exact(self.inp).enumerate() {
-            for (i, v) in row.iter().enumerate() {
-                t[i * self.out + o] = *v;
+        t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
+            for (o, row) in rows.chunks_exact(self.inp).enumerate() {
+                for (i, v) in row[b * COLS..].iter().take(COLS).enumerate() {
+                    dst[i * self.out + o] = *v;
+                }
             }
-        }
+        });
         t
     }
 
@@ -1779,7 +1785,11 @@ impl Site {
                 let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
                 if let Some(r) = route_verdict(&key) {
                     self.route[b].store(r, Ordering::Relaxed);
-                    return if r == 2 { self.dequantized(x) } else { self.integer(x) };
+                    return match r {
+                        2 => self.dequantized(x),
+                        3 => self.panels(x),
+                        _ => self.integer(x),
+                    };
                 }
                 // Race on the device clock: warm each arm, then the best
                 // of three synced runs (a read-back alone does not bound
