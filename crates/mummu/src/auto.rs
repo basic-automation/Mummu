@@ -456,6 +456,11 @@ pub struct Knob {
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
+/// A setting whose sample takes this many times the incumbent's, twice in
+/// a row (the first run may build its weights or kernels), cannot win any
+/// race: it is dropped before its quality is judged, the dear part.
+pub const HOPELESS_SLOWDOWN: f64 = 2.0;
+
 /// The speed trade's noise floor: an end-to-end gain below this share is
 /// not a gain (a best-of-two interleaved race repeats within ~0.5%).
 /// Finer than [`KNOB_SPEED_MARGIN`], which guards lossless picks: with a 3%
@@ -468,6 +473,8 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// The incumbent's sample time this tune (seconds; infinite: unknown).
+    static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
 }
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
@@ -652,7 +659,18 @@ pub fn search_knob_ordered<M: AutoModel>(
         m.set_knob(knob, s);
         // A setting whose sample fails (cannot allocate, panics) is not a
         // candidate: back to the incumbent, try the next.
-        let out = match timed(m) {
+        let hopeless = HOPELESS_SLOWDOWN * INCUMBENT_S.with(std::cell::Cell::get);
+        let sampled = timed(m).and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
+        let out = match sampled {
+            Ok((t, _)) if !inside && t > hopeless => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: {:.1} ms, hopeless", m.describe_knob(knob, s), t * 1e3);
+                }
+                if s == 1 {
+                    break; // the mildest step buys nothing: skip the family
+                }
+                continue;
+            }
             Ok((_, out)) => out,
             Err(e) => {
                 if trace {
@@ -721,6 +739,7 @@ pub fn search_knob_ordered<M: AutoModel>(
                 continue;
             }
         };
+        INCUMBENT_S.with(|c| c.set(tc.min(t)));
         // The trade (user rule, 2026-12-19): % speed vs % quality.
         let gain = tc / t - 1.0;
         let take = match dq {
@@ -868,6 +887,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let t = std::time::Instant::now();
     let _ = m.run_sample()?;
     let run_s = t.elapsed().as_secs_f64();
+    INCUMBENT_S.with(|c| c.set(run_s));
     let t = std::time::Instant::now();
     let _ = base.distance(&base);
     let order = JudgeOrder::for_costs(run_s, t.elapsed().as_secs_f64());
@@ -2223,6 +2243,22 @@ mod knob_tests {
             let full = logits_kl_rows(&q, &p, vocab)[0];
             let kl = RefRow::new(&p).kl(&q);
             assert!(kl <= full + 1e-6 && kl > 0.99 * full, "vocab {vocab}: {kl} vs {full}");
+        }
+    }
+
+    #[test]
+    fn a_hopelessly_slow_setting_is_not_judged() {
+        // The incumbent samples in 20 ms; setting 1 takes 10 ms, far under
+        // twice that, and is judged. Against a 1 ms incumbent it is not.
+        for (incumbent, judged) in [(0.02, true), (0.001, false)] {
+            QUALITY_USED.with(|c| c.set(0.0));
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            let mut m = Short { s: 0, loss: 0.005, chunks: std::cell::Cell::new(0) };
+            let base = m.run_sample().unwrap();
+            INCUMBENT_S.with(|c| c.set(incumbent));
+            let pick = search_knob(&mut m, 0, 2, &base).unwrap();
+            INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+            assert_eq!((pick, m.chunks.get() > 0), (usize::from(judged), judged));
         }
     }
 
