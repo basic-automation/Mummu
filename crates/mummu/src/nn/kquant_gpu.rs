@@ -129,10 +129,13 @@ pub fn device_bytes(w: &KQuantWeight) -> u64 {
 }
 
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
-/// in parallel and uploaded.
+/// in parallel and uploaded. An exact-size allocation of its own
+/// ([`crate::backend::persistent`]): weights live as long as the model, and
+/// in the sliced pages they left a quarter of the card's reserved memory
+/// empty (Qwen4-35B-A3B: 8.0 GB of blocks in 11.3 GB).
 fn upload_words(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
     let (words, row) = layout_words(&[w]);
-    Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32))
+    crate::backend::persistent(device, || Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32)))
 }
 
 /// The device words of equal weights `ws` back to back, and words per row.

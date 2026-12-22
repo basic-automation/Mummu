@@ -3,7 +3,7 @@
 //! greedily (does it generate correctly?), then time load, prefill (TTFT =
 //! prefill plus one decode step) at 128/512 tokens and decode steps.
 //!
-//! `q4exp-bench <gguf> [cpu|gpu] [decode steps] [tuned]` -> the answer on
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned]` -> the answer on
 //! stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use synthetic token ids
 //! (vocab-safe, repeating 1000..21000 pattern).
 
@@ -23,9 +23,14 @@ fn status_mib(key: &str) -> f64 {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let path = std::path::PathBuf::from(&a[1]);
-    let gpu = a.get(2).map(String::as_str) == Some("gpu");
     let steps: usize = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(32);
-    let device = if gpu { mummu::backend::gpu_device() } else { mummu::backend::cpu_device() };
+    let device = match a.get(2).map_or("cpu", String::as_str) {
+        "cpu" => mummu::backend::cpu_device(),
+        "gpu" => mummu::backend::gpu_device(),
+        #[cfg(feature = "cuda")]
+        "cuda" => mummu::backend::cuda_device(),
+        d => panic!("device {d}: cpu, gpu or cuda"),
+    };
     let t0 = Instant::now();
     let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
     let load_s = t0.elapsed().as_secs_f64();
