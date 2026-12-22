@@ -266,8 +266,9 @@ impl Graph {
 
     /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
     /// transients (every attention node's scores, softmax and mask over
-    /// `t x (past + t)`, and the head's logits rows) would exceed half the
-    /// accelerator's free memory, then the largest power of two that fits
+    /// `t x (past + t)`, and the logits when every row is asked for) would
+    /// exceed half the memory available there ([`crate::vram::available_on`]),
+    /// then the largest power of two that fits
     /// (at least 64). Host runs and graphs whose state cannot advance a
     /// piece at a time run in one shot.
     fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
@@ -306,11 +307,13 @@ impl Graph {
                 _ => None,
             })
             .sum();
+        // Logits: one row, unless the caller asked for every row.
+        let head = if crate::models::AllRows::active() { self.vocab as u64 } else { 0 };
         let bytes = |c: usize| -> u64 {
             let c = c as u64;
-            4 * c * ((past as u64 + c) * (3 * heads + 1) + self.vocab as u64 + routed + kv)
+            4 * c * ((past as u64 + c) * (3 * heads + 1) + head + routed + kv)
         };
-        let Some(free) = crate::vram::memory().map(|m| m.free / 2) else {
+        let Some(free) = crate::vram::available_on(device).map(|m| m / 2) else {
             return t;
         };
         if bytes(t) <= free {
