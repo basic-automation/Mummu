@@ -1400,7 +1400,7 @@ fn hotness_for(pool: &crate::nn::ExpertPool, id: &str) -> Vec<u64> {
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
 /// - pools whose units stage (every expert kind that can be copied or read
-///   ahead): lookahead prefetch, the miss split onto `device` and expert
+///   ahead) and live on one device: lookahead prefetch, the miss split onto `device` and expert
 ///   placement (lossless, on only when measured faster).
 ///
 /// Every lossy setting is judged by the model's own sample through the
@@ -1423,7 +1423,7 @@ pub fn pool_knobs(
         }
         None => {}
     }
-    if pool.stageable() {
+    if pool.stageable() && !spans_devices(pool) {
         knobs.push(prefetch_knob(Arc::clone(pool)));
         // A model running on the host still has the machine's GPU: the
         // miss split and a placement tier may use it (judged by speed like
@@ -1458,6 +1458,16 @@ pub fn pool_knobs(
         }
     }
     knobs
+}
+
+/// Are `pool`'s units already tiered over several devices? Then its loader
+/// placed them (and re-tiers them, [`crate::nn::ExpertPool::placement_step`]):
+/// staging copies on top would move units between two GPU runtimes, which
+/// has no direct copy.
+fn spans_devices(pool: &crate::nn::ExpertPool) -> bool {
+    let mut devices = (0..pool.num_layers()).flat_map(|l| (0..pool.row_len(l)).map(move |e| pool.home(l, e).tier().device));
+    let first = devices.next();
+    devices.any(|d| Some(d) != first)
 }
 
 /// The GPU a model running on the host may also use (`None`: the run
@@ -2006,6 +2016,26 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
+    }
+
+    /// A pool its loader already tiered over several devices gets no staging
+    /// knob; the same units on one device do.
+    #[test]
+    fn a_pool_tiered_over_devices_is_not_staged_again() {
+        use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+        let dev = crate::backend::cpu_device();
+        let pool = |second: usize| {
+            let unit = |device| {
+                let w = |d| burn::module::Param::from_tensor(burn::tensor::Tensor::<2>::zeros(d, &dev));
+                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]) };
+                let tier = crate::tier::Tier { device, precision: crate::pack::Precision::F32 };
+                Arc::new(DeviceExpert::new(weights, dev.clone(), tier, 64)) as Arc<dyn ExpertExec>
+            };
+            Arc::new(ExpertPool::new(vec![vec![unit(0), unit(second)]]))
+        };
+        let names = |p: &Arc<ExpertPool>| pool_knobs(p, Some(2), &dev, "span").into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
+        assert!(names(&pool(0)).iter().any(|n| n == "hot-placement"));
+        assert_eq!(names(&pool(1)), ["moe-top-k-2"]);
     }
 
     #[test]
