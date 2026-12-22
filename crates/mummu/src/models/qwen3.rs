@@ -416,23 +416,6 @@ pub fn load_trunk_from_dir(dir: &Path, device: &Device) -> Result<crate::onboard
     Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
 }
 
-/// [`load_trunk_from_dir`] for a single **GGUF** file (the `*-Embedding-GGUF`
-/// releases). An `output.weight` in the file is left unread.
-///
-/// # Errors
-///
-/// As [`load_from_gguf`].
-pub fn load_trunk_from_gguf(path: &Path, device: &Device) -> Result<crate::onboard::Graph, ImportError> {
-    let parse = |reason: String| ImportError::Parse {
-        file: path.to_path_buf(),
-        reason,
-    };
-    let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
-    let config = Qwen3Config::from_gguf(&f).map_err(parse)?;
-    let model = crate::import::load_gguf(build_with_head(&config, device, false), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
-    Ok(crate::onboard::ingest::qwen3_stack(&model, &config, false))
-}
-
 /// GGUF (llama.cpp `qwen3` arch) tensor names → the HF checkpoint names the
 /// safetensors remap chain handles. `None` for anything unrecognized.
 fn gguf_tensor_to_hf(info: &GgufTensorInfo) -> Option<GgufMap> {
@@ -505,20 +488,6 @@ impl LoadedQwen3 {
     /// head; never the embedding) to `policy`, in place — the packed
     /// GEMV/GEMM path of [`crate::nn::linear`] then reads the stored
     /// nibbles. A float policy leaves the model as loaded.
-    /// Let auto decide the static (captured) decode step on this machine
-    /// ([`crate::onboard::static_step::tune`]); cached per weights `id`.
-    ///
-    /// # Errors
-    /// A decode fails.
-    pub fn tune_static(
-        &self,
-        id: &str,
-        prompt: &[u32],
-        device: &Device,
-    ) -> Result<crate::onboard::static_step::StaticVerdict, String> {
-        crate::onboard::static_step::tune(self.onboarded(), id, prompt, 16, device)
-    }
-
     pub fn quantize_linears(&mut self, policy: crate::quant::QuantPolicy) {
         self.graph = std::sync::OnceLock::new();
         let q = |l: &mut Linear| {
@@ -646,8 +615,10 @@ impl crate::capture::StaticDecode for LoadedQwen3 {
 
 /// A small random Qwen3 with no EOS (a decode always runs its full length),
 /// for tests elsewhere in the crate.
-#[cfg(test)]
-pub(crate) fn toy_for_tests(device: &Device) -> LoadedQwen3 {
+#[cfg(any(test, feature = "toy-models"))]
+#[doc(hidden)]
+#[must_use]
+pub fn toy_for_tests(device: &Device) -> LoadedQwen3 {
     let config = Qwen3Config {
         vocab_size: 64,
         hidden_size: 16,

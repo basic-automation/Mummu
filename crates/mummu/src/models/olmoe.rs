@@ -657,6 +657,39 @@ impl LoadedOlmoe {
     }
 }
 
+/// A random-weight toy `MoE` (4 experts, top-2, untied head) without an EOS
+/// id, for tests elsewhere.
+#[cfg(any(test, feature = "toy-models"))]
+#[doc(hidden)]
+#[must_use]
+pub fn toy_for_tests(device: &Device) -> LoadedOlmoe {
+    let config = OlmoeConfig {
+        vocab_size: 64,
+        hidden_size: 16,
+        intermediate_size: 8,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 4,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        norm_topk_prob: false,
+        rms_norm_eps: 1e-5,
+        rope_theta: 1e4,
+        rope_scaling: None,
+        max_position_embeddings: Some(512),
+        sliding_window: None,
+        tie_word_embeddings: false,
+        eos_token_id: EosIds::None,
+    };
+    LoadedOlmoe {
+        model: build(&config, true, Experts::Fused, device),
+        config,
+        tokenizer_config: None,
+        pool: None,
+        graph: std::sync::OnceLock::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,24 +737,7 @@ mod tests {
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
     fn toy_config() -> OlmoeConfig {
-        OlmoeConfig {
-            vocab_size: 64,
-            hidden_size: 16,
-            intermediate_size: 8,
-            num_hidden_layers: 2,
-            num_attention_heads: 4,
-            num_key_value_heads: 4,
-            num_experts: 4,
-            num_experts_per_tok: 2,
-            norm_topk_prob: false,
-            rms_norm_eps: 1e-5,
-            rope_theta: 1e4,
-            rope_scaling: None,
-            max_position_embeddings: Some(512),
-            sliding_window: None,
-            tie_word_embeddings: false,
-            eos_token_id: EosIds::One(2),
-        }
+        OlmoeConfig { eos_token_id: EosIds::One(2), ..toy_config_without_eos() }
     }
 
     /// [`toy_config`] with no EOS id, for tests that need a decode to run its
@@ -729,10 +745,7 @@ mod tests {
     /// about one draw in 17 makes EOS (2) one of the first four greedy
     /// tokens, which stops the decode short of the bound.
     fn toy_config_without_eos() -> OlmoeConfig {
-        OlmoeConfig {
-            eos_token_id: EosIds::None,
-            ..toy_config()
-        }
+        toy_for_tests(&crate::backend::cpu_device()).config
     }
 
     #[test]
@@ -878,9 +891,8 @@ mod tests {
     }
 
     /// The pooled olmoe: lookahead prefetch and the miss split on a staging
-    /// pool leave the logits unchanged; `auto_tune` offers every pooled knob
-    /// (top-k, prefetch, miss split, hot placement) and keeps the output
-    /// acceptable.
+    /// pool leave the logits unchanged; the shared tuner offers every pool knob
+    /// (top-k, prefetch, miss split, hot placement) beside the graph's own.
     #[test]
     fn pooled_olmoe_knobs_are_lossless_and_tunable() {
         use crate::nn::{DeviceExpert, ExpertExec};
@@ -925,7 +937,7 @@ mod tests {
             );
         }
         let pool = Arc::new(ExpertPool::new(rows));
-        let pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
+        let mut pooled = LoadedOlmoe { model: split, config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
             .with_pool(Arc::clone(&pool));
         let prompt = [3u32, 14, 15, 9, 26];
         let run = |m: &LoadedOlmoe| {
@@ -944,9 +956,14 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
         crate::persist::set_dir(tmp.clone());
-        let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
         let gpu = usize::from(crate::auto::accelerator(&device).is_some());
-        assert_eq!(picks.len(), 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
+        let offered = crate::auto::pool_knobs(&pool, Some(pooled.config.num_experts_per_tok), &device, "toy").len();
+        assert_eq!(offered, 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
+        pooled.onboarded();
+        let graph = pooled.graph.get_mut().unwrap();
+        let picks = crate::auto::tune_graph(graph, "olmoe-toy", prompt.to_vec(), &device).unwrap();
+        assert!(picks.len() > offered, "the pool's knobs and the host paths': {picks:?}");
+        assert!(crate::auto::knobs_cached("graph-olmoe-toy"));
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1921,34 +1938,5 @@ impl LoadedOlmoe {
         self.pool = Some(pool);
         self.graph = std::sync::OnceLock::new();
         self
-    }
-
-    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
-    /// speed, the pooled `MoE` knobs ([`crate::auto::pooled_moe_knobs`]):
-    /// routed top-k (lossy), and for a staging pool lookahead prefetch, the
-    /// miss split and hot placement onto `device` (lossless). A model
-    /// without a pool has nothing to tune (its fused bank computes every
-    /// expert whatever k is). The placement budget is decided from free memory.
-    ///
-    /// # Errors
-    /// The sample fails.
-    pub fn auto_tune(
-        &self,
-        id: &str,
-        prompt: Vec<u32>,
-        device: &Device,
-    ) -> Result<Vec<usize>, String> {
-        let Some(pool) = &self.pool else {
-            return Ok(Vec::new());
-        };
-        let id = format!("olmoe-{id}");
-        let mut m = crate::auto::LmKnobs {
-            model: self,
-            sample: crate::auto::LmSample::new(prompt, crate::auto::LM_SAMPLE_STEPS),
-            device: device.clone(),
-            knobs: crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id),
-            id,
-        };
-        crate::auto::tune_knobs(&mut m)
     }
 }
