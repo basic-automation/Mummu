@@ -22,12 +22,13 @@ pub enum NodeState {
     Index(crate::nn::qsa::QsaState),
 }
 
-/// A PLE node's state: the conv history (made on first use) and the last
-/// `ngram - 1` token ids the hash reads.
+/// A PLE node's state: the conv history (made on first use), the last
+/// `ngram - 1` token ids the hash reads, and how many tokens it has seen.
 #[derive(Clone, Default)]
 pub struct PleState {
     pub conv: Option<crate::nn::ple::PleConvState>,
     pub history: Vec<u32>,
+    pub seen: usize,
 }
 
 impl NodeState {
@@ -730,8 +731,11 @@ impl Graph {
                     x.narrow(1, start, n)
                 }
                 Block::Ple(p) => match cx {
-                    Exec::Dynamic { ids, cache, .. } => {
+                    Exec::Dynamic { ids, cache, past, .. } => {
                         let NodeState::Ple(st) = &mut cache.states[p.state] else { unreachable!("checked by finalize") };
+                        // Positional state: a `past` it has not seen would
+                        // hash the wrong n-grams.
+                        assert_eq!(*past, st.seen, "PLE forward at {past} but the cache holds {} tokens", st.seen);
                         let emb = p
                             .input
                             .table
@@ -741,6 +745,7 @@ impl Graph {
                         let y = p.block.forward(arg(0), emb, conv);
                         if p.advance {
                             p.input.hash.advance_history(&mut st.history, ids);
+                            st.seen += ids.len();
                         }
                         y
                     }
@@ -754,6 +759,7 @@ impl Graph {
                             let y = p.block.forward(xs, emb, conv);
                             if p.advance {
                                 p.input.hash.advance_history(&mut ps.history, &id);
+                                ps.seen += 1;
                             }
                             y
                         })

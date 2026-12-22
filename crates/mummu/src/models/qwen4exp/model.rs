@@ -40,19 +40,16 @@ use burn::tensor::{Int, TensorData, activation};
 use super::Qwen4expConfig;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::kquant::{self, KQuantWeight};
-use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleInput, PleTable, PleWeights};
+use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleHash, PleInput, PleTable, PleWeights};
 #[cfg(test)]
 use crate::onboard::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
 use crate::import::{device_tensor, linear_weight};
-use crate::nn::{
-    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache,
-};
-use crate::nn::SwiGluMlp;
+use crate::nn::{GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, SwiGluMlp};
 #[cfg(test)]
-use crate::nn::{PositionTables, causal_mask, linear2, rope_tables};
+use crate::nn::{DeltaState, HybridCache, PositionTables, causal_mask, linear2, ple::PleConvState, rope_tables};
 use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
@@ -474,19 +471,15 @@ impl LoadedQwen4exp {
     }
 }
 
-/// Per-generation state: one KV cache or `DeltaNet` state per layer, the PLE
-/// conv history (9 columns of `H·E`), the last `ngram-1` token ids the PLE
-/// hash reads, and how many tokens have been consumed.
-pub struct Qwen4expCache {
-    pub layers: Vec<HybridCache>,
-    pub ple_conv: Option<PleConvState>,
-    pub ple_history: Vec<u32>,
-    /// One QSA indexer state per indexed attention layer, in layer order.
-    pub index: Vec<crate::nn::qsa::QsaState>,
-    /// The last forward's trunk residual rows `[rows, H·E]` (only with MTP
-    /// blocks: the MTP drafter's `h`).
-    pub hidden: Option<Tensor<2>>,
-    pub position: usize,
+/// The reference forward's state: one KV cache or `DeltaNet` state per
+/// layer, the PLE conv history, the last `ngram-1` token ids the PLE hash
+/// reads, and how many tokens have been consumed.
+#[cfg(test)]
+pub(crate) struct ReferenceCache {
+    layers: Vec<HybridCache>,
+    ple_conv: Option<PleConvState>,
+    ple_history: Vec<u32>,
+    position: usize,
 }
 
 /// The PLE hash and table exist only where the config has a PLE layer, and
@@ -944,76 +937,6 @@ impl LoadedQwen4exp {
 
 }
 
-impl LoadedQwen4exp {
-    /// The argument contract of one forward call, checked before any work.
-    fn check_forward_args(&self, t: usize, past: usize, cache: &Qwen4expCache) {
-        let cfg = &self.config;
-        assert!(t >= 1, "qwen4exp forward: need at least one token");
-        assert_eq!(
-            cache.layers.len(),
-            cfg.num_layers,
-            "qwen4exp forward: cache has the wrong layer count"
-        );
-        // The PLE hash and conv history are positional state: a `past` that
-        // disagrees with what the cache consumed would hash wrong n-grams.
-        assert_eq!(
-            past, cache.position,
-            "qwen4exp forward: past {past} but the cache holds {} tokens",
-            cache.position
-        );
-    }
-
-    /// One forward through the graph over `cache` (its per-layer states,
-    /// PLE history and position moved in and back out).
-    fn forward_graph(&self, ids: &[u32], past: usize, cache: &mut Qwen4expCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
-        use crate::onboard::{NodeState, PleState};
-        self.check_forward_args(ids.len(), past, cache);
-        let g = self.onboarded();
-        let mut states: Vec<NodeState> = cache
-            .layers
-            .drain(..)
-            .map(|l| match l {
-                HybridCache::Attn(kv) => NodeState::Kv(kv),
-                HybridCache::Delta(d) => NodeState::Delta(d),
-            })
-            .collect();
-        if self.ple.is_some() {
-            states.push(NodeState::Ple(PleState { conv: cache.ple_conv.take(), history: std::mem::take(&mut cache.ple_history) }));
-        }
-        let n_index = self.model.layers.iter().filter(|l| l.indexer.is_some()).count();
-        if cache.index.len() < n_index {
-            cache.index.resize_with(n_index, Default::default);
-        }
-        states.extend(cache.index.drain(..).map(NodeState::Index));
-        debug_assert_eq!(states.len(), g.state.len(), "qwen4exp cache matches the graph's state");
-        let mut gc = crate::onboard::GraphCache { states, tap: None };
-        let out = if need_logits {
-            Some(g.forward(ids, past, &mut gc, device))
-        } else {
-            g.forward_advance(ids, past, &mut gc, device);
-            None
-        };
-        cache.hidden = gc.tap.take().map(|t| {
-            let [_, n, d] = t.dims();
-            t.reshape([n, d])
-        });
-        for s in gc.states {
-            match s {
-                NodeState::Kv(kv) => cache.layers.push(HybridCache::Attn(kv)),
-                NodeState::Delta(d) => cache.layers.push(HybridCache::Delta(d)),
-                NodeState::Ple(p) => {
-                    cache.ple_conv = p.conv;
-                    cache.ple_history = p.history;
-                }
-                NodeState::Index(ix) => cache.index.push(ix),
-                NodeState::Conv(_) | NodeState::Memory(_) => unreachable!("qwen4exp has no short-conv or memory state"),
-            }
-        }
-        cache.position += ids.len();
-        out
-    }
-}
-
 #[cfg(test)]
 impl LoadedQwen4exp {
     /// The token embeddings of `ids`, replicated into the `H` residual
@@ -1052,7 +975,7 @@ impl LoadedQwen4exp {
         block: &PleBlock,
         res: Tensor<3>,
         ids: &[u32],
-        cache: &mut Qwen4expCache,
+        cache: &mut ReferenceCache,
         device: &Device,
     ) -> Tensor<3> {
         let ple = self
@@ -1193,18 +1116,29 @@ impl LoadedQwen4exp {
         logits
     }
 
+    pub(crate) fn reference_cache(&self) -> ReferenceCache {
+        ReferenceCache {
+            layers: (0..self.config.num_layers)
+                .map(|l| if self.config.is_attention(l) { HybridCache::Attn(None) } else { HybridCache::Delta(DeltaState::empty()) })
+                .collect(),
+            ple_conv: self.model.layers.iter().find_map(|l| l.ple.as_ref()).map(|b| b.new_state(1)),
+            ple_history: Vec::new(),
+            position: 0,
+        }
+    }
+
     /// The reference forward (see the impl's docs).
     pub(crate) fn forward_reference(
         &self,
         ids: &[u32],
         past: usize,
-        cache: &mut Qwen4expCache,
+        cache: &mut ReferenceCache,
         device: &Device,
         need_logits: bool,
     ) -> Option<Tensor<2>> {
         let cfg = &self.config;
         let t = ids.len();
-        self.check_forward_args(t, past, cache);
+        assert_eq!(past, cache.position, "reference forward: past and cache disagree");
         if let Some(limit) = cfg.dense_attention_limit() {
             // This reference is dense: exact only while QSA keeps every cell.
             assert!(past + t <= limit, "qwen4exp reference: {past}+{t} tokens exceed the dense bound {limit}");
@@ -1238,62 +1172,28 @@ impl LoadedQwen4exp {
     }
 }
 
+/// The graph's own surface: this type adds no path of its own.
 impl CausalLm for LoadedQwen4exp {
-    type Cache = Qwen4expCache;
+    type Cache = crate::onboard::GraphCache;
 
-    fn new_cache(&self) -> Qwen4expCache {
-        Qwen4expCache {
-            layers: (0..self.config.num_layers)
-                .map(|l| {
-                    if self.config.is_attention(l) {
-                        HybridCache::Attn(None)
-                    } else {
-                        HybridCache::Delta(DeltaState::empty())
-                    }
-                })
-                .collect(),
-            ple_conv: self
-                .model
-                .layers
-                .iter()
-                .find_map(|l| l.ple.as_ref())
-                .map(|b| b.new_state(1)),
-            ple_history: Vec::new(),
-            index: Vec::new(),
-            hidden: None,
-            position: 0,
-        }
+    fn new_cache(&self) -> Self::Cache {
+        self.onboarded().new_cache()
     }
 
-    fn forward(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Qwen4expCache,
-        device: &Device,
-    ) -> Tensor<2> {
-        self.forward_graph(new_ids, past, cache, device, true)
-            .expect("forward_graph returns logits when asked")
+    fn forward(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) -> Tensor<2> {
+        self.onboarded().forward(new_ids, past, cache, device)
     }
 
-    fn forward_advance(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Qwen4expCache,
-        device: &Device,
-    ) {
-        let _ = self.forward_graph(new_ids, past, cache, device, false);
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        self.onboarded().forward_advance(new_ids, past, cache, device);
     }
 
-    /// The tokenizer EOS (248046, `<|im_end|>`) and the PLE reset token
-    /// (248044, `<|endoftext|>`): either ends a generation.
     fn is_eos(&self, id: u32) -> bool {
-        id == self.config.eos_token_id || id == self.config.ple_eos_token_id
+        self.onboarded().is_eos(id)
     }
 
-    fn last_hidden(&self, cache: &Qwen4expCache) -> Option<Tensor<2>> {
-        cache.hidden.clone()
+    fn last_hidden(&self, cache: &Self::Cache) -> Option<Tensor<2>> {
+        self.onboarded().last_hidden(cache)
     }
 
     fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
@@ -1318,7 +1218,7 @@ mod tests {
             .expect("a first shard");
         let device = crate::backend::cpu_device();
         let m = load_from_gguf(&first, &device).expect("load");
-        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let (mut a, mut b) = (m.reference_cache(), m.new_cache());
         let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
         crate::onboard::tests::real_parity(
             "qwen4exp real",
@@ -1400,7 +1300,7 @@ mod tests {
         let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
-        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let (mut a, mut b) = (m.reference_cache(), m.new_cache());
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
         let ra = v(m.forward_reference(&IDS[..5], 0, &mut a, &device, true).unwrap());
         let rb = v(m.forward(&IDS[..5], 0, &mut b, &device));

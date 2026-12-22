@@ -42,7 +42,7 @@ pub mod model;
 /// Re-exported from [`crate::nn::ple`] (generic).
 pub use crate::nn::ple;
 
-pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expCache, Qwen4expLayer, load_from_gguf};
+pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expLayer, load_from_gguf};
 
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, GqaAttentionConfig, HeadShape};
