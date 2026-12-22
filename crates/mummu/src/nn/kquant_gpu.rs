@@ -252,8 +252,11 @@ impl GpuWeight {
     }
 }
 
-/// Most f32 bytes [`GpuWeight::dequantized`] holds at once.
-const DEQUANT_SLAB_BYTES: usize = 128 << 20;
+/// Most f32 bytes [`GpuWeight::dequantized`] holds at once. Small enough for
+/// the allocator's middle pages: a sliced pool serves tensors of up to a
+/// quarter of its page, and above 1/256 of the card (65 MB on 16 GB) that is
+/// a page of 1/16 of it, 1 GB reserved for one 67 MB `[8192, 2048]` weight.
+const DEQUANT_SLAB_BYTES: usize = 32 << 20;
 
 /// A layer's experts' blocks for one projection, stacked `[e·out, words]`
 /// so one launch reads any expert by its device id.
