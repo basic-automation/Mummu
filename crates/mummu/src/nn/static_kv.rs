@@ -356,11 +356,9 @@ impl StaticKv {
             self.cfg
         );
         assert_eq!(keys.dims(), values.dims(), "seed: k/v shapes differ");
-        let (kc, vc) = self.layers[layer].take().expect("seed: layer checked out");
-        let at = [slot..slot + 1, 0..kv_heads, 0..len, 0..head_dim];
-        let kc = kc.slice_assign(at.clone(), keys.cast(self.dtype));
-        let vc = vc.slice_assign(at, values.cast(self.dtype));
-        self.layers[layer] = Some((kc, vc));
+        let (kc, vc) = self.layers[layer].as_mut().expect("seed: layer checked out");
+        overwrite_slot(kc, slot, keys);
+        overwrite_slot(vc, slot, values);
     }
 }
 
@@ -439,6 +437,37 @@ pub fn overwrite<const D: usize>(dst: &mut Tensor<D>, src: Tensor<D>) {
     let at: [std::ops::Range<usize>; D] = core::array::from_fn(|d| 0..rows[d]);
     let store = dst.dtype();
     dst.inplace(|t| t.slice_assign(at, src.cast(store)));
+}
+
+/// Write `src` (one row) over the start of slot `slot` (dim 0) of `dst`, in
+/// place: the one way any per-request state (attention keys and values,
+/// short-conv windows, `DeltaNet` state) enters a static buffer.
+///
+/// `src` may be shorter than the slot along the other dims, as a prefilled
+/// key block is; the rest of the slot keeps what it held.
+///
+/// In place is what a parked session needs: its graphs replay on the buffer
+/// they recorded, so a seed that made a new one would leave them reading the
+/// previous request's state.
+///
+/// # Panics
+///
+/// As [`overwrite`]: when `dst` is shared, or when `src` does not fit.
+pub fn overwrite_slot<const D: usize>(dst: &mut Tensor<D>, slot: usize, src: Tensor<D>) {
+    assert!(
+        dst.can_mut(),
+        "a static state buffer is shared, so it cannot be written in place"
+    );
+    let (shape, one) = (dst.dims(), src.dims());
+    assert!(
+        one[0] == 1 && slot < shape[0] && (1..D).all(|d| one[d] <= shape[d]),
+        "overwrite_slot: {one:?} does not fit slot {slot} of {shape:?}"
+    );
+    let at: [std::ops::Range<usize>; D] =
+        core::array::from_fn(|d| if d == 0 { slot..slot + 1 } else { 0..one[d] });
+    let store = dst.dtype();
+    let src = src.to_device(&dst.device()).cast(store);
+    dst.inplace(|t| t.slice_assign(at, src));
 }
 
 /// Copy row `from` of `t` (along dim 0) over row `to`, in place.
@@ -622,5 +651,19 @@ mod tests {
         assert_eq!(k.iter().filter(|&&x| x > 0.5).count(), 2 * 2 * 4);
         let step = kv.step_inputs(&ints(&[999, 0], &device), 1000);
         assert_eq!(step.cos.dims(), [2, 1, 1, 4], "tables cover the new range");
+    }
+
+    /// One slot is written, from its start, and nothing else moves: the
+    /// other slots and the rest of this one keep their values.
+    #[test]
+    fn overwrite_slot_writes_one_slots_prefix() {
+        let device = crate::backend::cpu_device();
+        let mut dst = Tensor::<3>::zeros([3, 2, 4], &device);
+        overwrite_slot(&mut dst, 1, Tensor::<3>::ones([1, 2, 3], &device));
+        overwrite_slot(&mut dst, 1, Tensor::<3>::ones([1, 2, 1], &device) * 5.0);
+        let v = dst.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let row = [5.0, 1.0, 1.0, 0.0];
+        let want: Vec<f32> = [[0.0; 4]; 2].into_iter().chain([row, row]).chain([[0.0; 4]; 2]).flatten().collect();
+        assert_eq!(v, want);
     }
 }
