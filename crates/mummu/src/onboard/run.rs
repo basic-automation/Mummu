@@ -241,11 +241,15 @@ impl Graph {
         // shot). Rows the head or hidden output kept per piece are joined;
         // a last-row-only output keeps the final piece's.
         let mut outs = Vec::new();
+        // The tap holds the whole prompt's rows, as in one shot.
+        let mut taps = Vec::new();
         let mut at = past;
         for piece in ids.chunks(chunk) {
             outs.push((piece.len(), self.run_from(piece, None, at, cache, device, until)));
+            taps.extend(cache.tap.take());
             at += piece.len();
         }
+        cache.tap = (!taps.is_empty()).then(|| Tensor::cat(taps, 1));
         let every = outs.iter().all(|(n, r)| match r {
             Ok(t) => t.dims()[0] == *n,
             Err(t) => t.dims()[1] == *n,
@@ -274,7 +278,7 @@ impl Graph {
         if t <= 64 || crate::backend::is_flex(device) || self.state.is_empty() {
             return t;
         }
-        if !self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta)) {
+        if !self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index)) {
             return t;
         }
         let heads = self
