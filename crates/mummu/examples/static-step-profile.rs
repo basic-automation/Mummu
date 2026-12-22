@@ -3,9 +3,9 @@
 //! `static-step-profile <gguf> [bucket=256] [replays=300]`
 //!
 //! Loads the graph on the accelerator, prefills a short prompt, seeds the
-//! static state and captures the step exactly as the decode driver does, then
-//! reports: the replay alone (replay + device sync), the input refresh, the
-//! argmax + readback, and their sum (one decoded token).
+//! static state and captures the step as the decode driver does, then reports
+//! the step run op by op and replayed (each with a device sync). The rate a
+//! request gets, with the pick and its readback, is `examples/decode-race`.
 //!
 //! With `CUBECL_DEBUG_LOG=<file> CUBECL_DEBUG_OPTION=profile-full` (cubecl's
 //! own kernel logger) it also runs one uncaptured static step and prints the
@@ -43,8 +43,8 @@ fn main() {
     let mut st = g.static_state(1, len.max(256) * 2, &dev);
     g.seed_static(&mut st, 0, &cache);
     let int = mummu::backend::int_dtype(&dev);
-    let mut tokens = Tensor::<2, Int>::from_data(TensorData::new(vec![100i32], [1, 1]), (&dev, int));
-    let mut positions = Tensor::<1, Int>::from_data(TensorData::new(vec![ids.len() as i32], [1]), (&dev, int));
+    let tokens = Tensor::<2, Int>::from_data(TensorData::new(vec![100i32], [1, 1]), (&dev, int));
+    let positions = Tensor::<1, Int>::from_data(TensorData::new(vec![ids.len() as i32], [1]), (&dev, int));
 
     // Settle, then log one uncaptured step.
     for _ in 0..4 {
@@ -84,41 +84,17 @@ fn main() {
         drop(out);
     }
 
-    let (tk, ps) = (std::rc::Rc::new(std::cell::RefCell::new(tokens)), std::rc::Rc::new(std::cell::RefCell::new(positions)));
-    let (t2, p2) = (tk.clone(), ps.clone());
-    let mut graph = burn::tensor::capture(&dev, || g.forward_static(&t2.borrow(), &p2.borrow(), &mut st, len));
+    let mut graph = burn::tensor::capture(&dev, || g.forward_static(&tokens, &positions, &mut st, len));
     assert!(graph.is_hardware(), "the step replays as a hardware graph");
-    let (mut r, mut w, mut p, mut all) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for i in 0..replays {
-        // Replay alone.
-        let _ = Device::sync(&dev);
-        let t = Instant::now();
-        // SAFETY: every buffer the graph touched is alive here; one thread.
-        let _ = unsafe { graph.replay() };
-        let _ = Device::sync(&dev);
-        r.push(t.elapsed().as_secs_f64() * 1e3);
-        // One whole token: refresh, replay, pick.
-        let t = Instant::now();
-        let at = ids.len() + 1 + i % (len - ids.len() - 1);
-        let new = Tensor::<2, Int>::from_data(TensorData::new(vec![100i32], [1, 1]), (&dev, int));
-        tk.borrow_mut().inplace(|x| x.slice_assign([0..1, 0..1], new));
-        let new = Tensor::<1, Int>::from_data(TensorData::new(vec![at as i32], [1]), (&dev, int));
-        ps.borrow_mut().inplace(|x| x.slice_assign([0..1], new));
-        let _ = Device::sync(&dev);
-        w.push(t.elapsed().as_secs_f64() * 1e3);
-        let out = unsafe { graph.replay() }.clone();
-        let t2 = Instant::now();
-        let _ = out.argmax(1).into_data();
-        p.push(t2.elapsed().as_secs_f64() * 1e3);
-        all.push(t.elapsed().as_secs_f64() * 1e3);
-    }
-    println!(
-        "STEP_PROFILE bucket {len}: uncaptured step {:.3} ms, replay+sync {:.3} ms, input refresh {:.3} ms, argmax+readback (incl. replay) {:.3} ms, whole token {:.3} ms ({:.0} tok/s)",
-        med(un),
-        med(r),
-        med(w),
-        med(p),
-        med(all.clone()),
-        1e3 / med(all)
-    );
+    let r: Vec<f64> = (0..replays)
+        .map(|_| {
+            let _ = Device::sync(&dev);
+            let t = Instant::now();
+            // SAFETY: every buffer the graph touched is alive here; one thread.
+            let _ = unsafe { graph.replay() };
+            let _ = Device::sync(&dev);
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    println!("STEP_PROFILE bucket {len}: uncaptured step {:.3} ms, captured replay {:.3} ms", med(un), med(r));
 }

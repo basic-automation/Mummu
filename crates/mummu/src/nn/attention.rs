@@ -357,7 +357,7 @@ impl GqaAttention {
         shape: HeadShape,
         had: Option<&LayerHadamard>,
     ) -> Projected {
-        let [b, t, _h] = x.dims();
+        let [b, t, h] = x.dims();
         let HeadShape {
             num_heads: nh,
             num_kv_heads: nkv,
@@ -373,6 +373,16 @@ impl GqaAttention {
         );
         let xr = had.and_then(|h| h.input_pair(&x));
         let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
+        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f));
+        let together = (one_input && b * t == 1)
+            .then(|| super::linear::linear3([&self.q_proj, &self.k_proj, &self.v_proj], &x.clone().reshape([1, h])))
+            .flatten();
+        let [q_done, k_done, v_done] = together.map_or([None, None, None], |ys| {
+            ys.map(|y| {
+                let out = y.dims()[1];
+                Some(y.reshape([1, 1, out]))
+            })
+        });
         let (xq, xk, xv) = (
             pick(folds.has(Fold::Q), xr.as_ref(), &x),
             pick(folds.has(Fold::K), xr.as_ref(), &x),
@@ -383,7 +393,7 @@ impl GqaAttention {
 
         // q/k RMSNorm (when present) applies post-projection, before
         // transpose + RoPE — the LFM2 ordering, validated against Ollama.
-        let q_all = super::linear(&self.q_proj, xq);
+        let q_all = q_done.unwrap_or_else(|| super::linear(&self.q_proj, xq));
         let q_width = q_all.dims()[2];
         let (query, gate) = if q_width == 2 * nh * hd {
             // Gated: per head the layout is [q (hd) | gate (hd)], so a
@@ -404,13 +414,14 @@ impl GqaAttention {
             None => query,
         }
         .swap_dims(1, 2);
-        let keys = super::linear(&self.k_proj, xk).reshape([b, t, nkv, hd]);
+        let keys = k_done.unwrap_or_else(|| super::linear(&self.k_proj, xk)).reshape([b, t, nkv, hd]);
         let keys = match &self.k_norm {
             Some(norm) => qk_norm_forward(norm, keys),
             None => keys,
         }
         .swap_dims(1, 2);
-        let values = super::linear(&self.v_proj, xv)
+        let values = v_done
+            .unwrap_or_else(|| super::linear(&self.v_proj, xv))
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
         Projected {

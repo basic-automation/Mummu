@@ -168,6 +168,38 @@ impl GpuWeight {
         ))
     }
 
+    /// `x · w + bias` for three weights over one row `x [1, in]`, in one
+    /// kernel: an attention's q/k/v projections, whose narrow outputs leave
+    /// the card idle one at a time. `None` when the inputs' widths differ.
+    #[must_use]
+    pub fn gemv3(ws: [&Self; 3], biases: [Option<Tensor<1>>; 3], x: Tensor<2>) -> Option<[Tensor<2>; 3]> {
+        if ws.iter().any(|w| w.inp != ws[0].inp) || x.dims()[0] != 1 {
+            return None;
+        }
+        let x = x.cast(burn::tensor::FloatDType::F32);
+        let [a, b, c] = ws;
+        let codes = a.code | (b.code << 4) | (c.code << 8);
+        let has = biases.iter().enumerate().map(|(i, b)| u32::from(b.is_some()) << i).sum();
+        // A missing bias is never read: `x` stands in for it.
+        let [ba, bb, bc] = biases.map(|b| match b {
+            Some(b) => b.cast(burn::tensor::FloatDType::F32),
+            None => x.clone().reshape([a.inp]),
+        });
+        let (q, k, v) = <burn::backend::Dispatch as KQuantGpuOps>::kq_gemv3(
+            x.into_dispatch(),
+            a.words.clone().into_dispatch(),
+            b.words.clone().into_dispatch(),
+            c.words.clone().into_dispatch(),
+            ba.into_dispatch(),
+            bb.into_dispatch(),
+            bc.into_dispatch(),
+            codes,
+            has,
+            [a.out, b.out, c.out],
+        );
+        Some([Tensor::from_dispatch(q), Tensor::from_dispatch(k), Tensor::from_dispatch(v)])
+    }
+
     /// `silu(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
     /// weights streamed once). `None` when the shapes differ.
     #[must_use]
@@ -247,6 +279,21 @@ pub trait KQuantGpuOps: Backend {
     fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
     /// `silu(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4.
     fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self>;
+    /// [`GpuWeight::gemv3`]: `codes` = a | b << 4 | c << 8, bit `i` of `has`
+    /// whether weight `i` has a bias, `outs` the three output widths.
+    #[allow(clippy::too_many_arguments)]
+    fn kq_gemv3(
+        x: FloatTensor<Self>,
+        a: IntTensor<Self>,
+        b: IntTensor<Self>,
+        c: IntTensor<Self>,
+        ba: FloatTensor<Self>,
+        bb: FloatTensor<Self>,
+        bc: FloatTensor<Self>,
+        codes: u32,
+        has: u32,
+        outs: [usize; 3],
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
     /// Row-wise RMS norm `x / sqrt(mean(x²) + eps) · gamma` of `x [r, d]`
     /// in one kernel (burn's `RmsNorm` is five). Lives here for the shared
     /// stream plumbing; it reads no k-quant weight.
@@ -385,37 +432,72 @@ mod cube_impl {
         let t = lane % lpb;
         // Rows may be pitched (the allocator pads them).
         let row_w = row * w.stride(0);
+        let un = comptime!(unroll as usize);
         let mut b = lane / lpb;
-        while b < nb {
-            // `unroll` blocks per step, decoded before any is accumulated:
-            // more loads in flight per lane (memory-level parallelism).
+        // `unroll` blocks per step, every load of the step (weights and `x`)
+        // before the first multiply and no branch between them, so all of
+        // them are in flight at once: a GEMV with few rows has few planes,
+        // and waits on memory one step at a time.
+        while b + (un - 1) * bps < nb {
+            let mut vals = Array::<f32>::new(comptime!(nv * unroll as usize));
+            let mut xs = Array::<f32>::new(comptime!(nv * unroll as usize));
             #[unroll]
-            for u in 0..comptime!(unroll as usize) {
+            for u in 0..un {
                 let bb = b + u * bps;
-                if bb < nb {
-                    let mut vals = Array::<f32>::new(nv);
-                    let mut pos = Array::<usize>::new(nv);
-                    decode(w, row_w + bb * bw, t, &mut vals, &mut pos, code);
-                    let xb = xrow + bb * bv;
-                    #[unroll]
-                    for g in 0..comptime!(nv / 4) {
-                        let base = xb + pos[4 * g];
-                        if comptime!(vs == 4) {
-                            let xv = x[base / 4];
-                            #[unroll]
-                            for i in 0..4usize {
-                                acc += vals[4 * g + i] * xv.extract(i);
-                            }
-                        } else {
-                            #[unroll]
-                            for i in 0..4usize {
-                                acc += vals[4 * g + i] * x[base + i].extract(0usize);
-                            }
+                let mut v = Array::<f32>::new(nv);
+                let mut pos = Array::<usize>::new(nv);
+                decode(w, row_w + bb * bw, t, &mut v, &mut pos, code);
+                let xb = xrow + bb * bv;
+                #[unroll]
+                for g in 0..comptime!(nv / 4) {
+                    let base = xb + pos[4 * g];
+                    if comptime!(vs == 4) {
+                        let xv = x[base / 4];
+                        #[unroll]
+                        for i in 0..4usize {
+                            xs[u * nv + 4 * g + i] = xv.extract(i);
+                        }
+                    } else {
+                        #[unroll]
+                        for i in 0..4usize {
+                            xs[u * nv + 4 * g + i] = x[base + i].extract(0usize);
                         }
                     }
                 }
+                #[unroll]
+                for i in 0..nv {
+                    vals[u * nv + i] = v[i];
+                }
+            }
+            #[unroll]
+            for i in 0..comptime!(nv * unroll as usize) {
+                acc += vals[i] * xs[i];
             }
             b += step;
+        }
+        // The blocks a whole step no longer covers, one at a time.
+        while b < nb {
+            let mut vals = Array::<f32>::new(nv);
+            let mut pos = Array::<usize>::new(nv);
+            decode(w, row_w + b * bw, t, &mut vals, &mut pos, code);
+            let xb = xrow + b * bv;
+            #[unroll]
+            for g in 0..comptime!(nv / 4) {
+                let base = xb + pos[4 * g];
+                if comptime!(vs == 4) {
+                    let xv = x[base / 4];
+                    #[unroll]
+                    for i in 0..4usize {
+                        acc += vals[4 * g + i] * xv.extract(i);
+                    }
+                } else {
+                    #[unroll]
+                    for i in 0..4usize {
+                        acc += vals[4 * g + i] * x[base + i].extract(0usize);
+                    }
+                }
+            }
+            b += bps;
         }
         acc
     }
@@ -465,6 +547,58 @@ mod cube_impl {
                 y = total / (1.0f32 + f32::exp(-total)) * total2;
             }
             out[out_row + row] = y;
+        }
+    }
+
+    /// Three GEMVs over one `x` at once: rows `0..na` are `a`'s, the next
+    /// `b`'s, the rest `c`'s, one plane each as in [`kq_gemv_kernel`].
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    fn kq_gemv3_kernel<N: Size>(
+        a: &Tensor<u32>,
+        b: &Tensor<u32>,
+        c: &Tensor<u32>,
+        ba: &Tensor<f32>,
+        bb: &Tensor<f32>,
+        bc: &Tensor<f32>,
+        x: &Tensor<Vector<f32, N>>,
+        oa: &mut Tensor<f32>,
+        ob: &mut Tensor<f32>,
+        oc: &mut Tensor<f32>,
+        #[comptime] codes: [u32; 3],
+        #[comptime] has: u32,
+        #[comptime] rows: u32,
+        #[comptime] unroll: u32,
+    ) {
+        let (na, nb, nc) = (oa.shape(1), ob.shape(1), oc.shape(1));
+        let lane = usize::cast_from(UNIT_POS_X);
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        if row < na {
+            let mut y = plane_sum(row_dot::<N>(a, x, row, 0usize, comptime!(codes[0]), unroll));
+            if comptime!(has & 1 != 0) {
+                y += ba[row];
+            }
+            if lane == 0 {
+                oa[row] = y;
+            }
+        } else if row < na + nb {
+            let row = row - na;
+            let mut y = plane_sum(row_dot::<N>(b, x, row, 0usize, comptime!(codes[1]), unroll));
+            if comptime!(has & 2 != 0) {
+                y += bb[row];
+            }
+            if lane == 0 {
+                ob[row] = y;
+            }
+        } else if row < na + nb + nc {
+            let row = row - na - nb;
+            let mut y = plane_sum(row_dot::<N>(c, x, row, 0usize, comptime!(codes[2]), unroll));
+            if comptime!(has & 4 != 0) {
+                y += bc[row];
+            }
+            if lane == 0 {
+                oc[row] = y;
+            }
         }
     }
 
@@ -687,6 +821,55 @@ mod cube_impl {
             gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4), 2, n_out)
         }
 
+        fn kq_gemv3(
+            x: FloatTensor<Self>,
+            a: IntTensor<Self>,
+            b: IntTensor<Self>,
+            c: IntTensor<Self>,
+            ba: FloatTensor<Self>,
+            bb: FloatTensor<Self>,
+            bc: FloatTensor<Self>,
+            codes: u32,
+            has: u32,
+            outs: [usize; 3],
+        ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+            let x = into_contiguous(x);
+            let [ba, bb, bc] = [ba, bb, bc].map(into_contiguous);
+            let k_len = x.meta.shape()[1];
+            let client = x.client.clone();
+            let [oa, ob, oc] = outs.map(|n| empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([1, n])));
+            let total: usize = outs.iter().sum();
+            let launch = |config: u32| {
+                let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+                // Loads are 4-aligned as in [`gemv`]; row 0 starts at 0.
+                let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
+                kq_gemv3_kernel::launch::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_2d(32, rows),
+                    vs,
+                    a.clone().into_tensor_arg(),
+                    b.clone().into_tensor_arg(),
+                    c.clone().into_tensor_arg(),
+                    ba.clone().into_tensor_arg(),
+                    bb.clone().into_tensor_arg(),
+                    bc.clone().into_tensor_arg(),
+                    x.clone().into_tensor_arg(),
+                    oa.clone().into_tensor_arg(),
+                    ob.clone().into_tensor_arg(),
+                    oc.clone().into_tensor_arg(),
+                    [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
+                    has,
+                    rows,
+                    unroll,
+                );
+            };
+            let key = (format!("{:?}", x.device), total, k_len, codes | (has << 12) | (3 << 16), 0);
+            let config = rows_for(&client, key, &launch);
+            launch(config);
+            (oa, ob, oc)
+        }
+
         fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self> {
             let x = into_contiguous(x);
             let gamma = into_contiguous(gamma);
@@ -799,6 +982,27 @@ mod fusion_impl {
     }
 
     #[derive(Clone, Debug)]
+    struct Gemv3<B> {
+        desc: CustomOpIr,
+        codes: u32,
+        has: u32,
+        outs: [usize; 3],
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for Gemv3<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([x, a, b, c, ba, bb, bc], [oa, ob, oc]) = self.desc.as_fixed();
+            let x = handles.get_float_tensor::<B1>(x);
+            let [a, b, c] = [a, b, c].map(|t| handles.get_int_tensor::<B1>(t));
+            let [ba, bb, bc] = [ba, bb, bc].map(|t| handles.get_float_tensor::<B1>(t));
+            let (ya, yb, yc) = B1::kq_gemv3(x, a, b, c, ba, bb, bc, self.codes, self.has, self.outs);
+            handles.register_float_tensor::<B1>(&oa.id, ya);
+            handles.register_float_tensor::<B1>(&ob.id, yb);
+            handles.register_float_tensor::<B1>(&oc.id, yc);
+        }
+    }
+
+    #[derive(Clone, Debug)]
     struct Norm<B> {
         desc: CustomOpIr,
         eps: f32,
@@ -865,6 +1069,28 @@ mod fusion_impl {
             let client = x.client.clone();
             let rows = x.shape[0];
             register::<B>(&client, &[x.into_ir(), gate.into_ir(), up.into_ir()], rows, Epi::Swiglu, codes, n_out)
+        }
+
+        fn kq_gemv3(
+            x: FloatTensor<Self>,
+            a: IntTensor<Self>,
+            b: IntTensor<Self>,
+            c: IntTensor<Self>,
+            ba: FloatTensor<Self>,
+            bb: FloatTensor<Self>,
+            bc: FloatTensor<Self>,
+            codes: u32,
+            has: u32,
+            outs: [usize; 3],
+        ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+            let client = x.client.clone();
+            let ins = [x.into_ir(), a.into_ir(), b.into_ir(), c.into_ir(), ba.into_ir(), bb.into_ir(), bc.into_ir()];
+            let os = outs.map(|n| TensorIr::uninit(client.create_empty_handle(), Shape::new([1, n]), DType::F32));
+            let desc = CustomOpIr::new("mummu_kq_gemv3", &ins, &os);
+            let [q, k, v] = client
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Gemv3::<B> { desc, codes, has, outs, _b: core::marker::PhantomData })
+                .outputs();
+            (q, k, v)
         }
 
         fn fused_rms_norm(x: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32) -> FloatTensor<Self> {
@@ -996,6 +1222,31 @@ mod tests {
                 let gv = dot(&host, o);
                 let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
+            }
+        }
+    }
+
+    /// The three-weight GEMV is the three GEMVs, biases where given.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_gemv3_matches_single_gemvs() {
+        let device = crate::backend::cuda_device();
+        let inp = 512;
+        let ws = [(Kind::Q4K, 40usize), (Kind::Q4K, 9), (Kind::Q6K, 17)].map(|(k, out)| GpuWeight::upload(&random_weight(k, out, inp, 3 + out as u64), &device));
+        let xs: Vec<f32> = (0..inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs, [1, inp]), &device);
+        let bias = |n: usize| Tensor::<1>::from_data(TensorData::new((0..n).map(|i| i as f32 * 0.5 - 2.0).collect::<Vec<f32>>(), [n]), &device);
+        for biases in [[Some(bias(40)), Some(bias(9)), Some(bias(17))], [None, Some(bias(9)), None], [None, None, None]] {
+            let ys = GpuWeight::gemv3([&ws[0], &ws[1], &ws[2]], biases.clone(), x.clone()).expect("one width");
+            for ((y, w), b) in ys.into_iter().zip(&ws).zip(biases) {
+                let want = match b {
+                    Some(b) => w.gemv_bias(x.clone(), b),
+                    None => w.gemv(x.clone()),
+                };
+                let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+                for (a, b) in v(want).iter().zip(&v(y)) {
+                    assert!((a - b).abs() <= 1e-4 * a.abs().max(1.0), "{a} vs {b}");
+                }
             }
         }
     }

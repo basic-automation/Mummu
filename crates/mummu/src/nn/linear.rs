@@ -44,6 +44,19 @@ pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
     }
 }
 
+/// Three projections of the same decode row `x [1, in]` in one kernel, when
+/// all three are accelerator k-quant sites at native precision (an
+/// attention's q/k/v); `None` otherwise, and the caller runs them apart.
+pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>) -> Option<[Tensor<2>; 3]> {
+    if x.dims()[0] != 1 || super::refarith::enabled() {
+        return None;
+    }
+    let [a, b, c] = lins.map(|l| super::kquant::site(&l.weight.id));
+    let (a, b, c) = (a?, b?, c?);
+    let ws = [a.gpu_native()?, b.gpu_native()?, c.gpu_native()?];
+    super::kquant_gpu::GpuWeight::gemv3(ws, lins.map(|l| l.bias.as_ref().map(|b| b.val())), x.clone())
+}
+
 /// The bias-free core of [`linear2`]: `x [rows, in] · weight [in, out]`.
 /// Quantized weights take the packed GEMV/GEMM where it applies, otherwise
 /// a matmul against [`matmul_ready`] (native quantized multiply where the

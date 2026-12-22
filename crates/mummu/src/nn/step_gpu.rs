@@ -370,6 +370,198 @@ mod cube_impl {
         }
     }
 
+    /// The same step for one KV head per workgroup of 32 planes, by phases
+    /// over shared memory instead of one online softmax per plane, so there
+    /// is nothing to merge: every plane scores its keys (lane: dims of a K
+    /// row), one plane per query head turns the scores into weights, then
+    /// each plane sums its own dims of the values (lane: keys). `len` keys
+    /// times `group` scores must fit shared memory ([`phases_fit`]).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    fn attention_phases_kernel<N: Size>(
+        q: &Tensor<f32>,
+        k_new: &Tensor<f32>,
+        v_new: &Tensor<f32>,
+        cos: &Tensor<f32>,
+        sin: &Tensor<f32>,
+        positions: &Tensor<i32>,
+        kc: &mut Tensor<Vector<f32, N>>,
+        vc: &mut Tensor<Vector<f32, N>>,
+        out: &mut Tensor<f32>,
+        scale: f32,
+        rope: u32,
+        #[comptime] hd: u32,
+        #[comptime] group: u32,
+        #[comptime] len: u32,
+    ) {
+        let hd_u = comptime!(hd as usize);
+        let w = comptime!((hd / 32) as usize);
+        let g_n = comptime!(group as usize);
+        let len_u = comptime!(len as usize);
+        let lane = usize::cast_from(UNIT_POS_X);
+        let plane = usize::cast_from(UNIT_POS_Y);
+        let nkv = kc.shape(1);
+        let bkv = usize::cast_from(CUBE_POS_X);
+        let slot = bkv / nkv;
+        let head = bkv % nkv;
+        let pos = usize::cast_from(positions[slot]);
+        let rope = usize::cast_from(rope);
+        let rbase = slot * cos.stride(0);
+        let sbase = slot * sin.stride(0);
+        let d0 = lane * w;
+        let mut weights = Shared::<[f32]>::new_slice(comptime!((group * len) as usize));
+        let mut totals = Shared::<[f32]>::new_slice(g_n);
+
+        let mut qr = Array::<f32>::new(comptime!((group * hd / 32) as usize));
+        #[unroll]
+        for g in 0..g_n {
+            let base = slot * q.stride(0) + (head * g_n + g) * q.stride(1);
+            #[unroll]
+            for i in 0..w {
+                qr[g * w + i] = rotated(q, cos, sin, base, rbase, d0 + i, rope) * scale;
+            }
+        }
+        let kbase = slot * kc.stride(0) + head * kc.stride(1);
+        let vbase = slot * vc.stride(0) + head * vc.stride(1);
+        let krow = kc.stride(2);
+        let vrow = vc.stride(2);
+        let nk = slot * k_new.stride(0) + head * k_new.stride(1);
+        let nv = slot * v_new.stride(0) + head * v_new.stride(1);
+
+        // The new key: scored from registers, stored for the next steps.
+        if plane == 0 {
+            let mut kn = Vector::<f32, N>::empty();
+            let mut vn = Vector::<f32, N>::empty();
+            #[unroll]
+            for i in 0..w {
+                kn.insert(i, rotated(k_new, cos, sin, nk, sbase, d0 + i, rope));
+                vn.insert(i, v_new[nv + d0 + i]);
+            }
+            kc[(kbase + pos * krow + d0) / w] = kn;
+            vc[(vbase + pos * vrow + d0) / w] = vn;
+            #[unroll]
+            for g in 0..g_n {
+                let mut part = 0.0f32;
+                #[unroll]
+                for i in 0..w {
+                    part += qr[g * w + i] * kn.extract(i);
+                }
+                let score = plane_sum(part);
+                if lane == g {
+                    weights[g * len_u + pos] = score;
+                }
+            }
+        }
+        // Four rows in flight per plane; rows from `pos` on are read (they
+        // are inside the bucket) but never scored.
+        let mut j = plane;
+        while j < pos {
+            let mut ks = Array::<Vector<f32, N>>::new(4usize);
+            #[unroll]
+            for u in 0..4usize {
+                ks[u] = kc[(kbase + (j + u * 32) * krow + d0) / w];
+            }
+            #[unroll]
+            for g in 0..g_n {
+                #[unroll]
+                for u in 0..4usize {
+                    let mut part = 0.0f32;
+                    #[unroll]
+                    for i in 0..w {
+                        part += qr[g * w + i] * ks[u].extract(i);
+                    }
+                    let score = plane_sum(part);
+                    let ju = j + u * 32;
+                    if lane == g && ju < pos {
+                        weights[g * len_u + ju] = score;
+                    }
+                }
+            }
+            j += 128;
+        }
+        sync_cube();
+
+        // Plane `g`: its head's softmax, one key per lane at a time.
+        if plane < g_n {
+            let base = plane * len_u;
+            let mut top = f32::new(NEG);
+            let mut j = lane;
+            while j <= pos {
+                top = f32::max(top, weights[base + j]);
+                j += 32;
+            }
+            let top = plane_max(top);
+            let mut sum = 0.0f32;
+            let mut j = lane;
+            while j <= pos {
+                let p = f32::exp(weights[base + j] - top);
+                weights[base + j] = p;
+                sum += p;
+                j += 32;
+            }
+            let total = plane_sum(sum);
+            if lane == 0 {
+                totals[plane] = total;
+            }
+        }
+        sync_cube();
+
+        // Plane `p`: dims `p·w ..` of the output, one key per lane.
+        let dp = plane * w;
+        let mut acc = Array::<f32>::new(comptime!((group * hd / 32) as usize));
+        #[unroll]
+        for g in 0..g_n {
+            let mut new = 0.0f32;
+            if lane == 0 {
+                new = weights[g * len_u + pos];
+            }
+            #[unroll]
+            for i in 0..w {
+                acc[g * w + i] = new * v_new[nv + dp + i];
+            }
+        }
+        let mut j = lane;
+        while j < pos {
+            let mut vs = Array::<Vector<f32, N>>::new(4usize);
+            #[unroll]
+            for u in 0..4usize {
+                vs[u] = vc[(vbase + (j + u * 32) * vrow + dp) / w];
+            }
+            #[unroll]
+            for u in 0..4usize {
+                let ju = j + u * 32;
+                if ju < pos {
+                    #[unroll]
+                    for g in 0..g_n {
+                        let p = weights[g * len_u + ju];
+                        #[unroll]
+                        for i in 0..w {
+                            acc[g * w + i] += p * vs[u].extract(i);
+                        }
+                    }
+                }
+            }
+            j += 128;
+        }
+        #[unroll]
+        for g in 0..g_n {
+            #[unroll]
+            for i in 0..w {
+                let sum = plane_sum(acc[g * w + i]);
+                if lane == 0 {
+                    let at = slot * out.stride(0) + (head * g_n + g) * hd_u + dp + i;
+                    out[at] = sum / totals[g];
+                }
+            }
+        }
+    }
+
+    /// Does [`attention_phases_kernel`] take this bucket: whole strides of
+    /// its unrolled loads, the scores within shared memory?
+    fn phases_fit(len: usize, group: usize) -> bool {
+        len.is_multiple_of(128) && len * group * 4 <= 40 * 1024
+    }
+
     /// Merge the splits' partials `(Σ p·v, max, Σ p)`: one unit per output
     /// float.
     #[cube(launch)]
@@ -475,8 +667,9 @@ mod cube_impl {
         }
     }
 
-    /// (planes, splits, unroll).
+    /// (planes, splits, unroll); [`PHASES`] for [`attention_phases_kernel`].
     type Config = (u32, u32, u32);
+    const PHASES: Config = (32, 0, 4);
     /// Device, head dim, group, KV heads stepped, bucket.
     type Key = (String, usize, usize, usize, usize);
 
@@ -513,6 +706,7 @@ mod cube_impl {
         // then spread the winner's keys over more workgroups (a launch
         // argument, no new kernel past the first).
         let mut best = ((0u32, 0u32, 0u32), f64::INFINITY);
+        let phases = phases_fit(len, key.2).then(|| time(PHASES));
         for planes in [8u32, 16, 32] {
             for unroll in [1u32, 4] {
                 let ms = time((planes, 1, unroll));
@@ -530,6 +724,9 @@ mod cube_impl {
             if ms < best.1 {
                 best = ((planes, splits, unroll), ms);
             }
+        }
+        if let Some(ms) = phases.filter(|ms| *ms < best.1) {
+            best = (PHASES, ms);
         }
         eprintln!(
             "[mummu] decode attention hd {} group {} x{} heads, {} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
@@ -571,6 +768,29 @@ mod cube_impl {
             let scale = 1.0 / (hd as f32).sqrt();
             let out = empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([k, nh * hd]));
             let launch = |(planes, splits, unroll): Config, positions: &CubeTensor<R>, kc: &CubeTensor<R>, vc: &CubeTensor<R>| {
+                if (planes, splits, unroll) == PHASES {
+                    attention_phases_kernel::launch::<R>(
+                        &client,
+                        CubeCount::Static(u32::try_from(heads).expect("heads fit u32"), 1, 1),
+                        CubeDim::new_2d(32, planes),
+                        hd / 32,
+                        q.clone().into_tensor_arg(),
+                        k_new.clone().into_tensor_arg(),
+                        v_new.clone().into_tensor_arg(),
+                        cos.clone().into_tensor_arg(),
+                        sin.clone().into_tensor_arg(),
+                        positions.clone().into_tensor_arg(),
+                        kc.clone().into_tensor_arg(),
+                        vc.clone().into_tensor_arg(),
+                        out.clone().into_tensor_arg(),
+                        scale,
+                        rope as u32,
+                        hd as u32,
+                        group as u32,
+                        len as u32,
+                    );
+                    return;
+                }
                 let (part, ml) = if splits == 1 {
                     // Neither is written: any buffer of rank 2 stands in.
                     (out.clone(), out.clone())
@@ -864,7 +1084,7 @@ mod tests {
             let positions = Tensor::<1, Int>::from_data(TensorData::new(pos.map(|p| p as i32).to_vec(), [slots]), (&device, int));
             let pick = |t: &Tensor<4>| t.clone().reshape([cap, rope]).select(0, positions.clone()).reshape([slots, 1, 1, rope]);
             let (c, s) = (pick(&cos), pick(&sin));
-            for shape in [Some((4u32, 1u32, 1u32)), Some((8, 1, 4)), Some((32, 1, 2)), Some((4, 8, 4)), Some((16, 4, 1)), None] {
+            for shape in [Some((4u32, 1u32, 1u32)), Some((8, 1, 4)), Some((32, 1, 2)), Some((4, 8, 4)), Some((16, 4, 1)), Some((32, 0, 4)), None] {
                 *FORCE.lock().unwrap() = shape;
                 let cache = (t4(&kcv, nkv, cap), t4(&vcv, nkv, cap));
                 let (y, (kc, vc)) = attention_step(t4(&qv, nh, 1), t4(&kn, nkv, 1), t4(&vn, nkv, 1), &c, &s, &positions, cache, len);

@@ -721,7 +721,7 @@ impl Graph {
                 Block::Add => {
                     let (a, b) = (arg(0), arg(1));
                     let norm = self.nodes[..end].get(ni + 1).filter(|m| {
-                        n.tag.is_none() && m.inputs[..] == [n.output] && m.device.as_ref().unwrap_or(device) == nd
+                        !super::teacher::active() && m.inputs[..] == [n.output] && m.device.as_ref().unwrap_or(device) == nd
                     });
                     match norm.map(|m| &m.block) {
                         Some(Block::RmsNorm(m)) if let Some((sum, normed)) = crate::nn::step_gpu::add_norm(m, &a, &b) => {
