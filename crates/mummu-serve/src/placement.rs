@@ -2813,9 +2813,11 @@ fn tick() {
             .as_mut()
             .filter(|l| l.weights.dir == key)
             .map(|live| {
-                live.reprobe(open);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mummu::home::HOME.run(|| replan_and_apply(live, m, ctx, false, true))
+                    mummu::home::HOME.run(|| {
+                        live.reprobe(open);
+                        replan_and_apply(live, m, ctx, false, true)
+                    })
                 }));
                 (live.model.clone(), live.backend, outcome)
             });
