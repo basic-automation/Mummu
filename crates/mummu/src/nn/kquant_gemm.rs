@@ -228,13 +228,15 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
     }
     // Narrow outputs: rows split too, so every panel is packed once up
     // front (in parallel, into buffers kept between calls) and shared by
-    // its row chunks.
-    static SHARED: std::sync::Mutex<Vec<Panel>> = std::sync::Mutex::new(Vec::new());
-    // Never wait for it: a caller nested in the holder's own parallel loop
-    // would wait forever.
-    let mut own = Vec::new();
-    let mut held = SHARED.try_lock().ok();
-    let shared = held.as_deref_mut().unwrap_or(&mut own);
+    // its row chunks. The buffers are the calling thread's, taken out for
+    // the call: no lock is held across the parallel loops (a global one
+    // deadlocked when concurrent callers, e.g. a MoE layer's experts run as
+    // rayon tasks, re-entered `gemm` on a worker that was waiting inside
+    // it), and a re-entrant call on the same thread just gets fresh ones.
+    thread_local! {
+        static SHARED: std::cell::RefCell<Vec<Panel>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut shared = SHARED.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if shared.first().is_some_and(|p| p.q.len() != nb * QK * NR || p.sc.len() != nb * ns * NR) {
         shared.clear();
     }
@@ -242,7 +244,7 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
         shared.push(Panel::new(nb, ns));
     }
     shared[..panels].par_iter_mut().enumerate().for_each(|(pi, p)| p.fill(w, pi * NR));
-    let shared = &shared[..panels];
+    let packed = &shared[..panels];
     (0..panels * chunks).into_par_iter().for_each(|t| {
         let (pi, ci) = (t / chunks, t % chunks);
         let o0 = pi * NR;
@@ -252,7 +254,13 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
         }
         let n = NR.min(out - o0);
         // SAFETY: tasks own disjoint (rows, columns) of `y`, as above.
-        unsafe { k(w.kind, a, &shared[pi], (yp as *mut f32).add(o0), out, n, r) };
+        unsafe { k(w.kind, a, &packed[pi], (yp as *mut f32).add(o0), out, n, r) };
+    });
+    SHARED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() < shared.len() {
+            *c = shared;
+        }
     });
     done(y)
 }
@@ -696,6 +704,21 @@ mod arm {
 mod tests {
     use super::super::Acts;
     use super::*;
+
+    #[test]
+    fn concurrent_narrow_gemms_do_not_deadlock() {
+        // Narrow output, many rows: the shared-panel path. Many concurrent
+        // callers on the rayon pool (a MoE layer's experts) re-enter it on
+        // workers that are waiting inside another call.
+        use rayon::prelude::*;
+        let (out, inp, m) = (16, 512, 512);
+        let w = KQuantWeight::new(Kind::Q4K, out, inp, super::super::tests::blocks(Kind::Q4K, out, inp)).expect("blocks");
+        let mut s = 9u64;
+        let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
+        let Some(one) = gemm(&w, &x, m) else { return };
+        let all: Vec<Vec<f32>> = (0..64).into_par_iter().map(|_| gemm(&w, &x, m).expect("ran above")).collect();
+        assert!(all.iter().all(|y| *y == one));
+    }
 
     /// Every kernel equals the portable reference over the same panels,
     /// and the reference equals the row kernel to float rounding.
