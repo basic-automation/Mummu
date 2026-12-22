@@ -294,7 +294,7 @@ mod tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let s = scoped(Some(Arc::clone(&self.profile)), self.read);
-            std::thread::sleep(std::time::Duration::from_millis((self.time)(s)));
+            crate::auto::clock::spend(std::time::Duration::from_millis((self.time)(s)));
             let mut rows = vec![0f32; 100];
             for i in 0..50 {
                 rows[i * 2 + usize::from((self.bad)(s) && i < 10)] = 1.0;

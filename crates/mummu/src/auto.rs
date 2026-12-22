@@ -427,9 +427,9 @@ pub(crate) fn trace_on() -> bool {
 }
 
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
-    let t = std::time::Instant::now();
+    let t = clock::now();
     let o = m.run_sample()?;
-    Ok((t.elapsed().as_secs_f64(), o))
+    Ok((clock::now().duration_since(t).as_secs_f64(), o))
 }
 
 /// A race is decided after one pair when the two times differ by at least
@@ -451,9 +451,9 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) 
         if !inside {
             return Ok(timed(m)?.0);
         }
-        let t = std::time::Instant::now();
+        let t = clock::now();
         m.run_affected()?;
-        Ok(t.elapsed().as_secs_f64())
+        Ok(clock::now().duration_since(t).as_secs_f64())
     };
     if inside {
         for s in [a, b] {
@@ -1746,6 +1746,30 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
     Ok(best.1)
 }
 
+/// The clock sample races read. Tests of the race logic spend made-up time on
+/// it instead of sleeping: a sleep on a busy machine takes as long as it likes,
+/// and three such tests failed at random (2026-12-22).
+pub(crate) mod clock {
+    use std::time::Instant;
+
+    #[cfg(test)]
+    thread_local!(static FAKE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+
+    pub fn now() -> Instant {
+        #[cfg(test)]
+        if let Some(t) = FAKE.with(std::cell::Cell::get) {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// Let `d` pass on this thread's clock, which only moves by this from now on.
+    #[cfg(test)]
+    pub fn spend(d: std::time::Duration) {
+        FAKE.with(|c| c.set(Some(c.get().unwrap_or_else(Instant::now) + d)));
+    }
+}
+
 #[cfg(test)]
 mod knob_tests {
     use super::*;
@@ -1764,7 +1788,7 @@ mod knob_tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let ms = if self.flat { 12 } else { 20 - 4 * self.s as u64 };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            clock::spend(std::time::Duration::from_millis(ms));
             let n = 50;
             let mut rows = vec![0f32; n * 2];
             for i in 0..n {
@@ -1805,7 +1829,7 @@ mod knob_tests {
             "trade".into()
         }
         fn run_sample(&self) -> Result<Output, String> {
-            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            clock::spend(std::time::Duration::from_micros(self.ms[self.s]));
             let gap = if self.s == 1 { 0.5 } else { 1.0 };
             let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
             Ok(Output::Logits { rows, vocab: 2 })
@@ -1855,7 +1879,7 @@ mod knob_tests {
             self.0.run_sample()
         }
         fn run_affected(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
+            clock::spend(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
             Ok(())
         }
         fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
