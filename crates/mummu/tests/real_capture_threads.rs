@@ -1,27 +1,31 @@
-//! A model answers the same whichever thread asks, whichever thread loaded it.
+//! A model answers the same whichever thread asks, whichever thread loaded
+//! it, and nothing fails on the device meanwhile (see `mummu::home`).
 //!
-//! cubecl gives every OS thread its own CUDA stream. A step whose weights
-//! belong to another thread's stream gets a fence after each launch, and a
-//! fence on a stream that is recording a graph invalidates the recording.
-//! `mummu-serve` hits exactly that: each request runs on whichever blocking
-//! thread is free.
+//! `mummu-serve` answers each request on whichever blocking thread is free.
+//! Without a home the first recorded step on another thread is invalidated
+//! (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`) and every later launch panics
+//! on the device thread; the tokens can still come out right, so this counts
+//! the panics too.
 
 #![cfg(feature = "cuda")]
 
 use std::ops::ControlFlow;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use mummu::capture::{DecodeRequest, StepMode, generate, on_this_thread};
+use mummu::capture::{DecodeRequest, StepMode, generate};
 use mummu::decode::SamplerOptions;
+use mummu::home::HOME;
 use mummu::onboard::Graph;
 
-fn answer(g: &Graph, mode: StepMode) -> Vec<u32> {
+static CAPTURE_PANICS: AtomicUsize = AtomicUsize::new(0);
+
+fn answer(g: &Graph, seed: u32, mode: StepMode) -> Vec<u32> {
     let dev = mummu::backend::cuda_device();
-    let prompt: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
+    let prompt: Vec<u32> = (0..12 + seed * 9).map(|i| 1000 + seed * 31 + i * 7).collect();
     let opts = SamplerOptions::greedy();
     let req = DecodeRequest { prompt_ids: &prompt, max_tokens: 24, opts: &opts, device: &dev, mode };
     let mut out = Vec::new();
-    pollster::block_on(on_this_thread(generate(g, req, |t| {
+    pollster::block_on(HOME.poll_on(generate(g, req, |t| {
         out.push(t);
         ControlFlow::Continue(())
     }, None)))
@@ -29,57 +33,53 @@ fn answer(g: &Graph, mode: StepMode) -> Vec<u32> {
     out
 }
 
-/// Load on one thread, then answer five times, each on a thread of its own.
-/// `on` decides which stream each thread's work goes to.
-fn load_here_answer_there(on: fn(&mut (dyn FnMut() + Send))) {
-    let path = std::env::var("MUMMU_QWEN2_GGUF").expect("set MUMMU_QWEN2_GGUF");
-    let g = std::thread::spawn(move || {
-        let mut g = None;
-        on(&mut || {
-            let dev = mummu::backend::cuda_device();
-            let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
-            ob.graph.static_on.store(true, Ordering::Relaxed);
-            g = Some(Box::new(ob.graph));
-        });
-        g.expect("loaded")
-    })
-    .join()
-    .expect("load thread");
-    let ask = |mode| {
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let mut out = Vec::new();
-                on(&mut || out = answer(&g, mode));
-                out
-            })
-            .join()
-        })
-    };
-    // Settle the prefill's timing races, on the ordinary path.
-    for _ in 0..2 {
-        let _ = ask(StepMode::Dynamic);
-    }
-    let want = ask(StepMode::Dynamic).expect("the ordinary path answers");
+fn on_a_thread<T: Send>(f: impl FnOnce() -> T + Send) -> std::thread::Result<T> {
+    std::thread::scope(|s| s.spawn(f).join())
+}
+
+#[test]
+#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF, MUMMU_QWEN35_GGUF) + a CUDA card"]
+fn a_model_answers_on_any_thread() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| {
+        let s = p.to_string();
+        if s.contains("CAPTURE") || s.contains("SendError") {
+            CAPTURE_PANICS.fetch_add(1, Ordering::Relaxed);
+        }
+        before(p);
+    }));
     let mut bad = Vec::new();
-    for request in 0..5 {
-        let got = ask(StepMode::Captured);
-        let ok = got.as_ref().is_ok_and(|g| *g == want);
-        eprintln!("request {request}: {}", if ok { "ok" } else if got.is_err() { "PANICKED" } else { "WRONG TOKENS" });
-        if !ok {
-            bad.push(request);
+    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_LFM2_GGUF", "MUMMU_QWEN35_GGUF"] {
+        let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+        let g = on_a_thread(|| {
+            HOME.run(|| {
+                let dev = mummu::backend::cuda_device();
+                let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
+                ob.graph.static_on.store(true, Ordering::Relaxed);
+                Box::new(ob.graph)
+            })
+        })
+        .expect("load thread");
+        // Settle the prefill's timing races, on the ordinary path.
+        for _ in 0..2 {
+            for seed in 0..5 {
+                let _ = on_a_thread(|| answer(&g, seed, StepMode::Dynamic));
+            }
+        }
+        for seed in 0..5 {
+            let want = on_a_thread(|| answer(&g, seed, StepMode::Dynamic)).expect("the ordinary path answers");
+            let got = on_a_thread(|| answer(&g, seed, StepMode::Captured));
+            let verdict = match got {
+                Ok(got) if got == want => "ok",
+                Ok(_) => "OTHER TOKENS",
+                Err(_) => "PANICKED",
+            };
+            eprintln!("{var} request {seed}: {verdict} ({} device failures so far)", CAPTURE_PANICS.load(Ordering::Relaxed));
+            if verdict != "ok" {
+                bad.push((var, seed, verdict));
+            }
         }
     }
-    assert!(bad.is_empty(), "requests {bad:?} failed");
-}
-
-#[test]
-#[ignore = "needs a local GGUF (MUMMU_QWEN2_GGUF) + a CUDA card"]
-fn each_thread_on_its_own_stream() {
-    load_here_answer_there(|f| f());
-}
-
-#[test]
-#[ignore = "needs a local GGUF (MUMMU_QWEN2_GGUF) + a CUDA card"]
-fn every_thread_on_one_stream() {
-    load_here_answer_there(|f| burn_fusion::stream::StreamId { value: 1 << 40 }.executes(f));
+    assert_eq!(CAPTURE_PANICS.load(Ordering::Relaxed), 0, "recordings failed on the device");
+    assert!(bad.is_empty(), "{bad:?}");
 }
