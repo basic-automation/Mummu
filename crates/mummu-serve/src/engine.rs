@@ -1358,7 +1358,7 @@ fn tier_devices(
 fn device_speed(backend: BackendChoice, pack: &mummu::pack::Pack) -> u32 {
     use mummu::pack::Precision;
     static SPEEDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
-    let shape = pack.entry("blk.0.ffn_gate.weight").map(|e| format!("{:?}", e.shape)).unwrap_or_default();
+    let shape = probe_entry(pack).map(|e| format!("{:?}", e.shape)).unwrap_or_default();
     let key = format!("{}/{shape}", label_of(backend));
     if let Some(&(_, s)) = SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
         return s;
@@ -2244,6 +2244,28 @@ fn slab_pick(f16_resident: u64, budget: u64, q4_ms: f64, f16_ms: f64) -> mummu::
     if f16_ms < q4_ms * (1.0 - mummu::auto::KNOB_SPEED_MARGIN) { Precision::F16 } else { Precision::Q4 }
 }
 
+/// The projection the speed probes time: a layer-0 expert's when the pack
+/// stores experts, else layer 0's widest linear (a dense FFN's gate or up).
+/// Chosen by role and size, never by a tensor name one family uses.
+fn probe_entry(pack: &mummu::pack::Pack) -> Option<&mummu::pack::TensorEntry> {
+    probe_entry_of(&pack.manifest.tensors)
+}
+
+fn probe_entry_of(tensors: &[mummu::pack::TensorEntry]) -> Option<&mummu::pack::TensorEntry> {
+    use mummu::pack::Role;
+    tensors
+        .iter()
+        .filter(|t| t.name.starts_with("blk.0.") && t.shape.len() == 2)
+        .filter_map(|t| match t.role {
+            Role::Expert { .. } => Some((true, t)),
+            Role::Linear => Some((false, t)),
+            Role::Embedding | Role::Vector | Role::Conv => None,
+        })
+        // Widest output breaks the tie: gate/up over down.
+        .max_by_key(|(expert, t)| (*expert, t.shape[0] * t.shape[1], t.shape[1]))
+        .map(|(_, t)| t)
+}
+
 /// Time one real decode-shape FFN projection on `device`, in milliseconds.
 ///
 /// Placement has always assumed that more layers on the accelerator is
@@ -2256,8 +2278,7 @@ fn slab_pick(f16_resident: u64, budget: u64, q4_ms: f64, f16_ms: f64) -> mummu::
 /// precision that device would actually hold, multiply a real decode-shape
 /// activation through it, and let the planner compare numbers.
 ///
-/// Uses `blk.0.ffn_gate.weight` — the widest projection and the one that
-/// dominates a layer — read from the pack's own pre-quantized bytes, so this
+/// Uses [`probe_entry`], the projection that dominates a layer, read from the pack's own pre-quantized bytes, so this
 /// never materializes an f32 weight on an accelerator.
 fn probe_projection_ms(
     pack: &mummu::pack::Pack,
@@ -2265,7 +2286,7 @@ fn probe_projection_ms(
     precision: mummu::pack::Precision,
 ) -> Option<f64> {
     use burn::tensor::Tensor;
-    let entry = pack.entry("blk.0.ffn_gate.weight")?;
+    let entry = probe_entry(pack)?;
     if !entry.precisions.contains_key(&precision) {
         return None;
     }
@@ -2419,7 +2440,7 @@ fn measure_host_dram_gbps() -> f64 {
 /// Without this clamp the L3-warm number beats the accelerator probe and
 /// `choose_prefix` empties the card — the probe-vs-production trap, again.
 fn host_probe_floor_ms(pack: &mummu::pack::Pack, precision: mummu::pack::Precision) -> Option<f64> {
-    let entry = pack.entry("blk.0.ffn_gate.weight")?;
+    let entry = probe_entry(pack)?;
     let &[k, n] = entry.shape.as_slice() else {
         return None;
     };
@@ -2446,7 +2467,7 @@ fn host_probe_floor_ms(pack: &mummu::pack::Pack, precision: mummu::pack::Precisi
 /// fusion merged repeated reads of one buffer, and the "measured" card
 /// streamed at 10 TB/s.
 fn card_probe_floor_ms(pack: &mummu::pack::Pack, precision: mummu::pack::Precision) -> Option<f64> {
-    let entry = pack.entry("blk.0.ffn_gate.weight")?;
+    let entry = probe_entry(pack)?;
     let &[k, n] = entry.shape.as_slice() else {
         return None;
     };
@@ -5602,5 +5623,35 @@ mod slab_tests {
         assert_eq!(slab_pick(200, 100, 2.0, 0.5), Precision::Q4);
         // F16 not in the pack (no probe): Q4.
         assert_eq!(slab_pick(10, 100, 1.0, f64::INFINITY), Precision::Q4);
+    }
+}
+
+#[cfg(test)]
+mod probe_entry_tests {
+    use super::*;
+    use mummu::pack::{Role, TensorEntry};
+
+    fn entry(name: &str, role: Role, shape: [usize; 2]) -> TensorEntry {
+        TensorEntry { name: name.into(), role, shape: shape.to_vec(), precisions: std::collections::BTreeMap::default() }
+    }
+
+    /// Every pack family has a projection to probe: a dense one its FFN's, a
+    /// routed one an expert's (its fused bank names match no dense name).
+    #[test]
+    fn dense_and_routed_packs_both_have_a_probe() {
+        let attn = entry("blk.0.attn_q.weight", Role::Linear, [2048, 2048]);
+        let head = entry("output.weight", Role::Linear, [2048, 50304]);
+        let dense = [
+            head.clone(),
+            attn.clone(),
+            entry("blk.0.ffn_gate.weight", Role::Linear, [2048, 8192]),
+            entry("blk.0.ffn_down.weight", Role::Linear, [8192, 2048]),
+        ];
+        assert_eq!(probe_entry_of(&dense).unwrap().name, "blk.0.ffn_gate.weight");
+        let expert = |proj: &str, shape| {
+            entry(&format!("blk.0.ffn_{proj}_exps.weight/e0"), Role::Expert { layer: 0, index: 0, proj: proj.into() }, shape)
+        };
+        let routed = [head, attn, expert("down", [1024, 2048]), expert("gate", [2048, 1024])];
+        assert!(matches!(probe_entry_of(&routed).unwrap().role, Role::Expert { .. }));
     }
 }
