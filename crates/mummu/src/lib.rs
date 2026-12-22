@@ -57,6 +57,7 @@ pub mod init;
 pub use init::{InitHandle, InitModel, init};
 /// Generated IQ-quant codebook tables (see the module header).
 mod gguf_iq_grids;
+pub mod home;
 pub mod hub;
 pub mod import;
 pub mod manage;

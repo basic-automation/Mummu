@@ -28,7 +28,9 @@
 //!
 //! cubecl keeps one stream per thread, and a graph replays on the stream it
 //! was recorded on: refreshing an input from another thread is unordered
-//! against the replay that reads it. [`generate`] must therefore be polled on
+//! against the replay that reads it. The weights must be on that stream too
+//! ([`crate::home`], which a server that answers on many threads uses).
+//! Outside a home [`generate`] must therefore be polled on
 //! one thread for its whole life — [`on_this_thread`] does that from inside
 //! tokio. A multi-thread executor that moves the task between workers at an
 //! `.await` breaks it.
@@ -340,15 +342,9 @@ fn ensure_room<S: StaticState>(
 #[derive(Default)]
 pub struct SessionSlot(Mutex<Option<Parked>>);
 
-/// A session parked in its slot.
-struct Parked(Box<dyn std::any::Any>);
-
-// SAFETY: a parked session is only ever *used* on the thread that recorded
-// it (`Session::thread`, checked in `take_session`); on any other thread it
-// is only dropped, and dropping a graph or a tensor is thread-safe on every
-// backend (their handles are reference counts and the backend's own
-// synchronised free).
-unsafe impl Send for Parked {}
+/// A session parked in its slot. Only used on the stream that recorded it
+/// (`Session::stream`, checked in `take_session`), from any thread.
+struct Parked(Box<dyn std::any::Any + Send>);
 
 impl std::fmt::Debug for SessionSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -385,7 +381,7 @@ struct Session<S> {
     /// The model's address when the session was made: a model that moved
     /// leaves its graphs' erased pointer stale, so the session is rebuilt.
     owner: usize,
-    thread: std::thread::ThreadId,
+    stream: u64,
     device: Device,
     kv: Arc<Mutex<S>>,
     tokens: Arc<Mutex<Tensor<2, Int>>>,
@@ -401,16 +397,16 @@ impl<S> Drop for Session<S> {
 }
 
 /// The model's parked session when it can serve this request (same model
-/// address, same thread, same device), resized to hold `need` positions;
+/// address, same stream, same device), resized to hold `need` positions;
 /// else a fresh one.
 fn take_session<M: StaticDecode>(model: &M, need: usize, device: &Device) -> Session<M::State> {
     let owner = std::ptr::from_ref(model) as *const () as usize;
-    let thread = std::thread::current().id();
+    let stream = crate::home::current_stream();
     let parked = model.decode_session().and_then(|slot| lock(&slot.0).take());
     if let Some(Parked(any)) = parked
         && let Ok(mut s) = any.downcast::<Session<M::State>>()
         && s.owner == owner
-        && s.thread == thread
+        && s.stream == stream
         && s.device == *device
     {
         if s.max_ctx < need {
@@ -423,7 +419,7 @@ fn take_session<M: StaticDecode>(model: &M, need: usize, device: &Device) -> Ses
     let int = crate::backend::int_dtype(device);
     Session {
         owner,
-        thread,
+        stream,
         device: device.clone(),
         kv: Arc::new(Mutex::new(model.static_state(1, need, device))),
         tokens: Arc::new(Mutex::new(Tensor::<2, Int>::zeros([1, 1], (device, int)))),
