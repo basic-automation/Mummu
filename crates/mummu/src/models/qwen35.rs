@@ -2597,6 +2597,8 @@ mod tests {
     /// bit-identical to the private forward: prefill and decode.
     #[test]
     fn graph_forward_matches_private_forward() {
+        // The fused-GDN switch must not flip between the two paths.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();

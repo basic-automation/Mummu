@@ -48,9 +48,10 @@ pub mod kquant;
 pub mod kquant_gpu;
 pub mod attn_gpu;
 pub mod refarith;
+#[cfg(test)]
 pub mod routing;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, softmax_route, SeqState,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, MoeExperts, MoeFfn, Routing, SeqLayout, route_logits, softmax_route, SeqState,
     SparseMoe, route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     SparseMoeConfig, SparseMoePerExpert, trace_layer, trace_us,

@@ -1,7 +1,6 @@
-//! Top-k expert routing shared by every routed row of the expert pool:
+//! The independent reference of [`super::softmax_route`] (tests only):
 //! softmax over the router logits, the `k` most probable experts, weights
-//! renormalized over those `k` (llama.cpp `norm_w`), as per-expert
-//! `(row, weight)` member lists. Model-independent.
+//! renormalized over those `k` (llama.cpp `norm_w`), on plain slices.
 
 use mummu_num::narrow;
 
@@ -111,35 +110,38 @@ pub fn route(logits: &[f32], n: usize, n_experts: usize, k: usize) -> Result<Rou
     }
     Ok(Routing { n, k, ids, weights })
 }
-/// [`route`] then [`members`]: the graph's routing function.
-///
-/// # Errors
-/// As [`route`] / [`members`].
-pub fn route_members(logits: &[f32], n: usize, n_experts: usize, k: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
-    route(logits, n, n_experts, k).and_then(|r| members(&r, n_experts))
-}
-
-/// `routing` as the pool's per-expert `(row, weight)` lists.
-///
-/// # Errors
-/// A routed id out of range.
-pub fn members(routing: &Routing, n_experts: usize) -> Result<Vec<Vec<(usize, f32)>>, String> {
-    let mut m: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_experts];
-    for t in 0..routing.n {
-        for s in 0..routing.k {
-            let e = routing.ids[t * routing.k + s] as usize;
-            if e >= n_experts {
-                return Err(format!("routed expert {e} out of range ({n_experts})"));
-            }
-            m[e].push((t, routing.weights[t * routing.k + s]));
-        }
-    }
-    Ok(m)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The router every graph runs picks the same experts with the same
+    /// weights as this reference.
+    #[test]
+    fn the_graphs_router_agrees_with_the_reference() {
+        use burn::tensor::{Tensor, TensorData};
+        let (n, e, k) = (7, 256, 8);
+        let mut s = 11u32;
+        let logits: Vec<f32> = (0..n * e)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 16) as f32 / 8192.0 - 4.0
+            })
+            .collect();
+        let want = route(&logits, n, e, k).unwrap();
+        let t = Tensor::<2>::from_data(TensorData::new(logits, [n, e]), &crate::backend::cpu_device());
+        let got = crate::nn::route_logits(t, e, k, true);
+        for x in 0..e {
+            let mut rows = got.per_expert[x].0.iter().zip(&got.per_expert[x].1);
+            for t in 0..n {
+                if let Some(slot) = (0..k).find(|&s| want.ids[t * k + s] as usize == x) {
+                    let (r, w) = rows.next().expect("routed");
+                    assert_eq!(*r as usize, t);
+                    assert!((w - want.weights[t * k + slot]).abs() < 1e-6);
+                }
+            }
+            assert!(rows.next().is_none(), "expert {x} has rows the reference does not");
+        }
+    }
 
     #[test]
     fn the_router_picks_the_most_probable_and_renormalizes_without_scale() {

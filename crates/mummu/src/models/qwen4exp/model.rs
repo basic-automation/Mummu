@@ -873,7 +873,6 @@ impl LoadedQwen4exp {
     /// (host, from the banks) plus the sigmoid-gated shared expert.
     fn moe(&self, li: usize, layer: &Qwen4expLayer, mixed: Tensor<3>) -> Tensor<3> {
         let [b, t, e] = mixed.dims();
-        let device = mixed.device();
         let host = |x: Tensor<3>| -> Vec<f32> {
             x.into_data()
                 .convert::<f32>()
@@ -888,8 +887,8 @@ impl LoadedQwen4exp {
             .matmul(layer.router.weight.val())
             .reshape([b, t, self.config.expert_count]);
         let logits = teacher::teach(&format!("ffn_moe_logits-{li}"), 0, logits);
-        let logits = host(logits);
         if trace_enabled() {
+            let logits = host(logits.clone());
             // The last token's routing, as llama.cpp's ffn_moe_topk /
             // ffn_moe_weights_norm print it (slot order, best first).
             let n_exp = self.config.expert_count;
@@ -908,14 +907,8 @@ impl LoadedQwen4exp {
         // then the shared pool runs the experts wherever placement put them.
         let n_exp = self.config.expert_count;
         let k = self.pool.top_k(self.config.expert_used_count);
-        let xs = host(mixed.clone());
-        let routed = crate::nn::routing::route_members(&logits, b * t, n_exp, k)
-            .map(|m| self.pool.run_routed_host(li, &xs, b * t, e, &m))
-            .unwrap_or_else(|err| panic!("qwen4exp layer {li} routed experts: {err}"));
-        let routed = Tensor::<3>::from_data(
-            TensorData::new(routed, [b, t, e]),
-            (&device, crate::backend::float_dtype(&device)),
-        );
+        let routing = crate::nn::route_logits(logits.reshape([b * t, n_exp]), n_exp, k, true);
+        let routed = self.pool.run_layer(li, mixed.clone().reshape([b * t, e]), &routing).reshape([b, t, e]);
         let shared = layer.shared.forward(mixed.clone());
         let sgate = activation::sigmoid(
             mixed

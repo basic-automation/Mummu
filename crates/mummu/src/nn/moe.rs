@@ -503,13 +503,21 @@ impl MoeFfn {
 /// `top_k` outside `1..=e`, or a readback failure.
 #[must_use]
 pub fn softmax_route(gate: &Linear, xt: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: bool) -> Routing {
-    let [bt, _h] = xt.dims();
+    route_logits(super::linear2(gate, xt), e, top_k, norm_topk_prob)
+}
+
+/// [`softmax_route`] from the router's logits `[bt, e]`.
+///
+/// # Panics
+/// `top_k` outside `1..=e`, or a readback failure.
+#[must_use]
+pub fn route_logits(logits: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: bool) -> Routing {
+    let [bt, _] = logits.dims();
     assert!(
         (1..=e).contains(&top_k),
         "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
     );
 
-    let logits = super::linear2(gate, xt); // [bt, e]
     let probs = activation::softmax(logits.cast(DType::F32), 1);
     let (vals, idx) = probs.topk_with_indices(top_k, 1); // both [bt, k]
     let vals = if norm_topk_prob {
@@ -2416,6 +2424,7 @@ impl ExpertPool {
             .convert::<f32>()
             .try_to_vec::<f32>()
             .expect("MoE input read back");
+        let cold_pool = self.cold_pool.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         // Resident-first: staged / pinned executors are queued ahead of
         // host-overflow ones, so device work starts before host work
         // occupies the pool. Outputs are put back in expert order, so the
@@ -2432,6 +2441,7 @@ impl ExpertPool {
             && !experts_only()
             && !super::refarith::enabled()
             && self.miss_device().is_none()
+            && cold_pool.is_none()
             && let Some(twins) = execs.iter().map(|e| e.host_twins()).collect::<Option<Vec<_>>>()
         {
             let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
@@ -2476,38 +2486,52 @@ impl ExpertPool {
         let split = threads / active.len().max(1);
         // Workers run the experts under the calling model's host picks.
         let prof = crate::flex::switches::current();
-        let ran: Vec<Vec<f32>> = expert_cpu_pool().install(|| {
+        let run = |i: usize| -> (usize, Vec<f32>) {
             use rayon::prelude::*;
-            order
-                .par_iter()
-                .map(|&i| crate::flex::switches::scoped(prof.clone(), || {
-                    let rows = &active[i].1.0;
-                    let exec = match (&split_dev, send[i]) {
-                        (Some(dev), true) => self.stage_unit(layer, active[i].0, dev, false),
-                        _ => std::sync::Arc::clone(&execs[i]),
-                    };
-                    let gather = |rs: &[i32]| {
-                        let mut x = Vec::with_capacity(rs.len() * h);
-                        for &r in rs {
-                            let r = usize::try_from(r).expect("token row is non-negative");
-                            x.extend_from_slice(&host[r * h..(r + 1) * h]);
-                        }
-                        x
-                    };
-                    if split > 1 && rows.len() >= 2 * split && exec.on_host() {
-                        let per = rows.len().div_ceil(split);
-                        rows.par_chunks(per)
-                            .map(|rs| crate::flex::switches::scoped(prof.clone(), || exec.run(&gather(rs), rs.len(), h)))
-                            .collect::<Vec<_>>()
-                            .concat()
-                    } else {
-                        exec.run(&gather(rows), rows.len(), h)
+            let y = crate::flex::switches::scoped(prof.clone(), || {
+                let rows = &active[i].1.0;
+                let exec = match (&split_dev, send[i]) {
+                    (Some(dev), true) => self.stage_unit(layer, active[i].0, dev, false),
+                    _ => std::sync::Arc::clone(&execs[i]),
+                };
+                let gather = |rs: &[i32]| {
+                    let mut x = Vec::with_capacity(rs.len() * h);
+                    for &r in rs {
+                        let r = usize::try_from(r).expect("token row is non-negative");
+                        x.extend_from_slice(&host[r * h..(r + 1) * h]);
                     }
-                }))
-                .collect()
+                    x
+                };
+                if split > 1 && rows.len() >= 2 * split && exec.on_host() {
+                    let per = rows.len().div_ceil(split);
+                    rows.par_chunks(per)
+                        .map(|rs| crate::flex::switches::scoped(prof.clone(), || exec.run(&gather(rs), rs.len(), h)))
+                        .collect::<Vec<_>>()
+                        .concat()
+                } else {
+                    exec.run(&gather(rows), rows.len(), h)
+                }
+            });
+            (i, y)
+        };
+        // With a cold pool (hot placement), the host units that were not
+        // placed run there, concurrently with the rest.
+        let (cold, warm): (Vec<usize>, Vec<usize>) =
+            order.into_iter().partition(|&i| cold_pool.is_some() && !send[i] && execs[i].on_host() && !self.is_hot(layer, active[i].0));
+        let many = |is: &[usize]| -> Vec<(usize, Vec<f32>)> {
+            use rayon::prelude::*;
+            is.par_iter().map(|&i| run(i)).collect()
+        };
+        let ran = expert_cpu_pool().install(|| match &cold_pool {
+            Some(cp) => {
+                let (mut a, b) = rayon::join(|| many(&warm), || cp.install(|| many(&cold)));
+                a.extend(b);
+                a
+            }
+            None => many(&warm),
         });
         let mut slots: Vec<Option<Vec<f32>>> = vec![None; active.len()];
-        for (i, y) in order.into_iter().zip(ran) {
+        for (i, y) in ran {
             slots[i] = Some(y);
         }
         let outputs: Vec<Vec<f32>> = slots.into_iter().map(|y| y.expect("every expert ran")).collect();
@@ -2669,76 +2693,6 @@ impl ExpertPool {
         if let Some(f) = self.hot.get(layer).and_then(|l| l.get(e)) {
             f.store(hot, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-
-    /// Host-side routed experts: `members[e]` lists `(row, weight)` for
-    /// expert `e` of `layer`; `xs` is `[n, h]`. Every hit expert runs once on
-    /// its gathered rows (rayon), cold ones on the cold pool when one is set
-    /// (concurrently with the hot ones); outputs are scatter-added in
-    /// ascending expert id, so the sum does not depend on placement.
-    ///
-    /// # Panics
-    /// An expert's executor panics (I/O on a streamed bank).
-    pub fn run_routed_host(
-        &self,
-        layer: usize,
-        xs: &[f32],
-        n: usize,
-        h: usize,
-        members: &[Vec<(usize, f32)>],
-    ) -> Vec<f32> {
-        use rayon::prelude::*;
-        let hit: Vec<usize> = (0..members.len()).filter(|&e| !members[e].is_empty()).collect();
-        for &e in &hit {
-            self.hits[layer][e].fetch_add(members[e].len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        let prof = crate::flex::switches::current();
-        let run = |e: usize| -> Vec<f32> {
-            let rows = &members[e];
-            let mut x = Vec::with_capacity(rows.len() * h);
-            for &(t, _) in rows {
-                x.extend_from_slice(&xs[t * h..(t + 1) * h]);
-            }
-            crate::flex::switches::scoped(prof.clone(), || self.get(layer, e).run(&x, rows.len(), h))
-        };
-        let cold_pool = self
-            .cold_pool
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let mut outs: Vec<Option<Vec<f32>>> = vec![None; members.len()];
-        match cold_pool {
-            Some(cp) => {
-                let (hot, cold): (Vec<usize>, Vec<usize>) =
-                    hit.iter().partition(|&&e| self.is_hot(layer, e));
-                let (ho, co) = rayon::join(
-                    || hot.par_iter().map(|&e| run(e)).collect::<Vec<_>>(),
-                    || cp.install(|| cold.par_iter().map(|&e| run(e)).collect::<Vec<_>>()),
-                );
-                for (e, y) in hot.into_iter().zip(ho).chain(cold.into_iter().zip(co)) {
-                    outs[e] = Some(y);
-                }
-            }
-            None => {
-                let ys: Vec<Vec<f32>> = hit.par_iter().map(|&e| run(e)).collect();
-                for (e, y) in hit.iter().zip(ys) {
-                    outs[*e] = Some(y);
-                }
-            }
-        }
-        let mut out = vec![0f32; n * h];
-        for &e in &hit {
-            let y = outs[e].as_ref().expect("every hit expert ran");
-            for (i, &(t, w)) in members[e].iter().enumerate() {
-                let dst = &mut out[t * h..(t + 1) * h];
-                for (o, &v) in dst.iter_mut().zip(&y[i * h..(i + 1) * h]) {
-                    // Two roundings on purpose (no mul_add).
-                    let weighted = w * v;
-                    *o += weighted;
-                }
-            }
-        }
-        out
     }
 }
 
