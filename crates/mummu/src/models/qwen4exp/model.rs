@@ -860,37 +860,8 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         let table = PleTable::open(&f, hash.total_rows()).map_err(parse)?;
         Some(PleInput { hash, table })
     };
-    let prompt = crate::tokenizer::tokenizer_from_gguf(&f)
-        .ok()
-        .and_then(|t| t.encode(crate::auto::LM_SAMPLE_TEXT, false).ok())
-        .map(|e| e.get_ids().to_vec());
-    let lm = assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)?;
-    match prompt {
-        Some(p) if !p.is_empty() => {
-            if let Err(e) = lm.auto_tune(crate::auto::file_id(first_shard), p, device) {
-                eprintln!("[mummu] qwen4exp auto-tune skipped: {e}");
-            }
-        }
-        _ => eprintln!("[mummu] qwen4exp: no GGUF tokenizer, auto-tune skipped"),
-    }
-    Ok(lm)
+    assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)
 }
-
-impl LoadedQwen4exp {
-    /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
-    /// speed: the routed top-k (lossy) and hot/cold expert placement
-    /// (lossless; on only when faster).
-    ///
-    /// # Errors
-    /// The sample fails.
-    pub fn auto_tune(&self, id: String, prompt: Vec<u32>, device: &Device) -> Result<Vec<usize>, String> {
-        let id = format!("qwen4exp-{id}");
-        let knobs = crate::auto::pool_knobs(&self.pool, Some(self.config.expert_used_count), device, &id);
-        let mut m = crate::auto::LmKnobs::new(self, id, prompt, device.clone(), knobs);
-        crate::auto::tune_knobs(&mut m)
-    }
-}
-
 
 /// A pool over the CPUs slower than the fastest class (`None` when every
 /// CPU is equally fast or frequencies are unreadable).

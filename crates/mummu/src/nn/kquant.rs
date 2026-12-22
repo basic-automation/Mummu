@@ -1526,11 +1526,14 @@ pub struct Site {
     /// Per row-count bucket (`m` rounded up to a power of two): 0 not yet
     /// known, 1 the integer kernel, 2 dequantize-then-matmul (transient
     /// f32; both exact to the file's blocks, the second without the Q8
-    /// activation rounding). Raced once per bucket on first use, and
-    /// shared by every site of the same shape, block kind and device (an
-    /// expert bank's members, a model's repeated layers): the kernels'
-    /// cost depends on nothing else, so one race answers for all of them.
-    route: Arc<[AtomicU8; 12]>,
+    /// activation rounding), 3 the host panel GEMM, 4 the accelerator's
+    /// f16 arm. Slots 0..12 hold the exact arms' verdicts, 12..24 those
+    /// raced with the half arm allowed. Raced once per slot on first use
+    /// (or read from [`route_verdict`]), and shared by every site of the
+    /// same shape, block kind and device (an expert bank's members, a
+    /// model's repeated layers): the kernels' cost depends on nothing else,
+    /// so one race answers for all of them.
+    route: Routes,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1556,19 +1559,22 @@ pub fn supported(device: &Device) -> bool {
     crate::backend::is_flex(device) || super::kquant_gpu::supported(device)
 }
 
+/// A site shape's raced prefill routes ([`Site::route`]).
+type Routes = Arc<[AtomicU8; 24]>;
+
 /// The prefill route table shared by sites of `w`'s shape and kind on
 /// `device` ([`Site::route`]).
-fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 12]> {
+fn shared_route(w: &KQuantWeight, device: &Device) -> Routes {
     // Keyed by value (shape, kind) and by device equality — no Debug strings.
     type Key = (usize, usize, Kind);
-    type Row = Vec<(Device, Arc<[AtomicU8; 12]>)>;
+    type Row = Vec<(Device, Routes)>;
     static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
     let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let row = m.entry((w.inp, w.out, w.kind)).or_default();
     if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
         return Arc::clone(r);
     }
-    let r: Arc<[AtomicU8; 12]> = Arc::default();
+    let r: Routes = Arc::default();
     row.push((device.clone(), Arc::clone(&r)));
     r
 }
@@ -1632,7 +1638,7 @@ fn route_verdict(key: &str) -> Option<u8> {
     if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
         return Some(r);
     }
-    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1 | 2))?;
+    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1..=3) || (*r == 4 && key.ends_with("-h")))?;
     if let Ok(mut m) = routes().write() {
         m.insert(key.to_string(), r);
     }
@@ -1689,17 +1695,28 @@ impl Site {
             return self.dequantized(x);
         }
         let b = (m.next_power_of_two().trailing_zeros() as usize).min(11);
-        match self.route[b].load(Ordering::Relaxed) {
+        // Accelerator prefill: the f16 tensor-core arm only where the
+        // model's judge accepted it ([`crate::flex::switches::half_prefill_on`]);
+        // its verdicts live in their own route slots (the exact arms'
+        // race never sees it).
+        let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on();
+        if half && crate::flex::switches::half_prefill_forced() {
+            return self.half(x);
+        }
+        let slot = if half { b + 12 } else { b };
+        match self.route[slot].load(Ordering::Relaxed) {
             1 => self.integer(x),
             2 => self.dequantized(x),
             3 => self.panels(x),
+            4 => self.half(x),
             _ => {
-                let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
+                let key = format!("{}{}", route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device), if half { "-h" } else { "" });
                 if let Some(r) = route_verdict(&key) {
-                    self.route[b].store(r, Ordering::Relaxed);
+                    self.route[slot].store(r, Ordering::Relaxed);
                     return match r {
                         2 => self.dequantized(x),
                         3 => self.panels(x),
+                        4 => self.half(x),
                         _ => self.integer(x),
                     };
                 }
@@ -1709,14 +1726,19 @@ impl Site {
                 // a coin flip).
                 let device = x.device();
                 let t = |f: &dyn Fn() -> Tensor<2>| {
-                    let _ = f();
+                    // Outputs live until after the sync: a fusion backend
+                    // may drop work whose result is never held.
+                    let y = f();
                     let _ = burn::tensor::Device::sync(&device);
+                    drop(y);
                     (0..3)
                         .map(|_| {
                             let s = std::time::Instant::now();
-                            let _ = f();
+                            let y = f();
                             let _ = burn::tensor::Device::sync(&device);
-                            s.elapsed()
+                            let e = s.elapsed();
+                            drop(y);
+                            e
                         })
                         .min()
                         .unwrap_or_default()
@@ -1732,16 +1754,25 @@ impl Site {
                     self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
                     tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
                 ); }
+                let th = half.then(|| t(&|| self.half(x.clone())));
+                if crate::auto::trace_on() {
+                    if let Some(th) = th {
+                        eprintln!("[mummu] k-quant prefill [{} x {}] m~{}: half {:.3} ms", self.w.inp, self.w.out, 1usize << b, th.as_secs_f64() * 1e3);
+                    }
+                }
                 let mut mine = if td < ti { 2 } else { 1 };
                 if tp.is_some_and(|tp| tp < ti.min(td)) {
                     mine = 3;
                 }
-                // One route per bucket: the first racer to finish decides
+                if th.is_some_and(|th| th < ti.min(td)) {
+                    mine = 4; // no panels on an accelerator to compare with
+                }
+                // One route per slot: the first racer to finish decides
                 // (sites of one shape share the route, and their races can
                 // run concurrently). Every call, the racing one included,
                 // answers with the decided route, so a site's bits never
                 // depend on which call raced.
-                let route = match self.route[b].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+                let route = match self.route[slot].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
                     Ok(_) => {
                         record_route(key, mine);
                         mine
@@ -1751,6 +1782,7 @@ impl Site {
                 match route {
                     2 => self.dequantized(x),
                     3 => self.panels(x),
+                    4 => self.half(x),
                     _ => self.integer(x),
                 }
             }
@@ -1871,6 +1903,15 @@ impl Site {
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
         )
+    }
+
+    /// The accelerator's f16 tensor-core arm (only offered with a GPU
+    /// weight; see [`Self::forward`]).
+    fn half(&self, x: Tensor<2>) -> Tensor<2> {
+        match &self.gpu {
+            Some(g) => g.half(x),
+            None => self.dequantized(x),
+        }
     }
 
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {

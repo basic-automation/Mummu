@@ -641,8 +641,13 @@ impl Thread {
         r.info = None;
         r.accepting = false;
         drop(r);
-        // The slot goes back with the batcher kept for the next session.
-        self.held = None;
+        // The slot goes back with the batcher kept for the next session. The
+        // batch is empty, so its pools may move units now.
+        if let Some(held) = self.held.take()
+            && !held.guard.condemned()
+        {
+            super::after_generation(&held.guard);
+        }
         if let Some(c) = &mut self.cached {
             c.idle_since = Some(Instant::now());
         }

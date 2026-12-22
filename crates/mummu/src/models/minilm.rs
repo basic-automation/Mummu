@@ -18,9 +18,13 @@ use std::path::Path;
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, PytorchStore, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor, TensorData, activation};
+use burn::tensor::Device;
+#[cfg(test)]
+use burn::tensor::{Int, Tensor, TensorData, activation};
 
-use crate::nn::{GqaAttention, GqaAttentionConfig, HeadShape, linear};
+use crate::nn::{GqaAttention, GqaAttentionConfig};
+#[cfg(test)]
+use crate::nn::{HeadShape, linear};
 
 use crate::import::{
     FloatCastAdapter, ImportError, WeightsFile, load_checked, required_file, weights_file,
@@ -233,6 +237,8 @@ pub fn load_from_dir(dir: &Path, device: &Device) -> Result<LoadedMiniLm, Import
     Ok(LoadedMiniLm { model, config })
 }
 
+/// The hand-written forward the graph replaced, kept as the parity reference.
+#[cfg(test)]
 fn embeddings_forward(emb: &Embeddings, ids: &Tensor<2, Int>, device: &Device) -> Tensor<3> {
     let [b, n] = ids.dims();
     let words = emb.word_embeddings.forward(ids.clone()); // [b, n, h]
@@ -244,6 +250,7 @@ fn embeddings_forward(emb: &Embeddings, ids: &Tensor<2, Int>, device: &Device) -
     emb.layer_norm.forward(words.add(positions).add(types))
 }
 
+#[cfg(test)]
 fn layer_forward(
     layer: &EncoderLayer,
     x: Tensor<3>,
@@ -278,6 +285,7 @@ pub(crate) fn toy_for_tests(device: &Device) -> LoadedMiniLm {
     LoadedMiniLm { model: build(&config, device), config }
 }
 
+#[cfg(test)]
 impl LoadedMiniLm {
     /// Encode one tokenized string (`ids` + `mask`, 1.0 = real token) into a
     /// masked-mean-pooled, **L2-normalized** sentence embedding of

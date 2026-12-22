@@ -203,6 +203,20 @@ impl GpuWeight {
         ))
     }
 
+    /// `x · w` on the tensor cores in f16 with f32 accumulation (the
+    /// half-precision prefill arm; only where auto's judge accepted it).
+    #[must_use]
+    pub fn half(&self, x: Tensor<2>) -> Tensor<2> {
+        let x = x.cast(burn::tensor::FloatDType::F32);
+        Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_matmul_half(
+            x.into_dispatch(),
+            self.w().into_dispatch(),
+            self.code,
+            self.out,
+            self.inp,
+        ))
+    }
+
     /// `x · w` through the dequantized weight (one f32 transient).
     #[must_use]
     pub fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
@@ -349,6 +363,10 @@ pub trait KQuantGpuOps: Backend {
     /// combine fused, fixed slot order).
     #[allow(clippy::too_many_arguments)]
     fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self>;
+    /// `x [m, inp] · wᵀ` → `[m, n_out]` f32 on the tensor cores: the
+    /// weight decoded to an f16 transient, `x` rounded to f16, products
+    /// accumulated and written in f32.
+    fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
@@ -756,6 +774,34 @@ mod cube_impl {
         }
     }
 
+    /// [`kq_dequant_kernel`] writing f16 (the half-precision prefill arm's
+    /// weight transient).
+    #[cube(launch)]
+    fn kq_dequant_half_kernel(w: &Tensor<u32>, out: &mut Tensor<half::f16>, #[comptime] code: u32) {
+        let k_len = out.shape(1);
+        let bw = comptime!(block_words(code));
+        let bv = comptime!(block_values(code));
+        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nb = k_len / bv;
+        let pitch = out.stride(0);
+        let id = ABSOLUTE_POS;
+        let t = id % lpb;
+        let blk = id / lpb;
+        if blk < out.shape(0) * nb {
+            let row = blk / nb;
+            let b = blk % nb;
+            let mut vals = Array::<f32>::new(nv);
+            let mut pos = Array::<usize>::new(nv);
+            decode(w, row * w.stride(0) + b * bw, t, &mut vals, &mut pos, code);
+            let base = row * pitch + b * bv;
+            #[unroll]
+            for i in 0..nv {
+                out[base + pos[i]] = half::f16::cast_from(vals[i]);
+            }
+        }
+    }
+
     type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
 
     /// Launch config packing: rows per workgroup in bits 0..8, blocks per
@@ -974,6 +1020,25 @@ mod cube_impl {
             );
             out
         }
+
+        fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
+            let client = w.client.clone();
+            let w16 = empty_device::<R, half::f16>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
+            let lpb = if code == 3 { 8 } else { 32 };
+            let units = n_out * inp / block_values(code) * lpb;
+            kq_dequant_half_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from(units.div_ceil(256)).expect("units fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                w.into_tensor_arg(),
+                w16.clone().into_tensor_arg(),
+                code,
+            );
+            let x16 = burn_cubecl::kernel::cast(into_contiguous(x), burn::tensor::DType::F16);
+            let wt = burn_cubecl::ops::permute(w16, &[1, 0]);
+            burn_cubecl::kernel::matmul::matmul(x16, wt, None, burn_cubecl::kernel::matmul::MatmulStrategy::default(), burn::tensor::DType::F32)
+                .expect("f16 matmul with f32 output launches")
+        }
     }
 }
 
@@ -1103,6 +1168,24 @@ mod fusion_impl {
         }
     }
 
+    #[derive(Clone, Debug)]
+    struct HalfMatmul<B> {
+        desc: CustomOpIr,
+        code: u32,
+        out: usize,
+        inp: usize,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for HalfMatmul<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([x_ir, w_ir], [out_ir]) = self.desc.as_fixed();
+            let x = handles.get_float_tensor::<B1>(x_ir);
+            let wt = handles.get_int_tensor::<B1>(w_ir);
+            let y = B1::kq_matmul_half(x, wt, self.code, self.out, self.inp);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
     impl<B: FusionBackend + KQuantGpuOps> KQuantGpuOps for Fusion<B> {
         fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self> {
             let client = logits.client.clone();
@@ -1165,6 +1248,17 @@ mod fusion_impl {
                 .register(stream, OperationIr::Custom(desc.clone()), Dequant::<B> { desc, code, out, inp, _b: core::marker::PhantomData })
                 .output()
         }
+
+        fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, out: usize, inp: usize) -> FloatTensor<Self> {
+            let client = x.client.clone();
+            let m = x.shape[0];
+            let stream = StreamId::current();
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([m, out]), DType::F32);
+            let desc = CustomOpIr::new("mummu_kq_matmul_half", &[x.into_ir(), w.into_ir()], &[o]);
+            client
+                .register(stream, OperationIr::Custom(desc.clone()), HalfMatmul::<B> { desc, code, out, inp, _b: core::marker::PhantomData })
+                .output()
+        }
     }
 }
 
@@ -1195,6 +1289,72 @@ mod tests {
             bytes.extend(b);
         }
         KQuantWeight::new(kind, out, inp, bytes).expect("whole blocks")
+    }
+
+    /// The f16 tensor-core arm: the host's dequantize-then-matmul to f16
+    /// rounding of weights and activations (relative error a few 1e-3 of
+    /// the row's magnitude), every kind, ragged row counts.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_kquant_half_matches_host_to_f16() {
+        let device = crate::backend::cuda_device();
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (out, inp) = (72, 512);
+            let w = random_weight(kind, out, inp, 11 + code(kind) as u64);
+            let host = w.dequantize_out_in();
+            let g = GpuWeight::upload(&w, &device);
+            for m in [2usize, 37, 130] {
+                let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+                let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+                let y: Vec<f32> = g.half(x).into_data().convert::<f32>().try_into_vec().unwrap();
+                assert_eq!(y.len(), m * out);
+                for r in 0..m {
+                    for o in 0..out {
+                        let want: f32 = (0..inp).map(|k| xs[r * inp + k] * host[o * inp + k]).sum();
+                        let mag: f32 = (0..inp).map(|k| (xs[r * inp + k] * host[o * inp + k]).abs()).sum();
+                        let got = y[r * out + o];
+                        assert!((want - got).abs() <= 4e-3 * mag.max(1e-3), "{kind:?} m{m} [{r},{o}] {want} vs {got} (mag {mag})");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two sites of one shape share their routes, but not across the judge's
+    /// switch: whatever the half-allowed race picked, a model without the
+    /// switch runs an exact arm, and a judged run always runs the half arm.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_shared_route_never_leaks_the_half_arm() {
+        use crate::flex::switches::{Profile, half_prefill_knob, judged, scoped};
+        let device = crate::backend::cuda_device();
+        let (out, inp, m) = (1536, 1536, 512);
+        let sites: Vec<_> = [5u64, 6]
+            .map(|seed| {
+                let p = crate::nn::kquant::param(random_weight(Kind::Q4K, out, inp, seed), &device, "leak");
+                crate::nn::kquant::site(&p.id).unwrap()
+            })
+            .into();
+        let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device);
+        let host = |t: Tensor<2>| -> Vec<f32> { t.into_data().convert::<f32>().try_into_vec().unwrap() };
+        let profile = std::sync::Arc::new(Profile::default());
+        half_prefill_knob(&profile).1(1);
+        let on = || Some(std::sync::Arc::clone(&profile));
+        // Race with the half arm allowed, on the first site.
+        scoped(on(), || (0..2).for_each(|_| drop(host(sites[0].forward(x.clone())))));
+        for s in &sites {
+            let g = s.gpu_native().unwrap();
+            let (int, deq, half) = (host(g.gemv(x.clone())), host(g.dequantized(x.clone())), host(g.half(x.clone())));
+            assert!(half != int && half != deq, "the arms must differ for this test to mean anything");
+            for _ in 0..2 {
+                let y = host(s.forward(x.clone()));
+                assert!(y == int || y == deq, "an exact run took the half arm");
+                let y = judged(|| host(s.forward(x.clone())));
+                assert!(y == int || y == deq, "forcing reached a model without the switch");
+            }
+            assert!(scoped(on(), || judged(|| host(s.forward(x.clone())))) == half, "a judged run skipped the half arm");
+        }
     }
 
     /// Dequantize is exact to the host's decode; the GEMV matches the
@@ -1279,6 +1439,13 @@ mod tests {
         let (g, u, d) = (up_dev(&gates), up_dev(&ups), up_dev(&downs));
         let bank = |v: &[GpuWeight]| GpuBank::stack(&v.iter().collect::<Vec<_>>()).unwrap();
         let (gb, ub, db) = (bank(&g), bank(&u), bank(&d));
+        // Stacked, an expert is a view into the bank: the f16 prefill arm
+        // must read its rows, not the bank's first ones.
+        let xm = Tensor::<2>::from_data(TensorData::new((0..5 * inter).map(|i| ((i * 13 % 37) as f32 - 18.0) / 18.0).collect::<Vec<_>>(), [5, inter]), &device);
+        for i in [0, 7, e - 1] {
+            let host = |t: Tensor<2>| -> Vec<f32> { t.into_data().convert::<f32>().try_into_vec().unwrap() };
+            assert_eq!(host(d[i].half(xm.clone())), host(GpuWeight::upload(&downs[i], &device).half(xm.clone())), "expert {i}");
+        }
         let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
         for norm in [false, true] {
             let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, norm);

@@ -2280,12 +2280,14 @@ impl ExpertPool {
             // disagreement means a broken kernel and the arm is rejected;
             // lossy choices go through the paired quality judge instead.
             let wins = mf < ma && me <= 1e-3;
-            eprintln!(
-                "[mummu] routed experts: per-expert {:.3} ms, device-routed {:.3} ms, median rel diff {me:.2e} -> {}",
-                ma / 1e6,
-                mf / 1e6,
-                if wins { "device-routed" } else { "per-expert" }
-            );
+            if crate::auto::trace_on() {
+                eprintln!(
+                    "[mummu] routed experts: per-expert {:.3} ms, device-routed {:.3} ms, median rel diff {me:.2e} -> {}",
+                    ma / 1e6,
+                    mf / 1e6,
+                    if wins { "device-routed" } else { "per-expert" }
+                );
+            }
             self.grouped.verdict.store(if wins { 1 } else { 2 }, Ordering::Relaxed);
         }
         a

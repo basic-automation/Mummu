@@ -186,6 +186,19 @@ pub(super) enum Until {
     Hidden,
 }
 
+/// `t` when `bytes(t)` fits in `free`, else the largest smaller power of two
+/// whose `bytes` do, at least 64.
+fn piece_size(t: usize, free: u64, bytes: impl Fn(usize) -> u64) -> usize {
+    if bytes(t) <= free {
+        return t;
+    }
+    let mut c = t.next_power_of_two() / 2;
+    while c > 64 && bytes(c) > free {
+        c /= 2;
+    }
+    c.max(64)
+}
+
 impl Graph {
     /// A fresh cache for one generation.
     #[must_use]
@@ -316,14 +329,7 @@ impl Graph {
         let Some(free) = crate::vram::available_on(device).map(|m| m / 2) else {
             return t;
         };
-        if bytes(t) <= free {
-            return t;
-        }
-        let mut c = t.next_power_of_two() / 2;
-        while c > 64 && bytes(c) > free {
-            c /= 2;
-        }
-        c.max(64)
+        piece_size(t, free, bytes)
     }
 
     /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
@@ -1349,6 +1355,19 @@ mod chunk_tests {
         (0..n).map(|i| u32::try_from((i * 7 + 3) % 30).unwrap()).collect()
     }
 
+    /// All of the prompt when it fits (a needless split cost 2.5x of the
+    /// prefill speed once), else the largest power of two that does, never
+    /// under 64.
+    #[test]
+    fn piece_size_splits_only_what_does_not_fit() {
+        let quad = |c: usize| (c * c) as u64;
+        assert_eq!(super::piece_size(4000, quad(4000), quad), 4000);
+        assert_eq!(super::piece_size(4000, quad(4000) - 1, quad), 2048);
+        assert_eq!(super::piece_size(4096, quad(4096) - 1, quad), 2048);
+        assert_eq!(super::piece_size(4096, quad(600), quad), 512);
+        assert_eq!(super::piece_size(4096, 0, quad), 64);
+    }
+
     /// Chunked prefill is the one-shot math: a dense (converted) graph and a
     /// routed MoE graph, on the host.
     #[test]
@@ -1357,7 +1376,7 @@ mod chunk_tests {
         let q = super::super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
         let (d, same) = chunked_vs_one_shot(&q, &ids(23), 4, &device);
         assert!(d < 1e-4 && same, "qwen2 toy: max|Δ| {d}, argmax same {same}");
-        let o = crate::models::olmoe::tests::toy_for_tests(&device);
+        let o = crate::models::olmoe::toy_for_tests(&device);
         let og = super::super::ingest::olmoe(&o);
         let (d, same) = chunked_vs_one_shot(&og, &ids(23), 4, &device);
         assert!(d < 1e-4 && same, "olmoe toy: max|Δ| {d}, argmax same {same}");
