@@ -75,7 +75,7 @@ fn main() {
         mummu::prof::reset();
         let t = Instant::now();
         for i in 0..steps {
-            let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
+            let _ = m.forward(&[p[i % 16]], 16 + i, &mut c, &device).into_data();
         }
         eprintln!("[q4exp-bench] warm steps: {:.2} tok/s", steps as f64 / t.elapsed().as_secs_f64());
         eprintln!("{}", mummu::prof::folded());

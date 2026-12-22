@@ -74,12 +74,17 @@ impl State {
         plan::held_bytes(&self.held, &self.rows, 0)
     }
 
+    /// Bytes that have to stay free beside the rows now: the guard, and what
+    /// requests have not taken of their reserve yet.
+    fn keep_free(&self) -> Option<u64> {
+        let (total, free) = card()?;
+        let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
+        Some(total / GUARD_SHARE + self.reserve.saturating_sub(used_since))
+    }
+
     /// Bytes the rows may take in all, from the card as it is now.
     fn room(&self) -> Option<u64> {
-        let (total, free) = card()?;
-        let mine = self.held_bytes();
-        let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + mine) };
-        Some((free + mine).saturating_sub(total / GUARD_SHARE + self.reserve.saturating_sub(used_since)))
+        Some((card()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
     }
 
     fn say(&self) {
@@ -128,6 +133,8 @@ struct Card<'a> {
     rows: &'a [Row],
     /// Bytes the rows may take in all.
     room: u64,
+    /// Bytes to leave free, whatever the plan says.
+    keep: u64,
     bytes: u64,
     /// Uploaded bytes and the seconds they took.
     sent: (u64, f64),
@@ -137,7 +144,9 @@ impl Devices for Card<'_> {
     fn room(&mut self, d: usize) -> Option<u64> {
         (d == 0).then(|| {
             // The plan's budget and the card's own word, whichever is less.
-            let free = card().map_or(0, |(total, free)| free.saturating_sub(total / GUARD_SHARE));
+            // Read before every row: anything that landed since the plan
+            // was made comes out of the rows, not out of the reserve.
+            let free = card().map_or(0, |(_, free)| free.saturating_sub(self.keep));
             self.room.saturating_sub(self.bytes).min(free)
         })
     }
@@ -328,12 +337,15 @@ pub fn place(g: &Graph) {
     // fails cannot be taken back.
     let room = st.room().unwrap_or(0);
     let rows = st.problem_rows();
+    if crate::trace::on("place") {
+        eprintln!("[place] free {:?} MiB, pool {:?}, room {} MiB", card().map(|c| c.1 >> 20), st.device.memory_pool_usage(), room >> 20);
+    }
     let arm = read(&arm_key(&st.id)).unwrap_or(Arm::Mixed);
     let plan = plan::decide(&rows, &[room], arm, || {
         let key = rates_key(&st.id, card().map_or(0, |c| c.0));
         let classes = rows.iter().map(|r| r.class + 1).max().unwrap_or(0);
         st.rates = read(&key).filter(|r: &Vec<Rates>| r.len() == classes).unwrap_or_else(|| {
-            let mut card = Card { pool: pool.as_ref(), device: st.device.clone(), rows: &rows, room, bytes: 0, sent: (0, 0.0) };
+            let mut card = Card { pool: pool.as_ref(), device: st.device.clone(), rows: &rows, room, keep: st.keep_free().unwrap_or(u64::MAX), bytes: 0, sent: (0, 0.0) };
             let r = measure(g, &mut card);
             if room > 0 {
                 write(&key, &r);
@@ -364,7 +376,8 @@ fn arm_key(id: &str) -> String {
 /// Apply `plan` and record what came of it.
 fn settle(pool: &ExpertPool, st: &mut State, plan: Plan, room: u64) {
     let rows = st.rows.clone();
-    let mut card = Card { pool, device: st.device.clone(), rows: &rows, room, bytes: st.held_bytes(), sent: (0, 0.0) };
+    let mut card = Card { pool, device: st.device.clone(), rows: &rows, room, keep: st.keep_free().unwrap_or(u64::MAX), bytes: st.held_bytes(), sent: (0, 0.0) };
+    let before = self::card().map_or(0, |c| c.1);
     if let Err(e) = plan::apply(&mut card, &rows, &mut st.held, &plan.rows) {
         eprintln!("[mummu] placement stopped early, the rest runs on the host: {e}");
     }
@@ -372,6 +385,9 @@ fn settle(pool: &ExpertPool, st: &mut State, plan: Plan, room: u64) {
         st.upload_bps = card.sent.0 as f64 / card.sent.1;
     }
     hand_back(&st.device);
+    if crate::trace::on("place") {
+        eprintln!("[place] free {} -> {} MiB for {} MiB of rows", before >> 20, self::card().map_or(0, |c| c.1) >> 20, st.held_bytes() >> 20);
+    }
     let now = st.problem_rows();
     st.predicted_s = if st.rates.is_empty() { 0.0 } else { plan::predict(&now, &st.rates, &st.held) };
     st.arm = plan.arm;
