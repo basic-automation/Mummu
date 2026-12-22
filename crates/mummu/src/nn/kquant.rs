@@ -1751,6 +1751,12 @@ impl Site {
         self.w.bytes()
     }
 
+    /// The device the site computes on.
+    #[must_use]
+    pub const fn device(&self) -> &Device {
+        &self.device
+    }
+
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {

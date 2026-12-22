@@ -2232,7 +2232,8 @@ impl ExpertPool {
                 // Stacking frees each expert's own upload (the weights become
                 // views into the bank), so the peak is one layer twice over:
                 // only when the card has that room transiently.
-                if crate::vram::memory().is_some_and(|m| need > m.free / 2) {
+                let on = sites.first().map(|s| s[0].device().clone())?;
+                if crate::vram::available_on(&on).is_some_and(|m| need > m / 2) {
                     return None;
                 }
                 let bank = |p: usize| {

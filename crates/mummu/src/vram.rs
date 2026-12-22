@@ -53,6 +53,17 @@ pub fn memory() -> Option<Memory> {
     nvml::memory()
 }
 
+/// Bytes a new allocation on `device` can draw on: the card's free memory
+/// plus what this process's own pool holds but does not use. NVML counts
+/// that idle pool as used, so [`memory`] alone shrinks after every large
+/// request although the next one reuses the same blocks. `None` as
+/// [`memory`].
+#[must_use]
+pub fn available_on(device: &burn::tensor::Device) -> Option<u64> {
+    let idle = device.memory_pool_usage().map_or(0, |u| u.bytes_reserved.saturating_sub(u.bytes_in_use));
+    memory().map(|m| m.free.saturating_add(idle))
+}
+
 /// How busy the primary GPU is, every process on it included (this one too).
 ///
 /// Percentages over NVML's last sample period (between 1/6 s and 1 s
