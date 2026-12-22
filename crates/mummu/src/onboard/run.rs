@@ -279,8 +279,9 @@ impl Graph {
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            // A decode step as one parallel region, where auto raced it faster.
-            let team = rows == 1 && self.host.team() && crate::backend::is_flex(device);
+            // A decode step as one parallel region, where auto raced it
+            // faster and the machine is as quiet as it was then.
+            let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
             return p.install(|| {
                 let run = || self.run_scoped(ids, embeds, past, cache, device, until);
                 if team { crate::flex::team::scoped(run) } else { run() }

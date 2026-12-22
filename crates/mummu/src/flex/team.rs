@@ -11,7 +11,17 @@
 //! [`scoped`] opens the region on the current pool; [`each`] runs tasks on
 //! the open team, or on rayon where there is none (prefill, untuned graphs,
 //! code nested inside a task). Same tasks, same results: whether a graph
-//! opens a team is auto's race ([`crate::auto::tune_graph`]).
+//! opens a team is auto's race ([`crate::auto::tune_graph`]). That verdict
+//! is a quiet machine's: a spinning worker whose core another process took
+//! holds up every kernel, so a graph runs plain rayon calls while the
+//! machine is loaded ([`crate::spec::loaded_now`]).
+//!
+//! One owner per pool at a time: a team keeps the pool's other workers until
+//! it closes, so a second [`scoped`] on the same pool gets only the workers
+//! that are free. Two owners that each steal rayon work while waiting could
+//! in theory pick up each other's `serve` and wait on one another; callers
+//! that share a pool must not run decode steps on it concurrently
+//! (mummu-serve runs one generation at a time).
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

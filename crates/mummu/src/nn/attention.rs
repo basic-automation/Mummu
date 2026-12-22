@@ -834,18 +834,37 @@ fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, 
 /// Auto's race, as [`fused_wins`]: quality first against the exact f64
 /// reference on sampled rows (no worse than the materialised path), then
 /// time, interleaved, up to three pairs, once per (head shape, power-of-two
-/// `t` and `kv`, causal).
+/// `t` and `kv`, causal, threads). The verdict persists like the k-quant
+/// route's (not when the machine was busy), so a later process does not
+/// race at its first prompt of a shape.
 fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    type Key = ([usize; 4], usize, usize, bool);
+    type Key = ([usize; 4], usize, usize, bool, usize);
+    static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
     let [b, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
-    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal);
+    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal, rayon::current_num_threads());
     let cache = CACHE.get_or_init(Default::default);
     if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return w;
     }
     let ambient = query.dtype();
+    let stored = format!(
+        "host-attn-v1-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}",
+        MACHINE.get_or_init(crate::persist::cpu_fingerprint),
+        key.1,
+        key.2,
+        u8::from(causal),
+        key.4
+    );
+    let known = crate::persist::read(&stored).and_then(|v| match v.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    });
+    if let Some(w) = known {
+        return *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w);
+    }
     let group = nh / nkv;
     let mat = || materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, group, ambient);
     let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
@@ -882,6 +901,9 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
         }
         false
     };
+    if !crate::spec::machine_busy() {
+        crate::persist::write(&stored, if w { "1" } else { "0" });
+    }
     // Two calls that raced at once both answer with the first verdict in.
     *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w)
 }

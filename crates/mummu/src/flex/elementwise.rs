@@ -319,6 +319,19 @@ mod tests {
         }
     }
 
+    /// The rotary kernel equals `x cos + rotate_half(x) sin`, below and
+    /// above the parallel size.
+    #[test]
+    fn rope_matches_the_tensor_expression() {
+        for (nh, n, hd) in [(1usize, 1usize, 6usize), (3, 5, 64), (12, 130, 128)] {
+            let (x, cos, sin) = (t([2, nh, n, hd], 0.1), t([1, 1, n, hd], 0.7), t([1, 1, n, hd], 0.3));
+            let h = hd / 2;
+            let half = Tensor::cat(vec![x.clone().narrow(3, h, h).neg(), x.clone().narrow(3, 0, h)], 3);
+            let want = x.clone().mul(cos.clone()).add(half.mul(sin.clone()));
+            same(rope(&x, &cos, &sin).expect("a host f32 tensor"), want);
+        }
+    }
+
     #[test]
     fn silu_mul_saturates_without_overflow() {
         let d = crate::backend::cpu_device();

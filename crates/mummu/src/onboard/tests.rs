@@ -41,6 +41,11 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
 
 /// The deleted hand-written qwen2/qwen3 forward, kept as the parity
 /// reference: embed, N x {norm, attn, +, norm, `SwiGLU`, +}, norm, head.
+///
+/// It checks the graph's wiring, not the kernels: attention goes through
+/// `forward_causal`, so on the host both sides run the kernel auto's race
+/// picked (bit-equality needs the same one). The tiled kernel itself is
+/// checked against an f64 reference in `nn/attn_host.rs`.
 struct Reference<'a> {
     embed: &'a burn::nn::Embedding,
     layers: Vec<(&'a burn::nn::RmsNorm, &'a crate::nn::GqaAttention, &'a burn::nn::RmsNorm, &'a crate::nn::SwiGluMlp)>,

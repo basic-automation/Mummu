@@ -53,13 +53,19 @@ pub(super) struct Panel {
 
 impl Panel {
     fn new(nb: usize, ns: usize) -> Self {
-        Self {
-            q: vec![0; nb * QK * NR],
-            sc: vec![0; nb * ns * NR],
-            pair: vec![0; nb * ns * NR],
-            d: vec![0.0; nb * NR],
-            dmin: vec![0.0; nb * NR],
-        }
+        let mut p = Self { q: Vec::new(), sc: Vec::new(), pair: Vec::new(), d: Vec::new(), dmin: Vec::new() };
+        p.reshape(nb, ns);
+        p
+    }
+
+    /// Sizes the buffers for `nb` blocks of `ns` sub-blocks, keeping their
+    /// allocations; [`Self::fill`] overwrites what the kernels read.
+    fn reshape(&mut self, nb: usize, ns: usize) {
+        self.q.resize(nb * QK * NR, 0);
+        self.sc.resize(nb * ns * NR, 0);
+        self.pair.resize(nb * ns * NR, 0);
+        self.d.resize(nb * NR, 0.0);
+        self.dmin.resize(nb * NR, 0.0);
     }
 
     fn fill(&mut self, w: &KQuantWeight, o0: usize) {
@@ -180,7 +186,10 @@ impl BlockActs {
 /// `x[m, in] · Wᵀ` as `[m, out]` through panels; `None` when this CPU or
 /// `kind` has no GEMM kernel.
 pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
-    use rayon::prelude::*;
+    /// Rows whose activation buffers are worth keeping: the largest
+    /// micro-batch a prompt is walked in. A longer all-rows forward gives
+    /// its buffers back instead of leaving them resident.
+    const KEEP_ROWS: usize = 1024;
     // One prompt's activations at a time; a second caller brings its own.
     static ACTS: std::sync::Mutex<BlockActs> =
         std::sync::Mutex::new(BlockActs { m: 0, nb: 0, qs: Vec::new(), d: Vec::new(), pairs: Vec::new() });
@@ -192,7 +201,16 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
     let mut held = ACTS.try_lock().ok();
     let a = held.as_deref_mut().unwrap_or(&mut own);
     a.fill(w.kind, x, m, w.inp);
-    let a = &*a;
+    let y = gemm_acts(k, w, a, m);
+    if m > KEEP_ROWS {
+        *a = BlockActs::default();
+    }
+    Some(y)
+}
+
+/// [`gemm`] over quantized activations.
+fn gemm_acts(k: Kernel, w: &KQuantWeight, a: &BlockActs, m: usize) -> Vec<f32> {
+    use rayon::prelude::*;
     let (nb, ns, out) = (a.nb, subs(w.kind), w.out);
     let mut y: Vec<f32> = Vec::with_capacity(m * out);
     let yp = y.as_mut_ptr() as usize;
@@ -201,7 +219,7 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
     let done = |mut y: Vec<f32>| {
         // SAFETY: capacity reserved above, all `m * out` floats written.
         unsafe { y.set_len(m * out) };
-        Some(y)
+        y
     };
     // Enough tasks to keep every thread busy on narrow outputs: split the
     // rows too (each row chunk repacks its panel; the pack is a small
@@ -228,22 +246,23 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
     }
     // Narrow outputs: rows split too, so every panel is packed once up
     // front (in parallel, into buffers kept between calls) and shared by
-    // its row chunks. The buffers are the calling thread's, taken out for
-    // the call: no lock is held across the parallel loops (a global one
-    // deadlocked when concurrent callers, e.g. a MoE layer's experts run as
-    // rayon tasks, re-entered `gemm` on a worker that was waiting inside
-    // it), and a re-entrant call on the same thread just gets fresh ones.
-    thread_local! {
-        static SHARED: std::cell::RefCell<Vec<Panel>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mut shared = SHARED.with(|c| std::mem::take(&mut *c.borrow_mut()));
-    if shared.first().is_some_and(|p| p.q.len() != nb * QK * NR || p.sc.len() != nb * ns * NR) {
-        shared.clear();
-    }
+    // its row chunks. One set per process, not per thread: it holds a whole
+    // unpacked weight (16 MB for a wide FFN), and every worker that ever
+    // called in would keep its own. Only ever `try_lock`ed: a caller that
+    // finds it taken (a MoE layer's experts run as rayon tasks and re-enter
+    // on a worker waiting inside another call) packs into its own instead of
+    // waiting, so holding it across the parallel loops cannot deadlock.
+    static SHARED: std::sync::Mutex<Vec<Panel>> = std::sync::Mutex::new(Vec::new());
+    let mut own = Vec::new();
+    let mut held = SHARED.try_lock().ok();
+    let shared = held.as_deref_mut().unwrap_or(&mut own);
     while shared.len() < panels {
         shared.push(Panel::new(nb, ns));
     }
-    shared[..panels].par_iter_mut().enumerate().for_each(|(pi, p)| p.fill(w, pi * NR));
+    shared[..panels].par_iter_mut().enumerate().for_each(|(pi, p)| {
+        p.reshape(nb, ns);
+        p.fill(w, pi * NR);
+    });
     let packed = &shared[..panels];
     (0..panels * chunks).into_par_iter().for_each(|t| {
         let (pi, ci) = (t / chunks, t % chunks);
@@ -255,12 +274,6 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
         let n = NR.min(out - o0);
         // SAFETY: tasks own disjoint (rows, columns) of `y`, as above.
         unsafe { k(w.kind, a, &packed[pi], (yp as *mut f32).add(o0), out, n, r) };
-    });
-    SHARED.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.len() < shared.len() {
-            *c = shared;
-        }
     });
     done(y)
 }
@@ -718,6 +731,33 @@ mod tests {
         let Some(one) = gemm(&w, &x, m) else { return };
         let all: Vec<Vec<f32>> = (0..64).into_par_iter().map(|_| gemm(&w, &x, m).expect("ran above")).collect();
         assert!(all.iter().all(|y| *y == one));
+    }
+
+    /// The kept panel buffers are resized between weights of different
+    /// kinds and widths; no stale value may reach a later product.
+    #[test]
+    fn reused_panels_match_fresh_ones() {
+        let m = 512;
+        let weights: Vec<_> = [(Kind::Q4K, 45, 1024), (Kind::Q6K, 16, 256), (Kind::Q5K, 30, 512)]
+            .into_iter()
+            .map(|(kind, out, inp)| KQuantWeight::new(kind, out, inp, super::super::tests::blocks(kind, out, inp)).expect("blocks"))
+            .collect();
+        let mut s = 3u64;
+        let x: Vec<f32> = (0..m * 1024).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
+        let Some(k) = kernel() else { return };
+        for w in weights.iter().chain(weights.iter().rev()) {
+            let x = &x[..m * w.inp];
+            let mut a = BlockActs::default();
+            a.fill(w.kind, x, m, w.inp);
+            let mut want = vec![0f32; m * w.out];
+            for o0 in (0..w.out).step_by(NR) {
+                let mut p = Panel::new(a.nb, subs(w.kind));
+                p.fill(w, o0);
+                // SAFETY: columns [o0, o0 + n) of [m, out]; `k` is this CPU's kernel.
+                unsafe { k(w.kind, &a, &p, want.as_mut_ptr().add(o0), w.out, NR.min(w.out - o0), 0..m) };
+            }
+            assert_eq!(gemm(w, x, m).expect("a kernel"), want, "{:?}", w.kind);
+        }
     }
 
     /// Every kernel equals the portable reference over the same panels,
