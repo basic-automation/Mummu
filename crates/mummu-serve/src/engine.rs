@@ -1502,7 +1502,7 @@ fn load_ffn_group_on(
     let weights = qwen35::load_ffn_clusters(pack, layer, clusters, tier.precision, &device)?;
     Ok(std::sync::Arc::new(mummu::nn::DeviceExpert {
         native_ok: std::sync::atomic::AtomicBool::new(true),
-        sites: mummu::nn::kquant::SiteGuard::default(),
+        sites: std::sync::Arc::default(),
         weights,
         device,
         tier,
@@ -1511,7 +1511,7 @@ fn load_ffn_group_on(
 }
 
 /// Use the cluster-granular tier path for the dense model at `path`? The
-/// library planner's call ([`mummu::nn::placement::cluster_tiers`]): only
+/// library planner's call ([`mummu::nn::retier::cluster_tiers`]): only
 /// when auto has tuned its FFN keep-fraction below 1 on this machine — a
 /// selective FFN — since a dense one touches every cluster each token.
 fn cluster_granular(path: &Path) -> bool {
@@ -1521,7 +1521,7 @@ fn cluster_granular(path: &Path) -> bool {
     let selective = [format!("qwen35-{id}"), format!("graph-qwen35-{id}"), format!("graph-{id}")]
         .iter()
         .any(|k| mummu::auto::cached_pick(k, "ffn-keep").is_some_and(|s| s > 0));
-    mummu::nn::placement::cluster_tiers(selective)
+    mummu::nn::retier::cluster_tiers(selective)
 }
 
 /// Trunk bytes of a pack on `level`: every non-expert, non-FFN-cluster
@@ -2069,7 +2069,7 @@ fn build_tiered_experts(
         .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
         .map(|r| r.hotness.clone())
         // A fresh process: start from the hotness persisted for this pack.
-        .or_else(|| mummu::nn::placement::saved_hotness(&hotness_id(pack_dir), costs.len()))
+        .or_else(|| mummu::nn::retier::saved_hotness(&hotness_id(pack_dir), costs.len()))
         .unwrap_or_default();
     let planner_devices: Vec<mummu::tier::TierDevice> =
         devices.iter().map(|(_, d)| d.clone()).collect();
@@ -2089,14 +2089,14 @@ fn build_tiered_experts(
     {
         let pack = std::sync::Arc::new(Pack::open(pack_dir)?);
         let backends: Vec<BackendChoice> = devices.iter().map(|(b, _)| *b).collect();
-        let retier = mummu::nn::placement::Retier {
+        let retier = mummu::nn::retier::Retier {
             devices: devices.iter().map(|(_, d)| d.clone()).collect(),
             costs: costs.clone(),
             hotness: hotness.clone(),
             plan: plan.clone(),
             id: Some(hotness_id(pack_dir)),
         };
-        pool.attach_placement(mummu::nn::placement::Placement::reloading(
+        pool.attach_retier(mummu::nn::retier::Reloading::new(
             retier,
             Box::new(move |layer, index, tier| load_expert_on(backends[tier.device], &pack, layer, index, tier)),
         ));
@@ -2199,7 +2199,7 @@ fn rebalance_inner() -> Result<(), String> {
         .map(|rt| rt.pool.clone());
     let Some(pool) = pool else { return Ok(()) };
     let started = Instant::now();
-    if let Some(m) = pool.placement_step()? {
+    if let Some(m) = pool.retier_step()? {
         eprintln!(
             "[mummu-serve] re-tiered {} experts in {:.1}s ({} more pending)",
             m.moves.len(),
@@ -4587,8 +4587,9 @@ fn after_generation(m: &Loaded, tokens: usize, elapsed_ms: u64) {
     // Every pool the model runs on gets its controller pass (a no-op for a
     // pool auto left without a placement).
     for pool in pools_of(&m.lm) {
-        if let Err(e) = pool.placement_step() {
-            eprintln!("[mummu-serve] placement step skipped: {e}");
+        mummu::onboard::place::after_request(&pool);
+        if let Err(e) = pool.retier_step() {
+            eprintln!("[mummu-serve] re-tier step skipped: {e}");
         }
     }
 }

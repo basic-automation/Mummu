@@ -23,6 +23,7 @@ pub mod ir;
 pub mod layers;
 pub mod moe;
 pub mod mtp;
+pub mod place;
 pub mod pool;
 pub mod static_step;
 pub mod teacher;

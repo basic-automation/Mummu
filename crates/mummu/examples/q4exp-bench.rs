@@ -60,6 +60,9 @@ fn main() {
         let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
     }
     let tg = steps as f64 / t.elapsed().as_secs_f64();
+    if let Some(p) = mummu::onboard::place::describe_placement(&m) {
+        eprintln!("[q4exp-bench] placement {p}");
+    }
     println!(
         "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_ms\":{:.1},\"ttft512_ms\":{:.1},\"tg\":{tg:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&128],

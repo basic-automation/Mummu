@@ -122,7 +122,7 @@ pub enum Dir {
 pub enum Gate {
     /// Softmax → top-k (optionally renormalized), on the router's device
     /// through the shared linear path; members run through
-    /// [`ExpertPool::run_layer`] (placement, miss split).
+    /// [`ExpertPool::run_layer`], each where it lives.
     Softmax { norm_topk_prob: bool },
 }
 
@@ -143,8 +143,6 @@ pub struct RoutedFfn {
     /// The shared expert's per-token gate vector `[hidden]`; the shared
     /// expert itself is `pool`'s whole weights of `layer`.
     pub shared_gate: Option<burn::module::Param<burn::tensor::Tensor<1>>>,
-    /// The next routed layer's router: the pool's lookahead prefetch.
-    pub next_router: Option<Linear>,
 }
 
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand

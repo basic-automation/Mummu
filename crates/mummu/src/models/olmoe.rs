@@ -490,8 +490,7 @@ pub fn load_from_gguf_quantized(path: &Path, device: &Device, policy: crate::qua
     let config = OlmoeConfig::from_gguf(&f).map_err(parse)?;
     let skeleton = build(&config, !config.tie_word_embeddings, Experts::Pooled, device);
     let model = crate::import::load_gguf(skeleton, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
-    // After the trunk, so the experts fill what it left of the device.
-    let rows = crate::onboard::bank::expert_rows(&f, config.num_hidden_layers, config.num_experts, config.hidden_size, policy, device).map_err(parse)?;
+    let rows = crate::onboard::bank::expert_rows(&f, config.num_hidden_layers, config.num_experts, config.hidden_size, policy).map_err(parse)?;
     Ok(LoadedOlmoe {
         model,
         config,
@@ -689,12 +688,11 @@ impl LoadedOlmoe {
                 .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
             x = x.add(h);
             let h2 = layer.post_attention_layernorm.forward(x.clone());
-            x = x.add(layer.mlp.forward_next(
+            x = x.add(layer.mlp.forward(
                 h2,
                 cfg.num_experts_per_tok,
                 cfg.norm_topk_prob,
                 self.pool.as_deref().map(|pool| (pool, li)),
-                self.model.layers.get(li + 1).map(|l| &l.mlp),
             ));
         }
         let x = self.model.norm.forward(x);
@@ -995,20 +993,14 @@ pub(crate) mod tests {
             m.forward(&prompt, 0, &mut cache, &device).into_data().try_to_vec::<f32>().unwrap()
         };
         let want = run(&fused);
-        pool.set_prefetch(true);
-        pool.set_miss_split(Some(device.clone()));
         for (i, (a, b)) in want.iter().zip(&run(&pooled)).enumerate() {
             assert!((a - b).abs() < 1e-4, "logit {i}: fused {a} vs pooled {b}");
         }
-        assert!(pool.prediction_score().1 > 0, "lookahead predicted");
-        pool.set_prefetch(false);
-        pool.set_miss_split(None);
 
         let tmp = std::env::temp_dir().join(format!("mummu-olmoe-knobs-{}", std::process::id()));
         crate::persist::set_dir(tmp.clone());
         let picks = pooled.auto_tune("toy", prompt.to_vec(), &device).unwrap();
-        let gpu = usize::from(crate::auto::accelerator(&device).is_some());
-        assert_eq!(picks.len(), 4 + gpu, "top-k, prefetch, miss split, hot placement (+ gpu placement)");
+        assert_eq!(picks.len(), 1, "top-k");
         let _ = std::fs::remove_dir_all(tmp);
     }
 
@@ -1642,7 +1634,7 @@ pub fn load_expert_from_pack(
     };
     Ok(crate::nn::DeviceExpert {
         native_ok: std::sync::atomic::AtomicBool::new(true),
-        sites: crate::nn::kquant::SiteGuard::default(),
+        sites: std::sync::Arc::default(),
         weights: ExpertWeights { gate, up, down },
         device: device.clone(),
         tier,
@@ -1680,7 +1672,7 @@ impl LoadedOlmoe {
     /// A per-expert model's experts moved into one shared
     /// [`crate::nn::ExpertPool`] (one resident [`crate::nn::DeviceExpert`]
     /// per expert, at the precision it was loaded at — no re-rounding), so
-    /// the pool's knobs (top-k, prefetch, placement) apply. A fused or
+    /// the pool's knobs apply. A fused or
     /// already-pooled model is returned as is.
     #[must_use]
     pub fn pooled(self) -> Self {
@@ -1723,11 +1715,9 @@ impl LoadedOlmoe {
     }
 
     /// Let [`crate::auto::tune_knobs`] pick, by sample quality and measured
-    /// speed, the pooled `MoE` knobs ([`crate::auto::pooled_moe_knobs`]):
-    /// routed top-k (lossy), and for a staging pool lookahead prefetch, the
-    /// miss split and hot placement onto `device` (lossless). A model
-    /// without a pool has nothing to tune (its fused bank computes every
-    /// expert whatever k is). The placement budget is decided from free memory.
+    /// speed, the pooled `MoE` knobs ([`crate::auto::pool_knobs`]):
+    /// routed top-k (lossy). A model without a pool has nothing to tune (its
+    /// fused bank computes every expert whatever k is).
     ///
     /// # Errors
     /// The sample fails.
@@ -1741,7 +1731,7 @@ impl LoadedOlmoe {
             return Ok(Vec::new());
         };
         let id = format!("olmoe-{id}");
-        let knobs = crate::auto::pooled_moe_knobs(pool, self.config.num_experts_per_tok, device, &id);
+        let knobs = crate::auto::pool_knobs(pool, Some(self.config.num_experts_per_tok));
         let mut m = crate::auto::LmKnobs::new(self, id, prompt, device.clone(), knobs);
         crate::auto::tune_knobs(&mut m)
     }

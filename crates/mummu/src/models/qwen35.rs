@@ -747,7 +747,7 @@ pub fn load_from_gguf_quantized(
         None => None,
         Some((n_experts, top_k)) => {
             let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
-            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, QuantPolicy::Off, device).map_err(parse)?;
+            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, QuantPolicy::Off).map_err(parse)?;
             let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
             Some(Qwen35Experts { n_experts, top_k, pool })
         }
@@ -1960,7 +1960,7 @@ impl LoadedQwen35 {
             {
                 tally.score(spec_h2, &h2);
             }
-            let pending = self.enqueue_remote_ffn(li, &h2, device);
+            let pending = self.enqueue_remote_ffn(li, &h2);
             let (gate, mut ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
             // RADIAL LOOKAHEAD (MUMMU_TRACE=lookahead): the dGPU is still
             // draining this layer's remote FFN on its worker; the main
@@ -1978,7 +1978,7 @@ impl LoadedQwen35 {
             if let Some(resolve) = pending {
                 ffn = merge_pending(li, &x, ffn, resolve);
             } else if let Some(pool) = &self.ffn_pool {
-                ffn = self.remote_ffn_sequential(pool, li, h2, gate, ffn, device);
+                ffn = self.remote_ffn_sequential(pool, li, h2, gate, ffn);
             }
             if layer_trace() {
                 trace_tensor(&format!("ffn_out-{li}"), &ffn);
@@ -2054,7 +2054,6 @@ impl LoadedQwen35 {
         &self,
         li: usize,
         h2: &Tensor<3>,
-        device: &Device,
     ) -> Option<impl FnOnce() -> Option<Tensor<2>> + use<>> {
         let pool = self
             .ffn_pool
@@ -2067,9 +2066,6 @@ impl LoadedQwen35 {
         }
         let xt = h2.clone().reshape([b * tt, hd]);
         let pending = pool.run_dense_pending(li, &xt);
-        // Lookahead (auto knob): the next layer's clusters ranked by their
-        // gate energy on this hidden state, staged while this layer drains.
-        pool.lookahead_dense(li, &xt, device);
         let pending = pending?;
         Some(move || pending.resolve())
     }
@@ -2129,7 +2125,6 @@ impl LoadedQwen35 {
         h2: Tensor<3>,
         gate: Tensor<3>,
         ffn: Tensor<3>,
-        device: &Device,
     ) -> Tensor<3> {
         let [b, tt, hd] = ffn.dims();
         // The shared router (`ExpertPool::set_keep_fraction`, tuned by
@@ -2149,7 +2144,6 @@ impl LoadedQwen35 {
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
             let xt = h2.reshape([b * tt, hd]);
-            pool.lookahead_dense(li, &xt, device);
             pool.run_dense(li, xt, skip)
         };
         if let Some(remote) = remote {

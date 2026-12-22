@@ -1662,30 +1662,6 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     Ok((bank, ps))
 }
 
-/// `p`'s site moved to `device`, keeping its id, blocks, group and
-/// precision: every clone of the param follows. The file's blocks stay its
-/// home, so moving back to the host uploads and allocates nothing. `None`:
-/// not a site, or `device` has no native kernels (the site stays).
-#[must_use]
-pub(crate) fn rehome(p: &Param<Tensor<2>>, device: &Device) -> Option<Param<Tensor<2>>> {
-    let s = site(&p.id).filter(|_| supported(device))?;
-    if s.device != *device {
-        let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&s.w, device));
-        if gpu.is_some() {
-            s.w.release_resident();
-        }
-        insert(p.id, s.w.clone(), gpu, device, &s.group, s.mode.load(Ordering::Relaxed));
-    }
-    Some(Param::initialized(p.id, placeholder(&s.w, device)))
-}
-
-/// Forget `id`'s site (its weight went elsewhere as a plain tensor).
-pub(crate) fn forget(id: &ParamId) {
-    if let Ok(mut r) = registry().write() {
-        r.remove(id);
-    }
-}
-
 /// Sites that live as long as this guard: a resident expert's, or a whole
 /// model's (held by its graph, so unloading frees its blocks).
 #[derive(Debug, Default)]
@@ -1777,6 +1753,23 @@ fn record_route(key: String, route: u8) {
 impl Site {
     /// Does the site run its file blocks (not a materialized f32 / Q8)?
     #[must_use]
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// The file's block format.
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        self.w.kind
+    }
+
+    /// `(outputs, inputs)`.
+    #[must_use]
+    pub const fn shape(&self) -> (usize, usize) {
+        (self.w.out, self.w.inp)
+    }
+
+    #[must_use]
     pub fn is_native(&self) -> bool {
         self.mode.load(Ordering::Relaxed) == NATIVE
     }
@@ -1785,6 +1778,12 @@ impl Site {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.w.bytes()
+    }
+
+    /// Bytes the file blocks take on an accelerator.
+    #[must_use]
+    pub fn device_bytes(&self) -> u64 {
+        super::kquant_gpu::device_bytes(&self.w)
     }
 
     /// `x [rows, in]` → `[rows, out]` at the site's precision.

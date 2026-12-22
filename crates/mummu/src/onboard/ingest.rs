@@ -382,7 +382,7 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
                     _ => unreachable!("a qwen35 layer has exactly one mixer"),
                 },
                 ffn_norm: l.post_attn_norm.clone(),
-                ffn: m.experts.as_ref().map_or_else(|| Ffn::Dense(l.mlp.clone()), |x| Ffn::Routed(qwen35_routed(m, x, l, li))),
+                ffn: m.experts.as_ref().map_or_else(|| Ffn::Dense(l.mlp.clone()), |x| Ffn::Routed(qwen35_routed(x, l, li))),
                 had: rot.as_ref().map(|r| Folds { rot: r.clone(), folds: c.hadamard.as_ref().expect("rot").layers[li] }),
                 device: Some(l.input_norm.gamma.val().device()),
                 remote: m.ffn_pool.as_ref().map(|p| (Arc::clone(p), li)),
@@ -405,12 +405,13 @@ pub fn qwen35(m: &crate::models::qwen35::LoadedQwen35) -> Graph {
     }
     .into_graph();
     g.mtp = qwen35_mtp(m).map(Arc::new);
+    super::place::place(&g);
     g
 }
 
 /// Layer `li`'s routed FFN (`l` is that layer, trunk or MTP): its router's
 /// top-k over the pool row, plus the gated shared expert.
-fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwen35::Qwen35Experts, l: &crate::models::qwen35::Qwen35Layer, li: usize) -> super::ir::RoutedFfn {
+fn qwen35_routed(x: &crate::models::qwen35::Qwen35Experts, l: &crate::models::qwen35::Qwen35Layer, li: usize) -> super::ir::RoutedFfn {
     super::ir::RoutedFfn {
         router: l.router.clone().expect("a routed layer has a router"),
         n_experts: x.n_experts,
@@ -419,7 +420,6 @@ fn qwen35_routed(m: &crate::models::qwen35::LoadedQwen35, x: &crate::models::qwe
         pool: Arc::clone(&x.pool),
         layer: li,
         shared_gate: l.shared_gate.clone(),
-        next_router: m.model.layers.get(li + 1).and_then(|n| n.router.clone()),
     }
 }
 
@@ -465,9 +465,7 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
     g.push(Block::RmsNorm(l.post_attn_norm.clone()), &[X], H, Origin::Exact);
     match m.experts.as_ref() {
         Some(x) => {
-            let mut r = qwen35_routed(m, x, l, li);
-            r.next_router = None;
-            g.push(Block::Routed(r), &[H], H, Origin::Exact);
+            g.push(Block::Routed(qwen35_routed(x, l, li)), &[H], H, Origin::Exact);
         }
         // A dense NextN block: its FFN converted like every dense FFN
         // (keep-all, exact).
@@ -495,8 +493,7 @@ pub fn qwen35_mtp(m: &crate::models::qwen35::LoadedQwen35) -> Option<Graph> {
 pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
     let c = &m.config;
     let pool = m.pool.clone().unwrap_or_else(|| Arc::new(ExpertPool::new(m.expert_rows())));
-    let n = m.model.layers.len();
-    PreNormDecoder {
+    let g = PreNormDecoder {
         embed: m.model.embed_tokens.clone(),
         layers: m
             .model
@@ -515,7 +512,6 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
                     pool: Arc::clone(&pool),
                     layer: li,
                     shared_gate: None,
-                    next_router: (li + 1 < n).then(|| m.model.layers[li + 1].mlp.router().clone()),
                 }),
                 had: None,
                 device: None,
@@ -541,7 +537,9 @@ pub fn olmoe(m: &crate::models::olmoe::LoadedOlmoe) -> Graph {
         tap: false,
         logit_span: false,
     }
-    .into_graph()
+    .into_graph();
+    super::place::place(&g);
+    g
 }
 
 /// A qwen4exp checkpoint as a graph: hyper-connection streams (expand,
@@ -628,7 +626,6 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
                 pool: Arc::clone(&m.pool),
                 layer: li,
                 shared_gate: Some(l.shared_expert_gate.clone()),
-                next_router: m.model.layers.get(li + 1).map(|n| n.router.clone()),
             }),
             &[inp],
             out,
@@ -651,6 +648,7 @@ pub fn qwen4exp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Graph {
     g.max_positions = c.context_length;
     g.finalize().expect("the qwen4exp graph is well-formed");
     g.mtp = qwen4exp_mtp(m).map(Arc::new);
+    super::place::place(&g);
     g
 }
 
@@ -718,7 +716,6 @@ pub fn qwen4exp_mtp(m: &crate::models::qwen4exp::LoadedQwen4exp) -> Option<Graph
             pool: Arc::clone(&m.pool),
             layer: li,
             shared_gate: Some(l.shared_expert_gate.clone()),
-            next_router: None,
         }),
         &[inp],
         out,

@@ -265,39 +265,6 @@ impl SparseMoePerExpert {
         pool.run_layer(layer, xt, &routing).reshape([b, t, h])
     }
 
-    /// [`Self::forward_pooled`] plus router lookahead: after routing this
-    /// layer, `next`'s router runs on the same hidden state and the pool
-    /// stages its likely experts for `layer + 1` (when prefetch is on);
-    /// this layer's routing scores the previous prediction.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_pooled_lookahead(
-        &self,
-        x: Tensor<3>,
-        top_k: usize,
-        norm_topk_prob: bool,
-        pool: &ExpertPool,
-        layer: usize,
-        next: Option<&Self>,
-        budget_bytes: u64,
-    ) -> Tensor<3> {
-        let [b, t, h] = x.dims();
-        let xt = x.reshape([b * t, h]);
-        let routing = self.route(xt.clone(), top_k, norm_topk_prob);
-        pool.score_prediction(layer, &routing);
-        if let Some(nx) = next.filter(|_| pool.prefetching()) {
-            let device = xt.device();
-            let logits = super::linear2(&nx.gate, xt.clone()).cast(DType::F32);
-            let scores: Vec<f32> = activation::softmax(logits, 1)
-                .sum_dim(0)
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .unwrap_or_default();
-            pool.predict_and_stage(layer + 1, &scores, pool.top_k(top_k), budget_bytes, &device);
-        }
-        pool.run_layer(layer, xt, &routing).reshape([b, t, h])
-    }
-
     /// Router: softmax → top-k → (optionally renormalized) weights, read back
     /// to the host as per-expert (token rows, weights) lists.
     ///
@@ -432,39 +399,9 @@ impl MoeFfn {
         norm_topk_prob: bool,
         pool: Option<(&ExpertPool, usize)>,
     ) -> Tensor<3> {
-        self.forward_next(x, top_k, norm_topk_prob, pool, None)
-    }
-
-    /// [`Self::forward`] with the next layer's `MoE` (when there is one):
-    /// a pooled per-expert layer takes the pool's (auto-tuned) top-k cap and
-    /// runs [`SparseMoePerExpert::forward_pooled_lookahead`], so with
-    /// prefetch on the next layer's likely experts are staged meanwhile.
-    #[must_use]
-    pub fn forward_next(
-        &self,
-        x: Tensor<3>,
-        top_k: usize,
-        norm_topk_prob: bool,
-        pool: Option<(&ExpertPool, usize)>,
-        next: Option<&Self>,
-    ) -> Tensor<3> {
         match (self, pool) {
             (Self::Fused(m), _) => m.forward(x, top_k, norm_topk_prob),
-            (Self::PerExpert(m), Some((pool, layer))) => {
-                let next = match next {
-                    Some(Self::PerExpert(n)) => Some(n),
-                    _ => None,
-                };
-                m.forward_pooled_lookahead(
-                    x,
-                    pool.top_k(top_k),
-                    norm_topk_prob,
-                    pool,
-                    layer,
-                    next,
-                    pool.prefetch_budget(),
-                )
-            }
+            (Self::PerExpert(m), Some((pool, layer))) => m.forward_pooled(x, pool.top_k(top_k), norm_topk_prob, pool, layer),
             (Self::PerExpert(m), None) => m.forward(x, top_k, norm_topk_prob),
         }
     }
@@ -762,8 +699,7 @@ impl ExpertWeights {
 /// `w` on `device`, the same values. A quantized (`QFloat`) tensor is
 /// dequantized before it moves: `to_device` of host Q8 storage onto CUDA
 /// (and rebuilding it there from its packed `TensorData`) computed garbage
-/// — a staged OLMoE expert returned ~1e-29 and the miss split made every
-/// logit NaN. The f32 values are exactly the host's dequantized ones, so
+/// (an OLMoE expert returned ~1e-29 there, and every logit was NaN). The f32 values are exactly the host's dequantized ones, so
 /// the copy computes what the host computes (max diff ~1e-9).
 pub(crate) fn move_weight(w: Tensor<2>, device: &Device) -> Tensor<2> {
     if w.device() == *device {
@@ -898,6 +834,8 @@ pub struct ExpertPool {
     slots: Vec<Vec<std::sync::RwLock<std::sync::Arc<dyn ExpertExec>>>>,
     /// Per row, the copies of its experts on a device ([`super::residency`]).
     pub(super) banks: Vec<std::sync::RwLock<Option<std::sync::Arc<super::residency::RowBank>>>>,
+    /// Where the rows run and why ([`crate::onboard::place`]).
+    pub(crate) placed: std::sync::Mutex<Option<crate::onboard::place::State>>,
     /// The pack-tier controller of mummu-serve's pack loaders.
     pub(super) retier: std::sync::Mutex<Option<super::retier::Reloading>>,
     pub(super) hits: Vec<Vec<std::sync::atomic::AtomicU64>>,
@@ -964,6 +902,7 @@ impl ExpertPool {
         let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
         let near = slots.iter().map(|l| std::sync::atomic::AtomicUsize::new(l.len())).collect();
         Self {
+            placed: std::sync::Mutex::new(None),
             retier: std::sync::Mutex::new(None),
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             whole,
@@ -2030,49 +1969,45 @@ impl ExpertPool {
         a
     }
 
-    /// The routed experts of one layer where every active one lives on
-    /// `xt`'s device: one gather of all routed rows (grouped by expert),
-    /// each expert over its slice, one regroup by token and a weighted sum
-    /// over the slots. Two small uploads per layer, no read-back.
+    /// The routed experts of one layer that live on `xt`'s device: one
+    /// gather of all routed rows (grouped by expert), each expert over its
+    /// slice, one regroup by token and a weighted sum over the slots. Two
+    /// small uploads per layer, no read-back. A token with fewer experts
+    /// here than another (the rest run at home) fills up with weight 0.
     ///
     /// On the calling thread: a cubecl stream (and its memory pool) belongs
     /// to an OS thread, so one task per expert on a worker pool made every
     /// worker hold its own pool of transient weights, which ran `OLMoE` out
     /// of a 16 GB card, and the device runs them one after another anyway.
-    /// `None` when tokens do not all have the same number of experts.
-    fn run_layer_resident(
-        xt: &Tensor<2>,
-        active: &[(usize, &(Vec<i32>, Vec<f32>))],
-        execs: &[std::sync::Arc<dyn ExpertExec>],
-    ) -> Option<Tensor<2>> {
+    pub(super) fn run_layer_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Tensor<2> {
         use burn::tensor::{Int, TensorData};
         let [bt, h] = xt.dims();
         let device = xt.device();
         let total: usize = active.iter().map(|(_, (rows, _))| rows.len()).sum();
-        let k = total / bt.max(1);
+        let mut filled = vec![0usize; bt];
+        for (_, (rows, _)) in active {
+            rows.iter().for_each(|&r| filled[usize::try_from(r).expect("token row is non-negative")] += 1);
+        }
+        let k = filled.iter().copied().max().unwrap_or(0).max(1);
         // Position of (token, slot) among the rows grouped by expert, and
         // its weight; slots fill in expert order (the host path's sum order).
         let mut rows_by_expert = Vec::with_capacity(total);
         let mut at = vec![0i32; bt * k];
         let mut w = vec![0f32; bt * k];
-        let mut filled = vec![0usize; bt];
+        filled.fill(0);
         for (_, (rows, weights)) in active {
             for (&r, &v) in rows.iter().zip(weights) {
-                let t = usize::try_from(r).ok()?;
-                let s = *filled.get(t)?;
-                if s >= k {
-                    return None;
-                }
-                at[t * k + s] = i32::try_from(rows_by_expert.len()).ok()?;
-                w[t * k + s] = v;
-                filled[t] = s + 1;
+                let t = usize::try_from(r).expect("token row is non-negative");
+                at[t * k + filled[t]] = i32::try_from(rows_by_expert.len()).expect("routed rows fit i32");
+                w[t * k + filled[t]] = v;
+                filled[t] += 1;
                 rows_by_expert.push(r);
             }
         }
-        if k == 0 || filled.iter().any(|&f| f != k) {
-            return None;
-        }
-        let ints = |v: Vec<i32>| Tensor::<1, Int>::from_data(TensorData::new(v, [total]), (&device, crate::backend::int_dtype(&device)));
+        let ints = |v: Vec<i32>| {
+            let n = v.len();
+            Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)))
+        };
         let xs = xt.clone().select(0, ints(rows_by_expert));
         let mut from = 0;
         let ys: Vec<Tensor<2>> = active
@@ -2086,56 +2021,59 @@ impl ExpertPool {
             .collect();
         let y = Tensor::cat(ys, 0).select(0, ints(at)).reshape([bt, k, h]);
         let w = Tensor::<3>::from_data(TensorData::new(w, [bt, k, 1]), (&device, y.dtype()));
-        Some(y.mul(w).sum_dim(1).reshape([bt, h]))
+        y.mul(w).sum_dim(1).reshape([bt, h])
     }
 
-    /// Run one layer's routed experts: gather the routed rows on the host,
-    /// execute every in-service expert concurrently on its own device,
-    /// scatter-add the weighted outputs, upload once. `[bt, h]` → `[bt, h]`.
+    /// Run one layer's routed experts, each where it lives: the ones the
+    /// row holds on a device start there in one launch, the host computes
+    /// the others meanwhile, and the two weighted sums are added on the
+    /// caller's device. `[bt, h]` → `[bt, h]`.
     ///
     /// # Panics
     ///
     /// Panics if the input fails to read back as f32, or if an expert's
     /// worker thread panicked.
     pub fn run_layer(&self, layer: usize, xt: Tensor<2>, routing: &Routing) -> Tensor<2> {
-        type Routed<'a> = (usize, &'a (Vec<i32>, Vec<f32>));
+        use super::residency::Routed;
+        use std::sync::atomic::Ordering;
         let [bt, h] = xt.dims();
         let device = xt.device();
-        let active: Vec<Routed<'_>> = routing
-            .per_expert
-            .iter()
-            .enumerate()
-            .filter(|(_, (rows, _))| !rows.is_empty())
-            .collect();
-        let execs: Vec<std::sync::Arc<dyn ExpertExec>> =
-            active.iter().map(|(e, _)| self.get(layer, *e)).collect();
+        let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
         for (e, (rows, _)) in &active {
-            self.hits[layer][*e].fetch_add(rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.hits[layer][*e].fetch_add(rows.len() as u64, Ordering::Relaxed);
         }
-        // Every active expert already lives on the caller's accelerator:
-        // nothing needs to come to the host.
-        if !crate::backend::is_flex(&device)
-            && !experts_only()
-            && execs.iter().all(|e| e.resident_on(&device))
-            && let Some(y) = Self::run_layer_resident(&xt, &active, &execs)
+        self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
+        let bank = self.bank(layer);
+        let away: Vec<Routed<'_>> = active.iter().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).copied().collect();
+        if away.is_empty()
+            && let Some(y) = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active))
         {
-            self.release_transient(layer);
-            return y;
+            return crate::backend::move_to(y, &device);
         }
-        let host: Vec<f32> = xt
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("MoE input read back");
-        let cold_pool = self.cold_pool.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        // Resident-first: staged / pinned executors are queued ahead of
-        // host-overflow ones, so device work starts before host work
-        // occupies the pool. Outputs are put back in expert order, so the
-        // scatter (and the sum) is unchanged.
-        // Miss split: a tuned share of the non-resident experts (the ones
-        // serving the most rows first) is staged onto the split device
-        // inside its own task, so those transfers + device runs overlap the
-        // host computing the rest. They go back after the layer.
+        let homes: Vec<std::sync::Arc<dyn ExpertExec>> = away.iter().map(|(e, _)| self.home(layer, *e)).collect();
+        // Homes on the caller's own accelerator: nothing comes to the host.
+        if bank.is_none() && !crate::backend::is_flex(&device) && !experts_only() && homes.iter().all(|e| e.resident_on(&device)) {
+            return Self::run_layer_resident(&xt, &away, &homes);
+        }
+        // The input first: the routing was just read back, so the device is
+        // idle and this waits for nothing. Read after the residents' launch
+        // it would wait for them, and nothing would overlap.
+        let host: Vec<f32> = xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("MoE input read back");
+        let on_device = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active));
+        let out = Self::run_homes(&host, [bt, h], &away, &homes, &device);
+        let out = |d: &Device| Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [bt, h]), (d, crate::backend::float_dtype(d)));
+        match on_device {
+            Some(y) => {
+                let d = y.device();
+                crate::backend::move_to(y.add(out(&d)), &device)
+            }
+            None => out(&device),
+        }
+    }
+
+    /// `Σ w·expert(x)` over host-side experts (`execs[i]` runs `active[i]`),
+    /// `[bt, h]` row-major. `device` only decides the activation's backend.
+    fn run_homes(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>], device: &Device) -> Vec<f32> {
         // One-token decode over host-packed experts: every active expert's
         // gate/up GEMVs in one grouped call, then their down GEMVs in one —
         // the per-expert `swiglu`'s kernels and activation ops, so the same
@@ -2143,14 +2081,14 @@ impl ExpertPool {
         if bt == 1
             && !experts_only()
             && !super::refarith::enabled()
-            && self.miss_device().is_none()
-            && cold_pool.is_none()
             && let Some(twins) = execs.iter().map(|e| e.host_twins()).collect::<Option<Vec<_>>>()
         {
-            let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
-                twins.iter().flat_map(|t| [(&*t[0], &host[..]), (&*t[1], &host[..])]).collect();
+            // The activation on the host too: an accelerator caller's
+            // device would cost a round trip per expert.
+            let cpu = if crate::backend::is_flex(device) { device.clone() } else { crate::backend::cpu_device() };
+            let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> = twins.iter().flat_map(|t| [(&*t[0], host), (&*t[1], host)]).collect();
             let gu = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
-            let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&device, crate::backend::float_dtype(&device)));
+            let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&cpu, crate::backend::float_dtype(&cpu)));
             let acts: Vec<Vec<f32>> = gu
                 .chunks(2)
                 .map(|p| activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
@@ -2165,22 +2103,8 @@ impl ExpertPool {
                     *d += scaled;
                 }
             }
-            self.release_transient(layer);
-            return Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [1, h]), (&device, crate::backend::float_dtype(&device)));
+            return out;
         }
-        let started = std::time::Instant::now();
-        let split_dev = self.miss_device();
-        let mut send = vec![false; active.len()];
-        if split_dev.is_some() {
-            let mut misses: Vec<usize> = (0..active.len())
-                .filter(|&i| execs[i].stageable() && !self.unit_staged(layer, active[i].0))
-                .collect();
-            misses.sort_by_key(|&i| std::cmp::Reverse(active[i].1.0.len()));
-            let n = miss_count(misses.len(), self.miss_fraction(layer));
-            misses.into_iter().take(n).for_each(|i| send[i] = true);
-        }
-        let mut order: Vec<usize> = (0..active.len()).collect();
-        order.sort_by_key(|&i| !(self.unit_staged(layer, active[i].0) || send[i]));
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -2189,14 +2113,11 @@ impl ExpertPool {
         let split = threads / active.len().max(1);
         // Workers run the experts under the calling model's host picks.
         let prof = crate::flex::switches::current();
-        let run = |i: usize| -> (usize, Vec<f32>) {
+        let run = |i: usize| -> Vec<f32> {
             use rayon::prelude::*;
-            let y = crate::flex::switches::scoped(prof.clone(), || {
+            crate::flex::switches::scoped(prof.clone(), || {
                 let rows = &active[i].1.0;
-                let exec = match (&split_dev, send[i]) {
-                    (Some(dev), true) => self.stage_unit(layer, active[i].0, dev, false),
-                    _ => std::sync::Arc::clone(&execs[i]),
-                };
+                let exec = &execs[i];
                 let gather = |rs: &[i32]| {
                     let mut x = Vec::with_capacity(rs.len() * h);
                     for &r in rs {
@@ -2214,39 +2135,12 @@ impl ExpertPool {
                 } else {
                     exec.run(&gather(rows), rows.len(), h)
                 }
-            });
-            (i, y)
+            })
         };
-        // With a cold pool (hot placement), the host units that were not
-        // placed run there, concurrently with the rest.
-        let (cold, warm): (Vec<usize>, Vec<usize>) =
-            order.into_iter().partition(|&i| cold_pool.is_some() && !send[i] && execs[i].on_host() && !self.is_hot(layer, active[i].0));
-        let many = |is: &[usize]| -> Vec<(usize, Vec<f32>)> {
+        let outputs: Vec<Vec<f32>> = expert_cpu_pool().install(|| {
             use rayon::prelude::*;
-            is.par_iter().map(|&i| run(i)).collect()
-        };
-        let ran = expert_cpu_pool().install(|| match &cold_pool {
-            Some(cp) => {
-                let (mut a, b) = rayon::join(|| many(&warm), || cp.install(|| many(&cold)));
-                a.extend(b);
-                a
-            }
-            None => many(&warm),
+            (0..active.len()).into_par_iter().map(run).collect()
         });
-        let mut slots: Vec<Option<Vec<f32>>> = vec![None; active.len()];
-        for (i, y) in ran {
-            slots[i] = Some(y);
-        }
-        let outputs: Vec<Vec<f32>> = slots.into_iter().map(|y| y.expect("every expert ran")).collect();
-        for (i, (e, _)) in active.iter().enumerate() {
-            if send[i] && !self.is_hot(layer, *e) {
-                self.evict_unit(layer, *e);
-            }
-        }
-        if split_dev.is_some() {
-            self.observe_miss_split(layer, bt, started.elapsed());
-        }
-        self.release_transient(layer);
         let mut out = vec![0f32; bt * h];
         for ((_, (rows, weights)), y) in active.iter().zip(&outputs) {
             for (i, &r) in rows.iter().enumerate() {
@@ -2261,10 +2155,7 @@ impl ExpertPool {
                 }
             }
         }
-        Tensor::<2>::from_data(
-            burn::tensor::TensorData::new(out, [bt, h]),
-            (&device, crate::backend::float_dtype(&device)),
-        )
+        out
     }
 }
 
@@ -2372,325 +2263,7 @@ impl ExpertPool {
     pub fn set_top_k_cap(&self, cap: usize) {
         self.k_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
     }
-
-    /// Is `(layer, e)` in the fast tier?
-    #[must_use]
-    pub fn is_hot(&self, layer: usize, e: usize) -> bool {
-        self.hot
-            .get(layer)
-            .and_then(|l| l.get(e))
-            .is_some_and(|h| h.load(std::sync::atomic::Ordering::Relaxed))
-    }
-
-    /// Run cold units on `pool` (`None`: alongside the hot ones).
-    pub fn set_cold_pool(&self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
-        *self
-            .cold_pool
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = pool;
-    }
-
-    /// Mark `(layer, e)` as placed in the fast tier (or not): lookahead and
-    /// the miss split leave placed units staged.
-    pub fn set_hot(&self, layer: usize, e: usize, hot: bool) {
-        if let Some(f) = self.hot.get(layer).and_then(|l| l.get(e)) {
-            f.store(hot, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
 }
-
-/// Hit rate below which router-lookahead prefetch turns itself off (after
-/// [`PREFETCH_MIN_SAMPLES`] predictions): staging misses costs transfers.
-pub const PREFETCH_MIN_HIT_RATE: f64 = 0.5;
-/// Predictions scored before the self-disable rule applies.
-pub const PREFETCH_MIN_SAMPLES: u64 = 256;
-
-impl ExpertPool {
-    /// Turn router-lookahead prefetch on or off (resets its score).
-    pub fn set_prefetch(&self, on: bool) {
-        self.prefetch.store(on, std::sync::atomic::Ordering::Relaxed);
-        self.predict_score.iter().for_each(|c| c.store(0, std::sync::atomic::Ordering::Relaxed));
-    }
-
-    /// Is prefetch on?
-    #[must_use]
-    pub fn prefetching(&self) -> bool {
-        self.prefetch.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// (hits, predicted) since prefetch was last turned on.
-    #[must_use]
-    pub fn prediction_score(&self) -> (u64, u64) {
-        (
-            self.predict_score[0].load(std::sync::atomic::Ordering::Relaxed),
-            self.predict_score[1].load(std::sync::atomic::Ordering::Relaxed),
-        )
-    }
-
-    /// Router lookahead: `scores[e]` is the predicted weight of `layer`'s
-    /// expert `e` (the next layer's router — or, for a partitioned dense
-    /// FFN, its `gate_energy` — run on the current hidden state). Stages
-    /// the highest-scoring experts not yet resident, up to `k` of them and
-    /// `budget_bytes`, onto `device`. Returns how many were staged.
-    pub fn predict_and_stage(
-        &self,
-        layer: usize,
-        scores: &[f32],
-        k: usize,
-        budget_bytes: u64,
-        device: &Device,
-    ) -> usize {
-        if !self.prefetching() || layer >= self.num_layers() {
-            return 0;
-        }
-        let mut order: Vec<usize> = (0..scores.len().min(self.row_len(layer))).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
-        order.truncate(k);
-        let mut used = 0u64;
-        let mut staged = 0;
-        let mut newly = Vec::new();
-        for &e in &order {
-            if self.unit_staged(layer, e) {
-                continue;
-            }
-            let b = self.home(layer, e).stage_bytes().max(1);
-            if used + b > budget_bytes && staged > 0 {
-                break;
-            }
-            self.stage_unit(layer, e, device, false);
-            newly.push(e);
-            used += b;
-            staged += 1;
-        }
-        self.transient
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(layer)
-            .or_default()
-            .extend(newly);
-        self.predicted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(layer, order);
-        staged
-    }
-
-    /// Score `layer`'s last prediction against the experts that actually
-    /// ran; turns prefetch off when it has stopped paying.
-    pub fn score_prediction(&self, layer: usize, routing: &Routing) {
-        self.score_ran(layer, &|e| routing.per_expert.get(e).is_some_and(|(r, _)| !r.is_empty()));
-    }
-
-    /// [`Self::score_prediction`] over any notion of "ran": `ran(e)` says
-    /// whether unit `e` of `layer` was used.
-    pub fn score_ran(&self, layer: usize, ran: &dyn Fn(usize) -> bool) {
-        let Some(pred) = self
-            .predicted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&layer)
-        else {
-            return;
-        };
-        let hits = pred.iter().filter(|&&e| ran(e)).count() as u64;
-        let h = self.predict_score[0].fetch_add(hits, std::sync::atomic::Ordering::Relaxed) + hits;
-        let n = self.predict_score[1].fetch_add(pred.len() as u64, std::sync::atomic::Ordering::Relaxed)
-            + pred.len() as u64;
-        if n >= PREFETCH_MIN_SAMPLES && (h as f64) < PREFETCH_MIN_HIT_RATE * n as f64 {
-            self.prefetch.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Re-tier hysteresis: swap only when the predicted gain is at least
-    /// `RETIER_MIN_GAIN` (cost before / cost after).
-    #[must_use]
-    pub fn worth_retier(cost_now: f64, cost_next: f64) -> bool {
-        cost_next > 0.0 && cost_now / cost_next >= RETIER_MIN_GAIN
-    }
-
-    /// Persist the routing hotness under `id` (merged into what was saved)
-    /// so the next load seeds placement from it. Returns the merged vector.
-    #[must_use]
-    pub fn persist_hotness(&self, id: &str) -> Vec<u64> {
-        Self::persist_hits(id, &self.take_hits())
-    }
-
-    /// Merge `fresh` hits into what is persisted under `id`; returns the
-    /// merged vector.
-    #[must_use]
-    pub fn persist_hits(id: &str, fresh: &[u64]) -> Vec<u64> {
-        let key = format!("hotness-{id}");
-        let mut saved: Vec<u64> = crate::persist::read(&key)
-            .and_then(|j| serde_json::from_str(&j).ok())
-            .filter(|v: &Vec<u64>| v.len() == fresh.len())
-            .unwrap_or_else(|| vec![0; fresh.len()]);
-        saved.iter_mut().zip(fresh).for_each(|(s, f)| *s = s.saturating_add(*f));
-        if let Ok(j) = serde_json::to_string(&saved) {
-            crate::persist::write(&key, &j);
-        }
-        saved
-    }
-
-    /// The hotness last persisted under `id` (`None`: none, or another shape).
-    #[must_use]
-    pub fn saved_hotness(&self, id: &str) -> Option<Vec<u64>> {
-        let n: usize = (0..self.num_layers()).map(|l| self.row_len(l)).sum();
-        crate::persist::read(&format!("hotness-{id}"))
-            .and_then(|j| serde_json::from_str::<Vec<u64>>(&j).ok())
-            .filter(|v| v.len() == n)
-    }
-}
-
-impl ExpertPool {
-    /// Does any executor stage (see [`ExpertExec::stageable`])?
-    #[must_use]
-    pub fn stageable(&self) -> bool {
-        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| self.home(l, e).stageable()))
-    }
-
-    /// Is this a sequence pool (units with output channels, run as views
-    /// by the layer's own grouped executor on its device)? Its staged
-    /// copies give that executor's bits only on the same kind of device,
-    /// and keep-all never serves them, so a tier on another device buys
-    /// nothing and costs exactness.
-    #[must_use]
-    pub fn sequence_form(&self) -> bool {
-        (0..self.num_layers()).any(|l| (0..self.row_len(l)).any(|e| !self.home(l, e).out_channels().is_empty()))
-    }
-
-    /// Bytes one lookahead may stage.
-    #[must_use]
-    pub fn prefetch_budget(&self) -> u64 {
-        self.prefetch_budget.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Bound what one lookahead stages (`u64::MAX`: only its `k`).
-    pub fn set_prefetch_budget(&self, bytes: u64) {
-        self.prefetch_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Partitioned dense FFN lookahead: `layer + 1`'s clusters scored by
-    /// their `gate_energy` on the current hidden state `xt` (summed over
-    /// rows), the best staged onto `device` within the prefetch budget —
-    /// so their transfers overlap this layer. No-op unless prefetch is on.
-    /// Returns how many were staged.
-    ///
-    /// # Panics
-    /// The hidden state fails to read back as f32.
-    pub fn lookahead_dense(&self, layer: usize, xt: &Tensor<2>, device: &Device) -> usize {
-        let next = layer + 1;
-        if !self.prefetching() || next >= self.num_layers() || self.row_len(next) == 0 {
-            return 0;
-        }
-        let [bt, h] = xt.dims();
-        let host: Vec<f32> = xt
-            .clone()
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("lookahead input read back");
-        let scores: Vec<f32> = (0..self.row_len(next))
-            .map(|e| self.get(next, e).gate_energy(&host, bt, h).iter().sum())
-            .collect();
-        self.predict_and_stage(next, &scores, scores.len(), self.prefetch_budget(), device)
-    }
-
-    /// Evict what a prediction staged for `layer` (now that it ran), except
-    /// units placement made hot.
-    fn release_transient(&self, layer: usize) {
-        let staged = self
-            .transient
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&layer);
-        for e in staged.into_iter().flatten() {
-            if !self.is_hot(layer, e) {
-                self.evict_unit(layer, e);
-            }
-        }
-    }
-
-    /// Turn the miss split on (`Some(device)`: where the sent share runs)
-    /// or off. Resets the per-layer controllers.
-    pub fn set_miss_split(&self, device: Option<Device>) {
-        *self
-            .miss_device
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = device;
-        self.miss_ctl
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
-
-    fn miss_device(&self) -> Option<Device> {
-        self.miss_device
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The share of `layer`'s non-resident experts the miss split sends to
-    /// the device right now, in `[0, 1]`.
-    #[must_use]
-    pub fn miss_fraction(&self, layer: usize) -> f32 {
-        let per_mille = self
-            .miss_ctl
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&layer)
-            .map_or(0, crate::adapt::Controller::budget);
-        (f64_from_u64(per_mille) / MISS_SCALE as f64) as f32
-    }
-
-    /// Feed one timed layer (`rows` token rows in `took`) to `layer`'s
-    /// AIMD controller: the share grows while throughput improves, falls
-    /// back to the best share when it regresses.
-    pub fn observe_miss_split(&self, layer: usize, rows: usize, took: std::time::Duration) {
-        let secs = took.as_secs_f64().max(1e-9);
-        let mut ctl = self
-            .miss_ctl
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let c = ctl
-            .entry(layer)
-            .or_insert_with(|| crate::adapt::Controller::new(miss_policy(), 0));
-        let _ = c.observe(
-            &crate::adapt::Sample {
-                tokens_per_sec: f64_from_usize(rows) / secs,
-                device_alloc_failed: false,
-                host_available_bytes: None,
-                device_bytes_in_use: c.budget(),
-            },
-            std::time::Instant::now(),
-        );
-    }
-}
-
-/// Fixed-point scale of the miss-split share (the controller's "bytes").
-const MISS_SCALE: u64 = 1000;
-
-/// The miss split's AIMD policy: share in per-mille, 10 % steps up, halve
-/// on regression, judged every layer call (the timing is per layer).
-fn miss_policy() -> crate::adapt::Policy {
-    crate::adapt::Policy {
-        floor_bytes: 0,
-        ceiling_bytes: MISS_SCALE,
-        grow_step_bytes: MISS_SCALE / 10,
-        shrink_factor: 0.5,
-        dwell: std::time::Duration::ZERO,
-        deadband: 0.05,
-    }
-}
-
-/// How many of `misses` a share `frac` sends.
-fn miss_count(misses: usize, frac: f32) -> usize {
-    let n = (f64_from_usize(misses) * f64::from(frac.clamp(0.0, 1.0))).round();
-    (n as usize).min(misses)
-}
-
-/// Minimum predicted speed-up before a re-tier moves anything.
-pub const RETIER_MIN_GAIN: f64 = 1.5;
 
 #[cfg(test)]
 mod tests {
@@ -2698,7 +2271,7 @@ mod tests {
     use burn::tensor::TensorData;
     use mummu_num::f32_from_usize;
 
-    /// A host Q8 expert staged onto the GPU (the miss split, placement)
+    /// A host Q8 expert copied onto the GPU (a row bank)
     /// computes what the host computes. Moving the packed Q8 tensor across
     /// backends returned garbage (~1e-29) and made OLMoE's logits NaN.
     #[test]
@@ -2863,7 +2436,7 @@ mod tests {
         let exec = |e: usize, tier: Tier| -> Arc<dyn ExpertExec> {
             Arc::new(DeviceExpert {
                 native_ok: std::sync::atomic::AtomicBool::new(true),
-                sites: super::super::kquant::SiteGuard::default(),
+                sites: Arc::default(),
                 weights: split(e),
                 device: device.clone(),
                 tier,
@@ -3452,7 +3025,7 @@ mod tests {
 
     /// A one-layer pool of host-backed [`DeviceExpert`]s over `moe`'s
     /// experts (two layers when `layers == 2`), plus the per-expert module.
-    fn staged_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
+    fn home_pool(device: &Dev, layers: usize) -> (ExpertPool, SparseMoePerExpert) {
         use crate::tier::{Precision, Tier};
         use std::sync::Arc;
         let dense = moe(device);
@@ -3480,101 +3053,71 @@ mod tests {
     }
 
     /// The all-resident device path (one gather, one regroup, a weighted
-    /// slot sum) equals the per-expert reference; uneven routing declines.
+    /// slot sum) equals the per-expert reference; a token with fewer experts
+    /// here fills up with weight 0.
     #[test]
     fn resident_layer_matches_the_reference() {
         let device = crate::backend::cpu_device();
-        let (pool, local) = staged_pool(&device, 1);
+        let (pool, local) = home_pool(&device, 1);
         for bt in [1usize, 5, 33] {
             let x = input(bt, 7.0, &device);
             let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([bt, HIDDEN]));
             let xt = x.reshape([bt, HIDDEN]);
             let mut routing = softmax_route(&local.gate, xt.clone(), EXPERTS, TOP_K, true);
+            let all = routing.per_expert.clone();
             let run = |r: &Routing| {
                 let active: Vec<_> = r.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
                 let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
                 assert!(execs.iter().all(|e| e.resident_on(&device)));
                 ExpertPool::run_layer_resident(&xt, &active, &execs)
             };
-            let got = vec2(run(&routing).expect("every token has k experts"));
+            let got = vec2(run(&routing));
             for (a, b) in want.iter().zip(&got) {
                 assert!((a - b).abs() < 1e-5, "bt {bt}: {a} vs {b}");
             }
             if bt > 1 {
                 let r = routing.per_expert.iter_mut().find(|(r, _)| !r.is_empty()).unwrap();
-                r.0.pop();
-                r.1.pop();
-                assert!(run(&routing).is_none());
+                let (row, w) = (r.0.pop().unwrap(), r.1.pop().unwrap());
+                let e = routing.per_expert.iter().zip(&all).position(|(a, b)| a.0.len() < b.0.len()).unwrap();
+                let less = vec2(run(&routing));
+                let x1 = xt.clone().narrow(0, usize::try_from(row).unwrap(), 1);
+                let lost = vec2(pool.get(0, e).run_tensor(x1));
+                let at = usize::try_from(row).unwrap() * HIDDEN;
+                for i in 0..HIDDEN {
+                    assert!((got[at + i] - w * lost[i] - less[at + i]).abs() < 1e-5);
+                }
             }
         }
     }
 
+    /// A row with some experts resident computes what the row at home
+    /// computes, whichever they are and however the tokens fall.
     #[test]
-    fn miss_split_never_changes_the_result_and_the_controller_moves() {
-        // The flex switches (VNNI twin, bounded head) and the experts-only
-        // hook are process-wide; tests that flip them hold these locks, so
-        // a flip never lands between this test's two runs.
+    fn a_partly_resident_row_matches_the_reference() {
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _hook = crate::nn::moe::experts_only_lock();
-        let device = crate::backend::cpu_device();
-        let (pool, local) = staged_pool(&device, 1);
-        assert!(pool.stageable());
-        let x = input(5, 7.0, &device);
-        let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([5, HIDDEN]));
-        pool.set_miss_split(Some(device.clone()));
-        assert_eq!(pool.miss_fraction(0), 0.0);
-        for i in 0..4 {
-            let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([5, HIDDEN]));
-            for (a, b) in want.iter().zip(&got) {
-                assert!((a - b).abs() < 1e-5, "{a} vs {b}");
-            }
-            // The first observation always counts as an improvement: grown.
-            // (Later ones are timed: a slower run may fall back to the best
-            // share, which can be 0, so only the first is deterministic.)
-            if i == 0 {
-                assert!(pool.miss_fraction(0) > 0.0);
+        let host = crate::backend::cpu_device();
+        // Without a GPU the same paths run with a copy on the host.
+        let device = crate::auto::accelerator(&host).unwrap_or_else(|| host.clone());
+        let (pool, local) = home_pool(&host, 1);
+        for bt in [1usize, 5, 33] {
+            let x = input(bt, 7.0, &host);
+            let want = vec2(local.forward(x.clone(), TOP_K, true).reshape([bt, HIDDEN]));
+            for set in [&[][..], &[0], &[3, 1], &[0, 1, 2, 3]] {
+                let set: Vec<u16> = set.iter().copied().filter(|&e| usize::from(e) < EXPERTS).collect();
+                pool.set_resident(0, &set, &device).unwrap();
+                assert_eq!(pool.bank(0).map_or(0, |b| b.len()), set.len());
+                let got = vec2(local.forward_pooled(x.clone(), TOP_K, true, &pool, 0).reshape([bt, HIDDEN]));
+                for (a, b) in want.iter().zip(&got) {
+                    assert!((a - b).abs() < 1e-3, "bt {bt}, {set:?} resident: {a} vs {b}");
+                }
             }
         }
-        // Sent experts went back after the layer (none are hot).
-        assert_eq!(pool.staged_bytes(), 0);
-        assert_eq!(miss_count(7, 0.3), 2);
-        assert_eq!(miss_count(3, 1.5), 3);
-        pool.set_miss_split(None);
-        assert_eq!(pool.miss_fraction(0), 0.0);
-    }
-
-    #[test]
-    fn olmoe_style_lookahead_stages_then_releases() {
-        let device = crate::backend::cpu_device();
-        let (pool, local) = staged_pool(&device, 2);
-        pool.set_prefetch(true);
-        let x = input(1, 3.0, &device);
-        let want = vec2(local.forward(x.clone(), TOP_K, false).reshape([1, HIDDEN]));
-        let got = local.forward_pooled_lookahead(x, TOP_K, false, &pool, 0, Some(&local), u64::MAX);
-        assert_eq!(want, vec2(got.reshape([1, HIDDEN])));
-        // Layer 1's predicted experts are staged, ahead of its run.
-        assert_eq!(pool.staged_bytes(), 10 * TOP_K as u64);
-        let x = input(1, 3.0, &device);
-        let _ = local.forward_pooled_lookahead(x, TOP_K, false, &pool, 1, None, u64::MAX);
-        assert_eq!(pool.staged_bytes(), 0, "released after layer 1 ran");
-        assert_eq!(pool.prediction_score().1, TOP_K as u64);
-    }
-
-    #[test]
-    fn dense_lookahead_ranks_by_next_gate_energy() {
-        let device = crate::backend::cpu_device();
-        let (pool, _) = staged_pool(&device, 2);
-        let (_, xt) = router_pool(&device);
-        assert_eq!(pool.lookahead_dense(0, &xt, &device), 0, "off by default");
-        pool.set_prefetch(true);
-        pool.set_prefetch_budget(20);
-        assert_eq!(pool.lookahead_dense(0, &xt, &device), 2, "the budget bounds it");
-        assert_eq!(pool.lookahead_dense(1, &xt, &device), 0, "no layer after the last");
-        let out = pool.run_dense(1, xt, None);
-        assert!(out.is_some());
-        assert_eq!(pool.staged_bytes(), 0);
-        let (hit, predicted) = pool.prediction_score();
-        assert!(predicted > 0 && hit == predicted, "dense: every cluster runs");
+        let (runs, tokens) = pool.take_uses();
+        assert_eq!(tokens, vec![4 * (1 + 5 + 33)]);
+        assert_eq!(runs[0].iter().sum::<u64>(), tokens[0] * TOP_K as u64, "every run is counted, wherever it was");
+        pool.set_resident(0, &[], &device).unwrap();
+        assert_eq!(pool.resident_bytes(), 0);
     }
 
     fn router_pool(device: &Dev) -> (ExpertPool, Tensor<2>) {
@@ -3597,7 +3140,7 @@ mod tests {
             .map(|e| {
                 Arc::new(DeviceExpert {
                     native_ok: std::sync::atomic::AtomicBool::new(true),
-                    sites: super::super::kquant::SiteGuard::default(),
+                    sites: Arc::default(),
                     weights: split(e),
                     device: device.clone(),
                     tier,
@@ -3658,26 +3201,6 @@ mod tests {
         // A local share that already covers the target skips every unit.
         assert_eq!(coverage_route(&e, &[90.0], 1, 0.9).iter().map(Vec::len).sum::<usize>(), 0);
     }
-
-    #[test]
-    fn prefetch_self_disables_when_predictions_miss() {
-        let device = crate::backend::cpu_device();
-        let (pool, _) = router_pool(&device);
-        pool.set_prefetch(true);
-        let miss = Routing { tokens: 1, per_expert: vec![(vec![0], vec![1.0]), (vec![], vec![]), (vec![], vec![]), (vec![], vec![])] };
-        for _ in 0..PREFETCH_MIN_SAMPLES {
-            pool.predict_and_stage(0, &[0.0, 0.0, 1.0, 0.5], 1, 0, &device);
-            pool.score_prediction(0, &miss);
-        }
-        assert!(!pool.prefetching());
-    }
-
-    #[test]
-    fn retier_needs_the_hysteresis_gain() {
-        assert!(!ExpertPool::worth_retier(1.4, 1.0));
-        assert!(ExpertPool::worth_retier(1.5, 1.0));
-    }
-
 }
 
 // ===========================================================================

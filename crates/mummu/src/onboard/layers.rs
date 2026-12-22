@@ -214,20 +214,6 @@ impl ExpertExec for ConvExpert {
     fn tier(&self) -> Tier {
         host_tier()
     }
-    fn stageable(&self) -> bool {
-        self.conv.int8().is_none()
-    }
-    fn is_staged(&self) -> bool {
-        false
-    }
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        // The int8 form runs on the host kernel only.
-        if self.conv.int8().is_some() {
-            return None;
-        }
-        let conv = Conv::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), *self.conv.spec());
-        Some(Arc::new(Self { conv, out: self.out.clone(), halo: self.halo }))
-    }
     fn resident_bytes(&self) -> u64 {
         0 // a view: the bytes belong to the layer
     }
@@ -371,17 +357,6 @@ impl ExpertExec for ConvTExpert {
     fn tier(&self) -> Tier {
         host_tier()
     }
-    fn stageable(&self) -> bool {
-        true
-    }
-    fn is_staged(&self) -> bool {
-        false
-    }
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        let (stride, pad, out_pad, groups) = self.conv.shape();
-        let conv = ConvT::new(self.conv.weight().to_device(device), self.conv.bias().map(|b| b.to_device(device)), stride, pad, out_pad, groups);
-        Some(Arc::new(Self { conv, out: self.out.clone(), halo: self.halo }))
-    }
     fn resident_bytes(&self) -> u64 {
         0 // a view: the bytes belong to the layer
     }
@@ -435,15 +410,6 @@ impl LinearExpert {
 impl ExpertExec for LinearExpert {
     fn tier(&self) -> Tier {
         host_tier()
-    }
-    fn stageable(&self) -> bool {
-        true
-    }
-    fn is_staged(&self) -> bool {
-        false
-    }
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        Some(Arc::new(Self { lin: crate::nn::linear_copied_to(&self.lin, device), out: self.out.clone() }))
     }
     fn resident_bytes(&self) -> u64 {
         0 // a view: the bytes belong to the layer
@@ -574,61 +540,6 @@ mod tests {
         let (a, b) = (a.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"), b.into_data().convert::<f32>().try_to_vec::<f32>().expect("host"));
         let bad = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
         assert!(bad == 0, "{what}: experts alone vs grouped differ in {bad} of {} values", a.len());
-    }
-
-    /// A sequence pool runs keep-all on its grouped host executor, whose
-    /// bits a GPU copy does not give: auto offers it no GPU tier.
-    #[test]
-    fn sequence_pools_get_no_gpu_tier() {
-        let dev = crate::backend::cpu_device();
-        let m = conv(Conv::new(rnd([12, 6, 3], 1, &dev), None, ConvSpec::new(3).with_pad(Pad::Same)), 3);
-        assert!(m.pool().sequence_form());
-        let names: Vec<String> = crate::auto::pool_knobs(m.pool(), None, &dev, "seq-gpu-tier-test").into_iter().map(|(k, _)| k.name).collect();
-        assert!(names.iter().any(|n| n == "hot-placement"), "{names:?}");
-        assert!(!names.iter().any(|n| n == "gpu-placement"), "{names:?}");
-    }
-
-    /// The GPU option of a host-run pool (miss split / gpu placement):
-    /// units staged onto the GPU run with the host caller's operands and
-    /// hand back host tensors — no mixed-device matmul, same result.
-    #[test]
-    fn staged_on_gpu_takes_host_operands() {
-        if !crate::backend::use_gpu() {
-            eprintln!("no GPU: skipped");
-            return;
-        }
-        let (dev, gpu) = (crate::backend::cpu_device(), crate::backend::gpu_device());
-        let near = |a: Tensor<3>, b: Tensor<3>, what: &str| {
-            assert_eq!(a.device(), b.device(), "{what}: result left on the expert's device");
-            let d = (a - b).abs().max().into_data().convert::<f32>().try_to_vec::<f32>().expect("host")[0];
-            assert!(d < 1e-3, "{what}: staged vs host {d}");
-        };
-        let stage_all = |p: &Arc<ExpertPool>| (0..p.row_len(0)).for_each(|e| drop(p.stage_unit(0, e, &gpu, true)));
-        let alone = |f: &dyn Fn() -> Tensor<3>| {
-            let _hook = crate::nn::moe::experts_only_lock();
-            crate::nn::set_experts_only(true);
-            let y = f();
-            crate::nn::set_experts_only(false);
-            y
-        };
-        let spec = ConvSpec::new(3).with_pad(Pad::Same);
-        let m = conv(Conv::new(rnd([12, 6, 3], 1, &dev), Some(rnd([12], 2, &dev)), spec), 3);
-        let x = rnd([1, 6, 17], 3, &dev);
-        let want = m.forward(x.clone());
-        stage_all(m.pool());
-        near(alone(&|| m.forward(x.clone())), want, "conv");
-        let m = conv_t(ConvT::new(rnd([6, 4, 5], 4, &dev), Some(rnd([4], 5, &dev)), 2, 1, 1, 1), 2);
-        let x = rnd([1, 6, 9], 6, &dev);
-        let want = m.forward(x.clone());
-        stage_all(m.pool());
-        near(alone(&|| m.forward(x.clone())), want, "conv_t");
-        // Lazily initialised (as loaded layers are): its copy must not move it.
-        let m = linear(burn::nn::LinearConfig::new(8, 16).init(&dev), 4);
-        let x = rnd([1, 5, 8], 7, &dev);
-        let want = m.fwd3(x.clone());
-        stage_all(m.pool());
-        assert_eq!(m.inner().weight.val().device(), dev, "staging moved the host layer");
-        near(alone(&|| m.fwd3(x.clone())), want, "linear");
     }
 
     /// Every expert run on its own and scattered = the dense layer; with

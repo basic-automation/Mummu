@@ -2,6 +2,7 @@
 //! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
 //! onboarded model decodes through.
 
+use mummu_schedule::choices::{MemModel, activation_peak_per_token_bytes};
 use std::sync::Arc;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
@@ -269,6 +270,37 @@ impl Graph {
         }
     }
 
+    /// The device memory a prompt piece of `c` tokens after `past` needs
+    /// while it runs: every attention node's scores, softmax and mask over
+    /// `c x (past + c)`, the head's logits rows, the widest FFN's live
+    /// activations ([`activation_peak_per_token_bytes`]), a routed mixture's
+    /// router logits and gathered rows, and the K/V rows the piece adds.
+    /// What [`Self::prefill_chunk`] sizes pieces by and placement reserves.
+    pub(super) fn piece_memory(&self, past: usize) -> MemModel {
+        let (mut heads, mut kv, mut ffn, mut routed) = (0usize, 0usize, 0u64, 0u64);
+        for n in &self.nodes {
+            match &n.block {
+                Block::Attn { shape, .. } => {
+                    heads = heads.max(shape.num_heads);
+                    kv += 2 * shape.num_kv_heads * shape.head_dim;
+                }
+                Block::Ffn(p) => {
+                    let width = p.pool.whole_weights(p.layer).map_or(0, |w| w.gate.val().dims()[1]);
+                    ffn = ffn.max(activation_peak_per_token_bytes(width));
+                }
+                Block::Routed(r) => {
+                    let width = r.pool.home(r.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
+                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
+                    routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
+                }
+                _ => {}
+            }
+        }
+        let scores = (4 * (3 * heads + 1)) as f64;
+        let per_token = (4 * (self.vocab + kv)) as f64 + ffn.max(routed) as f64;
+        MemModel { a0: 0.0, a1: scores * past as f64 + per_token, a2: scores }
+    }
+
     /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
     /// transients (every attention node's scores, softmax and mask over
     /// `t x (past + t)`, and the head's logits rows) would exceed half the
@@ -282,40 +314,10 @@ impl Graph {
         if !self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index)) {
             return t;
         }
-        let heads = self
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.block {
-                Block::Attn { shape, .. } => Some(shape.num_heads),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0) as u64;
-        // Per token: a routed mixture's router logits plus its gathered
-        // rows (one per routed expert) and their SwiGLU intermediates; the
-        // attention nodes' new K/V rows (the cache grows by the piece).
-        let routed = self
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.block {
-                Block::Routed(r) => Some((r.n_experts + self.hidden * (2 + 3 * r.top_k)) as u64),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0);
-        let kv: u64 = self
-            .nodes
-            .iter()
-            .filter_map(|n| match &n.block {
-                Block::Attn { shape, .. } => Some((2 * shape.num_kv_heads * shape.head_dim) as u64),
-                _ => None,
-            })
-            .sum();
-        let bytes = |c: usize| -> u64 {
-            let c = c as u64;
-            4 * c * ((past as u64 + c) * (3 * heads + 1) + self.vocab as u64 + routed + kv)
-        };
-        let Some(free) = crate::vram::memory().map(|m| m.free / 2) else {
+        super::place::make_room(self, past + t);
+        let model = self.piece_memory(past);
+        let bytes = |c: usize| model.peak_bytes(c) as u64;
+        let Some(free) = super::place::card(device).map(|(_, free)| free / 2) else {
             return t;
         };
         if bytes(t) <= free {
@@ -624,7 +626,6 @@ impl Graph {
                         }
                         p.pool.far_pending(p.layer, &xt)
                     };
-                    p.pool.lookahead_dense(p.layer, &xt, nd);
                     match pending {
                     None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
                     Some(pending) => {
@@ -1152,36 +1153,19 @@ impl CausalLm for Graph {
 }
 
 /// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus the gated shared expert (the pool row's whole weights).
-fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
+pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     let [b, t, e] = x.dims();
-    let device = x.device();
     let xt = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
     let super::ir::Gate::Softmax { norm_topk_prob } = r.route;
     // Router on the run device through the shared linear path; the members
-    // run in the pool row, each where it lives (placement, miss split,
-    // staging).
+    // run in the pool row, each where placement put it. A row wholly on the
+    // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
         let routing = crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob);
-        r.pool.score_prediction(r.layer, &routing);
-        if r.pool.prefetching()
-            && let Some(next) = &r.next_router
-        {
-            let logits = crate::nn::linear2(next, xt.clone()).cast(burn::tensor::DType::F32);
-            let scores: Vec<f32> =
-                burn::tensor::activation::softmax(logits, 1).sum_dim(0).into_data().convert::<f32>().try_to_vec::<f32>().unwrap_or_default();
-            r.pool.predict_and_stage(r.layer + 1, &scores, k, r.pool.prefetch_budget(), &device);
-        }
         r.pool.run_layer(r.layer, xt, &routing)
     };
-    // The llama.cpp design on the device when the row's experts are native
-    // accelerator blocks (raced against `per_expert`).
-    let routed = if r.pool.prefetching() {
-        per_expert(xt.clone())
-    } else {
-        r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert)
-    }
-    .reshape([b, t, e]);
+    let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
     let Some(gate) = &r.shared_gate else { return routed };
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));

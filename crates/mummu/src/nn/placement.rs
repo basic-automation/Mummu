@@ -5,21 +5,20 @@
 //! host at any time, and taking one off a device needs neither an upload
 //! nor an allocation.
 //!
-//! What can be on a device:
-//! - a pool **row** ([`Row`]): the experts of one layer, whole or in part;
-//! - the **trunk** ([`Span`]): everything that is not a pool row (mixers,
-//!   norms, converted dense FFNs, the head), as one contiguous run of
-//!   layers, so a split model crosses devices at most twice a token.
+//! A pool row ([`Row`]: the experts of one layer) can be on a device whole,
+//! in part or not at all. Which, is one multiple-choice problem per device
+//! ([`mummu_schedule::choices`]): a row is an item, its hottest experts at a
+//! few sizes are its options, their bytes and measured seconds the price.
 //!
-//! This module is pure: [`decide`] turns sizes, measured costs, measured
-//! use and measured room into candidate [`Plan`]s, [`swaps`] and [`shed`]
-//! follow the traffic and the memory, and [`apply`] drives a [`Devices`] in
-//! the only safe order (releases first, then one checked upload at a time).
-//! The real devices are [`crate::onboard::place`]'s; the tests use fakes.
+//! This module is pure: [`Problem`] turns sizes, measured costs, measured
+//! use and measured room into candidate [`Plan`]s, [`shed`] gives memory
+//! back, and [`apply`] drives a [`Devices`] in the only safe order (releases
+//! first, then one checked upload at a time). The real devices are
+//! [`crate::onboard::place`]'s; the tests use fakes.
 //!
 //! No layer order, layer count or memory share is fixed here: when
 //! everything fits the plan is [`Arm::All`] with nothing measured, otherwise
-//! the candidates differ in how many rows are whole and `auto` races them.
+//! `auto` races the candidates.
 
 /// One pool row as the planner sees it.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,6 +30,8 @@ pub struct Row {
     pub k: usize,
     /// Rows of one class (same shape and block kinds) share one [`Rates`].
     pub class: usize,
+    /// Times a token the row runs: 1, or less for a row only drafting uses.
+    pub calls: f64,
     /// Measured runs per token of each expert; `None`: never counted, which
     /// is *unknown*, not cold.
     pub uses: Option<Vec<f64>>,
@@ -53,7 +54,7 @@ impl Row {
 }
 
 /// Seconds a row of one class costs per token.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Rates {
     /// Every expert resident (nothing crosses).
     pub full_s: f64,
@@ -95,36 +96,34 @@ impl Rates {
     }
 }
 
-/// One layer of the trunk.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Span {
-    /// Weights plus the per-generation state that lives beside them.
-    pub bytes: u64,
-    /// Seconds per token the device saves over the host.
-    pub saves_s: f64,
-}
-
-/// How much of a model is on the devices, by kind: what auto races and
-/// saves. The unit lists follow from it, the measured use and the room.
+/// How much of a model's rows is on the devices, by kind: what auto races
+/// and saves. The expert lists follow from it, the measured use and the
+/// room there is, so a saved arm still fits when either has changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Arm {
-    /// Everything fits: everything is there.
+    /// Everything fits: everything is there, nothing measured or raced.
     All,
-    /// `full` rows whole, the rest of the room for the most used experts of
-    /// the other rows (`usize::MAX`: whole rows only).
-    Split { full: usize },
-    /// No pool row on a device.
+    /// The cheapest plan by the measured costs: a row whole, in part or not
+    /// at all, whichever pays best.
+    Mixed,
+    /// Rows whole or not at all.
+    Whole,
+    /// Rows in part or not at all.
+    Hot,
+    /// No row on a device.
     Host,
 }
 
-/// Where everything goes.
+/// The arms auto times, in a fixed order (their place is what it saves).
+/// The first allows every option, so it is the best by prediction.
+pub const RACED: [Arm; 4] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Host];
+
+/// Where every row goes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Plan {
     pub arm: Arm,
-    /// The run of trunk spans on device 0.
-    pub trunk: std::ops::Range<usize>,
     /// Per row: the device and the experts resident there, ascending.
-    pub rows: Vec<Option<(usize, Vec<u16>)>>,
+    pub rows: Held,
     /// Predicted seconds per token of the rows (0 when nothing was
     /// measured, i.e. [`Arm::All`]).
     pub predicted_s: f64,
@@ -142,18 +141,23 @@ impl Plan {
     pub fn slots(&self, rows: &[Row]) -> usize {
         self.rows.iter().zip(rows).filter_map(|(h, r)| h.as_ref().map(|(_, e)| e.len()).filter(|n| *n < r.units)).sum()
     }
-
-    /// Row bytes on device `d`.
-    #[must_use]
-    pub fn bytes(&self, rows: &[Row], d: usize) -> u64 {
-        held_bytes(&self.rows, rows, d)
-    }
 }
 
 /// Row bytes `held` keeps on device `d`.
 #[must_use]
 pub fn held_bytes(held: &[Option<(usize, Vec<u16>)>], rows: &[Row], d: usize) -> u64 {
     held.iter().zip(rows).filter_map(|(h, r)| h.as_ref().filter(|(at, _)| *at == d).map(|(_, e)| e.len() as u64 * r.unit_bytes)).sum()
+}
+
+/// Share of the rows' runs that `held` serves from a device.
+#[must_use]
+pub fn hit_rate(held: &[Option<(usize, Vec<u16>)>], rows: &[Row]) -> f64 {
+    let (mut hit, mut all) = (0.0, 0.0);
+    for (h, r) in held.iter().zip(rows) {
+        all += (0..r.units).map(|e| r.p(e)).sum::<f64>();
+        hit += h.as_ref().map_or(0.0, |(_, on)| on.iter().map(|&e| r.p(usize::from(e))).sum::<f64>());
+    }
+    if all > 0.0 { hit / all } else { 0.0 }
 }
 
 /// Seconds per token of `rows` held as `held`.
@@ -163,199 +167,148 @@ pub fn predict(rows: &[Row], rates: &[Rates], held: &[Option<(usize, Vec<u16>)>]
 }
 
 fn row_s(row: &Row, rates: &Rates, on: &[u16]) -> f64 {
-    if on.is_empty() {
+    row.calls
+        * if on.is_empty() {
         rates.host_s
     } else if on.len() == row.units {
         rates.full_s
     } else {
-        rates.partial_s(row, on.iter().map(|&e| row.p(usize::from(e))).sum())
+        // The fit may say a part beats the whole; the whole does the same
+        // launch without the host's half.
+        rates.partial_s(row, on.iter().map(|&e| row.p(usize::from(e))).sum()).max(rates.full_s.min(rates.host_s))
     }
 }
 
 /// Everything a plan is made from.
 #[derive(Debug, Clone, Copy)]
 pub struct Problem<'a> {
-    pub trunk: &'a [Span],
     pub rows: &'a [Row],
-    /// Bytes each device may take now, its run-time reserve already out.
+    /// Bytes each device may give to rows, everything else already out.
     pub rooms: &'a [u64],
+}
+
+/// Sizes a partly resident row is offered at: every `1 / PART_STEPS` of it.
+const PART_STEPS: usize = 16;
+
+/// The budget's grain in the solve: fine enough that rounding costs less
+/// than an expert, coarse enough that 40 rows solve in milliseconds.
+fn grain(room: u64) -> u64 {
+    (room / 8192).max(1 << 20)
 }
 
 impl Problem<'_> {
     /// Does everything fit? Then the only plan is [`Arm::All`].
     #[must_use]
     pub fn all(&self) -> Option<Plan> {
-        let trunk: u64 = self.trunk.iter().map(|s| s.bytes).sum();
         let mut left = self.rooms.to_vec();
-        *left.first_mut()? = left[0].checked_sub(trunk)?;
         let mut rows = Vec::with_capacity(self.rows.len());
         for r in self.rows {
             let d = left.iter().position(|&b| b >= r.bytes())?;
             left[d] -= r.bytes();
             rows.push(Some((d, every(r))));
         }
-        Some(Plan { arm: Arm::All, trunk: 0..self.trunk.len(), rows, predicted_s: 0.0 })
+        Some(Plan { arm: Arm::All, rows, predicted_s: 0.0 })
     }
 
-    /// The trunk on device 0: all of it when it fits, else the contiguous
-    /// run of layers that saves the most (one run: each break is two more
-    /// crossings a token).
-    #[must_use]
-    pub fn trunk_run(&self) -> std::ops::Range<usize> {
-        let room = self.rooms.first().copied().unwrap_or(0);
-        let (mut best, mut best_s) = (0..0, 0.0);
-        let (mut from, mut bytes, mut saves) = (0, 0u64, 0.0);
-        for (to, s) in self.trunk.iter().enumerate() {
-            bytes += s.bytes;
-            saves += s.saves_s;
-            while bytes > room && from <= to {
-                bytes -= self.trunk[from].bytes;
-                saves -= self.trunk[from].saves_s;
-                from += 1;
-            }
-            // Ties go to the later run: it ends nearer the head.
-            if from <= to && saves >= best_s {
-                (best, best_s) = (from..to + 1, saves);
-            }
+    /// What `arm` lets row `r` be: nothing resident first, then its hottest
+    /// experts, then all. Options that cost no less than staying home are
+    /// left out.
+    fn options(r: &Row, rates: &Rates, arm: Arm) -> Vec<Vec<u16>> {
+        let mut out = vec![Vec::new()];
+        if matches!(arm, Arm::Mixed | Arm::Hot) {
+            let mut hot = every(r);
+            hot.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
+            let mut sizes: Vec<usize> = (1..PART_STEPS).map(|i| r.units * i / PART_STEPS).filter(|&n| n > 0 && n < r.units).collect();
+            sizes.dedup();
+            out.extend(sizes.into_iter().map(|n| {
+                let mut on = hot[..n].to_vec();
+                on.sort_unstable();
+                on
+            }));
         }
-        best
+        if matches!(arm, Arm::Mixed | Arm::Whole | Arm::All) {
+            out.push(every(r));
+        }
+        out.retain(|on| on.is_empty() || row_s(r, rates, on) < row_s(r, rates, &[]));
+        out
     }
 
-    /// The plan of `arm` for the room there is now. `full` is capped at
-    /// what fits.
+    /// The plan of `arm` for the room there is now:
+    /// [`mummu_schedule::choices::place_choices`] over one item per row, a
+    /// device at a time (the rows one device leaves home are offered to the
+    /// next).
+    ///
+    /// The solver adds costs as if devices took turns; here the host and
+    /// the device overlap, but only inside a row, and a row's cost was
+    /// timed that way ([`Rates::mixed`]).
     #[must_use]
     pub fn solve(&self, arm: Arm, rates: &[Rates]) -> Plan {
+        use mummu_schedule::choices::{Choice, Item, place_choices};
         if let (Arm::All, Some(p)) = (arm, self.all()) {
             return p;
         }
-        let trunk = self.trunk_run();
-        let used: u64 = self.trunk[trunk.clone()].iter().map(|s| s.bytes).sum();
-        let mut left = self.rooms.to_vec();
-        if let Some(l) = left.first_mut() {
-            *l = l.saturating_sub(used);
-        }
-        let mut held: Vec<Option<(usize, Vec<u16>)>> = vec![None; self.rows.len()];
-        let (full, fill) = match arm {
-            Arm::Host => (0, false),
-            Arm::All | Arm::Split { full: usize::MAX } => (usize::MAX, false),
-            Arm::Split { full } => (full, true),
-        };
-        // Whole rows, by seconds saved per byte.
-        let gain = |l: usize| {
-            let r = &self.rows[l];
-            let c = &rates[r.class];
-            (c.host_s - c.full_s) / r.bytes().max(1) as f64
-        };
-        let mut order: Vec<usize> = (0..self.rows.len()).filter(|&l| gain(l) > 0.0).collect();
-        order.sort_by(|&a, &b| gain(b).total_cmp(&gain(a)).then(a.cmp(&b)));
-        let mut whole = 0;
-        for &l in &order {
-            if whole >= full {
-                break;
-            }
-            let need = self.rows[l].bytes();
-            let Some(d) = left.iter().position(|&b| b >= need) else { continue };
-            left[d] -= need;
-            held[l] = Some((d, every(&self.rows[l])));
-            whole += 1;
-        }
-        if fill {
-            self.fill(rates, &mut held, &left);
-        }
-        // A row that got every expert after all is a whole row: the arm's
-        // name says what was asked, the plan what came out.
-        let predicted_s = predict(self.rows, rates, &held);
-        let arm = match arm {
-            Arm::Split { full } if full != usize::MAX => Arm::Split { full: whole.min(full) },
-            Arm::All => Arm::Split { full: usize::MAX },
-            a => a,
-        };
-        Plan { arm, trunk, rows: held, predicted_s }
-    }
-
-    /// Give what is `left` to the most used experts of the rows not yet
-    /// held, dropping rows whose residents do not pay for the row's own
-    /// overhead and handing their room to the others.
-    fn fill(&self, rates: &[Rates], held: &mut [Option<(usize, Vec<u16>)>], left: &[u64]) {
-        let mut open: Vec<usize> = (0..self.rows.len()).filter(|&l| held[l].is_none()).collect();
-        loop {
-            // (saving per byte, row, expert), best first; equal uses keep
-            // row order, so with nothing measured the slots pool into rows.
-            let mut want: Vec<(f64, usize, u16)> = open
+        let mut held: Held = vec![None; self.rows.len()];
+        for (d, &room) in self.rooms.iter().enumerate() {
+            let open: Vec<usize> = (0..self.rows.len()).filter(|&l| held[l].is_none()).collect();
+            let options: Vec<Vec<Vec<u16>>> = open.iter().map(|&l| Self::options(&self.rows[l], &rates[self.rows[l].class], arm)).collect();
+            let items: Vec<Item> = open
                 .iter()
-                .flat_map(|&l| {
+                .zip(&options)
+                .map(|(&l, os)| {
                     let r = &self.rows[l];
-                    let [_, b, c] = rates[r.class].mixed;
-                    (0..r.units).map(move |e| (r.p(e) * (c - b) / r.unit_bytes.max(1) as f64, l, u16::try_from(e).unwrap_or(u16::MAX)))
+                    let choice = |on: &Vec<u16>| Choice { bytes: on.len() as u64 * r.unit_bytes, cost_ms: row_s(r, &rates[r.class], on) * 1e3 };
+                    Item { name: format!("row {l}"), options: os.iter().map(choice).collect() }
                 })
-                .filter(|w| w.0 > 0.0)
                 .collect();
-            want.sort_by(|a, b| b.0.total_cmp(&a.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-            let mut left = left.to_vec();
-            let mut got: Vec<Option<(usize, Vec<u16>)>> = vec![None; self.rows.len()];
-            for (_, l, e) in want {
-                let need = self.rows[l].unit_bytes;
-                // A row's slots are one allocation on one device.
-                let d = match &got[l] {
-                    Some((d, _)) => Some(*d).filter(|&d| left[d] >= need),
-                    None => left.iter().position(|&b| b >= need),
-                };
-                let Some(d) = d else { continue };
-                left[d] -= need;
-                got[l].get_or_insert_with(|| (d, Vec::new())).1.push(e);
-            }
-            // The row that pays least for its overhead goes first; one at a
-            // time, as its room may make another row pay.
-            let worst = open
-                .iter()
-                .filter_map(|&l| {
-                    let (_, on) = got[l].as_ref()?;
-                    let r = &self.rows[l];
-                    let c = &rates[r.class];
-                    Some((c.host_s - row_s(r, c, on), l))
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0));
-            match worst {
-                Some((g, l)) if g <= 0.0 => open.retain(|&o| o != l),
-                _ => {
-                    for (h, g) in held.iter_mut().zip(got) {
-                        if let Some((d, mut on)) = g {
-                            on.sort_unstable();
-                            *h = Some((d, on));
-                        }
-                    }
-                    return;
-                }
+            for ((&l, mut os), o) in open.iter().zip(options).zip(place_choices(&items, room, grain(room)).chosen) {
+                let on = os.swap_remove(o);
+                held[l] = (!on.is_empty()).then_some((d, on));
             }
         }
+        let predicted_s = predict(self.rows, rates, &held);
+        Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s }
     }
 
-    /// The plans worth racing, the best predicted first: whole rows only,
-    /// the most used experts of every row, the best mix between, and the
-    /// host when it is predicted within [`HOST_MARGIN`] of the best.
-    /// Duplicates (the same residents) are dropped.
+    /// The plans worth timing, the best predicted first ([`RACED`]'s order):
+    /// without those that put the same experts in the same places as an
+    /// earlier one, and without the host's when it is predicted slower than
+    /// [`HOST_MARGIN`] times the best.
     #[must_use]
     pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
-        let most = self.solve(Arm::Split { full: usize::MAX }, rates);
-        let n = most.whole(self.rows);
-        let mut out = vec![most, self.solve(Arm::Split { full: 0 }, rates)];
-        out.extend((1..n).map(|m| self.solve(Arm::Split { full: m }, rates)).min_by(|a, b| a.predicted_s.total_cmp(&b.predicted_s)));
-        out.sort_by(|a, b| a.predicted_s.total_cmp(&b.predicted_s));
-        let host = self.solve(Arm::Host, rates);
-        if out.first().is_none_or(|b| host.predicted_s <= b.predicted_s * HOST_MARGIN) {
-            out.push(host);
-            out.sort_by(|a, b| a.predicted_s.total_cmp(&b.predicted_s));
-        }
-        let mut seen: Vec<Vec<Option<(usize, Vec<u16>)>>> = Vec::new();
-        out.retain(|p| {
-            let new = !seen.contains(&p.rows);
-            if new {
-                seen.push(p.rows.clone());
+        let mut out: Vec<Plan> = Vec::new();
+        for arm in RACED {
+            let p = self.solve(arm, rates);
+            let far = arm == Arm::Host && out.first().is_some_and(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
+            if !far && out.iter().all(|q| q.rows != p.rows) {
+                out.push(p);
             }
-            new
-        });
+        }
         out
     }
+}
+
+/// The plan for `rows` in `rooms`: everything when it fits, and then
+/// `rates` is never asked; else `arm` at those costs.
+pub fn decide(rows: &[Row], rooms: &[u64], arm: Arm, rates: impl FnOnce() -> Vec<Rates>) -> Plan {
+    let p = Problem { rows, rooms };
+    p.all().unwrap_or_else(|| p.solve(arm, &rates()))
+}
+
+/// Tokens the measured use is expected to hold for: what an upload has to be
+/// repaid in.
+pub const HORIZON: f64 = HALF_LIFE;
+
+/// A move must repay its uploads this many times over: counts are samples,
+/// and a tie must not move back and forth.
+pub const MOVE_MARGIN: f64 = 2.0;
+
+/// Does going from `held` to `want` repay its uploads at `upload_bps` bytes
+/// per second?
+#[must_use]
+pub fn repays(rows: &[Row], rates: &[Rates], held: &[Option<(usize, Vec<u16>)>], want: &[Option<(usize, Vec<u16>)>], upload_bps: f64) -> bool {
+    let saves = predict(rows, rates, held) - predict(rows, rates, want);
+    let sent: u64 = want.iter().zip(held).zip(rows).filter(|((w, h), _)| w != h).map(|((w, _), r)| w.as_ref().map_or(0, |(_, e)| e.len() as u64 * r.unit_bytes)).sum();
+    upload_bps > 0.0 && saves * HORIZON > MOVE_MARGIN * sent as f64 / upload_bps
 }
 
 /// The host-only plan is raced when predicted within this factor of the
@@ -371,11 +324,6 @@ pub trait Devices {
     /// Bytes device `d` can take right now beyond what it holds, its
     /// reserve already out. `None`: nothing will say, so nothing is put.
     fn room(&mut self, d: usize) -> Option<u64>;
-    /// Seconds per row class. Called only when not everything fits.
-    ///
-    /// # Errors
-    /// A probe fails.
-    fn rates(&mut self) -> Result<Vec<Rates>, String>;
     /// Upload `experts` of `row` to `d` and confirm they landed.
     ///
     /// # Errors
@@ -383,6 +331,8 @@ pub trait Devices {
     fn put(&mut self, d: usize, row: usize, experts: &[u16]) -> Result<(), String>;
     /// Drop every expert of `row` from the devices.
     fn release(&mut self, row: usize);
+    /// Every release is done: hand the memory back before anything arrives.
+    fn settle(&mut self) {}
 }
 
 /// What is on the devices: per row its device and residents.
@@ -398,11 +348,16 @@ pub type Held = Vec<Option<(usize, Vec<u16>)>>;
 /// Never fails as a whole; the `Err` names what stopped the arrivals.
 pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Option<(usize, Vec<u16>)>]) -> Result<(), String> {
     held.resize(rows.len(), None);
+    let mut left = false;
     for l in 0..rows.len() {
         if held[l].is_some() && held[l] != want[l] {
             devs.release(l);
             held[l] = None;
+            left = true;
         }
+    }
+    if left {
+        devs.settle();
     }
     for (l, w) in want.iter().enumerate() {
         let Some((d, on)) = w else { continue };
@@ -420,51 +375,6 @@ pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Opti
     Ok(())
 }
 
-/// One slot changing its expert, in place.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Swap {
-    pub row: usize,
-    pub out: u16,
-    pub new: u16,
-    /// Seconds per token it saves.
-    pub saves_s: f64,
-}
-
-/// The slot swaps worth making in partly resident rows, best first: the
-/// most used missing expert for the least used resident one, when what it
-/// saves over `horizon` tokens pays for its upload `margin` times over. A
-/// row never counted is left alone.
-#[must_use]
-pub fn swaps(rows: &[Row], rates: &[Rates], held: &Held, horizon: f64, upload_s: impl Fn(&Row) -> f64) -> Vec<Swap> {
-    let mut out = Vec::new();
-    for (l, (r, h)) in rows.iter().zip(held).enumerate() {
-        let (Some((_, on)), Some(_)) = (h, &r.uses) else { continue };
-        if on.len() >= r.units {
-            continue;
-        }
-        let [_, b, c] = rates[r.class].mixed;
-        let by_use = |mut v: Vec<u16>| {
-            v.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
-            v
-        };
-        let away = by_use(every(r).into_iter().filter(|e| !on.contains(e)).collect());
-        let here = by_use(on.clone());
-        for (&new, &old) in away.iter().zip(here.iter().rev()) {
-            let saves_s = (r.p(usize::from(new)) - r.p(usize::from(old))) * (c - b);
-            if saves_s <= 0.0 || saves_s * horizon <= SWAP_MARGIN * upload_s(r) {
-                break;
-            }
-            out.push(Swap { row: l, out: old, new, saves_s });
-        }
-    }
-    out.sort_by(|a, b| b.saves_s.total_cmp(&a.saves_s));
-    out
-}
-
-/// A swap must repay its upload this many times over its horizon: counts
-/// are samples, and a tie must not swap back and forth.
-pub const SWAP_MARGIN: f64 = 2.0;
-
 /// The rows to give up so that device `d` gets `need` bytes back: the least
 /// seconds lost per byte first.
 #[must_use]
@@ -476,8 +386,9 @@ pub fn shed(rows: &[Row], rates: &[Rates], held: &Held, d: usize, need: u64) -> 
         .filter_map(|(l, (r, h))| {
             let (at, e) = h.as_ref()?;
             let bytes = e.len() as u64 * r.unit_bytes;
-            let c = &rates[r.class];
-            (*at == d).then(|| ((c.host_s - row_s(r, c, e)) / bytes.max(1) as f64, l, bytes))
+            // Without rates (everything fitted) every byte is worth the same.
+            let c = rates.get(r.class);
+            (*at == d).then(|| (c.map_or(0.0, |c| (row_s(r, c, &[]) - row_s(r, c, e)) / bytes.max(1) as f64), l, bytes))
         })
         .collect();
     on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -546,13 +457,13 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn rates() -> Rates {
-        // A resident row 1 ms, a host row 4 ms; a mixed row pays 0.6 ms
-        // for being mixed, then 0.05 a hit and 0.4 a miss.
-        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [0.6e-3, 0.05e-3, 0.4e-3] }
+        // A resident row 1 ms, a host row 4 ms; a mixed row pays 1.2 ms
+        // for being mixed, then 0.05 a hit and 0.7 a miss.
+        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [1.2e-3, 0.05e-3, 0.7e-3] }
     }
 
     fn row(units: usize, k: usize) -> Row {
-        Row { unit_bytes: MIB, units, k, class: 0, uses: None }
+        Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None }
     }
 
     /// A row whose first `hot` experts take `share` of its runs, rotated
@@ -571,8 +482,6 @@ mod tests {
         rooms: Vec<u64>,
         rows: Vec<Row>,
         on: Held,
-        rates: Rates,
-        probes: usize,
         puts: usize,
         /// This row's upload fails without a word; the check finds it.
         silent: Option<usize>,
@@ -580,7 +489,7 @@ mod tests {
 
     impl Fake {
         fn new(rooms: &[u64], rows: &[Row]) -> Self {
-            Self { rooms: rooms.to_vec(), rows: rows.to_vec(), on: vec![None; rows.len()], rates: rates(), probes: 0, puts: 0, silent: None }
+            Self { rooms: rooms.to_vec(), rows: rows.to_vec(), on: vec![None; rows.len()], puts: 0, silent: None }
         }
         fn check(&self) {
             for (d, &room) in self.rooms.iter().enumerate() {
@@ -593,10 +502,6 @@ mod tests {
     impl Devices for Fake {
         fn room(&mut self, d: usize) -> Option<u64> {
             Some(self.rooms[d].saturating_sub(held_bytes(&self.on, &self.rows, d)))
-        }
-        fn rates(&mut self) -> Result<Vec<Rates>, String> {
-            self.probes += 1;
-            Ok(vec![self.rates])
         }
         fn put(&mut self, d: usize, row: usize, experts: &[u16]) -> Result<(), String> {
             assert!(self.on[row].is_none(), "row {row}: a second copy");
@@ -616,27 +521,34 @@ mod tests {
     #[test]
     fn everything_fits_is_all_without_a_probe() {
         let rows = vec![row(8, 2); 4];
-        let trunk = [Span { bytes: 4 * MIB, saves_s: 1e-3 }; 4];
-        let p = Problem { trunk: &trunk, rows: &rows, rooms: &[48 * MIB] };
-        let plan = p.all().expect("it fits exactly");
-        assert_eq!((plan.arm, plan.trunk.clone(), plan.whole(&rows)), (Arm::All, 0..4, 4));
+        let mut probes = 0;
+        let mut plan = |room: u64| {
+            decide(&rows, &[room], Arm::Mixed, || {
+                probes += 1;
+                vec![rates()]
+            })
+        };
+        let all = plan(32 * MIB);
+        assert_eq!((all.arm, all.whole(&rows)), (Arm::All, 4));
+        let less = plan(32 * MIB - 1);
+        assert_eq!((less.arm, less.whole(&rows)), (Arm::Mixed, 3), "one byte short");
+        assert_eq!(probes, 1, "measured only when something has to stay home");
         let (mut f, mut held) = (Fake::new(&[32 * MIB], &rows), Vec::new());
-        apply(&mut f, &rows, &mut held, &plan.rows).unwrap();
-        assert_eq!((f.probes, f.puts), (0, 4));
-        assert!(swaps(&rows, &[rates()], &held, 1e9, |_| 0.0).is_empty(), "whole rows never swap");
-        assert!(Problem { rooms: &[48 * MIB - 1], ..p }.all().is_none(), "one byte short");
+        apply(&mut f, &rows, &mut held, &all.rows).unwrap();
+        apply(&mut f, &rows, &mut held, &all.rows).unwrap();
+        assert_eq!(f.puts, 4, "what is there already is not sent again");
     }
 
     #[test]
     fn uniform_use_takes_whole_rows_and_skewed_use_splits() {
         let room = [32 * MIB]; // 2 of 4 rows
         let even = vec![row(16, 4); 4];
-        let p = Problem { trunk: &[], rows: &even, rooms: &room };
+        let p = Problem { rows: &even, rooms: &room };
         let best = &p.candidates(&[rates()])[0];
         assert_eq!((best.whole(&even), best.slots(&even)), (2, 0), "{best:?}");
         // 8 of 16 experts do 98% of the runs of every row.
         let hot = vec![skewed(16, 4, 8, 0.98, 3); 4];
-        let p = Problem { trunk: &[], rows: &hot, rooms: &room };
+        let p = Problem { rows: &hot, rooms: &room };
         let c = p.candidates(&[rates()]);
         assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (0, 32), "{:?}", c[0]);
         assert!(c.iter().any(|x| x.whole(&hot) == 2), "whole rows are raced too");
@@ -647,12 +559,27 @@ mod tests {
     #[test]
     fn a_plan_never_loses_to_the_host_by_its_own_numbers() {
         // Being mixed costs more than the few hits save.
-        let r = Rates { mixed: [3.9e-3, 0.0, 0.1e-3], ..rates() };
+        let r = Rates { mixed: [3.98e-3, 0.0, 0.1e-3], ..rates() };
         let rows = vec![skewed(16, 4, 4, 0.9, 0); 4];
-        let p = Problem { trunk: &[], rows: &rows, rooms: &[8 * MIB] };
-        let s = p.solve(Arm::Split { full: 0 }, &[r]);
+        let p = Problem { rows: &rows, rooms: &[8 * MIB] };
+        let s = p.solve(Arm::Hot, &[r]);
         assert_eq!(s.slots(&rows), 0, "a row that does not pay holds nothing: {s:?}");
         assert!(p.candidates(&[r]).iter().all(|c| c.predicted_s <= 4.0 * r.host_s + 1e-12));
+    }
+
+    #[test]
+    fn a_longer_context_holds_fewer_experts() {
+        let rows = vec![skewed(16, 4, 8, 0.9, 0); 4];
+        let held = |room: u64| held_bytes(&Problem { rows: &rows, rooms: &[room * MIB] }.solve(Arm::Mixed, &[rates()]).rows, &rows, 0);
+        assert!(held(20) < held(40));
+    }
+
+    #[test]
+    fn a_row_only_drafting_runs_waits_for_the_others() {
+        let mut rows = vec![row(16, 4); 3];
+        rows[0].calls = 0.0;
+        let p = Problem { rows: &rows, rooms: &[32 * MIB] }.solve(Arm::Mixed, &[rates()]);
+        assert!(p.rows[0].is_none() && p.whole(&rows) == 2, "{p:?}");
     }
 
     #[test]
@@ -665,47 +592,65 @@ mod tests {
         let rows = to_rows(&usage);
         assert!(rows[0].uses.is_none());
         let room = [16 * MIB];
-        let first = Problem { trunk: &[], rows: &rows, rooms: &room }.candidates(&[rates()])[0].clone();
+        let first = Problem { rows: &rows, rooms: &room }.candidates(&[rates()])[0].clone();
         assert_eq!(first.whole(&rows), 1);
         // Counts arrive: the hottest half of both rows beats one whole row.
         usage.fold(&counts(0..8), &[200, 200]);
         let rows = to_rows(&usage);
-        let p = Problem { trunk: &[], rows: &rows, rooms: &room };
+        let p = Problem { rows: &rows, rooms: &room };
         let then = p.candidates(&[rates()])[0].clone();
         assert!(then.predicted_s < predict(&rows, &[rates()], &first.rows), "use improves the plan");
         assert_eq!(then.slots(&rows), 16);
         let (mut f, mut held) = (Fake::new(&room, &rows), Vec::new());
         apply(&mut f, &rows, &mut held, &then.rows).unwrap();
         // The traffic flips: residency follows within a few half-lives.
-        let mut seen = 0;
-        for step in 1..=40 {
-            usage.fold(&counts(8..16), &[200, 200]);
-            for s in swaps(&to_rows(&usage), &[rates()], &held, 4096.0, |_| 1e-3) {
-                let on = &mut held[s.row].as_mut().unwrap().1;
-                let i = on.iter().position(|&e| e == s.out).expect("the victim is resident");
-                on[i] = s.new;
-                on.sort_unstable();
-                seen = step;
+        let bps = 10.0 * (1u64 << 30) as f64;
+        let mut step = |usage: &mut Usage, hot: std::ops::Range<usize>, extra: u64| {
+            let mut c = counts(hot);
+            c[0][2] += extra;
+            usage.fold(&c, &[200, 200]);
+            let rows = to_rows(usage);
+            let p = Problem { rows: &rows, rooms: &room }.solve(Arm::Mixed, &[rates()]);
+            let go = repays(&rows, &[rates()], &held, &p.rows, bps);
+            if go {
+                apply(&mut f, &rows, &mut held, &p.rows).unwrap();
             }
-        }
-        assert_eq!(held[0].as_ref().unwrap().1, (8..16).collect::<Vec<u16>>());
-        assert!(seen > 0 && seen * 200 <= 2 * HALF_LIFE as usize, "settled after {} tokens", seen * 200);
+            (go, held.clone())
+        };
+        let last = (1..=80).filter(|_| step(&mut usage, 8..16, 0).0).count();
+        assert!(last > 0);
+        let (_, now) = step(&mut usage, 8..16, 0);
+        assert!(now.iter().all(|h| h.as_ref().unwrap().1 == (8..16).collect::<Vec<u16>>()), "{now:?}");
         // A small change moves nothing.
-        let mut c = counts(8..16);
-        c[0][2] += 3;
-        usage.fold(&c, &[200, 200]);
-        assert!(swaps(&to_rows(&usage), &[rates()], &held, 4096.0, |_| 1e-3).is_empty());
+        assert!(!step(&mut usage, 8..16, 3).0);
     }
 
     #[test]
     fn a_row_never_counted_is_unknown_not_cold() {
-        let rows = vec![row(16, 4), skewed(16, 4, 4, 0.9, 0)];
-        let held: Held = vec![Some((0, (0..8).collect())), Some((0, (8..16).collect()))];
-        let s = swaps(&rows, &[rates()], &held, 1e6, |_| 1e-3);
-        assert!(!s.is_empty() && s.iter().all(|s| s.row == 1), "{s:?}");
         let mut u = Usage::default();
         u.fold(&[vec![0; 4], vec![1; 4]], &[0, 2]);
         assert!(u.per_token(0).is_none() && u.per_token(1).is_some());
+        assert!((row(16, 4).p(3) - 0.25).abs() < 1e-12, "every expert alike");
+    }
+
+    /// Any subset that fits, priced by the same costs, is no better than
+    /// what the solver returned; 40 rows solve in milliseconds.
+    #[test]
+    fn forty_rows_solve_fast_and_fill_the_room() {
+        let unit = 8 * MIB;
+        let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
+        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3] };
+        let p = Problem { rows: &rows, rooms: &[10 << 30] };
+        let t = std::time::Instant::now();
+        let plan = p.solve(Arm::Mixed, &[r]);
+        let took = t.elapsed();
+        let used = held_bytes(&plan.rows, &rows, 0);
+        assert!(used <= 10 << 30 && used > (10 << 30) - (64 / 16) * unit * 2, "{used}");
+        for arm in [Arm::Whole, Arm::Hot, Arm::Host] {
+            assert!(plan.predicted_s <= p.solve(arm, &[r]).predicted_s + 1e-9, "{arm:?}");
+        }
+        eprintln!("40 rows solved in {took:?}");
+        assert!(cfg!(debug_assertions) || took.as_millis() < 100, "{took:?}");
     }
 
     #[test]
@@ -726,7 +671,7 @@ mod tests {
             }
             f.rooms.clone_from(&rooms);
             f.check();
-            let p = Problem { trunk: &[], rows: &rows, rooms: &rooms };
+            let p = Problem { rows: &rows, rooms: &rooms };
             let c = p.candidates(&[rates()]);
             let plan = &c[(s >> 50) as usize % c.len()];
             apply(&mut f, &rows, &mut held, &plan.rows).unwrap_or_else(|e| panic!("step {i}: {e}"));
@@ -738,28 +683,14 @@ mod tests {
     #[test]
     fn an_upload_that_fails_silently_is_never_published() {
         let rows = vec![row(8, 2); 4];
-        let p = Problem { trunk: &[], rows: &rows, rooms: &[24 * MIB] };
-        let plan = p.solve(Arm::Split { full: usize::MAX }, &[rates()]);
+        let p = Problem { rows: &rows, rooms: &[24 * MIB] };
+        let plan = p.solve(Arm::Whole, &[rates()]);
         assert_eq!(plan.whole(&rows), 3);
         let (mut f, mut held) = (Fake::new(&[24 * MIB], &rows), Vec::new());
-        f.silent = Some(1);
+        f.silent = Some(2);
         let e = apply(&mut f, &rows, &mut held, &plan.rows).unwrap_err();
-        assert!(e.contains("row 1"), "{e}");
-        assert_eq!(held.iter().filter(|h| h.is_some()).count(), 1, "row 0 stays, row 1 and what follows run at home");
-    }
-
-    #[test]
-    fn a_spilled_trunk_is_one_contiguous_run() {
-        let trunk: Vec<Span> = (0..10).map(|i| Span { bytes: MIB * (1 + i % 3), saves_s: 1e-3 }).collect();
-        for room in 0..25u64 {
-            let p = Problem { trunk: &trunk, rows: &[], rooms: &[room * MIB] };
-            let r = p.trunk_run();
-            let b: u64 = trunk[r.clone()].iter().map(|s| s.bytes).sum();
-            assert!(b <= room * MIB);
-            assert!(room < 1 || !r.is_empty());
-        }
-        let p = Problem { trunk: &trunk, rows: &[], rooms: &[100 * MIB] };
-        assert_eq!(p.trunk_run(), 0..10);
+        assert!(e.contains("row 2"), "{e}");
+        assert_eq!(held.iter().filter(|h| h.is_some()).count(), 1, "the one before stays, it and what follows run at home");
     }
 
     #[test]
