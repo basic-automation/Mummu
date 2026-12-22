@@ -219,12 +219,18 @@ impl GpuWeight {
     }
 }
 
-/// `m.forward(x)` for an RMS norm, in one kernel on a CUDA f32 device
+/// `m.forward(x)` for an RMS norm, over blocks of rows in parallel on the host
+/// ([`crate::flex::elementwise::rms_norm`]) and one kernel on a CUDA f32 device
 /// (same math: `x / sqrt(mean(x²) + eps) · gamma` in f32); burn's module
 /// elsewhere.
 #[must_use]
 pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D> {
     let device = x.device();
+    if !crate::nn::refarith::enabled()
+        && let Some(y) = crate::flex::elementwise::rms_norm(m, &x)
+    {
+        return y;
+    }
     if !supported(&device) || x.dtype() != DType::F32 || crate::nn::refarith::enabled() {
         return m.forward(x);
     }

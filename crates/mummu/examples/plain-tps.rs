@@ -1,4 +1,4 @@
-//! Plain greedy tok/s: `plain-tps <gguf> [reps] [prompt-repeat|auto|p<N>|u<N>] [gen] [prof]`.
+//! Plain greedy tok/s: `plain-tps <gguf> [reps] [prompt-repeat|auto|p<N>|u<N>] [gen] [prof] [tuned]`.
 //!
 //! Reports prefill (time to first token) and decode rate separately.
 //!
@@ -24,6 +24,10 @@ fn main() {
     let mut g = ob.graph;
     if !pin_mode {
         // Non-pin mode: plain prompt-repeat example (PR #114 path)
+        // `tuned`: auto's picks, as real use runs (else the untuned defaults).
+        if a.iter().any(|s| s == "tuned") {
+            mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(std::path::Path::new(&a[1])), tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec(), &device).expect("tune");
+        }
         let rep: usize = if prompt_repeat_mode { arg3.parse().unwrap() } else { 1 };
         let ngen: usize = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(64);
         let prof = a.get(5).is_some_and(|s| s == "prof");
