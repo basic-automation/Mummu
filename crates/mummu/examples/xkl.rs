@@ -1,6 +1,10 @@
 //! Token-aligned cross-engine quality check against llama.cpp.
 //!
-//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file] [tuned]`
+//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks | from..to] [text-file] [tuned]`
+//!
+//! Each finished chunk prints an `XKL_CHUNK {...}` line of its sums, so a run
+//! split into ranges (or cut short) pools: `bench/xkl-pool.py` reads those
+//! lines and prints the same summary over all of them.
 //!
 //! With `tuned` the graph is tuned by [`mummu::auto::tune_graph`] as real use
 //! tunes it (its judged picks); without, every knob is exact.
@@ -51,7 +55,11 @@ fn main() {
     let ctx = i32_at(&raw, 8) as usize;
     let n_vocab = i32_at(&raw, 12) as usize;
     let n_chunk = i32_at(&raw, 16) as usize;
-    let want = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(n_chunk).min(n_chunk);
+    let (from, to) = match a.get(4).and_then(|s| s.split_once("..")) {
+        Some((x, y)) => (x.parse().expect("from"), y.parse().expect("to")),
+        None => (0, a.get(4).and_then(|s| s.parse().ok()).unwrap_or(n_chunk)),
+    };
+    let (from, to): (usize, usize) = (from, to.min(n_chunk));
     let tokens: Vec<u32> = (0..n_chunk * ctx).map(|i| i32_at(&raw, 20 + 4 * i) as u32).collect();
     let nv = 2 * n_vocab.div_ceil(2) + 4;
     let first = ctx / 2;
@@ -83,7 +91,8 @@ fn main() {
     // Paired per-token NLL differences (mummu - llama), by chunk.
     let mut diffs: Vec<Vec<f64>> = Vec::new();
     let t = std::time::Instant::now();
-    for c in 0..want {
+    for c in from..to {
+        let before = (nll, nll_base, kld, same, cnt);
         let mut toks = tokens[c * ctx..(c + 1) * ctx].to_vec();
         if let Some(b) = bos {
             toks[0] = b;
@@ -128,6 +137,14 @@ fn main() {
             same += usize::from(ib == imax);
             cnt += 1;
         }
+        let d = diffs.last().expect("pushed above");
+        println!(
+            "XKL_CHUNK {}",
+            serde_json::json!({
+                "chunk": c, "n": cnt - before.4, "nll": nll - before.0, "nll_llama": nll_base - before.1,
+                "kld": kld - before.2, "same": same - before.3, "d2": d.iter().map(|x| x * x).sum::<f64>(),
+            })
+        );
     }
     let n = cnt.max(1) as f64;
     // Paired SE of mean log PPL ratio. Tokens inside one chunk share context
@@ -148,7 +165,7 @@ fn main() {
     let ratio = md.exp();
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
-        "device": which, "tuned": tuned, "ctx": ctx, "chunks": want, "scored": cnt,
+        "device": which, "tuned": tuned, "ctx": ctx, "chunks": to - from, "scored": cnt,
         "ppl_mummu": (nll / n).exp(), "ppl_llama": (nll_base / n).exp(),
         "ppl_ratio": ratio, "ppl_ratio_se": ratio * se,
         "ppl_ratio_se_token": ratio * se_tok, "ppl_ratio_se_chunk": ratio * se_chunk,
