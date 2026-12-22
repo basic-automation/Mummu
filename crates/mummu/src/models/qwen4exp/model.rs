@@ -860,7 +860,7 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         "every file tensor is accounted for"
     );
 
-    let experts = crate::onboard::bank::expert_rows(&f, config.num_layers + config.mtp_layers, config.expert_count, config.hidden_size, device)
+    let experts = crate::onboard::bank::expert_rows(&f, config.num_layers + config.mtp_layers, config.expert_count, config.hidden_size, QuantPolicy::Off, device)
         .map_err(parse)?;
     let ple = if config.ple_layers.is_empty() {
         None

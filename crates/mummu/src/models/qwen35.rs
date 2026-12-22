@@ -747,7 +747,7 @@ pub fn load_from_gguf_quantized(
         None => None,
         Some((n_experts, top_k)) => {
             let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
-            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, device).map_err(parse)?;
+            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, QuantPolicy::Off, device).map_err(parse)?;
             let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
             Some(Qwen35Experts { n_experts, top_k, pool })
         }

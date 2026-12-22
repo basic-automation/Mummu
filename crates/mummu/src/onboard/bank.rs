@@ -16,11 +16,13 @@
 use std::sync::Arc;
 
 use burn::module::Param;
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Tensor};
+use rayon::prelude::*;
 
 use crate::gguf::GgufFile;
 use crate::nn::kquant::{self, KQuantWeight, Kind};
 use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
+use crate::quant::QuantPolicy;
 
 /// The share of an accelerator's memory left free of experts: the KV cache,
 /// a prompt's transients and the kernels' scratch live there.
@@ -61,10 +63,10 @@ fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3
 }
 
 /// Bytes a layer's experts take on `device`.
-fn row_bytes(f: &GgufFile, parts: &[Part; 3], n: usize, device: &Device) -> Result<u64, String> {
+fn row_bytes(f: &GgufFile, parts: &[Part; 3], n: usize, policy: QuantPolicy, device: &Device) -> Result<u64, String> {
     parts
         .iter()
-        .map(|p| match p.kind.filter(|_| native_on(device)) {
+        .map(|p| match p.kind.filter(|_| native_on(device, policy)) {
             Some(k) => Ok(kquant::KQuantWeight::new(k, p.out * n, p.inp, f.tensor_mapped(&p.name).map_err(|e| e.to_string())?)
                 .map_or(0, |w| crate::nn::kquant_gpu::device_bytes(&w))),
             None => Ok((p.inp * p.out * n * 4) as u64),
@@ -72,8 +74,8 @@ fn row_bytes(f: &GgufFile, parts: &[Part; 3], n: usize, device: &Device) -> Resu
         .sum()
 }
 
-fn native_on(device: &Device) -> bool {
-    kquant::supported(device) && !crate::import::float_load()
+fn native_on(device: &Device, policy: QuantPolicy) -> bool {
+    policy == QuantPolicy::Off && kquant::supported(device) && !crate::import::float_load()
 }
 
 /// Does `need` more fit on accelerator `device` now, leaving [`RUN_SHARE`]?
@@ -88,21 +90,23 @@ fn fits(device: &Device, need: u64) -> bool {
 /// Every routed expert of layers `0..layers` as pool units
 /// (`[layer][expert]`), at home on `device` or on the host (module docs).
 /// Native sites register under the file's weights id, so the
-/// `weights-precision` knob covers them with the trunk.
+/// `weights-precision` knob covers them with the trunk. A `policy` other
+/// than `Off` re-packs every expert at it instead of keeping the file's
+/// blocks.
 ///
 /// # Errors
 /// A missing bank, one whose shape disagrees with the others or the header,
 /// or a payload that does not read.
-pub fn expert_rows(f: &GgufFile, layers: usize, n_experts: usize, hidden: usize, device: &Device) -> Result<Vec<Vec<Arc<dyn ExpertExec>>>, String> {
+pub fn expert_rows(f: &GgufFile, layers: usize, n_experts: usize, hidden: usize, policy: QuantPolicy, device: &Device) -> Result<Vec<Vec<Arc<dyn ExpertExec>>>, String> {
     let host = crate::backend::cpu_device();
     let mut on_device = !crate::backend::is_flex(device);
     let mut rows = Vec::with_capacity(layers);
     let mut placed = 0usize;
     for layer in 0..layers {
         let parts = parts(f, layer, n_experts, hidden)?;
-        on_device = on_device && fits(device, row_bytes(f, &parts, n_experts, device)?);
+        on_device = on_device && fits(device, row_bytes(f, &parts, n_experts, policy, device)?);
         placed += usize::from(on_device);
-        rows.push(row(f, &parts, n_experts, if on_device { device } else { &host })?);
+        rows.push(row(f, &parts, n_experts, policy, if on_device { device } else { &host })?);
     }
     if !crate::backend::is_flex(device) && placed < layers {
         eprintln!("[mummu] experts of {placed} of {layers} layers fit on the accelerator; the other {} run on the host", layers - placed);
@@ -110,31 +114,39 @@ pub fn expert_rows(f: &GgufFile, layers: usize, n_experts: usize, hidden: usize,
     Ok(rows)
 }
 
-fn row(f: &GgufFile, parts: &[Part; 3], n: usize, device: &Device) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+/// Bytes `t` holds: one a parameter packed (block scales aside), else its
+/// float's.
+fn held(t: &Tensor<2>) -> u64 {
+    let n = t.dims().iter().product::<usize>() as u64;
+    match t.dtype() {
+        DType::QFloat(_) => n,
+        d => n * d.size() as u64,
+    }
+}
+
+fn row(f: &GgufFile, parts: &[Part; 3], n: usize, policy: QuantPolicy, device: &Device) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
     let group = crate::auto::file_id(&f.path);
     let mut bytes = 0u64;
     let mut banks = Vec::with_capacity(3);
     for p in parts {
-        let params: Vec<Param<Tensor<2>>> = if let Some(kind) = p.kind.filter(|_| native_on(device)) {
+        let params: Vec<Param<Tensor<2>>> = if let Some(kind) = p.kind.filter(|_| native_on(device, policy)) {
             let blocks = f.tensor_mapped(&p.name).map_err(|e| e.to_string())?;
             bytes += blocks.len() as u64;
             let whole = KQuantWeight::new(kind, p.out * n, p.inp, blocks).ok_or_else(|| format!("{}: not whole {kind:?} blocks", p.name))?;
             kquant::bank_params(&whole, n, device, &group)
         } else {
             let values = f.read_tensor_f32(&p.name).map_err(|e| e.to_string())?;
-            let dtype = crate::backend::float_dtype(device);
-            bytes += (values.len() * 4) as u64;
-            values
-                .chunks_exact(p.out * p.inp)
-                .map(|v| Param::from_tensor(Tensor::<2>::from_data(TensorData::new(v.to_vec(), [p.out, p.inp]), (device, dtype)).transpose()))
-                .collect()
+            let ws: Vec<Tensor<2>> =
+                values.par_chunks_exact(p.out * p.inp).map(|v| crate::import::packed_or_float(v, p.out, p.inp, policy, device)).collect();
+            bytes += ws.iter().map(held).sum::<u64>();
+            ws.into_iter().map(Param::from_tensor).collect()
         };
         banks.push(params.into_iter());
     }
     let [mut gate, mut up, mut down] = <[_; 3]>::try_from(banks).map_err(|_| "three projections")?;
     Ok((0..n)
         .map(|_| {
-            let mut next = |b: &mut std::vec::IntoIter<Param<Tensor<2>>>| b.next().expect("one weight per expert");
+            let next = |b: &mut std::vec::IntoIter<Param<Tensor<2>>>| b.next().expect("one weight per expert");
             let weights = ExpertWeights { gate: next(&mut gate), up: next(&mut up), down: next(&mut down) };
             let tier = crate::tier::Tier { device: 0, precision: kquant::precision_of(&weights.gate) };
             Arc::new(DeviceExpert::new(weights, device.clone(), tier, bytes / n as u64)) as Arc<dyn ExpertExec>
@@ -179,8 +191,8 @@ mod tests {
     fn rows_run_the_files_own_blocks() {
         let device = crate::backend::cpu_device();
         let (p, f) = file(D);
-        let rows = expert_rows(&f, 1, N, D, &device).unwrap();
-        let float = crate::import::with_float_load(|| expert_rows(&f, 1, N, D, &device)).unwrap();
+        let rows = expert_rows(&f, 1, N, D, QuantPolicy::Off, &device).unwrap();
+        let float = crate::import::with_float_load(|| expert_rows(&f, 1, N, D, QuantPolicy::Off, &device)).unwrap();
         assert_eq!((rows.len(), rows[0].len()), (1, N));
         let native: u64 = rows[0].iter().map(|e| e.resident_bytes()).sum();
         assert_eq!(native, (2 * N * D * 144 + N * D * 210) as u64, "file bytes, not f32");
@@ -200,9 +212,9 @@ mod tests {
     fn a_bank_that_disagrees_is_refused() {
         let device = crate::backend::cpu_device();
         let (p, f) = file(D / 2);
-        assert!(expert_rows(&f, 1, N, D, &device).is_err(), "up is narrower than gate");
-        assert!(expert_rows(&f, 1, N + 1, D, &device).is_err(), "the header's expert count");
-        assert!(expert_rows(&f, 2, N, D, &device).is_err(), "a missing layer");
+        assert!(expert_rows(&f, 1, N, D, QuantPolicy::Off, &device).is_err(), "up is narrower than gate");
+        assert!(expert_rows(&f, 1, N + 1, D, QuantPolicy::Off, &device).is_err(), "the header's expert count");
+        assert!(expert_rows(&f, 2, N, D, QuantPolicy::Off, &device).is_err(), "a missing layer");
         std::fs::remove_file(p).unwrap();
     }
 }

@@ -83,10 +83,7 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
             ingest::lfm2(&m)
         }
         Some("olmoe") => {
-            // Per-expert experts at the load policy (a quantized source keeps
-            // them packed), so the routed MoE reads the packed blocks.
-            let policy = crate::import::load_policy(&f);
-            let m = crate::models::olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?.pooled();
+            let m = crate::models::olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::olmoe(&m)
         }
         Some("qwen35" | "qwen35moe") => {

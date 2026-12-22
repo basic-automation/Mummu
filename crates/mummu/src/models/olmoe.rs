@@ -335,6 +335,8 @@ enum Experts {
     Fused,
     /// Separate `[1, 1]` placeholder triples, replaced tensor by tensor.
     PerExpert,
+    /// None here: they are rows of the pool.
+    Pooled,
 }
 
 /// The model skeleton: attention, router, norms, embedding and head
@@ -366,11 +368,11 @@ fn build(cfg: &OlmoeConfig, untied: bool, experts: Experts, device: &Device) -> 
     let placeholder2 = || burn::module::Param::from_tensor(Tensor::<2>::zeros([1, 1], device));
     let mlp = || match experts {
         Experts::Fused => MoeFfn::Fused(moe_cfg.init(device)),
-        Experts::PerExpert => MoeFfn::PerExpert(SparseMoePerExpert {
+        Experts::PerExpert | Experts::Pooled => MoeFfn::PerExpert(SparseMoePerExpert {
             gate: LinearConfig::new(cfg.hidden_size, cfg.num_experts)
                 .with_bias(false)
                 .init(device),
-            experts: (0..cfg.num_experts)
+            experts: (0..if experts == Experts::Pooled { 0 } else { cfg.num_experts })
                 .map(|_| ExpertWeights {
                     gate: placeholder2(),
                     up: placeholder2(),
@@ -418,8 +420,12 @@ fn install_remaps(store: SafetensorsStore) -> SafetensorsStore {
 
 /// GGUF (llama.cpp `olmoe` arch) tensor names → the HF-shaped names the remap
 /// chain handles. `None` for anything unrecognized (a loud load error).
+///
+/// The expert banks are the pool's ([`crate::onboard::bank`]), not the
+/// module's.
 fn gguf_tensor_to_hf(info: &GgufTensorInfo) -> Option<GgufMap> {
-    olmoe_gguf_name(&info.name).map(GgufMap::Rename)
+    let name = olmoe_gguf_name(&info.name)?;
+    Some(if name.contains(".mlp.experts.") { GgufMap::Skip } else { GgufMap::Rename(name) })
 }
 
 fn olmoe_gguf_name(name: &str) -> Option<String> {
@@ -454,44 +460,43 @@ fn olmoe_gguf_name(name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{mapped}"))
 }
 
-/// Load an `OLMoE` model straight from a **GGUF** file.
+/// Load an `OLMoE` model straight from a **GGUF** file, every weight in the
+/// file's own blocks: [`load_from_gguf_quantized`] with nothing re-packed.
 ///
-/// Hyperparameters come from the `olmoe.*` metadata, weights are dequantized
-/// to f32 and driven through the same checked-load pipeline every other
-/// port uses. Budget note: the 1B-7B's ~7B params dequantize to ~28 GB of
-/// f32 — size the target device (the reference machine runs it on the
-/// 128 GB CPU backend).
+/// # Errors
 ///
-/// The dequant goes to a TEMP FILE, not to RAM, for the same reason
-/// `load_from_dir`'s fuse does: holding ~28 GB of f32 payload *and* building
-/// the ~28 GB model from it is the sum a 128 GB box with other tenants
-/// actually fails to satisfy. Streaming keeps the peak at the model plus one
-/// tensor. The file is this process's to delete, on success or failure.
+/// As [`load_from_gguf_quantized`].
+pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, ImportError> {
+    load_from_gguf_quantized(path, device, crate::quant::QuantPolicy::Off)
+}
+
+/// The GGUF import: hyperparameters from the `olmoe.*` metadata, the trunk
+/// through the load every arch shares ([`crate::import::load_gguf`]), the
+/// experts as pool rows through the one bank loader
+/// ([`crate::onboard::bank`]), re-packed at `policy` unless it is `Off`.
 ///
 /// # Errors
 ///
 /// Returns an [`ImportError`] when the file cannot be opened or parsed as
 /// a GGUF, when its metadata fails [`OlmoeConfig::from_gguf`], when a
-/// tensor name is unmapped or the dequant to the scratch file fails, or
+/// tensor name is unmapped, when an expert bank is missing or misshapen, or
 /// when the checked load finds the checkpoint incomplete or mismatched.
-pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedOlmoe, ImportError> {
+pub fn load_from_gguf_quantized(path: &Path, device: &Device, policy: crate::quant::QuantPolicy) -> Result<LoadedOlmoe, ImportError> {
     let parse = |reason: String| ImportError::Parse {
         file: path.to_path_buf(),
         reason,
     };
     let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
     let config = OlmoeConfig::from_gguf(&f).map_err(parse)?;
-    // The scratch guard (Some only when the payload went to disk, which at
-    // OLMoE's size it always does) must outlive `load_checked`: the store
-    // reads that file lazily.
-    // The k-quant linears (attention, head) run natively from the file's
-    // own blocks; the store loads the rest.
-    let model = crate::import::load_gguf(build(&config, !config.tie_word_embeddings, Experts::Fused, device), &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
+    let skeleton = build(&config, !config.tie_word_embeddings, Experts::Pooled, device);
+    let model = crate::import::load_gguf(skeleton, &f, &gguf_tensor_to_hf, &|n| n, &crate::auto::file_id(path), device, install_remaps)?;
+    // After the trunk, so the experts fill what it left of the device.
+    let rows = crate::onboard::bank::expert_rows(&f, config.num_hidden_layers, config.num_experts, config.hidden_size, policy, device).map_err(parse)?;
     Ok(LoadedOlmoe {
         model,
         config,
         tokenizer_config: None,
-        pool: None,
+        pool: Some(std::sync::Arc::new(ExpertPool::new(rows))),
         graph: std::sync::OnceLock::new(),
     })
 }
@@ -1298,93 +1303,6 @@ fn assign_q_layer_field<S>(
     Ok(())
 }
 
-/// Split one fused GGUF expert bank (`blk.{L}.ffn_{gate,up,down}_exps.weight`,
-/// `[experts, out, in]`) into its members and quantize each independently
-/// per `policy`, on `device`. `Ok(false)` when `name` is not a bank.
-fn assign_gguf_bank(
-    f: &GgufFile,
-    name: &str,
-    dims_rev: &[usize],
-    model: &mut Olmoe,
-    num_experts: usize,
-    policy: crate::quant::QuantPolicy,
-    device: &Device,
-) -> Result<bool, String> {
-    use burn::module::Param;
-    let Some(bank_field) = name
-        .strip_prefix("blk.")
-        .and_then(|r| r.split_once('.'))
-        .and_then(|(_, field)| match field {
-            "ffn_gate_exps.weight" => Some("gate"),
-            "ffn_up_exps.weight" => Some("up"),
-            "ffn_down_exps.weight" => Some("down"),
-            _ => None,
-        })
-    else {
-        return Ok(false);
-    };
-    let layer: usize = name
-        .strip_prefix("blk.")
-        .and_then(|r| r.split_once('.'))
-        .and_then(|(l, _)| l.parse().ok())
-        .ok_or_else(|| format!("bad bank layer in '{name}'"))?;
-    let &[e, out, inp] = dims_rev else {
-        return Err(format!("expert bank must be 3-D, got {dims_rev:?}"));
-    };
-    if e != num_experts {
-        return Err(format!(
-            "bank '{name}' has {e} experts, config says {num_experts}"
-        ));
-    }
-    let experts = model
-        .layers
-        .get_mut(layer)
-        .ok_or_else(|| format!("layer {layer} out of range"))?
-        .mlp
-        .experts_mut()
-        .ok_or("expert bank assigned to a fused layer")?;
-    // A k-quant bank keeps the file's own blocks: one native site per
-    // member (the same path qwen35's routed experts and every dense
-    // k-quant linear take), tuned by the `weights-precision` knob under the
-    // file's weights id. No f32 expansion of the bank, no Q8 re-pack.
-    let native = crate::nn::kquant::supported(device) && !crate::import::float_load();
-    if let Some(kind) = f.tensor(name).and_then(|i| crate::nn::kquant::Kind::of(i.dtype)).filter(|_| native) {
-        let raw = f.read_tensor_raw(name).map_err(|err| err.to_string())?;
-        let per = raw.len() / e;
-        let group = crate::auto::file_id(&f.path);
-        for (expert, slot) in experts.iter_mut().enumerate() {
-            let w = crate::nn::kquant::KQuantWeight::new(kind, out, inp, raw[expert * per..(expert + 1) * per].to_vec())
-                .ok_or_else(|| format!("{name}: expert {expert} is not whole {kind:?} blocks"))?;
-            let p = crate::nn::kquant::param(w, device, &group);
-            match bank_field {
-                "gate" => slot.gate = p,
-                "up" => slot.up = p,
-                _ => slot.down = p,
-            }
-        }
-        return Ok(true);
-    }
-    let values = f.read_tensor_f32(name).map_err(|err| err.to_string())?;
-    let stride = out * inp;
-    // Members re-pack independently: one per core, same bytes as serial.
-    let packed: Vec<Tensor<2>> = {
-        use rayon::prelude::*;
-        (0..e)
-            .into_par_iter()
-            .map(|expert| crate::import::packed_or_float(&values[expert * stride..(expert + 1) * stride], out, inp, policy, device)) // [in, out]
-            .collect()
-    };
-    for (expert, w) in packed.into_iter().enumerate() {
-        let slot = &mut experts[expert];
-        match bank_field {
-            "gate" => slot.gate = Param::from_tensor(w),
-            "up" => slot.up = Param::from_tensor(w),
-            _ => slot.down = Param::from_tensor(w),
-        }
-    }
-    Ok(true)
-}
-
 /// The level to read a pack entry at: `wanted` when the entry stores it,
 /// else the highest level it does store.
 fn stored_level(
@@ -1431,80 +1349,6 @@ fn assign_pack_expert(
         "up" => slot.up = Param::from_tensor(t),
         "down" => slot.down = Param::from_tensor(t),
         other => return Err(format!("unknown expert proj '{other}'")),
-    }
-    Ok(())
-}
-
-/// Assign one float GGUF tensor of the quantized variant (everything but
-/// the expert banks), routed by the proven name table.
-fn assign_gguf_float(
-    f: &GgufFile,
-    name: &str,
-    dims_rev: &[usize],
-    model: &mut Olmoe,
-    device: &Device,
-    policy: crate::quant::QuantPolicy,
-    parse: &dyn Fn(String) -> ImportError,
-) -> Result<(), ImportError> {
-    use burn::module::Param;
-    let dtype = crate::backend::float_dtype(device);
-    let dev_tensor2 = |values: Vec<f32>, shape: [usize; 2]| {
-        Tensor::<2>::from_data(TensorData::new(values, shape), (device, dtype))
-    };
-    let dev_tensor1 = |values: Vec<f32>, n: usize| {
-        Tensor::<1>::from_data(TensorData::new(values, [n]), (device, dtype))
-    };
-    // A float linear weight from GGUF's [out, in] into Linear's [in, out].
-    let linear_f32 = |values: Vec<f32>, dims_rev: &[usize]| -> Result<Tensor<2>, ImportError> {
-        let &[out, inp] = dims_rev else {
-            return Err(parse(format!(
-                "linear weight must be 2-D, got {dims_rev:?}"
-            )));
-        };
-        Ok(dev_tensor2(values, [out, inp]).swap_dims(0, 1))
-    };
-    let mapped =
-        olmoe_gguf_name(name).ok_or_else(|| parse(format!("unmapped tensor name '{name}'")))?;
-    // Attention and the head stay packed at the load policy; the router
-    // (it picks experts: a rounding there changes the route, not just a
-    // value) stays float.
-    let keep_packed = mapped.contains("self_attn.") || mapped == "lm_head.weight";
-    let linear_f32 = |values: Vec<f32>, dims_rev: &[usize]| -> Result<Tensor<2>, ImportError> {
-        if keep_packed {
-            crate::import::linear_weight(values, dims_rev, policy, device).map_err(parse)
-        } else {
-            linear_f32(values, dims_rev)
-        }
-    };
-    let values = f.read_tensor_f32(name).map_err(|e| parse(e.to_string()))?;
-    match mapped.as_str() {
-        "model.embed_tokens.weight" => {
-            let &[v, h] = dims_rev else {
-                return Err(parse("embedding must be 2-D".into()));
-            };
-            model.embed_tokens.weight = Param::from_tensor(dev_tensor2(values, [v, h]));
-        }
-        "model.norm.weight" => {
-            model.norm.gamma = Param::from_tensor(dev_tensor1(values, dims_rev[0]));
-        }
-        "lm_head.weight" => {
-            let head = model
-                .lm_head
-                .as_mut()
-                .ok_or_else(|| parse("output.weight on a tied model".into()))?;
-            head.weight = Param::from_tensor(linear_f32(values, dims_rev)?);
-        }
-        other => {
-            let (l, field) = q_layer_field(model, other, parse)?;
-            assign_q_layer_field(
-                l,
-                field,
-                values,
-                |values| Ok(dev_tensor1(values, dims_rev[0])),
-                |values| linear_f32(values, dims_rev),
-                parse,
-            )?;
-        }
     }
     Ok(())
 }
@@ -1562,107 +1406,6 @@ fn assign_pack_float(
         }
     }
     Ok(())
-}
-
-/// **Streaming** GGUF import with per-expert keep-quantized experts.
-///
-/// Each fused bank is read once, split into its `num_experts` contiguous
-/// members, and every member is **re-quantized independently** (its own
-/// block scales) per `policy`. Peak memory = the finished model plus one
-/// f32 bank.
-///
-/// # Errors
-///
-/// Returns an [`ImportError`] when the file cannot be opened or parsed as
-/// a GGUF, when its metadata fails [`OlmoeConfig::from_gguf`], when a
-/// tensor's dims or name do not fit the architecture (an unmapped name, a
-/// bank that is not 3-D or has the wrong expert count, a layer index out of
-/// range, `output.weight` on a tied model), when a tensor cannot be read,
-/// or when the tensor count does not match what the architecture needs.
-///
-/// # Panics
-///
-/// Panics if a layer's q/k norm is absent while its weight is assigned —
-/// impossible, since the skeleton builds every layer with both norms.
-pub fn load_from_gguf_quantized(
-    path: &Path,
-    device: &Device,
-    policy: crate::quant::QuantPolicy,
-) -> Result<LoadedOlmoe, ImportError> {
-    let parse = |reason: String| ImportError::Parse {
-        file: path.to_path_buf(),
-        reason,
-    };
-    let f = GgufFile::open(path).map_err(|e| parse(e.to_string()))?;
-    let config = OlmoeConfig::from_gguf(&f).map_err(parse)?;
-    let untied = f.tensor("output.weight").is_some();
-    let mut model = build(&config, untied, Experts::PerExpert, device);
-
-    // The counted bar for the OLMoE streaming import. One line per tensor,
-    // three relaxed stores each — see `crate::progress`. Bytes are the GGUF's
-    // own on-disk sizes, so the rate reported is the disk's and not the f32
-    // expansion's.
-    crate::progress::begin(
-        crate::progress::Phase::Loading,
-        f.tensors.len() as u64,
-        crate::progress::Unit::Tensors,
-    );
-    let mut assigned = 0usize;
-    let mut bytes_read = 0u64;
-    for info in &f.tensors {
-        crate::progress::advance(assigned as u64, bytes_read);
-        bytes_read += info.byte_len();
-        let dims_rev = info
-            .dims
-            .iter()
-            .rev()
-            .map(|&d| usize::try_from(d))
-            .collect::<Result<Vec<usize>, _>>()
-            .map_err(|_| {
-                parse(format!(
-                    "tensor '{}' has a dim beyond usize: {:?}",
-                    info.name, info.dims
-                ))
-            })?;
-        let name = &info.name;
-
-        // The fused banks: split into per-expert members, quantize each.
-        if assign_gguf_bank(
-            &f,
-            name,
-            &dims_rev,
-            &mut model,
-            config.num_experts,
-            policy,
-            device,
-        )
-        .map_err(parse)?
-        {
-            assigned += 1;
-            continue;
-        }
-
-        // Everything else is float, routed by the proven name table.
-        assign_gguf_float(&f, name, &dims_rev, &mut model, device, policy, &parse)?;
-        assigned += 1;
-    }
-    crate::progress::advance(assigned as u64, bytes_read);
-
-    // 6 attention + 2 norms + 1 router + 3 banks per layer, plus embedding,
-    // final norm, and the untied head.
-    let expected = config.num_hidden_layers * 12 + 2 + usize::from(untied);
-    if assigned != expected {
-        return Err(parse(format!(
-            "GGUF supplied {assigned} tensors, the architecture needs {expected}"
-        )));
-    }
-    Ok(LoadedOlmoe {
-        model,
-        config,
-        tokenizer_config: None,
-        pool: None,
-        graph: std::sync::OnceLock::new(),
-    })
 }
 
 /// How each GGUF tensor enters a `.mummu` pack: expert banks split per
