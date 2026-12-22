@@ -449,6 +449,19 @@ fn qwen3_gguf_name(name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{mapped}"))
 }
 
+/// The model a GGUF header describes, its parameters not yet made: what a
+/// pack's tensors are read into ([`crate::disk`]).
+pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedQwen3, String> {
+    let config = Qwen3Config::from_gguf(f)?;
+    let model = build(&config, device);
+    Ok(LoadedQwen3 { model, config, tokenizer_config: None, graph: std::sync::OnceLock::new() })
+}
+
+/// A GGUF tensor's parameter path in [`Qwen3`].
+pub(crate) fn gguf_param(info: &GgufTensorInfo) -> Option<String> {
+    crate::disk::param_path(gguf_tensor_to_hf(info))
+}
+
 /// Load a Qwen3 model straight from a **GGUF** file.
 ///
 /// Hyperparameters come from the `qwen3.*` metadata, weights are dequantized

@@ -14,9 +14,9 @@ use burn::tensor::Device;
 use futures::FutureExt;
 use mummu::cache::ModelSlot;
 use mummu::chat::{ChatMl, Role, ToolCall, Turn};
+use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
-use mummu::models::{lfm2, olmoe, qwen2, qwen3, qwen35};
 use mummu::registry::{Architecture, ModelSpec, WeightFormat};
 use mummu_num::{f64_from_u64, f64_from_usize, trunc_u64};
 use tokenizers::Tokenizer;
@@ -35,9 +35,10 @@ mod placement;
 #[path = "decoder.rs"]
 mod decoder;
 
-/// One chat-servable model: the architecture-erased LM plus its tokenizer.
+/// One chat-servable model: its graph (whatever the architecture) plus its
+/// tokenizer.
 pub struct Loaded {
-    pub lm: AnyLm,
+    pub lm: Stored,
     /// Shared with the decode thread's sessions (see `decoder`), which hand
     /// it to every request that joins them.
     pub tokenizer: Arc<Tokenizer>,
@@ -53,10 +54,13 @@ pub struct Loaded {
     /// Where it was loaded — which is where it runs. A request that finds it
     /// resident uses THIS, not whatever its own plan said.
     backend: BackendChoice,
-    /// Every device it placed anything on ([`devices_of`]), as recovery keys
+    /// Every device it placed anything on ([`Touched`]), as recovery keys
     /// them: what its clean load cleared, what its tokens vouch for, and what
     /// a failure while it runs is charged to.
     devices: Vec<DeviceKey>,
+    /// On the host only because another process was using the card's compute:
+    /// the placement watch unloads it once the card is free.
+    exiled: bool,
     /// Decode states kept between requests, resumed by any later prompt
     /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
     /// next turn prefills only what is new. Dies with this load.
@@ -71,17 +75,6 @@ impl Loaded {
     fn condemned(&self) -> bool {
         self.fault_epoch != recovery::fault_epoch()
     }
-}
-
-/// Architecture-erased causal LM. `CausalLm` itself can't be a trait object
-/// (associated `Cache` type, generic `on_token`), so erase by enum instead —
-/// the zoo is closed and small.
-pub enum AnyLm {
-    Qwen2(qwen2::LoadedQwen2),
-    Qwen3(qwen3::LoadedQwen3),
-    Lfm2(lfm2::LoadedLfm2),
-    Olmoe(olmoe::LoadedOlmoe),
-    Qwen35(qwen35::LoadedQwen35),
 }
 
 /// Which backend serves generations, decided once per process.
@@ -330,7 +323,6 @@ pub fn load_in_flight() -> Option<std::path::PathBuf> {
 /// declines to touch a working phase in any case.
 pub fn unload_all() -> bool {
     decoder::release_wait(RELEASE_BUDGET);
-    clear_tiers();
     crate::retrieval::unload_all();
     let freed = SLOT.clear();
     if freed {
@@ -391,7 +383,6 @@ pub fn evict_after_device_failure() -> mummu::cache::Cleared {
     let outcome = SLOT.try_clear();
     match &outcome {
         mummu::cache::Cleared::Dropped(_) => {
-            clear_tiers();
             RESIDENT
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -400,7 +391,6 @@ pub fn evict_after_device_failure() -> mummu::cache::Cleared {
         }
         mummu::cache::Cleared::Empty => {
             // Nothing resident, so any tier runtime or note is an orphan.
-            clear_tiers();
             RESIDENT
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -511,24 +501,25 @@ pub fn register_devices() {
     }
 }
 
-/// Every device a model whose trunk is on `backend` occupies: that backend,
-/// and every device the tier runtime placed experts or FFN clusters on when
-/// the runtime belongs to this slot. Read right after a load, it is what the
-/// load touched.
-fn devices_of(backend: BackendChoice) -> Vec<BackendChoice> {
-    let mut out = vec![backend];
-    let tiered: Vec<BackendChoice> = TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|rt| rt.main == backend)
-        .map_or_else(Vec::new, |rt| rt.devices.iter().map(|(b, _)| *b).collect());
-    for b in tiered {
-        if !out.contains(&b) {
-            out.push(b);
+/// The devices a load has put weights on, noted before each is used, so a
+/// load that fails half way still says what it touched.
+struct Touched(Mutex<Vec<BackendChoice>>);
+
+impl Touched {
+    fn new(main: BackendChoice) -> Self {
+        Self(Mutex::new(vec![main]))
+    }
+
+    fn note(&self, backend: BackendChoice) {
+        let mut seen = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !seen.contains(&backend) {
+            seen.push(backend);
         }
     }
-    out
+
+    fn list(&self) -> Vec<BackendChoice> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
 }
 
 /// Wait for every device in `devices` to finish what it was given, naming
@@ -548,15 +539,17 @@ pub fn resident_dirs() -> Vec<std::path::PathBuf> {
     SLOT.loaded_key().into_iter().collect()
 }
 
-/// Load the model and leave its graph tuned: the one exit every served
-/// architecture goes through ([`tune_loaded`]).
+/// Load the model and leave its graph tuned: the one path of every served
+/// model. Where its weights come from depends on the file alone
+/// ([`disk::wants_pack`]), never on the architecture.
 fn load_any(
     spec: &ModelSpec,
     models_root: &Path,
     device: &Device,
     policy: mummu::quant::QuantPolicy,
     backend: BackendChoice,
-) -> Result<(AnyLm, Tokenizer), String> {
+    touched: &Touched,
+) -> Result<(Stored, Tokenizer), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -569,28 +562,17 @@ fn load_any(
             let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("tokenizer.json: {e}"))?;
             let weights = first_safetensors(&dir)?;
-            (load_safetensors(spec, &dir, device)?, tokenizer, weights)
+            (Stored::open_dir(&dir, device)?, tokenizer, weights)
         }
         WeightFormat::Gguf { file } => {
             let path = dir.join(file);
             let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
             let tokenizer = mummu::tokenizer::tokenizer_from_gguf(&f)?;
-            drop(f);
-            let lm = match spec.architecture {
-                Architecture::Qwen2 => {
-                    AnyLm::Qwen2(qwen2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Qwen3 => {
-                    AnyLm::Qwen3(qwen3::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Lfm2 => {
-                    AnyLm::Lfm2(lfm2::load_from_gguf(&path, device).map_err(|e| e.to_string())?)
-                }
-                Architecture::Olmoe => load_olmoe_gguf(&dir, &path, spec, device, backend)?,
-                Architecture::Qwen35 => load_qwen35_gguf(&dir, &path, spec, device, policy, backend)?,
-                Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
-                    return Err(not_chat_servable(spec));
-                }
+            let lm = if disk::wants_pack(&f) {
+                drop(f);
+                load_pack(&ensure_pack(&dir, &path, spec)?, &path, device, policy, backend, touched)?
+            } else {
+                load_blocks(&path, f, device, backend)?
             };
             (lm, tokenizer, path)
         }
@@ -606,30 +588,18 @@ fn load_any(
         // No GGUF for the library to onboard: it tunes a host copy from the
         // same loader.
         WeightFormat::Safetensors => {
-            let (spec, dir, id, prompt) = (spec.clone(), dir.clone(), id.clone(), prompt.clone());
+            let (dir, id, prompt) = (dir.clone(), id.clone(), prompt.clone());
             mummu::init::tune_in_background(&id.clone(), move || {
                 let host = mummu::backend::cpu_device();
-                let mut lm = load_safetensors(&spec, &dir, &host)?;
-                mummu::auto::tune_graph(lm.graph_mut(), &id, prompt, &host).map(|_| ())
+                let mut lm = Stored::open_dir(&dir, &host)?;
+                mummu::auto::tune_graph(&mut lm.graph, &id, prompt, &host).map(|_| ())
             });
         }
     };
-    if let Err(e) = tune_loaded(&mut lm, &id, prompt.clone(), device, queue) {
+    if let Err(e) = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue) {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
     }
     Ok((lm, tokenizer))
-}
-
-/// The one tuner call of a served model, whatever its architecture:
-/// [`mummu::auto::tune_served`] on the graph it decodes with.
-pub(crate) fn tune_loaded(
-    lm: &mut AnyLm,
-    id: &str,
-    prompt: Vec<u32>,
-    device: &Device,
-    queue: impl FnOnce(),
-) -> Result<(), String> {
-    mummu::auto::tune_served(lm.graph_mut(), id, prompt, device, queue)
 }
 
 /// The first weights shard of a safetensors checkpoint, whose content
@@ -643,72 +613,57 @@ fn first_safetensors(dir: &Path) -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| format!("{} holds no .safetensors file", dir.display()))
 }
 
-fn load_safetensors(spec: &ModelSpec, dir: &Path, device: &Device) -> Result<AnyLm, String> {
-    Ok(match spec.architecture {
-        Architecture::Qwen2 => {
-            AnyLm::Qwen2(qwen2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Qwen3 => {
-            AnyLm::Qwen3(qwen3::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Lfm2 => {
-            AnyLm::Lfm2(lfm2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Olmoe => {
-            AnyLm::Olmoe(olmoe::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
-            return Err(not_chat_servable(spec));
-        }
-        Architecture::Qwen35 => {
-            return Err("qwen35 loads from GGUF only (no safetensors import yet)".into());
-        }
-    })
+/// A GGUF whose own blocks run as stored: wholly on this backend when it
+/// fits there, else its layers split between the card and the host.
+fn load_blocks(path: &Path, f: GgufFile, device: &Device, backend: BackendChoice) -> Result<Stored, String> {
+    if backend == BackendChoice::Cpu || !mummu::nn::kquant::supported(device) {
+        return Stored::open_gguf(path, device);
+    }
+    let live = placement::plan_load(placement::Weights::file(path, f)?, backend)?;
+    if live.all_on_card() {
+        let lm = Stored::open_gguf(path, device)?;
+        placement::adopt(live);
+        return Ok(lm);
+    }
+    // The host's copy is the mapped file: the layers the card takes are
+    // uploaded from it, and the others cost nothing.
+    let host = mummu::backend::cpu_device();
+    let mut lm = Stored::open_gguf(path, &host)?;
+    let keep = |e: &mummu::pack::TensorEntry| e.precisions.keys().max().copied().unwrap_or(mummu::pack::Precision::F32);
+    for l in live.card_layers() {
+        lm.relocate(l, device, &keep)?;
+    }
+    if live.head_on_card {
+        lm.relocate_head(device, &keep)?;
+    }
+    eprintln!("[mummu-serve] split model resident: {} of {} layers on {}", live.card_layers().len(), lm.layers(), label_of(backend));
+    placement::adopt(live);
+    Ok(lm)
 }
 
-/// An `OLMoE` GGUF, from its pack: the trunk on this backend, the experts
-/// tiered across every device present.
-fn load_olmoe_gguf(
-    dir: &Path,
-    path: &Path,
-    spec: &ModelSpec,
-    device: &Device,
-    backend: BackendChoice,
-) -> Result<AnyLm, String> {
-    let pack_dir = ensure_pack(dir, path, spec)?;
-    clear_tiers();
-    let pool = build_tiered_experts(&pack_dir, backend)?;
-    let lm = olmoe::load_trunk_from_pack(&pack_dir, device).map_err(|e| e.to_string())?;
-    Ok(AnyLm::Olmoe(lm.with_pool(pool)))
-}
-
-/// A qwen35 GGUF, from its pack: whole layers placed live, or partitioned
-/// FFN clusters tiered.
-fn load_qwen35_gguf(
-    dir: &Path,
-    path: &Path,
-    spec: &ModelSpec,
+/// A pack, by what it holds: experts tiered across every device present, a
+/// selective dense FFN's clusters likewise, or whole layers placed live.
+fn load_pack(
+    pack_dir: &Path,
+    source: &Path,
     device: &Device,
     policy: mummu::quant::QuantPolicy,
     backend: BackendChoice,
-) -> Result<AnyLm, String> {
-    let pack_dir = ensure_pack(dir, path, spec)?;
-    let partitioned = mummu::pack::Pack::open(&pack_dir)?
-        .manifest
-        .ffn_partition
-        .is_some();
-    clear_tiers();
-    // qwen35 is DENSE: every FFN cluster runs on every token, so splitting a
-    // layer across devices buys nothing and costs a crossing. Place whole
-    // layers unless the planner says the FFN is selective
-    // (`cluster_granular`: a tuned keep-fraction). A Hadamard-folded pack is
-    // never partitioned (`ensure_partition`) and always takes whole layers.
-    let lm = if partitioned && cluster_granular(path) {
-        build_partitioned_qwen35(&pack_dir, device, backend, policy)?
-    } else {
-        build_layered_qwen35(&pack_dir, backend, policy)?
-    };
-    Ok(AnyLm::Qwen35(lm))
+    touched: &Touched,
+) -> Result<Stored, String> {
+    let pack = mummu::pack::Pack::open(pack_dir)?;
+    if disk::expert_shape(&pack).is_some() {
+        return place_experts(pack_dir, pack, device, backend, touched);
+    }
+    // Every cluster of a dense FFN runs on every token, so splitting a layer
+    // across devices buys nothing and costs a crossing, unless auto found
+    // the FFN selective (`cluster_granular`). A Hadamard-folded pack has no
+    // partition ([`ensure_partition`]) and always takes whole layers.
+    if pack.manifest.ffn_partition.is_some() && cluster_granular(source) {
+        return place_clusters(pack_dir, &pack, device, backend, policy, touched);
+    }
+    drop(pack);
+    place_layers(pack_dir, backend)
 }
 
 /// Lifts every call out of a whole answer, with the prose around them.
@@ -1168,65 +1123,9 @@ fn gib(bytes: u64) -> f64 {
 // (`mummu::nn::placement`). Always on; no flag.
 // ===========================================================================
 
-/// The live tiered model: its pool (shared with the model in its slot), the
-/// planner inputs, the smoothed hotness and the plan the pool currently holds.
-struct TierRuntime {
-    pack_dir: std::path::PathBuf,
-    main: BackendChoice,
-    pool: std::sync::Arc<mummu::nn::ExpertPool>,
-    devices: Vec<(BackendChoice, mummu::tier::TierDevice)>,
-    hotness: Vec<f64>,
-}
-
-static TIERS: std::sync::Mutex<Option<TierRuntime>> = std::sync::Mutex::new(None);
-
 /// Set when a device allocation failed during a generation — the controller's
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn clear_tiers() {
-    *TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
-/// Drop the tier runtime if its trunk lives in `backend`'s slot.
-fn clear_tiers_if_slot(backend: BackendChoice) {
-    let mut g = TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if g.as_ref().is_some_and(|r| r.main == backend) {
-        *g = None;
-    }
-}
-
-/// Is `dir` the model whose experts are currently tiered?
-fn tiers_pack_in(dir: &Path) -> Option<()> {
-    TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|r| r.pack_dir.parent() == Some(dir))
-        .map(|_| ())
-}
-
-/// Expert bytes the tiered model holds on `backend` (the fit planner
-/// subtracts them from that backend's budget).
-fn tier_used_bytes(backend: BackendChoice) -> u64 {
-    TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .map_or(0, |rt| {
-            let used = rt.pool.used_bytes(rt.devices.len());
-            rt.devices
-                .iter()
-                .zip(&used)
-                .filter(|((b, _), _)| *b == backend)
-                .map(|(_, &u)| u)
-                .sum()
-        })
-}
 
 /// The devices experts may live on, with their precision ladders and the
 /// budget left after the trunk (which lives on `main`). CPU runs int8/int4;
@@ -1280,6 +1179,9 @@ fn tier_devices(
             preload_units: 0, // set by `charge_trunk_to_its_device`
         },
     )];
+    if main == BackendChoice::Cpu && placement::gpu_yielded() {
+        return out;
+    }
     #[cfg(feature = "cuda")]
     if main == BackendChoice::Cuda || backend_choice() == BackendChoice::Cuda {
         out.push((
@@ -1371,49 +1273,6 @@ fn device_speed(backend: BackendChoice, pack: &mummu::pack::Pack) -> u32 {
     speed
 }
 
-/// One `OLMoE` expert from the pack onto `backend`'s device at `tier`.
-fn load_expert_on(
-    backend: BackendChoice,
-    pack: &mummu::pack::Pack,
-    layer: usize,
-    index: usize,
-    tier: mummu::tier::Tier,
-) -> Result<std::sync::Arc<dyn mummu::nn::ExpertExec>, String> {
-    // burn 0.22: the backend IS the device, so the per-backend dispatch of
-    // the 0.21 design is one call against the device this tier names.
-    Ok(std::sync::Arc::new(olmoe::load_expert_from_pack(
-        pack,
-        layer,
-        index,
-        tier,
-        &device_of(backend),
-    )?))
-}
-
-/// All of a layer's FFN clusters for one device as **one** executor
-/// (`load_ffn_clusters` concatenates their ranges), so the exact dense path
-/// runs one matmul per (layer, device) instead of one per cluster.
-fn load_ffn_group_on(
-    backend: BackendChoice,
-    pack: &mummu::pack::Pack,
-    layer: usize,
-    clusters: &[usize],
-    tier: mummu::tier::Tier,
-    bytes: u64,
-) -> Result<std::sync::Arc<dyn mummu::nn::ExpertExec>, String> {
-    // burn 0.22: one call against the device this tier names (the 0.21
-    // per-backend dispatch collapsed with the backend type parameter).
-    let device = device_of(backend);
-    let weights = qwen35::load_ffn_clusters(pack, layer, clusters, tier.precision, &device)?;
-    Ok(std::sync::Arc::new(mummu::nn::DeviceExpert {
-        native_ok: std::sync::atomic::AtomicBool::new(true),
-        weights,
-        device,
-        tier,
-        bytes,
-    }))
-}
-
 /// Use the cluster-granular tier path for the dense model at `path`? The
 /// library planner's call ([`mummu::nn::placement::cluster_tiers`]): only
 /// when auto has tuned its FFN keep-fraction below 1 on this machine — a
@@ -1447,7 +1306,7 @@ fn pack_trunk_bytes(pack: &mummu::pack::Pack, level: mummu::pack::Precision) -> 
         // The embedding does not ride with the trunk: it is a gather, never
         // quantized, and on the 27B it is 5.09 GB — a quarter of the model —
         // read once per token while a layer's weights are read 65 times.
-        // `build_partitioned_qwen35` pins it to the host, so it must not be
+        // `place_clusters` pins it to the host, so it must not be
         // charged against the device budget here either.
         if matches!(t.role, Role::Embedding) {
             continue;
@@ -1463,9 +1322,9 @@ fn pack_trunk_bytes(pack: &mummu::pack::Pack, level: mummu::pack::Precision) -> 
     bytes * 135 / 100 + (1 << 30)
 }
 
-/// Load a dense qwen35 pack with **whole layers** placed by the joint
-/// solver: which device each layer is on and at what precision each of its
-/// parts is stored, from measured device rates and the card's live capacity
+/// Load a pack with **whole layers** placed by the joint solver: which
+/// device each layer is on and at what precision each of its parts is
+/// stored, from measured device rates and the card's live capacity
 /// (`placement`; the equations are in `mummu::mix::joint` and
 /// `placement`'s module docs). The placement is then kept live — re-planned
 /// before every request and at idle — so what is decided here is only where
@@ -1475,12 +1334,8 @@ fn pack_trunk_bytes(pack: &mummu::pack::Pack, level: mummu::pack::Precision) -> 
 /// every token, so splitting a layer across devices buys nothing and costs a
 /// crossing (measured 24.7 s/tok split, 4.8 whole). Cluster granularity
 /// stays right for a routed `MoE`.
-fn build_layered_qwen35(
-    pack_dir: &Path,
-    main: BackendChoice,
-    _policy: mummu::quant::QuantPolicy,
-) -> Result<qwen35::LoadedQwen35, String> {
-    let live = placement::plan_load(pack_dir, main)?;
+fn place_layers(pack_dir: &Path, main: BackendChoice) -> Result<Stored, String> {
+    let live = placement::plan_load(placement::Weights::pack(pack_dir)?, main)?;
     let device = device_of(main);
     let host = mummu::backend::cpu_device();
     let on_card = live.loader_choice();
@@ -1515,8 +1370,9 @@ fn build_layered_qwen35(
     // this line runs with the model slot lock held, and a wedged card's
     // `nvmlDeviceGetMemoryInfo` parks for seconds — see `status::vram_baseline`.
     let vram_before = crate::status::vram_baseline(RESIDENCY_BASELINE_BUDGET);
-    let model = qwen35::load_from_pack_layered(pack_dir, &dev_for, &embed, &head, &choose)
-        .map_err(|e| e.to_string())?;
+    let layout = disk::Layout { layer: Box::new(dev_for), embed, head, choose: &choose };
+    let mut model = Stored::open_pack(pack_dir, &layout, disk::Remote::None)?;
+    drop(layout);
     let secs = started.elapsed().as_secs_f32();
     eprintln!("[mummu-serve] layered model resident in {secs:.0}s");
     // The load is the first measurement of what re-reading a layer costs,
@@ -1527,7 +1383,7 @@ fn build_layered_qwen35(
     // and it has no count of its own — so the bar goes indeterminate rather
     // than freezing at 851/851 for the tens of seconds this takes.
     mummu::progress::phase(mummu::progress::Phase::Packing);
-    warm_host_twins(&model, 0);
+    warm_host_twins(&mut model);
     drop(choose);
     drop(on_card);
     // The load's staging pages and the rate probes' buffers go back to the
@@ -1547,62 +1403,9 @@ fn build_layered_qwen35(
 /// `try_q4s_gemv`, whose flex path builds and registers the twin as a side
 /// effect; float-precision host layers and the accelerator's tensors
 /// decline and cost nothing.
-fn warm_host_twins(model: &qwen35::LoadedQwen35, from_layer: usize) {
-    use burn::tensor::Tensor;
-    if !mummu::flex::registry::enabled()
-        || from_layer >= model.model.layers.len()
-    {
-        return;
-    }
+fn warm_host_twins(model: &mut Stored) {
     let started = Instant::now();
-    let mut built = 0usize;
-    let mut warm = |l: &burn::nn::Linear| {
-        let w = l.weight.val();
-        if !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
-            return;
-        }
-        let k = w.dims()[0];
-        if !k.is_multiple_of(32) {
-            return;
-        }
-        let x = Tensor::<2>::zeros([1, k], &w.device());
-        if mummu::nn::try_q4s_gemv(&x, &w).is_some() {
-            built += 1;
-        }
-    };
-    for layer in model.model.layers.iter().skip(from_layer) {
-        if let Some(a) = &layer.self_attn {
-            warm(&a.q_proj);
-            warm(&a.k_proj);
-            warm(&a.v_proj);
-            warm(&a.o_proj);
-        }
-        if let Some(d) = &layer.linear_attn {
-            warm(&d.qkv_proj);
-            warm(&d.z_proj);
-            warm(&d.beta_proj);
-            warm(&d.alpha_proj);
-            warm(&d.out_proj);
-        }
-        warm(&layer.mlp.gate_proj);
-        warm(&layer.mlp.up_proj);
-        warm(&layer.mlp.down_proj);
-    }
-    // The lm_head was the one host projection the old warm skipped — its
-    // ~700 MiB twin then packed lazily ON THE FIRST TOKEN (with a second
-    // 4-bit rounding logged) and stalled it by seconds. Warm it like the
-    // rest; the extra zero-GEMV also builds the bounded head's row-norm
-    // metadata while the load bar is already up.
-    if let Some(head) = &model.model.lm_head {
-        warm(head);
-        if mummu::flex::head::enabled() {
-            let w = head.weight.val();
-            if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
-                let x = Tensor::<2>::zeros([1, w.dims()[0]], &w.device());
-                let _ = mummu::nn::try_q4s_head(&x, &w);
-            }
-        }
-    }
+    let built = model.warm_host();
     if built > 0 {
         eprintln!(
             "[mummu-serve] vnni twins: {built} host projections packed in {:.1}s",
@@ -1611,19 +1414,18 @@ fn warm_host_twins(model: &qwen35::LoadedQwen35, from_layer: usize) {
     }
 }
 
-/// Plan and load a partitioned qwen35 pack: trunk + local FFN clusters on
+/// Plan and load a partitioned pack: trunk + local FFN clusters on
 /// this backend at `policy`'s level, the remaining clusters tiered across
 /// the other devices (CPU int8/int4, GPU f32/int8). Exact unless a skip
-/// tau is configured. Records the runtime for re-tiering (remote clusters
-/// only — the local slab is pinned).
-fn build_partitioned_qwen35(
+/// tau is configured.
+fn place_clusters(
     pack_dir: &Path,
+    pack: &mummu::pack::Pack,
     device: &Device,
     main: BackendChoice,
     policy: mummu::quant::QuantPolicy,
-) -> Result<qwen35::LoadedQwen35, String> {
-    use mummu::pack::Pack;
-    let pack = Pack::open(pack_dir)?;
+    touched: &Touched,
+) -> Result<Stored, String> {
     let part = pack
         .manifest
         .ffn_partition
@@ -1637,9 +1439,9 @@ fn build_partitioned_qwen35(
     let level = precision_for(policy);
     let mut costs = Vec::with_capacity(layers * epl);
     for l in 0..layers {
-        costs.extend(mummu::partition::cluster_costs(&pack, l)?);
+        costs.extend(mummu::partition::cluster_costs(pack, l)?);
     }
-    let trunk = pack_trunk_bytes(&pack, level);
+    let trunk = pack_trunk_bytes(pack, level);
     // Host room for the worst case on the CPU (every cluster at int8).
     let cpu_worst: u64 = costs
         .iter()
@@ -1654,8 +1456,8 @@ fn build_partitioned_qwen35(
         cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30),
         main,
     );
-    let mut devices = tier_devices(main, trunk, &pack);
-    cap_ladders_at_source(&mut devices, &pack);
+    let mut devices = tier_devices(main, trunk, pack);
+    cap_ladders_at_source(&mut devices, pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let main_idx = devices
         .iter()
@@ -1673,12 +1475,12 @@ fn build_partitioned_qwen35(
             .iter()
             .try_fold(0u64, |a, c| Some(a.saturating_add(2 * *c.bytes.get(&mummu::pack::Precision::F16)?)))
             .unwrap_or(u64::MAX);
-        host_slab_level(&pack, pack_dir, device, f16_resident, devices[main_idx].1.budget_bytes)
+        host_slab_level(pack, pack_dir, device, f16_resident, devices[main_idx].1.budget_bytes)
     } else {
         level
     };
     devices[main_idx].1.ladder = vec![slab_level];
-    let plan = plan_partitioned_tiers(&devices, &costs, &part, pack_dir, main_idx, slab_level)?;
+    let plan = plan_partitioned_tiers(&devices, &costs, &part, main_idx, slab_level)?;
     let local: Vec<Vec<usize>> = (0..layers)
         .map(|l| {
             (0..epl)
@@ -1690,42 +1492,31 @@ fn build_partitioned_qwen35(
     // Trunk on the planned device, embedding on the host (see
     // `pack_trunk_bytes` — it is a gather, and 5 GB of VRAM spent on it is
     // 5 GB not spent on weights that run 65 times a token).
-    let host = mummu::backend::cpu_device();
-    let model = qwen35::load_from_pack_partitioned_split(
-        pack_dir,
-        device,
-        &host,
-        &|e| {
-            // FFN-partition tensors follow the slab rung; the trunk keeps
-            // the fit level (its quality budget is not the slab's).
-            if e.name.contains(".ffn_") {
-                slab_level
-            } else {
-                level
-            }
-        },
-        &|l| local[l].clone(),
-    )
-    .map_err(|e| e.to_string())?;
-    // The trunk and the local clusters are down; the remote clusters are a
-    // second pass over the pack, layer by layer. Counted in LAYERS, because
-    // that is the loop's own unit — a cluster count would be a number that
-    // moves in jumps of 30 whenever one group covers a whole layer. The unit
-    // is passed rather than assumed: the trunk pass above counted tensors,
-    // and a bar that restarts at 0/64 under the word "tensors" is not a
-    // rounding error, it is a different quantity (`progress::Unit`).
+    let choose = |e: &mummu::pack::TensorEntry| {
+        // FFN-partition tensors follow the slab rung; the trunk keeps the
+        // fit level (its quality budget is not the slab's).
+        if e.name.contains(".ffn_") { slab_level } else { level }
+    };
+    // The remote clusters first, layer by layer, then the trunk and the
+    // local ones: each pass counts its own unit (`progress::Unit`).
     mummu::progress::begin(
         mummu::progress::Phase::Loading,
         layers as u64,
         mummu::progress::Unit::Layers,
     );
-    let rows = load_remote_ffn_rows(&pack, &plan, &costs, &devices, main_idx, layers, epl)?;
-    let pool = std::sync::Arc::new(mummu::nn::ExpertPool::new(rows));
+    let far = load_remote_ffn_rows(pack, &plan, &costs, &devices, main_idx, layers, epl, touched)?;
+    let layout = disk::Layout { embed: mummu::backend::cpu_device(), ..disk::Layout::on(device, &choose) };
+    let model = Stored::open_pack(pack_dir, &layout, disk::Remote::Clusters { local: &|l| local[l].clone(), far })?;
     // The cubecl device-server threads exist now (the load used every
     // device); lift them above the gemm pools or every remote drain waits
     // out scheduler quanta instead of GPU time.
     mummu::backend::boost_device_server_threads();
-    let used = pool.used_bytes(devices.len());
+    let mut used = vec![0u64; devices.len()];
+    for pool in model.pools() {
+        for (u, more) in used.iter_mut().zip(pool.used_bytes(devices.len())) {
+            *u += more;
+        }
+    }
     eprintln!(
         "[mummu-serve] partitioned FFN resident in {:.0}s — remote {}",
         started.elapsed().as_secs_f32(),
@@ -1739,23 +1530,19 @@ fn build_partitioned_qwen35(
     );
     // The keep-fraction is auto's (`auto::tune_graph`, judged like every
     // lossy knob); nothing here sets it.
-    // A dense model's placement is static — every cluster runs each token in
-    // exact mode, so there is nothing to re-tier at runtime (the calibrated
-    // hotness already steered the plan). Leave no TierRuntime; the pool is
-    // owned by the model.
-    clear_tiers();
-    Ok(model.with_ffn_pool(pool))
+    // The placement is static: every cluster runs each token in exact mode,
+    // and the calibrated hotness already steered the plan.
+    Ok(model)
 }
 
 /// The FFN-cluster plan for a partitioned pack: `plan_tiers` over the
-/// calibrated hotness (or the last runtime's, when the shapes match), with
+/// calibrated hotness, with
 /// every layer forced to keep at least one local cluster — its mlp must
 /// exist — and the histogram logged.
 fn plan_partitioned_tiers(
     devices: &[(BackendChoice, mummu::tier::TierDevice)],
     costs: &[mummu::tier::ExpertCost],
     part: &mummu::pack::FfnPartition,
-    pack_dir: &Path,
     main_idx: usize,
     slab_level: mummu::pack::Precision,
 ) -> Result<mummu::tier::TierPlan, String> {
@@ -1771,12 +1558,7 @@ fn plan_partitioned_tiers(
                 .map(|&h| f64::from(h))
                 .collect()
         } else {
-            TIERS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-                .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
-                .map_or_else(Vec::new, |r| r.hotness.clone())
+            Vec::new()
         };
     let mut plan = mummu::tier::plan_tiers(&planner_devices, costs, &hotness)?;
     // Every layer keeps at least one local cluster (its mlp must exist).
@@ -1816,6 +1598,7 @@ fn plan_partitioned_tiers(
 /// The remote FFN clusters, layer by layer: every cluster the plan put on a
 /// device other than `main_idx`, grouped by (device, PRECISION) into one
 /// executor per group — bounded on accelerators, see the loop.
+#[allow(clippy::too_many_arguments)]
 fn load_remote_ffn_rows(
     pack: &mummu::pack::Pack,
     plan: &mummu::tier::TierPlan,
@@ -1824,6 +1607,7 @@ fn load_remote_ffn_rows(
     main_idx: usize,
     layers: usize,
     epl: usize,
+    touched: &Touched,
 ) -> Result<Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>>, String> {
     // Remote clusters grouped by (device, PRECISION): one executor per group,
     // covering every cluster the plan put there at that rung.
@@ -1861,7 +1645,7 @@ fn load_remote_ffn_rows(
             g.1.push(c);
             g.2 += bytes;
         }
-        let mut row = Vec::new();
+        let mut row: Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>> = Vec::new();
         for ((dev, _), (tier, clusters, bytes)) in by_slot {
             // Bounded executor groups on accelerators. One executor per
             // (layer, device, precision) was optimal for dispatch count, but
@@ -1895,14 +1679,12 @@ fn load_remote_ffn_rows(
             let per_cluster = bytes / clusters.len().max(1) as u64;
             for chunk in clusters.chunks(cap) {
                 let chunk_bytes = per_cluster * chunk.len() as u64;
-                row.push(load_ffn_group_on(
-                    devices[dev].0,
-                    pack,
-                    l,
-                    chunk,
-                    tier,
-                    chunk_bytes,
-                )?);
+                // One executor for the whole group (its ranges joined), so
+                // the exact dense path runs one matmul per group.
+                touched.note(devices[dev].0);
+                let device = device_of(devices[dev].0);
+                let weights = disk::clusters(pack, l, chunk, tier.precision, &device)?;
+                row.push(std::sync::Arc::new(mummu::nn::DeviceExpert::new(weights, device, tier, chunk_bytes)));
             }
         }
         rows.push(row);
@@ -1911,27 +1693,19 @@ fn load_remote_ffn_rows(
     Ok(rows)
 }
 
-/// Plan and load every expert of the `OLMoE` pack at `pack_dir` across the
-/// tier devices; records the runtime for re-tiering. The trunk is the
-/// caller's (it goes on `main`).
-fn build_tiered_experts(
+/// Load a pack that stores experts: each one on the device and at the level
+/// the tier planner gives it, the trunk on `main`. The pool's placement
+/// controller re-tiers them after each request.
+fn place_experts(
     pack_dir: &Path,
+    pack: mummu::pack::Pack,
+    device: &Device,
     main: BackendChoice,
-) -> Result<std::sync::Arc<mummu::nn::ExpertPool>, String> {
-    use mummu::pack::{Pack, Role};
-    let pack = Pack::open(pack_dir)?;
-    let costs = olmoe::pack_expert_costs(&pack)?;
-    let header = pack.header()?;
-    let cfg = olmoe::OlmoeConfig::from_gguf(&header)?;
-    drop(header);
-    let (layers, epl) = (cfg.num_hidden_layers, cfg.num_experts);
-    if costs.len() != layers * epl {
-        return Err(format!(
-            "pack has {} experts, config says {}×{epl}",
-            costs.len(),
-            layers
-        ));
-    }
+    touched: &Touched,
+) -> Result<Stored, String> {
+    use mummu::pack::{Precision, Role};
+    let costs = disk::expert_costs(&pack);
+    let (layers, epl) = disk::expert_shape(&pack).ok_or("the pack stores no experts")?;
     // Trunk estimate on the main backend: every non-expert tensor at f32,
     // the fit planner's 1.35 slack, plus 1 GiB of workspace.
     let trunk: u64 = pack
@@ -1962,15 +1736,8 @@ fn build_tiered_experts(
     cap_ladders_at_source(&mut devices, &pack);
     charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
     let devices = devices;
-    let hotness: Vec<f64> = TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .filter(|r| r.pack_dir == pack_dir && r.hotness.len() == costs.len())
-        .map(|r| r.hotness.clone())
-        // A fresh process: start from the hotness persisted for this pack.
-        .or_else(|| mummu::nn::placement::saved_hotness(&hotness_id(pack_dir), costs.len()))
-        .unwrap_or_default();
+    // From the hotness earlier processes persisted for this pack.
+    let hotness = mummu::nn::placement::saved_hotness(&hotness_id(pack_dir), costs.len()).unwrap_or_default();
     let planner_devices: Vec<mummu::tier::TierDevice> =
         devices.iter().map(|(_, d)| d.clone()).collect();
     let plan = mummu::tier::plan_tiers(&planner_devices, &costs, &hotness)?;
@@ -1982,23 +1749,43 @@ fn build_tiered_experts(
         );
     }
     let started = Instant::now();
-    let slots = load_expert_rows(&pack, &plan, &devices, layers, epl)?;
-    let pool = std::sync::Arc::new(mummu::nn::ExpertPool::new(slots));
-    // The pool's placement controller re-tiers it after each request,
-    // reloading moved experts from the pack at their new tier.
+    let experts = std::sync::Arc::new(disk::Experts::new(pack)?);
+    // Counting the experts is the only thing that makes this phase
+    // determinate; the trunk after it counts its tensors.
+    mummu::progress::begin(
+        mummu::progress::Phase::Loading,
+        costs.len() as u64,
+        mummu::progress::Unit::Experts,
+    );
+    let mut rows: Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>> = Vec::with_capacity(layers);
+    for layer in 0..layers {
+        let mut row: Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>> = Vec::with_capacity(epl);
+        for index in 0..epl {
+            let tier = plan.tiers[layer * epl + index];
+            let backend = devices[tier.device].0;
+            touched.note(backend);
+            row.push(std::sync::Arc::new(experts.load(layer, index, tier, &device_of(backend))?));
+            mummu::progress::advance((layer * epl + index + 1) as u64, experts.pack().bytes_read());
+        }
+        rows.push(row);
+    }
+    let pool = std::sync::Arc::new(mummu::nn::ExpertPool::new(rows));
+    // The controller reloads a moved expert from the pack at its new tier.
     {
-        let pack = std::sync::Arc::new(Pack::open(pack_dir)?);
         let backends: Vec<BackendChoice> = devices.iter().map(|(b, _)| *b).collect();
         let retier = mummu::nn::placement::Retier {
-            devices: devices.iter().map(|(_, d)| d.clone()).collect(),
-            costs: costs.clone(),
-            hotness: hotness.clone(),
-            plan: plan.clone(),
+            devices: planner_devices,
+            costs,
+            hotness,
+            plan,
             id: Some(hotness_id(pack_dir)),
         };
         pool.attach_placement(mummu::nn::placement::Placement::reloading(
             retier,
-            Box::new(move |layer, index, tier| load_expert_on(backends[tier.device], &pack, layer, index, tier)),
+            Box::new(move |layer, index, tier| {
+                let x = experts.load(layer, index, tier, &device_of(backends[tier.device]))?;
+                Ok(std::sync::Arc::new(x) as std::sync::Arc<dyn mummu::nn::ExpertExec>)
+            }),
         ));
     }
     let used = pool.used_bytes(devices.len());
@@ -2013,56 +1800,12 @@ fn build_tiered_experts(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    *TIERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TierRuntime {
-        pack_dir: pack_dir.to_path_buf(),
-        main,
-        pool: pool.clone(),
-        devices,
-        hotness,
-    });
-    Ok(pool)
-}
-
-/// Every expert of the pack, layer by layer, onto the device and at the
-/// tier the plan gave it.
-fn load_expert_rows(
-    pack: &mummu::pack::Pack,
-    plan: &mummu::tier::TierPlan,
-    devices: &[(BackendChoice, mummu::tier::TierDevice)],
-    layers: usize,
-    epl: usize,
-) -> Result<Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>>, String> {
-    // 64 experts x 16 layers is over a thousand separate reads off the pack;
-    // counting them is the only thing that makes this phase determinate.
-    // Bytes come from the pack's own read counter, same as the trunk loader's.
-    // EXPERTS, said so: this is the second counted pass of the load and the
-    // first one counted tensors (`progress::Unit`).
-    mummu::progress::begin(
-        mummu::progress::Phase::Loading,
-        (layers * epl) as u64,
-        mummu::progress::Unit::Experts,
-    );
-    let mut loaded = 0u64;
-    let mut slots = Vec::with_capacity(layers);
-    for layer in 0..layers {
-        let mut row = Vec::with_capacity(epl);
-        for index in 0..epl {
-            let tier = plan.tiers[layer * epl + index];
-            row.push(load_expert_on(
-                devices[tier.device].0,
-                pack,
-                layer,
-                index,
-                tier,
-            )?);
-            loaded += 1;
-            mummu::progress::advance(loaded, pack.bytes_read());
-        }
-        slots.push(row);
-    }
-    Ok(slots)
+    // Attention and head at Q8 where the pack stores it (a quantized
+    // source's); the router and the float roles stay f32.
+    let choose = |e: &mummu::pack::TensorEntry| {
+        if e.role == Role::Linear { Precision::Q8 } else { Precision::F32 }
+    };
+    Stored::open_pack(pack_dir, &disk::Layout::on(device, &choose), disk::Remote::Experts(pool))
 }
 
 /// The persistence id of a pack's routing hotness.
@@ -2188,11 +1931,6 @@ fn cap_ladders_at_source(
     }
 }
 
-/// The layer a GGUF tensor name belongs to (`blk.7.ffn_up.weight` -> 7).
-fn layer_index(name: &str) -> Option<usize> {
-    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
-}
-
 /// The host slab's level, auto's pick: Q4 is 1.125 B/elem resident on flex
 /// against the widened F16 slab's 4, and the packed GEMV reads it without a
 /// dequant. Q4 is the shipped slab (accepted by the tier plan), so F16 is
@@ -2293,7 +2031,25 @@ fn probe_projection_ms(
     let w = pack.tensor::<2>(entry, precision, device).ok()?;
     let k = w.dims()[0];
     let x = Tensor::<2>::zeros([1, k], device);
-    let gemv = || mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone()));
+    time_product(device, &|| mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone())))
+}
+
+/// [`probe_projection_ms`] for a GGUF whose blocks run as stored: `entry`'s
+/// own, through the kernels its decode uses.
+fn probe_blocks_ms(f: &GgufFile, entry: &mummu::pack::TensorEntry, device: &Device) -> Option<f64> {
+    use mummu::nn::kquant;
+    let info = f.tensor(&entry.name)?;
+    let &[inp, out] = entry.shape.as_slice() else { return None };
+    let w = kquant::KQuantWeight::new(kquant::Kind::of(info.dtype)?, out, inp, f.tensor_mapped(&entry.name).ok()?)?;
+    let p = kquant::param(w, device, "speed-probe");
+    let x = burn::tensor::Tensor::<2>::zeros([1, inp], device);
+    let ms = time_product(device, &|| mummu::nn::project_param(x.clone(), &p));
+    kquant::unregister([p.id]);
+    ms
+}
+
+/// Milliseconds one call of `gemv` takes on `device`, amortized over a batch.
+fn time_product(device: &Device, gemv: &dyn Fn() -> burn::tensor::Tensor<2>) -> Option<f64> {
     let touch = |y: burn::tensor::Tensor<2>| {
         // Force the device to finish; wgpu readbacks are deferred-mapped, so
         // the fence surfaces at the first touch of the bytes, not here.
@@ -2641,14 +2397,13 @@ const fn precision_for(policy: mummu::quant::QuantPolicy) -> mummu::pack::Precis
 /// managed models dir), importing it on first use. Mummu manages it: every
 /// level is stored (q2 only for a ternary source) so the placement planner
 /// can pick any rung, and the pack is the only expert-tiering source.
-/// Errors if the import fails or the family has no pack form.
+/// Errors if the import fails.
 fn ensure_pack(
     model_dir: &Path,
     gguf_path: &Path,
     spec: &ModelSpec,
 ) -> Result<std::path::PathBuf, String> {
     use mummu::pack::{Pack, Precision};
-    type ActionMap = Box<dyn Fn(&mummu::gguf::GgufTensorInfo) -> Option<mummu::pack::ImportAction>>;
     let pack_dir = model_dir.join("pack");
     let precisions = Precision::ALL.to_vec();
     if Pack::is_pack(&pack_dir) {
@@ -2682,15 +2437,7 @@ fn ensure_pack(
     );
     let started = Instant::now();
     let header = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
-    let map: ActionMap = match spec.architecture {
-        Architecture::Qwen35 => {
-            let cfg = qwen35::Qwen35Config::from_gguf(&header)?;
-            let trunk = cfg.num_layers;
-            Box::new(move |info| qwen35::pack_actions(info, trunk))
-        }
-        Architecture::Olmoe => Box::new(olmoe::pack_actions),
-        _ => return Err(format!("{} has no pack form", spec.name)),
-    };
+    let trunk = disk::trunk_layers(&header)?;
     // Bytes per tensor index, as a prefix sum, while the header is still
     // open. `import_gguf` reports (index, total, name) and the numbers it
     // reports were already going to the log as percentages — this is what
@@ -2727,7 +2474,7 @@ fn ensure_pack(
         import_bytes.len() as u64,
         mummu::progress::Unit::Tensors,
     );
-    mummu::pack::import_gguf(gguf_path, &tmp, &precisions, &*map, |i, n, name| {
+    mummu::pack::import_gguf(gguf_path, &tmp, &precisions, &|t| disk::import_action(t, trunk), |i, n, name| {
         // `i` is the tensor about to be read, so `i` are done and the prefix
         // sum at `i` is what has come off the disk.
         mummu::progress::advance(i as u64, import_bytes.get(i).copied().unwrap_or(0));
@@ -2755,12 +2502,12 @@ fn ensure_pack(
     Ok(pack_dir)
 }
 
-/// P9 stage 3(c): a dense qwen35 pack gets its FFNs partitioned into neuron
+/// P9 stage 3(c): a dense pack gets its FFNs partitioned into neuron
 /// clusters **in place**, once (exact — the neurons are only reordered), so
 /// the tier runtime can spread them across devices. Crash-safe per layer
 /// (journal); a pack partitioned before is left alone.
 fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
-    // Every dense decoder, not just qwen35. Partitioning is EXACT — the
+    // Partitioning is EXACT — the
     // neurons of a layer's FFN are only reordered, consistently across
     // gate/up columns and down rows — so a pack is safe to partition even
     // for a loader that ignores the partition entirely. That is what makes
@@ -2768,16 +2515,11 @@ fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
     // whether a given model's loader spreads them across devices is then its
     // own business rather than a fork in the format.
     //
-    // OLMoE is excluded because its FFN is already a bank of experts with its
-    // own tiering; MiniLm is an embedder with nothing worth spreading.
-    let dense = matches!(
-        spec.architecture,
-        Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Lfm2 | Architecture::Qwen35
-    );
-    if !dense {
+    // A pack that stores experts has nothing dense to cluster.
+    let mut pack = mummu::pack::Pack::open(pack_dir)?;
+    if disk::expert_shape(&pack).is_some() {
         return Ok(());
     }
-    let mut pack = mummu::pack::Pack::open(pack_dir)?;
     if pack.manifest.ffn_partition.is_some() {
         return Ok(());
     }
@@ -2790,13 +2532,7 @@ fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
     // Trunk depth from the GGUF header, which every architecture records the
     // same way; the FFN names are the standard triple for all of them.
     let header = pack.header()?;
-    let trunk = header
-        .metadata
-        .iter()
-        .find(|(k, _)| k.ends_with(".block_count"))
-        .and_then(|(_, v)| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or("pack header has no <arch>.block_count")?;
+    let trunk = disk::trunk_layers(&header)?;
     drop(header);
     eprintln!(
         "[mummu-serve] partitioning {}'s FFNs into {} clusters per layer (one-time, in place)",
@@ -3217,10 +2953,9 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
         from_resident: false,
     };
 
-    // Only the qwen35 loader consumes a policy today; everything else keeps
-    // its classic path on the preferred backend — unless another process is
-    // using the card's compute (see `sysmon`): a model whose loader cannot
-    // spread over the card and the host then loads on the host, where it
+    // A model that is not placed part by part runs whole on the preferred
+    // backend — unless another process is using the card's compute (see
+    // `sysmon`): it then loads on the host, where it
     // only ever gets idle cycles. The placement watch moves it back when
     // the card is free again.
     let whole = if placement::gpu_yielded() {
@@ -3231,13 +2966,6 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     let WeightFormat::Gguf { file } = &spec.format else {
         return Ok(plan(whole, QuantPolicy::Off));
     };
-    if !matches!(
-        spec.architecture,
-        Architecture::Qwen35 | Architecture::Olmoe
-    ) {
-        return Ok(plan(whole, QuantPolicy::Off));
-    }
-
     // A load for this same checkpoint is already in flight: its plan is the
     // answer, and the request will queue on the slot mutex either way.
     // Answering from the flag instead of the disk matters — the loader is
@@ -3258,14 +2986,29 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     }
 
     let path = dir.join(file);
-    // The GGUF header is opened only where it is consumed (the non-pack
-    // size estimate below): it is 11 MB of metadata on the 27B, and the
-    // layered/tiered path never reads it — a per-request read of it during
-    // a load's disk storm is minutes of dead time for nothing.
-    let mut gguf: Option<GgufFile> = None;
     // Units that tier out across devices (MoE experts, partitioned FFN
     // clusters) leave only the trunk to fit the preferred backend.
     let tiered_pack = tiered_pack_at(&dir);
+    // The GGUF header is opened only where it is consumed: it is 11 MB of
+    // metadata on the 27B, and a load from a pack never reads it — a
+    // per-request read of it during a load's disk storm is minutes of dead
+    // time for nothing.
+    let mut gguf: Option<GgufFile> = None;
+    if tiered_pack.is_none() {
+        let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
+        // Blocks that run as stored: the load itself fits them, splitting
+        // the layers when the card is short ([`load_blocks`]).
+        if !disk::wants_pack(&f) {
+            return Ok(plan(whole, QuantPolicy::Off));
+        }
+        gguf = Some(f);
+    }
+
+    // Experts spread by the tier planner leave a card another process is
+    // computing on, with their trunk ([`tier_devices`] then plans the host).
+    if whole != preferred && tiered_pack.as_ref().is_some_and(|p| disk::expert_shape(p).is_some()) {
+        return Ok(plan(whole, base_policy));
+    }
 
     let ladder = |from: QuantPolicy| -> Vec<QuantPolicy> {
         match from {
@@ -3297,7 +3040,7 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     // rest, so "does the whole trunk fit?" is the wrong question to gate it
     // on — asking it sends the model to the host entire. Hand that path the
     // fastest device and let it place. (No `note_resident` here: the placed
-    // byte count is not known until `build_layered_qwen35` has fitted the
+    // byte count is not known until `place_layers` has fitted the
     // layers, same as the already-resident early return in `plan_fit`.)
     let clustered = cluster_granular(&path);
     if tiering && !clustered && preferred != BackendChoice::Cpu {
@@ -3334,7 +3077,7 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
         // Loading evicts the slot's current occupant first — its bytes come
         // back to the budget.
         let evictable = resident_in(backend).map_or(0, |(_, n)| n);
-        let budget = (backend_budget(backend) + evictable).saturating_sub(tier_used_bytes(backend));
+        let budget = backend_budget(backend) + evictable;
         eprintln!(
             "[mummu-serve] fit check {}: {backend:?} @ {policy:?} needs ~{} GiB, budget {} GiB (incl. {} GiB evictable)",
             spec.name,
@@ -3371,10 +3114,8 @@ async fn drive(
     let (spec, models_root) = (req.spec, req.models_root);
     let key = spec.dir(models_root);
     // The queue clock. Everything from here until this request holds the
-    // slot or joins a batch is waiting, less only the load it may run: the
-    // warm/cold look below takes the slot's lock and so waits out whoever
-    // holds it, which is most of a queued request's wait — a clock started
-    // at the acquire found the slot already free and read ~0. A client that
+    // slot or joins a batch is waiting, less only the load it may run: most
+    // of a queued request's wait is for whoever holds the slot. A client that
     // hangs up meanwhile ends the wait (see `left_the_queue`).
     let waiting = Instant::now();
     // A batch already decoding this model takes the request between steps;
@@ -3384,42 +3125,6 @@ async fn drive(
     if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
         return r;
     }
-    // Is this request likely to pay for a load? `loaded_key_async` waits for
-    // the slot rather than reporting busy, so the answer is the truth and not
-    // "busy, can't tell".
-    //
-    // It is not, however, a DECISION — it cannot be. The lock it takes to look
-    // is released the moment it returns, and `acquire` below takes that lock
-    // again; anything that evicts in between (`POST /api/unload`, the 5 s
-    // host-pressure watcher) turns a warm answer into a real load. This is
-    // only used for the tier bookkeeping, which is idempotent either way.
-    // It waits for the slot, so a session that starts meanwhile is joined
-    // from here too (the wait has no side effect to abandon).
-    let loaded = {
-        let look = slot.loaded_key_async();
-        tokio::pin!(look);
-        loop {
-            tokio::select! {
-                biased;
-                () = req.cancel.cancelled() => return Ok(left_the_queue(waiting)),
-                k = &mut look => break k,
-                changed = sessions.changed() => {
-                    if changed.is_err() {
-                        break (&mut look).await;
-                    }
-                    if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
-                        return r;
-                    }
-                }
-            }
-        }
-    };
-    let likely_cold = loaded.as_deref() != Some(key.as_path());
-    if likely_cold && tiers_pack_in(&key).is_none() {
-        // This slot is about to evict its occupant; if that was the tiered
-        // model, its experts on the *other* devices go with it.
-        clear_tiers_if_slot(plan.backend);
-    }
     // The progress guard covers the load AND the first forward, because to the
     // person watching an empty bubble those are one wait.
     //
@@ -3427,8 +3132,8 @@ async fn drive(
     // that knows a load is happening rather than guessing: `acquire` runs that
     // closure under the slot lock and only on a miss, so "a load ran" and "the
     // guard exists" are the same event and cannot come apart. Deciding out
-    // here from `likely_cold` let them: an eviction in the window above made a
-    // load run with no guard at all, the loaders wrote their phase and counts
+    // here from a look at the slot let them: an eviction right after it made
+    // a load run with no guard at all, the loaders wrote their phase and counts
     // through the free functions anyway, and the bar sat at N/N `loading`
     // forever because nothing owned it to call `finish()`. That is exactly the
     // state `Load`'s doc comment promises `Drop` covers.
@@ -4197,24 +3902,10 @@ async fn generate_on(
         on_token: &mut on_token,
         cancel: req.cancel,
     };
-    let out = if let (AnyLm::Qwen35(vlm), false) = (&m.lm, placed.is_empty()) {
-        mummu::models::generate_multimodal(
-            vlm,
-            &mummu::models::MultimodalPrompt {
-                ids: &prompt_ids,
-                placed: &placed,
-                max_tokens,
-                opts,
-                device,
-            },
-            on_token,
-            constraint,
-        )
-        .await?
-    } else {
-        m.lm.generate(&prompt_ids, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
-            .await?
-    };
+    let out = m
+        .lm
+        .generate(&prompt_ids, &placed, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
+        .await?;
 
     let Generated { ids: out, finish } = out;
     let text = decode_answer(&m.tokenizer, &out, &keep).map_err(|e| format!("decode: {e}"))?;
@@ -4288,13 +3979,15 @@ fn encode_images(
     if req.images.is_empty() {
         return Ok(Vec::new());
     }
-    let AnyLm::Qwen35(_) = &m.lm else {
+    if !takes_images(req.spec, req.models_root, m.lm.graph.hidden) {
         return Err(format!(
-            "{} is loaded as a text-only architecture and cannot take images",
+            "{} has no vision tower for its width beside its weights and cannot take images",
             req.spec.name
         )
         .into());
-    };
+    }
+    // On the model's own stream: the rows are spliced into its prompt.
+    mummu::home::HOME.run(|| {
     let tower = tower_for(req.spec, req.models_root, device)?;
     let tokens = mummu::vision::VisionTokens::resolve(&m.tokenizer)?;
     let started = Instant::now();
@@ -4309,6 +4002,7 @@ fn encode_images(
         started.elapsed()
     );
     Ok(mummu::vision::place(prompt_ids, tokens.pad, rows)?)
+    })
 }
 
 /// What every completed generation owes: the in-situ bandwidth ledger, and
@@ -4325,24 +4019,11 @@ fn after_generation(m: &Loaded) {
     }
     // Every pool the model runs on gets its controller pass (a no-op for a
     // pool auto left without a placement).
-    for pool in pools_of(&m.lm) {
-        if let Err(e) = pool.placement_step() {
+    for pool in m.lm.pools() {
+        if let Err(e) = mummu::home::HOME.run(|| pool.placement_step()) {
             eprintln!("[mummu-serve] placement step skipped: {e}");
         }
     }
-}
-
-/// The expert pools `lm` runs on: its routed pool and the graph's FFN
-/// pool (a qwen35 pack's remote clusters are that pool's far tier).
-fn pools_of(lm: &AnyLm) -> Vec<std::sync::Arc<mummu::nn::ExpertPool>> {
-    let graph = lm.graph();
-    let own = match lm {
-        AnyLm::Olmoe(m) => m.pool.clone(),
-        _ => None,
-    };
-    let mut out: Vec<_> = own.into_iter().chain(mummu::onboard::moe::pool(graph)).collect();
-    out.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
-    out
 }
 
 /// The answer, once the model has stopped: the stream is sent what its
@@ -4419,7 +4100,7 @@ fn load_for_slot(
         return Err(ChatError::restarting());
     }
     // Whatever placement was live described the model this load replaces.
-    placement::forget(None);
+    placement::forget();
     // So did whatever the decode thread kept on the card for it.
     decoder::release_wait(RELEASE_BUDGET);
     // A plan from `plan_fit`'s "already resident" shortcut assumed a hit: no
@@ -4456,8 +4137,9 @@ fn load_for_slot(
     let _loading = LoadInFlight::set(flag_key, plan.backend, plan.policy);
     let device = device_of(plan.backend);
     let mark = recovery::mark();
+    let touched = Touched::new(plan.backend);
     let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        mummu::home::HOME.run(|| load_any(spec, models_root, &device, plan.policy, plan.backend))
+        mummu::home::HOME.run(|| load_any(spec, models_root, &device, plan.policy, plan.backend, &touched))
     }));
     #[cfg(feature = "fault-injection")]
     crate::fault::during_load();
@@ -4466,10 +4148,9 @@ fn load_for_slot(
     // Ok with weights pointing at memory that was never initialized (see
     // `recovery`'s header). So every device the load touched is synced, and
     // the epoch compared, before the result counts.
-    let touched = devices_of(plan.backend);
+    let touched = touched.list();
     let keys: Vec<DeviceKey> = touched.iter().map(|&b| device_key(b)).collect();
     let failed_load = |devices: &[DeviceKey], cause: &str| {
-        clear_tiers_if_slot(plan.backend);
         eprintln!(
             "[mummu-serve] recovery: the load of {} did not complete — what it had placed was \
              dropped, and nothing is resident",
@@ -4520,6 +4201,7 @@ fn load_for_slot(
         fault_epoch: mark.global(),
         backend: plan.backend,
         devices: keys,
+        exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
         reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }
@@ -4534,7 +4216,7 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// Drop the model `m` holds because a device failed under it — through the
 /// guard, so no request queued on the slot is ever handed it (see
 /// `mummu::cache::SlotGuard::evict`) — with everything that belongs to it:
-/// its tier runtime and its residency note.
+/// its placement and its residency note.
 ///
 /// A conscious trade-off, stated where it is made: ANY device failure evicts,
 /// even one that left the weights intact — a transient activation OOM after a
@@ -4548,8 +4230,7 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// between is exactly what escalates to the self-restart, whose clean
 /// process starts with every pool empty. See `recovery`'s "Trade-offs".
 fn evict_held(m: mummu::cache::SlotGuard<'_, Loaded>, dir: &Path, model: &str) {
-    clear_tiers_if_slot(m.backend);
-    placement::forget(None);
+    placement::forget();
     forget_resident(dir);
     // The evicted key is `dir`, which the line below already names.
     let _evicted = m.evict();
@@ -4657,31 +4338,19 @@ mod plan_fit_tests {
     }
 }
 
-/// The 27B this project actually serves, for tests of its placement terms.
+/// The 27B this project actually serves, for tests of its placement terms:
+/// 64 layers, every fourth full attention.
 #[cfg(test)]
-const fn cfg_27b_for_tests() -> qwen35::Qwen35Config {
-    qwen35::Qwen35Config {
-        vocab_size: 248_320,
-        hidden_size: 5120,
-        num_layers: 64,
-        num_attention_heads: 24,
-        num_key_value_heads: 4,
-        head_dim: 256,
-        intermediate_size: 17408,
-        rms_norm_eps: 1e-6,
-        rope_theta: 10_000.0,
-        rope_dim: 64,
-        full_attention_interval: 4,
-        conv_kernel: 4,
-        d_inner: 4096,
-        d_state: 128,
-        n_k_heads: 16,
-        n_v_heads: 32,
-        gdn_gate: qwen35::GdnGate::Silu,
-        gdn_l2: qwen35::GdnL2::AddEps,
-        eos_token_id: mummu::models::qwen2::EosIds::One(0),
-        hadamard: None,
-    }
+fn facts_27b_for_tests() -> disk::Facts {
+    let layer = |l: usize| {
+        if (l + 1).is_multiple_of(4) {
+            disk::LayerState { per_token: 2 * 4 * 256, fixed: 0 }
+        } else {
+            // Conv: 3 taps of `4096 + 2 · 16 · 128` channels; 32 heads of 128².
+            disk::LayerState { per_token: 0, fixed: 3 * (4096 + 2 * 16 * 128) + 32 * 128 * 128 }
+        }
+    };
+    disk::Facts { hidden: 5120, heads: 24, ffn: 17408, widest: 5120 * 17408, layers: (0..64).map(layer).collect() }
 }
 
 #[cfg(test)]
@@ -5032,7 +4701,6 @@ pub mod test_support {
     /// guard clears it, and a `plan_fit` test that does not hold
     /// `progress_serial` relies on it while it runs.)
     pub fn reset() {
-        clear_tiers();
         SLOT.clear();
         RESIDENT
             .lock()
@@ -5119,7 +4787,23 @@ fn mmproj_path(spec: &ModelSpec, models_root: &Path) -> Option<std::path::PathBu
 /// Is this model able to take images at all? What `/api/show` reports as
 /// "vision" (see `crate::shim`).
 pub fn supports_vision(spec: &ModelSpec, models_root: &Path) -> bool {
-    spec.architecture == Architecture::Qwen35 && mmproj_path(spec, models_root).is_some()
+    let Some(path) = spec.gguf_path(models_root) else {
+        return false;
+    };
+    mmproj_path(spec, models_root).is_some()
+        && GgufFile::open(&path)
+            .ok()
+            .and_then(|f| disk::Facts::of(&f).ok())
+            .is_some_and(|f| takes_images(spec, models_root, f.hidden))
+}
+
+/// Is there a tower beside the weights that projects into a model `hidden`
+/// wide? A stray one made for another model does not.
+fn takes_images(spec: &ModelSpec, models_root: &Path, hidden: usize) -> bool {
+    mmproj_path(spec, models_root)
+        .and_then(|p| GgufFile::open(&p).ok())
+        .and_then(|f| f.get("clip.vision.projection_dim").and_then(mummu::gguf::GgufValue::as_u64))
+        .is_some_and(|w| w == hidden as u64)
 }
 
 /// On-device bytes a model's vision tower will occupy, or 0 when it has

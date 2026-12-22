@@ -97,13 +97,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use mummu::disk::{self, Facts, layer_of};
 use mummu::mix::joint;
 use mummu::mix::{Kind, QuantPolicy};
-use mummu::models::qwen35;
 use mummu::pack::{Pack, Precision, Role, TensorEntry};
 use mummu_num::{f64_from_u64, f64_from_usize, trunc_u64};
 
-use super::{AnyLm, BackendChoice, Loaded, SLOT, device_of, gib, label_of, layer_index};
+use super::{BackendChoice, Loaded, SLOT, device_of, gib, label_of};
 
 /// How often the idle rebalancer looks. Two seconds: a co-tenant that
 /// starts wanting the card (a game launching) is answered within a tick of
@@ -493,9 +493,8 @@ pub(super) fn nonweight_estimate() -> u64 {
 /// what the card taught it and repeat the load that failed.
 static RESIDUAL_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn residual_file_for(pack_dir: &Path) -> Option<PathBuf> {
-    // <models root>/<model>/pack -> <models root>/.mummu-serve/placement-<model>.json
-    let model_dir = pack_dir.parent()?;
+fn residual_file_for(model_dir: &Path) -> Option<PathBuf> {
+    // <models root>/<model> -> <models root>/.mummu-serve/placement-<model>.json
     let root = model_dir.parent()?;
     let name = model_dir.file_name()?.to_string_lossy().into_owned();
     Some(
@@ -504,10 +503,10 @@ fn residual_file_for(pack_dir: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Load the remembered ε̂ for the model at `pack_dir`, if this process has
+/// Load the remembered ε̂ for the model at `model_dir`, if this process has
 /// not measured one yet.
-fn recall_residual(pack_dir: &Path) {
-    let Some(path) = residual_file_for(pack_dir) else {
+fn recall_residual(model_dir: &Path) {
+    let Some(path) = residual_file_for(model_dir) else {
         return;
     };
     *RESIDUAL_FILE
@@ -939,10 +938,13 @@ fn blob_bytes(e: &TensorEntry, p: Precision) -> Option<u64> {
 
 /// Is this tensor one whose precision the solver chooses? A linear weight
 /// stored at both integer levels; anything else keeps its load precision.
+///
+/// A GGUF's own blocks are the one level they have ([`disk::inventory`]):
+/// only their device is chosen.
 fn choosable(e: &TensorEntry) -> bool {
     matches!(e.role, Role::Linear | Role::Expert { .. })
         && e.precisions.contains_key(&Precision::Q4)
-        && e.precisions.contains_key(&Precision::Q8)
+        && (e.precisions.contains_key(&Precision::Q8) || e.precisions.len() == 1)
 }
 
 fn kind_of(e: &TensorEntry) -> Kind {
@@ -1005,7 +1007,7 @@ struct LayerMap {
     fixed_bytes: u64,
 }
 
-fn layer_maps(pack: &Pack, layers: usize, ceiling: QuantPolicy) -> Vec<LayerMap> {
+fn layer_maps(entries: &[TensorEntry], layers: usize, ceiling: QuantPolicy) -> Vec<LayerMap> {
     let mut maps = vec![
         LayerMap {
             names: vec![Vec::new(), Vec::new()],
@@ -1030,8 +1032,8 @@ fn layer_maps(pack: &Pack, layers: usize, ceiling: QuantPolicy) -> Vec<LayerMap>
     // Levels every tensor of a part stores, with the part's summed bytes.
     let mut sums: Vec<[Option<std::collections::BTreeMap<Precision, u64>>; 2]> =
         vec![[None, None]; layers];
-    for e in &pack.manifest.tensors {
-        let Some(l) = layer_index(&e.name).filter(|&l| l < layers) else {
+    for e in entries {
+        let Some(l) = layer_of(&e.name).filter(|&l| l < layers) else {
             continue;
         };
         if !choosable(e) {
@@ -1061,9 +1063,14 @@ fn layer_maps(pack: &Pack, layers: usize, ceiling: QuantPolicy) -> Vec<LayerMap>
             // Every tensor of the part stores the native ternary level (the
             // sums intersect), and the pack writes that level only when it
             // reproduces the source bit for bit: the part's exact level.
-            maps[l].parts[pi].exact = levels
-                .contains_key(&Precision::Q2)
-                .then_some(QuantPolicy::Q2);
+            // A file's own blocks are exact by definition.
+            maps[l].parts[pi].exact = if levels.contains_key(&Precision::Q2) {
+                Some(QuantPolicy::Q2)
+            } else if levels.len() == 1 {
+                levels.keys().next().map(|&p| policy_of(p))
+            } else {
+                None
+            };
             maps[l].parts[pi].levels = levels.into_iter().map(|(p, b)| (policy_of(p), b)).collect();
         }
         // A layer with no choosable tensor of a kind has an empty part; it
@@ -1084,27 +1091,22 @@ fn layer_maps(pack: &Pack, layers: usize, ceiling: QuantPolicy) -> Vec<LayerMap>
 }
 
 /// Per-generation state a layer carries at `ctx` tokens (joint's `s_l`).
-pub(super) fn state_bytes(cfg: &qwen35::Qwen35Config, layer: usize, ctx: usize) -> u64 {
-    let f32b = 4u64;
-    if cfg.is_attention(layer) {
-        let kv = if mummu::nn::kv_f16_enabled() { 2 } else { f32b };
-        2 * cfg.num_key_value_heads as u64 * ctx as u64 * cfg.head_dim as u64 * kv
-    } else {
-        cfg.conv_dim() as u64 * cfg.conv_kernel.saturating_sub(1) as u64 * f32b
-            + cfg.n_v_heads as u64 * (cfg.d_state as u64).pow(2) * f32b
-    }
+pub(super) fn state_bytes(facts: &Facts, layer: usize, ctx: usize) -> u64 {
+    let kv = if mummu::nn::kv_f16_enabled() { 2 } else { 4 };
+    let s = facts.layers[layer];
+    s.per_token * ctx as u64 * kv + s.fixed * 4
 }
 
 /// The widest live activation: three `[chunk, intermediate]` f32 buffers
 /// through `SwiGLU`. Prefill is chunked, so this is bounded by the chunk, not
 /// the context.
-pub(super) fn act_bytes(cfg: &qwen35::Qwen35Config, ctx: usize) -> u64 {
-    act_bytes_at(cfg, ctx, mummu::decode::planned_prefill_chunk_len())
+pub(super) fn act_bytes(facts: &Facts, ctx: usize) -> u64 {
+    act_bytes_at(facts, ctx, mummu::decode::planned_prefill_chunk_len())
 }
 
 /// [`act_bytes`] at an explicit prefill `chunk`.
-fn act_bytes_at(cfg: &qwen35::Qwen35Config, ctx: usize, chunk: usize) -> u64 {
-    3 * ctx.min(chunk).max(1) as u64 * cfg.intermediate_size as u64 * 4
+fn act_bytes_at(facts: &Facts, ctx: usize, chunk: usize) -> u64 {
+    3 * ctx.min(chunk).max(1) as u64 * facts.ffn as u64 * 4
 }
 
 /// Prefill spans up to this many rows run the packed GEMV row by row on the
@@ -1138,9 +1140,9 @@ fn pool_page(card_total: u64) -> u64 {
 /// different sizes leave in them. Live bytes alone ran a 4786-token prompt
 /// out of device memory (2026-10-04): 1.85 GiB modelled, and the pool asked
 /// the driver for another whole page beyond it.
-pub(super) fn prefill_reserve(cfg: &qwen35::Qwen35Config, ctx: usize, card_total: u64) -> u64 {
+pub(super) fn prefill_reserve(facts: &Facts, ctx: usize, card_total: u64) -> u64 {
     prefill_reserve_at(
-        cfg,
+        facts,
         ctx,
         card_total,
         mummu::decode::planned_prefill_chunk_len(),
@@ -1149,12 +1151,12 @@ pub(super) fn prefill_reserve(cfg: &qwen35::Qwen35Config, ctx: usize, card_total
 
 /// [`prefill_reserve`] at an explicit prefill `chunk`.
 fn prefill_reserve_at(
-    cfg: &qwen35::Qwen35Config,
+    facts: &Facts,
     ctx: usize,
     card_total: u64,
     chunk: usize,
 ) -> u64 {
-    let live = act_bytes_at(cfg, ctx, chunk) + transient_bytes_at(cfg, ctx, chunk);
+    let live = act_bytes_at(facts, ctx, chunk) + transient_bytes_at(facts, ctx, chunk);
     if ctx.min(chunk) <= GEMV_ROWS {
         return live;
     }
@@ -1164,20 +1166,11 @@ fn prefill_reserve_at(
 
 /// The card's prefill transients beyond [`act_bytes`] at `ctx` tokens and
 /// a prefill `chunk` (see the doc above [`pool_page`]).
-fn transient_bytes_at(cfg: &qwen35::Qwen35Config, ctx: usize, chunk: usize) -> u64 {
+fn transient_bytes_at(facts: &Facts, ctx: usize, chunk: usize) -> u64 {
     let rows = ctx.min(chunk).max(1) as u64;
-    let scores = 3 * cfg.num_attention_heads as u64 * rows * ctx.max(1) as u64 * 4;
-    let hidden = cfg.hidden_size as u64;
-    let widest = [
-        cfg.intermediate_size as u64,
-        2 * (cfg.num_attention_heads * cfg.head_dim) as u64,
-        cfg.conv_dim() as u64,
-    ]
-    .into_iter()
-    .max()
-    .unwrap_or(0);
+    let scores = 3 * facts.heads as u64 * rows * ctx.max(1) as u64 * 4;
     let dequant = if rows > GEMV_ROWS as u64 {
-        hidden * widest * 4
+        facts.widest * 4
     } else {
         0
     };
@@ -1224,7 +1217,7 @@ impl Drop for ChunkReset {
 /// planned for 184 tokens, charged 1.87 GiB against 2.48 free, and its
 /// first chunk ran the card out of memory reserving a fresh 1 GiB page.
 pub(super) fn prefill_working_set(
-    cfg: &qwen35::Qwen35Config,
+    facts: &Facts,
     on_card: impl IntoIterator<Item = usize>,
     prompt: usize,
     card_total: u64,
@@ -1232,9 +1225,9 @@ pub(super) fn prefill_working_set(
 ) -> u64 {
     let cache: u64 = on_card
         .into_iter()
-        .map(|l| state_bytes(cfg, l, prompt))
+        .map(|l| state_bytes(facts, l, prompt))
         .sum();
-    prefill_reserve(cfg, prompt.max(1), card_total) + residual + cache
+    prefill_reserve(facts, prompt.max(1), card_total) + residual + cache
 }
 
 /// [`prefill_working_set`] under the live placement of the model at `key`
@@ -1252,7 +1245,7 @@ pub(super) fn joiner_prefill_bytes(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let priced = live
         .as_ref()
-        .filter(|l| l.backend == backend && l.pack_dir.starts_with(key))
+        .filter(|l| l.backend == backend && l.weights.dir == key)
         .map(|l| {
             let on_card = l
                 .assignment
@@ -1261,7 +1254,7 @@ pub(super) fn joiner_prefill_bytes(
                 .enumerate()
                 .filter(|(_, c)| c.device == 1)
                 .map(|(i, _)| i);
-            prefill_working_set(&l.cfg, on_card, prompt, total, residual)
+            prefill_working_set(&l.weights.facts, on_card, prompt, total, residual)
         });
     drop(live);
     priced
@@ -1468,15 +1461,18 @@ fn uncontended(rate: &[(QuantPolicy, f64)], free: f64, how: Scaling) -> Vec<(Qua
     rate.iter().map(|&(q, s)| (q, s * speed)).collect()
 }
 
+/// What the card's pool pads a weight by.
+const CARD_PAD: f64 = 1.05;
+
 /// Time a real projection at each level `device` can run, as seconds per
 /// pack byte. The host's reading is clamped to its DRAM floor.
 fn measure_device(
-    pack: &Pack,
+    weights: &Weights,
     device: &burn::tensor::Device,
     host: bool,
     levels: &[Precision],
 ) -> DeviceModel {
-    let Some(entry) = super::probe_entry(pack) else {
+    let Some(entry) = weights.probe_entry() else {
         return DeviceModel::default();
     };
     let numel = f64_from_usize(entry.shape.iter().product::<usize>());
@@ -1485,19 +1481,17 @@ fn measure_device(
         let Some(bytes) = blob_bytes(entry, p) else {
             continue;
         };
-        let Some(ms) = super::probe_projection_ms(pack, device, p) else {
+        let Some(ms) = weights.probe_ms(entry, device, p) else {
             continue;
         };
-        let ms = if host {
-            ms.max(super::host_probe_floor_ms(pack, p).unwrap_or(0.0))
-        } else {
-            ms.max(super::card_probe_floor_ms(pack, p).unwrap_or(0.0))
-        };
+        let ms = ms.max(weights.floor_ms(entry, p, host).unwrap_or(0.0));
         let q = policy_of(p);
         let bytes = f64_from_u64(bytes);
         m.rate.push((q, ms / 1e3 / bytes));
         // Resident bytes per pack byte on this device at this level.
         let resident = match (host, p) {
+            // A file's blocks are read as mapped; on the card, padded.
+            _ if weights.is_file() => bytes * if host { 1.0 } else { CARD_PAD },
             // i8 slab + f32 block scales, plus the packed VNNI twin beside it.
             (true, Precision::Q4) => {
                 let twin = if mummu::flex::registry::enabled() {
@@ -1515,7 +1509,7 @@ fn measure_device(
             (_, Precision::F16 | Precision::F32) => numel * 4.0,
             // The card's pool pads what it holds: 11.28 GiB resident for a
             // 10.82 GiB plan on the 27B (v0.4.0's first production load).
-            (false, _) => bytes * 1.05,
+            (false, _) => bytes * CARD_PAD,
         };
         m.resident.push((q, resident / bytes));
     }
@@ -1527,10 +1521,10 @@ fn measure_device(
 /// The probes run under whatever the rest of the machine is doing; the
 /// rates are kept as the FREE device's (see `uncontended`), and the live
 /// share is applied per plan.
-fn probe_host(pack: &Pack) -> DeviceModel {
+fn probe_host(weights: &Weights) -> DeviceModel {
     let probed_under = crate::sysmon::pressure();
     let mut host = measure_device(
-        pack,
+        weights,
         &mummu::backend::cpu_device(),
         true,
         &[Precision::Q2, Precision::Q4, Precision::Q8, Precision::F16],
@@ -1540,7 +1534,7 @@ fn probe_host(pack: &Pack) -> DeviceModel {
 }
 
 /// [`probe_host`] for the accelerator; empty without one.
-fn probe_card(pack: &Pack, backend: BackendChoice) -> DeviceModel {
+fn probe_card(weights: &Weights, backend: BackendChoice) -> DeviceModel {
     if backend == BackendChoice::Cpu {
         return DeviceModel::default();
     }
@@ -1553,7 +1547,7 @@ fn probe_card(pack: &Pack, backend: BackendChoice) -> DeviceModel {
         BackendChoice::Cuda => &[Precision::Q2, Precision::Q4, Precision::Q8, Precision::F16],
         _ => &[Precision::Q2, Precision::Q4, Precision::Q8],
     };
-    let mut accel = measure_device(pack, &device_of(backend), false, levels);
+    let mut accel = measure_device(weights, &device_of(backend), false, levels);
     accel.rate = uncontended(&accel.rate, probed_under.gpu_free, Scaling::TimeSliced);
     // Scaled to a free card, a rate still cannot beat the card's memory: the
     // floor `measure_device` applied is re-applied after the scaling, which
@@ -1593,19 +1587,95 @@ fn measure_crossing(hidden: usize, accel: &burn::tensor::Device) -> f64 {
     t0.elapsed().as_secs_f64() / f64::from(reps) / 2.0
 }
 
+/// Where a model's weights are read from, and what the planner knows of
+/// them before any is: its tensors with their stored levels, and the sizes
+/// its state and transients follow from.
+pub(super) struct Weights {
+    /// The model's own directory.
+    pub dir: PathBuf,
+    from: From,
+    entries: Vec<TensorEntry>,
+    facts: Facts,
+    source_bits: f64,
+}
+
+enum From {
+    Pack(Pack),
+    /// A GGUF whose blocks run as stored.
+    File(mummu::gguf::GgufFile),
+}
+
+impl Weights {
+    pub fn pack(pack_dir: &Path) -> Result<Self, String> {
+        let pack = Pack::open(pack_dir)?;
+        Ok(Self {
+            dir: pack_dir.parent().unwrap_or(pack_dir).to_path_buf(),
+            facts: Facts::of(&pack.header()?)?,
+            entries: pack.manifest.tensors.clone(),
+            source_bits: super::source_bits_per_param(&pack),
+            from: From::Pack(pack),
+        })
+    }
+
+    pub fn file(path: &Path, f: mummu::gguf::GgufFile) -> Result<Self, String> {
+        let (bytes, elements) = f.tensors.iter().fold((0, 0), |(b, n), t| (b + t.byte_len(), n + t.element_count()));
+        Ok(Self {
+            dir: path.parent().unwrap_or(path).to_path_buf(),
+            facts: Facts::of(&f)?,
+            entries: disk::inventory(&f),
+            source_bits: f64_from_u64(bytes) * 8.0 / f64_from_u64(elements.max(1)),
+            from: From::File(f),
+        })
+    }
+
+    const fn is_file(&self) -> bool {
+        matches!(self.from, From::File(_))
+    }
+
+    fn entry(&self, name: &str) -> Option<&TensorEntry> {
+        self.entries.iter().find(|e| e.name == name)
+    }
+
+    /// The tensor the speed probes time.
+    fn probe_entry(&self) -> Option<&TensorEntry> {
+        super::probe_entry_of(&self.entries)
+    }
+
+    /// One decode-shape product of `entry` at `p` on `device`, ms.
+    fn probe_ms(&self, entry: &TensorEntry, device: &burn::tensor::Device, p: Precision) -> Option<f64> {
+        match &self.from {
+            From::Pack(pack) => super::probe_projection_ms(pack, device, p),
+            From::File(f) => super::probe_blocks_ms(f, entry, device),
+        }
+    }
+
+    /// The least a probe of `entry` may report: its bytes over the memory's
+    /// bandwidth, which one tensor in a cache does not show.
+    fn floor_ms(&self, entry: &TensorEntry, p: Precision, host: bool) -> Option<f64> {
+        match (&self.from, host) {
+            (From::Pack(pack), true) => super::host_probe_floor_ms(pack, p),
+            (From::Pack(pack), false) => super::card_probe_floor_ms(pack, p),
+            (From::File(_), true) => Some(f64_from_u64(blob_bytes(entry, p)?) / (super::host_dram_gbps() * 1e6)),
+            (From::File(_), false) => Some(f64_from_u64(blob_bytes(entry, p)?) / mummu::vram::memory_bandwidth()? * 1e3),
+        }
+    }
+}
+
 /// A resident layered model's placement and everything needed to re-plan it.
 pub(super) struct Live {
-    pub pack_dir: PathBuf,
+    pub weights: Weights,
     pub backend: BackendChoice,
     pub model: String,
-    cfg: qwen35::Qwen35Config,
     maps: Vec<LayerMap>,
     host: DeviceModel,
     accel: DeviceModel,
     crossing_s: f64,
+    /// Have the devices been timed ([`Self::measure`])?
+    measured: bool,
     pub assignment: joint::Assignment,
     improve_wanted: u32,
-    source_bits: f64,
+    /// The token table's bytes on the card, for a model loaded there whole.
+    table_card_bytes: u64,
     /// The head's bytes on the card at its load precision, and whether the
     /// load put it there (it follows the last layer, and its bytes were
     /// reserved in the solve that decided so).
@@ -1623,11 +1693,10 @@ pub(super) struct Live {
 pub(super) static LIVE: Mutex<Option<Live>> = Mutex::new(None);
 
 impl Live {
-    /// Measure the devices for `pack` and build the solver's view of it.
-    pub fn measure(pack_dir: &Path, backend: BackendChoice) -> Result<Self, String> {
-        let pack = Pack::open(pack_dir)?;
-        let cfg = qwen35::Qwen35Config::from_gguf(&pack.header()?)?;
-        let source_bits = super::source_bits_per_param(&pack);
+    /// The solver's view of `weights`, every layer on the host and no
+    /// device measured yet ([`Self::measure`]).
+    fn new(weights: Weights, backend: BackendChoice) -> Self {
+        let source_bits = weights.source_bits;
         let ceiling = QuantPolicy::ceiling_for_source(source_bits);
         // A tied checkpoint has no `output.weight`: its head is a matmul
         // against the token table, every token, wherever the table is. Left
@@ -1635,8 +1704,9 @@ impl Live {
         // of the whole vocabulary per token — the 2B, all 24 layers on the
         // card, decoded at 86 ms/token against a predicted 5. So a tied
         // head reserves the table, and the table follows it.
-        let head_is_table = pack.entry("output.weight").is_none();
-        let head_entry = pack.entry(if head_is_table {
+        let head_is_table = weights.entry("output.weight").is_none();
+        let padded = |bytes: u64| trunc_u64(f64_from_u64(bytes) * CARD_PAD);
+        let head_entry = weights.entry(if head_is_table {
             "token_embd.weight"
         } else {
             "output.weight"
@@ -1648,20 +1718,56 @@ impl Live {
             )
             .unwrap_or(0);
             // The card's pool padding, as for the layers.
-            trunc_u64(f64_from_u64(bytes) * 1.05)
+            padded(bytes)
         });
-        let maps = layer_maps(&pack, cfg.num_layers, ceiling);
-        let mut host = probe_host(&pack);
-        let mut accel = probe_card(&pack, backend);
+        let table_card_bytes = weights.entry("token_embd.weight").map_or(0, |e| padded(e.shape.iter().product::<usize>() as u64 * 4));
+        let layers = weights.facts.layers.len();
+        let maps = layer_maps(&weights.entries, layers, ceiling);
+        let model = weights
+            .dir
+            .file_name()
+            .map_or_else(|| weights.dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+        // A file's blocks take their own bytes; a pack's levels take what the
+        // probe finds they do.
+        let as_stored = |pad: f64| DeviceModel {
+            rate: Vec::new(),
+            resident: if weights.is_file() { vec![(QuantPolicy::Q4, pad)] } else { Vec::new() },
+        };
+        Self {
+            host: as_stored(1.0),
+            accel: as_stored(CARD_PAD),
+            weights,
+            backend,
+            model,
+            maps,
+            crossing_s: 0.0,
+            measured: false,
+            assignment: joint::Assignment {
+                layers: vec![joint::Choice { device: 0, levels: Vec::new() }; layers],
+            },
+            improve_wanted: 0,
+            table_card_bytes,
+            head_card_bytes,
+            head_on_card: false,
+            head_is_table,
+            reprobe: [Reprobe::done(), Reprobe::done()],
+        }
+    }
+
+    /// Time the devices on one of the model's own projections.
+    fn measure(&mut self) {
+        let backend = self.backend;
+        let mut host = probe_host(&self.weights);
+        let mut accel = probe_card(&self.weights, backend);
         let crossing_s = if backend == BackendChoice::Cpu {
             0.0
         } else {
-            measure_crossing(cfg.hidden_size, &device_of(backend))
+            measure_crossing(self.weights.facts.hidden, &device_of(backend))
         };
         // What the devices have shown at their best before, for this model
         // and build: a probe can only be slowed, never sped up, by what it
         // meets (see `best_rates`).
-        let evidence = residual_file_for(pack_dir);
+        let evidence = residual_file_for(&self.weights.dir);
         let remembered = evidence.as_deref().and_then(|p| recall_rates(p, backend));
         let wanted = remembered
             .as_ref()
@@ -1685,11 +1791,6 @@ impl Live {
         if let Some(path) = &evidence {
             remember_rates(path, backend, &host.rate, &accel.rate);
         }
-        let model = pack_dir.parent().and_then(|p| p.file_name()).map_or_else(
-            || pack_dir.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        let n = cfg.num_layers;
         eprintln!(
             "[mummu-serve] placement rates: host [{}]; {} [{}]; crossing {:.3} ms{}",
             show_rates(&host),
@@ -1702,30 +1803,28 @@ impl Live {
                 ""
             }
         );
-        Ok(Self {
-            pack_dir: pack_dir.to_path_buf(),
-            backend,
-            model,
-            cfg,
-            maps,
-            host,
-            accel,
-            crossing_s,
-            assignment: joint::Assignment {
-                layers: (0..n)
-                    .map(|_| joint::Choice {
-                        device: 0,
-                        levels: Vec::new(),
-                    })
-                    .collect(),
-            },
-            improve_wanted: 0,
-            source_bits,
-            head_card_bytes,
-            head_on_card: false,
-            head_is_table,
-            reprobe,
-        })
+        self.host = host;
+        self.accel = accel;
+        self.crossing_s = crossing_s;
+        self.measured = true;
+        self.reprobe = reprobe;
+    }
+
+    /// Every layer and the head on the card: the model as one device's.
+    pub fn all_on_card(&self) -> bool {
+        self.head_on_card && self.layers_on_card() == self.assignment.layers.len()
+    }
+
+    /// The layers the card holds.
+    pub fn card_layers(&self) -> Vec<usize> {
+        (0..self.assignment.layers.len()).filter(|&l| self.assignment.layers[l].device == 1).collect()
+    }
+
+    /// The placement with every layer on the card, each part at its best
+    /// stored level.
+    fn whole(&self) -> joint::Assignment {
+        let best = |m: &LayerMap| m.parts.iter().filter_map(|p| p.levels.iter().map(|l| l.0).max_by_key(|q| q.bits())).collect();
+        joint::Assignment { layers: self.maps.iter().map(|m| joint::Choice { device: 1, levels: best(m) }).collect() }
     }
 
     /// The idle re-probe: each device whose schedule is due, and whose gate
@@ -1741,14 +1840,11 @@ impl Live {
         if !due.contains(&true) {
             return;
         }
-        let Ok(pack) = Pack::open(&self.pack_dir) else {
-            return;
-        };
         for d in [0, 1].into_iter().filter(|&d| due[d]) {
             let (fresh, model) = if d == 0 {
-                (probe_host(&pack), &mut self.host)
+                (probe_host(&self.weights), &mut self.host)
             } else {
-                (probe_card(&pack, self.backend), &mut self.accel)
+                (probe_card(&self.weights, self.backend), &mut self.accel)
             };
             let confirmed = !slower_than_remembered(&fresh.rate, &model.rate, REPROBE_MARGIN);
             model.rate = best_rates(&fresh.rate, &model.rate);
@@ -1770,7 +1866,7 @@ impl Live {
                 }
             );
         }
-        if let Some(path) = residual_file_for(&self.pack_dir) {
+        if let Some(path) = residual_file_for(&self.weights.dir) {
             remember_rates(&path, self.backend, &self.host.rate, &self.accel.rate);
         }
     }
@@ -1799,7 +1895,7 @@ impl Live {
             .map(|(l, m)| joint::Layer {
                 parts: m.parts.clone(),
                 fixed_bytes: m.fixed_bytes,
-                state_bytes: state_bytes(&self.cfg, l, ctx),
+                state_bytes: state_bytes(&self.weights.facts, l, ctx),
             })
             .collect();
         // Host bytes our own host layers hold now: MemAvailable excludes
@@ -1839,12 +1935,13 @@ impl Live {
             .saturating_add(host_layers);
         let mut devices = vec![joint::Device {
             capacity: host_cap,
-            fixed: act_bytes(&self.cfg, ctx),
+            fixed: act_bytes(&self.weights.facts, ctx),
             rate: slowed(&self.host.rate, host_slowdown),
             resident: self.host.resident.clone(),
         }];
         if let Some(c) = card
-            && !self.accel.rate.is_empty()
+            && self.backend != BackendChoice::Cpu
+            && (!self.accel.rate.is_empty() || !self.measured)
         {
             let tower_pending = if needs_tower && !super::tower_resident() {
                 super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst)
@@ -1872,7 +1969,7 @@ impl Live {
             };
             devices.push(joint::Device {
                 capacity: k.saturating_sub(non_layer),
-                fixed: prefill_reserve(&self.cfg, ctx, c.total)
+                fixed: prefill_reserve(&self.weights.facts, ctx, c.total)
                     + residual_for(Some(c.total))
                     + tower_pending,
                 rate: slowed(&self.accel.rate, card_slowdown),
@@ -1903,13 +2000,14 @@ impl Live {
     /// the pack (16 Bonsai layers took 54 s off the array, 2026-10-10) and
     /// leaves every later token slower until idle moves them back. Chunking
     /// is exact, so the only cost is more, smaller prefill passes.
-    fn fit_prefill_chunk(&self, ctx: usize, needs_tower: bool) {
+    /// Whether the chunk had to be narrower than the request alone wants.
+    fn fit_prefill_chunk(&self, ctx: usize, needs_tower: bool) -> bool {
         mummu::decode::set_prefill_chunk_override(None);
         if self.backend == BackendChoice::Cpu || self.layers_on_card() == 0 {
-            return;
+            return false;
         }
         let Some(reading) = card(self.backend) else {
-            return;
+            return false;
         };
         let default = mummu::decode::default_prefill_chunk_len();
         let fits = |chunk: usize| {
@@ -1938,6 +2036,18 @@ impl Live {
                 },
             );
         }
+        narrowed
+    }
+
+    /// Is the whole model on the card, with room for a request of `ctx`
+    /// tokens twice?
+    fn roomy(&self, ctx: usize, needs_tower: bool) -> bool {
+        if !self.all_on_card() {
+            return false;
+        }
+        let Some(reading) = card(self.backend) else { return true };
+        let pb = self.problem(ctx, needs_tower, Some(&reading), View::Now);
+        pb.devices.get(1).is_some_and(|d| joint::used_of(&pb, &self.assignment)[1] + d.fixed <= d.capacity)
     }
 
     /// The pack precision `entry` loads at under `choice`.
@@ -1968,7 +2078,7 @@ impl Live {
     }
 
     pub fn loader_precision(&self) -> impl Fn(&TensorEntry) -> Precision + '_ {
-        move |e| match layer_index(&e.name) {
+        move |e| match layer_of(&e.name) {
             Some(l) if l < self.assignment.layers.len() => {
                 let c = &self.assignment.layers[l];
                 if c.levels.is_empty() {
@@ -1977,7 +2087,7 @@ impl Live {
                     self.precision_for(l, c, e)
                 }
             }
-            _ => trunk_precision(e, self.source_bits, self.backend != BackendChoice::Cpu),
+            _ => trunk_precision(e, self.weights.source_bits, self.backend != BackendChoice::Cpu),
         }
     }
 
@@ -2107,21 +2217,40 @@ impl Live {
 
 /// Decide the initial placement for a load: the joint solve against what the
 /// card and host hold right now, for the request that caused the load.
-pub(super) fn plan_load(pack_dir: &Path, backend: BackendChoice) -> Result<Live, String> {
+pub(super) fn plan_load(weights: Weights, backend: BackendChoice) -> Result<Live, String> {
     if backend != BackendChoice::Cpu {
         // Whatever the previous model left in the pool goes back to the
         // driver before we read what is free.
         mummu::backend::return_memory(&device_of(backend));
     }
-    recall_residual(pack_dir);
-    let mut live = Live::measure(pack_dir, backend)?;
+    recall_residual(&weights.dir);
+    let mut live = Live::new(weights, backend);
     let (ctx, tower) = request().unwrap_or_else(|| (idle_context(), false));
     let reading = card(backend);
+    // A file's blocks have one level, so with room for all of them on the
+    // card there is nothing to choose, and nothing to measure for it. A card
+    // that reports no memory is trusted, as ever.
+    if live.weights.is_file() {
+        let whole = live.whole();
+        let pb = live.problem(ctx, tower, reading.as_ref(), View::Now);
+        let fits = pb.devices.get(1).is_none_or(|d| {
+            let table = if live.head_is_table { 0 } else { live.table_card_bytes };
+            joint::used_of(&pb, &whole)[1] + live.head_card_bytes + table <= d.capacity
+        });
+        if fits {
+            live.assignment = whole;
+            live.head_on_card = true;
+            return Ok(live);
+        }
+    }
+    live.measure();
     // The head follows the last layer. Solve with its bytes reserved on the
     // card first; if the last layer does not land there after all, the head
     // stays on the host and the reservation is given back to layers.
     let mut pb = live.problem(ctx, tower, reading.as_ref(), View::Now);
-    let with_head = pb.devices.len() > 1 && live.head_card_bytes > 0;
+    // A split file's tied head stays with its table: on the host, in the
+    // file's own blocks.
+    let with_head = pb.devices.len() > 1 && live.head_card_bytes > 0 && !(live.weights.is_file() && live.head_is_table);
     if with_head {
         pb.devices[1].fixed += live.head_card_bytes;
     }
@@ -2195,7 +2324,7 @@ pub(super) fn epoch() -> u64 {
 /// the caller decides it like any other device failure.
 fn apply(
     live: &mut Live,
-    lm: &mut qwen35::LoadedQwen35,
+    m: &mut Loaded,
     target: &joint::Assignment,
     limit: Option<usize>,
 ) -> Result<usize, String> {
@@ -2251,6 +2380,9 @@ fn apply(
         // The decode thread's cached graphs read the buffers being replaced;
         // its state goes too — a move answers pressure.
         super::decoder::release();
+        // So do the states kept for later prompts: each layer's is on the
+        // device it is about to leave.
+        m.reuse.forget();
     }
     for &l in &order {
         let from = live.assignment.layers[l].device;
@@ -2268,8 +2400,7 @@ fn apply(
             mummu::backend::cpu_device()
         };
         let choose = |e: &TensorEntry| live.precision_for(l, &to, e);
-        bytes += qwen35::relocate_layers(lm, &live.pack_dir, &[l], &dev, &choose)
-            .map_err(|e| e.to_string())?;
+        bytes += m.lm.relocate(l, &dev, &choose)?;
         host_touched |= from == 0 || to.device == 0;
         pages_to_return |= from == 1;
         live.assignment.layers[l] = to;
@@ -2282,7 +2413,7 @@ fn apply(
         // Twins are keyed by slab address; a moved layer's old slabs are
         // gone, and a fresh twin set is cheaper than tracking which.
         mummu::flex::registry::clear();
-        super::warm_host_twins(lm, 0);
+        super::warm_host_twins(&mut m.lm);
     }
     note_disk(bytes, started.elapsed().as_secs_f64());
     Ok(order.len())
@@ -2342,7 +2473,7 @@ fn explain_hold(live: &Live, pb: &joint::Problem) {
 
 fn replan_and_apply(
     live: &mut Live,
-    lm: &mut qwen35::LoadedQwen35,
+    m: &mut Loaded,
     ctx: usize,
     needs_tower: bool,
     idle: bool,
@@ -2357,6 +2488,15 @@ fn replan_and_apply(
     if pb.devices.len() < 2 && live.layers_on_card() > 0 {
         return Ok(());
     }
+    if !live.measured {
+        // Loaded whole because it fitted: while it does, there is nothing to
+        // decide. Once it does not, the devices' speeds matter.
+        if pb.devices.get(1).is_none_or(|d| joint::used_of(&pb, &live.assignment)[1] <= d.capacity) {
+            return Ok(());
+        }
+        live.measure();
+        pb = live.problem(ctx, needs_tower, reading.as_ref(), View::Now);
+    }
     if idle {
         pb.horizon_tokens = pb.horizon_tokens.max(IDLE_HORIZON_TOKENS);
     }
@@ -2366,7 +2506,7 @@ fn replan_and_apply(
         let room = reading.as_ref().map(|c| live.card_terms(c, &pb));
         let before = joint::time_of(&pb, &live.assignment);
         let started = Instant::now();
-        let moved = apply(live, lm, &out.assignment, None)?;
+        let moved = apply(live, m, &out.assignment, None)?;
         eprintln!(
             "[mummu-serve] placement repair: moved {moved} layer(s) in {:.1}s, {:.1} -> {:.1} ms/token predicted; {}{}",
             started.elapsed().as_secs_f64(),
@@ -2406,7 +2546,7 @@ fn replan_and_apply(
     };
     let before = joint::time_of(&settled, &live.assignment);
     let started = Instant::now();
-    let moved = apply(live, lm, &step.assignment, None)?;
+    let moved = apply(live, m, &step.assignment, None)?;
     if live.assignment == target.assignment {
         live.improve_wanted = 0;
     }
@@ -2440,21 +2580,25 @@ pub(super) fn before_request(
     set_request(ctx, needs_tower);
     // This request's prefill high-water starts here (`after_request`).
     let _ = mummu::backend::take_pool_peak();
-    let AnyLm::Qwen35(lm) = &mut m.lm else {
-        return None;
-    };
     LIVE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
-        .filter(|l| l.pack_dir.starts_with(key))
+        .filter(|l| l.weights.dir == key)
         .and_then(|live| {
             // Narrow this request's prefill chunk until its working set fits
             // beside the layers already on the card; only a context that does
             // not fit even at the narrowest chunk makes the repair below move
             // layers to the host.
-            live.fit_prefill_chunk(ctx, needs_tower);
-            if let Err(e) = mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, needs_tower, false)) {
+            let narrowed = live.fit_prefill_chunk(ctx, needs_tower);
+            if let Err(e) = mummu::home::HOME.run(|| replan_and_apply(live, m, ctx, needs_tower, false)) {
                 eprintln!("[mummu-serve] placement: could not re-place before the request: {e}");
+            }
+            // A model wholly on the card, with room for this request's working
+            // set twice over, has nothing to measure and no pages to hand
+            // back: the next request finds them warm.
+            if !narrowed && live.roomy(ctx, needs_tower) {
+                mummu::decode::set_prefill_chunk_override(None);
+                return None;
             }
             (live.backend != BackendChoice::Cpu).then(|| pool(live.backend).1)
         })
@@ -2572,13 +2716,13 @@ impl Live {
             .iter()
             .enumerate()
             .filter(|(_, c)| c.device == 1)
-            .map(|(l, _)| state_bytes(&self.cfg, l, ctx))
+            .map(|(l, _)| state_bytes(&self.weights.facts, l, ctx))
             .sum();
         let total = card(self.backend)
             .map(|c| c.total)
             .or_else(inventory_vram)
             .unwrap_or(0);
-        let prefill = prefill_reserve(&self.cfg, prompt.max(1), total);
+        let prefill = prefill_reserve(&self.weights.facts, prompt.max(1), total);
         ResidualSample {
             reserved,
             in_use,
@@ -2600,13 +2744,10 @@ pub(super) fn adopt(live: Live) {
 }
 
 /// Forget the placement (the model it described left the slot).
-pub(super) fn forget(pack_dir: Option<&Path>) {
-    let mut g = LIVE
+pub(super) fn forget() {
+    *LIVE
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if pack_dir.is_none_or(|p| g.as_ref().is_some_and(|l| l.pack_dir == p)) {
-        *g = None;
-    }
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 /// One idle look: feed the guard, drop an idle tower, and re-plan if the
@@ -2629,9 +2770,10 @@ fn tick() {
         // cached graphs and state leave the card.
         super::decoder::release();
     }
-    // A chat model whose loader cannot move layers (qwen2/qwen3/lfm2) is
-    // moved whole: unloaded, so its next request loads it where the plan
-    // then says — the host while yielding, the card again after.
+    // A chat model that is one device's (it fitted the card whole, or its
+    // experts are spread by their own planner) is moved whole: unloaded, so
+    // its next request loads it where the plan then says — the host while
+    // yielding, the card again after.
     let mut move_whole: Option<&'static str> = None;
     // Idle tower: its VRAM goes back to layers.
     let idle_tower = TOWER_USED
@@ -2650,27 +2792,30 @@ fn tick() {
                 TOWER_IDLE.as_secs()
             );
         }
-        if matches!(m.lm, AnyLm::Qwen2(_) | AnyLm::Qwen3(_) | AnyLm::Lfm2(_)) {
-            let on_card = m.backend != BackendChoice::Cpu;
-            if yielded && on_card {
-                move_whole = Some("another process is using the GPU's compute");
-            } else if !yielded && !on_card && super::backend_choice() != BackendChoice::Cpu {
-                move_whole = Some("the GPU is free again");
-            }
+        let layered = LIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|l| l.weights.dir == key && !(l.weights.is_file() && l.all_on_card()));
+        if yielded && !layered && m.backend != BackendChoice::Cpu {
+            move_whole = Some("another process is using the GPU's compute");
             return;
         }
-        let AnyLm::Qwen35(lm) = &mut m.lm else { return };
+        if !yielded && m.exiled {
+            move_whole = Some("the GPU is free again");
+            return;
+        }
         let ctx = idle_context();
         let open = probe_gates(&crate::sysmon::pressure(), yielded);
         let replanned = LIVE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
-            .filter(|l| l.pack_dir.starts_with(key))
+            .filter(|l| l.weights.dir == key)
             .map(|live| {
                 live.reprobe(open);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, false, true))
+                    mummu::home::HOME.run(|| replan_and_apply(live, m, ctx, false, true))
                 }));
                 (live.model.clone(), live.backend, outcome)
             });
@@ -2702,7 +2847,7 @@ fn tick() {
             &[super::device_key(backend)],
             &crate::recovery::summarize(&message),
         );
-        forget(None);
+        forget();
         if SLOT.clear() {
             mummu::progress::evicted();
         }
@@ -2755,8 +2900,8 @@ pub(super) fn spawn_watch() {
 mod tests {
     use super::*;
 
-    fn cfg_27b() -> qwen35::Qwen35Config {
-        super::super::cfg_27b_for_tests()
+    fn facts_27b() -> Facts {
+        super::super::facts_27b_for_tests()
     }
 
     /// A small model's problem with the rates measured on the reference box
@@ -2966,15 +3111,15 @@ mod tests {
     /// KV grows with context on attention layers; recurrent state does not.
     #[test]
     fn state_follows_context_only_where_it_should() {
-        let cfg = cfg_27b();
-        let attn = (0..cfg.num_layers).find(|&l| cfg.is_attention(l)).unwrap();
-        let delta = (0..cfg.num_layers).find(|&l| !cfg.is_attention(l)).unwrap();
-        assert!(state_bytes(&cfg, attn, 8192) > state_bytes(&cfg, attn, 1024));
+        let facts = facts_27b();
+        let attn = (0..facts.layers.len()).find(|&l| facts.layers[l].per_token > 0).unwrap();
+        let delta = (0..facts.layers.len()).find(|&l| facts.layers[l].per_token == 0).unwrap();
+        assert!(state_bytes(&facts, attn, 8192) > state_bytes(&facts, attn, 1024));
         assert_eq!(
-            state_bytes(&cfg, delta, 8192),
-            state_bytes(&cfg, delta, 1024)
+            state_bytes(&facts, delta, 8192),
+            state_bytes(&facts, delta, 1024)
         );
-        assert!(state_bytes(&cfg, delta, 1) > 0);
+        assert!(state_bytes(&facts, delta, 1) > 0);
     }
 
     /// The card's prefill transients against what the Bonsai 27B's pool did
@@ -2985,18 +3130,18 @@ mod tests {
     /// span the packed GEMV takes row by row dequantizes nothing.
     #[test]
     fn prefill_transients_cover_what_the_card_measured() {
-        let cfg = cfg_27b();
+        let facts = facts_27b();
         let gib = |b: u64| f64_from_u64(b) / f64::from(1u32 << 30);
         if mummu::decode::prefill_chunk_len() == 1024 {
-            let long = gib(act_bytes(&cfg, 4786)
-                + transient_bytes_at(&cfg, 4786, mummu::decode::prefill_chunk_len()));
+            let long = gib(act_bytes(&facts, 4786)
+                + transient_bytes_at(&facts, 4786, mummu::decode::prefill_chunk_len()));
             assert!(long >= 1.73 - 0.08, "{long:.2} GiB");
             assert!(long <= 2.2, "and not wildly over: {long:.2} GiB");
         }
-        let at = |ctx| transient_bytes_at(&cfg, ctx, mummu::decode::prefill_chunk_len());
+        let at = |ctx| transient_bytes_at(&facts, ctx, mummu::decode::prefill_chunk_len());
         assert!(at(16_384) > at(4096) && at(4096) > at(1024));
-        let hidden = cfg.hidden_size as u64;
-        let dequant = hidden * cfg.intermediate_size as u64 * 4;
+        let hidden = facts.hidden as u64;
+        let dequant = hidden * facts.ffn as u64 * 4;
         assert!(
             at(GEMV_ROWS) < dequant,
             "no dequantized weight at {GEMV_ROWS} rows"
@@ -3010,21 +3155,21 @@ mod tests {
     /// live bytes; an idle placement plans for at least 4096 tokens.
     #[test]
     fn a_prefill_reserves_whole_pages() {
-        let cfg = cfg_27b();
+        let facts = facts_27b();
         let card = 16u64 << 30;
         assert_eq!(pool_page(card), 1 << 30);
-        assert_eq!(prefill_reserve_at(&cfg, 4818, card, 1024), 3 << 30);
+        assert_eq!(prefill_reserve_at(&facts, 4818, card, 1024), 3 << 30);
         assert!(
-            prefill_reserve(&cfg, 4818, card) <= 2 << 30,
+            prefill_reserve(&facts, 4818, card) <= 2 << 30,
             "idle plan is narrow"
         );
-        let short = prefill_reserve(&cfg, 54, card);
+        let short = prefill_reserve(&facts, 54, card);
         assert_eq!(
             short,
-            act_bytes(&cfg, 54) + transient_bytes_at(&cfg, 54, mummu::decode::prefill_chunk_len())
+            act_bytes(&facts, 54) + transient_bytes_at(&facts, 54, mummu::decode::prefill_chunk_len())
         );
         assert!(short < 64 << 20);
-        assert!(prefill_reserve(&cfg, 16_384, card) > prefill_reserve(&cfg, 4818, card));
+        assert!(prefill_reserve(&facts, 16_384, card) > prefill_reserve(&facts, 4818, card));
         assert!(idle_context() >= IDLE_CONTEXT_FLOOR);
     }
 
@@ -3034,18 +3179,18 @@ mod tests {
     /// one, and is nothing for layers on the host.
     #[test]
     fn a_joiners_prefill_is_priced_as_a_requests_working_set() {
-        let cfg = cfg_27b();
+        let facts = facts_27b();
         let card = 16u64 << 30;
         let residual = 650 << 20;
-        let attn = (0..cfg.num_layers).find(|&l| cfg.is_attention(l)).unwrap();
-        let delta = (0..cfg.num_layers).find(|&l| !cfg.is_attention(l)).unwrap();
+        let attn = (0..facts.layers.len()).find(|&l| facts.layers[l].per_token > 0).unwrap();
+        let delta = (0..facts.layers.len()).find(|&l| facts.layers[l].per_token == 0).unwrap();
         let w = |on_card: &[usize], prompt| {
-            prefill_working_set(&cfg, on_card.iter().copied(), prompt, card, residual)
+            prefill_working_set(&facts, on_card.iter().copied(), prompt, card, residual)
         };
-        assert_eq!(w(&[], 1040), prefill_reserve(&cfg, 1040, card) + residual);
+        assert_eq!(w(&[], 1040), prefill_reserve(&facts, 1040, card) + residual);
         assert_eq!(
             w(&[attn, delta], 1040) - w(&[], 1040),
-            state_bytes(&cfg, attn, 1040) + state_bytes(&cfg, delta, 1040)
+            state_bytes(&facts, attn, 1040) + state_bytes(&facts, delta, 1040)
         );
         let grows = |l| w(&[l], 2048) - w(&[], 2048) > w(&[l], 1024) - w(&[], 1024);
         assert!(grows(attn) && !grows(delta));
@@ -3082,19 +3227,19 @@ mod tests {
     /// a 256-token chunk reserves far less than the default on the 27B.
     #[test]
     fn a_narrower_chunk_shrinks_a_long_prompts_reserve() {
-        let cfg = cfg_27b();
+        let facts = facts_27b();
         let card = 16u64 << 30;
-        let wide = prefill_reserve_at(&cfg, 4400, card, 1024);
-        let narrow = prefill_reserve_at(&cfg, 4400, card, 256);
+        let wide = prefill_reserve_at(&facts, 4400, card, 1024);
+        let narrow = prefill_reserve_at(&facts, 4400, card, 256);
         assert!(narrow + (1 << 30) <= wide, "{narrow} vs {wide}");
     }
 
     #[test]
     fn activations_are_bounded_by_the_prefill_chunk() {
-        let cfg = cfg_27b();
+        let facts = facts_27b();
         let chunk = mummu::decode::planned_prefill_chunk_len();
-        assert_eq!(act_bytes(&cfg, chunk), act_bytes(&cfg, chunk * 8));
-        assert!(act_bytes(&cfg, 16) < act_bytes(&cfg, chunk));
+        assert_eq!(act_bytes(&facts, chunk), act_bytes(&facts, chunk * 8));
+        assert!(act_bytes(&facts, 16) < act_bytes(&facts, chunk));
     }
 
     /// Capacity is the card less the guard on AMBIENT — our own reserved

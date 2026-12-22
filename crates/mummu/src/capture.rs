@@ -693,6 +693,7 @@ pub fn generate_batch_greedy<M: StaticDecode + Sync + 'static>(
                 opts: &greedy,
                 constraint: None,
                 cancel: None,
+                reuse: None,
             },
         )?;
         ids.push(id);

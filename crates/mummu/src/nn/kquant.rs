@@ -1575,6 +1575,16 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     ph
 }
 
+/// Forget the sites of `ids`: their model is gone, and their blocks go with
+/// the last reader (an accelerator's copy is freed).
+pub fn unregister(ids: impl IntoIterator<Item = ParamId>) {
+    if let Ok(mut r) = registry().write() {
+        for id in ids {
+            r.remove(&id);
+        }
+    }
+}
+
 /// A `Param` for `w` on `device`, registered in `group` ([`register`]).
 #[must_use]
 pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> {
@@ -1626,6 +1636,14 @@ fn record_route(key: String, route: u8) {
 }
 
 impl Site {
+    /// This site's blocks again under `id`, on `device`, in this one's
+    /// place: how a native weight moves. The precision setting starts over
+    /// at the file's own blocks.
+    #[must_use]
+    pub(crate) fn registered_on(&self, id: ParamId, device: &Device) -> Tensor<2> {
+        register(id, self.w.clone(), device, &self.group)
+    }
+
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {

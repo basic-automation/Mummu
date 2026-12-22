@@ -1016,39 +1016,6 @@ pub fn tune_served(
     Ok(())
 }
 
-/// The settings [`tune_graph`] leaves on a graph, to carry over to one
-/// rebuilt from the same model (e.g. after its layers moved device).
-pub(crate) struct GraphTune {
-    static_on: Arc<std::sync::atomic::AtomicBool>,
-    pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
-    prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
-    host: Arc<crate::flex::switches::Profile>,
-    ffn: Option<(f32, usize)>,
-}
-
-impl GraphTune {
-    pub(crate) fn of(g: &crate::onboard::Graph) -> Self {
-        Self {
-            static_on: Arc::clone(&g.static_on),
-            pool: Arc::clone(&g.pool),
-            prefill_pool: Arc::clone(&g.prefill_pool),
-            host: Arc::clone(&g.host),
-            ffn: crate::onboard::moe::pool(g).map(|p| (p.keep_fraction(), p.probe_stride())),
-        }
-    }
-
-    pub(crate) fn apply(self, g: &mut crate::onboard::Graph) {
-        g.static_on = self.static_on;
-        g.pool = self.pool;
-        g.prefill_pool = self.prefill_pool;
-        g.host = self.host;
-        if let (Some((keep, stride)), Some(p)) = (self.ffn, crate::onboard::moe::pool(g)) {
-            p.set_keep_fraction(keep);
-            p.set_probe_stride(stride);
-        }
-    }
-}
-
 /// The graph's host pools: the fastest of pinned pools over the fastest
 /// 2, 4, 8, … CPUs (V-cache CCD first, see [`crate::backend::cpus_ranked`])
 /// and the whole machine, raced twice: on the sample's decode for
