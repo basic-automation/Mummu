@@ -32,7 +32,7 @@ use crate::nn::{ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
 const PASS_VERSION: u32 = 2;
 /// Neurons move between clusters in whole quant blocks (the Q4S block along
 /// the neuron axis of `gate`/`up`), so a view never splits a block.
-const CLUSTER_BLOCK: usize = 32;
+pub(crate) const CLUSTER_BLOCK: usize = 32;
 
 /// One expert: a set of neurons of a layer's whole weights.
 pub struct ClusterView {
