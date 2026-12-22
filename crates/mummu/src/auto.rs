@@ -1248,7 +1248,15 @@ fn tune_graph_knobs(
     let pool = match routed {
         Some((pool, k)) => Some((pool, Some(k))),
         None => {
-            if crate::onboard::moe::pool(graph).is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.has_whole(l))) {
+            // Clusters are whole quant blocks: an FFN that is not made of them
+            // stays one unit per layer.
+            let blocks = |w: crate::nn::ExpertWeights| {
+                let width = w.gate.val().dims()[1];
+                width > 0 && width.is_multiple_of(crate::onboard::moe::CLUSTER_BLOCK)
+            };
+            if crate::onboard::moe::pool(graph)
+                .is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks)))
+            {
                 crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
             }
             crate::onboard::moe::pool(graph).map(|p| (p, None))
