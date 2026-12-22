@@ -1476,7 +1476,7 @@ fn measure_device(
     host: bool,
     levels: &[Precision],
 ) -> DeviceModel {
-    let Some(entry) = pack.entry("blk.0.ffn_gate.weight") else {
+    let Some(entry) = super::probe_entry(pack) else {
         return DeviceModel::default();
     };
     let numel = f64_from_usize(entry.shape.iter().product::<usize>());
