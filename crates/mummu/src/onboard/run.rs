@@ -272,11 +272,12 @@ impl Graph {
 
     /// The device memory a prompt piece of `c` tokens after `past` needs
     /// while it runs: every attention node's scores, softmax and mask over
-    /// `c x (past + c)`, the head's logits rows, the widest FFN's live
+    /// `c x (past + c)`, the head's logits (when `every_row` is asked for, else
+    /// one row, which is nothing), the widest FFN's live
     /// activations ([`activation_peak_per_token_bytes`]), a routed mixture's
     /// router logits and gathered rows, and the K/V rows the piece adds.
     /// What [`Self::prefill_chunk`] sizes pieces by and placement reserves.
-    pub(super) fn piece_memory(&self, past: usize) -> MemModel {
+    pub(super) fn piece_memory(&self, past: usize, every_row: bool) -> MemModel {
         let (mut heads, mut kv, mut ffn, mut routed) = (0usize, 0usize, 0u64, 0u64);
         for n in &self.nodes {
             match &n.block {
@@ -297,14 +298,15 @@ impl Graph {
             }
         }
         let scores = (4 * (3 * heads + 1)) as f64;
-        let per_token = (4 * (self.vocab + kv)) as f64 + ffn.max(routed) as f64;
+        let per_token = (4 * (usize::from(every_row) * self.vocab + kv)) as f64 + ffn.max(routed) as f64;
         MemModel { a0: 0.0, a1: scores * past as f64 + per_token, a2: scores }
     }
 
     /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
     /// transients (every attention node's scores, softmax and mask over
-    /// `t x (past + t)`, and the head's logits rows) would exceed half the
-    /// accelerator's free memory, then the largest power of two that fits
+    /// `t x (past + t)`, and the logits when every row is asked for) would
+    /// exceed half the memory available there ([`crate::vram::available_on`]),
+    /// then the largest power of two that fits
     /// (at least 64). Host runs and graphs whose state cannot advance a
     /// piece at a time run in one shot.
     fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
@@ -315,9 +317,9 @@ impl Graph {
             return t;
         }
         super::place::make_room(self, past + t);
-        let model = self.piece_memory(past);
+        let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let Some(free) = crate::vram::memory().map(|m| m.free / 2) else {
+        let Some(free) = crate::vram::available_on(device).map(|m| m / 2) else {
             return t;
         };
         if bytes(t) <= free {

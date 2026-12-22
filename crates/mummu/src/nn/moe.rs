@@ -463,17 +463,16 @@ pub fn route_logits(logits: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: b
         vals
     };
 
-    // Host routing: which tokens each expert serves, with what weight.
-    let idx_host: Vec<i64> = idx
-        .into_data()
-        .convert::<i64>()
-        .try_to_vec::<i64>()
-        .expect("routing indices read back");
-    let vals_host: Vec<f32> = vals
-        .into_data()
-        .convert::<f32>()
-        .try_to_vec::<f32>()
-        .expect("routing weights read back");
+    // Host routing: which tokens each expert serves, with what weight (one
+    // read for both: on an accelerator each read waits for the device).
+    let [idx, vals]: [burn::tensor::TensorData; 2] = burn::tensor::Transaction::default()
+        .register(idx)
+        .register(vals)
+        .execute()
+        .try_into()
+        .expect("two tensors were registered");
+    let idx_host = idx.convert::<i64>().try_to_vec::<i64>().expect("routing indices read back");
+    let vals_host = vals.convert::<f32>().try_to_vec::<f32>().expect("routing weights read back");
     let mut routed: Vec<(Vec<i32>, Vec<f32>)> = vec![(Vec::new(), Vec::new()); e];
     for token in 0..bt {
         for slot in 0..top_k {
