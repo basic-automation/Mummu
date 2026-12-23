@@ -1579,11 +1579,7 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
 /// the verdict persists ([`crate::persist`]) so the next process on this
 /// machine does not race again at its first prompt of a new size.
 fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
-    static MACHINE: OnceLock<String> = OnceLock::new();
-    let machine = MACHINE.get_or_init(|| {
-        let gpus: Vec<String> = crate::backend::inventory().gpus.iter().map(|g| g.name.clone()).collect();
-        format!("{}-{}", crate::persist::cpu_fingerprint(), gpus.join("+"))
-    });
+    let machine = crate::persist::machine_fingerprint();
     format!("kq-route-v1-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
 }
 

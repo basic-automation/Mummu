@@ -62,11 +62,6 @@ pub fn write(key: &str, value: &str) {
     }
 }
 
-/// Drop the cached value for `key` (best effort), so the next tune reruns.
-pub fn forget(key: &str) {
-    let _ = std::fs::remove_file(path(key));
-}
-
 /// A short fingerprint of this machine's CPU (model, count, frequencies):
 /// tunes keyed by it are redone on different hardware.
 #[must_use]
@@ -84,7 +79,18 @@ pub fn cpu_fingerprint() -> String {
     format!("{:016x}", h.finish())
 }
 
-/// Drop the cached value for `key` (best effort).
+/// [`cpu_fingerprint`] plus this machine's GPUs, for verdicts whose timing
+/// runs on one: a new card races again.
+#[must_use]
+pub fn machine_fingerprint() -> &'static str {
+    static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MACHINE.get_or_init(|| {
+        let gpus: Vec<String> = crate::backend::inventory().gpus.iter().map(|g| g.name.clone()).collect();
+        format!("{}-{}", cpu_fingerprint(), gpus.join("+"))
+    })
+}
+
+/// Drop the cached value for `key` (best effort), so the next tune reruns.
 pub fn remove(key: &str) {
     let _ = std::fs::remove_file(path(key));
 }

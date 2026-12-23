@@ -62,6 +62,10 @@ pub fn attention_step(
     cache: (Tensor<4>, Tensor<4>),
     len: usize,
 ) -> (Tensor<2>, (Tensor<4>, Tensor<4>)) {
+    // What the kernel takes on trust (it binds raw buffers).
+    debug_assert_eq!(positions.dtype(), DType::I32, "attention_step: positions are read as i32");
+    debug_assert!(len <= cache.0.dims()[2], "attention_step: bucket {len} past the cache {:?}", cache.0.dims());
+    debug_assert!(cos.dims() == sin.dims() && cos.dims()[3] <= q.dims()[3], "attention_step: rope {:?} for head {:?}", cos.dims(), q.dims());
     let (out, kc, vc) = <burn::backend::Dispatch as StepGpuOps>::attention_step(
         q.into_dispatch(),
         k_new.into_dispatch(),
