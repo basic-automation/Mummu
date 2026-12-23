@@ -1742,19 +1742,29 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
     let bank = super::kquant_gpu::GpuBank::upload(&ws, device)?;
     let ph = placeholder(ws[0], device);
-    let ps = homes
-        .iter()
-        .zip(bank.members())
-        .map(|(h, g)| {
-            // The upload read the blocks; the device serves them now.
-            h.w.release_resident();
-            let id = ParamId::new();
-            insert(id, h.w.clone(), Some(g), device, &h.group, h.mode.load(Ordering::Relaxed));
-            guard.0.push(id);
-            Param::initialized(id, ph.clone())
-        })
-        .collect();
+    let ps = homes.iter().zip(bank.members()).map(|(h, g)| reader(h, g, &ph, device, guard)).collect();
     Ok((bank, ps))
+}
+
+/// A param that reads `home`'s blocks from its copy `there`.
+fn reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
+    // The upload read the blocks; the device serves them now.
+    home.w.release_resident();
+    let id = ParamId::new();
+    insert(id, home.w.clone(), Some(there), device, &home.group, home.mode.load(Ordering::Relaxed));
+    guard.0.push(id);
+    Param::initialized(id, ph.clone())
+}
+
+/// Put `home` in slot `slot` of `bank` ([`resident`]), over what is there:
+/// the param that reads it, and what to wait for ([`super::kquant_gpu::GpuBank::replace`]).
+///
+/// # Errors
+/// `home` is not of the bank's kind and shape.
+pub(crate) fn resident_at(home: &Site, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
+    let done = bank.replace(slot, &home.w, device)?;
+    let there = bank.member(slot);
+    Ok((reader(home, there, &placeholder(&home.w, device), device, guard), done))
 }
 
 /// Sites that live as long as this guard: a resident expert's, or a whole

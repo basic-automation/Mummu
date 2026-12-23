@@ -359,12 +359,30 @@ impl GpuBank {
     #[must_use]
     pub fn members(&self) -> Vec<GpuWeight> {
         let [rows, _] = self.words.dims();
-        (0..rows / self.out)
-            .map(|e| {
-                let view = self.words.clone().slice([e * self.out..(e + 1) * self.out]);
-                GpuWeight { words: view, code: self.code, out: self.out, inp: self.inp }
-            })
-            .collect()
+        (0..rows / self.out).map(|e| self.member(e)).collect()
+    }
+
+    /// The weight in slot `e`.
+    #[must_use]
+    pub fn member(&self, e: usize) -> GpuWeight {
+        let view = self.words.clone().slice([e * self.out..(e + 1) * self.out]);
+        GpuWeight { words: view, code: self.code, out: self.out, inp: self.inp }
+    }
+
+    /// Put `w` in slot `slot`, over the expert there: written where the
+    /// blocks are, so everything that reads the bank (its members, a recorded
+    /// step) reads the new one. The write is done once what this returns has
+    /// been waited for; hold it until then.
+    ///
+    /// # Errors
+    /// `w` is not of the bank's kind and shape.
+    pub fn replace(&self, slot: usize, w: &KQuantWeight, device: &Device) -> Result<Tensor<1>, String> {
+        if (code(w.kind), w.out, w.inp) != (self.code, self.out, self.inp) || (slot + 1) * self.out > self.words.dims()[0] {
+            return Err("not of this bank's kind and shape".into());
+        }
+        let (words, row) = layout_words(&[w]);
+        let new = Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32));
+        Ok(write_rows(&self.words, new, slot * self.out))
     }
 
     /// Device bytes held.
@@ -379,6 +397,14 @@ impl GpuBank {
     pub const fn out(&self) -> usize {
         self.out
     }
+}
+
+/// Write the rows `new` (u32) over `into`'s from row `at` on, in its own
+/// buffer whoever else holds it: for data nothing may be reading then. Done
+/// once the returned scalar has been waited for.
+pub(crate) fn write_rows(into: &Tensor<2, Int>, new: Tensor<2, Int>, at: usize) -> Tensor<1> {
+    debug_assert!(new.dims()[1] == into.dims()[1] && at + new.dims()[0] <= into.dims()[0]);
+    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_write_rows(into.clone().into_dispatch(), new.into_dispatch(), at))
 }
 
 /// Router logits `[t, e]` → device routing `[t, 2k]` (weights, then ids as
@@ -484,6 +510,9 @@ pub trait KQuantGpuOps: Backend {
     fn kq_rows(w: IntTensor<Self>, ids: IntTensor<Self>, code: u32, inp: usize) -> FloatTensor<Self>;
     /// `[out, in]` f32.
     fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
+    /// `into`'s rows from `at` on become `new` (both u32), in place. `[1]`,
+    /// so that there is something to wait for.
+    fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self>;
     /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k softmax
     /// weights (renormalized over the k when `norm != 0`) then the k expert
     /// ids as f32 (exact below 2^24). One plane per row, nothing leaves the
@@ -995,6 +1024,20 @@ mod cube_impl {
         }
     }
 
+    /// [`KQuantGpuOps::kq_write_rows`]: one unit per word.
+    #[cube(launch)]
+    fn write_rows_kernel(into: &mut Tensor<u32>, new: &Tensor<u32>, done: &mut Tensor<f32>, at: u32) {
+        let cols = new.shape(1);
+        let i = ABSOLUTE_POS;
+        if i < new.shape(0) * cols {
+            let (r, c) = (i / cols, i % cols);
+            into[(usize::cast_from(at) + r) * into.stride(0) + c] = new[r * new.stride(0) + c];
+        }
+        if i == 0 {
+            done[0] = 1.0f32;
+        }
+    }
+
     /// `out[i] = weight row ids[i]`, f32: one unit per (i, block, lane).
     #[cube(launch)]
     fn kq_rows_kernel(w: &Tensor<u32>, ids: &Tensor<i32>, out: &mut Tensor<f32>, #[comptime] code: u32) {
@@ -1290,6 +1333,22 @@ mod cube_impl {
             out
         }
 
+        fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self> {
+            let client = into.client.clone();
+            let done = empty_device::<R, f32>(client.clone(), into.device.clone(), Shape::new([1]));
+            let [r, c] = new.meta.shape().dims::<2>();
+            write_rows_kernel::launch::<R>(
+                &client,
+                CubeCount::Static(u32::try_from((r * c).div_ceil(256)).expect("words fit u32"), 1, 1),
+                CubeDim::new_1d(256),
+                into.into_tensor_arg(),
+                new.into_tensor_arg(),
+                done.clone().into_tensor_arg(),
+                u32::try_from(at).expect("rows fit u32"),
+            );
+            done
+        }
+
         fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self> {
             let x = into_contiguous(x);
             let route = into_contiguous(route);
@@ -1474,6 +1533,22 @@ mod fusion_impl {
     }
 
     #[derive(Clone, Debug)]
+    struct WriteRows<B> {
+        desc: CustomOpIr,
+        at: usize,
+        _b: core::marker::PhantomData<B>,
+    }
+    impl<B1: FusionBackend + KQuantGpuOps> Operation<B1::FusionRuntime> for WriteRows<B1> {
+        fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
+            let ([w_ir, n_ir], [out_ir]) = self.desc.as_fixed();
+            let into = handles.get_int_tensor::<B1>(w_ir);
+            let new = handles.get_int_tensor::<B1>(n_ir);
+            let y = B1::kq_write_rows(into, new, self.at);
+            handles.register_float_tensor::<B1>(&out_ir.id, y);
+        }
+    }
+
+    #[derive(Clone, Debug)]
     struct Dequant<B> {
         desc: CustomOpIr,
         code: u32,
@@ -1627,6 +1702,15 @@ mod fusion_impl {
             let desc = CustomOpIr::new("mummu_kq_rows", &[w.into_ir(), ids.into_ir()], &[o]);
             client
                 .register(StreamId::current(), OperationIr::Custom(desc.clone()), Rows::<B> { desc, code, inp, _b: core::marker::PhantomData })
+                .output()
+        }
+
+        fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self> {
+            let client = into.client.clone();
+            let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([1]), DType::F32);
+            let desc = CustomOpIr::new("mummu_kq_write_rows", &[into.into_ir(), new.into_ir()], &[o]);
+            client
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), WriteRows::<B> { desc, at, _b: core::marker::PhantomData })
                 .output()
         }
 

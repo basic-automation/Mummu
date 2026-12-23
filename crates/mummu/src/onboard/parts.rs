@@ -264,12 +264,6 @@ fn fixed<const D: usize>(like: &Tensor<D>, device: &Device) -> Arc<Mutex<Tensor<
     Arc::new(Mutex::new(Tensor::zeros(like.dims(), (device, like.dtype()))))
 }
 
-/// `[n]` floats on `device`.
-fn row(v: Vec<f32>, device: &Device) -> Tensor<1> {
-    let n = v.len();
-    Tensor::from_data(TensorData::new(v, [n]), (device, burn::tensor::DType::F32))
-}
-
 /// Run one decode step of `g` for one sequence, its recordable pieces
 /// replayed. `None`: this step has to run op by op (nothing was run).
 pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, st: &mut GraphStatic, len: usize) -> Option<Tensor<2>> {
@@ -277,6 +271,7 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
     if st.kept.off || tokens.dims() != [1, 1] {
         return None;
     }
+    super::place::follow(g);
     let of = identity(g);
     if st.kept.not_for == Some(of) {
         return None;
@@ -493,17 +488,9 @@ impl Parts {
                         *s = None;
                     }
                 });
-                // Which slot each expert is in, once: a split row's bank is
-                // whole for as long as these parts are.
-                let tables = to.map(|n| {
+                let table = to.and_then(|n| {
                     let Block::Routed(r) = &g.nodes[n].block else { unreachable!("a split node routes") };
-                    r.pool.bank(r.layer).map(|b| {
-                        let slot = |e: usize| b.slot(e);
-                        (
-                            row((0..r.n_experts).map(|e| f32::from(u8::from(slot(e).is_some()))).collect(), device),
-                            row((0..r.n_experts).map(|e| mummu_num::f32_from_usize(slot(e).unwrap_or(0))).collect(), device),
-                        )
-                    })
+                    r.pool.bank(r.layer).and_then(|b| b.table().cloned())
                 });
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
                 let step = record(
@@ -526,7 +513,7 @@ impl Parts {
                             let (tk, ps) = (lock(&tk).clone(), lock(&ps).clone());
                             let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
-                            let routed = to.map(|n| route(g, n, &slots, tables.as_ref().and_then(Option::as_ref)));
+                            let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
                             Left { slots: last.iter().map(|&s| (s, slots[s].clone().expect("a live slot was written"))).collect(), logits, routed }
                         })
                     }),
@@ -571,7 +558,7 @@ impl Parts {
 }
 
 /// Route the split layer `node` over `slots`.
-fn route(g: &Graph, node: usize, slots: &Slots, tables: Option<&(Tensor<1>, Tensor<1>)>) -> Sent {
+fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) -> Sent {
     let n = &g.nodes[node];
     let Block::Routed(r) = &n.block else { unreachable!("a split node routes") };
     let x = slots[n.inputs[0]].clone().expect("slot written");
@@ -580,10 +567,13 @@ fn route(g: &Graph, node: usize, slots: &Slots, tables: Option<&(Tensor<1>, Tens
     let k = r.pool.top_k(r.top_k);
     let Gate::Softmax { norm_topk_prob } = r.route;
     let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.router, x.clone()), k, norm_topk_prob);
-    let here = tables.map(|(on, slot)| {
+    let here = table.map(|table| {
+        // The bank's own table, which an exchange of experts rewrites.
+        let e = table.dims()[1];
         let ids = route.clone().slice([0..1, k..2 * k]).reshape([k]).int();
-        let w = route.clone().slice([0..1, 0..k]).reshape([k]).mul(on.clone().select(0, ids.clone()));
-        Tensor::cat(vec![w, slot.clone().select(0, ids)], 0).reshape([1, 2 * k])
+        let at = table.clone().cast(burn::tensor::IntDType::I32).reshape([e]).float().select(0, ids);
+        let w = route.clone().slice([0..1, 0..k]).reshape([k]).mul(at.clone().clamp_max(1.0));
+        Tensor::cat(vec![w, at.sub_scalar(1.0).clamp_min(0.0)], 0).reshape([1, 2 * k])
     });
     // A buffer of its own: a slot's may be written again by a later piece.
     Sent { x: x.add_scalar(0.0), route, here }

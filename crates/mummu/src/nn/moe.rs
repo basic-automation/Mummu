@@ -1083,7 +1083,7 @@ impl ExpertPool {
     /// The executor serving `(layer, expert)`: its copy on a device when
     /// the row holds one ([`super::residency`]), else its home executor.
     pub fn get(&self, layer: usize, expert: usize) -> std::sync::Arc<dyn ExpertExec> {
-        self.bank(layer).and_then(|b| b.get(expert).cloned()).unwrap_or_else(|| self.home(layer, expert))
+        self.bank(layer).and_then(|b| b.get(expert)).unwrap_or_else(|| self.home(layer, expert))
     }
 
     /// Replace one expert's home executor (the hot-swap). The old one is

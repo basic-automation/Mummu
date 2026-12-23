@@ -134,6 +134,8 @@ pub struct State {
     settled: u64,
     /// Bytes per second uploads ran at (0: none measured).
     upload_bps: f64,
+    /// Decode steps since the model was placed ([`follow`]).
+    steps: u64,
     /// Auto is timing arms: nothing may move under it, and every arm is
     /// solved for this one room. Read anew for each, two arms that are the
     /// same plan differ by what the allocator held at that moment, and the
@@ -472,6 +474,20 @@ impl Devices for Card<'_> {
         let _ = on_stream(self.stream, || pool.set_resident(row, &[], device));
         self.bytes = self.bytes.saturating_sub(held * self.rows[item].unit_bytes);
         Ok(())
+    }
+
+    fn exchange(&mut self, _d: usize, item: usize, experts: &[u16]) -> bool {
+        let (Some(row), Some(pool)) = (item.checked_sub(self.parts.len()), self.pool.as_deref()) else { return false };
+        let t = Instant::now();
+        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.len()) as u64;
+        let before = held(pool);
+        let sent = on_stream(self.stream, || pool.exchange(row, experts));
+        self.bytes = self.bytes.saturating_sub((before - held(pool).min(before)) * self.rows[item].unit_bytes);
+        if let Some(b) = sent {
+            self.sent.0 += b;
+            self.sent.1 += t.elapsed().as_secs_f64();
+        }
+        sent.is_some()
     }
 
     fn settle(&mut self) {
@@ -978,6 +994,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         settled: 0,
         upload_bps: 0.0,
         racing: None,
+        steps: 0,
     };
     st.open_levels();
     if crate::trace::on("place") {
@@ -1135,8 +1152,12 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     let mut held = std::mem::take(&mut st.held);
     let moves = held != plan.rows;
     if moves {
-        // Recorded steps and their state are of the weights as they were.
-        g.decode_session.clear();
+        // Recorded steps and their state are of the weights as they were,
+        // unless experts only change places in their banks.
+        let swap = |h: &Option<(usize, Vec<u16>)>, w: &Option<(usize, Vec<u16>)>, r: &Row| h == w || matches!((h, w), (Some(h), Some(w)) if r.units > 1 && h.0 == w.0 && h.1.len() == w.1.len());
+        if !held.iter().zip(&plan.rows).zip(&rows).all(|((h, w), r)| swap(h, w, r)) {
+            g.decode_session.clear();
+        }
         let mut card = Card::new(g, st, &rows, room);
         card.bytes = plan::held_bytes(&held, &rows, 0);
         card.there = there(&held, card.parts.len());
@@ -1448,6 +1469,37 @@ pub fn after_request(g: &mut Graph) -> bool {
     .unwrap_or(false)
 }
 
+/// Inside a decode, between two steps: let experts in partly resident rows
+/// change places with busier ones at home, where that repays the upload. Row
+/// sizes stay as planned, so nothing is allocated and no recording is lost.
+/// Looks when the counted steps have doubled, later once in a while: early
+/// counts are rough, and the busiest experts show first.
+pub(super) fn follow(g: &Graph) {
+    let Some(pool) = pool_of(g) else { return };
+    let mut slot = lock(g);
+    let Some(st) = slot.as_mut().filter(|s| s.racing.is_none() && !s.rates.is_empty()) else { return };
+    st.steps += 1;
+    let every = plan::HALF_LIFE as u64 / 16;
+    if !(st.steps >= 16 && st.steps.is_power_of_two() || st.steps.is_multiple_of(every)) || st.upload_bps <= 0.0 {
+        return;
+    }
+    fold(Some(&pool), st);
+    let (rows, costs) = (st.items(), st.costs());
+    let t = st.parts.len();
+    for i in t..rows.len() {
+        let Some((d, on)) = st.held[i].clone().filter(|(_, on)| on.len() < rows[i].units) else { continue };
+        let want = plan::busier(&rows[i], &costs[rows[i].class], &on, st.upload_bps);
+        if want == on {
+            continue;
+        }
+        if on_stream(st.stream, || pool.exchange(i - t, &want)).is_some() {
+            st.held[i] = Some((d, want));
+        } else if pool.bank(i - t).is_none() {
+            st.held[i] = None;
+        }
+    }
+}
+
 /// [`after_request`] for a watcher that calls it every few seconds: does
 /// nothing until the card's room changed by more than the guard, or enough
 /// tokens were counted to change what is hot.
@@ -1734,6 +1786,7 @@ mod tests {
             settled: 0,
             upload_bps: 0.0,
             racing: None,
+            steps: 0,
         }
     }
 
