@@ -40,3 +40,13 @@ pub(crate) fn keep_large_blocks() {
         });
     }
 }
+
+/// Hands the C allocator's free blocks back to the system: after a model or
+/// a copy of one is dropped, which [`keep_large_blocks`] would keep.
+pub fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: takes a plain integer and locks internally.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}

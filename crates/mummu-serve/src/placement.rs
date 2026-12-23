@@ -453,9 +453,26 @@ pub(super) fn racing() -> bool {
     RACING.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// One piece of the captured-step race the load left for later, on the
-/// resident model nobody wants now. It gives way at the next token once
-/// somebody does.
+/// Longest stretch of launch races between two looks at the machine.
+const SETTLE_SLICE: Duration = Duration::from_secs(5);
+
+/// How long nobody has wanted the model when a race may start that cannot give
+/// way for seconds. Long enough that a chat's next message is unlikely to land
+/// on it; the other races do not wait for it.
+const QUIET: Duration = Duration::from_secs(20);
+
+/// When the launch races running now give way whatever else happens.
+static SLICE_END: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn give_way() -> bool {
+    super::Wanted::any() || SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| Instant::now() >= t)
+}
+
+/// What the model's requests left to be raced, on the resident model nobody
+/// wants now: first how the kernels it met launch ([`mummu::nn::launch`]),
+/// then a piece of the captured-step race, so that one compares kernels as
+/// they stay. Both give way once somebody wants the model: between two
+/// variants of a kernel, at the next token of a decode.
 fn race(m: &mut Loaded) {
     struct Done;
     impl Drop for Done {
@@ -463,12 +480,34 @@ fn race(m: &mut Loaded) {
             RACING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
     }
-    let Some(tuning) = &mut m.racing else { return };
+    use mummu::nn::launch;
+    if m.racing.is_none() && !launch::waiting() {
+        return;
+    }
     RACING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _done = Done;
     if super::Wanted::any() {
         return;
     }
+    if launch::waiting() {
+        let room = free_for_new(m.backend);
+        let _work = crate::sysmon::DeviceWork::enter();
+        *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + SETTLE_SLICE);
+        let s = mummu::home::HOME.run(|| launch::settle(room, super::Wanted::nobody_for(QUIET), give_way));
+        if s.raced > 0 {
+            eprintln!("[mummu-serve] {} kernel launch shapes raced{}", s.raced, if s.done { ", none left" } else { "" });
+        }
+        if s.changed {
+            // What was recorded launches as before; what the model computed
+            // still holds.
+            super::decoder::release();
+            mummu::home::HOME.run(|| m.lm.graph.decode_session.clear());
+        }
+        if !s.done {
+            return;
+        }
+    }
+    let Some(tuning) = &mut m.racing else { return };
     let _work = crate::sysmon::DeviceWork::enter();
     match mummu::home::HOME.run(|| tuning.advance(&m.lm.graph, &super::Wanted::any)) {
         Ok(None) => {}
@@ -480,6 +519,23 @@ fn race(m: &mut Loaded) {
             eprintln!("[mummu-serve] static decode race dropped: {e}");
             m.racing = None;
         }
+    }
+}
+
+/// What goes on in the background for a loaded model, and ends with it: the
+/// races its requests left waiting, and the tune on a copy of its weights.
+#[derive(Debug)]
+pub(super) struct Background {
+    /// The weights' ([`mummu::auto::file_id`]).
+    pub(super) id: String,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        mummu::home::HOME.run(mummu::nn::launch::forget);
+        mummu::init::cancel(&self.id);
+        // The model went before this, and freed host memory with it.
+        mummu::flex::give_back();
     }
 }
 
@@ -633,6 +689,8 @@ pub(super) fn spawn_watch() {
     if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
+    // The watch races them: see [`race`].
+    mummu::nn::launch::race_later(true);
     eprintln!(
         "[mummu-serve] placement watch: every {}s — weights and their precisions follow the card",
         TICK.as_secs()

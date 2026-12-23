@@ -506,6 +506,7 @@ pub trait KQuantGpuOps: Backend {
 #[cfg(feature = "cuda")]
 mod cube_impl {
     use super::{KQuantGpuOps, block_values, block_words};
+    use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
@@ -1055,8 +1056,6 @@ mod cube_impl {
         }
     }
 
-    type Cache = std::collections::HashMap<(String, usize, usize, u32, u32), u32>;
-
     /// Launch config packing: rows per workgroup in bits 0..8, blocks per
     /// lane step in bits 8..16, and [`CFG_VEC4`] for 4-wide `x` loads.
     const CFG_ROWS_MASK: u32 = 0xff;
@@ -1078,51 +1077,80 @@ mod cube_impl {
     #[cfg(test)]
     pub(super) static FORCE_CONFIG: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
 
-    /// Launch shape — rows (planes) per workgroup in the low byte, blocks
-    /// per lane step above it: timed once per (device, shape, kinds,
-    /// epilogue).
-    fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32, u32), launch: &dyn Fn(u32)) -> u32 {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+    /// Launch shape: rows (planes) per workgroup in the low byte, blocks per
+    /// lane step above it. Raced once per (device, shape, kinds, epilogue)
+    /// and machine ([`launch`]). `run` launches on the caller's buffers;
+    /// `later` makes a run on buffers of its own.
+    fn rows_for<R: CubeRuntime>(client: &ComputeClient<R>, key: (String, usize, usize, u32, u32), run: &dyn Fn(u32), later: impl FnOnce() -> (u64, MakeRun)) -> u32 {
         #[cfg(test)]
         if let Some(c) = *FORCE_CONFIG.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(&r) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-            return r;
-        }
-        let mut best = (1u32, f64::INFINITY);
-        for config in [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]) {
-            let rows = config;
-            launch(rows);
-            let _ = cubecl::future::block_on(client.sync());
-            let t0 = std::time::Instant::now();
-            for _ in 0..16 {
-                launch(rows);
-            }
-            let _ = cubecl::future::block_on(client.sync());
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / 16.0;
-            if ms < best.1 {
-                best = (rows, ms);
-            }
-        }
-        eprintln!(
-            "[mummu] k-quant gemv [{} x {}] kinds {:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
-            key.2,
-            key.1,
-            key.3,
-            cfg_rows(best.0),
-            cfg_unroll(best.0),
-            if cfg_vec4(best.0) { 4 } else { 1 },
-            best.1
+        let (device, n_out, k_len, kinds, many) = key;
+        let shape = launch::Shape { kernel: "kq-gemv-v1", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
+        let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(u32)| {
+            let configs = [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]);
+            let best = t.fastest(configs.map(|c| [c, 0, 0]), 6, &|c| run(c[0]), &|| {
+                let _ = cubecl::future::block_on(client.sync());
+            })?;
+            let c = best.0[0];
+            eprintln!(
+                "[mummu] k-quant gemv [{k_len} x {n_out}] kinds {kinds:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
+                cfg_rows(c),
+                cfg_unroll(c),
+                if cfg_vec4(c) { 4 } else { 1 },
+                best.1
+            );
+            Some(best)
+        };
+        // Within a tenth of the best on most shapes raced so far.
+        let default = [4 | (2 << CFG_UNROLL_SHIFT) | CFG_VEC4, 0, 0];
+        let (c, _) = launch::pick(&shape, || default, &|t| race(client, t, run), || {
+            let (bytes, make) = later();
+            let client = client.clone();
+            launch::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
+        });
+        c[0]
+    }
+
+    /// Allocates a launch's buffers and returns the launch over them.
+    type MakeRun = Box<dyn Fn() -> Box<dyn Fn(u32)> + Send>;
+
+    /// One [`kq_gemv_kernel`] launch: `x` contiguous.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gemv<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: &CubeTensor<R>, aux: &CubeTensor<R>, out: &CubeTensor<R>, codes: (u32, u32), epi: u32, config: u32) {
+        let [m, k_len] = x.meta.shape().dims::<2>();
+        let n_out = out.meta.shape()[1];
+        let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+        // Vector loads read x[base / 4] where base = row * stride + the
+        // start of a decoded 4-run. Every k-quant layout decodes runs
+        // of 4 consecutive values starting at a multiple of 4 inside a
+        // 32/256-value block, so base is 4-aligned whenever the row
+        // stride is; `x` is contiguous, so its row stride is k_len. Fall
+        // back to scalar loads otherwise.
+        debug_assert_eq!(x.meta.strides()[0], k_len, "x is contiguous");
+        let vs = if cfg_vec4(config) && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
+        let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
+        kq_gemv_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
+            CubeDim::new_2d(32, rows),
+            vs,
+            w.clone().into_tensor_arg(),
+            w2.clone().into_tensor_arg(),
+            aux.clone().into_tensor_arg(),
+            x.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            codes.0,
+            codes.1,
+            epi,
+            rows,
+            unroll,
         );
-        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
-        best.0
     }
 
     /// One GEMV with epilogue `epi` (see [`kq_gemv_kernel`]); `w2`/`aux`
     /// stand in with `w`/`x` when the epilogue does not read them.
-    #[allow(clippy::too_many_arguments)]
     fn gemv<R: CubeRuntime>(
         x: CubeTensor<R>,
         w: &CubeTensor<R>,
@@ -1136,40 +1164,78 @@ mod cube_impl {
         let [m, k_len] = x.meta.shape().dims::<2>();
         let client = x.client.clone();
         let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([m, n_out]));
-        let w2 = w2.unwrap_or(w);
-        let aux = aux.unwrap_or(&x);
-        let launch = |config: u32| {
-            let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
-            // Vector loads read x[base / 4] where base = row * stride + the
-            // start of a decoded 4-run. Every k-quant layout decodes runs
-            // of 4 consecutive values starting at a multiple of 4 inside a
-            // 32/256-value block, so base is 4-aligned whenever the row
-            // stride is; `x` is made contiguous above, so its row stride is
-            // k_len. Fall back to scalar loads otherwise.
-            debug_assert_eq!(x.meta.strides()[0], k_len, "x is contiguous");
-            let vs = if cfg_vec4(config) && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
-            let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-            kq_gemv_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
-                CubeDim::new_2d(32, rows),
-                vs,
-                w.clone().into_tensor_arg(),
-                w2.clone().into_tensor_arg(),
-                aux.clone().into_tensor_arg(),
-                x.clone().into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                codes.0,
-                codes.1,
-                epi,
-                rows,
-                unroll,
-            );
-        };
+        let run = |config: u32| launch_gemv(&x, w, w2.unwrap_or(w), aux.unwrap_or(&x), &out, codes, epi, config);
         let key = (format!("{:?}", x.device), n_out, k_len, codes.0 | (codes.1 << 4) | (epi << 8), u32::from(m > 1));
-        let rows = rows_for(&client, key, &launch);
-        launch(rows);
+        let later = || {
+            let (lx, lw, lo, lw2, laux) = (Like::new(&x), Like::new(w), Like::new(&out), w2.map(Like::new), aux.map(Like::new));
+            let bytes = lx.bytes() + lw.bytes() + lo.bytes() + lw2.as_ref().map_or(0, Like::bytes) + laux.as_ref().map_or(0, Like::bytes);
+            let make: MakeRun = Box::new(move || {
+                let (x, w, out, w2, aux) = (lx.make(), lw.make(), lo.make(), lw2.as_ref().map(Like::make), laux.as_ref().map(Like::make));
+                Box::new(move |config| launch_gemv(&x, &w, w2.as_ref().unwrap_or(&w), aux.as_ref().unwrap_or(&x), &out, codes, epi, config))
+            });
+            (bytes, make)
+        };
+        run(rows_for(&client, key, &run, later));
         out
+    }
+
+    /// One [`kq_gemv3_kernel`] launch: `[a, b, c, ba, bb, bc]`, and their
+    /// outputs.
+    fn launch_gemv3<R: CubeRuntime>(x: &CubeTensor<R>, w: &[CubeTensor<R>; 6], outs: &[CubeTensor<R>; 3], codes: u32, has: u32, config: u32) {
+        let k_len = x.meta.shape()[1];
+        let total: usize = outs.iter().map(|o| o.meta.shape()[1]).sum();
+        let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+        // Loads are 4-aligned as in [`launch_gemv`]; row 0 starts at 0.
+        let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
+        let [a, b, c, ba, bb, bc] = w;
+        let [oa, ob, oc] = outs;
+        kq_gemv3_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
+            CubeDim::new_2d(32, rows),
+            vs,
+            a.clone().into_tensor_arg(),
+            b.clone().into_tensor_arg(),
+            c.clone().into_tensor_arg(),
+            ba.clone().into_tensor_arg(),
+            bb.clone().into_tensor_arg(),
+            bc.clone().into_tensor_arg(),
+            x.clone().into_tensor_arg(),
+            oa.clone().into_tensor_arg(),
+            ob.clone().into_tensor_arg(),
+            oc.clone().into_tensor_arg(),
+            [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
+            has,
+            rows,
+            unroll,
+        );
+    }
+
+    /// One [`kq_moe_kernel`] launch.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: &CubeTensor<R>, route: &CubeTensor<R>, out: &CubeTensor<R>, codes: u32, k: usize, epi: u32, config: u32) {
+        let k_len = x.meta.shape()[1];
+        let [rows_out, n_out] = out.meta.shape().dims::<2>();
+        let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
+        let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
+        let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
+        kq_moe_kernel::launch::<R>(
+            &x.client,
+            CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
+            CubeDim::new_2d(32, rows),
+            vs,
+            w.clone().into_tensor_arg(),
+            w2.clone().into_tensor_arg(),
+            route.clone().into_tensor_arg(),
+            x.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            codes & 0xF,
+            codes >> 4,
+            epi,
+            rows,
+            unroll,
+            u32::try_from(k).expect("k fits u32"),
+        );
     }
 
     impl<R: CubeRuntime> KQuantGpuOps for CubeBackend<R> {
@@ -1204,34 +1270,20 @@ mod cube_impl {
             let client = x.client.clone();
             let [oa, ob, oc] = outs.map(|n| empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([1, n])));
             let total: usize = outs.iter().sum();
-            let launch = |config: u32| {
-                let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
-                // Loads are 4-aligned as in [`gemv`]; row 0 starts at 0.
-                let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
-                kq_gemv3_kernel::launch::<R>(
-                    &client,
-                    CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
-                    CubeDim::new_2d(32, rows),
-                    vs,
-                    a.clone().into_tensor_arg(),
-                    b.clone().into_tensor_arg(),
-                    c.clone().into_tensor_arg(),
-                    ba.clone().into_tensor_arg(),
-                    bb.clone().into_tensor_arg(),
-                    bc.clone().into_tensor_arg(),
-                    x.clone().into_tensor_arg(),
-                    oa.clone().into_tensor_arg(),
-                    ob.clone().into_tensor_arg(),
-                    oc.clone().into_tensor_arg(),
-                    [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
-                    has,
-                    rows,
-                    unroll,
-                );
-            };
+            let (w, outs) = ([a, b, c, ba, bb, bc], [oa, ob, oc]);
+            let run = |config: u32| launch_gemv3(&x, &w, &outs, codes, has, config);
             let key = (format!("{:?}", x.device), total, k_len, codes | (has << 12) | (3 << 16), 0);
-            let config = rows_for(&client, key, &launch);
-            launch(config);
+            let later = || {
+                let (lx, lw, lo) = (Like::new(&x), w.each_ref().map(Like::new), outs.each_ref().map(Like::new));
+                let bytes = lx.bytes() + lw.iter().chain(&lo).map(Like::bytes).sum::<u64>();
+                let make: MakeRun = Box::new(move || {
+                    let (x, w, outs) = (lx.make(), lw.each_ref().map(Like::make), lo.each_ref().map(Like::make));
+                    Box::new(move |config| launch_gemv3(&x, &w, &outs, codes, has, config))
+                });
+                (bytes, make)
+            };
+            run(rows_for(&client, key, &run, later));
+            let [oa, ob, oc] = outs;
             (oa, ob, oc)
         }
 
@@ -1298,31 +1350,19 @@ mod cube_impl {
             let rows_out = if epi == 3 { t * k } else { t };
             let client = x.client.clone();
             let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([rows_out, n_out]));
-            let launch = |config: u32| {
-                let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
-                let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
-                let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-                kq_moe_kernel::launch::<R>(
-                    &client,
-                    CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
-                    CubeDim::new_2d(32, rows),
-                    vs,
-                    w.clone().into_tensor_arg(),
-                    w2.clone().into_tensor_arg(),
-                    route.clone().into_tensor_arg(),
-                    x.clone().into_tensor_arg(),
-                    out.clone().into_tensor_arg(),
-                    codes & 0xF,
-                    codes >> 4,
-                    epi,
-                    rows,
-                    unroll,
-                    u32::try_from(k).expect("k fits u32"),
-                );
-            };
+            let run = |config: u32| launch_moe(&x, &w, &w2, &route, &out, codes, k, epi, config);
             let key = (format!("{:?}", x.device), n_out, k_len, codes | (epi << 8) | ((k as u32) << 12), u32::from(m > k));
-            let rows = rows_for(&client, key, &launch);
-            launch(rows);
+            let later = || {
+                // The routes say which experts are read: real ones.
+                let (lx, lw, lw2, lo, route) = (Like::new(&x), Like::new(&w), Like::new(&w2), Like::new(&out), route.clone());
+                let bytes = [&lx, &lw, &lw2, &lo].map(Like::bytes).iter().sum();
+                let make: MakeRun = Box::new(move || {
+                    let (x, w, w2, out, route) = (lx.make(), lw.make(), lw2.make(), lo.make(), route.clone());
+                    Box::new(move |config| launch_moe(&x, &w, &w2, &route, &out, codes, k, epi, config))
+                });
+                (bytes, make)
+            };
+            run(rows_for(&client, key, &run, later));
             out
         }
 
@@ -1681,6 +1721,46 @@ mod tests {
         }
         KQuantWeight::new(kind, out, inp, bytes).expect("whole blocks")
     }
+
+    /// In a process with idle time to race in, a prompt over shapes it has
+    /// not met is answered without a race, by the same sums; the races then
+    /// run on buffers of their own, and are not run again.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_races_wait_for_idle_time() {
+        use crate::nn::{attn_gpu, kquant, launch};
+        let device = crate::backend::cuda_device();
+        let (out, inp, m) = (224usize, 768usize, 5usize);
+        let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let w = random_weight(Kind::Q4K, out, inp, 3);
+        let p = kquant::param(w.clone(), &device, "gpu-races-wait");
+        let site = kquant::site(&p.id).expect("a site");
+        let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        let q = Tensor::<4>::random([1, 6, m, 32], burn::tensor::Distribution::Default, &device);
+        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, true).reshape([6 * m, 32]);
+        launch::race_later(true);
+        let first = (host(site.forward(x.clone())), host(site.forward(x.clone().slice([0..1]))), host(attend()));
+        assert!(launch::waiting(), "noted, not raced");
+        assert!(!launch::settle(u64::MAX, true, || true).done, "gives way");
+        // The route, the kernel at one row and at several, the attention.
+        let s = launch::settle(u64::MAX, true, || false);
+        assert!(s.done && s.raced >= 3, "{s:?}");
+        let after = (host(site.forward(x.clone())), host(site.forward(x.slice([0..1]))), host(attend()));
+        let again = launch::waiting();
+        launch::race_later(false);
+        assert!(!again, "raced once");
+        let near = |a: &[f32], b: &[f32], by: f32| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= by);
+        let rows = w.dequantize_out_in();
+        let want: Vec<f32> = (0..m * out).map(|i| (0..inp).map(|k| xs[i / out * inp + k] * rows[i % out * inp + k]).sum()).collect();
+        // The terms summed reach a few hundred; see the bound below.
+        let by = 2e-4 * (0..inp).map(|k| (xs[k] * rows[k]).abs()).sum::<f32>().max(1.0) * 4.0;
+        for (y, what) in [(&first, "on the default"), (&after, "raced")] {
+            assert!(near(&y.0, &want, by) && near(&y.1, &want[..out], by), "{what}");
+            assert!(near(&y.2, &first.2, 1e-5), "{what}: attention");
+        }
+    }
+
 
     /// The f16 tensor-core arm: the host's dequantize-then-matmul to f16
     /// rounding of weights and activations (relative error a few 1e-3 of
