@@ -534,7 +534,9 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                     for (k, v) in &kv {
                         q = softmax(q.matmul(k.clone().swap_dims(1, 2)) * 0.01, 2).matmul(v.clone());
                     }
-                    std::hint::black_box(q.sum().into_data());
+                    // Weights that add up to one over values of one.
+                    let (sum, want) = (q.mean().into_data().convert::<f32>().try_into_vec::<f32>().expect("a float")[0], 1.0);
+                    assert!((sum - want).abs() < 0.05, "attention answered {sum}, not {want}");
                 }
             };
             let steps: Vec<_> = devices.iter().map(|(n, d)| (*n, run(d))).collect();
