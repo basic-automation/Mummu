@@ -65,7 +65,7 @@ pub use crate::nn::gdn::{
 #[cfg(test)]
 use crate::nn::gdn::{RecurrenceInputs, gdn_recurrence_chunked, gdn_recurrence_sequential};
 #[cfg(test)]
-use crate::nn::{causal_mask, layer_trace, rope_tables, trace_tensor};
+use crate::nn::{causal_mask, rope_tables};
 
 /// Architecture hyperparameters, read from a GGUF header's `qwen35.*`
 /// metadata (the family currently ships as GGUF; a safetensors `config.json`
@@ -684,7 +684,7 @@ pub fn load_from_gguf_quantized(
     // read as f32 below.
     let (mut model, native) = if policy == QuantPolicy::Off {
         let routed_map = routed.is_some();
-        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device, routed.is_some())
+        crate::import::nativize(model, &f, &|t| gguf_tensor_map_routed(t, trunk, routed_map), &|n| n, &crate::auto::file_id(path), device)
     } else {
         (model, std::collections::HashMap::new())
     };
@@ -1074,91 +1074,6 @@ pub fn pack_actions(
 /// this is not a qwen35 fact. Kept as a path so existing callers do not move.
 pub use crate::partition::ffn_names;
 
-#[cfg(test)]
-/// Verify-mode radial lookahead on? (`MUMMU_TRACE=lookahead`). One env
-/// read per process; anything but `verify` is off — there is no commit mode
-/// until verify-mode acceptance earns it.
-fn lookahead_verify() -> bool {
-    crate::trace::on("lookahead")
-}
-
-#[cfg(test)]
-/// Allocator trace on? (`MUMMU_TRACE=pool`): every prefill span samples the
-/// accelerator's pool after each of its layers there and reports the peaks
-/// — what a request's working set really is, against what the pool keeps.
-/// Each sample waits for the device, so this slows prefill; diagnosis only.
-fn pool_trace() -> bool {
-    crate::trace::on("pool")
-}
-
-#[cfg(test)]
-/// One forward span's pool readings on its accelerator (see [`pool_trace`]).
-#[derive(Default)]
-struct PoolTrace {
-    device: Option<Device>,
-    start: (u64, u64),
-    peak: (u64, u64),
-}
-
-#[cfg(test)]
-impl PoolTrace {
-    /// Sample `device` if it is an accelerator: `(reserved, in_use)`.
-    fn sample(&mut self, device: &Device) {
-        if crate::backend::is_flex(device) {
-            return;
-        }
-        let Some(u) = device.memory_pool_usage() else {
-            return;
-        };
-        let now = (u.bytes_reserved, u.bytes_in_use);
-        if self.device.is_none() {
-            self.device = Some(device.clone());
-            self.start = now;
-        }
-        self.peak = (self.peak.0.max(now.0), self.peak.1.max(now.1));
-    }
-
-    fn report(&mut self, t: usize, past: usize) {
-        let Some(device) = self.device.clone() else {
-            return;
-        };
-        self.sample(&device);
-        let mib = |b: u64| b >> 20;
-        eprintln!(
-            "[mummu] pool trace: span of {t} at {past}: reserved {} -> peak {} MiB, in use {} -> peak {} MiB",
-            mib(self.start.0),
-            mib(self.peak.0),
-            mib(self.start.1),
-            mib(self.peak.1),
-        );
-    }
-}
-
-#[cfg(test)]
-/// Residual-geometry probe on? (`MUMMU_TRACE=residual`).
-fn residual_probe() -> bool {
-    crate::trace::on("residual")
-}
-
-#[cfg(test)]
-/// A scratch copy of one layer's decode state for speculation: tensor
-/// clones are refcounted handles, and burn ops never mutate buffers in
-/// place, so the speculative forward can freely reassign the scratch
-/// struct's fields while the real cache entry stays untouched. Cheap by
-/// construction — this is the "never pollute S" rule made structural.
-fn snapshot_kv(kv: &Qwen35Kv) -> Qwen35Kv {
-    match kv {
-        Qwen35Kv::Attn(k) => Qwen35Kv::Attn(k.clone()),
-        Qwen35Kv::Delta(d) => Qwen35Kv::Delta(DeltaState {
-            conv: d.conv.clone(),
-            state: d.state.clone(),
-            host_conv: d.host_conv.clone(),
-            host_state: d.host_state.clone(),
-            middle: d.middle.clone(),
-        }),
-    }
-}
-
 /// Pack tensor name → parameter path (the pack keeps GGUF names).
 fn pack_param_path(name: &str, trunk_layers: usize) -> Option<String> {
     match name {
@@ -1424,6 +1339,9 @@ pub fn relocate_layers(
     if let Some(&bad) = layers.iter().find(|&&l| l >= trunk) {
         return Err(parse(format!("layer {bad} is past the trunk ({trunk})")));
     }
+    // The graph shares the old weights: drop it before the move (it would
+    // keep them allocated and keep running them), rebuild it after.
+    let tuned = loaded.graph.take().map(|g| crate::auto::GraphTune::of(&g));
     let mut moved = 0usize;
     for entry in &pack.manifest.tensors {
         let Some(path) = pack_param_path(&entry.name, trunk) else {
@@ -1453,6 +1371,11 @@ pub fn relocate_layers(
         return Err(parse(format!(
             "the pack holds no tensors for layers {layers:?}"
         )));
+    }
+    if let Some(t) = tuned {
+        let mut g = crate::onboard::ingest::qwen35(loaded);
+        t.apply(&mut g);
+        loaded.graph = std::sync::OnceLock::from(g);
     }
     Ok(pack.bytes_read())
 }
@@ -1906,15 +1829,6 @@ impl LoadedQwen35 {
         // device-queued work lands wherever the next readback syncs, so read
         // GPU bars as "where the sync happened", not as kernel time.
         let n_layers = self.model.layers.len();
-        // Radial-lookahead carry: layer li+1's speculative post-attn h2,
-        // produced during layer li's drain window on SCRATCH state, and
-        // verified against the exact h2 once li+1 computes it. Verify mode
-        // never uses the speculative value — it only measures how good it
-        // would have been, which is the data that decides whether a commit
-        // mode is ever legal.
-        let mut spec_carry: Option<(usize, Tensor<3>)> = None;
-        let mut tally = LookaheadTally::default();
-        let mut pools = (t > 1 && pool_trace()).then(PoolTrace::default);
         for li in 0..n_layers {
             let layer = &self.model.layers[li];
             // Layers may live on different devices (the dense placement puts
@@ -1952,51 +1866,20 @@ impl LoadedQwen35 {
                 let _s = crate::prof::scope("norm2");
                 layer.post_attn_norm.forward(x.clone())
             };
-            // The exact h2 exists: score the speculative one from the
-            // previous layer's window. Pure measurement — the exact value
-            // is what flows onward, unconditionally.
-            if let Some((idx, spec_h2)) = spec_carry.take()
-                && idx == li
-            {
-                tally.score(spec_h2, &h2);
-            }
             let pending = self.enqueue_remote_ffn(li, &h2);
             let (gate, mut ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
-            // RADIAL LOOKAHEAD (MUMMU_TRACE=lookahead): the dGPU is still
-            // draining this layer's remote FFN on its worker; the main
-            // thread's wait is the window (see `lookahead_trunk`).
-            if lookahead_verify() && pending.is_some() && li + 1 < n_layers && ffn.dims()[1] == 1 {
-                let spec_pos = PositionTables {
-                    cos: &cos,
-                    sin: &sin,
-                    mask: None,
-                    causal_mask: true,
-                };
-                let spec_h2 = self.lookahead_trunk(li, &x, &ffn, &spec_pos, cache);
-                spec_carry = Some((li + 1, spec_h2));
-            }
             if let Some(resolve) = pending {
-                ffn = merge_pending(li, &x, ffn, resolve);
+                if let Some(remote) = resolve() {
+                    let dims = ffn.dims();
+                    ffn = ffn.add(remote.reshape(dims));
+                }
             } else if let Some(pool) = &self.ffn_pool {
                 ffn = self.remote_ffn_sequential(pool, li, h2, gate, ffn);
-            }
-            if layer_trace() {
-                trace_tensor(&format!("ffn_out-{li}"), &ffn);
             }
             {
                 let _s = crate::prof::scope("glue.resid2");
                 x = x.add(ffn);
             }
-            if layer_trace() {
-                trace_residual(li, &x);
-            }
-            if let Some(p) = pools.as_mut() {
-                p.sample(&x.device());
-            }
-        }
-        tally.report();
-        if let Some(mut p) = pools {
-            p.report(t, past);
         }
         // Advance-only calls stop here: every cache (KV, conv window,
         // recurrent state) is updated; the final norm and head are the
@@ -2009,8 +1892,7 @@ impl LoadedQwen35 {
 
     #[cfg(test)]
     /// Layer `li`'s token mixer over the residual `x`: the input norm, then
-    /// gated attention or Gated `DeltaNet` (advancing `kv`), with the block
-    /// output traced under `MUMMU_TRACE=layer`.
+    /// gated attention or Gated `DeltaNet` (advancing `kv`).
     fn attn_step(
         &self,
         li: usize,
@@ -2036,9 +1918,6 @@ impl LoadedQwen35 {
             }
             _ => unreachable!("qwen35 forward: layer/cache kind mismatch"),
         };
-        if layer_trace() {
-            trace_tensor(&format!("block_out-{li}"), &h);
-        }
         h
     }
 
@@ -2061,53 +1940,10 @@ impl LoadedQwen35 {
             .filter(|p| !p.routed())?;
         let [b, tt, hd] = h2.dims();
         let _s = crate::prof::scope("ffn.enqueue");
-        if crate::nn::trace_layer() == Some(li) && tt == 1 {
-            eprintln!("[tl] enqueue {}", crate::nn::trace_us());
-        }
         let xt = h2.clone().reshape([b * tt, hd]);
         let pending = pool.run_dense_pending(li, &xt);
         let pending = pending?;
         Some(move || pending.resolve())
-    }
-
-    #[cfg(test)]
-    /// RADIAL LOOKAHEAD (`MUMMU_TRACE=lookahead`): while the dGPU drains
-    /// layer `li`'s remote FFN, run layer `li+1`'s trunk on the known prefix
-    /// `a = x + local_ffn` now, on SCRATCH state (tensor clones are
-    /// refcounts; burn ops never mutate in place, and the real cache entry
-    /// is untouched). The radial identity makes the parallel component of
-    /// the late remote piece exact under a scalar; what this measures is how
-    /// much the rest matters. Returns layer `li+1`'s speculative post-attn
-    /// normed state.
-    fn lookahead_trunk(
-        &self,
-        li: usize,
-        x: &Tensor<3>,
-        ffn: &Tensor<3>,
-        pos: &PositionTables<'_>,
-        cache: &[Qwen35Kv],
-    ) -> Tensor<3> {
-        let _s = crate::prof::scope("spec.trunk");
-        let cfg = &self.config;
-        let a3 = x.clone().add(ffn.clone());
-        let nxt = &self.model.layers[li + 1];
-        let mut scratch = snapshot_kv(&cache[li + 1]);
-        let sh = nxt.input_norm.forward(a3.clone());
-        let lh_next = self.config.hadamard.as_ref().map(|had| LayerHadamard {
-            consts: had.runtime.on(&sh.device()),
-            folds: had.layers[li + 1],
-        });
-        let sh = match (&nxt.self_attn, &nxt.linear_attn, &mut scratch) {
-            (Some(attn), None, Qwen35Kv::Attn(kv_state)) => {
-                attn.forward_folded(sh, cfg.head_shape(), pos, kv_state, lh_next.as_ref())
-            }
-            (None, Some(delta), Qwen35Kv::Delta(state)) => {
-                delta.forward(sh, &cfg.gdn(), state, lh_next.as_ref())
-            }
-            _ => unreachable!("qwen35 lookahead: layer/cache kind mismatch"),
-        };
-        let spec_x = a3.add(sh);
-        nxt.post_attn_norm.forward(spec_x)
     }
 
     #[cfg(test)]
@@ -2249,65 +2085,6 @@ impl crate::capture::StaticDecode for LoadedQwen35 {
 }
 
 #[cfg(test)]
-/// The lookahead-verify tally (`MUMMU_TRACE=lookahead`): how many layers'
-/// speculative post-attention states were scored, the worst relative
-/// error, and how many landed under each acceptance threshold.
-#[derive(Default)]
-struct LookaheadTally {
-    scored: u32,
-    worst: f32,
-    within_1e3: u32,
-    within_1e2: u32,
-    within_5e2: u32,
-}
-
-#[cfg(test)]
-impl LookaheadTally {
-    /// Score one speculative `spec_h2` against the exact `h2`.
-    fn score(&mut self, spec_h2: Tensor<3>, h2: &Tensor<3>) {
-        let _s = crate::prof::scope("spec.verify");
-        let read = |t: Tensor<3>| -> f32 {
-            t.abs()
-                .max()
-                .into_data()
-                .convert::<f32>()
-                .try_to_vec::<f32>()
-                .map_or(f32::NAN, |v| v[0])
-        };
-        let diff = read(spec_h2.sub(h2.clone()));
-        let scale = read(h2.clone()).max(1e-6);
-        let rel = diff / scale;
-        self.scored += 1;
-        self.worst = self.worst.max(rel);
-        if rel < 1e-3 {
-            self.within_1e3 += 1;
-        }
-        if rel < 1e-2 {
-            self.within_1e2 += 1;
-        }
-        if rel < 5e-2 {
-            self.within_5e2 += 1;
-        }
-    }
-
-    /// Print the tally, if anything was scored.
-    fn report(&self) {
-        if self.scored == 0 {
-            return;
-        }
-        let pct = |k: u32| f64::from(k) * 100.0 / f64::from(self.scored);
-        eprintln!(
-            "[lookahead] verified {} layers: accept@1e-3 {:.0}% | @1e-2 {:.0}% | @5e-2 {:.0}% | worst rel {:.4}",
-            self.scored,
-            pct(self.within_1e3),
-            pct(self.within_1e2),
-            pct(self.within_5e2),
-            self.worst,
-        );
-    }
-}
-
-#[cfg(test)]
 /// The rope tables and mask, built once on the entry device, as a layer on
 /// `device` needs them (a no-op for the entry device itself).
 fn tables_on(
@@ -2332,111 +2109,44 @@ fn tables_on(
     (cos_l, sin_l, mask_l)
 }
 
-#[cfg(test)]
-/// Join the in-flight remote FFN partial (`resolve`, from
-/// [`LoadedQwen35::enqueue_remote_ffn`]) and add it into the local `ffn`;
-/// a partial that never materialized leaves `ffn` as it is.
-fn merge_pending(
-    li: usize,
-    x: &Tensor<3>,
-    ffn: Tensor<3>,
-    resolve: impl FnOnce() -> Option<Tensor<2>>,
-) -> Tensor<3> {
-    let _s = crate::prof::scope("glue.merge");
-    let tl = crate::nn::trace_layer() == Some(li) && ffn.dims()[1] == 1;
-    if tl {
-        eprintln!("[tl] join-start {}", crate::nn::trace_us());
-    }
-    let resolved = {
-        let _s = crate::prof::scope("merge.resolve_call");
-        resolve()
+/// A random-weight toy exercising both layer kinds: layer 1 is full attention
+/// (`(1+1) % 2 == 0`), layers 0 and 2 are `DeltaNet`; for tests elsewhere too.
+#[cfg(any(test, feature = "toy-models"))]
+#[doc(hidden)]
+#[must_use]
+pub fn toy_for_tests(device: &Device) -> LoadedQwen35 {
+    let config = Qwen35Config {
+        vocab_size: 64,
+        context_length: None,
+        hidden_size: 16,
+        num_layers: 3,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 8,
+        intermediate_size: 24,
+        rms_norm_eps: 1e-6,
+        rope_theta: 1e4,
+        rope_dim: 4,
+        full_attention_interval: 2,
+        conv_kernel: 3,
+        d_inner: 12, // 3 v-heads × d_state 4
+        d_state: 4,
+        n_k_heads: 1,
+        n_v_heads: 3,
+        gdn_gate: GdnGate::Silu,
+        gdn_l2: GdnL2::ClampNorm,
+        eos_token_id: EosIds::One(0),
+        hadamard: None,
     };
-    if tl {
-        eprintln!("[tl] join-done {}", crate::nn::trace_us());
+    config.validate().expect("toy config validates");
+    LoadedQwen35 {
+        model: build(&config, device, false),
+        config,
+        tokenizer_config: None,
+        ffn_pool: None,
+        experts: None,
+        graph: std::sync::OnceLock::new(),
     }
-    match resolved {
-        Some(remote) => merge_remote(li, x, ffn, remote),
-        None => ffn,
-    }
-}
-
-#[cfg(test)]
-/// Add the resolved remote FFN partial `remote` `[b·t, hidden]` into the
-/// local `ffn`, with the residual probe and the first-op timing probes
-/// around it.
-fn merge_remote(li: usize, x: &Tensor<3>, ffn: Tensor<3>, remote: Tensor<2>) -> Tensor<3> {
-    let [b, tt, hd] = ffn.dims();
-    let remote = {
-        let _s = crate::prof::scope("merge.reshape");
-        remote.reshape([b, tt, hd])
-    };
-    if residual_probe() && tt == 1 {
-        let a = x.clone().add(ffn.clone());
-        residual_probe_report(li, a, &remote);
-    }
-    // Which operand carries the ~28 ms that lands on the FIRST op after
-    // the worker cycle? Three scoped probes: an op touching only the
-    // local ffn (ambient/first-op effects), an op touching only the
-    // remote partial (its first-use materialization), then the real add.
-    // The 28ms lands in exactly one of these and names its class.
-    {
-        let _s = crate::prof::scope("merge.warm_local");
-        let _ = ffn.clone().add_scalar(0.0);
-    }
-    {
-        let _s = crate::prof::scope("merge.warm_remote");
-        let _ = remote.clone().add_scalar(0.0);
-    }
-    let _s = crate::prof::scope("merge.add");
-    ffn.add(remote)
-}
-
-#[cfg(test)]
-/// Residual-geometry probe (`MUMMU_TRACE=residual`): the radial split
-/// `N(a+b) = alpha*N(a) + rstd(a+b)*(g.*b_perp)` is exact, so lookahead's
-/// commit-mode viability is the size of `b_perp` against `a` — measured,
-/// not argued. `a` is the local prefix `x + ffn`, `remote` the late piece.
-fn residual_probe_report(li: usize, a: Tensor<3>, remote: &Tensor<3>) {
-    let read = |t: Tensor<3>| -> f32 {
-        t.sum()
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .map_or(f32::NAN, |v| v[0])
-    };
-    let dot = read(a.clone().mul(remote.clone()));
-    let na2 = read(a.clone().mul(a));
-    let nb2 = read(remote.clone().mul(remote.clone()));
-    if na2 > 0.0 {
-        let sigma = 1.0 + dot / na2;
-        let bperp2 = (nb2 - dot * dot / na2).max(0.0);
-        // Separate multiply and add (no mul_add): the same arithmetic as
-        // the split it measures.
-        let twice_dot = 2.0 * dot;
-        let alpha = sigma * (na2 / (na2 + nb2 + twice_dot).max(1e-12)).sqrt();
-        eprintln!(
-            "[residual-probe] layer={li} b_over_a={:.4} bperp_over_a={:.4} alpha_minus_1={:+.5}",
-            (nb2 / na2).sqrt(),
-            (bperp2 / na2).sqrt(),
-            alpha - 1.0,
-        );
-    }
-}
-
-#[cfg(test)]
-/// `MUMMU_TRACE=layer`: the residual after layer `li`.
-fn trace_residual(li: usize, x: &Tensor<3>) {
-    let v = x
-        .clone()
-        .into_data()
-        .convert::<f32>()
-        .try_to_vec::<f32>()
-        .unwrap_or_default();
-    let sum: f64 = v.iter().map(|&a| f64::from(a)).sum();
-    eprintln!(
-        "[layer-trace] l_out-{li}: sum={sum:.6} first={:?}",
-        &v[..v.len().min(4)]
-    );
 }
 
 #[cfg(test)]
@@ -2459,43 +2169,11 @@ mod tests {
     /// A toy config exercising both layer kinds: layer 1 is full attention
     /// (`(1+1) % 2 == 0`), layers 0 and 2 are `DeltaNet`.
     fn toy_config() -> Qwen35Config {
-        Qwen35Config {
-            vocab_size: 64,
-            context_length: None,
-            hidden_size: 16,
-            num_layers: 3,
-            num_attention_heads: 2,
-            num_key_value_heads: 1,
-            head_dim: 8,
-            intermediate_size: 24,
-            rms_norm_eps: 1e-6,
-            rope_theta: 1e4,
-            rope_dim: 4,
-            full_attention_interval: 2,
-            conv_kernel: 3,
-            d_inner: 12, // 3 v-heads × d_state 4
-            d_state: 4,
-            n_k_heads: 1,
-            n_v_heads: 3,
-            gdn_gate: GdnGate::Silu,
-            gdn_l2: GdnL2::ClampNorm,
-            eos_token_id: EosIds::One(0),
-            hadamard: None,
-        }
+        toy_for_tests(&crate::backend::cpu_device()).config
     }
 
     fn toy_model() -> LoadedQwen35 {
-        let cfg = toy_config();
-        cfg.validate().expect("toy config validates");
-        let device = crate::backend::cpu_device();
-        LoadedQwen35 {
-            model: build(&cfg, &device, false),
-            config: cfg,
-            tokenizer_config: None,
-            ffn_pool: None,
-            experts: None,
-            graph: std::sync::OnceLock::new(),
-        }
+        toy_for_tests(&crate::backend::cpu_device())
     }
 
     /// A routed toy (`qwen35moe` shape): 4 experts top-2 plus a gated

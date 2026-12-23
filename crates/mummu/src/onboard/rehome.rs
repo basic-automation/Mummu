@@ -73,10 +73,9 @@ pub fn movable(g: &Graph) -> Result<(), String> {
     Ok(())
 }
 
-/// `g`'s parts in order. The token table is one only when something computes
-/// with it or the captured step reads it on the device; a gather of a few
-/// rows is no work, so an untied table of a graph that is never captured
-/// stays on the host.
+/// `g`'s parts in order. An untied token table is one like any other: what
+/// it is worth on the device is timed against the bytes it takes there. A
+/// tied one goes with the head that computes with it.
 #[must_use]
 pub fn parts(g: &Graph) -> Vec<Part> {
     // A cut is where exactly one slot is read later.
@@ -93,7 +92,6 @@ pub fn parts(g: &Graph) -> Vec<Part> {
         cut[i] = i == 0 || (!beside && live.iter().filter(|l| **l).count() == 1);
     }
     let table = g.nodes.iter().position(|n| matches!(n.block, Block::Embed(_)));
-    let uncaptured = g.nodes.iter().any(|n| matches!(n.block, Block::Routed(_) | Block::Ple(_)));
     let tied = tied(g);
     let mut out: Vec<Part> = Vec::new();
     let mut from = 0;
@@ -108,7 +106,7 @@ pub fn parts(g: &Graph) -> Vec<Part> {
             row: nodes.clone().find_map(|i| if let Block::Routed(r) = &g.nodes[i].block { Some(r.layer) } else { None }),
             nodes,
         };
-        let weightless = part.table.is_none() && part.nodes.clone().all(|i| !weighs(&g.nodes[i].block) || Some(i) == table && (tied || uncaptured));
+        let weightless = part.table.is_none() && part.nodes.clone().all(|i| !weighs(&g.nodes[i].block) || Some(i) == table && tied);
         if part.nodes.clone().any(|i| Some(i) == table) && weightless {
             from = to;
             continue; // the gather, on the table's device
@@ -419,4 +417,29 @@ fn check(b: &Block) -> Result<(), String> {
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One rule for every graph's token table: untied, it is a part of its
+    /// own for the plan to weigh, routed graph or not; tied, it goes with the
+    /// head.
+    #[test]
+    fn the_token_table_is_placed_like_any_other_weight() {
+        let host = crate::backend::cpu_device();
+        let table = |g: &Graph| g.nodes.iter().position(|n| matches!(n.block, Block::Embed(_))).expect("a table");
+        let olmoe = crate::onboard::ingest::olmoe(&crate::models::olmoe::toy_for_tests(&host));
+        let at = table(&olmoe);
+        let p = parts(&olmoe);
+        assert!(p[0].nodes.contains(&at) && p.iter().all(|x| x.table.is_none()), "{p:?}");
+        assert!(bytes(&olmoe, &p[0], &host) > 0);
+
+        let qwen2 = crate::onboard::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &host));
+        let at = table(&qwen2);
+        let p = parts(&qwen2);
+        assert!(p.iter().all(|x| !x.nodes.contains(&at)), "{p:?}");
+        assert_eq!(p.last().and_then(|x| x.table), Some(at), "{p:?}");
+    }
 }

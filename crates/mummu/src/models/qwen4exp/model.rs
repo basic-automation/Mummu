@@ -338,17 +338,15 @@ fn ingest(spec: &TrunkSpec, values: Vec<f32>, device: &Device) -> Result<Loaded,
 }
 
 /// The native form of `spec` over the file's blocks `w`: a projection's
-/// site on `device`, the token table's on the host (a gather reads one row
-/// per token; an f32 vocabulary on the accelerator would cost it four layers
-/// of experts). `None`: keep the f32 path.
+/// site on `device`, the token table where every loader puts it
+/// ([`kquant::token_table`]). `None`: keep the f32 path.
 fn native(spec: &TrunkSpec, w: KQuantWeight, device: &Device, group: &str) -> Option<Loaded> {
     match spec.kind {
         Kind::Linear if kquant::supported(device) => Some(Loaded::T2(kquant::param(w, device, group))),
         Kind::Embedding => {
             let id = burn::module::ParamId::new();
-            // Its own group: the precision knob never makes it a float copy.
-            let table = kquant::register(id, w, &crate::backend::cpu_device(), &format!("{group}#embed"));
-            Some(Loaded::T2(Param::initialized(id, table.swap_dims(0, 1))))
+            let shape = [w.out, w.inp];
+            Some(Loaded::T2(Param::initialized(id, kquant::token_table(id, w, device, group, shape))))
         }
         _ => None,
     }

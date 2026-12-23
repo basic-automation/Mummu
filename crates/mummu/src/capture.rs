@@ -42,7 +42,7 @@ use crate::constrain::Constraint;
 use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::models::CausalLm;
 use crate::nn::MAX_CONTEXT_TOKENS;
-use crate::nn::static_kv::{BUCKET, StaticKv, bucket};
+use crate::nn::static_kv::{BUCKET, bucket};
 
 /// A causal LM with a fixed-shape decode step (see the module docs).
 pub trait StaticDecode: CausalLm {
@@ -143,23 +143,6 @@ pub trait StaticState {
     /// graph recorded stay the ones it reads. What keeps a batch's live
     /// sequences in its first slots when one ahead of them finishes.
     fn move_slot(&mut self, from: usize, to: usize);
-}
-
-/// Attention alone: its writes are assignments, nothing to undo.
-impl StaticState for StaticKv {
-    type Mark = ();
-    fn mark(&self) {}
-    fn rewind(&mut self, (): ()) {}
-    fn shape(&self) -> (usize, usize) {
-        let c = self.config();
-        (c.slots, c.max_ctx)
-    }
-    fn resize(&mut self, slots: usize, max_ctx: usize) {
-        Self::resize(self, slots, max_ctx);
-    }
-    fn move_slot(&mut self, from: usize, to: usize) {
-        Self::move_slot(self, from, to);
-    }
 }
 
 /// How the decode steps after the prefill run.

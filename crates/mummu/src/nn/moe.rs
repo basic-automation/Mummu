@@ -872,8 +872,10 @@ pub struct ExpertPool {
     grouped: GroupedRace,
 }
 
-/// The device-routed path's race against the per-expert path, decided once
-/// per pool: 0 racing, 1 device-routed, 2 per-expert.
+/// The device-routed path's race against the per-expert path: 0 racing,
+/// 1 device-routed, 2 per-expert. Auto decides and saves it
+/// ([`crate::auto::moe_route_knob`]); a pool it has not tuned yet races over
+/// its first calls.
 #[derive(Default)]
 struct GroupedRace {
     verdict: std::sync::atomic::AtomicU8,
@@ -1882,13 +1884,19 @@ impl ExpertPool {
         Self::rows_from_energies(&energies, bt, tau, local_energy, keep)
     }
 
-    /// Routing hits since the last call (token-rows served per expert),
-    /// flat layer-major; resets the counters.
+    /// Route on the device where a layer's experts are all there (`true`),
+    /// or on the host (auto's pick; ends the pool's own race).
+    pub fn set_device_routed(&self, on: bool) {
+        self.grouped.verdict.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Count `n` routed rows on `(layer, e)` (what a run records).
     pub fn hits_add(&self, layer: usize, e: usize, n: u64) {
         self.hits[layer][e].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Routing hits since the last call (token-rows served per expert),
+    /// flat layer-major; resets the counters.
     pub fn take_hits(&self) -> Vec<u64> {
         self.hits
             .iter()

@@ -310,7 +310,7 @@ impl Graph {
     /// `t x (past + t)`, and the logits when every row is asked for) would
     /// exceed half the memory available there ([`crate::vram::available_on`]),
     /// then the largest power of two that fits
-    /// (at least 64). Host runs and graphs whose state cannot advance a
+    /// (at least 64, and 64 when the driver does not say). Host runs and graphs whose state cannot advance a
     /// piece at a time run in one shot.
     fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
         if t <= 64 || crate::backend::is_flex(device) || self.state.is_empty() {
@@ -322,9 +322,7 @@ impl Graph {
         super::place::make_room(self, past + t);
         let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let Some(free) = crate::vram::available_on(device).map(|m| m / 2) else {
-            return t;
-        };
+        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
         if bytes(t) <= free {
             return t;
         }

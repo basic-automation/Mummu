@@ -100,17 +100,8 @@ fn measurement_pool(pack: &Pack, layers: usize, epl: usize, device: &Device) -> 
                 .map(|c| {
                     let w = qwen35::load_ffn_clusters(pack, l, &[c], Precision::F32, device)
                         .expect("cluster");
-                    Arc::new(DeviceExpert {
-                        weights: w,
-                        device: device.clone(),
-                        tier: Tier {
-                            device: 0,
-                            precision: Precision::F32,
-                        },
-                        bytes: 0,
-                        native_ok: std::sync::atomic::AtomicBool::new(true),
-                        sites: mummu::nn::kquant::SiteGuard::default(),
-                    }) as Arc<dyn ExpertExec>
+                    let tier = Tier { device: 0, precision: Precision::F32 };
+                    Arc::new(DeviceExpert::new(w, device.clone(), tier, 0)) as Arc<dyn ExpertExec>
                 })
                 .collect()
         })

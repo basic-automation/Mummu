@@ -892,9 +892,6 @@ struct Generator {
     stft: crate::nn::stft::Stft,
     /// Frame-gate thresholds per knob level (calibrated energy quantiles).
     gate_levels: Vec<f32>,
-    /// Distillation: per stage, the noise branch's output then the resblock
-    /// input, each `([c][t], c, t)`.
-    capture: Option<Mutex<Vec<(Vec<f32>, usize, usize)>>>,
 }
 
 /// Frame-gate levels: the fraction of calibration frames below the threshold.
@@ -969,7 +966,6 @@ impl Generator {
             src_b: sb[0],
             stft: crate::nn::stft::Stft::new(N_FFT, HOP, &hann(), &w.device),
             gate_levels: Vec::new(),
-            capture: None,
         })
     }
 
@@ -1080,15 +1076,7 @@ impl Generator {
                 let [b, c, _] = x.dims();
                 x = Tensor::cat(vec![x.clone().slice([0..b, 0..c, 1..2]), x], 2);
             }
-            if let Some(c) = &self.capture {
-                let [_, ch, t] = xs.dims();
-                c.lock().expect("capture").push((readback(xs.clone()).expect("capture readback"), ch, t));
-            }
             x = x + xs;
-            if let Some(c) = &self.capture {
-                let [_, ch, t] = x.dims();
-                c.lock().expect("capture").push((readback(x.clone()).expect("capture readback"), ch, t));
-            }
             if self.resblocks[3 * i].host() {
                 // Int8: one readback, the three blocks on the host, one upload.
                 let [_, c, t] = x.dims();
@@ -2029,94 +2017,6 @@ impl Kokoro {
 
 }
 
-/// One vocoder `AdaINResBlock1`'s parameters, on the host (for the offline
-/// distillation tool). Convs `[co, ci, k]` with weight norm folded; AdaIN
-/// affines as the style-dependent `(gamma, beta)` for a given style.
-#[doc(hidden)]
-pub struct ResBlockParams {
-    pub k: usize,
-    pub dil: [usize; 3],
-    /// Per layer `j`: (weight, bias, [co, ci, k]).
-    pub convs1: Vec<(Vec<f32>, Vec<f32>, [usize; 3])>,
-    pub convs2: Vec<(Vec<f32>, Vec<f32>, [usize; 3])>,
-    /// Per layer: (gamma, beta) for the style.
-    pub adain1: Vec<(Vec<f32>, Vec<f32>)>,
-    pub adain2: Vec<(Vec<f32>, Vec<f32>)>,
-    pub alpha1: Vec<Vec<f32>>,
-    pub alpha2: Vec<Vec<f32>>,
-}
-
-#[doc(hidden)]
-impl Kokoro {
-    /// Distillation: for both vocoder stages, the noise branch's output and
-    /// the resblock input (`[noise0, input0, noise1, input1]`) for one
-    /// sentence (full model, as configured), and the decoder style row.
-    ///
-    /// # Errors
-    /// See [`Self::synth`].
-    pub fn distill_stage_inputs(&mut self, ids: &[u32], style: &[f32]) -> Res<(Vec<f32>, Vec<(Vec<f32>, usize, usize)>)> {
-        self.decoder.generator.capture = Some(Mutex::new(Vec::new()));
-        let r = self.synth(ids, style, 1.0, None);
-        let cap = self.decoder.generator.capture.take().map(|m| m.into_inner().expect("capture")).unwrap_or_default();
-        r?;
-        Ok((style[..STYLE_HALF].to_vec(), cap))
-    }
-
-    /// Distillation: vocoder resblock `idx` (0..6, stage `idx / 3`, kernel
-    /// 3/7/11 for `idx % 3`) with its AdaIN affines for `style`.
-    ///
-    /// # Errors
-    /// A readback fails.
-    pub fn distill_resblock(&self, idx: usize, style: &[f32]) -> Res<ResBlockParams> {
-        let b = &self.decoder.generator.resblocks[idx];
-        let s = Tensor::<2>::from_data(
-            TensorData::new(style[..STYLE_HALF].to_vec(), [1, STYLE_HALF]),
-            (&self.device, crate::backend::float_dtype(&self.device)),
-        );
-        let aff = |fc: &Lin| -> Res<(Vec<f32>, Vec<f32>)> {
-            let h = readback(fc.fwd2(s.clone()))?;
-            let n = h.len() / 2;
-            Ok((h[..n].to_vec(), h[n..].to_vec()))
-        };
-        let convs = |v: &[Conv]| -> Res<Vec<(Vec<f32>, Vec<f32>, [usize; 3])>> {
-            v.iter()
-                .map(|c| {
-                    let (w, b, sh) = conv_host(c)?;
-                    Ok((w, b.unwrap_or_else(|| vec![0.0; sh[0]]), sh))
-                })
-                .collect()
-        };
-        Ok(ResBlockParams {
-            k: b.convs1[0].spec().kernel,
-            dil: [0, 1, 2].map(|j| b.convs1[j].spec().dilation),
-            convs1: convs(&b.convs1)?,
-            convs2: convs(&b.convs2)?,
-            adain1: b.adain1.iter().map(aff).collect::<Res<_>>()?,
-            adain2: b.adain2.iter().map(aff).collect::<Res<_>>()?,
-            alpha1: b.alpha_host.as_ref().map_or_else(Vec::new, |a| a[0].clone()),
-            alpha2: b.alpha_host.as_ref().map_or_else(Vec::new, |a| a[1].clone()),
-        })
-    }
-
-    /// Distillation: the vocoder tail after stage 1's resblocks, as
-    /// `(ups1 [ci, co, k] weight, bias, shape)` (stride 6, padding 3, then a
-    /// left reflection pad of 1) and `(conv_post weight, bias, shape)`
-    /// (padding 3).
-    ///
-    /// # Errors
-    /// A readback fails.
-    #[allow(clippy::type_complexity)]
-    pub fn distill_tail(&self) -> Res<[(Vec<f32>, Vec<f32>, [usize; 3]); 2]> {
-        let g = &self.decoder.generator;
-        let u = &g.ups[1];
-        let uw = u.weight();
-        let ush = uw.dims();
-        let ups = (readback(uw)?, u.bias().map(readback).transpose()?.unwrap_or_default(), ush);
-        let (w, b, sh) = conv_host(&g.conv_post)?;
-        Ok([ups, (w, b.unwrap_or_else(|| vec![0.0; sh[0]]), sh)])
-    }
-}
-
 /// The fine-tuned pruned vocoder (branch-drop level 3): a GitHub release
 /// asset of `basic-automation/mummu-models` (tag `kokoro-v1`; see that
 /// repo's `kokoro/manifest.json`), cached under
@@ -2204,7 +2104,7 @@ impl Kokoro {
 impl Kokoro {
     /// Install (`true`) or remove the fine-tuned pruned vocoder: the
     /// kernel-11 branch dropped, the other branches fine-tuned to match the
-    /// full vocoder (`examples/vocoder-distill.rs`, complex-spectrum loss),
+    /// full vocoder (offline, complex-spectrum loss),
     /// with the full cleanup chain ([`crate::audio::post::Config::clean`])
     /// on its output. This is level 3 of the `kokoro.vocoder.branch_drop`
     /// knob, which [`crate::auto`] picks only when it passes the speech

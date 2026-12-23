@@ -465,9 +465,8 @@ pub fn load_policy(f: &GgufFile) -> crate::quant::QuantPolicy {
 /// Runs on the freshly built (lazy) model BEFORE the store load: a taken
 /// param is replaced by a zero-stride placeholder without ever being
 /// initialized, and the returned map (module path → GGUF tensor name) is
-/// what [`load_gguf`] leaves out of the dequant. `host_table` keeps the
-/// token table on the host whatever `device` is. A no-op off the host or
-/// inside [`with_float_load`].
+/// what [`load_gguf`] leaves out of the dequant. A no-op where there are no
+/// native kernels, or inside [`with_float_load`].
 pub(crate) fn nativize<M: Module>(
     model: M,
     f: &GgufFile,
@@ -475,7 +474,6 @@ pub(crate) fn nativize<M: Module>(
     rename: &dyn Fn(String) -> String,
     group: &str,
     device: &burn::tensor::Device,
-    host_table: bool,
 ) -> (M, std::collections::HashMap<String, String>) {
     use crate::nn::kquant;
     if FLOAT_LOAD.with(std::cell::Cell::get) || !kquant::supported(device) {
@@ -504,7 +502,6 @@ pub(crate) fn nativize<M: Module>(
         f: &'a GgufFile,
         group: &'a str,
         device: &'a burn::tensor::Device,
-        host_table: bool,
     }
     impl burn::module::ModuleMapper for Nat<'_> {
         fn enter_module(&mut self, name: &str, container_type: &str) {
@@ -521,27 +518,16 @@ pub(crate) fn nativize<M: Module>(
             // `enter_module` names a field with its CONTAINER's type, so a
             // Linear's `weight` arrives as ("weight", "Struct:Linear").
             let under_linear = self.linear.last().copied().unwrap_or(false);
-            // A token table on the host (the model's device, or asked for by
-            // a loader whose untied, uncapturable model has better uses for
-            // the accelerator's memory than an f32 vocabulary): gathers dequantize only the rows
-            // they read, and a tied head runs the native kernels over the
-            // same blocks — no f32 copy of the vocabulary is ever resident.
-            // Accelerators keep the device tensor (their gathers and graph
-            // capture read it there).
             let in_embedding = self.embedding.last().copied().unwrap_or(false);
-            let under_embedding = in_embedding && (self.host_table || crate::backend::is_flex(self.device));
             if D != 2 || !(under_linear || in_embedding) || self.path.last().map(String::as_str) != Some("weight") {
                 return param;
-            }
-            if in_embedding && !under_embedding {
-                return self.device_table(param);
             }
             let key = self.path.join(".");
             let Some(&t) = self.table.get(&key) else { return param };
             let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
             // The lazy shape: checking it must not initialize the param.
             let shape = param.lazy_shape();
-            let want = if under_embedding { [out, inp] } else { [inp, out] };
+            let want = if in_embedding { [out, inp] } else { [inp, out] };
             if shape.as_slice() != want {
                 return param;
             }
@@ -550,39 +536,17 @@ pub(crate) fn nativize<M: Module>(
             let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
             let id = param.id;
             drop(param);
-            // A table is its own group: the precision knob over the
-            // linears never materializes a float vocabulary.
-            let group = if under_embedding { format!("{}#embed", self.group) } else { self.group.to_string() };
-            let home = if under_embedding { crate::backend::cpu_device() } else { self.device.clone() };
-            let _ = crate::nn::kquant::register(id, w, &home, &group);
             self.taken.insert(key, t.name.clone());
-            let ph = burn::tensor::Tensor::<D>::zeros([1; D], (&home, crate::backend::float_dtype(&home))).expand(shape);
-            burn::module::Param::initialized(id, ph)
+            let value = if in_embedding {
+                kquant::token_table::<D>(id, w, self.device, self.group, shape)
+            } else {
+                let _ = kquant::register(id, w, self.device, self.group);
+                kquant::blank::<D>(self.device).expand(shape)
+            };
+            burn::module::Param::initialized(id, value)
         }
     }
-    impl Nat<'_> {
-        /// An accelerator's token table, dequantized from the file's blocks
-        /// a slice of rows at a time and uploaded as it goes: the host
-        /// never holds more than one slice of f32 (the store path would
-        /// hold the whole vocabulary, twice, on its way to the device).
-        fn device_table<const D: usize>(&mut self, param: burn::module::Param<burn::tensor::Tensor<D>>) -> burn::module::Param<burn::tensor::Tensor<D>> {
-            let key = self.path.join(".");
-            let Some(&t) = self.table.get(&key) else { return param };
-            let (inp, out) = (t.dims[0] as usize, t.dims[1] as usize);
-            if param.lazy_shape().as_slice() != [out, inp] {
-                return param;
-            }
-            let Some(kind) = crate::nn::kquant::Kind::of(t.dtype) else { return param };
-            let Ok(bytes) = self.f.tensor_mapped(&t.name) else { return param };
-            let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
-            let table = crate::nn::kquant::table_on(&w, self.device).reshape(param.lazy_shape());
-            let id = param.id;
-            drop(param);
-            self.taken.insert(key, t.name.clone());
-            burn::module::Param::initialized(id, table)
-        }
-    }
-    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), embedding: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device, host_table };
+    let mut nat = Nat { path: Vec::new(), linear: Vec::new(), embedding: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device };
     let model = model.map(&mut nat);
     (model, nat.taken)
 }
@@ -613,7 +577,7 @@ pub fn load_gguf<M>(
 where
     M: Module + ModuleSnapshot,
 {
-    let (mut model, native) = nativize(model, f, map, rename, group, device, false);
+    let (mut model, native) = nativize(model, f, map, rename, group, device);
     let skip: std::collections::HashSet<String> = native.values().cloned().collect();
     // The scratch guard (Some only when the payload went to disk) must
     // outlive the load: the store reads that file lazily.

@@ -449,8 +449,10 @@ pub fn load_from_gguf(path: &Path, device: &Device) -> Result<LoadedQwen2, Impor
 
 /// A random-weight toy (`intermediate` wide FFN), for tests elsewhere in
 /// the crate.
-#[cfg(test)]
-pub(crate) fn toy_for_tests(intermediate: usize, device: &Device) -> LoadedQwen2 {
+#[cfg(any(test, feature = "toy-models"))]
+#[doc(hidden)]
+#[must_use]
+pub fn toy_for_tests(intermediate: usize, device: &Device) -> LoadedQwen2 {
     let config = Qwen2Config {
         vocab_size: 64,
         hidden_size: 16,

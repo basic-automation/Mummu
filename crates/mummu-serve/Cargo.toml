@@ -51,6 +51,7 @@ async-stream = { workspace = true }
 http-body = { workspace = true }
 
 [dev-dependencies]
+mummu = { path = "../mummu", default-features = false, features = ["toy-models"] }
 # A real WebSocket client for the chat-over-WebSocket tests: the error frame a
 # GPU failure owes the client has to be proven on the wire. Already in the
 # lock through axum's `ws` feature, at the same version.

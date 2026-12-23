@@ -1467,7 +1467,7 @@ fn measure_device(
     host: bool,
     levels: &[Precision],
 ) -> DeviceModel {
-    let Some(entry) = pack.entry("blk.0.ffn_gate.weight") else {
+    let Some(entry) = super::probe_entry(pack) else {
         return DeviceModel::default();
     };
     let numel = f64_from_usize(entry.shape.iter().product::<usize>());
@@ -2435,7 +2435,7 @@ pub(super) fn before_request(
         // The library's placement: weights go home until this context, and
         // the tower if it is still to come, fit beside the rest.
         let tower = if needs_tower && !super::tower_resident() { super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst) } else { 0 };
-        if m.backend != BackendChoice::Cpu && mummu::onboard::place::before_request(super::graph_mut(&mut m.lm), ctx, tower) {
+        if m.backend != BackendChoice::Cpu && mummu::onboard::place::before_request(m.lm.graph_mut(), ctx, tower) {
             weights_moved();
         }
         return None;
@@ -2671,7 +2671,7 @@ fn tick() {
             } else if on_card {
                 // Idle: follow the card's room and the measured use.
                 let (lm, backend) = (&mut m.lm, m.backend);
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::onboard::place::idle(super::graph_mut(lm)))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::onboard::place::idle(lm.graph_mut()))) {
                     Ok(true) => weights_moved(),
                     Ok(false) => {}
                     Err(p) => failure = Some((key.display().to_string(), backend, crate::recovery::payload_text(&*p))),

@@ -1627,6 +1627,29 @@ pub fn table_on(w: &KQuantWeight, device: &Device) -> Tensor<2> {
     Tensor::cat(parts, 0)
 }
 
+/// The token table `w` as the value (`shape`, `[vocab, width]`) of param
+/// `id`, for a graph loaded on `device`: every loader's one rule for where a
+/// table goes. As floats on an accelerator that has measured room for it (and
+/// for the joined copy while it is built), else as the file's blocks on the
+/// host, where a gather dequantizes only the rows it reads and a tied head
+/// runs over the same blocks. A graph loaded on the host has it there;
+/// [`crate::onboard::place`] then moves it by what it is measured to save.
+#[must_use]
+pub fn token_table<const D: usize>(id: ParamId, w: KQuantWeight, device: &Device, group: &str, shape: impl Into<burn::tensor::Shape>) -> Tensor<D> {
+    let shape = shape.into();
+    if !crate::backend::is_flex(device) {
+        let bytes = (w.out * w.inp * crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device))) as u64;
+        if crate::vram::available_on(device).is_some_and(|free| 2 * bytes <= free) {
+            return table_on(&w, device).reshape(shape);
+        }
+    }
+    let host = crate::backend::cpu_device();
+    // Its own group: the precision knob over the projections never makes a
+    // float copy of the vocabulary.
+    let _ = register(id, w, &host, &format!("{group}#embed"));
+    blank::<D>(&host).expand(shape)
+}
+
 /// The value of a param whose weight is a site: its shape, no bytes.
 fn placeholder(w: &KQuantWeight, device: &Device) -> Tensor<2> {
     blank::<2>(device).expand([w.inp, w.out])
