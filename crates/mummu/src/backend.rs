@@ -1360,7 +1360,7 @@ pub fn return_memory(device: &burn::tensor::Device) {
 /// weight can have (Qwen4-35B: 5.2 GB reserved for prompts that hold a
 /// fraction of it at once). Here tensors of up to 1/256 of the card keep
 /// cubecl's slices and a larger one gets exactly its own size, handed back
-/// to the driver when a larger tensor of another size needs the room.
+/// to the driver when others need the room.
 ///
 /// For the calling stream while nothing transient is live on it, and for
 /// every stream made later. Called where a model is placed; a no-op on the
@@ -1376,7 +1376,9 @@ pub fn tight_memory(device: &burn::tensor::Device) {
             return;
         }
         // cubecl's own pools but for its last page size; what they do not
-        // take goes to the direct one.
+        // take goes to the direct one, which keeps as much for reuse as the
+        // largest page that is left (a prompt's layers ask for the same sizes
+        // again and again).
         let sliced: Vec<(u64, u64)> = now
             .dynamic
             .iter()
@@ -1390,7 +1392,8 @@ pub fn tight_memory(device: &burn::tensor::Device) {
             max_pool_size: None,
             dealloc_period: None,
         });
-        let pools = std::iter::once(empty).chain(slices).chain(std::iter::once(MemoryPoolConfig::Direct { reclaim_at: Some(MemorySize(0)) })).collect();
+        let spare = sliced[..keep].last().map_or(0, |s| s.0);
+        let pools = std::iter::once(empty).chain(slices).chain(std::iter::once(MemoryPoolConfig::Direct { reclaim_at: Some(MemorySize(spare)) })).collect();
         client.memory_cleanup();
         if let Err(e) = client.install_memory_pools(&MemoryPoolsConfig::Explicit(pools)) {
             eprintln!("[mummu] the card's memory keeps its layout on this stream: {e:?}");
