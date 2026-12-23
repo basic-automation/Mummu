@@ -254,7 +254,9 @@ mod tests {
     }
 
     fn run(g: &Graph) -> Vec<f32> {
-        let side = [made([1, 200, 16], 70), made([1, 1, 4], 71), made([1, 1, 50], 72)];
+        // Louder and louder: the first chunks are the quiet ones.
+        let energy = Tensor::from_data(TensorData::new((0..50u8).map(f32::from).collect::<Vec<_>>(), [1, 1, 50]), &crate::backend::cpu_device());
+        let side = [made([1, 400, 16], 70), made([1, 1, 4], 71), energy];
         g.run_all(&[], &side, &crate::backend::cpu_device()).remove(0).into_data().try_into_vec::<f32>().unwrap()
     }
 
