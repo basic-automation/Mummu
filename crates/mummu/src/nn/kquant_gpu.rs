@@ -1758,7 +1758,17 @@ mod tests {
                 let f = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
                 let (whole, slabs) = (f(g.dequantized(x.clone())), f(g.dequantized_by(x.clone(), 7)));
                 assert_eq!(slabs.len(), m * out, "{kind:?} m{m}");
-                assert!(whole.iter().zip(&slabs).all(|(a, b)| (a - b).abs() <= 1e-3 * a.abs().max(1.0)), "{kind:?} m{m}: slabs agree with one piece");
+                // Against the exact product: these matmuls may run in TF32 (10
+                // mantissa bits), whose error follows the terms summed, not
+                // what is left of them after they cancel.
+                for (i, (a, b)) in whole.iter().zip(&slabs).enumerate() {
+                    let (r, o) = (i / out, i % out);
+                    let term = |k: usize| f64::from(xs[r * inp + k]) * f64::from(host[o * inp + k]);
+                    let (want, size) = ((0..inp).map(term).sum::<f64>(), (0..inp).map(|k| term(k).abs()).sum::<f64>());
+                    for (what, got) in [("in one piece", *a), ("in slabs", *b)] {
+                        assert!((f64::from(got) - want).abs() <= 2e-4 * size, "{kind:?} m{m} [{r},{o}] {what}: {got} vs {want} (terms {size})");
+                    }
+                }
                 let y: Vec<f32> = g.gemv(x).into_data().convert::<f32>().try_into_vec().unwrap();
                 for r in 0..m {
                     for o in 0..out {

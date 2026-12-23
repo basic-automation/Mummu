@@ -1993,7 +1993,8 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     // What does not fit the card stays on the host, part by part, so there
     // is nothing here to check: the loader's placement decides from what the
     // card has free when the whole graph is known.
-    let bytes = std::fs::metadata(dir.join(file)).map_or(0, |m| m.len());
+    let path = dir.join(file);
+    let bytes = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
     note_resident(whole, dir, bytes);
     Ok(plan(whole, base_policy))
 }

@@ -1157,7 +1157,8 @@ mod tests {
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for arch in ARCHS {
             let path = toy(arch, Store::F32);
-            assert!(wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: float matrices");
+            // Expert banks run from the file, whatever their format.
+            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), arch != "olmoe", "{arch}: float matrices");
             let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
             let got = open(&import(&path), &|_| Precision::F32);
             assert_eq!(got.layers(), 2, "{arch}");
