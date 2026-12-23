@@ -1276,6 +1276,7 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
         self.knobs.iter().map(|(k, _)| k.clone()).collect()
     }
     fn set_knob(&mut self, knob: usize, setting: usize) {
+        crate::init::checkpoint();
         if let Some((_, f)) = self.knobs.get(knob) {
             f(setting);
             self.set.borrow_mut()[knob] = setting;
@@ -2049,7 +2050,8 @@ pub enum Tuned {
 /// running, and those finished.
 #[derive(Default)]
 struct Background {
-    pending: std::collections::HashSet<String>,
+    /// With what stops each ([`crate::init::cancel`]).
+    pending: std::collections::HashMap<String, crate::init::Stop>,
     done: std::collections::HashSet<String>,
 }
 
@@ -2065,17 +2067,27 @@ thread_local! {
     static BG_POOL: std::cell::RefCell<Option<Arc<rayon::ThreadPool>>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) fn background_queue(id: &str) {
+pub(crate) fn background_queue(id: &str) -> crate::init::Stop {
+    let stop = crate::init::Stop::default();
     if let Ok(mut b) = background().lock() {
-        b.pending.insert(id.to_string());
+        b.pending.insert(id.to_string(), Arc::clone(&stop));
+    }
+    stop
+}
+
+pub(crate) fn background_finish(id: &str, stop: &crate::init::Stop) {
+    if let Ok(mut b) = background().lock() {
+        // Not a newer tune of the same weights.
+        if b.pending.get(id).is_some_and(|s| Arc::ptr_eq(s, stop)) {
+            b.pending.remove(id);
+        }
+        b.done.insert(id.to_string());
     }
 }
 
-pub(crate) fn background_finish(id: &str) {
-    if let Ok(mut b) = background().lock() {
-        b.pending.remove(id);
-        b.done.insert(id.to_string());
-    }
+/// Forget that `id` waits or runs; what stops it, if it did.
+pub(crate) fn background_cancel(id: &str) -> Option<crate::init::Stop> {
+    background().lock().ok()?.pending.remove(id)
 }
 
 pub(crate) fn with_background_pool<T>(pool: Arc<rayon::ThreadPool>, f: impl FnOnce() -> T) -> T {
@@ -2092,8 +2104,8 @@ pub fn tune_ready(weights_id: &str) -> bool {
     background().lock().is_ok_and(|b| b.done.contains(weights_id))
 }
 
-fn background_pending(weights_id: &str) -> bool {
-    background().lock().is_ok_and(|b| b.pending.contains(weights_id))
+pub(crate) fn background_pending(weights_id: &str) -> bool {
+    background().lock().is_ok_and(|b| b.pending.contains_key(weights_id))
 }
 
 /// Tune `m` for this machine (cached). On a non-CPU device pass

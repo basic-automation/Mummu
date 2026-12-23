@@ -520,13 +520,20 @@ fn race(m: &mut Loaded) {
     }
 }
 
-/// The races a loaded model's requests left waiting go with it.
+/// What goes on in the background for a loaded model, and ends with it: the
+/// races its requests left waiting, and the tune on a copy of its weights.
 #[derive(Debug)]
-pub(super) struct WaitingRaces;
+pub(super) struct Background {
+    /// The weights' ([`mummu::auto::file_id`]).
+    pub(super) id: String,
+}
 
-impl Drop for WaitingRaces {
+impl Drop for Background {
     fn drop(&mut self) {
         mummu::home::HOME.run(mummu::nn::launch::forget);
+        mummu::init::cancel(&self.id);
+        // The model went before this, and freed host memory with it.
+        mummu::flex::give_back();
     }
 }
 

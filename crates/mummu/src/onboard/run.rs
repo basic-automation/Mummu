@@ -568,6 +568,7 @@ impl Graph {
         let mut ahead: Option<(usize, Tensor<3>)> = None;
         let end = span.end;
         for ni in span {
+            crate::init::checkpoint();
             let n = &self.nodes[ni];
             let _s = crate::prof::scope(n.block.name());
             let nd = n.device.as_ref().unwrap_or(device);

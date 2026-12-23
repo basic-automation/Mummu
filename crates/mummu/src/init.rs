@@ -4,6 +4,60 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Says a background tune is no longer wanted.
+pub(crate) type Stop = Arc<AtomicBool>;
+
+thread_local! {
+    /// The one of the tune this thread runs.
+    static STOP: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Has the tune this thread runs been cancelled ([`cancel`])? `false` on
+/// every thread that runs none.
+pub(crate) fn stopped() -> bool {
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+}
+
+/// What a cancelled tune unwinds with.
+struct Cancelled;
+
+/// Where a tune can end early: unwinds to its start, dropping its copy of the
+/// weights on the way, once it was cancelled. A graph asks before every node,
+/// a knob before it changes a weight.
+pub(crate) fn checkpoint() {
+    if stopped() {
+        std::panic::resume_unwind(Box::new(Cancelled));
+    }
+}
+
+/// Run `f` with `stop` as this thread's.
+fn stoppable<T>(stop: Option<Stop>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Stop>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STOP.set(self.0.take());
+        }
+    }
+    let _restore = Restore(STOP.replace(stop));
+    f()
+}
+
+/// Run a tune on `pool`, whose threads then hear of its cancelling too.
+fn on_pool<T: Send>(pool: &rayon::ThreadPool, f: impl FnOnce() -> T + Send) -> T {
+    let stop = STOP.with_borrow(Clone::clone);
+    pool.install(|| stoppable(stop, f))
+}
+
+/// The weights `id` are no longer served: their background tune, waiting or
+/// running, ends at its next node and drops its copy of the model. What it
+/// has cached stays; nothing it was in the middle of is written. The next
+/// load may queue it again at once.
+pub fn cancel(id: &str) {
+    if let Some(stop) = crate::auto::background_cancel(id) {
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A model [`init`] prepares.
 #[derive(Debug, Clone)]
 pub enum InitModel {
@@ -40,7 +94,7 @@ impl InitModel {
     fn tune(&self, pool: &Arc<rayon::ThreadPool>) -> Result<(), String> {
         match self {
             Self::Kokoro(p) => crate::models::kokoro::Kokoro::load_for_tune(p, Arc::clone(pool)).map_err(|e| e.to_string()),
-            Self::Lm(p) => pool.install(|| tune_lm(p)),
+            Self::Lm(p) => on_pool(pool, || tune_lm(p)),
         }
     }
 }
@@ -50,6 +104,7 @@ fn tune_lm(path: &std::path::Path) -> Result<(), String> {
     let device = crate::backend::cpu_device();
     let ob = crate::onboard::onboard_gguf(path, &device, crate::onboard::Options::default())?;
     let tok = ob.tokenizer.ok_or("the GGUF carries no tokenizer")?;
+    checkpoint();
     let prompt = tok.encode(crate::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
     // Its weights leave the registries with it.
     let mut lm = crate::disk::Stored::from(ob.graph);
@@ -63,12 +118,12 @@ pub fn tune_in_background(id: &str, tune: impl FnOnce() -> Result<(), String> + 
     if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return;
     }
-    crate::auto::background_queue(id);
-    drop(spawn(vec![(id.to_string(), Box::new(move |pool: &Arc<rayon::ThreadPool>| pool.install(tune)))]));
+    let stop = crate::auto::background_queue(id);
+    drop(spawn(vec![(id.to_string(), stop, Box::new(move |pool: &Arc<rayon::ThreadPool>| on_pool(pool, tune)))]));
 }
 
-/// One queued tune: the weights id and the work.
-type Job = (String, Box<dyn FnOnce(&Arc<rayon::ThreadPool>) -> Result<(), String> + Send>);
+/// One queued tune: the weights id, what cancels it, and the work.
+type Job = (String, Stop, Box<dyn FnOnce(&Arc<rayon::ThreadPool>) -> Result<(), String> + Send>);
 
 /// What [`init`] returns: the background tune's progress.
 #[derive(Debug)]
@@ -114,8 +169,8 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
     for m in models {
         let id = m.weights_id();
         if !m.tuned(&id) && !off {
-            crate::auto::background_queue(&id);
-            queued.push((id, Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool))));
+            let stop = crate::auto::background_queue(&id);
+            queued.push((id, stop, Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool))));
         }
     }
     spawn(queued)
@@ -134,18 +189,33 @@ fn spawn(queued: Vec<Job>) -> InitHandle {
         .spawn(move || {
             lower_priority();
             let pool = Arc::new(slow_pool());
-            for (id, tune) in queued {
+            for (id, stop, tune) in queued {
                 let t = std::time::Instant::now();
-                match tune(&pool) {
-                    Ok(()) => {
-                        if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
+                let trace = crate::auto::trace_on();
+                let work = std::panic::AssertUnwindSafe(|| {
+                    stoppable(Some(Arc::clone(&stop)), || {
+                        checkpoint();
+                        tune(&pool)
+                    })
+                });
+                match std::panic::catch_unwind(work) {
+                    _ if stop.load(Ordering::Relaxed) => {
+                        if trace {
+                            eprintln!("mummu::init: {id} is no longer served, its tune stopped after {:.1} s", t.elapsed().as_secs_f64());
+                        }
+                    }
+                    Ok(Ok(())) => {
+                        if trace {
                             eprintln!("mummu::init: {id} tuned in {:.1} s (background)", t.elapsed().as_secs_f64());
                         }
-                        crate::auto::background_finish(&id);
+                        crate::auto::background_finish(&id, &stop);
                     }
                     // Models stay on safe defaults.
-                    Err(e) => eprintln!("mummu::init: tuning {id} failed: {e}"),
+                    Ok(Err(e)) => eprintln!("mummu::init: tuning {id} failed: {e}"),
+                    Err(_) => eprintln!("mummu::init: tuning {id} panicked"),
                 }
+                // Its copy of the weights is gone; so are their pages.
+                crate::flex::give_back();
             }
             flag.store(true, Ordering::Release);
         })
@@ -216,9 +286,83 @@ mod tests {
     fn deferred_until_the_background_tune_lands() {
         let id = "init-test-weights";
         assert!(!crate::auto::tune_ready(id));
-        crate::auto::background_queue(id);
+        let stop = crate::auto::background_queue(id);
         assert!(!crate::auto::tune_ready(id));
-        crate::auto::background_finish(id);
+        crate::auto::background_finish(id, &stop);
         assert!(crate::auto::tune_ready(id));
+    }
+
+    /// Unloading a model ends its tune at the next node, with its copy of the
+    /// weights; nothing half-measured is kept, and a load that comes while it
+    /// is still ending gets a tune of its own.
+    #[test]
+    fn a_cancelled_tune_drops_its_copy_and_can_be_queued_again() {
+        use super::{cancel, checkpoint, tune_in_background};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, mpsc};
+        let id = "init-test-cancelled";
+        // Runs until it is cancelled; `copy` is what it holds meanwhile.
+        let start = |copy: &Arc<()>, ends: usize| {
+            let (copy, (began, running), written) = (Arc::clone(copy), mpsc::channel(), format!("{id}-written"));
+            let nodes = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&nodes);
+            tune_in_background(id, move || {
+                let _copy = copy;
+                crate::persist::write(&written, "early");
+                let _ = began.send(());
+                while seen.fetch_add(1, Ordering::Relaxed) < ends {
+                    // As the knob search does: a failed sample is one more
+                    // setting that is not picked.
+                    let _ = std::panic::catch_unwind(checkpoint);
+                    if super::stopped() {
+                        crate::persist::write(&written, "late");
+                    }
+                    checkpoint();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Ok(())
+            });
+            running.recv_timeout(std::time::Duration::from_secs(20)).expect("it runs");
+        };
+        let until = |f: &dyn Fn() -> bool| {
+            let t = std::time::Instant::now();
+            while !f() {
+                assert!(t.elapsed().as_secs() < 20, "still not");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let first = Arc::new(());
+        start(&first, usize::MAX);
+        assert!(crate::auto::background_pending(id));
+        assert_eq!(Arc::strong_count(&first), 2);
+        cancel(id);
+        // At once, whatever the old one still does.
+        assert!(!crate::auto::background_pending(id));
+        let second = Arc::new(());
+        start(&second, 50);
+        assert!(crate::auto::background_pending(id));
+        until(&|| Arc::strong_count(&first) == 1);
+        until(&|| crate::auto::tune_ready(id));
+        until(&|| Arc::strong_count(&second) == 1);
+        assert_eq!(crate::persist::read(&format!("{id}-written")).as_deref(), Some("early"));
+    }
+
+    /// A graph is where a tune spends its time: one that was cancelled stops
+    /// between two nodes, wherever the search stands.
+    #[test]
+    fn a_cancelled_graph_stops_between_two_nodes() {
+        use crate::models::CausalLm as _;
+        let device = crate::backend::cpu_device();
+        let g = crate::onboard::toys::Toy::plain().graph(&device);
+        let forward = || g.forward(&[1, 2, 3], 0, &mut g.new_cache(), &device).dims();
+        let stop = super::Stop::default();
+        super::stoppable(Some(stop.clone()), || {
+            forward();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(forward));
+            assert!(r.is_err_and(|p| p.is::<super::Cancelled>()));
+        });
+        // Whoever else runs it is not concerned.
+        forward();
     }
 }

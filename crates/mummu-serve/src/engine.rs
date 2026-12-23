@@ -70,7 +70,8 @@ pub struct Loaded {
     /// nothing wants it (see `placement::tick`); it answers on the ordinary
     /// step until then.
     racing: Option<mummu::onboard::static_step::Tuning>,
-    _waiting: placement::WaitingRaces,
+    /// Last, so that it goes after everything else has.
+    _background: placement::Background,
 }
 
 impl Loaded {
@@ -579,7 +580,7 @@ fn load_any(
     models_root: &Path,
     device: &Device,
     backend: BackendChoice,
-) -> Result<(Stored, Tokenizer, Option<mummu::onboard::static_step::Tuning>), String> {
+) -> Result<(Stored, Tokenizer, Option<mummu::onboard::static_step::Tuning>, placement::Background), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -626,6 +627,7 @@ fn load_any(
         .get_ids()
         .to_vec();
     let id = mummu::auto::file_id(&weights);
+    let background = placement::Background { id: id.clone() };
     let queue = || match spec.format {
         WeightFormat::Gguf { .. } => drop(mummu::init(None, vec![mummu::InitModel::Lm(weights.clone())])),
         // No GGUF for the library to onboard: it tunes a host copy from the
@@ -650,7 +652,7 @@ fn load_any(
         lm.graph.static_on.store(true, SeqCst);
         racing = None;
     }
-    Ok((lm, tokenizer, racing))
+    Ok((lm, tokenizer, racing, background))
 }
 
 /// The first weights shard of a safetensors checkpoint, whose content
@@ -2641,7 +2643,7 @@ fn load_for_slot(
         drop(loaded);
         return Err(failed_load(&fault.devices, &fault.cause));
     }
-    let (lm, tokenizer, racing) = match loaded {
+    let (lm, tokenizer, racing, background) = match loaded {
         Ok(Ok(parts)) => parts,
         // An eager readback in a loader reports cubecl's failure as text.
         Ok(Err(e)) if recovery::is_device_failure(&e) => {
@@ -2673,7 +2675,7 @@ fn load_for_slot(
         devices: keys,
         exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
         racing,
-        _waiting: placement::WaitingRaces,
+        _background: background,
         reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }
