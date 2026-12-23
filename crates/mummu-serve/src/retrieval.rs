@@ -554,15 +554,13 @@ fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
 fn default_model(task: Task) -> Result<ModelSpec, Failure> {
     let root = models_root();
     let manager = ModelManager::new(root.clone());
-    // Quality order: the retrieval tier's own entries (best first, as the
-    // registry lists them) ahead of the legacy MiniLM.
-    let mut installed: Vec<ModelSpec> = manager
+    // The registry lists them best first.
+    let installed: Vec<ModelSpec> = manager
         .catalog()
         .iter()
         .filter(|s| s.task() == task && engine::is_installed(s, &root))
         .cloned()
         .collect();
-    installed.sort_by_key(|s| u8::from(s.architecture == mummu::registry::Architecture::MiniLm));
     if installed.is_empty() {
         let what = match task {
             Task::Embed => "embedding model (pull harrier-oss-v1-0.6b)",
