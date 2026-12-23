@@ -146,6 +146,11 @@ pub(super) struct BlockActs {
 }
 
 impl BlockActs {
+    /// Values, block sums and scales, laid out as their fields say.
+    pub(super) fn parts(&self) -> (&[i8], &[i32], &[f32]) {
+        (&self.qs, &self.pairs, &self.d)
+    }
+
     /// Quantizes `x [m, inp]` for `kind` into this value's buffers (grown,
     /// never shrunk).
     fn fill(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
@@ -184,8 +189,9 @@ impl BlockActs {
 }
 
 /// `x[m, in] · Wᵀ` as `[m, out]` through panels; `None` when this CPU or
-/// `kind` has no GEMM kernel.
-pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
+/// `kind` has no GEMM kernel. `there`: the last rows of `w`, for the GPU that
+/// holds them to compute meanwhile.
+pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<&super::shared::Held>) -> Option<Vec<f32>> {
     /// Rows whose activation buffers are worth keeping: the largest
     /// micro-batch a prompt is walked in. A longer all-rows forward gives
     /// its buffers back instead of leaving them resident.
@@ -201,30 +207,43 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
     let mut held = ACTS.try_lock().ok();
     let a = held.as_deref_mut().unwrap_or(&mut own);
     a.fill(w.kind, x, m, w.inp);
-    let y = gemm_acts(k, w, a, m);
+    let mut y: Vec<f32> = Vec::with_capacity(m * w.out);
+    let yp = y.as_mut_ptr() as usize;
+    let sent = there.and_then(|h| h.start(a, m));
+    let here = w.out - sent.as_ref().map_or(0, |s| s.rows);
+    gemm_acts(k, w, a, m, 0..here, yp);
+    let put = |r: usize, row: &[u8]| {
+        for (o, v) in row.chunks_exact(4).enumerate() {
+            // SAFETY: row `r < m`, column `here + o < out`; no other task
+            // writes either.
+            unsafe { (yp as *mut f32).add(r * w.out + here + o).write(f32::from_le_bytes([v[0], v[1], v[2], v[3]])) };
+        }
+    };
+    if sent.is_some_and(|s| !s.finish(put)) {
+        gemm_acts(k, w, a, m, here..w.out, yp);
+    }
+    // SAFETY: capacity reserved above, and all `m * out` floats written:
+    // columns `0..here` by the first call, the others by `put` or the second.
+    unsafe { y.set_len(m * w.out) };
     if m > KEEP_ROWS {
         *a = BlockActs::default();
     }
     Some(y)
 }
 
-/// [`gemm`] over quantized activations.
-fn gemm_acts(k: Kernel, w: &KQuantWeight, a: &BlockActs, m: usize) -> Vec<f32> {
+/// Output rows `cols` of [`gemm`] over quantized activations, into the
+/// `[m, out]` floats at `yp`: every element of those columns is written (the
+/// panels cover them, the row chunks the rows).
+fn gemm_acts(k: Kernel, w: &KQuantWeight, a: &BlockActs, m: usize, cols: std::ops::Range<usize>, yp: usize) {
     use rayon::prelude::*;
     let (nb, ns, out) = (a.nb, subs(w.kind), w.out);
-    let mut y: Vec<f32> = Vec::with_capacity(m * out);
-    let yp = y.as_mut_ptr() as usize;
-    // Every element of `y` is written below: the panels cover the columns,
-    // the row chunks the rows.
-    let done = |mut y: Vec<f32>| {
-        // SAFETY: capacity reserved above, all `m * out` floats written.
-        unsafe { y.set_len(m * out) };
-        y
-    };
+    if cols.is_empty() {
+        return;
+    }
     // Enough tasks to keep every thread busy on narrow outputs: split the
     // rows too (each row chunk repacks its panel; the pack is a small
     // fraction of a chunk's dots).
-    let panels = out.div_ceil(NR);
+    let panels = cols.len().div_ceil(NR);
     let want = 16 * rayon::current_num_threads();
     let chunks = want.div_ceil(panels).clamp(1, m.div_ceil(64).max(1));
     let rows = m.div_ceil(chunks);
@@ -233,16 +252,16 @@ fn gemm_acts(k: Kernel, w: &KQuantWeight, a: &BlockActs, m: usize) -> Vec<f32> {
         (0..panels).into_par_iter().for_each_init(
             || Panel::new(nb, ns),
             |p, pi| {
-                let o0 = pi * NR;
+                let o0 = cols.start + pi * NR;
                 p.fill(w, o0);
-                let n = NR.min(out - o0);
+                let n = NR.min(cols.end - o0);
                 // SAFETY: tasks own disjoint columns of `y` `[m, out]`,
                 // which outlives the loop; the kernel was chosen for this
                 // CPU's features.
                 unsafe { k(w.kind, a, p, (yp as *mut f32).add(o0), out, n, 0..m) };
             },
         );
-        return done(y);
+        return;
     }
     // Narrow outputs: rows split too, so every panel is packed once up
     // front (in parallel, into buffers kept between calls) and shared by
@@ -261,21 +280,20 @@ fn gemm_acts(k: Kernel, w: &KQuantWeight, a: &BlockActs, m: usize) -> Vec<f32> {
     }
     shared[..panels].par_iter_mut().enumerate().for_each(|(pi, p)| {
         p.reshape(nb, ns);
-        p.fill(w, pi * NR);
+        p.fill(w, cols.start + pi * NR);
     });
     let packed = &shared[..panels];
     (0..panels * chunks).into_par_iter().for_each(|t| {
         let (pi, ci) = (t / chunks, t % chunks);
-        let o0 = pi * NR;
+        let o0 = cols.start + pi * NR;
         let r = ci * rows..((ci + 1) * rows).min(m);
         if r.is_empty() {
             return;
         }
-        let n = NR.min(out - o0);
+        let n = NR.min(cols.end - o0);
         // SAFETY: tasks own disjoint (rows, columns) of `y`, as above.
         unsafe { k(w.kind, a, &packed[pi], (yp as *mut f32).add(o0), out, n, r) };
     });
-    done(y)
 }
 
 /// Does this CPU have a GEMM kernel?
@@ -728,8 +746,8 @@ mod tests {
         let w = KQuantWeight::new(Kind::Q4K, out, inp, super::super::tests::blocks(Kind::Q4K, out, inp)).expect("blocks");
         let mut s = 9u64;
         let x: Vec<f32> = (0..m * inp).map(|_| (f32::from(super::super::tests::lcg(&mut s)) - 128.0) / 64.0).collect();
-        let Some(one) = gemm(&w, &x, m) else { return };
-        let all: Vec<Vec<f32>> = (0..64).into_par_iter().map(|_| gemm(&w, &x, m).expect("ran above")).collect();
+        let Some(one) = gemm(&w, &x, m, None) else { return };
+        let all: Vec<Vec<f32>> = (0..64).into_par_iter().map(|_| gemm(&w, &x, m, None).expect("ran above")).collect();
         assert!(all.iter().all(|y| *y == one));
     }
 
@@ -756,7 +774,7 @@ mod tests {
                 // SAFETY: columns [o0, o0 + n) of [m, out]; `k` is this CPU's kernel.
                 unsafe { k(w.kind, &a, &p, want.as_mut_ptr().add(o0), w.out, NR.min(w.out - o0), 0..m) };
             }
-            assert_eq!(gemm(w, x, m).expect("a kernel"), want, "{:?}", w.kind);
+            assert_eq!(gemm(w, x, m, None).expect("a kernel"), want, "{:?}", w.kind);
         }
     }
 
@@ -804,7 +822,7 @@ mod tests {
                         assert!((g - e).abs() <= 1e-5 * scale, "{kind:?} m={m} avx2: {g} vs {e}");
                     }
                 }
-                if let Some(got) = gemm(&w, &x, m) {
+                if let Some(got) = gemm(&w, &x, m, None) {
                     for (g, e) in got.iter().zip(&want) {
                         assert!((g - e).abs() <= 1e-5 * scale, "{kind:?} m={m} kernel: {g} vs {e}");
                     }
