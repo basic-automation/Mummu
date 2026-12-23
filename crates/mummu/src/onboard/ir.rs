@@ -15,8 +15,12 @@ use std::sync::atomic::AtomicBool;
 
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 
+use super::layers::MoeLayer;
+use super::styled::Stacks;
+use crate::nn::lstm::BiLstm;
+use crate::nn::stft::Stft;
 use crate::nn::{
-    ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
+    Activation, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
 };
 
 /// A value slot index.
@@ -136,7 +140,8 @@ pub enum Block {
     PosEmbed { pos: Embedding, types: Option<Embedding> },
     RmsNorm(RmsNorm),
     LayerNorm(LayerNorm),
-    Linear(Linear),
+    /// A projection of every row, its columns the experts.
+    Linear(MoeLayer<Linear>),
     /// GQA attention. `output_gate` is read off the loaded `q_proj` width
     /// by the block itself; it is recorded here for the graph's reader.
     Attn {
@@ -169,17 +174,50 @@ pub enum Block {
     Ffn(PartFfn),
     Add,
     Mul,
-    /// Exact (erf) `GELU`.
-    Gelu,
+    /// The first input over the second.
+    Div,
+    Act(Activation),
     /// The lm head over the last (or every, under `logit_rows`) position:
     /// the graph's output, `[rows, vocab]`.
     Head(Head),
     /// The graph's input features (`[b, c, t]` or `[b, t, d]`), given to
     /// the run instead of token ids: an encoder's mel frames.
     Features,
+    /// Input `k` beside the main one ([`Graph::run_all`]).
+    Side(usize),
     /// The shared 1-D conv ([`crate::nn::Conv`], `[b, ci, t]` →
-    /// `[b, co, t']`).
-    Conv(crate::nn::Conv),
+    /// `[b, co, t']`), its channels the experts. `site`: it can run in int8,
+    /// switched with every other of that number ([`crate::auto`]).
+    Conv { layer: MoeLayer<crate::nn::Conv>, site: Option<usize> },
+    /// The shared transposed 1-D conv.
+    ConvT(MoeLayer<ConvT>),
+    /// A bidirectional LSTM over the rows, its directions the experts:
+    /// `[1, t, d]` → `[1, t, 2h]`. `exact`: its output decides how many rows
+    /// follow, so it is never reduced.
+    Lstm { layer: MoeLayer<BiLstm>, exact: bool },
+    /// A norm over time whose scale and shift a projection reads off a style
+    /// row: `(x [1, c, t], style [1, 1, s])`.
+    AdaIn(MoeLayer<Linear>),
+    /// The same over the last axis: `(x [1, t, c], style [1, 1, s])`.
+    AdaNorm(MoeLayer<Linear>),
+    /// Style-conditioned residual conv stacks, averaged: `(x, style,
+    /// energy)`.
+    Stacks(Stacks),
+    /// The inputs joined on axis 1 or 2; a single row joins every row of the
+    /// first.
+    Cat { axis: usize },
+    /// Every value of the last axis `n` times in a row.
+    Repeat(usize),
+    /// `n` values ahead of the last axis, mirrored about its first.
+    ReflectLeft(usize),
+    /// The last axis summed to one value.
+    Sum,
+    /// Samples `[1, 1, l]` → their magnitudes and phases `[1, 2 bins,
+    /// frames]`.
+    Stft(Stft),
+    /// Log-magnitudes and the arcs of phases `[1, 2 bins, frames]` → samples
+    /// `[1, 1, l]`.
+    Istft(Stft),
     /// Swap the time and channel axes (`[b, c, t]` ↔ `[b, t, c]`).
     Transpose,
     /// Learned absolute positions `past..past + t` added (a sliced table,
@@ -237,13 +275,19 @@ pub enum Head {
 }
 
 impl Block {
+    /// A conv on the expert path.
+    #[must_use]
+    pub fn conv(c: crate::nn::Conv) -> Self {
+        Self::Conv { layer: super::layers::conv(c, super::layers::EXPERTS), site: None }
+    }
+
     /// Short name (graph dumps, errors).
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
             Self::Embed(_) => "embed",
             Self::PosEmbed { .. } => "pos_embed",
-            Self::Gelu => "gelu",
+            Self::Act(_) => "act",
             Self::RmsNorm(_) => "rms_norm",
             Self::LayerNorm(_) => "layer_norm",
             Self::Linear(_) => "linear",
@@ -254,9 +298,22 @@ impl Block {
             Self::Ffn(_) => "ffn",
             Self::Add => "add",
             Self::Mul => "mul",
+            Self::Div => "div",
             Self::Head(_) => "head",
             Self::Features => "features",
-            Self::Conv(_) => "conv",
+            Self::Conv { .. } => "conv",
+            Self::Side(_) => "side",
+            Self::ConvT(_) => "conv_t",
+            Self::Lstm { .. } => "lstm",
+            Self::AdaIn(_) => "ada_in",
+            Self::AdaNorm(_) => "ada_norm",
+            Self::Stacks(_) => "stacks",
+            Self::Cat { .. } => "cat",
+            Self::Repeat(_) => "repeat",
+            Self::ReflectLeft(_) => "reflect_left",
+            Self::Sum => "sum",
+            Self::Stft(_) => "stft",
+            Self::Istft(_) => "istft",
             Self::Transpose => "transpose",
             Self::PosSlice(_) => "pos_slice",
             Self::Scale(_) => "scale",
@@ -366,6 +423,9 @@ pub enum Modality {
 pub struct Graph {
     pub nodes: Vec<Node>,
     pub num_slots: usize,
+    /// The slots read when a run is over ([`Graph::run_all`]); empty: the
+    /// last node's.
+    pub outputs: Vec<Slot>,
     /// One entry per state index the nodes name.
     pub state: Vec<StateKind>,
     pub modality: Modality,
@@ -422,7 +482,8 @@ impl Graph {
         let mut pools: Vec<Arc<ExpertPool>> = Vec::new();
         for n in &self.nodes {
             match &n.block {
-                Block::Linear(l) | Block::Head(Head::Linear(l)) => reg(l, group),
+                Block::Linear(l) => reg(l.inner(), group),
+                Block::Head(Head::Linear(l)) => reg(l, group),
                 Block::Attn { attn, .. } => reg(attn, group),
                 Block::Delta { net, .. } => reg(net, group),
                 Block::ShortConv { conv, .. } => reg(&conv.in_proj, group),
@@ -445,6 +506,7 @@ impl Graph {
         Self {
             nodes: Vec::new(),
             num_slots: 0,
+            outputs: Vec::new(),
             state: Vec::new(),
             modality,
             hidden,
@@ -512,6 +574,12 @@ impl Graph {
         // Backward pass: a read is the last one when no later node reads
         // the slot before a later node overwrites it (or the graph ends).
         let mut live = vec![false; self.num_slots];
+        for &s in &self.outputs {
+            if !written.get(s).is_some_and(|w| *w) {
+                return Err(format!("output slot {s} is never written"));
+            }
+            live[s] = true;
+        }
         for n in self.nodes.iter_mut().rev() {
             live[n.output] = false;
             for (k, &s) in n.inputs.iter().enumerate() {
@@ -525,6 +593,20 @@ impl Graph {
             }
         }
         Ok(())
+    }
+
+    /// The nodes of `other`, which keeps no state, behind this one's; returns the slot its last node writes.
+    pub fn append(&mut self, other: Self) -> Slot {
+        let slots = self.num_slots;
+        assert!(other.state.is_empty(), "a part with state keeps its own graph");
+        let last = slots + other.nodes.last().map_or(0, |n| n.output);
+        self.nodes.extend(other.nodes.into_iter().map(|mut n| {
+            n.inputs.iter_mut().for_each(|s| *s += slots);
+            n.output += slots;
+            n
+        }));
+        self.num_slots += other.num_slots;
+        last
     }
 
     /// Name node `i`'s output for the diagnostics.

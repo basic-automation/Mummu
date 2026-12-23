@@ -35,6 +35,9 @@ pub struct Facts {
     pub activation: Option<Activation>,
     /// The epsilon of norms that remove the mean, when the header has none.
     pub layer_eps: Option<f64>,
+    /// A file with fewer layers than its header counts runs each more than
+    /// once.
+    pub shares_layers: bool,
     /// Steps of the convolutions ahead of the layers, when the header does
     /// not say (`stem.strides`).
     pub stem_strides: &'static [usize],
@@ -46,7 +49,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, layer_eps: None, stem_strides: &[], tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
     }
 }
 
@@ -62,6 +65,7 @@ pub fn facts(arch: &str) -> Facts {
         "olmoe" | "qwen2moe" => Facts { renormalize: false, ..d },
         "qwen4exp" => Facts { delta_gate: GdnGate::Sigmoid, ..d },
         "bert" => Facts { causal: false, activation: Some(Activation::Gelu), layer_eps: Some(1e-12), ..d },
+        "albert" => Facts { causal: false, activation: Some(Activation::GeluTanh), layer_eps: Some(1e-12), shares_layers: true, ..d },
         // Torch's default epsilon, which its config does not repeat.
         "whisper" => Facts { activation: Some(Activation::Gelu), layer_eps: Some(1e-5), stem_strides: &[1, 2], ..d },
         // Converted with q and k rows reordered for adjacent pairs.
