@@ -140,7 +140,8 @@ pub fn open(path: &Path, device: &Device) -> Result<Graph, String> {
     if path.is_dir() { onboard_dir(path, device).map_err(|e| e.to_string()) } else { Ok(onboard_gguf(path, device, Options::default())?.graph) }
 }
 
-fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: Options) -> Result<Graph, String> {
+/// The model `x` describes, over the weights of `f`.
+pub(crate) fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: Options) -> Result<Graph, String> {
     let mut g = build::build(x, &mut weights::FileWeights::new(f, x, device, opts.quant)?)?;
     place::place_loaded(&mut g);
     Ok(g)

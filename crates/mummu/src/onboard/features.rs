@@ -214,7 +214,7 @@ pub enum Output {
 #[derive(Clone)]
 pub struct Features {
     pub hidden: usize,
-    /// 0 when it reads frames instead of tokens.
+    /// 0 when it reads frames or rows instead of tokens.
     pub vocab: usize,
     /// Width of the token and position rows: `hidden`, or a narrower one that
     /// is projected to it.
@@ -229,6 +229,9 @@ pub struct Features {
     pub causal: bool,
     /// Learned positions; [`Self::rope`] is then not used.
     pub positions: Option<Learned>,
+    /// The caller gives the first layer's rows, their positions added, and
+    /// each row's rotation beside them (a grid's, not a sequence's).
+    pub given: bool,
     pub rope: Rotary,
     pub scales: Scales,
     pub layers: Vec<Layer>,
@@ -279,12 +282,13 @@ pub struct Want {
 /// that share it, in row order (the order [`Features::tensors`] lists them
 /// in). The last two have a name some layers use for one matrix alone
 /// ([`Names::stacks`]).
-const STACKED: [(&str, &[&str]); 6] = [
+const STACKED: [(&str, &[&str]); 7] = [
     ("hc_attn_down_inject.weight", &["hc_attn_down.weight", "hc_attn_inject.weight"]),
     ("hc_ffn_down_inject.weight", &["hc_ffn_down.weight", "hc_ffn_inject.weight"]),
     ("attn_qkv_gate.weight", &["attn_qkv.weight", "attn_gate.weight"]),
     ("ssm_beta_alpha.weight", &["ssm_beta.weight", "ssm_alpha.weight"]),
     ("attn_qkv.weight", &["attn_q.weight", "attn_k.weight", "attn_v.weight"]),
+    ("attn_qkv.bias", &["attn_q.bias", "attn_k.bias", "attn_v.bias"]),
     ("ffn_up.weight", &["ffn_gate.weight", "ffn_up.weight"]),
 ];
 
@@ -306,7 +310,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 59] = [
+const UNDERSTOOD: [&str; 60] = [
     "vocab_size",
     "context_length",
     "embedding_length",
@@ -362,6 +366,7 @@ const UNDERSTOOD: [&str; 59] = [
     "attention.layer_norm_epsilon",
     "feed_forward.activation",
     "stem.strides",
+    "rows_given",
     "rope.scaling_beta",
     "expert_gating_func",
     "attention.scale",
@@ -524,7 +529,7 @@ impl<'a> Names<'a> {
     fn stacks(&self, l: usize, whole: &str) -> bool {
         let there = |field: &str| self.index.contains_key(format!("blk.{l}.{field}").as_str());
         match whole {
-            "attn_qkv.weight" => !there("ssm_a"),
+            "attn_qkv.weight" | "attn_qkv.bias" => !there("ssm_a"),
             "ffn_up.weight" => !there("ffn_gate.weight") && self.dim(l, whole, 1).is_some_and(|h| self.dim(l, "ffn_down.weight", 0).is_some_and(|w| h == 2 * w)),
             _ => true,
         }
@@ -576,11 +581,13 @@ impl Features {
         m.check()?;
         let blocks = m.need("block_count")?;
         let names = Names::new(f, blocks);
+        let given = m.get("rows_given").and_then(GgufValue::as_bool) == Some(true);
         let stem = names.stem(m.sizes("stem.strides").unwrap_or_else(|| facts.stem_strides.to_vec()))?;
         let table = names.dims("token_embd.weight").filter(|d| d.len() == 2);
         let [width, vocab] = match (&table, stem.last()) {
             (Some(t), None) => [t[0], t[1]].map(|d| usize::try_from(d).unwrap_or(usize::MAX)),
             (None, Some(last)) => [last.out, 0],
+            (None, None) if given => [m.need("embedding_length")?, 0],
             (None, None) => return Err("no token table 'token_embd.weight'".into()),
             (Some(_), Some(_)) => return Err("a token table and a stem for frames: one input is implemented".into()),
         };
@@ -613,7 +620,7 @@ impl Features {
             types: names.dims("token_types.weight").map(|d| d.get(1).and_then(|&n| usize::try_from(n).ok()).unwrap_or(1)),
             normed: names.index.contains_key("token_embd_norm.weight"),
         });
-        if !causal && positions.is_none() {
+        if !causal && positions.is_none() && !given {
             return Err("attention both ways over rotary positions is not implemented".into());
         }
         let heads = m.per_layer("attention.head_count", 0).filter(|&h| h > 0).ok_or("the header has no attention.head_count")?;
@@ -697,6 +704,7 @@ impl Features {
             post,
             causal,
             positions,
+            given,
             rope,
             scales,
             layers,
@@ -960,11 +968,14 @@ impl Features {
                 continue;
             }
             if let Some((i, _)) = part {
-                let (have, rows) = (&f.tensors[i].dims, w.dims[1]);
+                // A bias has a value a row.
+                let have = &f.tensors[i].dims;
+                let flat = w.dims.len() == 1;
+                let rows = w.dims[usize::from(!flat)];
                 let end = stacked.entry(i).or_default();
                 let start = *end;
                 *end += rows;
-                if have.len() != 2 || have[0] != w.dims[0] || have[1] < *end {
+                if have.len() != w.dims.len() || (!flat && have[0] != w.dims[0]) || have[usize::from(!flat)] < *end {
                     return Err(format!("'{}' is {have:?}, its part '{}' is {:?}", f.tensors[i].name, w.name, w.dims));
                 }
                 taken.insert(i);
@@ -987,8 +998,9 @@ impl Features {
             return Err(format!("the file has no '{}' ({:?})", w.name, w.dims));
         }
         for (i, rows) in stacked {
-            if f.tensors[i].dims[1] != rows {
-                return Err(format!("'{}' has {} rows, its parts {rows}", f.tensors[i].name, f.tensors[i].dims[1]));
+            let have = f.tensors[i].dims.last().copied().unwrap_or(0);
+            if have != rows {
+                return Err(format!("'{}' has {have} rows, its parts {rows}", f.tensors[i].name));
             }
         }
         // Draft layers past the first repeat its fields and are not run.

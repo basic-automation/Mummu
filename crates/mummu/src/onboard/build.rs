@@ -335,8 +335,12 @@ impl<'a> Write<'a> {
                     let state = self.g.new_state(StateKind::Index);
                     self.quiet(Block::Indexer { indexer, state }, &[s.inp], s.inp);
                 }
-                let rope = self.x.positions.is_none().then(|| self.rope.clone());
-                (Block::Attn { attn, kind: if self.x.causal { AttnKind::Causal } else { AttnKind::Bidirectional }, shape: a.shape, rope, output_gate: a.output_gate, state, had }, "attn_output")
+                let rope = (self.x.positions.is_none() && !self.x.given).then(|| self.rope.clone());
+                (Block::Attn { attn, kind: match (self.x.causal, self.x.given) {
+                    (true, _) => AttnKind::Causal,
+                    (false, true) => AttnKind::Turned { cos: 0, sin: 1 },
+                    (false, false) => AttnKind::Bidirectional,
+                }, shape: a.shape, rope, output_gate: a.output_gate, state, had }, "attn_output")
             }
             (Mix::ShortConv(conv, kernel), _) => (Block::ShortConv { conv, kernel, state: self.g.new_state(StateKind::Conv) }, "block_out"),
             (Mix::DeltaNet(net), _) => {
@@ -410,9 +414,14 @@ enum Input {
     Tokens(Embedding),
     /// A stem of convolutions over feature frames, a `GELU` after each.
     Frames(Vec<Conv>),
+    /// As the caller gives them.
+    Rows,
 }
 
 fn input(x: &Features, r: &mut Reader<'_>) -> Result<Input, String> {
+    if x.given {
+        return Ok(Input::Rows);
+    }
     if x.stem.is_empty() {
         return Ok(Input::Tokens(Embedding { weight: r.src.table("token_embd.weight")? }));
     }
@@ -512,7 +521,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let modality = match (&head, &input) {
         (Some(_), _) => Modality::CausalLm,
         (None, Input::Tokens(_)) => Modality::Encoder,
-        (None, Input::Frames(_)) => Modality::FeatureEncoder,
+        (None, Input::Frames(_) | Input::Rows) => Modality::FeatureEncoder,
     };
     let mut w = Write::new(x, &rope, modality);
     let s = w.s;
@@ -520,6 +529,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     match &input {
         Input::Tokens(table) if x.streams.is_none() => w.quiet(Block::Embed(table.clone()), &[], first),
         Input::Tokens(table) => w.push(Block::Embed(table.clone()), &[], first, || Tag::new("model.input_embed")),
+        Input::Rows => w.quiet(Block::Features, &[], first),
         Input::Frames(convs) => {
             w.quiet(Block::Features, &[], first);
             for c in convs {
@@ -562,7 +572,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
         Some(Head::Linear(l)) => Some(l.clone()),
         Some(Head::Tied) if draft.is_some() => match &input {
             Input::Tokens(table) => Some(crate::nn::linear_from(crate::nn::kquant::embed_table(&table.weight).transpose(), None)),
-            Input::Frames(_) => return Err("a tied head without a token table".into()),
+            Input::Frames(_) | Input::Rows => return Err("a tied head without a token table".into()),
         },
         _ => None,
     };

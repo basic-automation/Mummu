@@ -70,7 +70,7 @@ the values: native blocks mapped from the file, floats read.
   scores is that gain too, and factors on the parts, the token rows and the
   logits become one factor on the rows, one on the last norm and the norms'
   epsilon.
-- An image tower in the same file is left alone; text does not run through it.
+- An image tower in the same file is left alone; text does not run through it. An `mmproj` file's tower goes through the same builder: `vision::VisionTower` turns pixels into patch rows and rotations, and its layers are a graph that takes them as given (`rows_given`).
 
 `cargo run --release -p mummu --example gguf-info -- --check <files>` says for
 each file whether it loads, as what, or what it is refused for; `load-logits`
