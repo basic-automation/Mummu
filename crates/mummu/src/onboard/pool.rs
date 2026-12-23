@@ -7,11 +7,6 @@ use burn::tensor::{Device, Tensor};
 use super::ir::Graph;
 use crate::embed::Pooling;
 
-/// Causal graphs prefill long inputs this many tokens at a time through
-/// their cache, so attention stays `chunk x (past + chunk)` (exact:
-/// chunked prefill equals one-shot). Graphs without state run in one shot.
-pub const POOL_CHUNK: usize = 512;
-
 /// `ids` pooled to one `[1, hidden]` vector (not normalized).
 ///
 /// # Panics
@@ -20,10 +15,21 @@ pub const POOL_CHUNK: usize = 512;
 pub fn pooled(g: &Graph, ids: &[u32], pooling: Pooling, device: &Device) -> Tensor<2> {
     assert!(!ids.is_empty(), "pooled: empty input");
     let h = g.hidden;
-    let chunk = if g.state.is_empty() { ids.len() } else { POOL_CHUNK };
     let mut cache = g.fresh_cache();
     let (mut past, mut first, mut sum, mut last) = (0, None, None::<Tensor<2>>, None);
-    for piece in ids.chunks(chunk) {
+    while past < ids.len() {
+        let rest = &ids[past..];
+        // A graph with state takes a long input in pieces (exact: each
+        // attends to every row before it), as a prompt does: the host's raced
+        // micro-batch, or what the accelerator has memory for.
+        let n = if g.state.is_empty() {
+            rest.len()
+        } else if crate::backend::is_flex(device) {
+            g.host.micro_batch()
+        } else {
+            g.prefill_chunk(rest.len(), past, device)
+        };
+        let piece = &rest[..n.min(rest.len())];
         let x = g.hidden(piece, past, &mut cache, device); // [1, t, h]
         let t = piece.len();
         match pooling {
