@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use burn::tensor::{Device, Tensor};
 use mummu::models::CausalLm;
-use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::disk::{self, Remote, Stored};
 use mummu::onboard::Graph;
 use mummu::nn::{DeviceExpert, ExpertExec, ExpertPool};
 use mummu::pack::{Pack, Precision, SkipPoint};
@@ -82,7 +82,7 @@ fn encode_prompts(tok: &tokenizers::Tokenizer) -> Vec<Vec<u32>> {
 /// The dense, exact reference: every prompt's first-forward log-probs from
 /// the unpartitioned f32 model.
 fn dense_reference(dir: &Path, device: &Device, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
-    let dense = Stored::open_pack(dir, &Layout::on(device, &|_| Precision::F32), Remote::None).expect("dense load");
+    let dense = Stored::read_pack(dir, device, &|_| Precision::F32, Remote::None).expect("dense load");
     let dense = &dense.graph;
     prompts
         .iter()
@@ -203,9 +203,10 @@ fn main() {
 
     // Measurement model: cluster 0 local, every other cluster remote at f32.
     let far = remote_clusters(&pack, layers, epl, &device);
-    let model = Stored::open_pack(
+    let model = Stored::read_pack(
         &dir,
-        &Layout::on(&device, &|_| Precision::F32),
+        &device,
+        &|_| Precision::F32,
         Remote::Clusters { local: &|_| vec![0], far },
     )
     .expect("partitioned load");

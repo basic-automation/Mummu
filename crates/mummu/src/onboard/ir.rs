@@ -454,6 +454,9 @@ pub struct Graph {
     pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// Which of its weights a device holds, and why ([`super::place`]).
     pub placed: std::sync::Mutex<Option<super::place::State>>,
+    /// The file its weights are read from when placement says where and at
+    /// which precision; `None`: they came with it, at the one they have.
+    pub sources: Option<Arc<super::source::Sources>>,
 }
 
 impl Graph {
@@ -504,6 +507,7 @@ impl Graph {
             host: Arc::default(),
             prefill_pool: Arc::default(),
             placed: std::sync::Mutex::new(None),
+            sources: None,
         }
     }
 

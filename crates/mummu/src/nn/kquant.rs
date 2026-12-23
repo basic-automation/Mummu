@@ -1818,14 +1818,6 @@ impl Site {
         &self.device
     }
 
-    /// This site's blocks again under `id`, on `device`, in this one's
-    /// place: how a native weight moves. The precision setting starts over
-    /// at the file's own blocks.
-    #[must_use]
-    pub(crate) fn registered_on(&self, id: ParamId, device: &Device) -> Tensor<2> {
-        register(id, self.w.clone(), device, &self.group)
-    }
-
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
     #[must_use]
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {

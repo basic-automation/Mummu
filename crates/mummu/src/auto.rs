@@ -486,8 +486,15 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// What the picks made before this tune lost, out of the same budget.
+    static LOST_BEFORE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// The incumbent's sample time this tune (seconds; infinite: unknown).
     static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+}
+
+/// The quality budget the picks before this tune left ([`QUALITY_BUDGET`]).
+fn quality_left() -> f64 {
+    (QUALITY_BUDGET - LOST_BEFORE.get()).max(QUALITY_BUDGET / 100.0)
 }
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
@@ -541,7 +548,7 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
         _ => vec![(out, base)],
     };
     let mut worst: Option<(f64, f64)> = None;
-    let clearly_over = |l: (f64, f64)| l.0 - l.1 > QUALITY_BUDGET;
+    let clearly_over = |l: (f64, f64)| l.0 - l.1 > quality_left();
     for (part, (a, b)) in pairs.into_iter().enumerate() {
         let (Output::Logits { rows: a, vocab }, Output::Logits { rows: b, .. }) = (a, b) else {
             return Ok((out.distance(base), out.ppl_loss(base)));
@@ -578,7 +585,7 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
         }
     }
     let l = worst.unwrap_or((0.0, 0.0));
-    Ok((charged(l) / QUALITY_BUDGET, Some(l)))
+    Ok((charged(l) / quality_left(), Some(l)))
 }
 
 /// A race is decided after one pair when the two times differ by at least
@@ -1745,13 +1752,32 @@ fn race_threads(
 
 /// Race the placements worth it ([`crate::onboard::place::set_arm`]) end to
 /// end, on `graph` itself: a copy of a model that does not fit the card
-/// could not be timed beside it. Nothing to do when everything fits.
+/// could not be timed beside it. Nothing to do when everything fits, unless
+/// its file stores the weights at several levels: those are raced and judged
+/// before it ([`crate::onboard::place::set_level`]).
 ///
 /// The use the hottest experts are chosen by is measured on drawn texts, not
 /// on the sample the arms are timed on, and nothing moves while they are.
 /// The pick saved here is the one the next load starts from.
 fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
     use crate::onboard::place;
+    LOST_BEFORE.set(0.0);
+    // Which of the levels their file stores the weights run at, first: it
+    // decides what fits.
+    if let Some((settings, id)) = place::levels(graph) {
+        let key = format!("{KNOBS_KEY}-loss-{id}");
+        QUALITY_USED.set(f64::NAN);
+        race_moves(graph, id, prompt, device, (place::LEVEL_KNOB, settings), place::set_level, |_, _| Ok(()))?;
+        // The knobs after it are judged against the weights as picked: what
+        // the pick lost is out of their budget.
+        let raced = QUALITY_USED.replace(0.0);
+        if raced.is_nan() {
+            LOST_BEFORE.set(crate::persist::read(&key).and_then(|l| l.parse().ok()).unwrap_or(0.0));
+        } else {
+            LOST_BEFORE.set(raced.max(0.0));
+            crate::persist::write(&key, &raced.max(0.0).to_string());
+        }
+    }
     let settings = place::arms(graph);
     if settings == 0 {
         return Ok(());
@@ -1763,12 +1789,26 @@ fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], d
             sample.draw_chunk(&*graph, JUDGE_CHUNKS + chunk, device)?;
         }
     }
+    race_moves(graph, id, prompt, device, (place::KNOB, settings), place::set_arm, place::worth)
+}
+
+/// Tune one knob whose settings (`set`) move the weights of `graph` between
+/// runs of it, nothing else moving them meanwhile.
+fn race_moves(
+    graph: &mut crate::onboard::Graph,
+    id: String,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    (name, settings): (&str, usize),
+    set: fn(&mut crate::onboard::Graph, usize),
+    worth: fn(&crate::onboard::Graph, usize) -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::onboard::place;
     place::hold(graph, true);
-    // Setting an arm moves the graph's own weights, between runs of it.
     let cell = Moving(std::sync::RwLock::new(&mut *graph));
-    let knob = Knob { name: place::KNOB.into(), settings, raced_inside: false };
-    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| place::set_arm(&mut cell.write(), s)))]);
-    m.may = Some(Box::new(|s| place::worth(&cell.read(), s)));
+    let knob = Knob { name: name.into(), settings, raced_inside: false };
+    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| set(&mut cell.write(), s)))]);
+    m.may = Some(Box::new(|s| worth(&cell.read(), s)));
     let r = tune_knobs(&mut m);
     drop(m);
     drop(cell);
@@ -1822,7 +1862,10 @@ fn tune_graph_knobs(
     // pool knobs then race on the weights that will actually run.
     // Float linears (an f32 / bf16 checkpoint's) may go to Q8 or Q4 at
     // load, judged like any lossy knob.
-    graph.register_float_linears(&format!("graph-{id}"));
+    // Those of a file that stores the levels were placed at one.
+    if graph.sources.is_none() {
+        graph.register_float_linears(&format!("graph-{id}"));
+    }
     let float_group = format!("graph-{id}");
     // The host-path alternatives (fused GDN, packed-GEMV limit, twin vs
     // plain i8, …) race with them, judged like any knob.
