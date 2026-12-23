@@ -298,11 +298,9 @@ pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool
     if has_gdn {
         v.push(fused_gdn_knob(p));
     }
-    if super::kernels::vnni_available() || cfg!(target_arch = "aarch64") {
-        // Limit first: the twin-vs-i8 race then runs at the chosen limit.
-        v.push(vnni_limit_knob(p));
-        v.push(twin_gemv_knob(p));
-    }
+    // Limit first: the twin-vs-i8 race then runs at the chosen limit.
+    v.push(vnni_limit_knob(p));
+    v.push(twin_gemv_knob(p));
     v
 }
 

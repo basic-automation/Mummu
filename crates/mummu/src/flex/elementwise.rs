@@ -20,8 +20,9 @@ const PAR_MIN: usize = 1 << 15;
 /// Elements per task of the `SwiGLU` tail (a few microseconds of `exp`).
 const SILU_TASK: usize = 1 << 10;
 
-/// Compiles `$body` for AVX-512, AVX2 + FMA and the baseline, and runs the
-/// widest this CPU has.
+/// Compiles `$body` for AVX-512, AVX2 + FMA and the baseline (on aarch64:
+/// for NEON with and without the integer dot product), and runs the widest
+/// this CPU has.
 macro_rules! simd {
     ($(#[$m:meta])* fn $name:ident($($a:ident: $t:ty),* $(,)?) $body:block) => {
         $(#[$m])*
@@ -45,6 +46,15 @@ macro_rules! simd {
                 if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
                     // SAFETY: the features were detected above.
                     return unsafe { half($($a),*) };
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                #[target_feature(enable = "neon,dotprod")]
+                unsafe fn dotprod($($a: $t),*) { body($($a),*) }
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    // SAFETY: the feature was detected above.
+                    return unsafe { dotprod($($a),*) };
                 }
             }
             body($($a),*)
