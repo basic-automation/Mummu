@@ -341,7 +341,7 @@ impl Graph {
     /// then the largest power of two that fits
     /// (at least 64, and 64 when the driver does not say). Host runs and graphs whose state cannot advance a
     /// piece at a time run in one shot.
-    fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
+    pub(super) fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
         if t <= 64 || crate::backend::is_flex(device) || !self.advances_in_pieces() {
             return t;
         }
