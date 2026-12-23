@@ -1438,10 +1438,11 @@ fn spans_devices(pool: &crate::nn::ExpertPool) -> bool {
 }
 
 /// The GPU a model running on the host may also use (`None`: the run
-/// device is already an accelerator, or the machine has none).
+/// device is already an accelerator, the machine has none, or a served
+/// model has it ([`crate::home::card_is_taken`]).
 #[must_use]
 pub fn accelerator(device: &burn::tensor::Device) -> Option<burn::tensor::Device> {
-    (crate::backend::is_flex(device) && crate::backend::use_gpu()).then(crate::backend::gpu_device)
+    (crate::backend::is_flex(device) && crate::backend::use_gpu() && !crate::home::card_is_taken()).then(crate::backend::gpu_device)
 }
 
 /// [`pool_knobs`] for a model whose layers each have their own pool (a

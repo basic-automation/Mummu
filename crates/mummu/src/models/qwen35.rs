@@ -39,7 +39,9 @@ use burn::module::{Module, Param};
 use burn::nn::{
     Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm,
 };
-use burn::tensor::{Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Tensor};
+#[cfg(test)]
+use burn::tensor::{Int, TensorData};
 #[cfg(test)]
 use mummu_num::f32_from_usize;
 
@@ -2849,7 +2851,7 @@ mod tests {
     #[test]
     fn a_batch_is_charged_what_it_allocates() {
         use crate::batch::{Admission, Batcher};
-        use crate::capture::{StaticDecode, StepMode};
+        use crate::capture::StepMode;
         use crate::decode::SamplerOptions;
         let _serial = crate::flex::gdn::TOGGLE_LOCK
             .write()

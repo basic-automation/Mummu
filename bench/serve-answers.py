@@ -166,9 +166,14 @@ def main():
         s = Server(a.binary, a.backend, name, gguf, work, a.port)
         try:
             t = time.time()
-            s.chat([user("Say hello.")], tokens=8)
-            print(f"  first answer after {time.time() - t:.2f} s (the load in it)")
-            bad = [] if a.no_check else check(s)
+            bad = []
+            try:
+                s.chat([user("Say hello.")], tokens=8)
+                print(f"  first answer after {time.time() - t:.2f} s (the load in it)", flush=True)
+            except Exception as e:  # the requests after it still count
+                print(f"  BAD the first request: {str(e)[:200]}", flush=True)
+                bad.append("the first request")
+            bad += [] if a.no_check else check(s)
             for label, (ttft, rate) in (timing(s, a.time) if a.time else {}).items():
                 f = lambda v, p: f"{statistics.median(v):.{p}f} [{min(v):.{p}f}..{max(v):.{p}f}]"
                 print(f"  TIME {label}: ttft {f(ttft, 1)} ms, decode {f(rate, 1)} tok/s, n={len(ttft)}")

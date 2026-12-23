@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor};
+use burn::tensor::{Device, Tensor};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -578,6 +578,14 @@ impl LoadedQwen3 {
     pub fn last_hidden(&self, ids: &[u32], device: &Device) -> Tensor<2> {
         crate::onboard::pool::pooled(self.onboarded(), ids, crate::embed::Pooling::LastToken, device)
     }
+}
+
+/// [`toy_for_tests`] as the graph a server decodes with, its static step on.
+#[cfg(test)]
+pub(crate) fn toy_graph(device: &Device) -> crate::onboard::Graph {
+    let m = toy_for_tests(device);
+    let _ = m.onboarded();
+    m.graph.into_inner().expect("just built")
 }
 
 /// A small random Qwen3 with no EOS (a decode always runs its full length),

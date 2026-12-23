@@ -90,6 +90,7 @@ impl Stored {
     /// # Errors
     /// As [`crate::onboard::onboard_gguf`].
     pub fn open_gguf(path: &Path, device: &Device) -> Result<Self, String> {
+        taking(device);
         Ok(crate::onboard::onboard_gguf(path, device, crate::onboard::Options::default())?.graph.into())
     }
 
@@ -100,6 +101,7 @@ impl Stored {
     pub fn open_dir(dir: &Path, device: &Device) -> Result<Self, String> {
         use crate::models::{lfm2, olmoe, qwen2, qwen3};
         use crate::onboard::ingest;
+        taking(device);
         let config = std::fs::read(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?;
         let config: serde_json::Value = serde_json::from_slice(&config).map_err(|e| format!("config.json: {e}"))?;
         let graph = match config["model_type"].as_str() {
@@ -175,6 +177,7 @@ impl Stored {
     /// A layer past the trunk, a pack read that fails, or a packed weight
     /// with no source to read again. The layer is then partly moved: reload.
     pub fn relocate(&mut self, l: usize, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision) -> Result<u64, String> {
+        taking(device);
         let nodes = layer_nodes(&self.graph).get(l).cloned().ok_or_else(|| format!("layer {l} is past the trunk"))?;
         let pack = self.pack.as_deref().map(Pack::open).transpose()?;
         self.graph.decode_session = crate::capture::SessionSlot::default();
@@ -309,6 +312,13 @@ impl Stored {
             }
         }
         out
+    }
+}
+
+/// Weights are going onto `device`: a card is then the served model's.
+fn taking(device: &Device) {
+    if !crate::backend::is_flex(device) {
+        crate::home::take_card();
     }
 }
 
@@ -563,6 +573,7 @@ impl<'a> Fill<'a> {
             (_, Some(l)) => (self.layout.layer)(l),
             _ => self.layout.head.clone(),
         };
+        taking(&device);
         let level = stored_level(entry, self.layout.choose).ok_or_else(|| format!("'{}' has no stored level", entry.name))?;
         if D == 2 && !matches!(entry.role, Role::Vector | Role::Conv) {
             let slot = self.partitioned.get(entry.name.as_str());
@@ -1195,9 +1206,11 @@ mod tests {
         for arch in ARCHS {
             let dir = import(&toy(arch, Store::F32));
             let (a, b) = (logits(&open(&dir, &full).graph), logits(&open(&dir, &second_at_q8).graph));
-            assert!(apart(&a, &b) > 0.0, "{arch}: the placements differ");
+            // A routed toy has nothing large enough to pack outside its pool.
+            assert!(arch == "olmoe" || apart(&a, &b) > 0.0, "{arch}: the placements differ");
             let mut m = open(&dir, &full);
-            assert!(m.relocate(1, &host, &second_at_q8).unwrap() > 0);
+            let read = m.relocate(1, &host, &second_at_q8).unwrap();
+            assert!(read > 0 || arch == "olmoe", "{arch}: its weights were re-read");
             assert_eq!(logits(&m.graph), b, "{arch}: moved");
             m.relocate(1, &host, &full).unwrap();
             assert_eq!(logits(&m.graph), a, "{arch}: moved back");
@@ -1225,6 +1238,46 @@ mod tests {
             assert_eq!(logits(&m.graph), before, "{arch}");
             drop(m);
             assert!(kquant::site(&id).is_none(), "{arch}: its blocks stayed behind");
+        }
+    }
+
+    fn answer(m: &Stored, prompt: &[u32], placed: &[crate::vision::Placed], reuse: Option<&crate::reuse::Store>) -> Vec<u32> {
+        let host = crate::backend::cpu_device();
+        let greedy = SamplerOptions::greedy();
+        let on_token = |_| std::ops::ControlFlow::Continue(());
+        pollster::block_on(m.generate(prompt, placed, 8, &greedy, &host, reuse, on_token, None)).expect("answers").ids
+    }
+
+    /// Rows placed over a prompt's tokens are what the trunk reads there:
+    /// the tokens' own rows change nothing, other rows are another prompt.
+    #[test]
+    fn image_rows_stand_in_for_their_tokens_on_any_graph() {
+        let host = crate::backend::cpu_device();
+        let prompt = [5u32, 17, 40, 3, 22, 9];
+        for arch in ARCHS {
+            let m = Stored::open_gguf(&toy(arch, Store::F32), &host).unwrap();
+            let rows = |ids: &[u32]| vec![crate::vision::Placed { at: 2, rows: token_rows(&m.graph, ids, &host).reshape([2, H as usize]) }];
+            assert_eq!(answer(&m, &prompt, &rows(&[40, 3]), None), answer(&m, &prompt, &[], None), "{arch}");
+            let other = answer(&m, &[5, 17, 61, 80, 22, 9], &[], None);
+            assert_eq!(answer(&m, &prompt, &rows(&[61, 80]), None), other, "{arch}");
+        }
+    }
+
+    /// Requests one after another, from any thread, each get what a fresh
+    /// model answers, whatever the one before left behind.
+    #[test]
+    fn different_requests_in_a_row_answer_as_a_fresh_model() {
+        let host = crate::backend::cpu_device();
+        let prompts: [&[u32]; 6] = [&[5, 17, 40], &[9, 3, 22, 61, 7], &[5, 17, 40, 8, 80], &[33], &[5, 17, 40, 8, 80, 2, 4], &[9, 3, 22, 61, 7]];
+        for arch in ARCHS {
+            let path = toy(arch, Store::Blocks);
+            let load = || Stored::open_gguf(&path, &host).unwrap();
+            let m = load();
+            let store = crate::reuse::Store::new(&host);
+            for (i, p) in prompts.iter().enumerate() {
+                let got = std::thread::scope(|s| s.spawn(|| answer(&m, p, &[], Some(&store))).join().unwrap());
+                assert_eq!(got, answer(&load(), p, &[], None), "{arch}: request {i}");
+            }
         }
     }
 
