@@ -3,7 +3,7 @@
 //! Two shapes of embedder exist and both are here:
 //!
 //! - **Encoders** (`all-MiniLM`, BERT-class): bidirectional attention,
-//!   masked-mean pooling — [`crate::models::minilm`].
+//!   mean pooling.
 //! - **Decoder embedders** (`harrier-oss-v1`, `Qwen3-Embedding`): a Qwen3
 //!   trunk run causally, pooled at the **last token** (the `<|endoftext|>`
 //!   their tokenizer appends), L2-normalized, with an instruction prefix on
@@ -26,7 +26,6 @@ use serde_json::Value;
 use tokenizers::Tokenizer;
 
 use crate::import::ImportError;
-use crate::models::minilm;
 
 /// How token states become one sentence vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -274,8 +273,8 @@ pub struct Embedder {
 }
 
 impl Embedder {
-    /// Load the embedder checkpoint in `dir`, dispatching on `config.json`'s
-    /// `model_type`: `bert` → the `MiniLM` encoder, else a decoder's trunk.
+    /// Load the embedder checkpoint in `dir`: an encoder, or a decoder up to
+    /// its final norm, as its files say.
     ///
     /// # Errors
     ///
@@ -284,48 +283,17 @@ impl Embedder {
     /// not an embedder this crate implements, a pooling mode it does not
     /// implement, or a weight load that fails its check.
     pub fn load_from_dir(dir: &Path, device: &Device) -> Result<Self, ImportError> {
-        let cfg_path = crate::import::required_file(dir, "config.json")?;
-        let bytes = std::fs::read(&cfg_path).map_err(|e| ImportError::Parse {
-            file: cfg_path.clone(),
-            reason: e.to_string(),
-        })?;
-        let model_type = serde_json::from_slice::<Value>(&bytes)
-            .ok()
-            .and_then(|v| v.get("model_type")?.as_str().map(str::to_owned))
-            .unwrap_or_default();
         let sentence = SentenceConfig::from_dir(dir)?;
         let tok_path = crate::import::required_file(dir, "tokenizer.json")?;
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| ImportError::Parse {
             file: tok_path.clone(),
             reason: e.to_string(),
         })?;
-        match model_type.as_str() {
-            "bert" => {
-                let lm = minilm::load_from_dir(dir, device)?;
-                let positions = lm.config.max_position_embeddings;
-                Self::assemble(
-                    crate::onboard::ingest::minilm(&lm),
-                    false,
-                    tokenizer,
-                    sentence,
-                    positions,
-                    &tok_path,
-                )
-            }
-            // Any causal decoder: its features are read off its files.
-            _ => {
-                let trunk = crate::onboard::onboard_trunk(dir, device)?;
-                let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
-                Self::assemble(
-                    trunk,
-                    true,
-                    tokenizer,
-                    sentence,
-                    positions,
-                    &tok_path,
-                )
-            }
-        }
+        let trunk = crate::onboard::onboard_trunk(dir, device)?;
+        let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
+        // Only a decoder's last token has seen the whole input.
+        let decoder = !trunk.state.is_empty();
+        Self::assemble(trunk, decoder, tokenizer, sentence, positions, &tok_path)
     }
 
     fn assemble(

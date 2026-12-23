@@ -7,21 +7,38 @@
 use std::sync::Arc;
 
 use burn::module::Param;
-use burn::nn::{Embedding, Linear, RmsNorm};
+use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 use burn::tensor::Tensor;
 
-use super::features::{Attention, Features, FeedForward, Layer, Mixer, Output, QkNorm};
+use super::features::{Attention, CROSS_NORM, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, bias_of};
+use super::moe::PlainMlp;
 use super::ir::{AttnKind, Block, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PartFfn, PleNode, Rope, RoutedFfn, Slot, StateKind, Tag};
 use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
-use crate::nn::{ExpertPool, GatedDeltaNet, GqaAttention, ShortConv, ShortConvConfig, SwiGluMlp};
+use crate::nn::{Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
+
+/// A norm of either kind.
+#[derive(Clone)]
+enum Norm {
+    Rms(RmsNorm),
+    Layer(LayerNorm),
+}
+
+impl Norm {
+    fn block(self) -> Block {
+        match self {
+            Self::Rms(n) => Block::RmsNorm(n),
+            Self::Layer(n) => Block::LayerNorm(n),
+        }
+    }
+}
 
 /// What stands around a layer's two parts: a norm each on the plain
 /// residual, or a mixer each over residual streams.
 enum Around {
-    Norms([RmsNorm; 2]),
+    Norms([Norm; 2]),
     Streams([HyperConnection; 2]),
 }
 
@@ -36,12 +53,14 @@ enum Mix {
 /// router (and the bias on its choice) with the expert every token shares.
 enum Ffn {
     Dense(SwiGluMlp),
+    Plain(PlainMlp),
     Routed { router: Linear, shared: Option<SwiGluMlp>, gate: Option<Param<Tensor<1>>>, bias: Option<Param<Tensor<1>>> },
 }
 
 struct Parts {
     around: Around,
     mix: Mix,
+    cross: Option<(Norm, GqaAttention)>,
     ffn: Ffn,
     ngram: Option<PleBlock>,
 }
@@ -74,8 +93,19 @@ impl Reader<'_> {
     /// part adds to it ([`Scales::part`](super::features::Scales)): the parts
     /// then add as they are, only the token rows are scaled, and a norm sees
     /// no difference with its epsilon in the same units.
-    fn residual_norm(&mut self, name: &str) -> Result<RmsNorm, String> {
-        self.norm_at(name, self.x.eps / f64::from(self.x.scales.part).powi(2))
+    fn residual_norm(&mut self, name: &str) -> Result<Norm, String> {
+        let eps = self.x.eps / f64::from(self.x.scales.part).powi(2);
+        Ok(match self.x.norm {
+            NormKind::Rms => Norm::Rms(self.norm_at(name, eps)?),
+            NormKind::Layer => Norm::Layer(crate::nn::layer_norm_from(self.src.vector(name)?, Some(self.src.vector(&bias_of(name))?), eps)),
+        })
+    }
+
+    /// A table of `width` values a row, read whole.
+    fn rows(&mut self, name: &str, width: usize) -> Result<Embedding, String> {
+        let v = self.src.vector(name)?;
+        let n = v.dims()[0] / width;
+        Ok(Embedding { weight: Param::from_tensor(v.reshape([n, width])) })
     }
 
     fn norm_at(&mut self, name: &str, eps: f64) -> Result<RmsNorm, String> {
@@ -106,16 +136,21 @@ impl Reader<'_> {
         ))
     }
 
+    /// The projections named `{of}_q`, `{of}_k`, ...
+    fn projections(&mut self, of: &str, a: &Attention) -> Result<GqaAttention, String> {
+        Ok(GqaAttention {
+            q_proj: self.biased(&format!("{of}_q"), a.bias)?,
+            k_proj: self.biased(&format!("{of}_k"), a.k_bias)?,
+            v_proj: self.biased(&format!("{of}_v"), a.bias)?,
+            o_proj: self.biased(&format!("{of}_output"), a.out_bias)?,
+            q_norm: a.qk_norm.map(|_: QkNorm| self.norm(&format!("{of}_q_norm.weight"))).transpose()?,
+            k_norm: a.qk_norm.map(|_| self.norm(&format!("{of}_k_norm.weight"))).transpose()?,
+        })
+    }
+
     fn attention(&mut self, l: usize, a: &Attention) -> Result<Mix, String> {
         let b = |f: &str| format!("blk.{l}.{f}");
-        let attn = GqaAttention {
-            q_proj: self.biased(&b("attn_q"), a.bias)?,
-            k_proj: self.biased(&b("attn_k"), a.bias)?,
-            v_proj: self.biased(&b("attn_v"), a.bias)?,
-            o_proj: self.biased(&b("attn_output"), a.out_bias)?,
-            q_norm: a.qk_norm.map(|_: QkNorm| self.norm(&b("attn_q_norm.weight"))).transpose()?,
-            k_norm: a.qk_norm.map(|_| self.norm(&b("attn_k_norm.weight"))).transpose()?,
-        };
+        let attn = self.projections(&b("attn"), a)?;
         let Some(i) = a.indexer.filter(|i| i.ratio > 0) else { return Ok(Mix::Attention(attn, None)) };
         let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
         #[allow(clippy::cast_possible_truncation)]
@@ -159,7 +194,7 @@ impl Reader<'_> {
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
-            Around::Norms([self.residual_norm(&b("attn_norm.weight"))?, self.residual_norm(&b(layer.ffn_norm))?])
+            Around::Norms([self.residual_norm(&b(layer.attn_norm))?, self.residual_norm(&b(layer.ffn_norm))?])
         };
         let mix = match &layer.mixer {
             Mixer::Attention(a) => self.attention(l, a)?,
@@ -172,8 +207,10 @@ impl Reader<'_> {
                 Mix::ShortConv(conv, kernel)
             }
         };
+        let cross = layer.cross.map(|a| Ok::<_, String>((self.residual_norm(&b(CROSS_NORM))?, self.projections(&b("cross_attn"), &a)?))).transpose()?;
         let ffn = match layer.ffn {
             FeedForward::Dense { .. } => Ffn::Dense(self.mlp(l, "")?),
+            FeedForward::Plain { act, bias, .. } => Ffn::Plain(PlainMlp { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act }),
             FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
                 shared: shared.map(|_| self.mlp(l, "_shexp")).transpose()?,
@@ -195,7 +232,7 @@ impl Reader<'_> {
                 Ok(PleBlock::from_weights(weights, e, self.x.streams.map_or(1, |s| s.count), n.kernel, n.dilation, self.x.eps))
             })
             .transpose()?;
-        Ok(Parts { around, mix, ffn, ngram })
+        Ok(Parts { around, mix, cross, ffn, ngram })
     }
 }
 
@@ -245,7 +282,10 @@ impl<'a> Write<'a> {
     fn enter(&mut self, around: &Around, side: usize, li: usize) {
         let s = self.s;
         match around {
-            Around::Norms(n) => self.quiet(Block::RmsNorm(n[side].clone()), &[s.res], s.inp),
+            // Normed on the way out; the part's output slot is not the
+            // residual, so it reads that.
+            Around::Norms(_) if self.x.post => {}
+            Around::Norms(n) => self.quiet(n[side].clone().block(), &[s.res], s.inp),
             Around::Streams(hc) => {
                 self.quiet(Block::HcMix(hc[side].clone()), &[s.res], s.mix);
                 let e = self.x.hidden;
@@ -254,14 +294,22 @@ impl<'a> Write<'a> {
         }
     }
 
+    /// The slot a part reads.
+    fn read(&self) -> Slot {
+        if self.x.post { self.s.res } else { self.s.inp }
+    }
+
     /// A part's output back into the residual.
-    fn leave(&mut self, side: usize, li: usize) {
+    fn leave(&mut self, around: &Around, side: usize, li: usize) {
         let s = self.s;
         match self.x.streams.map(|s| s.count) {
             None => self.push(Block::Add, &[s.res, s.out], s.res, || Tag::new(if side == 1 { format!("l_out-{li}") } else { String::new() })),
             Some(streams) => self.push(Block::HcCombine { streams }, &[s.res, s.out, s.mix], s.res, || {
                 Tag::new(format!("{}-{li}", if side == 1 { "l_last" } else { "hc_combine" })).groups(streams)
             }),
+        }
+        if let (Around::Norms(n), true) = (around, self.x.post) {
+            self.quiet(n[side].clone().block(), &[s.res], s.res);
         }
     }
 
@@ -278,13 +326,13 @@ impl<'a> Write<'a> {
         let had = self.x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(li)? }));
         let (block, name) = match (p.mix, layer.mixer) {
             (Mix::Attention(attn, indexer), Mixer::Attention(a)) => {
-                let state = self.g.new_state(StateKind::Kv);
+                let state = if self.x.causal { self.g.new_state(StateKind::Kv) } else { usize::MAX };
                 if let Some(indexer) = indexer {
                     let state = self.g.new_state(StateKind::Index);
                     self.quiet(Block::Indexer { indexer, state }, &[s.inp], s.inp);
                 }
-                let rope = Some(self.rope.clone());
-                (Block::Attn { attn, kind: AttnKind::Causal, shape: a.shape, rope, output_gate: a.output_gate, state, had }, "attn_output")
+                let rope = self.x.positions.is_none().then(|| self.rope.clone());
+                (Block::Attn { attn, kind: if self.x.causal { AttnKind::Causal } else { AttnKind::Bidirectional }, shape: a.shape, rope, output_gate: a.output_gate, state, had }, "attn_output")
             }
             (Mix::ShortConv(conv, kernel), _) => (Block::ShortConv { conv, kernel, state: self.g.new_state(StateKind::Conv) }, "block_out"),
             (Mix::DeltaNet(net), _) => {
@@ -295,11 +343,17 @@ impl<'a> Write<'a> {
         };
         // llama.cpp's names, which differ between the two residuals.
         let name = if self.x.streams.is_some() { name } else { "block_out" };
-        self.push(block, &[s.inp], s.out, || Tag::new(format!("{name}-{li}")));
-        self.leave(0, li);
+        self.push(block, &[self.read()], s.out, || Tag::new(format!("{name}-{li}")));
+        self.leave(&p.around, 0, li);
+        if let (Some((norm, attn)), Some(a)) = (p.cross, layer.cross) {
+            let memory = self.g.new_state(StateKind::Memory);
+            self.quiet(norm.block(), &[s.res], s.inp);
+            self.quiet(Block::Attn { attn, kind: AttnKind::Cross { memory }, shape: a.shape, rope: None, output_gate: false, state: 0, had: None }, &[s.inp], s.out);
+            self.quiet(Block::Add, &[s.res, s.out], s.res);
+        }
         self.enter(&p.around, 1, li);
-        self.push(ffn, &[s.inp], s.out, || Tag::new(format!("ffn_out-{li}")));
-        self.leave(1, li);
+        self.push(ffn, &[self.read()], s.out, || Tag::new(format!("ffn_out-{li}")));
+        self.leave(&p.around, 1, li);
     }
 
     /// From the residual to the logits. `tap`: a draft head reads the hidden
@@ -308,7 +362,9 @@ impl<'a> Write<'a> {
         let s = self.s;
         let end = match last {
             Last::Norm(n) => {
-                self.quiet(Block::RmsNorm(n), &[s.res], s.res);
+                if let Some(n) = n {
+                    self.quiet(n.block(), &[s.res], s.res);
+                }
                 if tap {
                     self.quiet(Block::Tap, &[s.res], s.res);
                 }
@@ -340,8 +396,44 @@ impl<'a> Write<'a> {
 
 /// What follows the last layer.
 enum Last {
-    Norm(RmsNorm),
+    /// `None`: each part was normed already.
+    Norm(Option<Norm>),
     Streams(HyperConnection),
+}
+
+/// What the first layer's rows come from.
+enum Input {
+    Tokens(Embedding),
+    /// A stem of convolutions over feature frames, a `GELU` after each.
+    Frames(Vec<Conv>),
+}
+
+fn input(x: &Features, r: &mut Reader<'_>) -> Result<Input, String> {
+    if x.stem.is_empty() {
+        return Ok(Input::Tokens(Embedding { weight: r.src.table("token_embd.weight")? }));
+    }
+    let conv = |(i, c): (usize, &super::features::StemConv)| -> Result<Conv, String> {
+        let w = r.src.vector(&format!("conv1d.{i}.weight"))?.reshape([c.out, c.inp, c.kernel]);
+        let side = c.kernel / 2;
+        let spec = ConvSpec::new(c.kernel).with_stride(c.stride).with_pad(Pad::Explicit(side, side));
+        Ok(Conv::new(w, Some(r.src.vector(&format!("conv1d.{i}.bias"))?), spec))
+    };
+    x.stem.iter().enumerate().map(conv).collect::<Result<_, _>>().map(Input::Frames)
+}
+
+/// Learned positions, loaded.
+struct Positions {
+    table: Block,
+    norm: Option<Norm>,
+}
+
+fn positions(x: &Features, r: &mut Reader<'_>, p: super::features::Learned) -> Result<Positions, String> {
+    let pos = r.rows("position_embd.weight", x.hidden)?;
+    let table = match p.types {
+        Some(_) => Block::PosEmbed { pos, types: Some(r.rows("token_types.weight", x.hidden)?) },
+        None => Block::PosSlice(pos),
+    };
+    Ok(Positions { table, norm: p.normed.then(|| r.residual_norm("token_embd_norm.weight")).transpose()? })
 }
 
 /// Whether the final norm takes the logits' divisor: a head is linear in it,
@@ -357,14 +449,21 @@ fn head_divides(x: &Features) -> bool {
 /// A weight `src` does not give, or features that make no runnable graph.
 pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut r = Reader { x, src, host: crate::backend::cpu_device() };
-    let embed = Embedding { weight: r.src.table("token_embd.weight")? };
+    let input = input(x, &mut r)?;
+    let positions = x.positions.map(|p| positions(x, &mut r, p)).transpose()?;
     let mut parts = x.blocks().map(|(l, layer)| r.parts(l, layer)).collect::<Result<Vec<_>, _>>()?;
     let last = match x.streams {
         Some(_) => Last::Streams(r.streams("output_hc", false)?),
         None => {
-            let mut n = r.residual_norm(x.out_norm)?;
-            if head_divides(x) {
-                n.gamma = Param::from_tensor(n.gamma.val().div_scalar(x.scales.logits));
+            let mut n = x.out_norm.map(|n| r.residual_norm(n)).transpose()?;
+            let by = |p: &mut Param<Tensor<1>>| *p = Param::from_tensor(p.val().div_scalar(x.scales.logits));
+            match &mut n {
+                Some(Norm::Rms(n)) if head_divides(x) => by(&mut n.gamma),
+                Some(Norm::Layer(n)) if head_divides(x) => {
+                    by(&mut n.gamma);
+                    n.beta.iter_mut().for_each(by);
+                }
+                _ => {}
             }
             Last::Norm(n)
         }
@@ -388,7 +487,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let draft = (parts.len() > trunk)
         .then(|| -> Result<_, String> {
             let b = |f: &str| format!("blk.{trunk}.nextn.{f}");
-            let input = MtpInput {
+            let start = MtpInput {
                 eh_proj: r.linear(&b("eh_proj.weight"))?,
                 enorm: r.norm(&b("enorm.weight"))?,
                 hnorm: r.norm(&b("hnorm.weight"))?,
@@ -397,28 +496,46 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
             };
             let last = match x.streams {
                 Some(_) => Last::Streams(r.streams(&b("hc_head"), false)?),
-                None => Last::Norm(r.norm(&b("shared_head_norm.weight"))?),
+                None => Last::Norm(Some(Norm::Rms(r.norm(&b("shared_head_norm.weight"))?))),
             };
-            Ok((input, last))
+            Ok((start, last))
         })
         .transpose()?;
     let mut ffns = feed_forwards(x, &mut parts, r.src)?.into_iter();
     let mut parts = parts.into_iter();
 
-    let modality = if head.is_some() { Modality::CausalLm } else { Modality::Encoder };
+    let modality = match (&head, &input) {
+        (Some(_), _) => Modality::CausalLm,
+        (None, Input::Tokens(_)) => Modality::Encoder,
+        (None, Input::Frames(_)) => Modality::FeatureEncoder,
+    };
     let mut w = Write::new(x, &rope, modality);
     let s = w.s;
-    match x.streams {
-        None => w.quiet(Block::Embed(embed.clone()), &[], s.res),
-        Some(_) => w.push(Block::Embed(embed.clone()), &[], s.inp, || Tag::new("model.input_embed")),
-    }
     let first = if x.streams.is_some() { s.inp } else { s.res };
+    match &input {
+        Input::Tokens(table) if x.streams.is_none() => w.quiet(Block::Embed(table.clone()), &[], first),
+        Input::Tokens(table) => w.push(Block::Embed(table.clone()), &[], first, || Tag::new("model.input_embed")),
+        Input::Frames(convs) => {
+            w.quiet(Block::Features, &[], first);
+            for c in convs {
+                w.quiet(Block::Conv(c.shallow()), &[first], first);
+                w.quiet(Block::Gelu, &[first], first);
+            }
+            w.quiet(Block::Transpose, &[first], first);
+        }
+    }
     if let Some(f) = x.folded.as_ref().filter(|f| f.table) {
         w.quiet(Block::Rotate { rot: f.rot.clone(), inverse: true }, &[first], first);
     }
     let table = x.scales.table / x.scales.part;
     if table.to_bits() != 1f32.to_bits() {
         w.quiet(Block::Scale(table), &[first], first);
+    }
+    if let Some(p) = positions {
+        w.quiet(p.table, &[first], first);
+        if let Some(n) = p.norm {
+            w.quiet(n.block(), &[first], first);
+        }
     }
     if let Some(streams) = x.streams {
         w.quiet(Block::HcExpand { streams: streams.count }, &[s.inp], s.res);
@@ -431,16 +548,19 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     // has no token table to tie to).
     let shared = match &head {
         Some(Head::Linear(l)) => Some(l.clone()),
-        Some(Head::Tied) if draft.is_some() => Some(crate::nn::linear_from(crate::nn::kquant::embed_table(&embed.weight).transpose(), None)),
+        Some(Head::Tied) if draft.is_some() => match &input {
+            Input::Tokens(table) => Some(crate::nn::linear_from(crate::nn::kquant::embed_table(&table.weight).transpose(), None)),
+            Input::Frames(_) => return Err("a tied head without a token table".into()),
+        },
         _ => None,
     };
     w.g.max_positions = x.max_positions;
     let mut g = w.tail(last, head, draft.is_some())?;
-    if let (Some((input, last)), Some(layer)) = (draft, &x.draft) {
+    if let (Some((start, last)), Some(layer)) = (draft, &x.draft) {
         let mut w = Write::new(x, &rope, Modality::CausalLm);
         w.named = false;
         w.quiet(Block::Features, &[], s.inp);
-        w.quiet(Block::MtpInput(input), &[s.inp], s.res);
+        w.quiet(Block::MtpInput(start), &[s.inp], s.res);
         let (p, f) = (parts.next().expect("the draft layer"), ffns.next().expect("the draft layer"));
         w.layer(trunk, layer, p, f, None);
         g.mtp = Some(Arc::new(w.tail(last, shared.map(Head::Linear), true)?));
@@ -482,12 +602,15 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         }
         super::moe::convert_folded(&mlps, &folds).into_iter()
     };
+    let plain: Vec<PlainMlp> = parts.iter().filter_map(|p| if let Ffn::Plain(m) = &p.ffn { Some(m.clone()) } else { None }).collect();
+    let mut plain = super::moe::convert_plain(plain).into_iter();
     let mut rows = dense(0..trunk).chain(dense(trunk..parts.len()));
     parts
         .iter()
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
             (Ffn::Dense(_), _) => Ok(Block::Ffn(rows.next().ok_or("one row a dense layer")?)),
+            (Ffn::Plain(_), _) => Ok(Block::Ffn(plain.next().ok_or("one row a plain layer")?)),
             (Ffn::Routed { router, gate, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Block::Routed(RoutedFfn {
                 router: router.clone(),
                 n_experts: experts,

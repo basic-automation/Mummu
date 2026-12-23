@@ -5,7 +5,7 @@
 //! ([`super::features`]). A family that needs nothing special has no entry
 //! and gets [`Facts::default`]; an unknown one is treated the same way.
 
-use crate::nn::GdnGate;
+use crate::nn::{Activation, GdnGate};
 use crate::tok_config::ToolCallConvention;
 
 /// Which components of a head one rotary frequency turns.
@@ -19,7 +19,7 @@ pub enum RopePairs {
 }
 
 /// The facts of one architecture that its file leaves out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
     pub rope_pairs: RopePairs,
     /// Activation on `z` in a Gated `DeltaNet`'s output norm.
@@ -27,6 +27,17 @@ pub struct Facts {
     /// A routed mixture's top-k weights sum to one again, when the header
     /// does not say (`expert_weights_norm`).
     pub renormalize: bool,
+    /// A token sees the ones before it only, when the header does not say
+    /// (`attention.causal`). Frames see each other either way.
+    pub causal: bool,
+    /// Between the two matrices of a feed-forward part without a gate, when
+    /// the header does not say (`feed_forward.activation`).
+    pub activation: Option<Activation>,
+    /// The epsilon of norms that remove the mean, when the header has none.
+    pub layer_eps: Option<f64>,
+    /// Steps of the convolutions ahead of the layers, when the header does
+    /// not say (`stem.strides`).
+    pub stem_strides: &'static [usize],
     /// The tool-call convention a chat template beside the weights must use.
     pub tool_calls: Option<ToolCallConvention>,
     /// Something it computes that no tensor or key shows and no block does.
@@ -35,7 +46,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, layer_eps: None, stem_strides: &[], tool_calls: None, unsupported: None }
     }
 }
 
@@ -50,6 +61,9 @@ pub fn facts(arch: &str) -> Facts {
         "lfm2" => Facts { tool_calls: Some(ToolCallConvention::Lfm), ..d },
         "olmoe" | "qwen2moe" => Facts { renormalize: false, ..d },
         "qwen4exp" => Facts { delta_gate: GdnGate::Sigmoid, ..d },
+        "bert" => Facts { causal: false, activation: Some(Activation::Gelu), layer_eps: Some(1e-12), ..d },
+        // Torch's default epsilon, which its config does not repeat.
+        "whisper" => Facts { activation: Some(Activation::Gelu), layer_eps: Some(1e-5), stem_strides: &[1, 2], ..d },
         // Converted with q and k rows reordered for adjacent pairs.
         "llama" | "mistral3" | "internlm2" | "xverse" | "baichuan" | "ernie4_5" | "ernie4_5-moe" | "granite" | "granitemoe" | "minicpm"
         | "deepseek" | "arctic" | "bailingmoe" | "plm" => Facts { rope_pairs: RopePairs::Adjacent, ..d },

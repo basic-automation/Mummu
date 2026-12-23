@@ -62,6 +62,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
+        (x.stem.clone(), x.norm, x.post, x.causal, x.positions),
     )
 }
 
@@ -109,6 +110,156 @@ const GOLDEN: [(&str, [f32; 4]); 8] = [
     ("delta_routed_draft", [0.18610352, -0.06232834, 0.22401455, 1.2696408]),
     ("streams", [0.041870117, -0.41637328, 0.9506291, -0.68346107]),
 ];
+
+/// The last hidden states of an encoder, the logits of a decoder over some
+/// memory; `plain`: by the plain forward.
+fn answers(g: &Graph, plain: bool) -> Vec<f32> {
+    use super::Modality;
+    use super::reference::Reference;
+    let made = |seed: u64, shape: [usize; 3]| {
+        let mut s = seed;
+        let v: Vec<f32> = (0..shape.iter().product())
+            .map(|_| {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (s >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect();
+        Tensor::<3>::from_data(burn::tensor::TensorData::new(v, shape), &host())
+    };
+    let flat = |h: Tensor<3>| {
+        let [b, t, d] = h.dims();
+        values(h.reshape([b * t, d]))
+    };
+    match g.modality {
+        Modality::Encoder if plain => flat(Reference(g).encode(&IDS, None, &host())),
+        Modality::Encoder => flat(g.hidden(&IDS, 0, &mut g.fresh_cache(), &host())),
+        Modality::FeatureEncoder => {
+            let frames = made(5, [1, 8, 32]);
+            flat(if plain { Reference(g).encode(&[], Some(frames), &host()) } else { g.encode(frames, &host()) })
+        }
+        Modality::CausalLm => {
+            let mut c = g.fresh_cache();
+            g.set_memory(&mut c, &made(9, [1, 6, super::toys::HIDDEN]));
+            let mut step = |ids: &[u32], past| values(if plain { Reference(g).forward(ids, past, &mut c, &host()) } else { g.forward(ids, past, &mut c, &host()) });
+            let mut out = step(&IDS, 0);
+            out.extend(step(&[33], IDS.len()));
+            out
+        }
+    }
+}
+
+/// A sentence encoder and both halves of an encoder-decoder are found by
+/// what their files hold, and run as the plain forward does.
+#[test]
+fn encoders_are_found_and_built_like_any_model() {
+    let _path = steady();
+    let [enc, dec] = Toy::halves();
+    for t in [Toy::sentence(), enc, dec] {
+        let path = t.file(false);
+        let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
+        assert_eq!(told(&x), told(&t.x), "{}", t.arch);
+        let g = load(&path);
+        let want = answers(&g, true);
+        assert!(want.iter().any(|v| v.abs() > 1e-2));
+        near(t.arch, &want, &answers(&g, false));
+        near(t.arch, &want, &answers(&t.graph(&host()), false));
+    }
+    // Nothing says what a layer without a gate does in between.
+    let t = Toy { arch: "somebody", ..Toy::halves()[1].clone() };
+    let e = refused(t.header(), stored(&t));
+    assert!(e.contains("activation"), "{e}");
+}
+
+/// `tensors` under a checkpoint's own names, in one file.
+fn directory(tensors: Vec<(String, Vec<u64>, Vec<f32>)>, name: impl Fn(&str) -> String, config: &str) -> PathBuf {
+    let dir = write(Toy::plain().header(), [], false).parent().unwrap().to_path_buf();
+    let (mut header, mut payload) = (serde_json::Map::new(), Vec::<u8>::new());
+    for (n, d, v) in tensors {
+        let shape: Vec<u64> = d.iter().rev().copied().collect();
+        let start = payload.len();
+        payload.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+        header.insert(name(&n), serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, payload.len()] }));
+    }
+    // A buffer older checkpoints carry.
+    let start = payload.len();
+    payload.extend([0u8; 16]);
+    header.insert("embeddings.position_ids".into(), serde_json::json!({ "dtype": "I64", "shape": [1, 2], "data_offsets": [start, start + 16] }));
+    let header = serde_json::to_vec(&header).unwrap();
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend(payload);
+    std::fs::write(dir.join("model.safetensors"), bytes).unwrap();
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    dir
+}
+
+#[test]
+fn an_encoders_checkpoint_directory_is_the_model_its_gguf_is() {
+    let _path = steady();
+    let t = Toy::sentence();
+    let theirs = |n: &str| {
+        let mut n = n.replace("blk.", "encoder.layer.");
+        for (ours, hf) in [
+            ("attn_output_norm", "attention.output.LayerNorm"),
+            ("layer_output_norm", "output.LayerNorm"),
+            ("attn_output", "attention.output.dense"),
+            ("attn_q", "attention.self.query"),
+            ("attn_k", "attention.self.key"),
+            ("attn_v", "attention.self.value"),
+            ("ffn_up", "intermediate.dense"),
+            ("ffn_down", "output.dense"),
+            ("token_embd_norm", "embeddings.LayerNorm"),
+            ("token_embd", "embeddings.word_embeddings"),
+            ("position_embd", "embeddings.position_embeddings"),
+            ("token_types", "embeddings.token_type_embeddings"),
+        ] {
+            n = n.replace(ours, hf);
+        }
+        n
+    };
+    // The heads are what this toy differs in from the family: one k/v head.
+    let config = r#"{"model_type": "bert", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "intermediate_size": 128, "max_position_embeddings": 32, "type_vocab_size": 2, "layer_norm_eps": 1e-6, "hidden_act": "gelu"}"#;
+    let g = onboard_trunk(&directory(stored(&t), theirs, config), &host()).unwrap();
+    near("sentence", &answers(&t.graph(&host()), false), &answers(&g, false));
+
+    let halves = Toy::halves();
+    let theirs = |n: &str| {
+        let mut n = format!("model.{}", n.replace("enc.", "encoder.").replace("dec.", "decoder.").replace("blk.", "layers."));
+        for (ours, hf) in [
+            ("cross_attn_norm", "encoder_attn_layer_norm"),
+            ("cross_attn_output", "encoder_attn.out_proj"),
+            ("cross_attn_q", "encoder_attn.q_proj"),
+            ("cross_attn_k", "encoder_attn.k_proj"),
+            ("cross_attn_v", "encoder_attn.v_proj"),
+            (".attn_norm", ".self_attn_layer_norm"),
+            (".attn_output", ".self_attn.out_proj"),
+            (".attn_q", ".self_attn.q_proj"),
+            (".attn_k", ".self_attn.k_proj"),
+            (".attn_v", ".self_attn.v_proj"),
+            ("ffn_norm", "final_layer_norm"),
+            ("ffn_up", "fc1"),
+            ("ffn_down", "fc2"),
+            ("output_norm", "layer_norm"),
+            ("token_embd", "embed_tokens"),
+            ("position_embd", "embed_positions"),
+            ("conv1d.0", "conv1"),
+            ("conv1d.1", "conv2"),
+        ] {
+            n = n.replace(ours, hf);
+        }
+        n
+    };
+    let config = r#"{"model_type": "whisper", "is_encoder_decoder": true, "d_model": 64, "encoder_layers": 2, "encoder_attention_heads": 2,
+        "decoder_layers": 2, "decoder_attention_heads": 2, "encoder_ffn_dim": 128, "decoder_ffn_dim": 128, "max_source_positions": 16,
+        "max_target_positions": 32, "activation_function": "gelu", "layer_norm_eps": 1e-6, "eos_token_id": 0}"#;
+    let all: Vec<_> = halves.iter().zip(["enc.", "dec."]).flat_map(|(t, half)| stored(t).into_iter().map(move |(n, d, v)| (format!("{half}{n}"), d, v))).collect();
+    let (enc, dec) = super::onboard_pair(&directory(all, theirs, config), &host()).unwrap();
+    assert_eq!((enc.max_positions, dec.max_positions, &dec.eos[..]), (Some(16), Some(32), &[0u32][..]));
+    for (t, g) in halves.iter().zip([enc, dec]) {
+        near(t.arch, &answers(&t.graph(&host()), false), &answers(&g, false));
+    }
+}
 
 fn refused(header: crate::gguf::tests::TestGguf, tensors: Vec<(String, Vec<u64>, Vec<f32>)>) -> String {
     onboard_gguf(&write(header, tensors, false), &host(), Options::default()).err().expect("refused")
@@ -217,7 +368,7 @@ fn scaled_frequencies_are_the_divisors_they_stand_for() {
 fn an_attention_in_one_matrix_loads_as_three() {
     let _path = steady();
     let mut t = Toy::plain();
-    t.x.layers.iter_mut().for_each(|l| if let Mixer::Attention(a) = &mut l.mixer { a.bias = false });
+    t.x.layers.iter_mut().for_each(|l| if let Mixer::Attention(a) = &mut l.mixer { (a.bias, a.k_bias) = (false, false) });
     for blocks in [false, true] {
         let mut all = stored(&t);
         for l in 0..t.x.layers.len() {

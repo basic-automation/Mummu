@@ -7,12 +7,12 @@
 use burn::nn::Linear;
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
-use super::ir::{Block, Graph, Head};
+use super::ir::{AttnKind, Block, Graph, Head};
 use super::run::{GraphCache, NodeState, PleState};
 use crate::models::CausalLm;
-use crate::nn::{ExpertWeights, PositionTables, causal_mask, rope_tables};
+use crate::nn::{ExpertWeights, PositionTables, causal_mask};
 
-/// A language-model graph, run the plain way.
+/// A graph, run the plain way.
 pub struct Reference<'a>(pub &'a Graph);
 
 /// `down(silu(gate x) · up x)`, each projection on its own.
@@ -39,10 +39,25 @@ impl CausalLm for Reference<'_> {
         self.0.eos.contains(&id)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn forward(&self, ids: &[u32], past: usize, cache: &mut GraphCache, device: &Device) -> Tensor<2> {
+        self.walk(ids, None, past, cache, device).expect("a language model ends in a head")
+    }
+}
+
+impl Reference<'_> {
+    /// An encoder's hidden states for `ids`, or for `frames`.
+    pub fn encode(&self, ids: &[u32], frames: Option<Tensor<3>>, device: &Device) -> Tensor<3> {
+        self.walk(ids, frames, 0, &mut self.0.fresh_cache(), device).expect_err("an encoder has no head")
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn walk(&self, ids: &[u32], frames: Option<Tensor<3>>, past: usize, cache: &mut GraphCache, device: &Device) -> Result<Tensor<2>, Tensor<3>> {
         let g = self.0;
         let t = ids.len();
+        let positions = |t: usize| {
+            let at: Vec<i32> = (past..past + t).map(|i| i32::try_from(i).unwrap()).collect();
+            Tensor::<1, Int>::from_data(TensorData::new(at, [t]), (device, crate::backend::int_dtype(device)))
+        };
         let flat = |x: Tensor<3>| {
             let [b, t, d] = x.dims();
             x.reshape([b * t, d])
@@ -61,13 +76,72 @@ impl CausalLm for Reference<'_> {
                     let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [t]), (device, crate::backend::int_dtype(device)));
                     crate::nn::kquant::embed(e, ids.reshape([1, t]))
                 }
+                Block::Features => frames.clone().expect("a stem reads frames"),
+                Block::Conv(c) => {
+                    let spec = c.spec();
+                    let o = burn::tensor::ops::ConvOptions::new([spec.stride], [spec.pads().0], [spec.dilation], spec.groups);
+                    burn::tensor::module::conv1d(x(0), c.weight(), c.bias(), o)
+                }
+                Block::Gelu => activation::gelu(x(0)),
+                Block::Transpose => x(0).swap_dims(1, 2),
+                Block::PosEmbed { pos, types } => {
+                    let x = x(0);
+                    let d = x.dims()[2];
+                    let kind = types.as_ref().expect("kinds").weight.val().narrow(0, 0, 1);
+                    x.add(pos.weight.val().select(0, positions(t)).reshape([1, t, d])).add(kind.reshape([1, 1, d]))
+                }
+                Block::PosSlice(pos) => {
+                    let x = x(0);
+                    let [_, t, d] = x.dims();
+                    x.add(pos.weight.val().select(0, positions(t)).reshape([1, t, d]))
+                }
                 Block::RmsNorm(m) => m.forward(x(0)),
+                Block::LayerNorm(m) => m.forward(x(0)),
                 Block::Rotate { rot, inverse } => {
                     let c = rot.on(device);
                     if *inverse { c.inverse(x(0)) } else { c.forward(x(0)) }
                 }
-                Block::Attn { attn, shape, rope, state, had, .. } => {
-                    let rope = rope.as_ref().expect("rotary attention");
+                Block::Attn { attn, shape, rope: None, kind, state, .. } => {
+                    // Scores over the whole of what is seen, head by head.
+                    let x = x(0);
+                    let [_, t, _] = x.dims();
+                    let mask = (*kind == AttnKind::Causal && t > 1).then(|| causal_mask(t, past, device));
+                    let (k, v) = match kind {
+                        AttnKind::Cross { memory } => {
+                            let NodeState::Memory(Some(m)) = &cache.states[*memory] else { panic!("no memory") };
+                            m.clone()
+                        }
+                        kind => {
+                            let (k, v) = attn.project_kv(x.clone(), shape.num_kv_heads, shape.head_dim);
+                            if *kind == AttnKind::Causal {
+                                let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!() };
+                                let all = match kv.take() {
+                                    Some((a, b)) => (Tensor::cat(vec![a, k], 2), Tensor::cat(vec![b, v], 2)),
+                                    None => (k, v),
+                                };
+                                *kv = Some(all.clone());
+                                all
+                            } else {
+                                (k, v)
+                            }
+                        }
+                    };
+                    let d = shape.head_dim;
+                    let q = crate::nn::linear(&attn.q_proj, x).reshape([1, t, shape.num_heads, d]);
+                    let each = shape.num_heads / shape.num_kv_heads;
+                    #[allow(clippy::cast_precision_loss)]
+                    let heads = (0..shape.num_heads).map(|h| {
+                        let s = k.dims()[2];
+                        let of = |all: &Tensor<4>| all.clone().narrow(1, h / each, 1).reshape([s, d]);
+                        let mut scores = q.clone().narrow(2, h, 1).reshape([t, d]).matmul(of(&k).swap_dims(0, 1)).div_scalar((d as f32).sqrt());
+                        if let Some(m) = &mask {
+                            scores = scores.add(m.clone().reshape([t, s]));
+                        }
+                        activation::softmax(scores, 1).matmul(of(&v))
+                    });
+                    crate::nn::linear(&attn.o_proj, Tensor::cat(heads.collect(), 1).reshape([1, t, shape.num_heads * d]))
+                }
+                Block::Attn { attn, shape, rope: Some(rope), state, had, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
                     let sparse = kept.take();
                     let causal = sparse.is_none();
@@ -83,6 +157,12 @@ impl CausalLm for Reference<'_> {
                 Block::ShortConv { conv, kernel, state } => {
                     let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!() };
                     conv.forward(x(0), *kernel, c)
+                }
+                Block::Ffn(p) if !p.pool.has_whole(p.layer) => {
+                    let x = flat(x(0));
+                    let [n, d] = x.dims();
+                    let v: Vec<f32> = x.into_data().convert::<f32>().try_into_vec().unwrap();
+                    row(Tensor::from_data(TensorData::new(p.pool.home(p.layer, 0).run(&v, n, d), [n, d]), (device, crate::backend::float_dtype(device))))
                 }
                 Block::Ffn(p) => {
                     let whole = p.pool.whole_weights(p.layer).expect("a dense layer keeps its whole weights");
@@ -142,19 +222,19 @@ impl CausalLm for Reference<'_> {
                 Block::Tap | Block::LogitSpan => x(0),
                 Block::Head(head) => {
                     let last = crate::models::logit_rows(x(0), g.hidden);
-                    return match head {
+                    return Ok(match head {
                         Head::Linear(l) => crate::nn::linear2(l, last),
                         Head::Tied => {
                             let table = g.nodes.iter().find_map(|n| if let Block::Embed(e) = &n.block { Some(e) } else { None }).unwrap();
                             last.matmul(crate::nn::kquant::embed_table(&table.weight).swap_dims(0, 1))
                         }
-                    };
+                    });
                 }
                 other => panic!("the plain forward has no {}", other.name()),
             };
             slots[n.output] = Some(y);
         }
-        unreachable!("a language model ends in a head")
+        Err(slots[g.nodes.last().expect("a node").output].take().expect("written"))
     }
 }
 

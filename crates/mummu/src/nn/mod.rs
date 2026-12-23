@@ -41,7 +41,7 @@ pub use linear::{linear, linear2, linear_copied_to, linear_from, project_param};
 /// The packed-aware projection, for [`crate::backend::gpu_race`]'s probe.
 pub(crate) use linear::project as project_for_race;
 pub use norm::{layer_norm_from, norm_last};
-pub use mlp::{SwiGluMlp, SwiGluMlpConfig};
+pub use mlp::{Activation, SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;
 pub mod residency;

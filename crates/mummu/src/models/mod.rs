@@ -9,7 +9,6 @@ use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, generate_loop
 use crate::spec::SpecCache;
 
 pub mod kokoro;
-pub mod minilm;
 pub mod whisper;
 
 /// Upper bound on one [`CausalLm::warm_up`] call.

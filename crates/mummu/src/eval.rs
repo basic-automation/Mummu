@@ -11,7 +11,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::models::whisper::{self, Whisper};
+use crate::audio::mel;
+use crate::models::whisper::Whisper;
 
 /// Lowercase, punctuation stripped (apostrophes dropped inside words, other
 /// marks become spaces), whitespace-split words.
@@ -106,8 +107,8 @@ pub fn transcribe(w: &Whisper, pcm: &[f32], rate: u32) -> Result<String, String>
     if let Some(t) = memo.lock().ok().and_then(|m| m.get(&key).cloned()) {
         return Ok(t);
     }
-    let x = whisper::resample(pcm, rate, whisper::SAMPLE_RATE);
-    let win = 30 * whisper::SAMPLE_RATE as usize;
+    let x = mel::resample(pcm, rate, mel::SAMPLE_RATE);
+    let win = 30 * mel::SAMPLE_RATE as usize;
     let mut parts = Vec::new();
     for chunk in x.chunks(win) {
         parts.push(w.transcribe(chunk)?);
@@ -222,8 +223,8 @@ fn memo<T: Clone>(m: &OnceLock<Mutex<std::collections::HashMap<u64, T>>>, key: u
 pub fn forced_nll(w: &Whisper, pcm: &[f32], rate: u32, transcript: &str) -> Result<f64, String> {
     static MEMO: OnceLock<Mutex<std::collections::HashMap<u64, f64>>> = OnceLock::new();
     memo(&MEMO, hash_pcm(pcm, rate, transcript), || {
-        let x = whisper::resample(pcm, rate, whisper::SAMPLE_RATE);
-        let win = 30 * whisper::SAMPLE_RATE as usize;
+        let x = mel::resample(pcm, rate, mel::SAMPLE_RATE);
+        let win = 30 * mel::SAMPLE_RATE as usize;
         let parts: Vec<&str> = transcript.split('\n').collect();
         let chunks: Vec<&[f32]> = x.chunks(win).collect();
         if parts.len() != chunks.len().max(1) {
@@ -247,8 +248,8 @@ pub fn forced_nll(w: &Whisper, pcm: &[f32], rate: u32, transcript: &str) -> Resu
 pub fn transcribe_windows(w: &Whisper, pcm: &[f32], rate: u32) -> Result<String, String> {
     static MEMO: OnceLock<Mutex<std::collections::HashMap<u64, String>>> = OnceLock::new();
     memo(&MEMO, hash_pcm(pcm, rate, "windows"), || {
-        let x = whisper::resample(pcm, rate, whisper::SAMPLE_RATE);
-        let win = 30 * whisper::SAMPLE_RATE as usize;
+        let x = mel::resample(pcm, rate, mel::SAMPLE_RATE);
+        let win = 30 * mel::SAMPLE_RATE as usize;
         let mut parts = Vec::new();
         for chunk in x.chunks(win) {
             parts.push(w.transcribe(chunk)?);
@@ -271,7 +272,7 @@ pub fn speech_score(w: &Whisper, pcm: &[f32], base: &[f32], rate: u32, text: &st
     let heard = transcribe_windows(w, pcm, rate)?;
     // `base`'s transcript is forced window by window; with a different
     // window count (very different lengths) the clip's own is the fallback.
-    let n = |x: &[f32]| whisper::resample(x, rate, whisper::SAMPLE_RATE).len().div_ceil(30 * whisper::SAMPLE_RATE as usize);
+    let n = |x: &[f32]| mel::resample(x, rate, mel::SAMPLE_RATE).len().div_ceil(30 * mel::SAMPLE_RATE as usize);
     let nll = forced_nll(w, pcm, rate, if n(pcm) == n(base) { &said } else { &heard })?;
     let flat = heard.replace('\n', " ");
     Ok(SpeechScore { wer: wer(text, &flat), cer: cer(text, &flat), nll, heard: flat })

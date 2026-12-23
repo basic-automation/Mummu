@@ -82,6 +82,7 @@ pub mod prof;
 /// the loader's once-per-15-seconds log line (SPEC: see the module header).
 ///
 pub mod progress;
+pub mod pytorch;
 pub mod quant;
 /// Retrieval-augmented generation, the model-free half: chunking, an exact
 /// vector index, grounded prompts.
