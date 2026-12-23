@@ -220,9 +220,12 @@ impl Weights for FileWeights<'_> {
     }
 
     fn vector(&mut self, name: &str) -> Result<Tensor<1>, String> {
-        let (at, _) = *self.places.get(name).as_ref().ok_or_else(|| format!("no model here has a '{name}'"))?;
+        let (at, part) = self.places.get(name).ok_or_else(|| format!("no model here has a '{name}'"))?;
         let info = &self.f.tensors[*at];
         let mut v = self.f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
+        if let Some(r) = part {
+            v = v[r.clone()].to_vec();
+        }
         if let Some(&h) = self.paired.get(name) {
             v = unpaired(v.len(), h, self.rope_dim).into_iter().map(|r| v[r]).collect();
         }

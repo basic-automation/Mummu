@@ -3287,9 +3287,9 @@ pub fn vision_reserve_bytes(spec: &ModelSpec, models_root: &Path) -> u64 {
         return 0;
     };
     // The file, plus slack for the ViT's activations. `VisionTower::load`
-    // casts each weight back to the checkpoint's own width (see
-    // `vision::half_precision`), so an F16 mmproj occupies about its file
-    // size on the card rather than double it.
+    // keeps the matrices in the file's own blocks (the kernels run them as
+    // they are), so an F16 mmproj occupies about its file size on the card
+    // rather than double it.
     //
     // It reserved double until 2026-09-21, on the belief that burn could
     // only set a float dtype per *device*. `Tensor::cast` has been per
