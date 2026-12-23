@@ -1,61 +1,33 @@
 //! A graph and where its weights came from: one loader for every model a
-//! server keeps, and the one way to move part of a resident model.
-//!
-//! [`Stored`] is an onboarded [`Graph`] plus, for weights read from a
-//! `.mummu` pack, which pack entry each parameter is. That is all a move
-//! needs: [`Stored::relocate`] re-reads a layer's packed weights at the
-//! precision asked for, re-registers the file's own blocks of a native one
-//! ([`crate::nn::kquant`]), and copies what is plain float. No model has a
-//! mover of its own.
+//! server keeps. [`Stored`] is an onboarded [`Graph`] that frees what it
+//! holds when it goes.
 //!
 //! Three sources, one result:
 //! - [`Stored::open_gguf`]: the file's own blocks ([`crate::onboard`]);
-//! - [`Stored::open_pack`]: a pack, every tensor at the level and on the
-//!   device a [`Layout`] names, its experts (or part of its dense FFNs) in a
-//!   pool the caller placed;
+//! - [`Stored::open_pack`]: a `.mummu` pack, each weight read at the
+//!   precision and onto the device its placement picks;
 //! - [`Stored::open_dir`]: a safetensors checkpoint.
 //!
-//! What a planner needs before anything is loaded is in [`Facts`], read off
-//! the header's tensor inventory.
+//! The first two are placed by the same call ([`crate::onboard::place`]),
+//! which also moves them. [`Stored::read_pack`] reads a pack as it is told,
+//! for comparisons.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use burn::module::{Module, ModuleMapper, Param, ParamId};
-use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::gguf::{GgufFile, GgufTensorInfo, GgufValue};
 use crate::gguf::GgufMap;
 use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, kquant};
-use crate::onboard::{Block, Graph, Head};
+use crate::onboard::source::Sources;
+use crate::onboard::{Block, Graph};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
 use crate::tier::Tier;
-
-/// Where a pack's tensors go, and at what level.
-pub struct Layout<'a> {
-    /// The device of trunk layer `l`.
-    pub layer: Box<dyn Fn(usize) -> Device + 'a>,
-    /// The token table's. A gather, read once a token; the head too when the
-    /// checkpoint ties them.
-    pub embed: Device,
-    /// The final norm's and the head's.
-    pub head: Device,
-    /// Each tensor's level; one the pack lacks falls back to its best.
-    pub choose: &'a dyn Fn(&TensorEntry) -> Precision,
-}
-
-impl<'a> Layout<'a> {
-    /// All of it on `device`.
-    #[must_use]
-    pub fn on(device: &Device, choose: &'a dyn Fn(&TensorEntry) -> Precision) -> Self {
-        let d = device.clone();
-        Self { layer: Box::new(move |_| d.clone()), embed: device.clone(), head: device.clone(), choose }
-    }
-}
 
 /// What of a pack's FFNs does not live in the trunk.
 #[derive(Default)]
@@ -63,24 +35,19 @@ pub enum Remote<'a> {
     /// Nothing: every FFN is whole in its layer.
     #[default]
     None,
-    /// The pack's experts, already placed: `[layer][expert]`.
-    Experts(Arc<ExpertPool>),
     /// Of a partitioned dense FFN, layer `l` keeps the clusters `local(l)`
     /// and `far[l]` runs the others.
     Clusters { local: &'a dyn Fn(usize) -> Vec<usize>, far: Vec<Vec<Arc<dyn ExpertExec>>> },
 }
 
-/// A resident model: its graph, and where its weights can be read again.
+/// A resident model.
 pub struct Stored {
     pub graph: Graph,
-    pack: Option<PathBuf>,
-    /// Parameter → pack entry, for the weights a pack supplied.
-    entries: HashMap<ParamId, String>,
 }
 
 impl From<Graph> for Stored {
     fn from(graph: Graph) -> Self {
-        Self { graph, pack: None, entries: HashMap::new() }
+        Self { graph }
     }
 }
 
@@ -114,141 +81,71 @@ impl Stored {
         Ok(graph.into())
     }
 
-    /// A `.mummu` pack laid out as `layout` says.
+    /// A `.mummu` pack to run on `device`, placed as a GGUF is: what the
+    /// device does not take stays on the host, and each weight is read
+    /// straight to where it goes. `id` is the weights' ([`crate::auto::file_id`]
+    /// of the GGUF the pack was made from).
     ///
     /// # Errors
     /// A pack that does not open or read, an architecture without a
     /// skeleton, a parameter the pack does not supply, or an entry no
     /// parameter takes.
-    pub fn open_pack(dir: &Path, layout: &Layout<'_>, remote: Remote<'_>) -> Result<Self, String> {
+    pub fn open_pack(dir: &Path, id: &str, device: &Device) -> Result<Self, String> {
+        crate::backend::configure_runtime();
+        taking(device);
+        let mut out = Self::unplaced(dir)?;
+        crate::onboard::place::place(&mut out.graph, id, device)?;
+        Ok(out)
+    }
+
+    /// The model of a pack with its matrices as shapes, for placement to read.
+    fn unplaced(dir: &Path) -> Result<Self, String> {
+        let pack = Pack::open(dir)?;
+        let header = pack.header()?;
+        let experts = expert_shape(&pack).map(|shape| Ok::<_, String>((shape, Experts::new(Pack::open(dir)?)?))).transpose()?;
+        // The rows' homes, read when placed.
+        let pool = experts.as_ref().map(|((layers, per), x)| empty_rows(x, *layers, *per)).transpose()?;
+        let mut fill = Fill::new(&pack, None, None)?;
+        let graph = skeleton(&header, &mut fill, pool)?;
+        let entries = fill.finish()?;
+        let at: HashMap<&str, usize> = pack.manifest.tensors.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
+        let entries = entries.into_iter().map(|(p, name)| (p, at[name.as_str()])).collect();
+        let mut out = Self { graph };
+        out.graph.sources = Some(Arc::new(Sources::new(pack, entries, experts.map(|e| e.1))));
+        Ok(out)
+    }
+
+    /// A pack read as it is told: every tensor on `device` at the level
+    /// `choose` names (one the pack lacks falls back to its best), never
+    /// placed. For comparing levels and layouts.
+    ///
+    /// # Errors
+    /// As [`Self::open_pack`].
+    pub fn read_pack(dir: &Path, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision, remote: Remote<'_>) -> Result<Self, String> {
+        taking(device);
         let pack = Pack::open(dir)?;
         let header = pack.header()?;
         let local = match &remote {
             Remote::Clusters { local, .. } => Some(*local),
-            _ => None,
+            Remote::None => None,
         };
-        let experts = match &remote {
-            Remote::Experts(pool) => Some(Arc::clone(pool)),
-            _ => None,
+        let pool = match expert_shape(&pack) {
+            Some((layers, per)) => {
+                let x = Experts::new(Pack::open(dir)?)?;
+                // Experts are at home on the host, wherever the trunk is.
+                let level = pack.manifest.tensors.iter().find(|t| matches!(t.role, Role::Expert { .. })).map_or(Precision::F32, choose);
+                Some(expert_rows(&x, layers, per, level)?)
+            }
+            None => None,
         };
-        let mut fill = Fill::new(&pack, layout, local)?;
-        let mut graph = skeleton(&header, &mut fill, experts)?;
-        let entries = fill.finish()?;
+        let mut fill = Fill::new(&pack, Some((device, choose)), local)?;
+        let mut graph = skeleton(&header, &mut fill, pool)?;
+        fill.finish()?;
         if let Remote::Clusters { far, .. } = remote {
             crate::onboard::moe::attach_far(&mut graph, &far);
         }
-        set_devices(&mut graph, layout);
-        Ok(Self { graph, pack: Some(dir.to_path_buf()), entries })
-    }
-
-    /// The pack the weights came from, if one did.
-    #[must_use]
-    pub fn pack_dir(&self) -> Option<&Path> {
-        self.pack.as_deref()
-    }
-
-    /// Trunk layers.
-    #[must_use]
-    pub fn layers(&self) -> usize {
-        layer_nodes(&self.graph).len()
-    }
-
-    /// The device layer `l` runs on; `None` past the trunk, or when the
-    /// layer simply follows the run's device.
-    #[must_use]
-    pub fn layer_device(&self, l: usize) -> Option<Device> {
-        self.graph.nodes[layer_nodes(&self.graph).get(l)?.start].device.clone()
-    }
-
-    /// Move layer `l` to `device`, its packed weights re-read at the levels
-    /// `choose` names; returns the bytes read off the pack.
-    ///
-    /// Each tensor lands before its old copy is released, so the peak is one
-    /// tensor over the two layers' own bytes. Tensors are re-read rather
-    /// than converted because the two homes keep different levels, and a
-    /// requantized copy compounds two roundings where the pack's blob has
-    /// one (0.0997 against 0.1090 on the ladder probe).
-    ///
-    /// `&mut` says no generation is in flight; a decode state kept from an
-    /// earlier one is the caller's to drop ([`crate::reuse::Store::forget`]).
-    /// The captured step is dropped here: it recorded the old buffers.
-    ///
-    /// # Errors
-    /// A layer past the trunk, a pack read that fails, or a packed weight
-    /// with no source to read again. The layer is then partly moved: reload.
-    pub fn relocate(&mut self, l: usize, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision) -> Result<u64, String> {
-        taking(device);
-        let nodes = layer_nodes(&self.graph).get(l).cloned().ok_or_else(|| format!("layer {l} is past the trunk"))?;
-        let pack = self.pack.as_deref().map(Pack::open).transpose()?;
-        self.graph.decode_session = crate::capture::SessionSlot::default();
-        let mut mv = Move { pack: pack.as_ref(), entries: &self.entries, device, choose, error: None };
-        // The layer's folded projections, for an FFN whose weights carry them.
-        let folds = self.graph.nodes[nodes.clone()].iter().find_map(|n| match &n.block {
-            Block::Attn { had, .. } | Block::Delta { had, .. } => had.as_ref().map(|h| h.on(device)),
-            _ => None,
-        });
-        for n in &mut self.graph.nodes[nodes] {
-            map_block(&mut n.block, &mut mv);
-            let row = match &n.block {
-                Block::Ffn(p) => Some((Arc::clone(&p.pool), p.layer)),
-                Block::Routed(r) => Some((Arc::clone(&r.pool), r.layer)),
-                _ => None,
-            };
-            if let Some((pool, row)) = row
-                && let Some(whole) = pool.whole_weights(row)
-            {
-                crate::onboard::moe::replace_whole(&pool, row, whole.map(&mut mv), folds.clone());
-            }
-            n.device = Some(device.clone());
-        }
-        if let Some(e) = mv.error {
-            return Err(format!("moving layer {l}: {e}"));
-        }
-        Ok(pack.map_or(0, |p| p.bytes_read()))
-    }
-
-    /// Move what follows the last layer (the final norm and an untied head)
-    /// to `device`; as [`Self::relocate`].
-    ///
-    /// # Errors
-    /// As [`Self::relocate`].
-    pub fn relocate_head(&mut self, device: &Device, choose: &dyn Fn(&TensorEntry) -> Precision) -> Result<(), String> {
-        let tail = layer_nodes(&self.graph).last().map_or(0, |r| r.end);
-        let pack = self.pack.as_deref().map(Pack::open).transpose()?;
-        self.graph.decode_session = crate::capture::SessionSlot::default();
-        let mut mv = Move { pack: pack.as_ref(), entries: &self.entries, device, choose, error: None };
-        for n in &mut self.graph.nodes[tail..] {
-            map_block(&mut n.block, &mut mv);
-            n.device = Some(device.clone());
-        }
-        mv.error.map_or(Ok(()), |e| Err(format!("moving the head: {e}")))
-    }
-
-    /// Build what the host kernels keep beside each packed projection (its
-    /// VNNI twin, a bounded head's row norms) now rather than on the first
-    /// token; returns how many projections had one to build.
-    pub fn warm_host(&mut self) -> usize {
-        if !crate::flex::registry::enabled() {
-            return 0;
-        }
-        let mut warm = Warm { built: 0 };
-        for n in &mut self.graph.nodes {
-            if let Block::Head(Head::Linear(h)) = &n.block
-                && crate::flex::head::enabled()
-            {
-                let w = h.weight.val();
-                if warm.packed(&w) {
-                    let _ = crate::nn::try_q4s_head(&Tensor::<2>::zeros([1, w.dims()[0]], &w.device()), &w);
-                }
-            }
-            map_block(&mut n.block, &mut warm);
-            if let Block::Ffn(p) = &n.block
-                && let Some(w) = p.pool.whole_weights(p.layer)
-            {
-                let _ = w.map(&mut warm);
-            }
-        }
-        warm.built
+        graph.nodes.iter_mut().for_each(|n| n.device = Some(device.clone()));
+        Ok(Self { graph })
     }
 
     /// Answer a prompt: the one decode driver of a served model.
@@ -413,58 +310,6 @@ pub fn token_rows(g: &Graph, ids: &[u32], device: &Device) -> Tensor<3> {
     x.to_device(device)
 }
 
-/// The nodes of each trunk layer: up to and including the one tagged as the
-/// layer's output.
-fn layer_nodes(g: &Graph) -> Vec<Range<usize>> {
-    let mut start = g
-        .nodes
-        .iter()
-        .position(|n| !matches!(n.block, Block::Embed(_) | Block::PosEmbed { .. } | Block::Rotate { .. } | Block::HcExpand { .. }))
-        .unwrap_or(0);
-    let mut out = Vec::new();
-    for (i, n) in g.nodes.iter().enumerate() {
-        if n.tag.as_ref().is_some_and(|t| t.name.starts_with("l_out-") || t.name.starts_with("l_last-")) {
-            out.push(start..i + 1);
-            start = i + 1;
-        }
-    }
-    out
-}
-
-fn set_devices(g: &mut Graph, layout: &Layout<'_>) {
-    let layers = layer_nodes(g);
-    for (l, nodes) in layers.iter().enumerate() {
-        let d = (layout.layer)(l);
-        for n in &mut g.nodes[nodes.clone()] {
-            n.device = Some(d.clone());
-        }
-    }
-    let tail = layers.last().map_or(0, |r| r.end);
-    for n in &mut g.nodes[tail..] {
-        n.device = Some(layout.head.clone());
-    }
-}
-
-/// Run `m` over every weight a block holds itself (a pool's are the pool's).
-fn map_block<M: ModuleMapper>(b: &mut Block, m: &mut M) {
-    fn on<T: Module, M: ModuleMapper>(t: &mut T, m: &mut M) {
-        *t = t.clone().map(m);
-    }
-    match b {
-        Block::RmsNorm(x) => on(x, m),
-        Block::LayerNorm(x) => on(x, m),
-        Block::Linear(x) | Block::Head(Head::Linear(x)) => on(x, m),
-        Block::Attn { attn, .. } => on(attn, m),
-        Block::Delta { net, .. } => on(net, m),
-        Block::ShortConv { conv, .. } => on(conv, m),
-        Block::Routed(r) => {
-            on(&mut r.router, m);
-            on(&mut r.shared_gate, m);
-        }
-        _ => {}
-    }
-}
-
 /// `t` as the rank its parameter has: `D` is 2 whenever this is called.
 fn same_rank<const D: usize>(t: Tensor<2>) -> Option<Tensor<D>> {
     (Box::new(t) as Box<dyn Any>).downcast::<Tensor<D>>().ok().map(|b| *b)
@@ -484,10 +329,14 @@ pub fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
+/// The device and the level of every tensor read now.
+type Now<'a> = (&'a Device, &'a dyn Fn(&TensorEntry) -> Precision);
+
 /// A module's parameters read from a pack, by the family's name table.
 struct Fill<'a> {
     pack: &'a Pack,
-    layout: &'a Layout<'a>,
+    /// `None`: placement reads the matrices, and has their shapes until then.
+    now: Option<Now<'a>>,
     local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
     /// Entries of the partitioned FFNs → `(layer, projection)`.
     partitioned: HashMap<&'a str, (usize, usize)>,
@@ -500,7 +349,7 @@ struct Fill<'a> {
 }
 
 impl<'a> Fill<'a> {
-    fn new(pack: &'a Pack, layout: &'a Layout<'a>, local: Option<&'a dyn Fn(usize) -> Vec<usize>>) -> Result<Self, String> {
+    fn new(pack: &'a Pack, now: Option<Now<'a>>, local: Option<&'a dyn Fn(usize) -> Vec<usize>>) -> Result<Self, String> {
         let mut partitioned = HashMap::new();
         if local.is_some() {
             // The down-projection's input transform spans the whole FFN
@@ -515,7 +364,7 @@ impl<'a> Fill<'a> {
         }
         Ok(Self {
             pack,
-            layout,
+            now,
             local,
             partitioned,
             table: HashMap::new(),
@@ -555,31 +404,40 @@ impl<'a> Fill<'a> {
     }
 
     fn read<const D: usize>(&self, entry: &TensorEntry, shape: [usize; D]) -> Result<Tensor<D>, String> {
-        let device = match (&entry.role, layer_of(&entry.name)) {
-            (Role::Embedding, _) => self.layout.embed.clone(),
-            (_, Some(l)) => (self.layout.layer)(l),
-            _ => self.layout.head.clone(),
+        let host = crate::backend::cpu_device();
+        let matrix = D == 2 && !matches!(entry.role, Role::Vector | Role::Conv);
+        let Some((device, choose)) = self.now else {
+            if matrix {
+                if entry.shape != shape {
+                    return Err(format!("'{}' is {:?}, the model wants {shape:?}", entry.name, entry.shape));
+                }
+                return Ok(kquant::blank::<D>(&host).expand(shape));
+            }
+            return self.values(entry, shape, &host);
         };
-        taking(&device);
-        let level = stored_level(entry, self.layout.choose).ok_or_else(|| format!("'{}' has no stored level", entry.name))?;
-        if D == 2 && !matches!(entry.role, Role::Vector | Role::Conv) {
+        let level = stored_level(entry, choose).ok_or_else(|| format!("'{}' has no stored level", entry.name))?;
+        if matrix {
             let slot = self.partitioned.get(entry.name.as_str());
             let t = if let (Some(local), Some(&(l, p))) = (self.local, slot) {
-                cluster_slice(self.pack, l, p, &local(l), level, &device)?
+                cluster_slice(self.pack, l, p, &local(l), level, device)?
             } else {
-                crate::backend::persistent(&device, || self.pack.tensor::<2>(entry, level, &device))?
+                crate::backend::persistent(device, || self.pack.tensor::<2>(entry, level, device))?
             };
             if slot.is_none() && t.dims().as_slice() != shape.as_slice() {
                 return Err(format!("'{}' is {:?}, the model wants {shape:?}", entry.name, t.dims()));
             }
             return same_rank(t).ok_or_else(|| format!("'{}': not a matrix parameter", entry.name));
         }
+        self.values(entry, shape, device)
+    }
+
+    fn values<const D: usize>(&self, entry: &TensorEntry, shape: [usize; D], device: &Device) -> Result<Tensor<D>, String> {
         let values = self.pack.read_f32(entry)?;
         if values.len() != shape.iter().product::<usize>() {
             return Err(format!("'{}' holds {} values, the model wants {shape:?}", entry.name, values.len()));
         }
-        let dtype = crate::backend::float_dtype(&device);
-        Ok(crate::backend::persistent(&device, || Tensor::from_data(TensorData::new(values, shape), (&device, dtype))))
+        let dtype = crate::backend::float_dtype(device);
+        Ok(crate::backend::persistent(device, || Tensor::from_data(TensorData::new(values, shape), (device, dtype))))
     }
 }
 
@@ -613,7 +471,9 @@ impl ModuleMapper for Fill<'_> {
             Ok(t) => {
                 self.entries.insert(id, entry.name.clone());
                 self.done += 1;
-                crate::progress::advance(self.done, self.pack.bytes_read());
+                if self.now.is_some() {
+                    crate::progress::advance(self.done, self.pack.bytes_read());
+                }
                 Param::initialized(id, t)
             }
             Err(e) => {
@@ -621,85 +481,6 @@ impl ModuleMapper for Fill<'_> {
                 Param::initialized(id, Tensor::zeros([1; D], &crate::backend::cpu_device()))
             }
         }
-    }
-}
-
-/// A layer on its way to another device.
-struct Move<'a> {
-    pack: Option<&'a Pack>,
-    entries: &'a HashMap<ParamId, String>,
-    device: &'a Device,
-    choose: &'a dyn Fn(&TensorEntry) -> Precision,
-    error: Option<String>,
-}
-
-impl Move<'_> {
-    /// A matrix parameter's value on the device, when it is not plain float
-    /// there already: the file's blocks, or its pack entry at a new level.
-    fn matrix(&self, param: &Param<Tensor<2>>) -> Result<Option<Tensor<2>>, String> {
-        if let Some(site) = kquant::site(&param.id) {
-            return Ok(Some(site.registered_on(param.id, self.device)));
-        }
-        if let (Some(pack), Some(name)) = (self.pack, self.entries.get(&param.id)) {
-            let entry = pack.entry(name).ok_or_else(|| format!("the pack lost '{name}'"))?;
-            let level = stored_level(entry, self.choose).ok_or_else(|| format!("'{name}' has no stored level"))?;
-            return crate::backend::persistent(self.device, || pack.tensor::<2>(entry, level, self.device)).map(Some);
-        }
-        if matches!(param.val().dtype(), DType::QFloat(_)) {
-            // A packed tensor's layout is its device's own.
-            return Err(format!("a packed weight ({:?}) has no source to read again", param.val().dims()));
-        }
-        Ok(None)
-    }
-}
-
-impl ModuleMapper for Move<'_> {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        if self.error.is_some() {
-            return param;
-        }
-        let id = param.id;
-        if let Some(m) = (&param as &dyn Any).downcast_ref::<Param<Tensor<2>>>() {
-            match self.matrix(m) {
-                Ok(Some(t)) => return Param::initialized(id, same_rank(t).expect("a matrix")),
-                Ok(None) => {}
-                Err(e) => {
-                    self.error = Some(e);
-                    return param;
-                }
-            }
-        }
-        let t = param.val();
-        if t.device() == *self.device {
-            return param;
-        }
-        let dtype = crate::backend::float_dtype(self.device);
-        Param::initialized(id, crate::backend::persistent(self.device, || t.to_device(self.device).cast(dtype)))
-    }
-}
-
-/// Counts the packed host projections it warms; changes nothing.
-struct Warm {
-    built: usize,
-}
-
-impl Warm {
-    /// Is `w` a packed host projection with a twin to build?
-    fn packed(&self, w: &Tensor<2>) -> bool {
-        matches!(w.dtype(), DType::QFloat(_)) && crate::backend::is_flex(&w.device()) && w.dims()[0].is_multiple_of(32)
-    }
-}
-
-impl ModuleMapper for Warm {
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        if let Some(p) = (&param as &dyn Any).downcast_ref::<Param<Tensor<2>>>() {
-            let w = p.val();
-            // One zero GEMV: the flex path builds and registers the twin.
-            if self.packed(&w) && crate::nn::try_q4s_gemv(&Tensor::<2>::zeros([1, w.dims()[0]], &w.device()), &w).is_some() {
-                self.built += 1;
-            }
-        }
-        param
     }
 }
 
@@ -755,6 +536,30 @@ fn resident(entry: &TensorEntry, p: Precision) -> u64 {
         Precision::Q2 | Precision::Q4 | Precision::Q8 => entry.precisions.get(&p).map_or(0, |b| b.values_len + b.scales_len),
         Precision::F16 | Precision::F32 => entry.shape.iter().product::<usize>() as u64 * 4,
     }
+}
+
+/// The pool of a pack's experts, `layers` rows of `per`, all on the host at
+/// `level`.
+fn expert_rows(x: &Experts, layers: usize, per: usize, level: Precision) -> Result<Arc<ExpertPool>, String> {
+    let (host, tier) = (crate::backend::cpu_device(), Tier { device: 0, precision: level });
+    let row = |l| (0..per).map(|e| Ok(Arc::new(x.load(l, e, tier, &host)?) as Arc<dyn ExpertExec>)).collect::<Result<Vec<_>, String>>();
+    Ok(Arc::new(ExpertPool::new((0..layers).map(row).collect::<Result<_, _>>()?)))
+}
+
+/// [`expert_rows`] as shapes alone, until placement reads them.
+fn empty_rows(x: &Experts, layers: usize, per: usize) -> Result<Arc<ExpertPool>, String> {
+    let host = crate::backend::cpu_device();
+    let blank = |l: usize, e: usize| -> Result<Arc<dyn ExpertExec>, String> {
+        let at = x.at.get(&(l, e)).ok_or_else(|| format!("the pack has no expert ({l}, {e})"))?;
+        let w = |i: usize| {
+            let &[inp, out] = x.pack.manifest.tensors[at[i]].shape.as_slice() else { return Err("an expert that is no matrix".to_string()) };
+            Ok(Param::from_tensor(kquant::blank::<2>(&host).expand([inp, out])))
+        };
+        let weights = ExpertWeights { gate: w(0)?, up: w(1)?, down: w(2)? };
+        Ok(Arc::new(DeviceExpert::new(weights, host.clone(), Tier { device: 0, precision: Precision::F32 }, 0)))
+    };
+    let rows = (0..layers).map(|l| (0..per).map(|e| blank(l, e)).collect::<Result<Vec<_>, _>>()).collect::<Result<Vec<_>, _>>()?;
+    Ok(Arc::new(ExpertPool::new(rows)))
 }
 
 /// A pack's experts by position, so one can be read without a scan of the
@@ -871,89 +676,10 @@ pub fn wants_pack(f: &GgufFile) -> bool {
         })
 }
 
-/// What one layer keeps for a sequence, in elements.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LayerState {
-    /// Attention keys and values, per token of context.
-    pub per_token: u64,
-    /// Conv windows and recurrent state, whatever the context.
-    pub fixed: u64,
-}
-
-/// The sizes a placement prices a model by.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Facts {
-    pub hidden: usize,
-    pub heads: usize,
-    /// The widest FFN.
-    pub ffn: usize,
-    /// Elements of the largest projection of any layer.
-    pub widest: u64,
-    pub layers: Vec<LayerState>,
-}
-
-impl Facts {
-    /// From a GGUF header's metadata and tensor shapes.
-    ///
-    /// # Errors
-    /// A header without the block count, width or head count.
-    pub fn of(f: &GgufFile) -> Result<Self, String> {
-        let mut out = Self {
-            hidden: meta(f, "embedding_length").ok_or("the header has no embedding_length")?,
-            heads: meta(f, "attention.head_count").ok_or("the header has no attention.head_count")?,
-            layers: vec![LayerState::default(); trunk_layers(f)?],
-            ..Self::default()
-        };
-        // Recurrent state: `heads · width²`, its two factors on two tensors.
-        let mut delta: Vec<(u64, u64)> = vec![(0, 0); out.layers.len()];
-        for t in &f.tensors {
-            let Some(l) = layer_of(&t.name).filter(|&l| l < out.layers.len()) else { continue };
-            let field = t.name.splitn(3, '.').nth(2).unwrap_or("");
-            let dim = |i: usize| t.dims.get(i).copied().unwrap_or(1);
-            match field {
-                "attn_k.weight" | "attn_v.weight" => out.layers[l].per_token += dim(1),
-                "ssm_conv1d.weight" | "shortconv.conv.weight" => {
-                    out.layers[l].fixed += dim(0).saturating_sub(1) * t.dims[1..].iter().product::<u64>();
-                }
-                "ssm_a" => delta[l].0 = dim(0),
-                "ssm_norm.weight" => delta[l].1 = dim(0),
-                _ => {}
-            }
-            if t.dims.len() >= 2 && field.ends_with(".weight") && !field.contains("conv") {
-                out.widest = out.widest.max(dim(0) * dim(1));
-                if field.starts_with("ffn_up") || field.starts_with("ffn_gate.") {
-                    out.ffn = out.ffn.max(usize::try_from(dim(1)).unwrap_or(usize::MAX));
-                }
-            }
-        }
-        for (s, (heads, width)) in out.layers.iter_mut().zip(delta) {
-            s.fixed += heads * width * width;
-        }
-        Ok(out)
-    }
-}
-
-/// A GGUF's tensors as a pack would list them, each at the one level the
-/// file holds: what lets one planner place either.
+/// The width of a model's hidden rows, by its header.
 #[must_use]
-pub fn inventory(f: &GgufFile) -> Vec<TensorEntry> {
-    f.tensors
-        .iter()
-        .map(|t| {
-            let dims: Vec<usize> = t.dims.iter().map(|&d| usize::try_from(d).unwrap_or(usize::MAX)).collect();
-            let linear = t.dims.len() == 2 && t.name != "token_embd.weight" && kquant::Kind::of(t.dtype).is_some();
-            let role = match t.dims.len() {
-                _ if t.name == "token_embd.weight" => Role::Embedding,
-                2 if linear => Role::Linear,
-                _ => Role::Vector,
-            };
-            let level = if linear { Precision::Q4 } else { Precision::F32 };
-            let blob = crate::pack::Blob { values_offset: 0, values_len: if linear { t.byte_len() } else { t.element_count() * 4 }, scales_offset: 0, scales_len: 0 };
-            // A linear is listed `[in, out]`, as the pack stores it.
-            let shape = if role == Role::Linear { dims } else { dims.into_iter().rev().collect() };
-            TensorEntry { name: t.name.clone(), role, shape, precisions: BTreeMap::from([(level, blob)]) }
-        })
-        .collect()
+pub fn hidden_width(f: &GgufFile) -> Option<usize> {
+    meta(f, "embedding_length")
 }
 
 /// A family's GGUF name table as [`Fill`] reads it: the tensor's parameter
@@ -970,6 +696,7 @@ mod tests {
     use super::*;
     use crate::gguf::tests::TestGguf;
     use crate::models::CausalLm as _;
+    use std::path::PathBuf;
 
     const H: u64 = 64;
     const VOCAB: u64 = 96;
@@ -1134,18 +861,7 @@ mod tests {
     }
 
     fn open(dir: &Path, choose: &dyn Fn(&TensorEntry) -> Precision) -> Stored {
-        let host = crate::backend::cpu_device();
-        let pack = Pack::open(dir).unwrap();
-        let remote = match expert_shape(&pack) {
-            None => Remote::None,
-            Some((layers, per)) => {
-                let x = Experts::new(pack).unwrap();
-                let tier = Tier { device: 0, precision: Precision::F32 };
-                let row = |l| (0..per).map(|e| Arc::new(x.load(l, e, tier, &host).unwrap()) as Arc<dyn ExpertExec>).collect();
-                Remote::Experts(Arc::new(ExpertPool::new((0..layers).map(row).collect())))
-            }
-        };
-        Stored::open_pack(dir, &Layout::on(&host, choose), remote).expect("pack opens")
+        Stored::read_pack(dir, &crate::backend::cpu_device(), choose, Remote::None).expect("pack reads")
     }
 
     const ARCHS: [&str; 4] = ["qwen2", "lfm2", "olmoe", "qwen35"];
@@ -1157,56 +873,110 @@ mod tests {
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for arch in ARCHS {
             let path = toy(arch, Store::F32);
-            assert!(wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: float matrices");
+            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), arch != "olmoe", "{arch}: float matrices, unless there are expert banks");
             let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
             let got = open(&import(&path), &|_| Precision::F32);
-            assert_eq!(got.layers(), 2, "{arch}");
             let d = apart(&want, &logits(&got.graph));
             assert!(d < 1e-3, "{arch}: {d}");
         }
     }
 
-    /// A moved layer is a load of the target placement, whatever the model,
-    /// and moving it back restores the first.
+    /// A served pack is its GGUF: the same graph, given the same parts of a
+    /// card by the same plan, and with its exact level the same answers. A
+    /// lower level is read from the pack, not made from the one before it,
+    /// and going back restores every bit.
     #[test]
-    fn a_moved_layer_is_a_load_of_the_target() {
+    fn a_pack_is_placed_as_its_gguf_is() {
+        use crate::onboard::place;
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let host = crate::backend::cpu_device();
-        let full = |_: &TensorEntry| Precision::F32;
-        let second_at_q8 = |e: &TensorEntry| if layer_of(&e.name) == Some(1) { Precision::Q8 } else { Precision::F32 };
         for arch in ARCHS {
-            let dir = import(&toy(arch, Store::F32));
-            let (a, b) = (logits(&open(&dir, &full).graph), logits(&open(&dir, &second_at_q8).graph));
-            // A routed toy has nothing large enough to pack outside its pool.
-            assert!(arch == "olmoe" || apart(&a, &b) > 0.0, "{arch}: the placements differ");
-            let mut m = open(&dir, &full);
-            let read = m.relocate(1, &host, &second_at_q8).unwrap();
-            assert!(read > 0 || arch == "olmoe", "{arch}: its weights were re-read");
-            assert_eq!(logits(&m.graph), b, "{arch}: moved");
-            m.relocate(1, &host, &full).unwrap();
-            assert_eq!(logits(&m.graph), a, "{arch}: moved back");
-            assert!(m.relocate(2, &host, &full).is_err(), "{arch}: past the trunk");
+            let path = toy(arch, Store::F32);
+            let dir = import(&path);
+            let id = format!("disk-pack-{arch}-{}", std::process::id());
+            let gguf = Stored::open_gguf(&path, &host).unwrap();
+            let mut pack = Stored::open_pack(&dir, &id, &host).unwrap();
+            assert_eq!(pack.graph.describe(), gguf.graph.describe(), "{arch}: one graph");
+            place::set_level(&mut pack.graph, 0);
+            let exact = logits(&pack.graph);
+            let d = apart(&logits(&gguf.graph), &exact);
+            assert!(d < 1e-3, "{arch}: {d}");
+            assert_eq!(place::levels(&pack.graph).map(|l| l.0), Some(3), "{arch}: exact, Q8 and Q4 to race");
+            for (level, p) in [(1, Precision::Q8), (2, Precision::Q4)] {
+                // The level itself: which one a part gets there is timed.
+                place::set_level(&mut pack.graph, level);
+                place::read_all_at(&mut pack.graph, level as u16);
+                let want = logits(&open(&dir, &|_| p).graph);
+                assert_eq!(logits(&pack.graph), want, "{arch}: at {p:?}");
+                assert!(apart(&want, &exact) > 0.0, "{arch}: another level");
+            }
+            place::set_level(&mut pack.graph, 0);
+            assert_eq!(logits(&pack.graph), exact, "{arch}: and back");
         }
     }
 
-    /// A file's own blocks move without a pack, answer the same after, and
-    /// leave with the model.
+    /// [`a_pack_is_placed_as_its_gguf_is`] on a card: all of it, part of it,
+    /// none of it, and all of it again.
     #[test]
-    fn native_blocks_move_and_leave_with_their_model() {
+    fn gpu_a_pack_and_its_gguf_share_a_card_alike() {
+        use crate::onboard::place;
+        if !crate::backend::inventory().has_gpu() || crate::vram::memory().is_none() {
+            return;
+        }
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::gpu_device());
+        let run = |g: &Graph| -> Vec<f32> {
+            let mut c = g.new_cache();
+            let first = g.forward(&[5, 17, 40, 3], 0, &mut c, &card);
+            let next = g.forward(&[9], 4, &mut c, &card);
+            [first, next].into_iter().flat_map(|t| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()).collect()
+        };
+        for arch in ARCHS {
+            let path = toy(arch, Store::F32);
+            let dir = import(&path);
+            let id = |kind: &str| format!("disk-card-{kind}-{arch}-{}", std::process::id());
+            let mut gguf = Stored::open_gguf(&path, &host).unwrap();
+            let want = logits(&gguf.graph);
+            place::place(&mut gguf.graph, &id("gguf"), &card).unwrap();
+            let mut pack = Stored::open_pack(&dir, &id("pack"), &card).unwrap();
+            place::set_level(&mut pack.graph, 0);
+            let near = |g: &Graph, what: &str| {
+                let d = apart(&run(g), &want);
+                assert!(d < 1e-2, "{arch}, {what}: {d}");
+            };
+            let all = place::held(&gguf.graph).unwrap();
+            assert!(all > 0, "{arch}");
+            assert_eq!(place::held(&pack.graph), Some(all), "{arch}: all of it");
+            for part in 1..8 {
+                let room = all * part / 8;
+                assert_eq!(place::plan_by_size(&pack.graph, room), place::plan_by_size(&gguf.graph, room), "{arch}: {room} of {all} bytes");
+            }
+            for (name, m) in [("gguf", &mut gguf), ("pack", &mut pack)] {
+                near(&m.graph, name);
+                for most in [all / 2, 0] {
+                    place::limit(&mut m.graph, most);
+                    place::idle(&mut m.graph);
+                    assert!(place::held(&m.graph).unwrap() <= most, "{arch} {name}");
+                    near(&m.graph, &format!("{name} in {most} bytes"));
+                }
+                place::limit(&mut m.graph, u64::MAX);
+                place::idle(&mut m.graph);
+                near(&m.graph, &format!("{name} back"));
+                assert!(place::held(&m.graph).unwrap() > 0, "{arch} {name}: the card was given back to it");
+            }
+        }
+    }
+
+    /// A file's own blocks leave with the model.
+    #[test]
+    fn native_blocks_leave_with_their_model() {
         let host = crate::backend::cpu_device();
         for arch in ["qwen2", "lfm2", "qwen35"] {
             let path = toy(arch, Store::Blocks);
             assert!(!wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: blocks run as stored");
-            let mut m = Stored::open_gguf(&path, &host).unwrap();
+            let m = Stored::open_gguf(&path, &host).unwrap();
             let id = m.graph.nodes.iter().find_map(|n| if let Block::Attn { attn, .. } = &n.block { Some(attn.o_proj.weight.id) } else { None }).unwrap();
             assert!(kquant::site(&id).is_some(), "{arch}: native");
-            let before = logits(&m.graph);
-            for l in 0..2 {
-                m.relocate(l, &host, &|_| Precision::Q4).unwrap();
-            }
-            m.relocate_head(&host, &|_| Precision::Q4).unwrap();
-            assert_eq!(logits(&m.graph), before, "{arch}");
             drop(m);
             assert!(kquant::site(&id).is_none(), "{arch}: its blocks stayed behind");
         }
@@ -1250,20 +1020,6 @@ mod tests {
                 assert_eq!(got, answer(&load(), p, &[], None), "{arch}: request {i}");
             }
         }
-    }
-
-    /// What a planner prices a model by follows from its tensors.
-    #[test]
-    fn facts_come_from_the_tensors() {
-        let of = |arch| Facts::of(&GgufFile::open(&toy(arch, Store::F32)).unwrap()).unwrap();
-        let kv = LayerState { per_token: 64, fixed: 0 };
-        let q = of("qwen2");
-        assert_eq!((q.hidden, q.heads, q.ffn, q.widest), (64, 2, 1024, 64 * 1024));
-        assert_eq!(q.layers, [kv, kv]);
-        assert_eq!(of("lfm2").layers, [LayerState { per_token: 0, fixed: 2 * 64 }, kv]);
-        // The conv's three taps, and two heads of 32².
-        assert_eq!(of("qwen35").layers, [LayerState { per_token: 0, fixed: 3 * 192 + 2 * 32 * 32 }, kv]);
-        assert_eq!(of("olmoe").ffn, 1024);
     }
 
     /// Whatever the model, serving it queues the full tune once, and the

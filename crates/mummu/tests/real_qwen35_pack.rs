@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use burn::tensor::Tensor;
-use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::disk::{self, Remote, Stored};
 use mummu::models::CausalLm;
 use mummu::models::qwen35;
 use mummu::pack::{Pack, Precision};
@@ -132,7 +132,7 @@ fn qwen35_pack_round_trips_every_level() {
         m.forward(&prompt, 0, &mut cache, &device)
     };
     let pack_logits = |p: Precision| {
-        let m = Stored::open_pack(&pack_dir, &Layout::on(&device, &|_| p), Remote::None).expect("pack load");
+        let m = Stored::read_pack(&pack_dir, &device, &|_| p, Remote::None).expect("pack load");
         let mut cache = m.graph.new_cache();
         m.graph.forward(&prompt, 0, &mut cache, &device)
     };

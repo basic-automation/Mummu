@@ -1,10 +1,11 @@
-//! A GGUF's own blocks, split between the host and the card: moving layers
-//! of a resident model changes where they run and nothing else, whatever
-//! the architecture (`disk::Stored::relocate`, what mummu-serve splits and
-//! re-places a model with when the card is short).
+//! A model split between the host and the card answers as it does whole, and
+//! one that came home answers as it did before, whatever the architecture and
+//! whatever its file is: a GGUF's own blocks or a pack
+//! (`mummu::onboard::place`, what mummu-serve loads and moves every model
+//! with).
 //!
 //! ```text
-//! MUMMU_QWEN2_GGUF=.. MUMMU_LFM2_GGUF=.. \
+//! MUMMU_QWEN2_GGUF=.. MUMMU_LFM2_GGUF=.. MUMMU_PACK_GGUF=<beside its pack/> \
 //!   cargo test -p mummu --release --test real_split_blocks -- --ignored --nocapture # cuda
 //! ```
 
@@ -16,7 +17,7 @@ use std::path::Path;
 use mummu::decode::SamplerOptions;
 use mummu::disk::Stored;
 use mummu::home::HOME;
-use mummu::pack::Precision;
+use mummu::onboard::place;
 use mummu::tokenizer::tokenizer_from_gguf;
 
 const ASK: [(&str, &str); 5] = [
@@ -28,19 +29,24 @@ const ASK: [(&str, &str); 5] = [
 ];
 
 #[test]
-#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF) + a CUDA card"]
+#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF, MUMMU_PACK_GGUF) + a CUDA card"]
 fn a_split_model_answers_and_moves_back_unchanged() {
     let (host, card) = (mummu::backend::cpu_device(), mummu::backend::cuda_device());
-    let keep = |_: &mummu::pack::TensorEntry| Precision::F32; // native blocks have one level
-    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_LFM2_GGUF"] {
+    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_LFM2_GGUF", "MUMMU_PACK_GGUF"] {
         let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
-        let f = mummu::gguf::GgufFile::open(Path::new(&path)).expect("gguf");
+        let path = Path::new(&path);
+        let f = mummu::gguf::GgufFile::open(path).expect("gguf");
         let tok = tokenizer_from_gguf(&f).expect("tokenizer");
-        let mut m = HOME.run(|| Stored::open_gguf(Path::new(&path), &host)).expect("load");
+        let id = mummu::auto::file_id(path);
+        let open = |on: &burn::tensor::Device| {
+            HOME.run(|| if mummu::disk::wants_pack(&f) { Stored::open_pack(&path.with_file_name("pack"), &id, on) } else { Stored::open_gguf(path, on) }).expect("load")
+        };
         let answers = |m: &Stored, device: &burn::tensor::Device| -> Vec<String> {
             ASK.iter()
                 .map(|(q, want)| {
-                    let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n");
+                    // Without the thinking a model that thinks would open with.
+                    let think = if var == "MUMMU_PACK_GGUF" { "<think>\n\n</think>\n\n" } else { "" };
+                    let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{think}");
                     let ids = tok.encode(text, true).expect("encodes").get_ids().to_vec();
                     let greedy = SamplerOptions::greedy();
                     let out = pollster::block_on(m.generate(&ids, &[], 24, &greedy, device, None, |_| ControlFlow::Continue(()), None)).expect("answers");
@@ -51,17 +57,34 @@ fn a_split_model_answers_and_moves_back_unchanged() {
                 })
                 .collect()
         };
-        let home = answers(&m, &host);
-        let half = m.layers() / 2;
-        for l in half..m.layers() {
-            HOME.run(|| m.relocate(l, &card, &keep)).expect("to the card");
-        }
-        assert_eq!((m.layer_device(0), m.layer_device(half)), (None, Some(card.clone())));
-        eprintln!("{var}: layers {half}.. on the card");
+        let home = {
+            let m = open(&host);
+            answers(&m, &host)
+        };
+        let mut m = open(&card);
+        let whole = place::held(&m.graph).expect("placed");
+        assert!(whole > 0, "{var}: on the card");
         answers(&m, &card);
-        for l in half..m.layers() {
-            HOME.run(|| m.relocate(l, &host, &keep)).expect("home again");
-        }
-        assert_eq!(answers(&m, &host), home, "{var}: moved back");
+        HOME.run(|| {
+            place::limit(&mut m.graph, whole / 2);
+            place::idle(&mut m.graph);
+        });
+        let half = place::held(&m.graph).expect("placed");
+        assert!(half > 0 && half <= whole / 2, "{var}: {half} of {whole} bytes");
+        eprintln!("{var}: {}", place::describe_placement(&m.graph).expect("placed"));
+        answers(&m, &card);
+        HOME.run(|| {
+            place::limit(&mut m.graph, 0);
+            place::idle(&mut m.graph);
+        });
+        assert_eq!(place::held(&m.graph), Some(0), "{var}: the card given away");
+        assert_eq!(answers(&m, &host), home, "{var}: home again");
+        HOME.run(|| {
+            place::limit(&mut m.graph, u64::MAX);
+            place::idle(&mut m.graph);
+        });
+        eprintln!("{var}: {}", place::describe_placement(&m.graph).expect("placed"));
+        assert!(place::held(&m.graph) > Some(whole / 2), "{var}: and taken back");
+        answers(&m, &card);
     }
 }

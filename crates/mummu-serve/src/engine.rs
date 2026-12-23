@@ -18,7 +18,7 @@ use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
 use mummu::registry::{Architecture, ModelSpec, WeightFormat};
-use mummu_num::{f64_from_u64, f64_from_usize};
+use mummu_num::f64_from_u64;
 use tokenizers::Tokenizer;
 
 use crate::recovery::{self, ChatError, DeviceKey};
@@ -337,7 +337,7 @@ pub fn unload_all() -> bool {
 
 /// Drop the resident chat model so its next request loads it again, where
 /// the plan then says — the placement watch's answer for a model whose
-/// loader cannot move layers between devices (see `placement::tick`).
+/// weights placement does not move (see `placement::tick`).
 /// `false` when the slot was busy or empty; nothing was done then.
 pub fn evict_for_placement(why: &str) -> bool {
     decoder::release_wait(RELEASE_BUDGET);
@@ -557,13 +557,23 @@ fn load_any(
             let tokenizer = mummu::tokenizer::tokenizer_from_gguf(&f)?;
             let packed = disk::wants_pack(&f);
             drop(f);
-            let lm = if packed {
-                place_layers(&ensure_pack(&dir, &path, spec)?, backend)?
-            } else {
-                // The library decides what of it an accelerator holds once
-                // the whole graph is known (`mummu::onboard::place`).
-                Stored::open_gguf(&path, device)?
+            let pack = if packed { Some(ensure_pack(&dir, &path, spec)?) } else { None };
+            let id = mummu::auto::file_id(&path);
+            placement::loading(&id, backend);
+            // The residency baseline, from the sample cache and NOT from the
+            // driver: this runs with the model slot lock held, and a wedged
+            // card's `nvmlDeviceGetMemoryInfo` parks for seconds — see
+            // `status::vram_baseline`.
+            let before = crate::status::vram_baseline(RESIDENCY_BASELINE_BUDGET);
+            // Either file, the library decides what of it an accelerator
+            // holds once the whole graph is known (`mummu::onboard::place`).
+            let lm = match pack {
+                Some(pack) => Stored::open_pack(&pack, &id, device)?,
+                None => Stored::open_gguf(&path, device)?,
             };
+            if let Some(planned) = mummu::onboard::place::held(&lm.graph) {
+                certify_residency(backend, planned, before);
+            }
             (lm, tokenizer, path)
         }
     };
@@ -935,15 +945,6 @@ pub async fn run_chat(
         0
     });
     let prompt = render_prompt_with_tools(spec.architecture, &req.tools, req.turns, req.think)?;
-    // The context a load must provision for, before the tokenizer is at
-    // hand: ~3 bytes per token over-counts English, which is the safe side
-    // of a fit. `drive` replaces it with the exact count once loaded.
-    // Pre-merge patch count: an upper bound on the tokens an image becomes.
-    let image_tokens: usize = req.images.iter().map(|p| p.grid_h * p.grid_w).sum();
-    placement::set_request(
-        prompt.len().div_ceil(3) + image_tokens + req.max_tokens,
-        needs_tower,
-    );
     let offered_tools = !req.tools.is_empty();
     // A chat model about to LOAD takes the card back from any retrieval
     // model on it, before the planner measures the card: two models'
@@ -1059,357 +1060,6 @@ fn gib(bytes: u64) -> f64 {
 /// Set when a device allocation failed during a generation — the controller's
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Load a pack with **whole layers** placed by the shared
-/// planner (`mummu::schedule::choices::place_chain`): which device each layer is on and at what precision each of its
-/// parts is stored, from measured device rates and the card's live capacity
-/// (`placement`; the equations are in `mummu::mix::joint` and
-/// `placement`'s module docs). The placement is then kept live — re-planned
-/// before every request and at idle — so what is decided here is only where
-/// the model starts.
-///
-/// Whole layers, not FFN clusters: every cluster of a dense model runs on
-/// every token, so splitting a layer across devices buys nothing and costs a
-/// crossing (measured 24.7 s/tok split, 4.8 whole). Cluster granularity
-/// stays right for a routed `MoE`.
-fn place_layers(pack_dir: &Path, main: BackendChoice) -> Result<Stored, String> {
-    let live = placement::plan_load(placement::Weights::pack(pack_dir)?, main)?;
-    let device = device_of(main);
-    let host = mummu::backend::cpu_device();
-    let on_card = live.loader_choice();
-    let dev_for = |l: usize| {
-        if on_card(l) == main && main != BackendChoice::Cpu {
-            device.clone()
-        } else {
-            host.clone()
-        }
-    };
-
-    // The head where the placement put it: with the last layer on the card
-    // only when its bytes were reserved there (`placement::plan_load`). The
-    // embedding is a gather and stays on the host — unless it IS the head
-    // (a tied checkpoint), which computes over the whole table every token.
-    let head = if live.head_on_card {
-        device.clone()
-    } else {
-        host.clone()
-    };
-    let embed = if live.head_is_table {
-        head.clone()
-    } else {
-        host.clone()
-    };
-    let placed = live.planned_card_bytes() + live.head_bytes_on_card();
-    // Host room for what stays behind, plus slack.
-    ensure_host_room(live.planned_host_bytes() + (6u64 << 30), main);
-    let choose = live.loader_precision();
-    let started = Instant::now();
-    // The residency baseline, from the sample cache and NOT from the driver:
-    // this line runs with the model slot lock held, and a wedged card's
-    // `nvmlDeviceGetMemoryInfo` parks for seconds — see `status::vram_baseline`.
-    let vram_before = crate::status::vram_baseline(RESIDENCY_BASELINE_BUDGET);
-    let layout = disk::Layout { layer: Box::new(dev_for), embed, head, choose: &choose };
-    let mut model = Stored::open_pack(pack_dir, &layout, disk::Remote::None)?;
-    drop(layout);
-    let secs = started.elapsed().as_secs_f32();
-    eprintln!("[mummu-serve] layered model resident in {secs:.0}s");
-    // The load is the first measurement of what re-reading a layer costs,
-    // which is what an improvement has to pay for.
-    placement::note_disk(live.planned_disk_bytes(), f64::from(secs));
-    certify_residency(main, placed, vram_before);
-    // The bytes are down; what follows is CPU work on weights already in RAM,
-    // and it has no count of its own — so the bar goes indeterminate rather
-    // than freezing at 851/851 for the tens of seconds this takes.
-    mummu::progress::phase(mummu::progress::Phase::Packing);
-    warm_host_twins(&mut model);
-    drop(choose);
-    drop(on_card);
-    // The load's staging pages and the rate probes' buffers go back to the
-    // driver: what the pool holds after this is the model, so the working
-    // set the first generation measures is the generation's own.
-    if main != BackendChoice::Cpu {
-        mummu::backend::return_memory(&device);
-    }
-    placement::adopt(live);
-    Ok(model)
-}
-
-/// Build the packed VNNI twin of every host-resident Q4 projection at LOAD,
-/// so the first token never pays the repack (a few tens of ms per tensor,
-/// ~200 tensors on a 22-layer host half — seconds that belong in the load
-/// bar, not the first request). One zero GEMV per weight routes through
-/// `try_q4s_gemv`, whose flex path builds and registers the twin as a side
-/// effect; float-precision host layers and the accelerator's tensors
-/// decline and cost nothing.
-fn warm_host_twins(model: &mut Stored) {
-    let started = Instant::now();
-    let built = model.warm_host();
-    if built > 0 {
-        eprintln!(
-            "[mummu-serve] vnni twins: {built} host projections packed in {:.1}s",
-            started.elapsed().as_secs_f32()
-        );
-    }
-}
-
-/// The checkpoint's own bits per parameter, from the pack manifest.
-fn source_bits_per_param(pack: &mummu::pack::Pack) -> f64 {
-    let params: u64 = pack
-        .manifest
-        .tensors
-        .iter()
-        .map(|t| t.shape.iter().product::<usize>() as u64)
-        .sum();
-    if params == 0 {
-        f64::INFINITY
-    } else {
-        f64_from_u64(pack.manifest.source_bytes) * 8.0 / f64_from_u64(params)
-    }
-}
-
-/// The projection the speed probes time: a layer-0 expert's when the pack
-/// stores experts, else layer 0's widest linear (a dense FFN's gate or up).
-/// Chosen by role and size, never by a tensor name one family uses.
-fn probe_entry(pack: &mummu::pack::Pack) -> Option<&mummu::pack::TensorEntry> {
-    probe_entry_of(&pack.manifest.tensors)
-}
-
-fn probe_entry_of(tensors: &[mummu::pack::TensorEntry]) -> Option<&mummu::pack::TensorEntry> {
-    use mummu::pack::Role;
-    tensors
-        .iter()
-        .filter(|t| t.name.starts_with("blk.0.") && t.shape.len() == 2)
-        .filter_map(|t| match t.role {
-            Role::Expert { .. } => Some((true, t)),
-            Role::Linear => Some((false, t)),
-            Role::Embedding | Role::Vector | Role::Conv => None,
-        })
-        // Widest output breaks the tie: gate/up over down.
-        .max_by_key(|(expert, t)| (*expert, t.shape[0] * t.shape[1], t.shape[1]))
-        .map(|(_, t)| t)
-}
-
-/// Time one real decode-shape FFN projection on `device`, in milliseconds.
-///
-/// Placement has always assumed that more layers on the accelerator is
-/// better. Measured on this box, that is false: 39 layers resident on the
-/// card decoded at 2.89-3.08 s/tok against 1.72-2.12 with the card empty —
-/// a GPU layer costs ~1.9x a host layer, because burn's quantized matmul on
-/// wgpu is slower per byte than flex's float GEMM is on a host with 24
-/// cores. The assumption is not wrong everywhere, though, so the fix is not
-/// to invert it. It is to stop assuming: load one real weight at the
-/// precision that device would actually hold, multiply a real decode-shape
-/// activation through it, and let the planner compare numbers.
-///
-/// Uses [`probe_entry`], the projection that dominates a layer, read from the pack's own pre-quantized bytes, so this
-/// never materializes an f32 weight on an accelerator.
-fn probe_projection_ms(
-    pack: &mummu::pack::Pack,
-    device: &burn::tensor::Device,
-    precision: mummu::pack::Precision,
-) -> Option<f64> {
-    use burn::tensor::Tensor;
-    let entry = probe_entry(pack)?;
-    if !entry.precisions.contains_key(&precision) {
-        return None;
-    }
-    let w = pack.tensor::<2>(entry, precision, device).ok()?;
-    let k = w.dims()[0];
-    let x = Tensor::<2>::zeros([1, k], device);
-    time_product(device, &|| mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone())))
-}
-
-/// Milliseconds one call of `gemv` takes on `device`, amortized over a batch.
-fn time_product(device: &Device, gemv: &dyn Fn() -> burn::tensor::Tensor<2>) -> Option<f64> {
-    let touch = |y: burn::tensor::Tensor<2>| {
-        // Force the device to finish; wgpu readbacks are deferred-mapped, so
-        // the fence surfaces at the first touch of the bytes, not here.
-        let _ = y.into_data().try_to_vec::<f32>();
-    };
-    touch(gemv());
-    touch(gemv());
-    // Ramp the clocks before timing anything. An idle card sits in its
-    // lowest power state — measured on the reference card at 210 MHz of
-    // 3150 — and two warm-up calls (which are kernel compilation and
-    // autotune, not load) never move it: the same 2B's card probe read
-    // Q4 14 / Q8 30 GB/s from a cold card and 78 / 152 GB/s from a warm
-    // one, and the cold reading put every layer on the host. A quarter
-    // second of back-to-back work brings the card (and the host's cpufreq)
-    // up to the clock a decode actually runs at.
-    let ramp = std::time::Instant::now();
-    while ramp.elapsed() < std::time::Duration::from_millis(250) {
-        let mut last = None;
-        for _ in 0..8 {
-            last = Some(gemv());
-        }
-        touch(last.expect("eight calls"));
-    }
-    // AMORTIZED throughput, one sync for the whole batch — not per-call
-    // latency. Production pays one readback per TOKEN (the argmax index),
-    // not per projection, so a per-call fence would charge the accelerator
-    // ~1.5 ms of sync it never pays at the margin — enough to flip
-    // `choose_prefix` to an empty card now that the host's VNNI path runs a
-    // projection in ~1 ms. (The host side is synchronous either way; the
-    // amortization changes nothing there.) Best of three batches: a probe
-    // that lands on a co-tenant's burst should not price the device by it.
-    //
-    // As many calls per batch as it takes for the batch to outlast its one
-    // fence several times over. A small model's projection is tens of
-    // microseconds on the card, and a fixed eight left the readback most of
-    // the batch: the 2B's card read Q8 at 90 to 309 GB/s from one load to
-    // the next, near the 2:1 ratio where Q4 overtakes Q8 — so its precision
-    // flipped with the noise, and at Q4 it misbehaved.
-    let batch = |reps: u32| {
-        let t0 = std::time::Instant::now();
-        let mut last = None;
-        for _ in 0..reps {
-            last = Some(gemv());
-        }
-        touch(last.expect("reps >= 1"));
-        t0.elapsed().as_secs_f64() * 1e3
-    };
-    let mut reps = 8u32;
-    while reps < PROBE_MAX_REPS && batch(reps) < PROBE_BATCH_MS {
-        reps *= 2;
-    }
-    if mummu::backend::is_flex(device) {
-        let best = (0..3).map(|_| batch(reps)).fold(f64::INFINITY, f64::min);
-        return Some(best / f64::from(reps));
-    }
-    // The card's batch is captured and replayed — the path its decode runs
-    // on (`mummu::capture`), with the per-launch CPU work done once. Timed
-    // op by op, the probe was as much the host's dispatch thread as the
-    // card: with other processes on 15 of 16 cores a free card read Q8 at
-    // 67 GB/s. Each call's output is chained into the next sum so that no
-    // call is dead code a lazy backend could skip.
-    let chained = || {
-        let mut acc = gemv();
-        for _ in 1..reps {
-            acc = acc.add(gemv());
-        }
-        acc
-    };
-    let mut graph = burn::tensor::capture(device, chained);
-    let mut best = f64::INFINITY;
-    for _ in 0..PROBE_REPLAYS {
-        let t0 = std::time::Instant::now();
-        // SAFETY: the graph reads `w` and `x`, which outlive it (it is dropped
-        // below, before them), and writes only buffers it owns; one thread,
-        // and nothing refreshes an input between replays.
-        let out = unsafe { graph.replay() }.clone();
-        touch(out);
-        best = best.min(t0.elapsed().as_secs_f64() * 1e3);
-    }
-    drop(graph);
-    mummu::backend::return_memory(device);
-    Some(best / f64::from(reps))
-}
-
-/// Replays a captured card probe is timed over (the best counts).
-const PROBE_REPLAYS: usize = 5;
-
-/// The least a timed probe batch should take, ms: long enough that the
-/// batch's single readback fence is a small part of it.
-const PROBE_BATCH_MS: f64 = 5.0;
-
-/// The most calls a probe batch grows to.
-const PROBE_MAX_REPS: u32 = 1024;
-
-/// Sustained host DRAM read bandwidth, GB/s: the best this process has
-/// measured (threaded sum over a 512 MiB buffer — past every cache on this
-/// part), re-measured when the last measurement is over
-/// [`DRAM_REMEASURE`] old. The denominator for [`host_probe_floor_ms`].
-///
-/// The best, not the first: measured once per process, a server started
-/// under a CPU hog read 1.3 GB/s, and every host probe after it — the quiet
-/// re-probes included — was floored at that for the process's life.
-fn host_dram_gbps() -> f64 {
-    static BEST: Mutex<Option<(f64, Instant)>> = Mutex::new(None);
-    let mut best = BEST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((gbps, at)) = *best
-        && at.elapsed() < DRAM_REMEASURE
-    {
-        return gbps;
-    }
-    let measured = measure_host_dram_gbps();
-    let gbps = best.map_or(measured, |(b, _)| b.max(measured));
-    *best = Some((gbps, Instant::now()));
-    gbps
-}
-
-/// How long a DRAM bandwidth reading stands before a probe measures again.
-const DRAM_REMEASURE: Duration = Duration::from_secs(10);
-
-fn measure_host_dram_gbps() -> f64 {
-    use rayon::prelude::*;
-    let words = (512usize << 20) / 8;
-    let buf: Vec<u64> = (0..words as u64).collect();
-    let mut best = f64::INFINITY;
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        let s: u64 = buf
-            .par_chunks(1 << 16)
-            .map(|c| c.iter().fold(0u64, |a, &b| a.wrapping_add(b)))
-            .reduce(|| 0, u64::wrapping_add);
-        std::hint::black_box(s);
-        best = best.min(t0.elapsed().as_secs_f64());
-    }
-    f64_from_usize(words * 8) / best / 1e9
-}
-
-/// The floor a host-side projection probe may not report under: the probe
-/// times ONE tensor warm, and a ~50 MB packed weight fits this part's
-/// 128 MB L3 — measured 0.5 ms warm against 1.1 ms streaming. Production
-/// cycles every host layer per token, so nothing stays cache-resident and
-/// the honest per-projection cost is the packed bytes over DRAM bandwidth.
-/// Without this clamp the L3-warm number beats the accelerator probe and
-/// `choose_prefix` empties the card — the probe-vs-production trap, again.
-fn host_probe_floor_ms(pack: &mummu::pack::Pack, precision: mummu::pack::Precision) -> Option<f64> {
-    let entry = probe_entry(pack)?;
-    let &[k, n] = entry.shape.as_slice() else {
-        return None;
-    };
-    let numel = f64_from_usize(k * n);
-    let bytes = match precision {
-        // Packed nibbles + f16 scales per 32-group (the VNNI twin's stream).
-        mummu::pack::Precision::Q4 => numel * (0.5 + 2.0 / 32.0),
-        mummu::pack::Precision::Q8 => numel * (1.0 + 4.0 / 32.0),
-        // The native ternary level runs from its i8 slab on the host.
-        mummu::pack::Precision::Q2 => numel * (1.0 + 4.0 / 128.0),
-        // flex widens a half blob to f32 on load.
-        mummu::pack::Precision::F16 | mummu::pack::Precision::F32 => numel * 4.0,
-    };
-    Some(bytes / (host_dram_gbps() * 1e6))
-}
-
-/// The floor an accelerator projection probe may not report under: the
-/// card twin of [`host_probe_floor_ms`]. The probe repeats one tensor, and a
-/// small model's (the 2B's Q8 gate projection is 12 MB) lives in the card's
-/// 48 MB L2 once it is warm — read at 950-1050 GB/s on a card whose memory
-/// peaks at 672. A decode cycles every layer, so the honest cost is at
-/// least the bytes over the memory's peak bandwidth (NVML; no floor on a
-/// card nothing reports for). Timing it here instead was not possible:
-/// fusion merged repeated reads of one buffer, and the "measured" card
-/// streamed at 10 TB/s.
-fn card_probe_floor_ms(pack: &mummu::pack::Pack, precision: mummu::pack::Precision) -> Option<f64> {
-    let entry = probe_entry(pack)?;
-    let &[k, n] = entry.shape.as_slice() else {
-        return None;
-    };
-    let numel = f64_from_usize(k * n);
-    let bytes = match precision {
-        // Packed nibbles / bytes plus f32 scales per 32-block.
-        mummu::pack::Precision::Q4 => numel * (0.5 + 4.0 / 32.0),
-        mummu::pack::Precision::Q8 => numel * (1.0 + 4.0 / 32.0),
-        // 2-bit codes plus f32 scales per 128 inputs.
-        mummu::pack::Precision::Q2 => numel * (0.25 + 4.0 / 128.0),
-        mummu::pack::Precision::F16 => numel * 2.0,
-        mummu::pack::Precision::F32 => numel * 4.0,
-    };
-    Some(bytes / mummu::vram::memory_bandwidth()? * 1e3)
-}
 
 /// Check that the accelerator actually holds what the plan placed there.
 ///
@@ -1545,8 +1195,7 @@ fn residency_suspect_line(planned: u64, observed: u64, label: &str) -> String {
 
 /// The `.mummu` pack beside a GGUF (`<model dir>/pack`, under Mummu's
 /// managed models dir), importing it on first use. Mummu manages it: every
-/// level is stored (q2 only for a ternary source) so the placement planner
-/// can pick any rung, and the pack is the only expert-tiering source.
+/// level is stored (q2 only for a ternary source) so placement can pick any.
 /// Errors if the import fails.
 fn ensure_pack(
     model_dir: &Path,
@@ -1577,7 +1226,6 @@ fn ensure_pack(
                 );
             }
         }
-        ensure_partition(&pack_dir, spec)?;
         return Ok(pack_dir);
     }
     eprintln!(
@@ -1644,93 +1292,11 @@ fn ensure_pack(
         started.elapsed().as_secs_f32(),
         pack_dir.display()
     );
-    ensure_partition(&pack_dir, spec)?;
     // The one-time phases are done and the load's own counted pass has not
     // begun. Uncounted `loading` (an honest sweep) beats leaving a finished
     // count standing under a label nothing is working on.
     mummu::progress::phase(mummu::progress::Phase::Loading);
     Ok(pack_dir)
-}
-
-/// P9 stage 3(c): a dense pack gets its FFNs partitioned into neuron
-/// clusters **in place**, once (exact — the neurons are only reordered), so
-/// the tier runtime can spread them across devices. Crash-safe per layer
-/// (journal); a pack partitioned before is left alone.
-fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
-    // Partitioning is EXACT — the
-    // neurons of a layer's FFN are only reordered, consistently across
-    // gate/up columns and down rows — so a pack is safe to partition even
-    // for a loader that ignores the partition entirely. That is what makes
-    // one path for every model possible: the pack carries the clusters, and
-    // whether a given model's loader spreads them across devices is then its
-    // own business rather than a fork in the format.
-    //
-    // A pack that stores experts has nothing dense to cluster.
-    let mut pack = mummu::pack::Pack::open(pack_dir)?;
-    if disk::expert_shape(&pack).is_some() {
-        return Ok(());
-    }
-    if pack.manifest.ffn_partition.is_some() {
-        return Ok(());
-    }
-    // A folded checkpoint keeps its neuron order: the down-projection's
-    // blockwise input transform runs over the original axis, so this pack
-    // is never partitioned and always loads whole-layer (see `partition_pack`).
-    if mummu::partition::pack_is_hadamard_folded(&pack)? {
-        return Ok(());
-    }
-    // Trunk depth from the GGUF header, which every architecture records the
-    // same way; the FFN names are the standard triple for all of them.
-    let header = pack.header()?;
-    let trunk = disk::trunk_layers(&header)?;
-    drop(header);
-    eprintln!(
-        "[mummu-serve] partitioning {}'s FFNs into {} clusters per layer (one-time, in place)",
-        spec.name,
-        mummu::partition::DEFAULT_CLUSTERS
-    );
-    let started = Instant::now();
-    let layers = mummu::partition::ffn_names(trunk);
-    // Counted in LAYERS, because the loop's body is one layer — read the
-    // three FFN tensors, cluster the neurons, rewrite them. A cluster count
-    // would move in jumps of 32 with nothing in between, and a byte count is
-    // not available before the rewrite starts. This is the longest single
-    // phase of a first-ever load (115 s measured on qwen3.5-2b-q8) and the
-    // per-layer line below was already printing the very numbers the bar
-    // needed; they simply never reached it.
-    mummu::progress::begin(
-        mummu::progress::Phase::Partitioning,
-        layers.len() as u64,
-        mummu::progress::Unit::Layers,
-    );
-    mummu::partition::partition_pack(
-        &mut pack,
-        &layers,
-        mummu::partition::DEFAULT_CLUSTERS,
-        |i, n| {
-            // No bytes: this phase rewrites blobs in place and has no honest
-            // byte total to divide, so it reports a layer count, a rate-free
-            // elapsed and an ETA extrapolated from layers.
-            mummu::progress::advance(i as u64, 0);
-            if i % 8 == 0 {
-                eprintln!(
-                    "[mummu-serve] partition layer {i}/{n} ({:.0}s)",
-                    started.elapsed().as_secs_f32()
-                );
-            }
-        },
-    )?;
-    // Same reason as the import's: the callback fires before each layer.
-    mummu::progress::advance(layers.len() as u64, 0);
-    eprintln!(
-        "[mummu-serve] FFNs partitioned in {:.0}s",
-        started.elapsed().as_secs_f32()
-    );
-    // Back to an uncounted `loading` — see `ensure_pack`. Repeated here
-    // because a pack imported by an older build reaches this function
-    // without going through the import above.
-    mummu::progress::phase(mummu::progress::Phase::Loading);
-    Ok(())
 }
 
 /// Where and how one model will run: the P6-lite fit decision.
@@ -1773,7 +1339,7 @@ fn host_floor_of(total: Option<u64>) -> u64 {
 /// The share of `MemAvailable` the host budget plans into.
 const HOST_BUDGET_PERCENT: u64 = 85;
 
-/// Start the live placement watch: layers and their precisions follow the
+/// Start the live placement watch: weights and their precisions follow the
 /// card while the server idles (see `placement`).
 pub fn spawn_placement_watch() {
     placement::spawn_watch();
@@ -2214,11 +1780,11 @@ async fn serve_held(
     // moves layers, and a device that fails under a move is decided exactly
     // like one that fails under a token.
     let outcome = AssertUnwindSafe(async {
-        let before = placement::before_request(&mut m, key, ctx, needs_tower);
+        placement::before_request(&mut m, ctx, needs_tower);
         // A device that failed under the move, or since the model's load,
         // condemned it: nothing is run on it, nor handed to the decode thread.
         if m.condemned() {
-            return (Ok(GenerationOutcome::Condemned), before);
+            return Ok(GenerationOutcome::Condemned);
         }
         // A model on the card — split with the host too — decodes on the
         // decode thread, in a batch with whatever else arrives for it: the
@@ -2226,22 +1792,19 @@ async fn serve_held(
         // here on are decided there.
         let batched = match prepare_batched(&m, req, prompt) {
             Ok(b) => b,
-            Err(e) => return (Err(e), before),
+            Err(e) => return Err(e),
         };
         let Some(prepared) = batched else {
             let r = generate_on(&m, req, prompt, &device, label, &progress, &mut on_delta).await;
-            return (r.map(GenerationOutcome::Done), before);
+            return r.map(GenerationOutcome::Done);
         };
-        (Ok(GenerationOutcome::Batched(prepared)), before)
+        Ok(GenerationOutcome::Batched(prepared))
     })
     .catch_unwind()
     .await;
     let failure = match outcome {
-        Ok((Ok(GenerationOutcome::Done(result)), before)) if !m.condemned() => {
-            after_request(ctx, req, &result, before);
-            return Ok(result);
-        }
-        Ok((Ok(GenerationOutcome::Batched(prepared)), before)) if !m.condemned() => {
+        Ok(Ok(GenerationOutcome::Done(result))) if !m.condemned() => return Ok(result),
+        Ok(Ok(GenerationOutcome::Batched(prepared))) if !m.condemned() => {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let Prepared {
                 prompt_ids,
@@ -2260,7 +1823,7 @@ async fn serve_held(
             };
             let started = Instant::now();
             let info = decoder::start(m, key, &spec.name, job);
-            let r = generate_batched(
+            return generate_batched(
                 &info,
                 rx,
                 None,
@@ -2272,10 +1835,6 @@ async fn serve_held(
                 &mut on_delta,
             )
             .await;
-            if let Ok(result) = &r {
-                after_request(ctx, req, result, before);
-            }
-            return r;
         }
         // It returned, and a device failed under it all the same: cubecl
         // caught the failure on its device thread — 2026-10-08's `DSD-0-0`
@@ -2288,15 +1847,15 @@ async fn serve_held(
         // device failure. (The generation stopped at its first token after
         // the failure — see `generate_on` — so nothing it computed since
         // reached the client.)
-        Ok((Ok(_), _)) => swallowed(&mark, &m.devices, &spec.name),
-        Ok((Err(e), _)) if e.needs_decision() => e.message,
+        Ok(Ok(_)) => swallowed(&mark, &m.devices, &spec.name),
+        Ok(Err(e)) if e.needs_decision() => e.message,
         // An error out of a generation a device failed under is the
         // failure's symptom, and the hook's text its cause (as
         // `decoder::Failure::of` judges one).
-        Ok((Err(e), _)) if m.condemned() && !e.is_device() => {
+        Ok(Err(e)) if m.condemned() && !e.is_device() => {
             swallowed(&mark, &m.devices, &spec.name)
         }
-        Ok((Err(e), _)) => return Err(e),
+        Ok(Err(e)) => return Err(e),
         Err(payload) => device_failure_or_resume(payload, &mark),
     };
     let failed = recovery::attribute(&mark, &m.devices);
@@ -2311,28 +1870,6 @@ async fn serve_held(
     drop(progress);
     evict_held(m, key, &spec.name);
     decided
-}
-
-/// What placement learns from a generation that held the model for `ctx`
-/// tokens: its working set, measured — unless its client went away before
-/// a token, when the prefill that set the high-water may not have run
-/// (see `placement::after_abandoned`).
-fn after_request(
-    ctx: usize,
-    req: &GenerationRequest<'_>,
-    result: &ChatResult,
-    before: Option<u64>,
-) {
-    if result.finish == Finish::Cancelled && result.tokens == 0 {
-        placement::after_abandoned(before);
-    } else {
-        placement::after_request(
-            ctx,
-            ctx.saturating_sub(req.max_tokens),
-            result.tokens,
-            before,
-        );
-    }
 }
 
 /// A device failure under a generation of `model` that only the recovery
@@ -2986,9 +2523,8 @@ fn load_for_slot(
     if recovery::restarting() {
         return Err(ChatError::restarting());
     }
-    // Whatever placement was live described the model this load replaces.
-    placement::forget();
-    // So did whatever the decode thread kept on the card for it.
+    // Whatever the decode thread kept on the card is of the model this load
+    // replaces.
     decoder::release_wait(RELEASE_BUDGET);
     // A plan from `plan_fit`'s "already resident" shortcut assumed a hit: no
     // fit check, a placeholder policy. The slot is loading, so the
@@ -3102,7 +2638,7 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// Drop the model `m` holds because a device failed under it — through the
 /// guard, so no request queued on the slot is ever handed it (see
 /// `mummu::cache::SlotGuard::evict`) — with everything that belongs to it:
-/// its placement and its residency note.
+/// its residency note.
 ///
 /// A conscious trade-off, stated where it is made: ANY device failure evicts,
 /// even one that left the weights intact — a transient activation OOM after a
@@ -3116,7 +2652,6 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// between is exactly what escalates to the self-restart, whose clean
 /// process starts with every pool empty. See `recovery`'s "Trade-offs".
 fn evict_held(m: mummu::cache::SlotGuard<'_, Loaded>, dir: &Path, model: &str) {
-    placement::forget();
     forget_resident(dir);
     // The evicted key is `dir`, which the line below already names.
     let _evicted = m.evict();
@@ -3222,21 +2757,6 @@ mod plan_fit_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(b, d, _)| !(*b == backend && *d == dir));
     }
-}
-
-/// The 27B this project actually serves, for tests of its placement terms:
-/// 64 layers, every fourth full attention.
-#[cfg(test)]
-fn facts_27b_for_tests() -> disk::Facts {
-    let layer = |l: usize| {
-        if (l + 1).is_multiple_of(4) {
-            disk::LayerState { per_token: 2 * 4 * 256, fixed: 0 }
-        } else {
-            // Conv: 3 taps of `4096 + 2 · 16 · 128` channels; 32 heads of 128².
-            disk::LayerState { per_token: 0, fixed: 3 * (4096 + 2 * 16 * 128) + 32 * 128 * 128 }
-        }
-    };
-    disk::Facts { hidden: 5120, heads: 24, ffn: 17408, widest: 5120 * 17408, layers: (0..64).map(layer).collect() }
 }
 
 #[cfg(test)]
@@ -3596,7 +3116,7 @@ pub mod test_support {
     }
 
     /// Was placement told a device ran out of memory
-    /// (`placement::note_device_failure`, which doubles ε̂ for the reload)?
+    /// (`placement::note_device_failure`, which has the reload keep more free)?
     pub fn alloc_failed() -> bool {
         ALLOC_FAILED.load(SeqCst)
     }
@@ -3679,8 +3199,8 @@ pub fn supports_vision(spec: &ModelSpec, models_root: &Path) -> bool {
     mmproj_path(spec, models_root).is_some()
         && GgufFile::open(&path)
             .ok()
-            .and_then(|f| disk::Facts::of(&f).ok())
-            .is_some_and(|f| takes_images(spec, models_root, f.hidden))
+            .and_then(|f| disk::hidden_width(&f))
+            .is_some_and(|hidden| takes_images(spec, models_root, hidden))
 }
 
 /// Is there a tower beside the weights that projects into a model `hidden`
