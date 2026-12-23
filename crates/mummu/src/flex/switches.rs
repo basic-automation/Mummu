@@ -73,6 +73,7 @@ pub struct Profile {
     micro_batch: AtomicUsize,
     team: AtomicBool,
     half_prefill: AtomicBool,
+    gpu_share: AtomicBool,
 }
 
 impl Default for Profile {
@@ -86,6 +87,7 @@ impl Default for Profile {
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
             team: AtomicBool::new(false),
             half_prefill: AtomicBool::new(false),
+            gpu_share: AtomicBool::new(false),
         }
     }
 }
@@ -189,6 +191,13 @@ pub fn half_prefill_on() -> bool {
     read(|p| p.half_prefill.load(Ordering::Relaxed), false)
 }
 
+/// May the running model's host prompt products leave rows to a GPU that
+/// computes in the host's memory (auto's timed pick; untuned: no)?
+#[must_use]
+pub fn gpu_share_on() -> bool {
+    read(|p| p.gpu_share.load(Ordering::Relaxed), false)
+}
+
 /// Runs of [`judged`] in progress (a count: tunes of two models may overlap,
 /// and one ending must not end the other's).
 static JUDGING: AtomicU32 = AtomicU32::new(0);
@@ -211,10 +220,18 @@ pub fn judged<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Is auto taking the sample a setting is judged on ([`judged`])? What a
+/// setting races on its own has to be raced now, or the timing that follows
+/// compares a setting with itself.
+#[must_use]
+pub fn judging() -> bool {
+    JUDGING.load(Ordering::Relaxed) > 0
+}
+
 /// Must an allowed half-precision arm run without a race (see [`judged`])?
 #[must_use]
 pub fn half_prefill_forced() -> bool {
-    JUDGING.load(Ordering::Relaxed) > 0 && half_prefill_on()
+    judging() && half_prefill_on()
 }
 
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
@@ -278,6 +295,17 @@ pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "gpu-prefill-half".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s == 1, Ordering::Relaxed)))
 }
 
+/// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
+/// memory may compute rows of a prompt's products, as many as a race per shape
+/// says. The answers are the same; the whole sample is timed, because a share
+/// that wins on one product can still lose over a prompt (Ryzen 9 7950X3D and
+/// its Radeon, 128 rows: 10% faster alone, 19% slower over the layers).
+#[must_use]
+pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
+}
+
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.
 #[must_use]
 pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
@@ -295,6 +323,10 @@ pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool
         return if crate::nn::kquant_gpu::supported(device) { vec![half_prefill_knob(p)] } else { Vec::new() };
     }
     let mut v = vec![int_prefill_knob(p)];
+    // It takes rows of the arm the knob before it allows.
+    if crate::backend::has_integrated_gpu() {
+        v.push(gpu_share_knob(p));
+    }
     if has_gdn {
         v.push(fused_gdn_knob(p));
     }
@@ -369,6 +401,7 @@ mod tests {
             (fused_gdn_knob as fn(&Arc<Profile>) -> Switch, (|| usize::from(!gdn_on())) as fn() -> usize),
             (twin_gemv_knob, || usize::from(!twin_on())),
             (conv_kernel_knob, || usize::from(conv_prefers_sdot())),
+            (gpu_share_knob, || usize::from(gpu_share_on())),
         ] {
             // The alternative is faster and as good: picked, and left applied.
             assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, ok)), (1, 1));

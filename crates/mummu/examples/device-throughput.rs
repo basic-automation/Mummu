@@ -982,6 +982,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
         let flex = mummu::backend::cpu_device();
         let profile = std::sync::Arc::new(mummu::flex::switches::Profile::default());
         (mummu::flex::switches::int_prefill_knob(&profile).1)(1);
+        (mummu::flex::switches::gpu_share_knob(&profile).1)(1);
         for (label, pool) in [("host 8", &pools[0]), ("host 16", &pools[1])] {
             let some = products.iter().take(if ar.steps.len() > 1 { EXPERTS * 3 } else { products.len() });
             let weights: Vec<&KQuantWeight> = some.map(|&i| &ar.weights[i]).collect();

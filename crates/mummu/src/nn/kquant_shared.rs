@@ -11,9 +11,10 @@
 //! both start on the same quantized activations and the product waits for the
 //! slower.
 //!
+//! Whether a model does this at all is auto's to say, by timing the model with
+//! and without it ([`crate::flex::switches::gpu_share_knob`]); off until then.
 //! How many rows, none included, is raced per shape on the machine
-//! ([`crate::nn::launch`]): no device is named here, and a GPU that does not
-//! pay is never given a weight. The arithmetic is the panel GEMM's (integer
+//! ([`crate::nn::launch`]). No device is named here. The arithmetic is the panel GEMM's (integer
 //! sums, then the same floats in the same order), so the quality judge's word
 //! on that one covers this one.
 //!
@@ -350,6 +351,11 @@ impl Share {
     /// `x[m, in] · Wᵀ` by the host and the GPU; `None`: the host alone, which
     /// is what the race says, or what there is until it has run.
     pub(super) fn matmul(&self, w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
+        if !crate::flex::switches::gpu_share_on() {
+            // Auto tried it and left it off: the copies go.
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Copied::default();
+            return None;
+        }
         if w.out < 2 * GROUP || !w.has_gemm() {
             return None;
         }
@@ -359,17 +365,23 @@ impl Share {
             device: name()?.to_string(),
             dims: [w.kind as usize, w.inp, w.out, m.next_power_of_two(), threads, 0, 0, 0],
         };
-        let (c, _) = launch::pick(&shape, || [0; 3], &|t| race(w, m, t, None), || {
-            let w = w.clone();
-            // It reads host memory only, so it needs no room on a card. Its
-            // threads are pinned like a graph's.
-            let race = Box::new(move |t: &Timer<'_>| {
-                let cpus: Vec<usize> = crate::backend::cpus_ranked().into_iter().take(threads).collect();
-                let pool = crate::backend::pinned_pool(cpus, threads).ok()?;
-                race(&w, m, t, Some(&pool))
-            });
-            Later { race, bytes: 0, long: false }
-        });
+        let now = |t: &Timer<'_>| race(w, m, t, None);
+        let c = if crate::flex::switches::judging() {
+            launch::pick_now(&shape, &now)?
+        } else {
+            let later = || {
+                let w = w.clone();
+                // It reads host memory only, so it needs no room on a card. Its
+                // threads are pinned like a graph's.
+                let race = Box::new(move |t: &Timer<'_>| {
+                    let cpus: Vec<usize> = crate::backend::cpus_ranked().into_iter().take(threads).collect();
+                    let pool = crate::backend::pinned_pool(cpus, threads).ok()?;
+                    race(&w, m, t, Some(&pool))
+                });
+                Later { race, bytes: 0, long: false }
+            };
+            launch::pick(&shape, || [0; 3], &now, later).0
+        };
         let rows = rows_of(w.out, c[0]).min(w.out);
         if rows == 0 {
             return None;
