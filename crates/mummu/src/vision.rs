@@ -24,7 +24,10 @@
 use burn::tensor::{Device, Tensor, TensorData};
 use mummu_num::{f32_from_usize, f64_from_usize, trunc_usize};
 
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, GgufValue};
+use crate::nn::{Activation, kquant};
+use crate::onboard::Graph;
+use crate::onboard::moe::PlainMlp;
 
 /// Geometry read from an mmproj checkpoint.
 #[derive(Debug, Clone)]
@@ -177,24 +180,7 @@ fn weight_2d(
             data.len()
         ));
     }
-    Ok(half_precision(Tensor::<2>::from_data(
-        TensorData::new(data, [out, inp]),
-        device,
-    )))
-}
-
-/// Store a loaded weight at the precision the checkpoint used.
-///
-/// `read_tensor_f32` materializes everything as f32, so an F16 mmproj would
-/// otherwise land on the card at double its file size — 0.93 GB becoming
-/// ~1.85 GiB, all of which the fit planner has to reserve and therefore take
-/// away from the language model's layers (measured: 10 of 64 on the 27B, and
-/// decode from ~0.83 to ~2.3 s/token, for text requests too).
-///
-/// Casting back to f16 is lossless here: the values came from f16 in the
-/// file.
-fn half_precision<const D: usize>(t: Tensor<D>) -> Tensor<D> {
-    t.cast(burn::tensor::FloatDType::F16)
+    Ok(Tensor::<2>::from_data(TensorData::new(data, [out, inp]), device))
 }
 
 fn vector(f: &GgufFile, name: &str, n: usize, device: &Device) -> Result<Tensor<1>, String> {
@@ -204,46 +190,13 @@ fn vector(f: &GgufFile, name: &str, n: usize, device: &Device) -> Result<Tensor<
     if data.len() != n {
         return Err(format!("{name}: expected {n} values, got {}", data.len()));
     }
-    // Biases and norms are F32 in the file; casting them too keeps every
-    // operand of a matmul at one width.
-    Ok(half_precision(Tensor::<1>::from_data(
-        TensorData::new(data, [n]),
-        device,
-    )))
-}
-
-/// Widen a stored weight to the compute width, at the point of use.
-///
-/// Weights are *stored* at the checkpoint's own precision to keep the
-/// tower's resident footprint small (see [`half_precision`]); activations
-/// stay f32. burn does not multiply mixed dtypes — the CPU backend asserts
-/// `matmul: dtype mismatch`, and that assertion is exactly what the first
-/// f16 build hit, because it cast the weights and never the operations.
-/// Widening per use keeps compute numerically identical to an all-f32 tower
-/// while only ever holding one weight wide at a time.
-fn wide<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
-    t.clone().cast(burn::tensor::FloatDType::F32)
+    Ok(Tensor::<1>::from_data(TensorData::new(data, [n]), device))
 }
 
 /// `y = x · Wᵀ + b` for `[tokens, in] · [out, in]ᵀ`.
 fn linear(x: Tensor<2>, w: &Tensor<2>, b: &Tensor<1>) -> Tensor<2> {
     let out = w.dims()[0];
-    x.matmul(wide(w).swap_dims(0, 1)) + wide(b).reshape([1, out])
-}
-
-/// Layer norm with learned scale and shift, over the last dimension.
-fn layer_norm(x: Tensor<2>, w: &Tensor<1>, b: &Tensor<1>, eps: f64) -> Tensor<2> {
-    let d = x.dims()[1];
-    let mean = x.clone().mean_dim(1);
-    let centered = x - mean;
-    let var = centered.clone().powf_scalar(2.0).mean_dim(1);
-    let normed = centered / var.add_scalar(eps).sqrt();
-    normed * wide(w).reshape([1, d]) + wide(b).reshape([1, d])
-}
-
-/// The exact GELU (erf form), which is what `clip.use_gelu` selects.
-fn gelu(x: Tensor<2>) -> Tensor<2> {
-    burn::tensor::activation::gelu(x)
+    x.matmul(w.clone().swap_dims(0, 1)) + b.clone().reshape([1, out])
 }
 
 /// `from * (1 - w) + to * w`, as two products and a sum.
@@ -273,8 +226,9 @@ const VISION_ROPE_THETA: f32 = 10_000.0;
 /// shape and count wrong.
 ///
 /// The head splits in half: the low half rotates by the row, the high half
-/// by the column, each laid out as the pairs [`rotate_half`] expects.
-fn rope_2d(gh: usize, gw: usize, head_dim: usize, device: &Device) -> (Tensor<2>, Tensor<2>) {
+/// by the column, each laid out as the pairs
+/// [`crate::nn::rotate_half`] expects.
+fn rope_2d(gh: usize, gw: usize, head_dim: usize, device: &Device) -> [Tensor<3>; 2] {
     let half = head_dim / 2;
     let pairs = half / 2;
     let n = gh * gw;
@@ -311,32 +265,7 @@ fn rope_2d(gh: usize, gw: usize, head_dim: usize, device: &Device) -> (Tensor<2>
             }
         }
     }
-    (
-        Tensor::<2>::from_data(TensorData::new(cos, [n, head_dim]), device),
-        Tensor::<2>::from_data(TensorData::new(sin, [n, head_dim]), device),
-    )
-}
-
-/// The `(a, b) -> (-b, a)` companion of [`rope_2d`]'s layout, applied within
-/// each half independently so the row and column rotations never mix.
-fn rotate_half(x: Tensor<3>) -> Tensor<3> {
-    let [heads, tokens, dim] = x.dims();
-    let half = dim / 2;
-    // The plain GPT-NeoX rotation: the second half negated in front of the
-    // first. Pairing `i` with `i + half` is what the [h, w, h, w] table
-    // layout requires — each dimension meets its own duplicate, so the row
-    // and column rotations stay on the dimensions the weights expect.
-    let first = x.clone().slice([0..heads, 0..tokens, 0..half]);
-    let second = x.slice([0..heads, 0..tokens, half..dim]);
-    Tensor::cat(vec![-second, first], 2)
-}
-
-/// Apply the rotation to `[heads, n, head_dim]`.
-fn apply_rope(x: Tensor<3>, cos: &Tensor<2>, sin: &Tensor<2>) -> Tensor<3> {
-    let [heads, tokens, dim] = x.dims();
-    let cos_b = cos.clone().reshape([1, tokens, dim]).repeat_dim(0, heads);
-    let sin_b = sin.clone().reshape([1, tokens, dim]).repeat_dim(0, heads);
-    x.clone() * cos_b + rotate_half(x) * sin_b
+    [cos, sin].map(|v| Tensor::from_data(TensorData::new(v, [1, n, head_dim]), device))
 }
 
 /// One stage's activation, read back to the host by
@@ -347,7 +276,7 @@ pub struct Stage {
 }
 
 impl Stage {
-    fn capture(name: String, t: &Tensor<2>) -> Self {
+    fn capture<const D: usize>(name: String, t: &Tensor<D>) -> Self {
         // A readback failure is reported, not turned into an empty stage: an
         // empty stage makes every cosine `None`, which prints as "n/a" and
         // reads like "not comparable" rather than "broken".
@@ -406,21 +335,6 @@ impl Stage {
     }
 }
 
-struct Block {
-    ln1_w: Tensor<1>,
-    ln1_b: Tensor<1>,
-    qkv_w: Tensor<2>,
-    qkv_b: Tensor<1>,
-    out_w: Tensor<2>,
-    out_b: Tensor<1>,
-    ln2_w: Tensor<1>,
-    ln2_b: Tensor<1>,
-    up_w: Tensor<2>,
-    up_b: Tensor<1>,
-    down_w: Tensor<2>,
-    down_b: Tensor<1>,
-}
-
 /// The loaded tower.
 pub struct VisionTower {
     pub cfg: VisionConfig,
@@ -430,13 +344,37 @@ pub struct VisionTower {
     patch_b: Tensor<1>,
     /// `[pos_grid², hidden]`, interpolated per image.
     pos: Tensor<2>,
-    blocks: Vec<Block>,
-    post_ln_w: Tensor<1>,
-    post_ln_b: Tensor<1>,
-    mm0_w: Tensor<2>,
-    mm0_b: Tensor<1>,
-    mm2_w: Tensor<2>,
-    mm2_b: Tensor<1>,
+    /// The layers and the norm after them: patch rows in, side inputs the
+    /// cosines and sines of [`rope_2d`].
+    layers: Graph,
+    /// Folded patches → the language model's rows.
+    projector: PlainMlp,
+}
+
+/// A `clip` file's layers as the one builder reads them: their GGUF names in
+/// a language model, and metadata to go with them.
+fn layers_header(f: &GgufFile, cfg: &VisionConfig) -> GgufFile {
+    let size = |v: usize| GgufValue::U64(v as u64);
+    let metadata = vec![
+        ("general.architecture".to_string(), GgufValue::Str("clip".into())),
+        ("clip.rows_given".into(), GgufValue::Bool(true)),
+        ("clip.attention.causal".into(), GgufValue::Bool(false)),
+        ("clip.feed_forward.activation".into(), GgufValue::Str("gelu".into())),
+        ("clip.embedding_length".into(), size(cfg.hidden)),
+        ("clip.block_count".into(), size(cfg.blocks)),
+        ("clip.attention.head_count".into(), size(cfg.heads)),
+        #[allow(clippy::cast_possible_truncation)]
+        ("clip.attention.layer_norm_epsilon".into(), GgufValue::F32(cfg.eps as f32)),
+    ];
+    let named = |n: &str| -> Option<String> {
+        if let Some(kind) = n.strip_prefix("v.post_ln.") {
+            return Some(format!("output_norm.{kind}"));
+        }
+        let field = n.strip_prefix("v.")?;
+        field.starts_with("blk.").then(|| field.replace(".ln1.", ".attn_norm.").replace(".ln2.", ".ffn_norm.").replace(".attn_out.", ".attn_output."))
+    };
+    let tensors: Vec<_> = f.tensors.iter().filter_map(|t| Some(crate::gguf::GgufTensorInfo { name: named(&t.name)?, ..t.clone() })).collect();
+    GgufFile { path: f.path.clone(), version: f.version, metadata, tensors, alignment: f.alignment, data_offset: f.data_offset, shards: Vec::new() }
 }
 
 impl VisionTower {
@@ -475,40 +413,22 @@ impl VisionTower {
         let positions = cfg.pos_grid() * cfg.pos_grid();
         let pos = weight_2d(&f, "v.position_embd.weight", positions, h, device)?;
 
-        let mut blocks = Vec::with_capacity(cfg.blocks);
-        for i in 0..cfg.blocks {
-            let k = |s: &str| format!("v.blk.{i}.{s}");
-            blocks.push(Block {
-                ln1_w: vector(&f, &k("ln1.weight"), h, device)?,
-                ln1_b: vector(&f, &k("ln1.bias"), h, device)?,
-                qkv_w: weight_2d(&f, &k("attn_qkv.weight"), 3 * h, h, device)?,
-                qkv_b: vector(&f, &k("attn_qkv.bias"), 3 * h, device)?,
-                out_w: weight_2d(&f, &k("attn_out.weight"), h, h, device)?,
-                out_b: vector(&f, &k("attn_out.bias"), h, device)?,
-                ln2_w: vector(&f, &k("ln2.weight"), h, device)?,
-                ln2_b: vector(&f, &k("ln2.bias"), h, device)?,
-                up_w: weight_2d(&f, &k("ffn_up.weight"), cfg.ffn, h, device)?,
-                up_b: vector(&f, &k("ffn_up.bias"), cfg.ffn, device)?,
-                down_w: weight_2d(&f, &k("ffn_down.weight"), h, cfg.ffn, device)?,
-                down_b: vector(&f, &k("ffn_down.bias"), h, device)?,
-            });
-        }
-
+        let own = layers_header(&f, &cfg);
+        let layers = crate::onboard::load(&own, &crate::onboard::features::Features::of(&own)?, device, crate::onboard::Options::default())?;
         let merged = h * cfg.merge * cfg.merge;
-        let out_dim = cfg.out_dim;
-        Ok(Self {
-            cfg,
-            patch_w,
-            patch_b,
-            pos,
-            blocks,
-            post_ln_w: vector(&f, "v.post_ln.weight", h, device)?,
-            post_ln_b: vector(&f, "v.post_ln.bias", h, device)?,
-            mm0_w: weight_2d(&f, "mm.0.weight", merged, merged, device)?,
-            mm0_b: vector(&f, "mm.0.bias", merged, device)?,
-            mm2_w: weight_2d(&f, "mm.2.weight", out_dim, merged, device)?,
-            mm2_b: vector(&f, "mm.2.bias", out_dim, device)?,
-        })
+        let projection = |n: &str, out: usize| -> Result<burn::nn::Linear, String> {
+            // In the file's own form where a kernel runs it, else as floats.
+            let name = format!("mm.{n}.weight");
+            let own = f.tensor(&name).and_then(|t| crate::gguf::kernel_kind(t.dtype)).filter(|_| kquant::supported(device));
+            let blocks = own.zip(f.tensor_blocks(&name).map_err(|e| e.to_string())?).and_then(|(kind, b)| kquant::KQuantWeight::new(kind, out, merged, b));
+            let weight = match blocks {
+                Some(w) => kquant::param(w, device, &crate::auto::file_id(&f.path)),
+                None => burn::module::Param::from_tensor(weight_2d(&f, &name, out, merged, device)?.swap_dims(0, 1)),
+            };
+            Ok(burn::nn::Linear { weight, bias: Some(burn::module::Param::from_tensor(vector(&f, &format!("mm.{n}.bias"), out, device)?)) })
+        };
+        let projector = PlainMlp { up: projection("0", merged)?, down: projection("2", cfg.out_dim)?, act: Activation::Gelu };
+        Ok(Self { cfg, patch_w, patch_b, pos, layers, projector })
     }
 
     /// Bilinearly resample the learned `[g, g]` position grid to `[gh, gw]`.
@@ -521,8 +441,7 @@ impl VisionTower {
         let grid = self.cfg.pos_grid();
         let hidden = self.cfg.hidden;
         if gh == grid && gw == grid {
-            // The stored table is f16; the activations it is added to are not.
-            return wide(&self.pos);
+            return self.pos.clone();
         }
         let table = self
             .pos
@@ -633,6 +552,7 @@ impl VisionTower {
         device: &Device,
         mut stages: Option<&mut Vec<Stage>>,
     ) -> Result<Tensor<2>, String> {
+        let staged = stages.is_some();
         let mut record = |name: String, t: &Tensor<2>| {
             if let Some(s) = stages.as_deref_mut() {
                 s.push(Stage::capture(name, t));
@@ -644,47 +564,24 @@ impl VisionTower {
                 "patch grid {gh}x{gw} is not a multiple of the {merge}x{merge} spatial merge"
             ));
         }
-        let (n, heads, hd) = (gh * gw, self.cfg.heads, self.cfg.head_dim());
-        let width = self.cfg.hidden;
+        let (n, width) = (gh * gw, self.cfg.hidden);
 
         let embedded = linear(patches, &self.patch_w, &self.patch_b);
         record("patch_embed".into(), &embedded);
-        let mut x = embedded + self.positions_for(gh, gw, device);
+        let x = embedded + self.positions_for(gh, gw, device);
         record("pos_add".into(), &x);
-        let (cos, sin) = rope_2d(gh, gw, hd, device);
-
-        for (bi, block) in self.blocks.iter().enumerate() {
-            // Attention: bidirectional, no mask. Position reaches it twice —
-            // the absolute table added above, and the 2-D rotation applied to
-            // queries and keys below. (Until 2026-09-20 this comment said "no
-            // RoPE", which was true only of the first version, and was wrong
-            // for as long as it survived the RoPE going in.)
-            let normed = layer_norm(x.clone(), &block.ln1_w, &block.ln1_b, self.cfg.eps);
-            let qkv = linear(normed, &block.qkv_w, &block.qkv_b);
-            // `[n, 3h]` is laid out q|k|v along the feature axis, so the
-            // three projections are contiguous slices — not an interleave.
-            let head = |lo: usize| {
-                qkv.clone()
-                    .slice([0..n, lo * width..(lo + 1) * width])
-                    .reshape([n, heads, hd])
-                    .swap_dims(0, 1)
-            };
-            let (query, key, value) = (head(0), head(1), head(2));
-            // Queries and keys carry the 2-D rotation; values do not.
-            let query = apply_rope(query, &cos, &sin);
-            let key = apply_rope(key, &cos, &sin);
-            let scores = query.matmul(key.swap_dims(1, 2)) / f32_from_usize(hd).sqrt();
-            let probs = burn::tensor::activation::softmax(scores, 2);
-            let attn = probs.matmul(value).swap_dims(0, 1).reshape([n, width]);
-            x = x + linear(attn, &block.out_w, &block.out_b);
-
-            let normed = layer_norm(x.clone(), &block.ln2_w, &block.ln2_b, self.cfg.eps);
-            let up = gelu(linear(normed, &block.up_w, &block.up_b));
-            x = x + linear(up, &block.down_w, &block.down_b);
-            record(format!("block_{bi:02}"), &x);
+        let turns = rope_2d(gh, gw, self.cfg.head_dim(), device);
+        // Every layer's output, when asked for.
+        let blocks = std::sync::Mutex::new(Vec::new());
+        let seen = |name: &str, y: &Tensor<3>| {
+            if let Some(i) = name.strip_prefix("l_out-").and_then(|i| i.parse::<usize>().ok()) {
+                blocks.lock().expect("stages").push((i, y.clone()));
+            }
+        };
+        let x = self.layers.encode_with(x.reshape([1, n, width]), &turns, device, staged.then_some(&seen)).reshape([n, width]);
+        for (i, y) in blocks.into_inner().expect("stages") {
+            record(format!("block_{i:02}"), &y.reshape([n, width]));
         }
-
-        let x = layer_norm(x, &self.post_ln_w, &self.post_ln_b, self.cfg.eps);
         record("post_ln".into(), &x);
 
         // Spatial merge: fold each m x m block of neighbouring patches into
@@ -697,9 +594,7 @@ impl VisionTower {
             .reshape([mh * mw, merge * merge * width]);
         record("merge".into(), &merged);
 
-        let hidden = gelu(linear(merged, &self.mm0_w, &self.mm0_b));
-        record("mm0_gelu".into(), &hidden);
-        let projected = linear(hidden, &self.mm2_w, &self.mm2_b);
+        let projected = self.projector.forward(merged);
         record("mm2_out".into(), &projected);
         Ok(projected)
     }

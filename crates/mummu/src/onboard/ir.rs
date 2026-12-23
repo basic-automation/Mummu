@@ -47,6 +47,9 @@ pub enum AttnKind {
     Causal,
     /// Full bidirectional, no cache, no `RoPE` (encoders).
     Bidirectional,
+    /// The same with every row's q and k rotated by the cosines and sines of
+    /// two inputs beside the main one ([`Block::Side`]), `[1, t, head]`.
+    Turned { cos: usize, sin: usize },
     /// Cross-attention over a memory (encoder output) projected once into
     /// state `memory` ([`Graph::set_memory`]); no `RoPE`, no mask.
     Cross { memory: usize },
