@@ -228,14 +228,14 @@ impl Graph {
     /// The shared KV shape: every causal attention node must agree on heads
     /// and `RoPE` (one [`StaticKvConfig`] per store). `None` when they
     /// disagree; `Some(None)` when there is no attention.
-    fn static_kv_shape(&self) -> Option<Option<(usize, usize, usize, f32)>> {
+    fn static_kv_shape(&self) -> Option<Option<(usize, usize, super::ir::Rope)>> {
         let mut shape = None;
         for n in &self.nodes {
             if let Block::Attn { kind: AttnKind::Causal, shape: s, rope: Some(r), .. } = &n.block {
-                let this = (s.num_kv_heads, s.head_dim, r.dim, r.theta);
-                match shape {
+                let this = (s.num_kv_heads, s.head_dim, r.clone());
+                match &shape {
                     None => shape = Some(this),
-                    Some(prev) if prev != this => return None,
+                    Some(prev) if *prev != this => return None,
                     Some(_) => {}
                 }
             }
@@ -317,8 +317,8 @@ impl Graph {
     }
 
     fn kv_config(&self, slots: usize, max_ctx: usize, layers: usize) -> Option<StaticKvConfig> {
-        let (kv_heads, head_dim, rope_dim, rope_theta) = self.static_kv_shape()??;
-        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope_dim, rope_theta })
+        let (kv_heads, head_dim, rope) = self.static_kv_shape()??;
+        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope })
     }
 
     /// Per graph state: a short conv's `(d, K-1)` window, `(0, 0)` else.

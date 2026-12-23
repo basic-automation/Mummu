@@ -117,6 +117,18 @@ fn gpu_candidates_with(vendor_ok: fn(&str) -> bool) -> Vec<GpuCandidate> {
     v
 }
 
+/// The runtime `device` belongs to ([`GpuCandidate::name`]), for whatever is
+/// saved per runtime. Asked of a device in use, so nothing is raced for it:
+/// [`gpu_race`] took most of a model's first load (6 s of 9) to name the
+/// device the caller had chosen.
+#[must_use]
+pub fn runtime_name(device: &burn::tensor::Device) -> &'static str {
+    if is_flex(device) {
+        return "host";
+    }
+    gpu_candidates().into_iter().find(|c| c.device == *device).map_or("gpu", |c| c.name)
+}
+
 /// Is the vendor's kernel driver module loaded on this machine?
 ///
 /// - `"cuda"`: checks `/sys/module/nvidia/version`
@@ -1459,6 +1471,15 @@ pub fn persistent<R: Send>(device: &burn::tensor::Device, f: impl FnOnce() -> R 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name comes from the device, whichever one a race would pick.
+    #[test]
+    fn a_device_is_named_without_a_race() {
+        assert_eq!(runtime_name(&cpu_device()), "host");
+        for c in gpu_candidates() {
+            assert_eq!(runtime_name(&c.device), c.name);
+        }
+    }
 
     #[test]
     fn inventory_is_cached_and_consistent() {

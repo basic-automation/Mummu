@@ -2724,7 +2724,11 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       (d) the host-side transform on flex layers goes through the 1024×1024 matmul like every device —
       an FWHT op would cut it to O(n log n) (~30 blocks per DeltaNet layer per token); (e) the
       vision `mmproj-Q8_0` sidecar is untested with this checkpoint.
-- [ ] **RoPE scaling + sliding-window attention** *(mistral.rs parity)* — the shared blocks compute plain
+- [ ] **RoPE scaling + sliding-window attention** *(mistral.rs parity)* — *(2026-12-23)* **scaling is
+      done**: linear, llama3 and YaRN (header keys, `config.json`, or a stored `rope_freqs.weight`) are
+      divisors and a gain on the shared table (`nn::Rope`); checked against llama.cpp on
+      DeepSeek-R1-0528-Qwen3-8B (YaRN) and EXAONE-Deep-7.8B (stored factors) at short prompts. Open:
+      a long-context comparison, dynamic and longrope, and the sliding window. Before that: the shared blocks compute plain
       RoPE and a full causal mask; there is no `rope_scaling` handling (YaRN / linear / dynamic-NTK /
       `rope_type: llama3`) and no sliding-window mask anywhere in `nn` (grep across `src` is clean).
       Every current zoo model is fine — their configs ship `rope_scaling: null` and no window inside

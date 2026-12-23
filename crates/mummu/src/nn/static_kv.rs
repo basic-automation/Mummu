@@ -32,10 +32,10 @@
 
 use burn::tensor::{DType, Device, IndexingUpdateOp, Int, Tensor, TensorData};
 
-use super::rope::rope_tables;
+use super::rope::Rope;
 
 /// Geometry of a static decode state.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StaticKvConfig {
     /// Independent sequences decoded per step.
     pub slots: usize,
@@ -46,8 +46,7 @@ pub struct StaticKvConfig {
     pub head_dim: usize,
     /// Leading dims of each head `RoPE` rotates (`head_dim` for a full
     /// rotation; qwen35 rotates a prefix and passes the rest through).
-    pub rope_dim: usize,
-    pub rope_theta: f32,
+    pub rope: Rope,
 }
 
 /// The smallest bucket, keys.
@@ -101,7 +100,7 @@ impl StaticKv {
     /// # Panics
     ///
     /// When a dimension is zero, `max_ctx` exceeds
-    /// [`super::MAX_CONTEXT_TOKENS`], or `rope_dim` is odd or wider than
+    /// [`super::MAX_CONTEXT_TOKENS`], or `rope.dim` is odd or wider than
     /// `head_dim`.
     #[must_use]
     pub fn new(cfg: StaticKvConfig, device: &Device) -> Self {
@@ -115,9 +114,9 @@ impl StaticKv {
             cfg.max_ctx
         );
         assert!(
-            cfg.rope_dim >= 2 && cfg.rope_dim.is_multiple_of(2) && cfg.rope_dim <= cfg.head_dim,
+            cfg.rope.dim >= 2 && cfg.rope.dim.is_multiple_of(2) && cfg.rope.dim <= cfg.head_dim,
             "StaticKv: rope_dim {} must be even and within head_dim {}",
-            cfg.rope_dim,
+            cfg.rope.dim,
             cfg.head_dim
         );
         let dtype = kv_dtype(device);
@@ -132,9 +131,9 @@ impl StaticKv {
             .collect();
         // The very tables the dynamic path builds, for every position at
         // once — same formula per position, so the same values.
-        let (cos, sin) = rope_tables(cfg.max_ctx, 0, cfg.rope_dim, cfg.rope_theta, device);
-        let cos = cos.reshape([cfg.max_ctx, cfg.rope_dim]);
-        let sin = sin.reshape([cfg.max_ctx, cfg.rope_dim]);
+        let (cos, sin) = cfg.rope.tables(cfg.max_ctx, 0, device);
+        let cos = cos.reshape([cfg.max_ctx, cfg.rope.dim]);
+        let sin = sin.reshape([cfg.max_ctx, cfg.rope.dim]);
         let rows = cfg.slots * cfg.kv_heads;
         let base: Vec<i32> = (0..rows)
             .map(|r| i32::try_from(r * cfg.max_ctx).expect("cache rows fit i32"))
@@ -172,13 +171,13 @@ impl StaticKv {
         ]
         .into_iter()
         .fold(dtype_width(kv_dtype(device)), usize::saturating_mul);
-        let tables = 2 * cfg.max_ctx * cfg.rope_dim * 4;
+        let tables = 2 * cfg.max_ctx * cfg.rope.dim * 4;
         kv.saturating_add(tables) as u64
     }
 
     #[must_use]
-    pub const fn config(&self) -> StaticKvConfig {
-        self.cfg
+    pub const fn config(&self) -> &StaticKvConfig {
+        &self.cfg
     }
 
     /// The bucket a step needs when the highest position written this step
@@ -204,10 +203,10 @@ impl StaticKv {
     pub fn step_inputs(&self, positions: &Tensor<1, Int>, len: usize) -> StepInputs {
         let StaticKvConfig {
             kv_heads,
-            rope_dim,
             max_ctx,
             ..
         } = self.cfg;
+        let rope_dim = self.cfg.rope.dim;
         assert!(
             len >= 1 && len <= max_ctx,
             "bucket {len} outside 1..={max_ctx}"
@@ -268,7 +267,7 @@ impl StaticKv {
     /// When `max_ctx` is smaller than the current size, or a layer's pair
     /// is checked out.
     pub fn resize(&mut self, slots: usize, max_ctx: usize) {
-        let old = self.cfg;
+        let old = self.cfg.clone();
         assert!(
             max_ctx >= old.max_ctx,
             "resize: {max_ctx} positions is smaller than {}",
@@ -556,8 +555,7 @@ mod tests {
             layers: 1,
             kv_heads: 2,
             head_dim: 4,
-            rope_dim: 4,
-            rope_theta: 1e4,
+            rope: Rope::plain(4, 1e4),
         }
     }
 
@@ -593,7 +591,7 @@ mod tests {
         let open = |slot: usize| (0..8).filter(|&j| mask[slot * 8 + j] == 0.0).count();
         assert_eq!((open(0), open(1)), (4, 1));
         assert!(mask[4] <= -1e4 + 1.0, "key 4 is after slot 0's position");
-        let (want_cos, want_sin) = rope_tables(1, 3, 4, 1e4, &device);
+        let (want_cos, want_sin) = Rope::plain(4, 1e4).tables(1, 3, &device);
         let cos = vec4(step.cos);
         let sin = vec4(step.sin);
         assert_eq!(&cos[..4], &vec4(want_cos)[..]);

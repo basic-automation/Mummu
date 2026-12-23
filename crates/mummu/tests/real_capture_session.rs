@@ -100,28 +100,43 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
 }
 
 /// The largest relative difference of a step's logits, recorded in parts
-/// against ordinary, over `ids` after `prompt`.
+/// against ordinary, over `ids` after `prompt`: each way from start to end
+/// alone, then the recorded one with ordinary steps between its own.
 fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> f32 {
     use burn::tensor::{Int, Tensor, TensorData};
     use mummu::capture::StaticDecode as _;
     use mummu::models::CausalLm as _;
-    let mut cache = g.new_cache();
-    let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
-    let mut st = g.static_state(1, 256, dev);
-    g.seed_static(&mut st, 0, &cache);
     let int = mummu::backend::int_dtype(dev);
     let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
-    let mut far = 0f32;
-    for (i, &id) in ids.iter().enumerate() {
-        let past = prompt.len() + i;
-        let a = host(g.forward(&[id], past, &mut cache, dev));
-        let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(id).unwrap()], [1, 1]), (dev, int));
-        let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(past).unwrap()], [1]), (dev, int));
-        let b = host(g.forward_static(&t, &p, &mut st, 256));
-        let (n, d) = a.iter().zip(&b).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
-        far = far.max((n / d).sqrt());
+    let prefilled = || {
+        let mut cache = g.new_cache();
+        let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
+        cache
+    };
+    let mut cache = prefilled();
+    let want: Vec<Vec<f32>> = ids.iter().enumerate().map(|(i, &id)| host(g.forward(&[id], prompt.len() + i, &mut cache, dev))).collect();
+    let mut worst = 0f32;
+    for between in [false, true] {
+        let mut cache = prefilled();
+        let mut st = g.static_state(1, 256, dev);
+        g.seed_static(&mut st, 0, &cache);
+        let mut far = Vec::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let past = prompt.len() + i;
+            if between {
+                let _ = host(g.forward(&[id], past, &mut cache, dev));
+            }
+            let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(id).unwrap()], [1, 1]), (dev, int));
+            let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(past).unwrap()], [1]), (dev, int));
+            let got = host(g.forward_static(&t, &p, &mut st, 256));
+            assert_eq!(got.len(), want[i].len());
+            let (n, d) = want[i].iter().zip(&got).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
+            far.push(if n.is_finite() { (n / d).sqrt() } else { f32::INFINITY });
+        }
+        eprintln!("each step's distance, ordinary steps between: {between}: {far:.1e?}");
+        worst = far.into_iter().fold(worst, f32::max);
     }
-    far
+    worst
 }
 
 /// `n` greedy tokens by the ordinary step, and how sure it was of each.

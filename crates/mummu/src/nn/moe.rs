@@ -382,6 +382,41 @@ impl SparseMoePerExpert {
     }
 }
 
+/// How a router's logits score the experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Score {
+    /// Against each other.
+    Softmax,
+    /// Each on its own.
+    Sigmoid,
+}
+
+/// How a routed mixture turns its router's logits into a choice of experts
+/// and their weights.
+#[derive(Debug, Clone)]
+pub struct Gate {
+    pub score: Score,
+    /// The chosen experts' weights sum to one again.
+    pub renormalize: bool,
+    /// Added to the scores for the choice alone, `[e]`: the weights are the
+    /// bare scores.
+    pub bias: Option<burn::module::Param<Tensor<1>>>,
+}
+
+impl Gate {
+    #[must_use]
+    pub const fn softmax(renormalize: bool) -> Self {
+        Self { score: Score::Softmax, renormalize, bias: None }
+    }
+
+    /// `Some(renormalize)` for a softmax without a bias, which the routing
+    /// kernels on a device compute.
+    #[must_use]
+    pub fn plain(&self) -> Option<bool> {
+        (self.score == Score::Softmax && self.bias.is_none()).then_some(self.renormalize)
+    }
+}
+
 /// The softmax router of a native `MoE`: `gate` (`hidden → e`) through the
 /// shared linear path, softmax → top-k → (optionally renormalized) weights,
 /// read back as per-expert (token rows, weights) lists.
@@ -399,15 +434,36 @@ pub fn softmax_route(gate: &Linear, xt: Tensor<2>, e: usize, top_k: usize, norm_
 /// `top_k` outside `1..=e`, or a readback failure.
 #[must_use]
 pub fn route_logits(logits: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: bool) -> Routing {
+    route_by(&Gate::softmax(norm_topk_prob), logits, e, top_k)
+}
+
+/// The top-k experts of each token by `gate` from the router's logits
+/// `[bt, e]`.
+///
+/// # Panics
+/// `top_k` outside `1..=e`, or a readback failure.
+#[must_use]
+pub fn route_by(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> Routing {
     let [bt, _] = logits.dims();
     assert!(
         (1..=e).contains(&top_k),
         "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
     );
 
-    let probs = activation::softmax(logits.cast(DType::F32), 1);
-    let (vals, idx) = probs.topk_with_indices(top_k, 1); // both [bt, k]
-    let vals = if norm_topk_prob {
+    let logits = logits.cast(DType::F32);
+    let probs = match gate.score {
+        Score::Softmax => activation::softmax(logits, 1),
+        Score::Sigmoid => activation::sigmoid(logits),
+    };
+    let (vals, idx) = match &gate.bias {
+        None => probs.topk_with_indices(top_k, 1), // both [bt, k]
+        Some(b) => {
+            let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
+            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
+            (probs.gather(1, idx.clone()), idx)
+        }
+    };
+    let vals = if gate.renormalize {
         vals.clone().div(vals.sum_dim(1))
     } else {
         vals

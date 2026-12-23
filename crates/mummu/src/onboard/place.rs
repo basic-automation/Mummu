@@ -799,7 +799,7 @@ fn side(device: &Device) -> String {
     if crate::backend::is_flex(device) {
         return "host".into();
     }
-    format!("{}-{}g", crate::backend::gpu_race().name, card().map_or(0, |c| c.0) >> 30)
+    format!("{}-{}g", crate::backend::runtime_name(device), card().map_or(0, |c| c.0) >> 30)
 }
 
 fn read<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
@@ -855,8 +855,8 @@ fn more_extra(before: u64, total: u64) -> u64 {
 
 /// What auto's race of the arms is saved under.
 #[must_use]
-pub fn race_id(id: &str) -> String {
-    format!("graph-{id}-place4-{}", crate::backend::gpu_race().name)
+pub fn race_id(id: &str, device: &Device) -> String {
+    format!("graph-{id}-place4-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -935,7 +935,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         }
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
-    let seen = read::<u64>(&seen_key(id)).unwrap_or(0);
+    let seen = read::<u64>(&seen_key(id, device)).unwrap_or(0);
     let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, device, seen) };
     if trunk_at_home {
         let host = crate::backend::cpu_device();
@@ -1024,7 +1024,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         Some(p) => p,
         None if st.undecided() => {
             know_rates(g, st, room)?;
-            let pick = || crate::auto::cached_pick(&race_id(&st.id), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
+            let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
             st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs())
         }
         None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
@@ -1207,8 +1207,8 @@ fn pages(device: &Device) -> u64 {
 }
 
 /// What a model's requests were seen to take is saved under.
-fn seen_key(id: &str) -> String {
-    format!("request-memory-v2-{id}-{}", crate::backend::gpu_race().name)
+fn seen_key(id: &str, device: &Device) -> String {
+    format!("request-memory-v2-{id}-{}", crate::backend::runtime_name(device))
 }
 
 /// A prompt of `ctx` tokens just ran: what the allocator holds for it beside
@@ -1227,7 +1227,7 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     if held > st.seen {
         st.seen = held;
         st.reserve = st.reserve.max(held);
-        write(&seen_key(&st.id), &held);
+        write(&seen_key(&st.id, &st.device), &held);
     }
 }
 

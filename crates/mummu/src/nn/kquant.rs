@@ -1823,7 +1823,8 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
     Param::initialized(id, ph)
 }
 
-/// The race key of a site's prefill route: what the two arms' timing
+/// The race key of a host site's prefill route (an accelerator's:
+/// [`Site::accelerator_route`]): what the two arms' timing
 /// depends on (block kind, shape, row bucket, machine and device), not
 /// which layer the site is. Every site of one shape shares one race, and
 /// the verdict persists ([`crate::persist`]) so the next process on this
@@ -1843,8 +1844,7 @@ fn route_verdict(key: &str) -> Option<u8> {
     if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
         return Some(r);
     }
-    let known = |r: u8| matches!(r, 1..=3) || (r == 4 && key.ends_with("-h"));
-    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| known(*r))?;
+    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1..=3))?;
     if let Ok(mut m) = routes().write() {
         m.insert(key.to_string(), r);
     }
@@ -1938,14 +1938,14 @@ impl Site {
             2 => self.dequantized(x),
             3 => self.panels(x),
             4 => self.half(x),
+            _ if self.gpu.is_some() => self.accelerator_route(x, b, half),
             _ => {
-                let key = format!("{}{}", route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device), if half { "-h" } else { "" });
+                let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
                 if let Some(r) = route_verdict(&key) {
                     self.route[slot].store(r, Ordering::Relaxed);
                     return match r {
                         2 => self.dequantized(x),
                         3 => self.panels(x),
-                        4 => self.half(x),
                         _ => self.integer(x),
                     };
                 }
@@ -1974,27 +1974,18 @@ impl Site {
                 };
                 let ti = t(&|| self.integer(x.clone()));
                 let td = t(&|| self.dequantized(x.clone()));
-                // The panel GEMM (host only): the integer arm's own sums,
-                // tiled; raced like the other two.
-                let tp = (self.gpu.is_none() && self.w.has_gemm())
+                // The panel GEMM: the integer arm's own sums, tiled; raced
+                // like the other two.
+                let tp = self.w.has_gemm()
                     .then(|| t(&|| self.panels(x.clone())));
                 if crate::auto::trace_on() { eprintln!(
                     "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms, panels {}",
                     self.w.inp, self.w.out, 1usize << b, ti.as_secs_f64() * 1e3, td.as_secs_f64() * 1e3,
                     tp.map_or("-".into(), |d| format!("{:.3} ms", d.as_secs_f64() * 1e3))
                 ); }
-                let th = half.then(|| t(&|| self.half(x.clone())));
-                if crate::auto::trace_on() {
-                    if let Some(th) = th {
-                        eprintln!("[mummu] k-quant prefill [{} x {}] m~{}: half {:.3} ms", self.w.inp, self.w.out, 1usize << b, th.as_secs_f64() * 1e3);
-                    }
-                }
                 let mut mine = if td < ti { 2 } else { 1 };
                 if tp.is_some_and(|tp| tp < ti.min(td)) {
                     mine = 3;
-                }
-                if th.is_some_and(|th| th < ti.min(td).min(tp.unwrap_or(std::time::Duration::MAX))) {
-                    mine = 4;
                 }
                 // One route per bucket: the first racer to finish decides
                 // (sites of one shape share the route, and their races can
@@ -2011,10 +2002,62 @@ impl Site {
                 match route {
                     2 => self.dequantized(x),
                     3 => self.panels(x),
-                    4 => self.half(x),
                     _ => self.integer(x),
                 }
             }
+        }
+    }
+
+    /// The accelerator's prefill at a row bucket (`2^b` rows) without a route
+    /// yet: raced once per machine ([`super::launch`]), on the integer arm
+    /// while the race waits. That arm is compiled for the decode step already;
+    /// the others' matmul is several kernels to compile and tune.
+    fn accelerator_route(&self, x: Tensor<2>, b: usize, half: bool) -> Tensor<2> {
+        use super::launch::{Config, Later, Shape, Timer};
+        fn race(s: &Site, x: &Tensor<2>, half: bool, t: &Timer<'_>) -> Option<(Config, f64)> {
+            // Outputs live until after the sync: a fusion backend may drop
+            // work whose result is never held.
+            let held = std::cell::RefCell::new(None);
+            let arms = [1u32, 2, 4].into_iter().filter(|a| half || *a != 4).map(|a| [a, 0, 0]);
+            let best = t.fastest(arms, 1, &|c| *held.borrow_mut() = Some(s.on_route(c[0], x.clone())), &|| {
+                let _ = burn::tensor::Device::sync(&s.device);
+            })?;
+            if crate::auto::trace_on() {
+                let arm = ["", "integer", "dequantized", "", "half"][best.0[0] as usize];
+                eprintln!("[mummu] k-quant prefill [{} x {}] m={}: {arm} {:.3} ms", s.w.inp, s.w.out, x.dims()[0], best.1);
+            }
+            Some(best)
+        }
+        let shape = Shape {
+            kernel: "kq-prefill-v1",
+            device: format!("{:?}", self.device),
+            dims: [self.w.inp, self.w.out, self.w.kind as usize, b, usize::from(half), 0, 0, 0],
+        };
+        let (c, raced) = super::launch::pick(&shape, || [1, 0, 0], &|t| race(self, &x, half, t), || {
+            // A waiting race keeps no weight alive.
+            let find = registry().read().ok().and_then(|r| r.iter().find(|(_, s)| std::ptr::eq(&***s, self)).map(|(_, s)| Arc::downgrade(s)));
+            let (rows, inp) = (x.dims()[0], self.w.inp);
+            Later {
+                // The arms' own weight, as floats.
+                bytes: (self.w.inp * self.w.out * 4) as u64,
+                long: true,
+                race: Box::new(move |t| {
+                    let s = find.as_ref()?.upgrade()?;
+                    race(&s, &Tensor::ones([rows, inp], (&s.device, crate::backend::float_dtype(&s.device))), half, t)
+                }),
+            }
+        });
+        if raced {
+            self.route[if half { b + 12 } else { b }].store(u8::try_from(c[0]).unwrap_or(1), Ordering::Relaxed);
+        }
+        self.on_route(c[0], x)
+    }
+
+    fn on_route(&self, route: u32, x: Tensor<2>) -> Tensor<2> {
+        match route {
+            2 => self.dequantized(x),
+            4 => self.half(x),
+            _ => self.integer(x),
         }
     }
 

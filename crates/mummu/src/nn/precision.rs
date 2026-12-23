@@ -150,7 +150,10 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
             };
             let fits = crate::auto::mem_available_bytes().is_none_or(|a| extra_bytes(&sites, mode) <= a / 2);
             let mode = if fits { mode } else { FLOAT };
-            sites.iter().for_each(|site| site.set_mode(mode));
+            sites.iter().for_each(|site| {
+                crate::init::checkpoint();
+                site.set_mode(mode);
+            });
         }),
     ))
 }

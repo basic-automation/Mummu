@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
 
-use super::ir::{Block, Gate, Graph, RoutedFfn, StateKind};
+use super::ir::{Block, Graph, RoutedFfn, StateKind};
 use super::run::{Exec, Slots};
 use super::static_step::{GraphStatic, StaticSteps};
 use crate::capture::{StaticState as _, lock};
@@ -215,7 +215,8 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
             }
             match &n.block {
                 Block::Routed(r)
-                    if n.device.as_ref().unwrap_or(device) == device
+                    if r.route.plain().is_some()
+                        && n.device.as_ref().unwrap_or(device) == device
                         && r.router.weight.val().device() == *device
                         && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
                         && shared_on(r, device) =>
@@ -570,7 +571,7 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
     let [b, t, e] = x.dims();
     let x = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
-    let Gate::Softmax { norm_topk_prob } = r.route;
+    let norm_topk_prob = r.route.plain().expect("checked by `kinds`");
     let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.router, x.clone()), k, norm_topk_prob);
     let here = table.map(|table| {
         // The bank's own table, which an exchange of experts rewrites.
