@@ -1562,7 +1562,7 @@ fn tune_graph_threads(
     let fp = crate::persist::cpu_fingerprint();
     let ranked = crate::backend::cpus_ranked();
     let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
-    let (n, normal) = race_threads(graph, &graph.pool, &format!("threads-graph-v2-{id}-{fp}"), "decode", &|| {
+    let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v2-{id}-{fp}"), "graph decode", &|| {
         sample.run(graph, device).map(|_| ())
     })?;
     graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
@@ -1570,7 +1570,7 @@ fn tune_graph_threads(
     // shape whose throughput prefill needs.
     let long: Vec<u32> = prompt.iter().copied().cycle().take(PREFILL_SAMPLE).collect();
     let (n, normal) =
-        race_threads(graph, &graph.prefill_pool, &format!("threads-prefill-graph-v2-{id}-{fp}"), "prefill", &|| {
+        race_threads(&|p| graph.use_pool(&graph.prefill_pool, p), &format!("threads-prefill-graph-v2-{id}-{fp}"), "graph prefill", &|| {
             use crate::models::CausalLm as _;
             let mut c = graph.new_cache();
             graph
@@ -1724,13 +1724,12 @@ fn tune_micro_batch(
 /// Prompt length the prefill pool is raced on.
 const PREFILL_SAMPLE: usize = 128;
 
-/// The thread count and priority (`true` = normal) `slot` should run `work`
-/// on: cached under `key`, else raced (best of two rounds per candidate,
-/// `slot` set to each in turn), then the winner's priority raced: demoted
+/// The thread count and priority (`true` = normal) `work` should run on:
+/// cached under `key`, else raced (best of two rounds per candidate, `set`
+/// given each in turn), then the winner's priority raced: demoted
 /// (the compute herd's default) unless normal is measurably faster.
 fn race_threads(
-    graph: &crate::onboard::Graph,
-    slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>,
+    set: &dyn Fn(&Arc<rayon::ThreadPool>),
     key: &str,
     what: &str,
     work: &dyn Fn() -> Result<(), String>,
@@ -1749,11 +1748,6 @@ fn race_threads(
     {
         return Ok((n, normal));
     }
-    let set = |p: &Arc<rayon::ThreadPool>| {
-        if let Ok(mut g) = slot.write() {
-            *g = Some(Arc::clone(p));
-        }
-    };
     let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
     cands.push(all);
     // Every performance-tier boundary (big | mid | little, P | E).
@@ -1765,7 +1759,7 @@ fn race_threads(
     cands.sort_unstable();
     cands.dedup();
     // Warm-up (caches, kernels, the fixed continuation).
-    graph.set_pool(slot, pool_of(&ranked, all)?);
+    set(&Arc::new(pool_of(&ranked, all)?));
     work()?;
     let mut best = (f64::MAX, all);
     // Two rounds, best of each: the order effects of a loaded machine fall
@@ -1814,7 +1808,7 @@ fn race_threads(
         }
     }
     if trace_on() {
-        eprintln!("auto: graph {what} threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
+        eprintln!("auto: {what} threads {:?} -> {}", cands.iter().zip(&times).collect::<Vec<_>>(), best.1);
     }
     // Then the winner's priority. Interleaved, best of two.
     let (mut td, mut tn) = (f64::MAX, f64::MAX);
@@ -1832,7 +1826,7 @@ fn race_threads(
     let normal = pool_priority_normal(td, tn);
     if trace_on() {
         eprintln!(
-            "auto: graph {what} pool priority demoted {:.1} ms, normal {:.1} ms -> {}",
+            "auto: {what} pool priority demoted {:.1} ms, normal {:.1} ms -> {}",
             td * 1e3,
             tn * 1e3,
             if normal { "normal" } else { "demoted" }
@@ -2053,7 +2047,7 @@ pub fn accelerator(device: &burn::tensor::Device) -> Option<burn::tensor::Device
 }
 
 /// [`pool_knobs`] for a model whose layers each have their own pool (a
-/// model onboarded layer by layer, e.g. Kokoro): the same knob set, each
+/// model whose every layer is a pool of its own): the same knob set, each
 /// knob setting every pool that offers it at once (one knob per name, not
 /// one per layer).
 #[must_use]
@@ -2186,6 +2180,18 @@ pub(crate) fn background_pending(weights_id: &str) -> bool {
     background().lock().is_ok_and(|b| b.pending.contains_key(weights_id))
 }
 
+/// Where [`tune`] keeps its choices for `weights_id`: the int8 calibration,
+/// the threads, the knobs.
+fn tune_keys(weights_id: &str) -> [String; 3] {
+    let key = format!("{weights_id}-{}", crate::persist::cpu_fingerprint());
+    ["calib", "threads-v2", KNOBS_KEY].map(|k| format!("{k}-{key}"))
+}
+
+/// Has [`tune`] left all of its choices for `weights_id` on this machine?
+pub(crate) fn tune_cached(weights_id: &str) -> bool {
+    tune_keys(weights_id).iter().all(|k| crate::persist::read(k).is_some())
+}
+
 /// Tune `m` for this machine (cached). On a non-CPU device pass
 /// `cpu = false`: nothing host-side is changed.
 ///
@@ -2199,54 +2205,33 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     if !cpu || std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return Ok(Tuned::Done);
     }
-    let key = format!("{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
-    let ckey = format!("calib-{key}");
-    let tkey = format!("threads-{key}");
-    let kkey = format!("{KNOBS_KEY}-{key}");
+    let [ckey, tkey, _] = tune_keys(&m.weights_id());
     let bg = BG_POOL.with(|p| p.borrow().clone());
-    if bg.is_none() && background_pending(&m.weights_id()) {
-        let cached = |k: &str| crate::persist::read(k).is_some();
-        if !(cached(&ckey) && cached(&tkey) && cached(&kkey)) {
-            // Safe defaults: int8 only from a cached calibration, every knob
-            // exact, the caller's pool.
-            if cached(&ckey) {
-                calibrate(m, &ckey)?;
-            }
-            let n = m.knobs().len();
-            (0..n).for_each(|i| m.set_knob(i, 0));
-            return Ok(Tuned::Deferred);
+    if bg.is_none() && background_pending(&m.weights_id()) && !tune_cached(&m.weights_id()) {
+        // Safe defaults: int8 only from a cached calibration, every knob
+        // exact, the caller's pool.
+        if crate::persist::read(&ckey).is_some() {
+            calibrate(m, &ckey)?;
         }
+        let n = m.knobs().len();
+        (0..n).for_each(|i| m.set_knob(i, 0));
+        return Ok(Tuned::Deferred);
     }
     if let Some(p) = &bg {
         m.set_pool(Some(Arc::clone(p)));
     }
     let (on, reference) = calibrate_with_reference(m, &ckey)?;
     let ranked = crate::backend::cpus_ranked();
-    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    // "n" or "n busy": a tune taken while the machine was loaded is
-    // provisional and is redone on a later, quiet load.
-    let cached = crate::persist::read(&tkey).and_then(|v| {
-        let mut it = v.split_whitespace();
-        let n: usize = it.next()?.parse().ok()?;
-        Some((n, it.next() == Some("busy")))
-    });
-    let n = match cached {
-        Some((n, busy)) if !busy || machine_busy(all) || bg.is_some() => n,
-        _ if bg.is_some() => {
-            // Background: the fast cluster's size (not timed; see BG_POOL).
-            let n = fast_cluster(&ranked).max(2).min(all);
-            crate::persist::write(&tkey, &n.to_string());
-            n
-        }
-        _ => {
-            let busy = machine_busy(all);
-            let n = tune_threads(m, &ranked, all)?;
-            crate::persist::write(&tkey, &if busy { format!("{n} busy") } else { n.to_string() });
-            n
-        }
-    };
     if bg.is_none() {
-        m.set_pool(Some(Arc::new(pool_of(&ranked, n)?)));
+        let model = std::cell::RefCell::new(&mut *m);
+        let set = |p: &Arc<rayon::ThreadPool>| model.borrow_mut().set_pool(Some(Arc::clone(p)));
+        let (n, normal) = race_threads(&set, &tkey, "sample", &|| model.borrow().run_sample().map(drop))?;
+        set(&Arc::new(pool_of_with(&ranked, n, !normal)?));
+    } else if crate::persist::read(&tkey).is_none() {
+        // Background: the fast cluster's size (a timing on the slow cores
+        // says nothing about the fast ones, see BG_POOL).
+        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        crate::persist::write(&tkey, &format!("{} normal", fast_cluster(&ranked).max(2).min(all)));
     }
     tune_knobs_with(m, Some(&on), reference)?;
     Ok(Tuned::Done)
@@ -2365,40 +2350,6 @@ fn pool_priority_normal(td: f64, tn: f64) -> bool {
 fn pool_of_with(ranked: &[usize], n: usize, demote: bool) -> Result<rayon::ThreadPool, String> {
     crate::backend::pinned_pool_with(ranked.iter().take(n).copied().collect(), n, demote)
         .map_err(|e| format!("thread pool: {e}"))
-}
-
-/// Time the sample on pools of the fastest 2, 4, 8, … CPUs and at each
-/// frequency-cluster boundary; the fastest count wins.
-fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result<usize, String> {
-    let freq = |c: usize| {
-        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq"))
-            .unwrap_or_default()
-    };
-    let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2))
-        .take_while(|n| *n <= all)
-        .collect();
-    cands.extend((1..ranked.len()).filter(|&i| freq(ranked[i]) != freq(ranked[i - 1])));
-    cands.push(all);
-    cands.retain(|n| *n >= 2);
-    cands.sort_unstable();
-    cands.dedup();
-    let mut best = (f64::MAX, all);
-    // One warm-up for the model (its caches and kernels are the same under
-    // every pool), not one per candidate: a fresh pool only needs its
-    // threads started, which an empty broadcast does before timing.
-    m.run_sample()?;
-    for n in cands {
-        let pool = Arc::new(pool_of(ranked, n)?);
-        pool.broadcast(|_| ());
-        m.set_pool(Some(pool));
-        let t = std::time::Instant::now();
-        m.run_sample()?;
-        let dt = t.elapsed().as_secs_f64();
-        if dt < best.0 {
-            best = (dt, n);
-        }
-    }
-    Ok(best.1)
 }
 
 /// The clock sample races read. Tests of the race logic spend made-up time on

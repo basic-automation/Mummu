@@ -17,7 +17,7 @@ use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
-use crate::nn::{Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
+use crate::nn::{Activation, Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
 
 /// A norm of either kind.
 #[derive(Clone)]
@@ -37,12 +37,14 @@ impl Norm {
 
 /// What stands around a layer's two parts: a norm each on the plain
 /// residual, or a mixer each over residual streams.
+#[derive(Clone)]
 enum Around {
     Norms([Norm; 2]),
     Streams([HyperConnection; 2]),
 }
 
 /// A layer's token mixer, loaded.
+#[derive(Clone)]
 enum Mix {
     Attention(GqaAttention, Option<Arc<QsaIndexer>>),
     ShortConv(ShortConv, usize),
@@ -51,12 +53,14 @@ enum Mix {
 
 /// A layer's feed-forward part, loaded: the whole of a dense one, or a
 /// router (and the bias on its choice) with the expert every token shares.
+#[derive(Clone)]
 enum Ffn {
     Dense(SwiGluMlp),
     Plain(PlainMlp),
     Routed { router: Linear, shared: Option<SwiGluMlp>, gate: Option<Param<Tensor<1>>>, bias: Option<Param<Tensor<1>>> },
 }
 
+#[derive(Clone)]
 struct Parts {
     around: Around,
     mix: Mix,
@@ -428,9 +432,9 @@ struct Positions {
 }
 
 fn positions(x: &Features, r: &mut Reader<'_>, p: super::features::Learned) -> Result<Positions, String> {
-    let pos = r.rows("position_embd.weight", x.hidden)?;
+    let pos = r.rows("position_embd.weight", x.table)?;
     let table = match p.types {
-        Some(_) => Block::PosEmbed { pos, types: Some(r.rows("token_types.weight", x.hidden)?) },
+        Some(_) => Block::PosEmbed { pos, types: Some(r.rows("token_types.weight", x.table)?) },
         None => Block::PosSlice(pos),
     };
     Ok(Positions { table, norm: p.normed.then(|| r.residual_norm("token_embd_norm.weight")).transpose()? })
@@ -450,6 +454,7 @@ fn head_divides(x: &Features) -> bool {
 pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut r = Reader { x, src, host: crate::backend::cpu_device() };
     let input = input(x, &mut r)?;
+    let widen = (x.table != x.hidden).then(|| r.biased("token_embd_proj", true)).transpose()?;
     let positions = x.positions.map(|p| positions(x, &mut r, p)).transpose()?;
     let mut parts = x.blocks().map(|(l, layer)| r.parts(l, layer)).collect::<Result<Vec<_>, _>>()?;
     let last = match x.streams {
@@ -518,8 +523,8 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
         Input::Frames(convs) => {
             w.quiet(Block::Features, &[], first);
             for c in convs {
-                w.quiet(Block::Conv(c.shallow()), &[first], first);
-                w.quiet(Block::Gelu, &[first], first);
+                w.quiet(Block::conv(c.shallow()), &[first], first);
+                w.quiet(Block::Act(Activation::Gelu), &[first], first);
             }
             w.quiet(Block::Transpose, &[first], first);
         }
@@ -537,12 +542,19 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
             w.quiet(n.block(), &[first], first);
         }
     }
+    if let Some(l) = widen {
+        w.quiet(Block::Linear(super::layers::linear(l, super::layers::EXPERTS)), &[first], first);
+    }
     if let Some(streams) = x.streams {
         w.quiet(Block::HcExpand { streams: streams.count }, &[s.inp], s.res);
     }
     for (li, layer) in x.layers.iter().enumerate() {
         let (p, f) = (parts.next().expect("one a block"), ffns.next().expect("one a block"));
-        w.layer(li, layer, p, f, ngram.as_ref());
+        for pass in 1..x.passes {
+            let Block::Ffn(row) = &f else { return Err("a layer run more than once is dense".into()) };
+            w.layer((pass - 1) + li * x.passes, layer, p.clone(), Block::Ffn(PartFfn { pool: Arc::clone(&row.pool), layer: row.layer }), None);
+        }
+        w.layer(li * x.passes + x.passes - 1, layer, p, f, ngram.as_ref());
     }
     // The draft head: the trunk's, or its table as a matrix (a draft graph
     // has no token table to tie to).

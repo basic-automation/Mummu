@@ -147,6 +147,8 @@ pub(super) enum Exec<'a> {
         /// Rows already in hidden (primal) space, standing in for the
         /// embedding of `ids` (image patches spliced into a prompt).
         embeds: Option<Tensor<3>>,
+        /// The other inputs ([`Block::Side`]).
+        side: &'a [Tensor<3>],
     },
     Static {
         tokens: &'a Tensor<2, Int>,
@@ -395,10 +397,15 @@ impl Graph {
     }
 
     /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
-    pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
+    pub(crate) fn use_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: &Arc<rayon::ThreadPool>) {
         if let Ok(mut g) = slot.write() {
-            *g = Some(Arc::new(pool));
+            *g = Some(Arc::clone(pool));
         }
+    }
+
+    /// [`Self::use_pool`] of a pool nobody else has.
+    pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
+        self.use_pool(slot, &Arc::new(pool));
     }
 
     fn run_from(
@@ -413,9 +420,13 @@ impl Graph {
         if crate::backend::is_flex(device) {
             crate::flex::keep_large_blocks();
         }
-        // On the tuned pool (the prefill one for a prompt), unless
-        // already on a pool.
         let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
+        self.on_pool(rows, device, || self.run_scoped(ids, embeds, past, cache, device, until))
+    }
+
+    /// `f` on the tuned pool for `rows` rows (the prefill one for a prompt),
+    /// unless already on a pool.
+    fn on_pool<R: Send>(&self, rows: usize, device: &Device, f: impl FnOnce() -> R + Send) -> R {
         // Speculative verification (at most a window plus one rows) is
         // bandwidth-bound like decode and stays on the decode pool.
         let prefill = (rows > crate::spec::MAX_WINDOW + 1).then(|| self.prefill_pool.read().ok().and_then(|p| p.clone())).flatten();
@@ -434,11 +445,11 @@ impl Graph {
             let stream = crate::home::current_stream();
             return p.install(|| {
                 let _rows = crate::models::AllRows::carry(all);
-                let run = || crate::home::on_stream(stream, || self.run_scoped(ids, embeds, past, cache, device, until));
+                let run = || crate::home::on_stream(stream, f);
                 if team { crate::flex::team::scoped(run) } else { run() }
             });
         }
-        self.run_scoped(ids, embeds, past, cache, device, until)
+        f()
     }
 
     fn run_scoped(
@@ -476,6 +487,7 @@ impl Graph {
                 sparse: None,
             },
             embeds,
+            side: &[],
         };
         self.walk(&mut cx, device, until)
     }
@@ -546,7 +558,7 @@ impl Graph {
     /// Nodes `span` for a one-token prompt; the device its output is on.
     fn one_token_from(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) -> Option<Device> {
         let last = self.nodes.get(span.end.checked_sub(1)?)?.output;
-        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None };
+        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None, side: &[] };
         match self.walk_span(&mut cx, device, &Until::Logits, slots, span, &mut Diag::default()) {
             Some(Ok(y)) => Some(y.device()),
             Some(Err(y)) => Some(y.device()),
@@ -648,7 +660,7 @@ impl Graph {
                         None => x,
                     }
                 }
-                Block::Gelu => burn::tensor::activation::gelu(arg(0)),
+                Block::Act(a) => a.apply(arg(0)),
                 Block::RmsNorm(m) => {
                     let x = arg(0);
                     match ahead.take_if(|(at, _)| *at == ni) {
@@ -657,7 +669,7 @@ impl Graph {
                     }
                 }
                 Block::LayerNorm(m) => m.forward(arg(0)),
-                Block::Linear(l) => crate::nn::linear(l, arg(0)),
+                Block::Linear(l) => l.forward(arg(0)),
                 Block::Rotate { rot, inverse } => {
                     let x = arg(0);
                     let c = rot.on(&x.device());
@@ -777,7 +789,7 @@ impl Graph {
                     let local = p.pool.run_near(p.layer, xt.clone()).expect("a far tier sits beside whole weights");
                     if super::diag::lookahead_verify()
                         && let Some(resid) = &resid
-                        && let Exec::Dynamic { ids, past, cache, pos, .. } = &mut *cx
+                        && let Exec::Dynamic { ids, past, cache, pos, side, .. } = &mut *cx
                         && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
                     {
                         // RADIAL LOOKAHEAD: the next layer's trunk on the
@@ -792,7 +804,7 @@ impl Graph {
                                 spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
                             }
                         }
-                        let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None };
+                        let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None, side };
                         let mut sd = Diag::default();
                         let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
                         if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
@@ -832,7 +844,52 @@ impl Graph {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
                     Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
                 },
-                Block::Conv(c) => c.forward(arg(0)),
+                Block::Side(k) => match cx {
+                    Exec::Dynamic { side, .. } => side.get(*k).unwrap_or_else(|| panic!("the graph reads input {k} beside the main one")).clone(),
+                    Exec::Static { .. } => unreachable!("static_form_ok refuses graphs of several inputs"),
+                },
+                Block::Conv { layer, .. } => layer.forward(arg(0)),
+                Block::ConvT(l) => l.forward(arg(0)),
+                Block::Lstm { layer, .. } => layer.forward(arg(0)),
+                Block::AdaIn(fc) => super::styled::adain(fc, arg(0), arg(1)),
+                Block::AdaNorm(fc) => super::styled::ada_layer_norm(fc, arg(0), arg(1)),
+                Block::Stacks(s) => s.forward(arg(0), arg(1), arg(2)),
+                Block::Cat { axis } => {
+                    let first = arg(0);
+                    let rows = first.dims()[1];
+                    let more = (1..n.inputs.len()).map(|k| {
+                        let x = arg(k);
+                        let [b, t, d] = x.dims();
+                        if *axis == 2 && t == 1 && rows != 1 { x.expand([b, rows, d]) } else { x }
+                    });
+                    let all: Vec<_> = more.collect();
+                    Tensor::cat(std::iter::once(first).chain(all).collect(), *axis)
+                }
+                Block::Repeat(times) => {
+                    let x = arg(0);
+                    let [b, c, t] = x.dims();
+                    x.unsqueeze_dim::<4>(3).expand([b, c, t, *times]).reshape([b, c, times * t])
+                }
+                Block::ReflectLeft(by) => {
+                    let x = arg(0);
+                    let mirrored = x.clone().narrow(2, 1, *by);
+                    Tensor::cat(vec![if *by > 1 { mirrored.flip([2]) } else { mirrored }, x], 2)
+                }
+                Block::Sum => arg(0).sum_dim(2),
+                Block::Div => arg(0).div(arg(1)),
+                Block::Stft(s) => {
+                    let x = arg(0);
+                    let v: Vec<f32> = x.into_data().convert::<f32>().try_into_vec::<f32>().expect("samples read back");
+                    let (mag, phase) = s.forward(&v, nd);
+                    Tensor::cat(vec![mag, phase], 1)
+                }
+                Block::Istft(s) => {
+                    let x = arg(0);
+                    let bins = s.bins();
+                    let y = s.inverse(x.clone().narrow(1, 0, bins).exp(), x.narrow(1, bins, bins).sin());
+                    let l = y.dims()[0];
+                    y.reshape([1, 1, l])
+                }
                 Block::Transpose => arg(0).swap_dims(1, 2),
                 Block::PosSlice(table) => {
                     let x = arg(0);
@@ -1033,6 +1090,23 @@ impl Graph {
             Err(h) => h,
             Ok(_) => unreachable!("an encoder has no head"),
         }
+    }
+
+    /// One run of a graph without decode state over token `ids` (none: empty)
+    /// and `side` inputs ([`Block::Side`]): the values of
+    /// [`Graph::outputs`], in that order.
+    pub fn run_all(&self, ids: &[u32], side: &[Tensor<3>], device: &Device) -> Vec<Tensor<3>> {
+        debug_assert!(self.state.is_empty() && !self.outputs.is_empty());
+        self.on_pool(usize::MAX, device, || {
+            crate::flex::switches::scoped(Some(Arc::clone(&self.host)), || {
+                let mut cache = self.fresh_cache();
+                let mut slots: Slots = vec![None; self.num_slots];
+                let mut cx = Exec::Dynamic { ids, past: 0, cache: &mut cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None, side };
+                let end = self.walk_span(&mut cx, device, &Until::Hidden, &mut slots, 0..self.nodes.len(), &mut Diag::default());
+                debug_assert!(end.is_none(), "a head ends a language model");
+                self.outputs.iter().map(|&s| slots[s].clone().expect("finalize checked it")).collect()
+            })
+        })
     }
 
     /// Project `memory` (`[b, s, hidden]`, an encoder's output) into every

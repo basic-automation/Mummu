@@ -275,7 +275,7 @@ impl Graph {
         self.modality == Modality::CausalLm
             && !crate::nn::refarith::enabled()
             && self.static_kv_shape().is_some()
-            && !self.nodes.iter().any(|n| matches!(n.block, Block::Features))
+            && !self.nodes.iter().any(|n| matches!(n.block, Block::Features | Block::Side(_)))
     }
 
     /// [`Self::static_form_ok`] and the auto verdict ([`Self::static_on`]).
