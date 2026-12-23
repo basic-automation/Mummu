@@ -133,7 +133,7 @@ fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tenso
             let (n, d) = want[i].iter().zip(&got).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
             far.push(if n.is_finite() { (n / d).sqrt() } else { f32::INFINITY });
         }
-        eprintln!("each step's distance, ordinary steps between: {between}: {far:.1e?}");
+        eprintln!("each step's distance, ordinary steps between: {between}: {}", far.iter().map(|f| format!("{f:.0e}")).collect::<Vec<_>>().join(" "));
         worst = far.into_iter().fold(worst, f32::max);
     }
     worst
