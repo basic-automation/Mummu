@@ -78,7 +78,7 @@ pub(crate) fn exp(x: f32) -> f32 {
 /// burn-flex's `x.mul(sigmoid(x))`, times `u`, without its branch on the
 /// sign (random over gate values, so mispredicted half the time): the same
 /// `exp(-|x|)` and the same division on both sides.
-fn silu_mul_row(g: &mut [f32], u: &[f32]) {
+pub(crate) fn silu_mul_row(g: &mut [f32], u: &[f32]) {
     for (g, &u) in g.iter_mut().zip(u) {
         let e = (-g.abs()).exp();
         let num = if *g >= 0.0 { 1.0 } else { e };
