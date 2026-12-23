@@ -4,8 +4,7 @@
 //!    `nn` blocks (linear, GQA attention incl. bidirectional / output-gate,
 //!    Gated `DeltaNet`, `SwiGLU`, `MoE`/expert pool, short conv, norms,
 //!    embedding, head, elementwise), each with its [`Origin`] (exact /
-//!    distilled / partitioned + score). `Conv1d`/`ConvT1d` and `Lstm` are
-//!    recorded but not yet runnable.
+//!    distilled / partitioned + score).
 //! 2. [`features`] — what a language model is made of, read off its header;
 //!    [`build`] turns that into a graph over some [`weights`].
 //!    One path for every architecture: names appear in [`arch`] alone.

@@ -1064,7 +1064,7 @@ fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Resul
     Ok(())
 }
 
-/// [`place`] for a graph whose family loader put the trunk on a device: its
+/// [`place`] for a graph whose weights were loaded onto a device: its
 /// experts, by the weights id their file's blocks are registered under.
 pub(super) fn place_loaded(g: &mut Graph) {
     let Some((device, id)) = routed(g).next().map(|r| {

@@ -70,7 +70,7 @@ pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
             Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
-            Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) | Block::Conv1d(_) | Block::ConvT1d(_) | Block::Lstm { .. } => false,
+            Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) => false,
             _ => true,
         };
         if !ok {

@@ -1,6 +1,7 @@
 //! Weight import: checkpoint files → Burn modules, checked and loud.
 //!
-//! The pieces every model load shares (P3): a dtype-cast adapter (HF ships
+//! What the loads that fill a module tree share (a language model's reads its
+//! file directly, [`crate::onboard::weights`]): a dtype-cast adapter (HF ships
 //! bf16, which wgpu can't ingest directly), a weights-file picker
 //! (**safetensors** preferred, the `PyTorch` state dict `pytorch_model.bin` as
 //! the fallback for models never re-shipped as safetensors), and a
@@ -171,19 +172,10 @@ pub use burn::store::FloatCastAdapter;
 /// *allowed* (e.g. BERT's intentionally-skipped `pooler.*`) — callers that
 /// care inspect the report.
 ///
-/// # This call cannot feed the progress bar, and that is not an oversight
-///
-/// It is one call into burn's store and one result back: the store walks the
-/// module and the checkpoint itself, with no per-tensor hook to report
-/// through and no count available before it starts. So a load whose bytes
-/// come through here — every `load_from_dir`, i.e. the safetensors path for
-/// qwen2, qwen3, lfm2, olmoe and minilm — renders **indeterminate** rather
-/// than as a percentage invented from nothing. The GGUF paths are counted,
-/// because their dequant pass is ours to instrument
-/// ([`GgufFile::dequant_into`](crate::gguf::GgufFile)); the safetensors
-/// checkpoints this serves are also the small ones (a `model.safetensors`
-/// that fits one file), where the wait being explained is seconds rather
-/// than the minutes a packed 27B takes.
+/// One call into burn's store and one result back, with no per-tensor hook to
+/// count through: a load that comes this way (BERT, Whisper: small files)
+/// renders indeterminate. A language model's is counted
+/// ([`crate::onboard::weights`]).
 ///
 /// # Errors
 ///

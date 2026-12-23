@@ -986,10 +986,6 @@ impl Graph {
                     }
                     return Some(Ok(logits));
                 }
-                Block::Conv1d(_) | Block::ConvT1d(_) => {
-                    unimplemented!("Conv1d/ConvT1d lower onto the shared nn conv (claude/onboard-conv)")
-                }
-                Block::Lstm { .. } => unimplemented!("Lstm is a distillation reference, not a run target"),
             };
             let y = match &n.tag {
                 Some(tag) => tagged(tag, y),
