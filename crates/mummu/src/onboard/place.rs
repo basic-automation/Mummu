@@ -19,16 +19,27 @@
 //!   when the card has less room than they take.
 //! - [`before_request`] makes room for a request longer than the reserve
 //!   covers; [`make_room`] does so for experts alone, inside a forward.
+//! - [`limit`] gives the whole card back (another program needs it) and takes
+//!   it again; [`pressed`] says how much slower each side runs because of
+//!   other programs; [`out_of_memory`] has the next load keep more room.
+//!
+//! A weight whose file keeps several precisions ([`super::source`]) is placed
+//! by the same plan, which picks the level of each part with its device, among
+//! the levels [`set_level`] allows. Auto races and judges that setting like
+//! any lossy knob; on the host alone it is all there is to plan.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use burn::tensor::{Device, Tensor, TensorData};
 
 use super::ir::{Block, Graph, RoutedFfn};
 use super::rehome::{self, Away, Copies, Part};
+use super::source::{self, Sources};
 use crate::nn::ExpertPool;
 use crate::home::{current_stream, on_stream};
-use crate::nn::placement::{self as plan, Arm, Devices, Held, Link, Plan, Problem, RACED, Rates, Row, Usage};
+use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, Problem, RACED, Rates, Row, Usage};
 
 /// Context the idle reserve covers; a longer request makes its own room.
 pub const IDLE_CTX: usize = 4096;
@@ -39,6 +50,15 @@ const PIECE: usize = 512;
 /// Share of the card nothing plans on: other programs' growth and the
 /// allocator's rounding between two readings.
 const GUARD_SHARE: u64 = 32;
+
+/// Weights come back to a card only when it had the room for this long: a
+/// burst that made them leave is not over at its first pause, and following
+/// it would move them all day (72 moves in 70 minutes on a desktop's card).
+const SETTLED: Duration = Duration::from_secs(600);
+
+/// Requests whose contexts the idle reserve covers, and that have to pass
+/// without a failure before the room one asked for is halved.
+const RECENT: usize = 8;
 
 /// Which graph a trunk part is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +87,15 @@ pub struct State {
     copies: Copies,
     links: Vec<Link>,
     rows: Vec<Row>,
+    /// Per part, the level its weights were read onto the host at; `None`:
+    /// they are not there. Empty for a graph that came with its weights.
+    home: Vec<Option<u16>>,
+    /// Host copies were read or dropped since their packed twins were made.
+    stale: bool,
+    /// The levels a plan may use: from `best` (the best this machine can
+    /// hold) to `level` ([`set_level`]).
+    best: u16,
+    level: u16,
     /// Per class; empty when everything fitted and nothing was timed.
     rates: Vec<Rates>,
     cross_s: f64,
@@ -81,6 +110,16 @@ pub struct State {
     /// for.
     reserve: u64,
     ctx: usize,
+    /// Bytes the reserve fell short by, learned from running out.
+    extra: u64,
+    /// Requests since `extra` was last halved.
+    clean: usize,
+    /// Contexts of the last requests.
+    contexts: VecDeque<usize>,
+    /// How many times slower the host and the card run ([`pressed`]).
+    slow: [f64; 2],
+    /// The card's room as [`idle`] saw it, over [`SETTLED`].
+    rooms: VecDeque<(Instant, u64)>,
     /// The most the allocator held for a request ([`note_request`]).
     seen: u64,
     /// Bytes something else is about to take (a vision tower).
@@ -145,10 +184,63 @@ impl State {
         plan::held_bytes(&self.held, &self.rows, 0)
     }
 
-    /// Per class, its [`Row`] sizes.
+    /// Per class, what it is timed on: `(unit bytes, units, k)`.
     fn classes(&self) -> Vec<(u64, usize, usize)> {
-        let n = self.rows.iter().map(|r| r.class + 1).max().unwrap_or(0);
-        (0..n).filter_map(|c| self.rows.iter().find(|r| r.class == c)).map(|r| (r.unit_bytes, r.units, r.k)).collect()
+        let mut of = BTreeMap::new();
+        for r in &self.rows {
+            if r.levels.is_empty() {
+                of.entry(r.class).or_insert((r.unit_bytes, r.units, r.k));
+            }
+            for l in &r.levels {
+                of.entry(l.class).or_insert((l.bytes, 1, 1));
+            }
+        }
+        of.into_values().collect()
+    }
+
+    /// Is `c` the class of something a plan may choose now?
+    fn open(&self, c: usize) -> bool {
+        self.rows.iter().any(|r| if r.levels.is_empty() { r.class == c } else { r.open().any(|l| l.class == c) })
+    }
+
+    /// The device is the host: only levels are planned.
+    fn hosted(&self) -> bool {
+        crate::backend::is_flex(&self.device)
+    }
+
+    /// Is there a choice that takes measured costs, with room short?
+    fn undecided(&self) -> bool {
+        !self.hosted() || self.rows.iter().any(|r| r.open().count() > 1)
+    }
+
+    /// Let plans use the levels from [`Self::best`] to [`Self::level`]; a
+    /// part that has none of those keeps its nearest better one, else the
+    /// nearest it has.
+    fn open_levels(&mut self) {
+        let (best, level) = (self.best, self.level);
+        for r in self.rows.iter_mut().filter(|r| !r.levels.is_empty()) {
+            r.levels.iter_mut().for_each(|l| l.open = (best..=level).contains(&l.id));
+            if r.open().next().is_none() {
+                let i = r.levels.iter().rposition(|l| l.id < best).unwrap_or(0);
+                r.levels[i].open = true;
+            }
+        }
+    }
+
+    /// The level part `i` runs at on the host: the one timed fastest there,
+    /// else the lowest allowed.
+    fn home_level(&self, i: usize) -> u16 {
+        let r = &self.rows[i];
+        r.home_level(&self.rates).or_else(|| r.open().last().copied()).map_or(source::EXACT, |l| l.id)
+    }
+
+    /// [`Self::rates`] as other programs leave the devices.
+    fn costs(&self) -> Vec<Rates> {
+        let [host, card] = self.slow;
+        self.rates
+            .iter()
+            .map(|r| Rates { full_s: (r.full_s * card).min(f64::MAX), host_s: r.host_s * host, mixed: [(r.mixed[0] * card).min(f64::MAX), r.mixed[1] * card, r.mixed[2] * host] })
+            .collect()
     }
 
     /// Classes something is not known of that there is room to time now.
@@ -159,7 +251,7 @@ impl State {
             .filter(|(c, (b, units, _))| {
                 let known = self.rates.get(*c).is_some_and(|r| r.complete(*units));
                 // Never timed at all: at least its cost at home.
-                !known && (b * *units as u64 <= room || self.rates.get(*c).is_none_or(|r| r.host_s <= 0.0))
+                self.open(*c) && !known && (b * *units as u64 <= room || self.rates.get(*c).is_none_or(|r| r.host_s <= 0.0))
             })
             .map(|(c, _)| c)
             .collect()
@@ -170,12 +262,26 @@ impl State {
     fn keep_free(&self) -> Option<u64> {
         let (total, free) = card()?;
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
-        Some(total / GUARD_SHARE + self.beside + self.reserve.saturating_sub(used_since))
+        Some(total / GUARD_SHARE + self.beside + (self.reserve + self.extra).saturating_sub(used_since))
     }
 
     /// Bytes the weights may take in all, from the card as it is now.
     fn room(&self) -> Option<u64> {
-        Some((card()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?).min(self.most))
+        self.room_of_card().map(|r| r.min(self.most))
+    }
+
+    /// [`Self::room`], whatever [`limit`] says.
+    fn room_of_card(&self) -> Option<u64> {
+        if self.hosted() {
+            return Some(0);
+        }
+        Some((card()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
+    }
+
+    /// The room weights may arrive in: the least of the last [`SETTLED`].
+    fn settled_room(&self) -> Option<u64> {
+        let now = self.room()?;
+        Some(self.rooms.iter().map(|s| s.1).fold(now, u64::min))
     }
 
     /// Whole and partial rows, their slots and hit rate, of the pool alone.
@@ -195,13 +301,35 @@ impl State {
         let trunk = if self.parts.is_empty() { String::new() } else { format!("{} of {} trunk parts, ", self.parts_held(), self.parts.len()) };
         let experts = if rows == 0 { String::new() } else { format!("{whole} of {rows} expert rows whole, {slots} experts of other rows, {:.0}% of expert runs, ", 100.0 * hit) };
         let what = if self.links.is_empty() { "experts alone" } else { "one token" };
+        let levels = self.levels();
+        if self.hosted() {
+            eprintln!("[mummu] placement on the host: {levels}");
+            return;
+        }
         eprintln!(
-            "[mummu] placement {:?}: on the accelerator {trunk}{experts}{} MiB, {} MiB reserved{}",
+            "[mummu] placement {:?}: on the accelerator {trunk}{experts}{} MiB, {} MiB reserved{}{levels}{}",
             self.arm,
             self.held_bytes() >> 20,
-            self.reserve >> 20,
+            (self.reserve + self.extra) >> 20,
+            if levels.is_empty() { "" } else { ", " },
             if self.predicted_s > 0.0 { format!(", {what} predicted at {:.2} ms", self.predicted_s * 1e3) } else { String::new() }
         );
+    }
+}
+
+impl State {
+    /// How many parts run at each level, where a file has several.
+    fn levels(&self) -> String {
+        let mut n: BTreeMap<(bool, u16), usize> = BTreeMap::new();
+        for i in (0..self.rows.len()).filter(|&i| !self.rows[i].levels.is_empty()) {
+            let there = self.held[i].as_ref().map(|(_, on)| on[0]);
+            if let Some(l) = there.or_else(|| self.home.get(i).copied().flatten()) {
+                *n.entry((there.is_some(), l)).or_default() += 1;
+            }
+        }
+        let name = |l: u16| ["exact", "Q8", "Q4"][usize::from(l.min(source::Q4))];
+        let side = |there: bool| if there { "there" } else { "at home" };
+        n.iter().map(|((there, l), n)| format!("{n} parts {} {}", name(*l), side(*there))).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -231,13 +359,44 @@ struct Card<'a> {
     bytes: u64,
     /// Uploaded bytes and the seconds they took.
     sent: (u64, f64),
+    /// Where the trunk's weights are read from, and per part the level it
+    /// has at home and the one it gets there.
+    from: Option<Arc<Sources>>,
+    home: &'a mut Vec<Option<u16>>,
+    home_level: Vec<u16>,
+    stale: &'a mut bool,
+    /// Per part from a file, the level it is on the device at.
+    there: Vec<Option<u16>>,
+}
+
+/// Per part, the level `held` has it on the device at.
+fn there(held: &Held, parts: usize) -> Vec<Option<u16>> {
+    (0..parts).map(|i| held.get(i).and_then(|h| h.as_ref()).map(|(_, on)| on[0])).collect()
 }
 
 impl<'a> Card<'a> {
     fn new(g: &'a mut Graph, st: &'a mut State, rows: &'a [Row], room: u64) -> Self {
         let (keep, bytes) = (st.keep_free().unwrap_or(u64::MAX), st.held_bytes());
         let pool = pool_of(g);
-        Self { stream: st.stream, g, pool, device: st.device.clone(), parts: &st.parts, away: &mut st.away, copies: &mut st.copies, rows, room, keep, bytes, sent: (0, 0.0) }
+        Self {
+            stream: st.stream,
+            pool,
+            device: st.device.clone(),
+            home_level: (0..st.parts.len()).map(|i| st.home_level(i)).collect(),
+            parts: &st.parts,
+            away: &mut st.away,
+            copies: &mut st.copies,
+            from: g.sources.clone(),
+            home: &mut st.home,
+            stale: &mut st.stale,
+            there: there(&st.held, st.parts.len()),
+            g,
+            rows,
+            room,
+            keep,
+            bytes,
+            sent: (0, 0.0),
+        }
     }
 }
 
@@ -265,33 +424,54 @@ impl Devices for Card<'_> {
         let device = &self.device;
         if let Some((of, part)) = self.parts.get(item) {
             let g = graph_of(self.g, *of).ok_or("the drafting graph is in use")?;
-            let copies = &mut *self.copies;
-            self.away[item] = Some(on_stream(self.stream, || rehome::send(g, part, device, copies))?);
+            if let Some(from) = &self.from {
+                let level = if self.rows[item].levels.is_empty() { source::EXACT } else { experts[0] };
+                on_stream(self.stream, || rehome::read_in(g, from, part, device, level))?;
+                self.home[item] = None;
+                self.there[item] = Some(experts[0]);
+                *self.stale = true;
+            } else {
+                let copies = &mut *self.copies;
+                self.away[item] = Some(on_stream(self.stream, || rehome::send(g, part, device, copies))?);
+            }
         } else {
             let (pool, row) = (self.pool.as_deref().ok_or("no pool")?, item - self.parts.len());
             on_stream(self.stream, || pool.set_resident(row, experts, device))?;
         }
-        let b = self.rows[item].unit_bytes * experts.len() as u64;
+        let b = self.rows[item].held(experts);
         self.bytes += b;
         self.sent.0 += b;
         self.sent.1 += t.elapsed().as_secs_f64();
         Ok(())
     }
 
-    fn release(&mut self, item: usize) {
+    fn release(&mut self, item: usize) -> Result<(), String> {
         if let Some((of, part)) = self.parts.get(item) {
+            if let (Some(from), Some(g)) = (&self.from, graph_of(self.g, *of)) {
+                if self.home[item].is_none() {
+                    let host = crate::backend::cpu_device();
+                    on_stream(self.stream, || rehome::read_in(g, from, part, &host, self.home_level[item]))?;
+                    self.home[item] = Some(self.home_level[item]);
+                    *self.stale = true;
+                }
+                if let Some(l) = self.there[item].take() {
+                    self.bytes = self.bytes.saturating_sub(self.rows[item].held(&[l]));
+                }
+                return Ok(());
+            }
             if let (Some(away), Some(g)) = (self.away[item].take(), graph_of(self.g, *of)) {
                 on_stream(self.stream, || rehome::recall(g, part, away));
                 self.bytes = self.bytes.saturating_sub(self.rows[item].bytes());
             }
-            return;
+            return Ok(());
         }
         let row = item - self.parts.len();
-        let Some(pool) = self.pool.as_deref() else { return };
+        let Some(pool) = self.pool.as_deref() else { return Ok(()) };
         let held = pool.bank(row).map_or(0, |b| b.len()) as u64;
         let device = &self.device;
         let _ = on_stream(self.stream, || pool.set_resident(row, &[], device));
         self.bytes = self.bytes.saturating_sub(held * self.rows[item].unit_bytes);
+        Ok(())
     }
 
     fn settle(&mut self) {
@@ -327,7 +507,7 @@ fn describe_rows(g: &Graph, pool: &Arc<ExpertPool>, classes: &mut Vec<String>) -
             let (unit_bytes, units) = (pool.unit_device_bytes(l), pool.routed_len(l));
             let kinds = pool.home(l, 0).kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
             let class = class_of(classes, format!("row {unit_bytes} {units} {k} {kinds}"));
-            Row { unit_bytes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None }
+            Row { unit_bytes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None, levels: Vec::new() }
         })
         .collect()
 }
@@ -338,9 +518,20 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
         .iter()
         .map(|(of, p)| {
             let h = if *of == Of::Main { g } else { g.mtp.as_deref().unwrap_or(g) };
-            let unit_bytes = rehome::bytes(h, p, device);
             let kinds: String = p.nodes.clone().map(|i| format!("{} ", h.nodes[i].block.name())).collect();
-            Row { unit_bytes, units: 1, k: 1, class: class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), calls: 1.0, uses: None }
+            // The levels some weight of it is stored at.
+            let ids = rehome::ids(h, p);
+            let stored = |r: &u16| h.sources.as_deref().is_some_and(|s| ids.iter().any(|id| s.differs(id, *r)));
+            let levels: Vec<Level> = (0..source::RANKS)
+                .filter(stored)
+                .map(|id| {
+                    let bytes = rehome::bytes_at(h, p, device, id);
+                    Level { id, bytes, class: class_of(classes, format!("{of:?} at {id} {bytes} {kinds}")), open: true }
+                })
+                .collect();
+            let unit_bytes = rehome::bytes(h, p, device);
+            let class = levels.first().map_or_else(|| class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), |l| l.class);
+            Row { unit_bytes, units: 1, k: 1, class, calls: 1.0, uses: None, levels }
         })
         .collect()
 }
@@ -384,18 +575,36 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
 /// Time the classes in `which`: a part at home and on the card, a row at
 /// home, in part and whole, as far as there is room. What could not be timed
 /// stays [`Rates::UNKNOWN`] in that respect and is never planned.
-fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usize]) {
+///
+/// # Errors
+/// Weights could not be read onto the host.
+fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usize]) -> Result<(), String> {
     let device = st.device.clone();
     let host = crate::backend::cpu_device();
-    let t = st.parts.len();
+    let (t, hosted) = (st.parts.len(), st.hosted());
     let mut rates = std::mem::take(&mut st.rates);
-    rates.resize(rows.iter().map(|r| r.class + 1).max().unwrap_or(0), Rates::UNKNOWN);
+    rates.resize(st.classes().len(), Rates::UNKNOWN);
     let (parts, links) = (st.parts.clone(), st.links.clone());
     let main: Vec<usize> = (0..t).filter(|&i| parts[i].0 == Of::Main).collect();
-    // The whole trunk at home, once: every part's cost there and the value
-    // that enters it.
+    // The class part `i` has at level `l` (its only one: whatever `l`).
+    let class_at = |i: usize, l: u16| if rows[i].levels.is_empty() { Some(rows[i].class) } else { rows[i].open().find(|x| x.id == l).map(|x| x.class) };
+    // The whole trunk at home, once a level: every part's cost there and the
+    // value that enters it. All of it, because one part's weights fit a
+    // cache that a token's do not.
     let mut entering = Vec::new();
-    if main.iter().any(|&i| which.contains(&rows[i].class)) {
+    let unseen = main.iter().any(|&i| (0..source::RANKS).filter_map(|l| class_at(i, l)).any(|c| which.contains(&c) && rates[c].host_s <= 0.0));
+    if unseen && st.held.iter().any(Option::is_some) {
+        let (mut card, n) = (Card::new(g, st, rows, room), rows.len());
+        (0..n).rev().try_for_each(|i| card.release(i))?;
+        card.settle();
+        drop(card);
+        st.held.fill(None);
+    }
+    for level in 0..source::RANKS {
+        if !main.iter().any(|&i| (level == source::EXACT || !rows[i].levels.is_empty()) && class_at(i, level).is_some_and(|c| which.contains(&c))) {
+            continue;
+        }
+        bring_home(g, st, |i| rows[i].open().find(|l| l.id == level).or_else(|| rows[i].open().next()).map_or(source::EXACT, |l| l.id))?;
         let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
         // The token table's gather ahead of the first part is no part.
         let first = parts[main[0]].1.nodes.start;
@@ -412,14 +621,21 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
             let mut of_class: Vec<f64> = main
                 .iter()
                 .zip(&took[skip..])
-                .filter(|(i, _)| rows[**i].class == c)
+                .filter(|(i, _)| class_at(**i, level) == Some(c))
                 .map(|(_, s)| median(s[2..].to_vec()))
                 .collect();
-            if !of_class.is_empty() {
+            // With parts on the device, what they took is not their cost here.
+            if !of_class.is_empty() && unseen {
                 of_class.sort_by(f64::total_cmp);
                 rates[c].host_s = of_class[of_class.len() / 2];
             }
         }
+    }
+    if hosted {
+        st.rates = rates;
+        return Ok(());
+    }
+    if !entering.is_empty() {
         let x = Tensor::<3>::zeros([1, 1, g.hidden], (&host, crate::backend::float_dtype(&host)));
         let trips: Vec<f64> = (0..24)
             .map(|_| {
@@ -432,6 +648,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     }
     let hidden = g.hidden;
     let mut done = vec![false; rates.len()];
+    let mut moved_off = Vec::new();
     let mut card = Card::new(g, st, rows, room);
     // One part of each class on the card; a routing part carries the timing
     // of its row, whose router has to be there.
@@ -441,55 +658,69 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         links.iter().map(|l| (Some(l.part), l.row)).collect()
     };
     for (part, row) in steps {
-        let fresh = |i: Option<usize>, done: &[bool]| i.is_some_and(|i| which.contains(&rows[i].class) && !done[rows[i].class]);
-        let (new_part, new_row) = (fresh(part, &done) && part.is_some_and(|p| parts[p].0 == Of::Main), fresh(row, &done));
-        if !new_part && !new_row {
+        let new_row = row.is_some_and(|r| which.contains(&rows[r].class) && !done[rows[r].class]);
+        // The part at every level not timed yet; at any for its row's sake.
+        let mut at: Vec<(u16, usize)> = part.filter(|&p| parts[p].0 == Of::Main).map_or_else(Vec::new, |p| {
+            let all: Vec<(u16, usize)> = if rows[p].levels.is_empty() { vec![(0, rows[p].class)] } else { rows[p].open().map(|l| (l.id, l.class)).collect() };
+            all.into_iter().filter(|(_, c)| which.contains(c) && !done[*c]).collect()
+        });
+        let timed_part = !at.is_empty();
+        if !timed_part && !new_row {
             continue;
         }
-        let was_there = part.is_none_or(|p| card.away[p].is_some());
-        let there = was_there || part.is_some_and(|p| card.room(0).is_some_and(|r| r >= rows[p].bytes()) && card.put(0, p, &[0]).is_ok());
-        let mut at_home = None;
-        if let Some(r) = row.filter(|_| new_row) {
-            done[rows[r].class] = true;
-            if there {
-                let timed = time_rows(&mut card, r, t, hidden);
-                let known = &mut rates[rows[r].class];
-                // An older reading beats none.
-                known.host_s = timed.host_s.max(if timed.host_s > 0.0 { 0.0 } else { known.host_s });
-                if timed.full_s < f64::MAX {
-                    known.full_s = timed.full_s;
-                }
-                if timed.mixed[0] < f64::MAX {
-                    known.mixed = timed.mixed;
-                }
+        if at.is_empty() {
+            at.push(part.and_then(|p| rows[p].open().last()).map_or((0, 0), |l| (l.id, l.class)));
+        }
+        for (n, (level, class)) in at.into_iter().enumerate() {
+            let was_there = part.is_none_or(|p| card.away[p].is_some() || card.there[p] == Some(level));
+            // At another level: it goes home, and back between requests.
+            if let Some(p) = part.filter(|&p| !was_there && card.there[p].is_some()) {
+                card.release(p)?;
+                card.settle();
+                moved_off.push(p);
             }
-        }
-        if let Some(r) = row {
-            at_home = Some(rates[rows[r].class].host_s);
-        }
-        if let Some(p) = part.filter(|_| new_part) {
-            done[rows[p].class] = true;
-            if let Some(slots) = main.iter().position(|&i| i == p).and_then(|i| entering.get(i)).filter(|_| there) {
-                let span = &parts[p].1.nodes;
-                let g = &*card.g;
-                let timed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    for _ in 0..3 {
-                        g.time_span(span, slots, &device, 8);
+            let there = was_there || part.is_some_and(|p| card.room(0).is_some_and(|r| r >= rows[p].held(&[level])) && card.put(0, p, &[level]).is_ok());
+            if let Some(r) = row.filter(|_| new_row && n == 0) {
+                done[rows[r].class] = true;
+                if there {
+                    let timed = time_rows(&mut card, r, t, hidden);
+                    let known = &mut rates[rows[r].class];
+                    // An older reading beats none.
+                    known.host_s = timed.host_s.max(if timed.host_s > 0.0 { 0.0 } else { known.host_s });
+                    if timed.full_s < f64::MAX {
+                        known.full_s = timed.full_s;
                     }
-                    median((0..5).map(|_| g.time_span(span, slots, &device, 16)).collect())
-                }));
-                if let Ok(s) = timed {
-                    // The step's experts ran at home: that is the row's cost.
-                    rates[rows[p].class].full_s = (s - at_home.unwrap_or(0.0)).max(s * 0.02);
+                    if timed.mixed[0] < f64::MAX {
+                        known.mixed = timed.mixed;
+                    }
                 }
             }
-        }
-        if let Some(p) = part.filter(|_| there && !was_there) {
-            card.release(p);
-            card.settle();
+            let at_home = row.map_or(0.0, |r| rates[rows[r].class].host_s);
+            if let Some(p) = part.filter(|_| timed_part) {
+                done[class] = true;
+                if let Some(slots) = main.iter().position(|&i| i == p).and_then(|i| entering.get(i)).filter(|_| there) {
+                    let span = &parts[p].1.nodes;
+                    let g = &*card.g;
+                    let timed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        for _ in 0..3 {
+                            g.time_span(span, slots, &device, 8);
+                        }
+                        median((0..5).map(|_| g.time_span(span, slots, &device, 16)).collect())
+                    }));
+                    if let Ok(s) = timed {
+                        // The step's experts ran at home: that is the row's cost.
+                        rates[class].full_s = (s - at_home).max(s * 0.02);
+                    }
+                }
+            }
+            if let Some(p) = part.filter(|_| there && !was_there) {
+                card.release(p)?;
+                card.settle();
+            }
         }
     }
     drop(card);
+    moved_off.into_iter().for_each(|p| st.held[p] = None);
     // The drafting graph is not run on its own here: per byte it costs what
     // the trunk does.
     let known = |on: fn(&Rates) -> f64| {
@@ -502,6 +733,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         rates[rows[i].class] = Rates { host_s: if home < f64::MAX { home * b } else { 0.0 }, full_s: if there < f64::MAX { there * b } else { f64::MAX }, ..Rates::UNKNOWN };
     }
     st.rates = rates;
+    Ok(())
 }
 
 fn median(mut s: Vec<f64>) -> f64 {
@@ -514,7 +746,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
     let device = card.device.clone();
     let (units, k) = (card.rows[r].units, card.rows[r].k as f64);
     let probe = |card: &mut Card<'_>, n: usize| -> Option<(f64, f64)> {
-        card.release(r);
+        card.release(r).ok()?;
         card.settle();
         let on: Vec<u16> = (0..n).filter_map(|e| u16::try_from(e).ok()).collect();
         let need = card.rows[r].unit_bytes * n as u64;
@@ -537,13 +769,21 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
         }
         out.full_s = probe(card, units).map_or(f64::MAX, |x| x.1);
     }
-    card.release(r);
+    let _ = card.release(r);
     card.settle();
     out
 }
 
-fn rates_key(id: &str) -> String {
-    format!("place-rates-v3-{id}-{}-{}-{}g", crate::persist::cpu_fingerprint(), crate::backend::gpu_race().name, card().map_or(0, |c| c.0) >> 30)
+fn rates_key(id: &str, device: &Device) -> String {
+    format!("place-rates-v3-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+}
+
+/// The accelerator as saved things are keyed by it, or the host.
+fn side(device: &Device) -> String {
+    if crate::backend::is_flex(device) {
+        return "host".into();
+    }
+    format!("{}-{}g", crate::backend::gpu_race().name, card().map_or(0, |c| c.0) >> 30)
 }
 
 fn read<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
@@ -559,7 +799,42 @@ fn write<T: serde::Serialize>(key: &str, v: &T) {
 /// Change what [`place_within`] was given; the next [`idle`] or
 /// [`after_request`] follows it.
 pub fn limit(g: &mut Graph, most: u64) {
-    with(g, |_, st| st.most = most);
+    with(g, |_, st| {
+        if st.most != most {
+            // Whatever it amounts to, the next look is a full one.
+            (st.most, st.looked) = (most, (u64::MAX, 0.0));
+        }
+    });
+}
+
+/// Other programs make the host and the card this many times slower: plans
+/// from here on price both sides so. Give averages over minutes, or weights
+/// move with every burst.
+pub fn pressed(g: &mut Graph, host: f64, card: f64) {
+    with(g, |_, st| st.slow = [host.max(1.0), card.max(1.0)]);
+}
+
+fn extra_key(id: &str, device: &Device) -> String {
+    format!("place-extra-v1-{id}-{}", side(device))
+}
+
+/// The accelerator ran out of memory with the weights `id` on it: the
+/// reserve was too small for what was asked. The next load keeps twice as
+/// much more free, on this machine, whatever process loads it; as long as
+/// nothing fails, that is halved every few requests.
+pub fn out_of_memory(id: &str, device: &Device) {
+    let (key, total) = (extra_key(id, device), card().map_or(0, |c| c.0));
+    let before = read::<u64>(&key).unwrap_or(0);
+    let after = more_extra(before, total);
+    write(&key, &after);
+    eprintln!("[mummu] placement: out of device memory: {} MiB more stay free from the next load on (before: {})", after >> 20, before >> 20);
+}
+
+/// A sixteenth of the card, then doubling to half of it: a request that runs
+/// out with half the card free does not fit beside this model, and holding
+/// more back would only empty the card.
+fn more_extra(before: u64, total: u64) -> u64 {
+    (before * 2).clamp(total / 16, total / 2)
 }
 
 /// What auto's race of the arms is saved under.
@@ -570,27 +845,35 @@ pub fn race_id(id: &str) -> String {
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
 /// of what those lack and there is room for.
-fn know_rates(g: &mut Graph, st: &mut State, room: u64) {
-    let key = rates_key(&st.id);
+///
+/// # Errors
+/// As [`measure`].
+fn know_rates(g: &mut Graph, st: &mut State, room: u64) -> Result<(), String> {
+    let key = rates_key(&st.id, &st.device);
     if st.rates.is_empty()
         && let Some(s) = read::<Saved>(&key).filter(|s| s.classes == st.classes() && s.rates.len() == s.classes.len())
     {
         (st.rates, st.cross_s) = (s.rates, s.cross_s);
     }
     let which = st.unknown(room);
-    if which.is_empty() || (st.tried > 0 && room <= st.tried) {
-        return;
+    if which.is_empty() || (st.tried > 0 && room <= st.tried && !which.iter().any(|&c| st.rates.get(c).is_none_or(|r| r.host_s <= 0.0))) {
+        return Ok(());
     }
     st.tried = room.max(1);
     let rows = st.items();
-    measure(g, st, &rows, room, &which);
+    let quiet = !crate::spec::machine_busy();
+    measure(g, st, &rows, room, &which)?;
     for (c, r) in st.rates.iter().enumerate().filter(|(c, _)| which.contains(c)) {
         let ms = |s: f64| if s < f64::MAX { format!("{:.3} ms", s * 1e3) } else { "not timed (no room)".into() };
         eprintln!("[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator, from {} in part", ms(r.host_s), ms(r.full_s), ms(r.mixed[0]));
     }
     // Only what was timed is saved as known: the rest is UNKNOWN there too,
-    // and the next load with the room for it times it.
-    write(&key, &Saved { classes: st.classes(), rates: st.rates.clone(), cross_s: st.cross_s });
+    // and the next load with the room for it times it. What was timed beside
+    // other work serves this load alone.
+    if quiet && !crate::spec::machine_busy() {
+        write(&key, &Saved { classes: st.classes(), rates: st.rates.clone(), cross_s: st.cross_s });
+    }
+    Ok(())
 }
 
 /// Decide where `g`'s weights run and put them there (module docs). `g` was
@@ -613,7 +896,8 @@ pub fn place(g: &mut Graph, id: &str, device: &Device) -> Result<(), String> {
 pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Result<(), String> {
     let pool = pool_of(g);
     let foreign = pool.as_ref().is_some_and(|p| (0..p.num_layers()).any(|l| p.row_len(l) == 0 || !p.home(l, 0).on_host()));
-    if crate::backend::is_flex(device) || foreign || state(g).is_some() {
+    let hosted = crate::backend::is_flex(device);
+    if hosted && g.sources.is_none() || foreign || state(g).is_some() {
         return Ok(());
     }
     let trunk_at_home = g.nodes.iter().all(|n| match &n.block {
@@ -636,7 +920,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
     let seen = read::<u64>(&seen_key(id)).unwrap_or(0);
-    let reserve = reserve(g, IDLE_CTX, device, seen);
+    let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, device, seen) };
     if trunk_at_home {
         let host = crate::backend::cpu_device();
         g.nodes.iter_mut().for_each(|n| n.device = Some(host.clone()));
@@ -645,10 +929,16 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         }
     }
     // A trunk its loader put there has to have landed to be counted.
-    let _ = Device::sync(device);
-    crate::backend::return_memory(device);
+    if !hosted {
+        let _ = Device::sync(device);
+        crate::backend::return_memory(device);
+    }
     let mut classes = Vec::new();
     let mut rows = describe_parts(g, &parts, device, &mut classes);
+    let (best, level) = first_levels(g, &parts, id, device);
+    if let (Some(from), Some(p)) = (g.sources.clone(), &pool) {
+        from.experts_at(p, level)?;
+    }
     let pool_rows = pool.as_ref().map_or_else(Vec::new, |p| describe_rows(g, p, &mut classes));
     let units: Vec<usize> = pool_rows.iter().map(|r| r.units).collect();
     rows.extend(pool_rows);
@@ -656,11 +946,20 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
     let mut st = State {
         links: parts.iter().enumerate().map(|(i, (_, p))| Link { part: i, row: p.row.map(|r| r + t) }).collect(),
         stream: current_stream(),
+        home: vec![None; t],
+        stale: false,
+        best,
+        level,
         away: (0..t).map(|_| None).collect(),
         copies: Copies::default(),
         parts,
         reserve,
         ctx: IDLE_CTX,
+        extra: read(&extra_key(id, device)).unwrap_or(0),
+        clean: 0,
+        contexts: VecDeque::new(),
+        slow: [1.0; 2],
+        rooms: VecDeque::new(),
         seen,
         beside: 0,
         most,
@@ -680,25 +979,89 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         upload_bps: 0.0,
         racing: None,
     };
+    st.open_levels();
+    if crate::trace::on("place") {
+        eprintln!("[place] free {:?} MiB, pool {:?}, room {:?} MiB", card().map(|c| c.1 >> 20), device.memory_pool_usage(), st.room().map(|r| r >> 20));
+    }
     // No reading, no room: a weight always runs at home, an allocation that
     // fails cannot be taken back.
     let room = st.room().unwrap_or(0);
-    if crate::trace::on("place") {
-        eprintln!("[place] free {:?} MiB, pool {:?}, room {} MiB", card().map(|c| c.1 >> 20), device.memory_pool_usage(), room >> 20);
+    replan(g, &mut st, None, room)?;
+    if let Some(from) = &g.sources {
+        from.loaded()?;
     }
-    let rows = st.items();
-    let all = st.problem(&rows, &[room]).all();
-    let plan = match all {
-        Some(p) => p,
-        None => {
-            know_rates(g, &mut st, room);
-            let arm = crate::auto::cached_pick(&race_id(id), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
-            st.problem(&rows, &[room]).solve(arm, &st.rates)
-        }
-    };
-    settle(g, &mut st, plan, room);
     st.say();
     *lock(g) = Some(st);
+    Ok(())
+}
+
+/// Make the plan of `arm` (`None`: the one auto picked) for `room` and apply
+/// it: everything when it fits, and then nothing is timed.
+///
+/// # Errors
+/// Weights could not be read.
+fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<(), String> {
+    let rows = st.items();
+    let all = st.problem(&rows, &[room]).all().filter(|_| !st.hosted());
+    let plan = match all {
+        Some(p) => p,
+        None if st.undecided() => {
+            know_rates(g, st, room)?;
+            let pick = || crate::auto::cached_pick(&race_id(&st.id), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
+            st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs())
+        }
+        None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
+    };
+    settle(g, st, plan, room)
+}
+
+/// The best level this machine can hold `g`'s weights at, and the level to
+/// start from: the one auto picked for this graph here, else for these
+/// weights loaded as floats, else [`source::Q8`] until it has.
+fn first_levels(g: &Graph, parts: &[(Of, Part)], id: &str, device: &Device) -> (u16, u16) {
+    if g.sources.is_none() {
+        return (source::EXACT, source::EXACT);
+    }
+    let host = crate::backend::cpu_device();
+    let on_card = if crate::backend::is_flex(device) { 0 } else { card().map_or(0, |c| c.1) };
+    let fits = |r: &u16| {
+        let need: u64 = parts.iter().map(|(_, p)| rehome::bytes_at(g, p, &host, *r)).sum();
+        crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 100 * 85 + on_card)
+    };
+    let best = (source::EXACT..source::RANKS).find(fits).unwrap_or(source::Q4);
+    let here = crate::auto::cached_pick(&level_race_id(id, best, device), LEVEL_KNOB).and_then(|s| u16::try_from(s).ok()).map(|s| best + s);
+    let as_floats = || crate::auto::cached_pick(&format!("graph-{id}"), LEVEL_KNOB).and_then(|s| u16::try_from(s).ok());
+    (best, here.or_else(as_floats).unwrap_or(source::Q8).clamp(best, source::Q4))
+}
+
+/// Have every part that is not on the device run on the host, its weights
+/// read at the level `at` names. Nothing to do for a graph that came with
+/// its weights.
+///
+/// # Errors
+/// A read that fails and leaves a part without weights.
+fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Result<(), String> {
+    let Some(from) = g.sources.clone() else { return Ok(()) };
+    let host = crate::backend::cpu_device();
+    for i in 0..st.parts.len() {
+        let level = at(i);
+        if st.held.get(i).is_some_and(Option::is_some) || st.home[i] == Some(level) {
+            continue;
+        }
+        let (of, part) = st.parts[i].clone();
+        let Some(h) = graph_of(g, of) else { continue };
+        match rehome::read_in(h, &from, &part, &host, level) {
+            Ok(()) => (st.home[i], st.stale) = (Some(level), true),
+            Err(e) if st.home[i].is_none() => return Err(e),
+            Err(e) => eprintln!("[mummu] placement: a part stays at the level it has: {e}"),
+        }
+    }
+    if std::mem::take(&mut st.stale) {
+        // Twins are found by the address of the weights they shadow, and
+        // some of those are gone.
+        crate::flex::registry::clear();
+        rehome::warm_host(g);
+    }
     Ok(())
 }
 
@@ -725,6 +1088,7 @@ fn lock(g: &Graph) -> std::sync::MutexGuard<'_, Option<State>> {
 pub fn withdraw(g: &mut Graph) {
     let Some(mut st) = lock(g).take() else { return };
     let st = &mut st;
+    // Read from a file, nothing was left behind to come back to.
     for (away, (of, part)) in st.away.iter_mut().zip(&st.parts) {
         if let (Some(a), Some(g)) = (away.take(), graph_of(g, *of)) {
             on_stream(st.stream, || rehome::recall(g, part, a));
@@ -751,7 +1115,10 @@ fn with<R>(g: &mut Graph, f: impl FnOnce(&mut Graph, &mut State) -> R) -> Option
 }
 
 /// Apply `plan` and record what came of it.
-fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) {
+///
+/// # Errors
+/// As [`bring_home`].
+fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<(), String> {
     let rows = st.rows.clone();
     // The drafting graph shares the head's copy: it leaves before the head.
     let head = st.parts.iter().rposition(|(of, _)| *of == Of::Main);
@@ -772,6 +1139,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) {
         g.decode_session.clear();
         let mut card = Card::new(g, st, &rows, room);
         card.bytes = plan::held_bytes(&held, &rows, 0);
+        card.there = there(&held, card.parts.len());
         if let Err(e) = plan::apply(&mut card, &rows, &mut held, &plan.rows) {
             eprintln!("[mummu] placement stopped early, the rest runs on the host: {e}");
         }
@@ -781,24 +1149,31 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) {
         }
     }
     st.held = held;
-    on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    let home: Vec<u16> = (0..st.parts.len()).map(|i| st.home_level(i)).collect();
+    if (0..home.len()).any(|i| st.held[i].is_none() && st.home[i] != Some(home[i])) && g.sources.is_some() {
+        g.decode_session.clear();
+    }
+    bring_home(g, st, |i| home[i])?;
+    if !st.hosted() {
+        on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    }
     if crate::trace::on("place") {
         eprintln!("[place] free {} -> {} MiB for {} MiB held", before >> 20, card().map_or(0, |c| c.1) >> 20, st.held_bytes() >> 20);
     }
     let now = st.items();
-    st.predicted_s = if st.rates.is_empty() { 0.0 } else { st.problem(&now, &[]).predict(&st.rates, &st.held) };
+    st.predicted_s = if st.rates.is_empty() { 0.0 } else { st.problem(&now, &[]).predict(&st.costs(), &st.held) };
     st.arm = plan.arm;
     st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    Ok(())
 }
 
 /// Bytes a request of `ctx` tokens may need beside the weights: the graph's
-/// state, a prompt piece's transients twice over (the allocator keeps the
-/// last piece's pages while it carves the next one's), and the pages all of
-/// it is carved from ([`pages`]). Never less than requests were seen to take
+/// state, a prompt piece's [`transients`], and the pages all of it is carved
+/// from ([`pages`]). Never less than requests were seen to take
 /// (`seen`, [`note_request`]).
 fn reserve(g: &Graph, ctx: usize, device: &Device, seen: u64) -> u64 {
-    let peak = g.piece_memory(ctx.saturating_sub(PIECE), false).peak_bytes(PIECE);
-    (g.static_bytes(1, ctx, device) + 2 * peak as u64 + pages(device)).max(seen)
+    let transients = transients(&g.piece_memory(ctx.saturating_sub(PIECE), false), PIECE);
+    (g.static_bytes(1, ctx, device) + transients + pages(device)).max(seen)
 }
 
 /// One page of every size `device`'s allocator hands out. It takes memory
@@ -901,7 +1276,7 @@ fn send_home(st: &mut State, pool: &ExpertPool, need: u64) -> bool {
     // The trunk's state for a running request is on its devices: it is out
     // of the question, so it is not in the problem.
     let held: Held = st.held.iter().enumerate().map(|(i, h)| h.clone().filter(|_| i >= t)).collect();
-    let out = plan::shed(&rows, &st.rates, &held, 0, need);
+    let out = plan::shed(&rows, &st.costs(), &held, 0, need);
     for &l in &out {
         let _ = on_stream(st.stream, || pool.set_resident(l - t, &[], &st.device));
         st.held[l] = None;
@@ -917,7 +1292,7 @@ pub const KNOB: &str = "placement";
 /// Is there anything for auto to race: did something have to stay home?
 #[must_use]
 pub fn arms(g: &Graph) -> usize {
-    if lock(g).as_ref().is_some_and(|s| !s.rates.is_empty()) { RACED.len() } else { 0 }
+    if split(g) { RACED.len() } else { 0 }
 }
 
 /// Solve arm `s` for the race's room and apply it.
@@ -925,8 +1300,67 @@ pub fn set_arm(g: &mut Graph, s: usize) {
     with(g, |g, st| {
         let room = st.racing.or_else(|| st.room()).unwrap_or(0);
         let rows = st.items();
-        let p = st.problem(&rows, &[room]).solve(RACED[s.min(RACED.len() - 1)], &st.rates);
-        settle(g, st, p, room);
+        let p = st.problem(&rows, &[room]).solve(RACED[s.min(RACED.len() - 1)], &st.costs());
+        served(settle(g, st, p, room));
+    });
+}
+
+/// The weights of a graph in service have to be readable: without them it
+/// would answer from nothing.
+fn served(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("placement: a part has no weights any more: {e}");
+    }
+}
+
+/// The name of auto's knob over the levels a file stores: the one it has for
+/// weights loaded as floats ([`crate::nn::precision`]), the same choice.
+pub const LEVEL_KNOB: &str = "float-linears";
+
+/// What auto's race of [`set_level`] is saved under.
+fn level_race_id(id: &str, best: u16, device: &Device) -> String {
+    format!("graph-{id}-levels{best}-{}", side(device))
+}
+
+/// [`set_level`]'s settings and what their race is saved under; `None`: the
+/// weights have one level.
+#[must_use]
+pub fn levels(g: &Graph) -> Option<(usize, String)> {
+    let slot = lock(g);
+    let st = slot.as_ref()?;
+    // Experts a pack stores are at one level together, any of them.
+    let experts = g.sources.as_deref().is_some_and(Sources::has_experts).then_some(source::Q4);
+    let last = st.rows.iter().flat_map(|r| &r.levels).map(|l| l.id).max().max(experts)?;
+    let n = usize::from(last.saturating_sub(st.best)) + 1;
+    (n > 1).then(|| (n, level_race_id(&st.id, st.best, &st.device)))
+}
+
+/// Let plans use the `s` levels below the best one this machine can hold (0:
+/// that one alone) and place `g` again. Each part then runs at the level the
+/// plan picks for it: with everything on the device the one that takes the
+/// least room, else the one that pays by its timing.
+pub fn set_level(g: &mut Graph, s: usize) {
+    with(g, |g, st| {
+        let level = (st.best + u16::try_from(s).unwrap_or(source::Q4)).min(source::Q4);
+        if level == st.level {
+            return;
+        }
+        st.level = level;
+        st.open_levels();
+        if let (Some(from), Some(pool)) = (g.sources.clone().filter(|f| f.has_experts()), pool_of(g)) {
+            // Its rows are of other bytes now; none is on the device.
+            let t = st.parts.len();
+            st.held[t..].fill(None);
+            served(from.experts_at(&pool, level));
+            let mut classes = Vec::new();
+            describe_parts(g, &st.parts, &st.device, &mut classes);
+            let rows = describe_rows(g, &pool, &mut classes);
+            st.rows.splice(t.., rows);
+            st.rates.clear();
+        }
+        let arm = Some(st.arm).filter(|a| *a != Arm::All && *a != Arm::Host);
+        let room = st.racing.or_else(|| st.room()).unwrap_or(0);
+        served(replan(g, st, arm, room));
     });
 }
 
@@ -939,7 +1373,7 @@ pub fn worth(g: &Graph, s: usize) -> Result<(), String> {
     let st = slot.as_ref().ok_or("not placed")?;
     let arm = RACED[s.min(RACED.len() - 1)];
     let (rows, room) = (st.items(), st.racing.or_else(|| st.room()).unwrap_or(0));
-    let c = st.problem(&rows, &[room]).candidates(&st.rates);
+    let c = st.problem(&rows, &[room]).candidates(&st.costs());
     if c.iter().any(|p| p.arm == arm) { Ok(()) } else { Err(format!("{arm:?} is the same plan as another, or far slower")) }
 }
 
@@ -985,17 +1419,28 @@ pub fn after_request(g: &mut Graph) -> bool {
             give_back(g, st, room);
             return trunk_held(st) != before;
         }
-        if st.rates.is_empty() {
+        if st.rates.is_empty() && st.held.iter().all(Option::is_some) || st.hosted() {
             return false;
         }
-        // A card that was too full to time something may have room now.
-        know_rates(g, st, room);
+        // What came back to a card another program has just left would leave
+        // again with its next burst.
+        let room = st.settled_room().unwrap_or(0);
         let rows = st.items();
-        let rooms = [room];
+        if st.rates.is_empty() {
+            // Everything fitted once and some of it had to leave.
+            if room > 0 {
+                served(replan(g, st, None, room));
+                st.say();
+            }
+            return trunk_held(st) != before;
+        }
+        // A card that was too full to time something may have room now.
+        served(know_rates(g, st, room));
+        let (rooms, costs) = ([room], st.costs());
         let p = st.problem(&rows, &rooms);
-        let want = p.solve(st.arm, &st.rates);
-        if plan::repays(&p, &st.rates, &st.held, &want.rows, st.upload_bps) {
-            settle(g, st, want, room);
+        let want = p.solve(st.arm, &costs);
+        if plan::repays(&p, &costs, &st.held, &want.rows, st.upload_bps) {
+            served(settle(g, st, want, room));
             st.say();
         }
         trunk_held(st) != before
@@ -1007,26 +1452,47 @@ pub fn after_request(g: &mut Graph) -> bool {
 /// nothing until the card's room changed by more than the guard, or enough
 /// tokens were counted to change what is hot.
 pub fn idle(g: &mut Graph) -> bool {
+    due(g) && after_request(g)
+}
+
+/// The look of [`idle`] alone: is there anything to follow? Touches no
+/// device.
+pub fn due(g: &mut Graph) -> bool {
     let pool = pool_of(g);
-    let due = with(g, |g, st| {
+    with(g, |g, st| {
         if st.racing.is_some() {
             return false;
         }
         fold(pool.as_deref(), st);
+        if st.clean >= RECENT && st.extra > 0 {
+            st.clean = 0;
+            st.extra = Some(st.extra / 2).filter(|e| *e >> 26 > 0).unwrap_or(0);
+            write(&extra_key(&st.id, &st.device), &st.extra);
+        }
         let (Some(room), Some((total, _))) = (st.room(), card()) else { return false };
+        // Not while the card is another program's: that is no measure of
+        // the room it leaves.
+        if let Some(seen) = st.room_of_card().filter(|_| st.most > 0) {
+            let now = Instant::now();
+            st.rooms.retain(|(t, _)| now.duration_since(*t) < SETTLED);
+            st.rooms.push_back((now, seen));
+        }
+        let room_back = st.settled_room().unwrap_or(0);
         let tokens = st.usage.tokens.iter().copied().fold(0.0, f64::max);
-        let due = st.held_bytes() > room || room.abs_diff(st.looked.0) > total / GUARD_SHARE || (tokens - st.looked.1).abs() > plan::HALF_LIFE / 16.0;
+        let due = st.held_bytes() > room || room_back.abs_diff(st.looked.0) > total / GUARD_SHARE || (tokens - st.looked.1).abs() > plan::HALF_LIFE / 16.0;
         if due {
-            st.looked = (room, tokens);
-            // The long request is over: what it needed is not reserved on.
-            if st.ctx > IDLE_CTX {
-                st.ctx = IDLE_CTX;
-                st.reserve = reserve(g, IDLE_CTX, &st.device, st.seen);
+            st.looked = (room_back, tokens);
+            // Long requests are over once a few shorter ones came after: what
+            // they needed is not reserved on.
+            let ctx = st.contexts.iter().copied().fold(IDLE_CTX, usize::max);
+            if st.ctx > ctx {
+                st.ctx = ctx;
+                st.reserve = reserve(g, ctx, &st.device, st.seen);
             }
         }
         due
-    });
-    due == Some(true) && after_request(g)
+    })
+    .unwrap_or(false)
 }
 
 fn trunk_held(st: &State) -> Vec<bool> {
@@ -1037,13 +1503,13 @@ fn trunk_held(st: &State) -> Vec<bool> {
 fn give_back(g: &mut Graph, st: &mut State, room: u64) {
     let rows = st.items();
     let need = st.held_bytes().saturating_sub(room);
-    let out = st.problem(&rows, &[room]).shed(&st.rates, &st.held, 0, need);
+    let out = st.problem(&rows, &[room]).shed(&st.costs(), &st.held, 0, need);
     if out.is_empty() {
         return;
     }
     let mut want = st.held.clone();
     out.into_iter().for_each(|l| want[l] = None);
-    settle(g, st, Plan { arm: st.arm, rows: want, predicted_s: 0.0 }, room);
+    served(settle(g, st, Plan { arm: st.arm, rows: want, predicted_s: 0.0 }, room));
     eprintln!("[mummu] placement: the card has less room, weights went home");
     st.say();
 }
@@ -1055,6 +1521,11 @@ fn give_back(g: &mut Graph, st: &mut State, room: u64) {
 pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
     with(g, |g, st| {
         st.beside = beside;
+        st.contexts.push_back(ctx);
+        if st.contexts.len() > RECENT {
+            st.contexts.pop_front();
+        }
+        st.clean += 1;
         grow(g, st, ctx);
         let before = trunk_held(st);
         if let Some(room) = st.room().filter(|r| st.racing.is_none() && st.held_bytes() > *r) {
@@ -1066,7 +1537,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
 }
 
 fn grow(g: &Graph, st: &mut State, ctx: usize) {
-    if ctx > st.ctx {
+    if ctx > st.ctx && !st.hosted() {
         st.reserve = reserve(g, ctx, &st.device, st.seen);
         st.ctx = ctx;
     }
@@ -1091,7 +1562,33 @@ pub(super) fn make_room(g: &Graph, ctx: usize) {
 /// Does `g` run on an accelerator with some of its weights on the host?
 #[must_use]
 pub fn split(g: &Graph) -> bool {
-    lock(g).as_ref().is_some_and(|s| !s.rates.is_empty())
+    lock(g).as_ref().is_some_and(|s| !s.rates.is_empty() && !s.hosted())
+}
+
+/// Bytes of `g`'s weights the plan has on the accelerator; `None` when it
+/// was not placed.
+#[must_use]
+pub fn held(g: &Graph) -> Option<u64> {
+    lock(g).as_ref().map(State::held_bytes)
+}
+
+/// Bytes of the card a prompt of `prompt` tokens takes to read while `g`
+/// already serves others: a piece's transients and the state it fills, as
+/// the reserve prices a request, and what the reserve once lacked. State
+/// alone is not it: a joiner admitted for that spends the room its own
+/// prompt was going to need.
+#[must_use]
+pub fn prompt_bytes(g: &Graph, prompt: usize, device: &Device) -> u64 {
+    let piece = prompt.min(crate::decode::prefill_chunk_len()).max(1);
+    let extra = lock(g).as_ref().map_or(0, |s| s.extra);
+    g.static_bytes(1, prompt.max(1), device) + transients(&g.piece_memory(prompt - piece.min(prompt), false), piece) + extra
+}
+
+/// What a prompt piece takes beside the state it fills: its transients twice
+/// over (the allocator keeps the last piece's pages while it carves the next
+/// one's).
+fn transients(m: &mummu_schedule::choices::MemModel, piece: usize) -> u64 {
+    2 * m.peak_bytes(piece) as u64
 }
 
 /// The placement of `g` in one line, for benchmarks; `None` when it was not
@@ -1102,15 +1599,171 @@ pub fn describe_placement(g: &Graph) -> Option<String> {
     let st = slot.as_ref()?;
     let (whole, rows, slots, hit) = st.rows_held();
     Some(format!(
-        "arm={:?} parts={}/{} whole={whole}/{rows} slots={slots} hit={hit:.3} mib={} reserve_mib={} predicted_{}_ms={:.3}",
+        "arm={:?} parts={}/{} whole={whole}/{rows} slots={slots} hit={hit:.3} mib={} reserve_mib={} predicted_{}_ms={:.3} levels=[{}]",
         st.arm,
         st.parts_held(),
         st.parts.len(),
         st.held_bytes() >> 20,
         st.reserve >> 20,
         if st.links.is_empty() { "experts" } else { "token" },
-        st.predicted_s * 1e3
+        st.predicted_s * 1e3,
+        st.levels()
     ))
+}
+
+/// Have every part of a graph on the host run at level `at`.
+#[cfg(test)]
+pub(crate) fn read_all_at(g: &mut Graph, at: u16) {
+    with(g, |g, st| bring_home(g, st, |_| at).expect("reads"));
+}
+
+/// The plan for `room` bytes when a part costs what its bytes do (four times
+/// that on the host), and the bytes it holds: what two loads of one model
+/// have to agree on, whatever a timing said.
+#[cfg(test)]
+pub(crate) fn plan_by_size(g: &Graph, room: u64) -> (Vec<bool>, u64) {
+    let slot = lock(g);
+    let st = slot.as_ref().expect("placed");
+    let rates: Vec<Rates> = st.classes().iter().map(|(b, n, _)| (*b * *n as u64) as f64 * 1e-9).map(|s| Rates { full_s: s, host_s: 4.0 * s, ..Rates::UNKNOWN }).collect();
+    let rows = st.items();
+    let p = st.problem(&rows, &[room]).solve(Arm::Whole, &rates);
+    (p.rows.iter().map(Option::is_some).collect(), plan::held_bytes(&p.rows, &rows, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{qwen2, qwen35};
+    use crate::onboard::ingest;
+
+    fn hybrid() -> Graph {
+        ingest::qwen35(&qwen35::toy_for_tests(&crate::backend::cpu_device()))
+    }
+
+    /// Keys and values grow with the context, recurrent state does not, and
+    /// a request's transients grow with it too: a longer one reserves more.
+    #[test]
+    fn the_reserve_follows_the_context_where_state_does() {
+        let host = crate::backend::cpu_device();
+        let g = hybrid();
+        let at = |ctx| g.static_bytes(1, ctx, &host);
+        let grown = at(8192) - at(4096);
+        assert_eq!(at(4096) - at(2048), grown / 2, "keys and values, per token");
+        assert!(at(2048) > grown / 2, "and recurrent state beside them, once");
+        assert!(reserve(&g, 16_384, &host, 0) - at(16_384) > reserve(&g, 4096, &host, 0) - at(4096));
+        let only_kv = ingest::qwen2(&qwen2::toy_for_tests(32, &host));
+        assert_eq!(only_kv.static_bytes(1, 4096, &host), 2 * only_kv.static_bytes(1, 2048, &host));
+    }
+
+    /// A narrower piece shrinks a long prompt's transients, and past the
+    /// piece a prompt takes no more of them than its attention's scores.
+    #[test]
+    fn transients_are_bounded_by_the_piece() {
+        let g = hybrid();
+        let at = |ctx: usize, piece: usize| transients(&g.piece_memory(ctx - piece, false), piece);
+        assert!(at(4400, 256) * 3 < at(4400, 1024));
+        assert!(at(16, 16) < at(1024, 1024));
+    }
+
+    /// A joiner's prompt is priced as the reserve prices a request: the
+    /// state it fills, its transients, and what the reserve once lacked.
+    #[test]
+    fn a_joiners_prompt_is_priced_as_a_request() {
+        let host = crate::backend::cpu_device();
+        let g = hybrid();
+        let state = |n| g.static_bytes(1, n, &host);
+        for n in [1usize, 26, 1040, 5000] {
+            assert!(prompt_bytes(&g, n, &host) > state(n), "{n}: its state alone is not it");
+        }
+        assert!(prompt_bytes(&g, 2048, &host) > prompt_bytes(&g, 1024, &host));
+    }
+
+    /// Running out doubles what stays free, from a sixteenth of the card to
+    /// half of it and no more, however often it fails.
+    #[test]
+    fn the_extra_reserve_stops_at_half_the_card() {
+        for gib in [1u64, 2, 4, 8, 16, 24, 48] {
+            let total = gib << 30;
+            let steps: Vec<u64> = std::iter::successors(Some(0), |e| Some(more_extra(*e, total))).take(9).collect();
+            assert_eq!(steps[1], total / 16);
+            assert_eq!(steps[2], total / 8);
+            assert!(steps[4..].iter().all(|e| *e == total / 2), "{steps:?}");
+        }
+        let device = crate::backend::cpu_device();
+        let id = format!("place-oom-{}", std::process::id());
+        out_of_memory(&id, &device);
+        assert!(read::<u64>(&extra_key(&id, &device)).is_some(), "the next process knows it too");
+    }
+
+    /// A state over fake costs: four parts of 1 GiB, a card that runs them
+    /// twice as fast as the host.
+    fn state(slow: [f64; 2]) -> State {
+        let row = |class| Row { unit_bytes: 1 << 30, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        State {
+            id: "fake".into(),
+            device: crate::backend::cpu_device(),
+            parts: Vec::new(),
+            stream: current_stream(),
+            away: Vec::new(),
+            copies: Copies::default(),
+            links: (0..4).map(|part| Link { part, row: None }).collect(),
+            rows: (0..4).map(|_| row(0)).collect(),
+            home: Vec::new(),
+            stale: false,
+            best: source::EXACT,
+            level: source::EXACT,
+            rates: vec![Rates { full_s: 1e-3, host_s: 2e-3, ..Rates::UNKNOWN }],
+            cross_s: 1e-5,
+            tried: 0,
+            usage: Usage::default(),
+            unsaved: 0,
+            arm: Arm::Mixed,
+            held: vec![None; 4],
+            predicted_s: 0.0,
+            reserve: 0,
+            ctx: IDLE_CTX,
+            extra: 0,
+            clean: 0,
+            contexts: VecDeque::new(),
+            slow,
+            rooms: VecDeque::new(),
+            seen: 0,
+            beside: 0,
+            most: u64::MAX,
+            looked: (0, 0.0),
+            settled: 0,
+            upload_bps: 0.0,
+            racing: None,
+        }
+    }
+
+    /// Weights go to whichever side nobody else wants: a busy host sends
+    /// them to the card, a busy card home, and a card with no room (another
+    /// program has it) holds nothing whatever the host is doing.
+    #[test]
+    fn weights_follow_whichever_side_nobody_else_wants() {
+        let on = |slow: [f64; 2], room: u64| {
+            let st = state(slow);
+            let rows = st.items();
+            let p = st.problem(&rows, &[room << 30]).solve(Arm::Mixed, &st.costs());
+            p.rows.iter().flatten().count()
+        };
+        assert_eq!(on([1.0, 1.0], 4), 4);
+        assert_eq!(on([1.0, 4.0], 4), 0, "a busy card");
+        assert_eq!(on([4.0, 4.0], 4), 4, "both alike");
+        assert_eq!(on([7.0, 1.0], 0), 0, "a card given away");
+        assert_eq!(on([7.0, 1.0], 2), 2);
+    }
+
+    /// Weights arrive in the least room the card had lately, not in the
+    /// first pause of whoever is using it.
+    #[test]
+    fn room_counts_once_it_has_lasted() {
+        let mut st = state([1.0, 1.0]);
+        st.rooms.push_back((Instant::now(), 0));
+        assert_eq!(st.settled_room(), Some(0));
+        assert_eq!(state([1.0, 1.0]).settled_room(), st.room(), "nothing seen: now is what counts");
+    }
 }
 
 #[cfg(test)]

@@ -11,18 +11,17 @@
 //! `PROBE_ADD_Q2=<source gguf>` first adds the native level to the pack in
 //! place (`pack::add_ternary_level`; `PROBE_ONLY_ADD=1` stops there). With
 //! the `cuda` feature,
-//! `PROBE_CUDA=1` puts every layer and the head on the card (the embedding
-//! stays on the host) — the production path for a fully resident model.
+//! `PROBE_CUDA=1` has placement put it on the card, at the levels it picks:
+//! the production path.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
 use mummu::models::CausalLm;
-use mummu::disk::{Layout, Remote, Stored};
+use mummu::disk::{Remote, Stored};
 use mummu::pack::Precision;
 
-/// The pack at the `PROBE_LEVEL` level, on the host — or, with
-/// `PROBE_CUDA` (cuda builds), every layer and the head on the card with the
-/// embedding on the host.
+/// The pack at the `PROBE_LEVEL` level, on the host, or with `PROBE_CUDA`
+/// (cuda builds) as placement has it on the card.
 fn load(dir: &std::path::Path, host: &burn::tensor::Device) -> Stored {
     let level = match std::env::var("PROBE_LEVEL").as_deref() {
         Ok("q8") => Precision::Q8,
@@ -34,11 +33,9 @@ fn load(dir: &std::path::Path, host: &burn::tensor::Device) -> Stored {
     #[cfg(feature = "cuda")]
     if std::env::var("PROBE_CUDA").is_ok() {
         let card = mummu::backend::cuda_device();
-        eprintln!("layers + head on {card:?}, embedding on the host");
-        let layout = Layout { embed: host.clone(), ..Layout::on(&card, &choose) };
-        return Stored::open_pack(dir, &layout, Remote::None).expect("loads");
+        return Stored::open_pack(dir, "bonsai-probe", &card).expect("loads");
     }
-    Stored::open_pack(dir, &Layout::on(host, &choose), Remote::None).expect("loads")
+    Stored::read_pack(dir, host, &choose, Remote::None).expect("loads")
 }
 
 /// `PROBE_REPEAT=n`: the prompt n times over — a long prefill for the

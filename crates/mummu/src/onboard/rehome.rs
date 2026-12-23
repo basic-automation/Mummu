@@ -9,6 +9,10 @@
 //! nodes; the weights it had stay behind as its home, and [`recall`] puts
 //! them back, which needs neither an upload nor an allocation. A native
 //! k-quant weight's home is the mapped file.
+//!
+//! A weight whose file keeps several precisions has its home in that file
+//! ([`super::source`]): [`read_in`] is its one way in and out, onto either
+//! device at any level, and no copy stays behind.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -18,7 +22,9 @@ use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{DType, Device, Tensor};
 
 use super::ir::{Block, Graph, Head, MtpInput, PleNode, RoutedFfn};
-use crate::nn::ExpertWeights;
+use super::source::Sources;
+use crate::nn::hadamard::LayerHadamard;
+use crate::nn::{ExpertPool, ExpertWeights};
 use crate::nn::kquant::{self, SiteGuard};
 use crate::quant::SchemeExt;
 
@@ -63,7 +69,7 @@ fn tied(g: &Graph) -> bool {
 pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
-            Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer) && p.pool.whole_folds(p.layer).is_none(),
+            Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
             Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) | Block::Conv1d(_) | Block::ConvT1d(_) | Block::Lstm { .. } => false,
             _ => true,
         };
@@ -147,7 +153,15 @@ fn weighs(b: &Block) -> bool {
 /// Bytes a part's weights take on `device`.
 #[must_use]
 pub fn bytes(g: &Graph, part: &Part, device: &Device) -> u64 {
-    let mut s = Size { bytes: 0, float: crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64 };
+    bytes_at(g, part, device, super::source::EXACT)
+}
+
+/// [`bytes`] with the weights that are read from a file with several levels
+/// at `rank`.
+#[must_use]
+pub fn bytes_at(g: &Graph, part: &Part, device: &Device, rank: u16) -> u64 {
+    let float = crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64;
+    let mut s = Size { bytes: 0, float, sources: g.sources.as_deref(), rank, device };
     for i in part.nodes.clone().chain(part.table) {
         visit(&g.nodes[i].block, &mut s);
     }
@@ -190,13 +204,33 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
     }
 }
 
-struct Size {
-    bytes: u64,
-    float: u64,
+/// The parameters `part` computes with.
+pub(crate) fn ids(g: &Graph, part: &Part) -> Vec<ParamId> {
+    struct Ids(Vec<ParamId>);
+    impl ModuleVisitor for Ids {
+        fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
+            self.0.push(p.id);
+        }
+    }
+    let mut v = Ids(Vec::new());
+    part.nodes.clone().chain(part.table).for_each(|i| visit(&g.nodes[i].block, &mut v));
+    v.0
 }
 
-impl ModuleVisitor for Size {
+struct Size<'a> {
+    bytes: u64,
+    float: u64,
+    sources: Option<&'a Sources>,
+    rank: u16,
+    device: &'a Device,
+}
+
+impl ModuleVisitor for Size<'_> {
     fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
+        if let Some(b) = self.sources.and_then(|s| s.bytes(&p.id, self.rank, self.device)) {
+            self.bytes += b;
+            return;
+        }
         let n: u64 = p.val().dims().iter().map(|&d| d as u64).product();
         self.bytes += match (kquant::site(&p.id), p.val().dtype()) {
             (Some(s), _) => s.device_bytes(),
@@ -307,7 +341,7 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     for (l, w) in rows {
         let pool = pool_at(g, part).expect("the row came from it");
         home.push(Home::Row(l, pool.whole_weights(l).expect("it has whole weights")));
-        pool.move_whole(l, w);
+        pool.move_whole(l, w, folds_on(g, &pool, l, to));
     }
     for (i, b) in new {
         home.push(Home::Block(i, std::mem::replace(&mut g.nodes[i].block, b)));
@@ -324,12 +358,133 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
             Home::Block(i, b) => g.nodes[i].block = b,
             Home::Row(l, w) => {
                 if let Some(pool) = pool_at(g, part) {
-                    pool.move_whole(l, w);
+                    let folds = folds_on(g, &pool, l, &crate::backend::cpu_device());
+                    pool.move_whole(l, w, folds);
                 }
             }
         }
     }
     run_on(g, part, &crate::backend::cpu_device());
+}
+
+/// Row `l`'s folded basis with its constants on `device`.
+fn folds_on(g: &Graph, pool: &ExpertPool, l: usize, device: &Device) -> Option<LayerHadamard> {
+    let f = pool.whole_folds(l)?;
+    let rot = g.nodes.iter().find_map(|n| match &n.block {
+        Block::Attn { had: Some(h), .. } | Block::Delta { had: Some(h), .. } => Some(&h.rot),
+        _ => None,
+    })?;
+    Some(LayerHadamard { consts: rot.on(device), folds: f.folds })
+}
+
+/// Reads weights from a file with several levels, onto `to` at `rank`; any
+/// other is copied there.
+struct Read<'a> {
+    from: &'a Sources,
+    to: &'a Device,
+    rank: u16,
+    failed: Option<String>,
+}
+
+impl ModuleMapper for Read<'_> {
+    fn map_float<const D: usize>(&mut self, p: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        if self.failed.is_some() {
+            return p;
+        }
+        match self.from.read::<D>(&p.id, self.rank, p.val().dims(), self.to) {
+            Some(Ok(t)) => Param::initialized(p.id, t),
+            Some(Err(e)) => {
+                self.failed = Some(e);
+                p
+            }
+            None => {
+                let (t, to) = (p.val(), self.to);
+                Param::initialized(p.id, crate::backend::persistent(to, move || float_on(t, to)))
+            }
+        }
+    }
+}
+
+/// Have `part` run on `to` with its weights read from `from` at `rank`.
+/// Every weight is there and confirmed before the nodes take it and the
+/// ones they had are dropped; on an error the part is as it was.
+///
+/// # Errors
+/// A read that fails, or an upload that did not land.
+pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u16) -> Result<(), String> {
+    let (new, row) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut m = Read { from, to, rank, failed: None };
+        // A tied table inside the part's own run stays with the head's part.
+        let theirs = |i: usize| part.table != Some(i) && matches!(g.nodes[i].block, Block::Embed(_)) && tied(g);
+        let new: Vec<(usize, Block)> =
+            part.nodes.clone().chain(part.table).filter(|i| !theirs(*i)).filter_map(|i| Some((i, moved(&g.nodes[i].block, &mut m)?))).collect();
+        let row = part.nodes.clone().find_map(|i| {
+            let (p, l) = match &g.nodes[i].block {
+                Block::Ffn(p) => (&p.pool, p.layer),
+                Block::Routed(r) => (&r.pool, r.layer),
+                _ => return None,
+            };
+            Some((Arc::clone(p), l, p.whole_weights(l)?.map(&mut m)))
+        });
+        if let Some(e) = m.failed.take() {
+            return Err(e);
+        }
+        Device::sync(to).map_err(|e| format!("the upload did not land: {e:?}"))?;
+        for (_, b) in &new {
+            check(b)?;
+        }
+        Ok((new, row))
+    }))
+    .map_err(|_| "the upload failed on the device".to_string())??;
+    if let Some((pool, l, w)) = row {
+        let folds = folds_on(g, &pool, l, to);
+        pool.move_whole(l, w, folds);
+    }
+    for (i, b) in new {
+        g.nodes[i].block = b;
+    }
+    run_on(g, part, to);
+    Ok(())
+}
+
+/// Build what the host kernels keep beside each packed projection there (its
+/// VNNI twin, a bounded head's row norms) now rather than on the first
+/// token; returns how many had one to build.
+pub fn warm_host(g: &Graph) -> usize {
+    struct Warm(usize);
+    impl Warm {
+        /// Is `w` a packed host projection with a twin to build?
+        fn packed(w: &Tensor<2>) -> bool {
+            matches!(w.dtype(), DType::QFloat(_)) && crate::backend::is_flex(&w.device()) && w.dims()[0].is_multiple_of(32)
+        }
+    }
+    impl ModuleVisitor for Warm {
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+            if let Some(p) = (param as &dyn std::any::Any).downcast_ref::<Param<Tensor<2>>>() {
+                let w = p.val();
+                // One zero GEMV: the flex path builds and registers the twin.
+                if Self::packed(&w) && crate::nn::try_q4s_gemv(&Tensor::<2>::zeros([1, w.dims()[0]], &w.device()), &w).is_some() {
+                    self.0 += 1;
+                }
+            }
+        }
+    }
+    if !crate::flex::registry::enabled() {
+        return 0;
+    }
+    let mut warm = Warm(0);
+    for n in &g.nodes {
+        if let Block::Head(Head::Linear(h)) = &n.block
+            && crate::flex::head::enabled()
+        {
+            let w = h.weight.val();
+            if Warm::packed(&w) {
+                let _ = crate::nn::try_q4s_head(&Tensor::<2>::zeros([1, w.dims()[0]], &w.device()), &w);
+            }
+        }
+        visit(&n.block, &mut warm);
+    }
+    warm.0
 }
 
 /// Name `device` as where `part`'s nodes run (and the gather from its table).
@@ -339,7 +494,7 @@ pub fn run_on(g: &mut Graph, part: &Part, device: &Device) {
     }
 }
 
-fn pool_at(g: &Graph, part: &Part) -> Option<Arc<crate::nn::ExpertPool>> {
+fn pool_at(g: &Graph, part: &Part) -> Option<Arc<ExpertPool>> {
     part.nodes.clone().find_map(|i| match &g.nodes[i].block {
         Block::Ffn(p) => Some(Arc::clone(&p.pool)),
         Block::Routed(r) => Some(Arc::clone(&r.pool)),
@@ -348,7 +503,7 @@ fn pool_at(g: &Graph, part: &Part) -> Option<Arc<crate::nn::ExpertPool>> {
 }
 
 /// The node's own weights on the mapper's device; `None`: it has none.
-fn moved(b: &Block, m: &mut Send<'_>) -> Option<Block> {
+fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
     Some(match b {
         Block::Embed(e) => Block::Embed(e.clone().map(m)),
         Block::RmsNorm(n) => Block::RmsNorm(n.clone().map(m)),

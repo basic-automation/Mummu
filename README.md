@@ -371,14 +371,13 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   share × clock so an idle compositor reads ~1 % rather than 15 %, free RAM, pressure-stall) and acts
   on it: the compute herd runs in Linux's idle scheduling class (a frame-paced game beside it missed
   frames at its own baseline rate while mummu kept 82 % of its speed in the gaps); placement rates are
-  scaled by each device's live free share and probed at working clocks, so a busy CPU sends layers to
+  scaled by each device's live free share, so a busy CPU sends weights to
   the card and a busy GPU sends them to the host; a co-tenant saturating the GPU gets all of it (a
   6 GiB torch matmul hog ran at its solo 82-84 TFLOPS); and the card is taken back within about a
-  minute of it leaving. `/api/health` carries the readings as `pressure`. Layer moves plan on the
-  last ten minutes of those readings, not the last few seconds, and step only to placements that
-  are faster on their own *(2026-10-02)*: on this box's minute-scale load swings the first version
-  moved the 27B down to 3 of its 64 layers on the card; now it repairs for a co-tenant that
-  arrives and comes back once the card has stayed clear. The card's working set is reserved by
+  minute of it leaving. `/api/health` carries the readings as `pressure`. Moves plan on the
+  last ten minutes of those readings, not the last few seconds: weights go home at once for a
+  co-tenant that arrives and come back once the card has stayed clear. One mechanism does this for
+  every served model, GGUF or pack (`mummu::onboard::place`). The card's working set is reserved by
   context *(2026-10-04)* — weights as exact-size allocations, prefill in whole pool pages — instead
   of a remembered worst case: the Bonsai 27B holds 31 of its layers on the card where it held 26.
 - **Captured decode and batched decode** *(2026-10-01)* — `mummu::capture` records a decode step

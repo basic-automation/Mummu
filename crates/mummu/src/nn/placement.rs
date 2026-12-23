@@ -22,14 +22,35 @@
 //! [`Link`]s say in what order the parts run and which pool row each
 //! routes to. A row's experts can be on the device only where its router is.
 //!
+//! A part whose file stores it at more than one precision has [`Level`]s: the
+//! solve picks the device and the level of it together, from what each level
+//! was timed at and the bytes it takes.
+//!
 //! No layer order, layer count or memory share is fixed here: when
 //! everything fits the plan is [`Arm::All`] with nothing measured, otherwise
 //! `auto` races the candidates.
 
+/// One precision a [`Row`] of one unit can be held at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Level {
+    /// Its name in [`Held`] (the resident list of such a row is `[id]`).
+    pub id: u16,
+    /// Bytes it takes on a device.
+    pub bytes: u64,
+    /// What it costs, on the device and at home.
+    pub class: usize,
+    /// May a plan choose it now?
+    pub open: bool,
+}
+
+/// A lower precision has to be faster by more than this share: the speed the
+/// quality rule gives up for quality (3%).
+pub const LEVEL_MARGIN: f64 = 0.03;
+
 /// One pool row as the planner sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Row {
-    /// Device bytes of one expert.
+    /// Device bytes of one expert (unused with [`Self::levels`]).
     pub unit_bytes: u64,
     pub units: usize,
     /// Experts run per token.
@@ -41,14 +62,64 @@ pub struct Row {
     /// Measured runs per token of each expert; `None`: never counted, which
     /// is *unknown*, not cold.
     pub uses: Option<Vec<f64>>,
+    /// The precisions this row of one unit is stored at, the best first;
+    /// empty: the one it has.
+    pub levels: Vec<Level>,
 }
 
 impl Row {
+    /// The least bytes all of it takes on a device.
     #[must_use]
-    pub const fn bytes(&self) -> u64 {
-        self.unit_bytes * self.units as u64
+    pub fn bytes(&self) -> u64 {
+        self.held(&every(self))
     }
 
+    /// Device bytes of the residents `on`.
+    #[must_use]
+    pub fn held(&self, on: &[u16]) -> u64 {
+        match on.first().and_then(|id| self.level(*id)) {
+            Some(l) => l.bytes,
+            None => on.len() as u64 * self.unit_bytes,
+        }
+    }
+
+    fn level(&self, id: u16) -> Option<&Level> {
+        self.levels.iter().find(|l| l.id == id)
+    }
+
+    /// The levels a plan may choose from.
+    pub fn open(&self) -> impl Iterator<Item = &Level> {
+        self.levels.iter().filter(|l| l.open)
+    }
+
+    /// The level it runs at on the host: the fastest, a lower one only when
+    /// it is faster by more than [`LEVEL_MARGIN`]. `None`: it has one level,
+    /// or none was timed there.
+    #[must_use]
+    pub fn home_level(&self, rates: &[Rates]) -> Option<Level> {
+        let s = |l: &Level| rates.get(l.class).map_or(0.0, |r| r.host_s);
+        cheapest(self.open().filter(|l| s(l) > 0.0).map(|l| (*l, s(l))))
+    }
+
+    /// Seconds a token of it takes on the host.
+    fn host_s(&self, rates: &[Rates]) -> f64 {
+        rates[self.home_level(rates).map_or(self.class, |l| l.class)].host_s
+    }
+}
+
+/// The cheapest of `(level, seconds)`, the best level first; see
+/// [`LEVEL_MARGIN`].
+fn cheapest(levels: impl Iterator<Item = (Level, f64)>) -> Option<Level> {
+    let mut best: Option<(Level, f64)> = None;
+    for (l, s) in levels {
+        if best.is_none_or(|(_, b)| s < b * (1.0 - LEVEL_MARGIN)) {
+            best = Some((l, s));
+        }
+    }
+    best.map(|(l, _)| l)
+}
+
+impl Row {
     /// Expected runs of `e` per token: measured, else every expert alike.
     #[must_use]
     pub fn p(&self, e: usize) -> f64 {
@@ -166,7 +237,7 @@ impl Plan {
 /// Row bytes `held` keeps on device `d`.
 #[must_use]
 pub fn held_bytes(held: &[Option<(usize, Vec<u16>)>], rows: &[Row], d: usize) -> u64 {
-    held.iter().zip(rows).filter_map(|(h, r)| h.as_ref().filter(|(at, _)| *at == d).map(|(_, e)| e.len() as u64 * r.unit_bytes)).sum()
+    held.iter().zip(rows).filter_map(|(h, r)| h.as_ref().filter(|(at, _)| *at == d).map(|(_, e)| r.held(e))).sum()
 }
 
 /// Share of the rows' runs that `held` serves from a device.
@@ -183,13 +254,14 @@ pub fn hit_rate(held: &[Option<(usize, Vec<u16>)>], rows: &[Row]) -> f64 {
 /// Seconds per token of `rows` held as `held`.
 #[must_use]
 pub fn predict(rows: &[Row], rates: &[Rates], held: &[Option<(usize, Vec<u16>)>]) -> f64 {
-    rows.iter().zip(held).map(|(r, h)| row_s(r, &rates[r.class], h.as_ref().map_or(&[], |(_, e)| e))).sum()
+    rows.iter().zip(held).map(|(r, h)| row_s(r, rates, h.as_ref().map_or(&[], |(_, e)| e))).sum()
 }
 
-fn row_s(row: &Row, rates: &Rates, on: &[u16]) -> f64 {
+fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
+    let rates = &all[on.first().and_then(|id| row.level(*id)).map_or(row.class, |l| l.class)];
     row.calls
         * if on.is_empty() {
-        rates.host_s
+        row.host_s(all)
     } else if on.len() == row.units {
         rates.full_s
     } else {
@@ -249,7 +321,7 @@ impl Problem<'_> {
     /// What `arm` lets row `r` be: nothing resident first, then its hottest
     /// experts, then all. Options that cost no less than staying home are
     /// left out.
-    fn options(r: &Row, rates: &Rates, arm: Arm) -> Vec<Vec<u16>> {
+    fn options(r: &Row, rates: &[Rates], arm: Arm) -> Vec<Vec<u16>> {
         let mut out = vec![Vec::new()];
         if matches!(arm, Arm::Mixed | Arm::Hot | Arm::Trunk) {
             let mut hot = every(r);
@@ -289,13 +361,13 @@ impl Problem<'_> {
         let mut held: Held = vec![None; self.rows.len()];
         for (d, &room) in self.rooms.iter().enumerate() {
             let open: Vec<usize> = (0..self.rows.len()).filter(|&l| held[l].is_none()).collect();
-            let options: Vec<Vec<Vec<u16>>> = open.iter().map(|&l| Self::options(&self.rows[l], &rates[self.rows[l].class], arm)).collect();
+            let options: Vec<Vec<Vec<u16>>> = open.iter().map(|&l| Self::options(&self.rows[l], rates, arm)).collect();
             let items: Vec<Item> = open
                 .iter()
                 .zip(&options)
                 .map(|(&l, os)| {
                     let r = &self.rows[l];
-                    let choice = |on: &Vec<u16>| Choice { bytes: on.len() as u64 * r.unit_bytes, cost_ms: row_s(r, &rates[r.class], on) * 1e3 };
+                    let choice = |on: &Vec<u16>| Choice { bytes: r.held(on), cost_ms: row_s(r, rates, on) * 1e3 };
                     Item { name: format!("row {l}"), options: os.iter().map(choice).collect() }
                 })
                 .collect();
@@ -314,32 +386,39 @@ impl Problem<'_> {
     fn solve_links(&self, arm: Arm, rates: &[Rates]) -> Plan {
         use mummu_schedule::choices::{ChainItem, Choice, Sided, granule, place_chain};
         let room = self.rooms.first().copied().unwrap_or(0);
-        let rate = |r: usize| (&self.rows[r], &rates[self.rows[r].class]);
         // Only when there is room for all of it: else it is Mixed's to say
         // what spills.
         let trunk: u64 = self.links.iter().map(|l| self.rows[l.part].bytes()).sum();
-        let stay = arm != Arm::Trunk || trunk > room || self.links.iter().any(|l| rate(l.part).1.full_s >= f64::MAX);
-        let options: Vec<Vec<(bool, Vec<u16>, u64, f64)>> = self
+        let stay = arm != Arm::Trunk || trunk > room || self.links.iter().any(|l| row_s(&self.rows[l.part], rates, &every(&self.rows[l.part])) >= f64::MAX);
+        let options: Vec<Vec<(Option<u16>, Vec<u16>, u64, f64)>> = self
             .links
             .iter()
             .map(|l| {
-                let (part, pr) = rate(l.part);
+                let part = &self.rows[l.part];
                 let mut out = Vec::new();
-                if arm != Arm::Host && pr.full_s < f64::MAX {
-                    let here = part.calls * pr.full_s;
+                // Each level of the part, a lower one marked up so that a tie
+                // goes to the better.
+                let at: Vec<u16> = if part.levels.is_empty() { vec![0] } else { part.open().map(|l| l.id).collect() };
+                let mut dearer = 1.0;
+                for id in at.into_iter().filter(|_| arm != Arm::Host) {
+                    let (here, bytes) = (row_s(part, rates, &[id]) * dearer, part.held(&[id]));
+                    if here >= f64::MAX {
+                        continue;
+                    }
+                    dearer *= 1.0 + LEVEL_MARGIN;
                     match l.row {
-                        None => out.push((true, Vec::new(), part.bytes(), here)),
+                        None => out.push((Some(id), Vec::new(), bytes, here)),
                         Some(r) => {
-                            let (row, rr) = rate(r);
-                            out.extend(Self::options(row, rr, arm).into_iter().map(|on| {
-                                let (b, s) = (on.len() as u64 * row.unit_bytes, row_s(row, rr, &on));
-                                (true, on, part.bytes() + b, here + s)
+                            let row = &self.rows[r];
+                            out.extend(Self::options(row, rates, arm).into_iter().map(|on| {
+                                let (b, s) = (row.held(&on), row_s(row, rates, &on));
+                                (Some(id), on, bytes + b, here + s)
                             }));
                         }
                     }
                 }
                 if stay {
-                    out.push((false, Vec::new(), 0, part.calls * pr.host_s));
+                    out.push((None, Vec::new(), 0, row_s(part, rates, &[])));
                 }
                 out
             })
@@ -350,7 +429,7 @@ impl Problem<'_> {
             .zip(&options)
             .map(|(l, os)| ChainItem {
                 name: format!("part {}", l.part),
-                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0 }).collect(),
+                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0.is_some() }).collect(),
             })
             // Token ids come from the host and the sampler reads the logits
             // there: both ends of the chain are on it.
@@ -361,13 +440,14 @@ impl Problem<'_> {
         let plan = place_chain(&chain, self.cross_s * 1e3, room, g);
         let mut held: Held = vec![None; self.rows.len()];
         for ((l, mut os), o) in self.links.iter().zip(options).zip(&plan.chosen[1..]) {
-            let (on_card, on, ..) = os.swap_remove(*o);
-            held[l.part] = on_card.then(|| (0, vec![0]));
+            let (at, on, ..) = os.swap_remove(*o);
+            held[l.part] = at.map(|id| (0, vec![id]));
             if let Some(r) = l.row.filter(|_| !on.is_empty()) {
                 held[r] = Some((0, on));
             }
         }
-        Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s: plan.cost_ms / 1e3 }
+        let predicted_s = self.predict(rates, &held);
+        Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s }
     }
 
     /// Seconds per token with `held` on the devices.
@@ -378,11 +458,10 @@ impl Problem<'_> {
         }
         let (mut s, mut side) = (0.0, false);
         for l in self.links {
-            let (part, on) = (&self.rows[l.part], held[l.part].is_some());
-            let r = &rates[part.class];
-            s += part.calls * if on { r.full_s } else { r.host_s };
+            let on = held[l.part].is_some();
+            s += row_s(&self.rows[l.part], rates, held[l.part].as_ref().map_or(&[], |(_, e)| e));
             if let Some(i) = l.row.filter(|_| on) {
-                s += row_s(&self.rows[i], &rates[self.rows[i].class], held[i].as_ref().map_or(&[], |(_, e)| e));
+                s += row_s(&self.rows[i], rates, held[i].as_ref().map_or(&[], |(_, e)| e));
             }
             s += if on == side { 0.0 } else { self.cross_s };
             side = on;
@@ -442,7 +521,7 @@ pub const MOVE_MARGIN: f64 = 2.0;
 pub fn repays(p: &Problem<'_>, rates: &[Rates], held: &[Option<(usize, Vec<u16>)>], want: &[Option<(usize, Vec<u16>)>], upload_bps: f64) -> bool {
     let rows = p.rows;
     let saves = p.predict(rates, held) - p.predict(rates, want);
-    let sent: u64 = want.iter().zip(held).zip(rows).filter(|((w, h), _)| w != h).map(|((w, _), r)| w.as_ref().map_or(0, |(_, e)| e.len() as u64 * r.unit_bytes)).sum();
+    let sent: u64 = want.iter().zip(held).zip(rows).filter(|((w, h), _)| w != h).map(|((w, _), r)| w.as_ref().map_or(0, |(_, e)| r.held(e))).sum();
     upload_bps > 0.0 && saves * HORIZON > MOVE_MARGIN * sent as f64 / upload_bps
 }
 
@@ -450,7 +529,11 @@ pub fn repays(p: &Problem<'_>, rates: &[Rates], held: &[Option<(usize, Vec<u16>)
 /// best: farther off, timing it cannot change the pick.
 pub const HOST_MARGIN: f64 = 1.5;
 
+/// All of `r`, at the level that takes the least room.
 fn every(r: &Row) -> Vec<u16> {
+    if let Some(l) = r.open().min_by_key(|l| l.bytes) {
+        return vec![l.id];
+    }
     (0..r.units).map(|e| u16::try_from(e).unwrap_or(u16::MAX)).collect()
 }
 
@@ -465,7 +548,10 @@ pub trait Devices {
     /// They did not: the row must then hold nothing on `d`.
     fn put(&mut self, d: usize, row: usize, experts: &[u16]) -> Result<(), String>;
     /// Drop every expert of `row` from the devices.
-    fn release(&mut self, row: usize);
+    ///
+    /// # Errors
+    /// Its home could not be read again: it stays where it is.
+    fn release(&mut self, row: usize) -> Result<(), String>;
     /// Every release is done: hand the memory back before anything arrives.
     fn settle(&mut self) {}
 }
@@ -477,17 +563,19 @@ pub type Held = Vec<Option<(usize, Vec<u16>)>>;
 /// uploaded only if the room read just before it says it fits. The first
 /// row that does not fit, or whose upload is not confirmed, stops the
 /// arrivals: it and the rest stay home, which always runs. Returns the
-/// reason when it stopped early.
+/// reason when it stopped early. A row that cannot leave stays as it is.
 ///
 /// # Errors
 /// Never fails as a whole; the `Err` names what stopped the arrivals.
 pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Option<(usize, Vec<u16>)>]) -> Result<(), String> {
     held.resize(rows.len(), None);
-    let mut left = false;
+    let (mut left, mut stuck) = (false, None);
     for l in 0..rows.len() {
         if held[l].is_some() && held[l] != want[l] {
-            devs.release(l);
-            held[l] = None;
+            match devs.release(l) {
+                Ok(()) => held[l] = None,
+                Err(e) => stuck = Some(format!("row {l} cannot leave: {e}")),
+            }
             left = true;
         }
     }
@@ -499,7 +587,7 @@ pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Opti
         if held[l].is_some() || on.is_empty() {
             continue;
         }
-        let need = on.len() as u64 * rows[l].unit_bytes;
+        let need = rows[l].held(on);
         let room = devs.room(*d).unwrap_or(0);
         if need > room {
             return Err(format!("row {l} needs {need} bytes, device {d} has room for {room}"));
@@ -507,7 +595,7 @@ pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Opti
         devs.put(*d, l, on).map_err(|e| format!("row {l}: {e}"))?;
         held[l] = Some((*d, on.clone()));
     }
-    Ok(())
+    stuck.map_or(Ok(()), Err)
 }
 
 /// The rows to give up so that device `d` gets `need` bytes back: the least
@@ -520,10 +608,10 @@ pub fn shed(rows: &[Row], rates: &[Rates], held: &Held, d: usize, need: u64) -> 
         .enumerate()
         .filter_map(|(l, (r, h))| {
             let (at, e) = h.as_ref()?;
-            let bytes = e.len() as u64 * r.unit_bytes;
+            let bytes = r.held(e);
             // Without rates (everything fitted) every byte is worth the same.
-            let c = rates.get(r.class);
-            (*at == d).then(|| (c.map_or(0.0, |c| (row_s(r, c, &[]) - row_s(r, c, e)) / bytes.max(1) as f64), l, bytes))
+            let worth = if rates.is_empty() { 0.0 } else { (row_s(r, rates, &[]) - row_s(r, rates, e)) / bytes.max(1) as f64 };
+            (*at == d).then_some((worth, l, bytes))
         })
         .collect();
     on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
@@ -598,7 +686,7 @@ mod tests {
     }
 
     fn row(units: usize, k: usize) -> Row {
-        Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None }
+        Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None, levels: Vec::new() }
     }
 
     /// A row whose first `hot` experts take `share` of its runs, rotated
@@ -648,8 +736,9 @@ mod tests {
             self.check();
             Ok(())
         }
-        fn release(&mut self, row: usize) {
+        fn release(&mut self, row: usize) -> Result<(), String> {
             self.on[row] = None;
+            Ok(())
         }
     }
 
@@ -800,7 +889,7 @@ mod tests {
             for d in 0..2 {
                 let have = held_bytes(&held, &rows, d);
                 for l in shed(&rows, &[rates()], &held, d, have.saturating_sub(rooms[d])) {
-                    f.release(l);
+                    f.release(l).unwrap();
                     held[l] = None;
                 }
             }
@@ -840,7 +929,7 @@ mod tests {
     /// Four steps of a trunk: parts 0..4 of one unit, the last two routing
     /// to pool rows 4 and 5.
     fn trunk(part_mib: u64) -> (Vec<Row>, Vec<Link>, Vec<Rates>) {
-        let part = Row { unit_bytes: part_mib * MIB, units: 1, k: 1, class: 1, calls: 1.0, uses: None };
+        let part = Row { unit_bytes: part_mib * MIB, units: 1, k: 1, class: 1, calls: 1.0, uses: None, levels: Vec::new() };
         let mut rows = vec![part; 4];
         rows[2].class = 2;
         rows[3].class = 2;
@@ -904,5 +993,48 @@ mod tests {
         assert!(!Rates { full_s: f64::MAX, ..rates() }.complete(16));
         assert!(!Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(16));
         assert!(Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(1));
+    }
+
+    /// Parts whose file stores them at two precisions: the solve picks the
+    /// level with the device. All of it at the better one when there is room
+    /// and it costs nothing, some at the lower one when that is what lets
+    /// more of it be there; at home the faster level, a tie to the better.
+    #[test]
+    fn a_part_is_placed_at_the_level_that_pays() {
+        // Per part: Q8 of 10 MiB or Q4 of 5, each with its own costs.
+        let rows: Vec<Row> = (0..4)
+            .map(|_| Row {
+                unit_bytes: 0,
+                units: 1,
+                k: 1,
+                class: 0,
+                calls: 1.0,
+                uses: None,
+                levels: vec![Level { id: 1, bytes: 10 * MIB, class: 0, open: true }, Level { id: 2, bytes: 5 * MIB, class: 1, open: true }],
+            })
+            .collect();
+        let links: Vec<Link> = (0..4).map(|part| Link { part, row: None }).collect();
+        let level = |full: f64, host: f64| Rates { full_s: full, host_s: host, ..Rates::UNKNOWN };
+        let at = |mib: u64, rates: &[Rates]| -> Vec<Option<u16>> {
+            let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[mib * MIB] }.solve(Arm::Mixed, rates);
+            assert!(held_bytes(&p.rows, &rows, 0) <= mib * MIB);
+            p.rows.iter().map(|h| h.as_ref().map(|(_, e)| e[0])).collect()
+        };
+        // As fast at either level on the device: the better one while there
+        // is room, and only as many at the lower one as the room asks for.
+        let tie = [level(1.0e-3, 9.0e-3), level(1.0e-3, 5.0e-3)];
+        assert_eq!(at(40, &tie), [Some(1); 4]);
+        let some = at(30, &tie);
+        assert_eq!((some.iter().filter(|x| **x == Some(1)).count(), some.iter().filter(|x| **x == Some(2)).count()), (2, 2), "{some:?}");
+        assert_eq!(at(20, &tie), [Some(2); 4]);
+        assert_eq!(rows[0].home_level(&tie).unwrap().id, 2);
+        // Everything fits at the least bytes: that is the unmeasured plan.
+        let all = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[20 * MIB] }.all().unwrap();
+        assert!(all.rows.iter().all(|h| h.as_ref().unwrap().1 == [2]));
+        // A lower level twice as fast is taken with room for either; one
+        // within the margin is not.
+        assert_eq!(at(40, &[level(2.0e-3, 9.0e-3), level(1.0e-3, 9.0e-3)]), [Some(2); 4]);
+        assert_eq!(at(40, &[level(1.0e-3, 9.0e-3), level(0.98e-3, 8.9e-3)]), [Some(1); 4]);
+        assert_eq!(rows[0].home_level(&[level(1.0, 9.0e-3), level(1.0, 8.9e-3)]).unwrap().id, 1);
     }
 }
