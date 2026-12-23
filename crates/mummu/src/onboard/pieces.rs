@@ -91,11 +91,35 @@ struct Sent {
     here: Option<Tensor<2>>,
 }
 
+/// A slot's value as a later piece finds it.
+#[derive(Clone)]
+enum Read {
+    /// An output of a recording: every replay writes it where it is.
+    Made(Tensor<3>),
+    /// A buffer a [`Part::Plain`] fills, taken anew each time: a tensor kept
+    /// here would share it, and it could not be written in place any more.
+    Filled(Arc<Mutex<Tensor<3>>>),
+}
+
+type Reads = Vec<Option<Read>>;
+
+fn slots_of(reads: &Reads) -> Slots {
+    reads
+        .iter()
+        .map(|r| {
+            r.as_ref().map(|r| match r {
+                Read::Made(t) => t.clone(),
+                Read::Filled(b) => lock(b).clone(),
+            })
+        })
+        .collect()
+}
+
 type Recording<T> = burn::tensor::Graph<T, Box<dyn FnMut() -> T + Send>>;
 
 enum Part {
     Recorded { step: Recording<Left>, split: Option<Split> },
-    Plain { nodes: Range<usize>, reads: Slots, writes: Vec<(usize, Arc<Mutex<Tensor<3>>>)> },
+    Plain { nodes: Range<usize>, reads: Reads, writes: Vec<(usize, Arc<Mutex<Tensor<3>>>)> },
 }
 
 /// The middle of a split layer.
@@ -413,7 +437,7 @@ impl Parts {
                     }
                 }
                 Part::Plain { nodes, reads, writes } => {
-                    let mut slots = reads.clone();
+                    let mut slots = slots_of(reads);
                     let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
                     let (out, sparse) = under.with(|g, st| {
                         let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &plain, st, sparse: None };
@@ -450,12 +474,12 @@ impl Parts {
     }
 
     /// The values every slot has when piece `i` starts, in fixed buffers.
-    fn entering(&self, g: &Graph, i: usize) -> Slots {
-        let mut slots: Slots = vec![None; g.num_slots];
+    fn entering(&self, g: &Graph, i: usize) -> Reads {
+        let mut slots: Reads = vec![None; g.num_slots];
         for p in &self.parts[..i] {
             match p {
-                Part::Recorded { step, .. } => step.output().slots.iter().for_each(|(s, t)| slots[*s] = Some(t.clone())),
-                Part::Plain { writes, .. } => writes.iter().for_each(|(s, t)| slots[*s] = Some(lock(t).clone())),
+                Part::Recorded { step, .. } => step.output().slots.iter().for_each(|(s, t)| slots[*s] = Some(Read::Made(t.clone()))),
+                Part::Plain { writes, .. } => writes.iter().for_each(|(s, t)| slots[*s] = Some(Read::Filled(Arc::clone(t)))),
             }
         }
         slots
@@ -517,7 +541,7 @@ impl Parts {
                     device,
                     Box::new(move || {
                         u.with(|g, st| {
-                            let mut slots = reads.clone();
+                            let mut slots = slots_of(&reads);
                             if let Some((n, x, here, home)) = &behind {
                                 let node = &g.nodes[*n];
                                 let Block::Routed(r) = &node.block else { unreachable!("a split node routes") };
@@ -533,7 +557,12 @@ impl Parts {
                             let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None };
                             let logits = g.walk_part(&mut cx, &d, &mut slots, nodes.clone());
                             let routed = to.map(|n| route(g, n, &slots, table.as_ref()));
-                            Left { slots: last.iter().map(|&s| (s, slots[s].clone().expect("a live slot was written"))).collect(), logits, routed }
+                            // A value that is a view of a buffer or of another
+                            // slot gets a buffer of its own: what a recording
+                            // leaves is held for good.
+                            let own = |t: Tensor<3>| if t.can_mut() { t } else { t.add_scalar(0.0) };
+                            let left = last.iter().map(|&s| (s, own(slots[s].take().expect("a live slot was written")))).collect();
+                            Left { slots: left, logits, routed }
                         })
                     }),
                 );
@@ -561,11 +590,11 @@ impl Parts {
 
     /// Fixed buffers for the slots `leaving` a plain piece, by running it
     /// once and putting the state back.
-    fn shapes(&self, g: &Graph, nodes: &Range<usize>, reads: &Slots, leaving: &[usize], steps: &Arc<StaticSteps>, device: &Device) -> Vec<Arc<Mutex<Tensor<3>>>> {
+    fn shapes(&self, g: &Graph, nodes: &Range<usize>, reads: &Reads, leaving: &[usize], steps: &Arc<StaticSteps>, device: &Device) -> Vec<Arc<Mutex<Tensor<3>>>> {
         let _ = g;
         self.under.with(|g, st| {
             let mark = st.mark();
-            let mut slots = reads.clone();
+            let mut slots = slots_of(reads);
             let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
             let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps, st, sparse: None };
             let _ = g.walk_part(&mut cx, device, &mut slots, nodes.clone());
