@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use burn::tensor::{Device, Tensor};
 use mummu::models::CausalLm;
-use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::disk::{self, Remote, Stored};
 use mummu::nn::{DeviceExpert, ExpertExec};
 use mummu::pack::{Pack, Precision};
 use mummu::partition::{FfnNames, partition_pack};
@@ -154,9 +154,10 @@ fn tiered_model(
     device: &Device,
 ) -> Stored {
     let far = remote_clusters(pack, num_layers, local, remote, device);
-    Stored::open_pack(
+    Stored::read_pack(
         dst,
-        &Layout::on(device, &|_| Precision::F32),
+        device,
+        &|_| Precision::F32,
         Remote::Clusters { local: &|_| (0..local).collect(), far },
     )
     .expect("partitioned load")
@@ -235,14 +236,14 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
 
     // Reference: the unpartitioned pack, dense f32.
     let reference = {
-        let m = Stored::open_pack(&src, &Layout::on(&device, &|_| Precision::F32), Remote::None).unwrap();
+        let m = Stored::read_pack(&src, &device, &|_| Precision::F32, Remote::None).unwrap();
         logits_of(&m)
     };
     let ref_top = argmax(&reference);
 
     // 1. Dense load of the partitioned pack: same model.
     let dense_part = {
-        let m = Stored::open_pack(&dst, &Layout::on(&device, &|_| Precision::F32), Remote::None).unwrap();
+        let m = Stored::read_pack(&dst, &device, &|_| Precision::F32, Remote::None).unwrap();
         logits_of(&m)
     };
     let d = max_abs(&reference, &dense_part);

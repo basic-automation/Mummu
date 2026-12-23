@@ -803,9 +803,9 @@ fn guarded<T>(
 /// * its state: the batch's state grown to every live sequence's last
 ///   position and the job's, less what it holds already, plus the graph of
 ///   a wider slot tier when it would need one (`Batcher::charge`);
-/// * its prefill, which runs on admission: the pool pages, ε̂ and card-layer
-///   cache placement holds back for one request's prompt
-///   (`placement::joiner_prefill_bytes`). What placement left free includes
+/// * its prefill, which runs on admission: what placement holds back for one
+///   request's prompt (`mummu::onboard::place::prompt_bytes`). What placement
+///   left free includes
 ///   the working set it held back for the request the batch started with,
 ///   so a joiner charged for its state alone spends that room on state and
 ///   then prefills into pages the card no longer has — the out-of-device-
@@ -839,10 +839,7 @@ fn charge(batcher: &Batcher<Graph>, held: &Held, job: &Job) -> Charge {
             };
         }
     }
-    // A model placement does not lay out has no working set to price; its
-    // joiners are charged their state, as before.
-    let prefill =
-        super::placement::joiner_prefill_bytes(guard.backend, &held.key, prompt).unwrap_or(0);
+    let prefill = mummu::onboard::place::prompt_bytes(graph, prompt, &device_of(guard.backend));
     judge(CardCharge {
         state,
         prefill,
@@ -1096,44 +1093,34 @@ mod tests {
 
     /// The joiner of 2026-10-08, replayed from production's log: the Bonsai
     /// 27B fresh after a restart, planned for a 184-token probe with 36 of
-    /// its 64 layers on a 16 GiB card (the solver's suffix, 28..64), took a
-    /// 1040-token tool request into the probes' batch — charged 1.87 GiB of
-    /// state against 2.48 GiB free — and the first prefill chunk's card
-    /// half ran the card out of memory reserving a fresh 1 GiB page. Its
-    /// prefill needs the two pages and ε̂ placement held back for the probe,
-    /// which the state had already taken. Charged for both, it queues for
-    /// the slot, where its own context is planned for. A probe still joins
-    /// that placement, and the same prompt still joins the 28-layer
-    /// placement the reload chose, with 4.35 GiB free.
+    /// its 64 layers on a 16 GiB card, took a 1040-token tool request into
+    /// the probes' batch — charged 1.87 GiB of state against 2.48 GiB free —
+    /// and the first prefill chunk's card half ran the card out of memory
+    /// reserving a fresh 1 GiB page. Its prefill needs what placement held
+    /// back for the probe, which the state had already taken. Charged for
+    /// both, it queues for the slot, where its own context is planned for. A
+    /// probe still joins that placement, and the same prompt still joins the
+    /// 28-layer placement the reload chose, with 4.35 GiB free.
+    ///
+    /// The prefill as `place::prompt_bytes` prices it on that model: the
+    /// scores of 24 heads and three 17408-wide activations, twice over, and
+    /// what the card had been found to lack (0.65 GiB, 1.03 after).
     #[test]
     fn a_joiner_is_charged_for_the_prefill_it_runs_on_admission() {
-        if mummu::decode::prefill_chunk_len() != 1024 {
-            return; // the replay is of production's 1024-token chunks
-        }
         let gib = |x: f64| mummu_num::trunc_u64(x * f64::from(1u32 << 30));
-        // The Bonsai's linear-attention widths, from the projections its
-        // load logged: [5120 x 10240] in, [6144 x 5120] out.
-        let mut facts = super::super::facts_27b_for_tests();
-        for l in facts.layers.iter_mut().filter(|l| l.per_token == 0) {
-            l.fixed = 3 * (6144 + 2 * 16 * 128) + 48 * 128 * 128;
-        }
-        let card = 16_376u64 << 20;
-        let prefill = |on_card: std::ops::Range<usize>, prompt, residual| {
-            super::super::placement::prefill_working_set(&facts, on_card, prompt, card, residual)
+        let prefill = |prompt: u64, lacked: f64| {
+            let piece = prompt.min(1024);
+            2 * (4 * 73 * piece * prompt + 3 * 17408 * 4 * piece) + gib(lacked)
         };
 
         let incident = CardCharge {
             state: gib(1.87) - BATCH_MARGIN,
-            prefill: prefill(28..64, 1040, gib(0.65)),
+            prefill: prefill(1040, 0.65),
             free: gib(2.48),
         };
         assert!(
             incident.state + BATCH_MARGIN <= incident.free,
             "the state alone fit, which is how it was admitted"
-        );
-        assert!(
-            incident.prefill >= 2 * (card / 16),
-            "a 1024-row chunk takes two whole pool pages"
         );
         assert!(
             matches!(judge(incident), Charge::Over(_)),
@@ -1142,7 +1129,7 @@ mod tests {
 
         let probe = CardCharge {
             state: gib(0.26) - BATCH_MARGIN,
-            prefill: prefill(28..64, 26, gib(0.65)),
+            prefill: prefill(26, 0.65),
             free: gib(2.61),
         };
         assert!(
@@ -1152,7 +1139,7 @@ mod tests {
 
         let after_reload = CardCharge {
             state: gib(0.77) - BATCH_MARGIN,
-            prefill: prefill(36..64, 1040, gib(1.03)),
+            prefill: prefill(1040, 1.03),
             free: gib(4.35),
         };
         assert!(

@@ -77,6 +77,10 @@ fn real() {
         let mid = t.elapsed();
         let again = run(load_old(&f, p, &d, Options::default()).unwrap());
         same("  old again", &old, &again);
+        if std::env::var_os("MUMMU_COMPARE_BIG").is_some() {
+            same(&p.display().to_string(), &old, &run(load(&f, &features::Features::of(&f).unwrap(), &d, Options::default()).unwrap()));
+            continue;
+        }
         let truth = run(crate::import::with_float_load(|| load(&f, &features::Features::of(&f).unwrap(), &d, Options::default()).unwrap()));
         let far = |a: &[Vec<f32>]| a.iter().zip(&truth).map(|(a, b)| a.iter().zip(b).map(|(x, y)| f64::from(x - y).powi(2)).sum::<f64>().sqrt()).collect::<Vec<_>>();
         eprintln!("old from float {:.2?}", far(&old));

@@ -132,7 +132,7 @@ A feature is generalised when any model can use it without new code. Ask:
 | olmoe | per-request re-tier (`moe_adapt`) | `onboard::place::after_request` |
 | qwen4exp | hot/cold placement (f32 hot experts, cold on slow cores) | partly resident rows (`nn::residency`), the `placement` knob for every graph |
 | qwen4exp | file-backed bank read-ahead | in-place staging (`stages_in_place`), lookahead for every pool |
-| qwen35 | layers split across devices | per-node device placement |
+| qwen35 | layers split across devices, a precision per layer (packs only) | the one placement (`onboard::place`): a pack's levels are options of its plan (`onboard::source`), raced and judged by the `float-linears` knob |
 | qwen35 | lookahead verify, pool/residual/layer traces | runner diagnostics under `MUMMU_TRACE` |
 | qwen35 | head-skipping `forward_advance` | every graph model |
 | qwen3 | embedding pooling, static cache | `onboard::pool`, `static_step` |
@@ -160,7 +160,7 @@ A feature is generalised when any model can use it without new code. Ask:
 ## Rules of thumb
 
 - **No user flags.** Debug output goes through the single `MUMMU_TRACE=<list>`. Tuning can be disabled with `MUMMU_AUTO=off|trace`. Placement, packing, caches and skipping have no variables: the planner and auto decide them.
-- **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. A server asks the planner; it does not decide placement itself.
+- **One placement planner.** Where an expert lives (GPU VRAM, host RAM, its disk-backed home) and at which precision is decided by `nn::placement` from measured hotness and free memory (`vram`, `MemAvailable`), and re-planned after each request. The trunk, its experts, GGUFs and packs all go through `onboard::place`. A server tells it what a request needs, how busy the machine is and when the card is someone else's; it does not decide placement itself.
 - **Every expert kind stages.** A new `ExpertExec` implements `copy_to` (or `stages_in_place`), so lookahead, the miss split and placement work for it without new code.
 - **Caches and downloads go under Mummu's managed dirs**, `persist::dir()` / `persist::models_dir()`, sized from free space (`diskcache::managed`, the pack beside the model). Hosted weights are verified by sha256.
 - **Auto judges the combination.** Each knob is judged with the earlier picks set, and the final set is judged once more; while it misses the bar, the latest lossy pick goes back to exact.

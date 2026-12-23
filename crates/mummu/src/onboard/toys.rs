@@ -7,7 +7,7 @@ use burn::tensor::Device;
 use super::arch::RopePairs;
 use super::features::{Attention, Features, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, SharedExpert, Streams};
 use super::ir::Graph;
-use super::source::Made;
+use super::weights::Made;
 use crate::nn::ple::PleHash;
 use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape};
 
@@ -186,13 +186,13 @@ impl Toy {
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
 
-    pub fn source(&self, device: &Device) -> Made {
+    pub fn weights(&self, device: &Device) -> Made {
         Made::new(&self.x, device, self.x.layers.iter().any(|l| l.ngram.is_some()).then(hash))
     }
 
     /// The model on `device`.
     pub fn graph(&self, device: &Device) -> Graph {
-        super::build::build(&self.x, &mut self.source(device)).expect("a toy builds")
+        super::build::build(&self.x, &mut self.weights(device)).expect("a toy builds")
     }
 
     /// With feed-forward parts wide enough that their matrices are worth
@@ -289,7 +289,7 @@ impl Toy {
     /// sides allow it are stored in `Q8_0` blocks, which run as stored.
     #[cfg(test)]
     pub fn file(&self, blocks: bool) -> std::path::PathBuf {
-        let made = self.source(&crate::backend::cpu_device());
+        let made = self.weights(&crate::backend::cpu_device());
         let tensors = self.x.tensors().into_iter().map(|w| {
             let (dims, v) = made.stored(&w.name).expect("a toy's tensor");
             (w.name, dims, v)

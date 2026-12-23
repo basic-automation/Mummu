@@ -976,16 +976,16 @@ impl ExpertPool {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((weights, had));
     }
 
-    /// `layer`'s whole weights are `weights` now, the same values on another
-    /// device; its views follow.
-    pub fn move_whole(&self, layer: usize, weights: ExpertWeights) {
+    /// `layer`'s whole weights are `weights` now, the same neurons on another
+    /// device or at another level, folded as `had` says; its views follow.
+    pub fn move_whole(&self, layer: usize, weights: ExpertWeights, had: Option<super::hadamard::LayerHadamard>) {
         for slot in &self.slots[layer] {
             let mut u = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(v) = u.follow(&weights) {
                 *u = v;
             }
         }
-        self.set_whole(layer, weights);
+        self.set_whole_folded(layer, weights, had);
     }
 
     /// `layer`'s fold argument, when its whole weights are folded.

@@ -49,7 +49,7 @@ fn near(what: &str, a: &[f32], b: &[f32]) {
 
 /// A toy's tensors as its file would hold them, for a test to change.
 fn stored(t: &Toy) -> Vec<(String, Vec<u64>, Vec<f32>)> {
-    let made = t.source(&host());
+    let made = t.weights(&host());
     let one = |w: Want| {
         let (dims, v) = made.stored(&w.name).unwrap();
         (w.name, dims, v)

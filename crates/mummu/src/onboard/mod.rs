@@ -7,7 +7,7 @@
 //!    distilled / partitioned + score). `Conv1d`/`ConvT1d` and `Lstm` are
 //!    recorded but not yet runnable.
 //! 2. [`features`] — what a language model is made of, read off its header;
-//!    [`build`] turns that into a graph over the weights of a [`source`].
+//!    [`build`] turns that into a graph over some [`weights`].
 //!    One path for every architecture: names appear in [`arch`] alone.
 //!    ([`ingest`]: the encoders whose loaders are their own.)
 //! 3. [`run`] — the one runner over a graph, with per-node state (KV,
@@ -32,10 +32,11 @@ pub mod mtp;
 pub mod place;
 pub mod pool;
 pub mod rehome;
+pub mod source;
 pub mod static_step;
 pub mod teacher;
 pub mod run;
-pub mod source;
+pub mod weights;
 
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
 pub use run::{GraphCache, NodeState, PleState};
@@ -124,7 +125,7 @@ pub fn open(path: &Path, device: &Device) -> Result<Graph, String> {
 }
 
 fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: Options) -> Result<Graph, String> {
-    let mut g = build::build(x, &mut source::FileSource::new(f, x, device, opts.quant)?)?;
+    let mut g = build::build(x, &mut weights::FileWeights::new(f, x, device, opts.quant)?)?;
     place::place_loaded(&mut g);
     Ok(g)
 }

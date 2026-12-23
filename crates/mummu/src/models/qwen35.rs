@@ -1837,20 +1837,9 @@ mod tests {
         out
     }
 
-    /// A checkpoint folded the way Prism's converter folds it must give the
-    /// unfolded model's logits: every folded weight's input axis rotated by
-    /// `R = H·S` per block (signs, then the transform), `ssm_out` through
-    /// the grouped-head permutation, the token table stored as `R e_v`, the
-    /// head folded — then the contract declared and the two compared. This
-    /// pins the sign order, the inverse-after-gather, the head, and the
-    /// tiled→grouped permutation, on the tensor path AND the fused host
-    /// decode step (single tokens on flex take it). Two projections are
-    /// deliberately left unfolded: the contract is per weight.
-    #[test]
-    fn hadamard_folded_weights_reproduce_the_unfolded_logits() {
-        let _serial = crate::flex::gdn::TOGGLE_LOCK
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// A toy and the same model with most of its projections stored in a
+    /// folded Hadamard basis.
+    fn toy_folded() -> (LoadedQwen35, LoadedQwen35) {
         let device = crate::backend::cpu_device();
         // Two key heads tiled over six value heads, so the permutation moves
         // something; block 4 divides every folded width (16, 24, 16).
@@ -1904,6 +1893,26 @@ mod tests {
             experts: None,
             graph: std::sync::OnceLock::new(),
         };
+        (plain, folded)
+    }
+
+    /// A checkpoint folded the way Prism's converter folds it must give the
+    /// unfolded model's logits: every folded weight's input axis rotated by
+    /// `R = H·S` per block (signs, then the transform), `ssm_out` through
+    /// the grouped-head permutation, the token table stored as `R e_v`, the
+    /// head folded — then the contract declared and the two compared. This
+    /// pins the sign order, the inverse-after-gather, the head, and the
+    /// tiled→grouped permutation, on the tensor path AND the fused host
+    /// decode step (single tokens on flex take it). Two projections are
+    /// deliberately left unfolded: the contract is per weight.
+    #[test]
+    fn hadamard_folded_weights_reproduce_the_unfolded_logits() {
+        let _serial = crate::flex::gdn::TOGGLE_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let (plain, folded) = toy_folded();
+        let cfg = plain.config.clone();
 
         let ids: Vec<u32> = vec![3, 17, 42, 9, 60, 11];
         let (a, b) = (
@@ -2688,7 +2697,7 @@ mod tests {
             m.model.layers = m.model.layers.into_iter().map(|l| burn::module::Module::map(l, &mut Pack)).collect();
             m
         };
-        for (name, m) in [("dense", toy_model()), ("routed", toy_routed()), ("packed", packed())] {
+        for (name, m) in [("dense", toy_model()), ("routed", toy_routed()), ("packed", packed()), ("folded", toy_folded().1)] {
             let mut g = crate::onboard::ingest::qwen35(&m);
             rehome::movable(&g).expect("every block of it moves");
             let parts = rehome::parts(&g);

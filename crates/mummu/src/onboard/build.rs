@@ -1,4 +1,4 @@
-//! The one builder: a model's [`Features`] and a [`Source`] of its weights
+//! The one builder: a model's [`Features`] and a [`Weights`] of its weights
 //! into a [`Graph`]. Trunk and draft layers, plain residuals and
 //! hyper-connected streams, every mixer and every feed-forward part go
 //! through the same few functions; a dense feed-forward part becomes a row
@@ -12,7 +12,7 @@ use burn::tensor::Tensor;
 
 use super::features::{Attention, Features, FeedForward, Layer, Mixer, Output, QkNorm};
 use super::ir::{AttnKind, Block, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PartFfn, PleNode, Rope, RoutedFfn, Slot, StateKind, Tag};
-use super::source::Source;
+use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
@@ -49,7 +49,7 @@ struct Parts {
 /// Weights by name for the modules that hold them.
 struct Reader<'a> {
     x: &'a Features,
-    src: &'a mut dyn Source,
+    src: &'a mut dyn Weights,
     host: burn::tensor::Device,
 }
 
@@ -333,7 +333,7 @@ enum Last {
 ///
 /// # Errors
 /// A weight `src` does not give, or features that make no runnable graph.
-pub fn build(x: &Features, src: &mut dyn Source) -> Result<Graph, String> {
+pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut r = Reader { x, src, host: crate::backend::cpu_device() };
     let embed = Embedding { weight: r.src.table("token_embd.weight")? };
     let mut parts = x.blocks().map(|(l, layer)| r.parts(l, layer)).collect::<Result<Vec<_>, _>>()?;
@@ -412,7 +412,7 @@ pub fn build(x: &Features, src: &mut dyn Source) -> Result<Graph, String> {
 /// of one pool, each layer's shared expert one more unit of its row; the
 /// dense ones become rows of another (the draft layer's of its own: the
 /// trunk's rows are the graph's feed-forward nodes one to one).
-fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Source) -> Result<Vec<Block>, String> {
+fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Result<Vec<Block>, String> {
     let trunk = x.layers.len();
     let routed: Vec<usize> = x.blocks().filter(|(_, l)| matches!(l.ffn, FeedForward::Routed { .. })).map(|(l, _)| l).collect();
     let experts: Vec<usize> = x.blocks().filter_map(|(_, l)| if let FeedForward::Routed { experts, .. } = l.ffn { Some(experts) } else { None }).collect();
