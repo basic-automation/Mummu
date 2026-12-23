@@ -24,9 +24,9 @@ const SILU_TASK: usize = 1 << 10;
 /// for NEON with and without the integer dot product), and runs the widest
 /// this CPU has.
 macro_rules! simd {
-    ($(#[$m:meta])* fn $name:ident($($a:ident: $t:ty),* $(,)?) $body:block) => {
+    ($(#[$m:meta])* $v:vis fn $name:ident($($a:ident: $t:ty),* $(,)?) $body:block) => {
         $(#[$m])*
-        fn $name($($a: $t),*) {
+        $v fn $name($($a: $t),*) {
             #[inline(always)]
             fn body($($a: $t),*) $body
             #[cfg(target_arch = "x86_64")]
@@ -153,7 +153,7 @@ simd! {
     /// burn-flex's `x.mul(sigmoid(x))`, times `u`, without its branch on the
     /// sign (random over gate values, so mispredicted half the time): the
     /// same `exp(-|x|)` and the same division on both sides.
-    fn silu_mul_row(g: &mut [f32], u: &[f32]) {
+    pub(crate) fn silu_mul_row(g: &mut [f32], u: &[f32]) {
         for (g, &u) in g.iter_mut().zip(u) {
             let e = exp_neg_abs(*g);
             let num = if *g >= 0.0 { 1.0 } else { e };

@@ -1364,6 +1364,81 @@ pub fn return_memory(device: &burn::tensor::Device) {
     let _ = burn::tensor::Device::sync(device);
 }
 
+/// Lay out `device`'s transient memory for a card that weights fill.
+///
+/// cubecl's own layout slices every tensor out of pages that are a fixed
+/// share of the card, the last of them 1/16 of it: one 67 MB activation
+/// opens a 1 GB page on a 16 GB card, and the rest of that page is memory no
+/// weight can have (Qwen4-35B: 5.2 GB reserved for prompts that hold a
+/// fraction of it at once). Here tensors of up to 1/256 of the card keep
+/// cubecl's slices and a larger one gets exactly its own size, handed back
+/// to the driver when others need the room.
+///
+/// For the calling stream while nothing transient is live on it, and for
+/// every stream made later. Called where a model is placed; a no-op on the
+/// host, on other runtimes and after the first time on a stream.
+pub fn tight_memory(device: &burn::tensor::Device) {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        use cubecl_runtime::config::memory::{MemoryPoolConfig, MemoryPoolsConfig};
+        use cubecl_runtime::config::size::MemorySize;
+        use cubecl_runtime::memory_management::MemoryPoolKind;
+        let Ok(now) = client.memory_report() else { return };
+        if now.dynamic.iter().any(|p| matches!(p.kind, MemoryPoolKind::Direct)) {
+            return;
+        }
+        // cubecl's own pools but for its last page size; what they do not
+        // take goes to the direct one, which keeps as much for reuse as the
+        // largest page that is left (a prompt's layers ask for the same sizes
+        // again and again).
+        let sliced: Vec<(u64, u64)> = now
+            .dynamic
+            .iter()
+            .filter_map(|p| if let MemoryPoolKind::Sliced { page_size, max_slice_size, .. } = p.kind { Some((page_size, max_slice_size)) } else { None })
+            .collect();
+        let keep = sliced.len().saturating_sub(1);
+        let empty = MemoryPoolConfig::Exclusive { max_alloc_size: MemorySize(0), dealloc_period: None };
+        let slices = sliced[..keep].iter().map(|&(page, slice)| MemoryPoolConfig::Sliced {
+            page_size: MemorySize(page),
+            max_slice_size: Some(MemorySize(slice)),
+            max_pool_size: None,
+            dealloc_period: None,
+        });
+        let spare = sliced[..keep].last().map_or(0, |s| s.0);
+        let pools = std::iter::once(empty).chain(slices).chain(std::iter::once(MemoryPoolConfig::Direct { reclaim_at: Some(MemorySize(spare)) })).collect();
+        client.memory_cleanup();
+        if let Err(e) = client.install_memory_pools(&MemoryPoolsConfig::Explicit(pools)) {
+            eprintln!("[mummu] the card's memory keeps its layout on this stream: {e:?}");
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = device;
+}
+
+/// cubecl's client for `device`, when it is a CUDA one.
+#[cfg(feature = "cuda")]
+fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {
+    use cubecl::Runtime;
+    // The one CUDA device this crate hands out ([`cuda_device`]).
+    format!("{device:?}").contains("Cuda").then(|| cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)))
+}
+
+/// What `device`'s allocator holds for tensors that are not weights, bytes
+/// (live or free), and one page of every size it opens for them.
+#[must_use]
+pub fn transient_memory(device: &burn::tensor::Device) -> Option<(u64, u64)> {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        use cubecl_runtime::memory_management::MemoryPoolKind;
+        let r = client.memory_report().ok()?;
+        let held = r.dynamic.iter().map(|p| p.usage.bytes_reserved).sum();
+        let pages = r.dynamic.iter().map(|p| if let MemoryPoolKind::Sliced { page_size, .. } = p.kind { page_size } else { 0 }).sum();
+        return Some((held, pages));
+    }
+    let pools = device.memory_pool_report()?;
+    Some((pools.iter().map(|p| p.page_size * p.pages).sum(), pools.iter().map(|p| p.page_size).sum()))
+}
+
 /// Run `f` with `device`'s allocations persistent: each one exact-size and
 /// its own driver allocation, freed only by an explicit cleanup — on the
 /// host, as is.
