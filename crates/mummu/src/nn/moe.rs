@@ -201,9 +201,7 @@ impl ExpertWeights {
     /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
-        use super::linear::project_param;
-        let acts = super::linear::swiglu_param(x, &self.gate, &self.up);
-        project_param(acts, &self.down)
+        super::linear::swiglu_layer(x, [&self.gate, &self.up, &self.down])
     }
 
     /// [`Self::swiglu`] with each weight prepared by `prep` first (the

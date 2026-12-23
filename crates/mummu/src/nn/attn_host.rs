@@ -57,35 +57,107 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: b
 pub trait HostAttnOps: Backend {
     /// [`attention`] in f32.
     fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+    /// [`append`] in f32 or f16.
+    fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self>;
 }
 
 mod flex_impl {
     use burn::backend::Flex;
     use burn::backend::tensor::FloatTensor;
-    use burn::tensor::TensorData;
-    use burn_flex::FlexTensor;
+    use burn::tensor::{DType, TensorData};
+    use burn_flex::{FlexTensor, Layout};
+
+    /// Fewest rows of room a new cache has.
+    const MIN_ROOM: usize = 64;
+
+    /// The `[b, heads, rows, hd]` values of `x` in place and the rows each
+    /// head has room for, when its heads lie one after another
+    /// ([`super::append`]).
+    fn heads(x: &FlexTensor) -> Option<(&[f32], usize)> {
+        let [b, n, rows, hd]: [usize; 4] = x.layout().shape().dims();
+        let s: Vec<usize> = x.layout().strides().iter().map(|&s| usize::try_from(s).ok()).collect::<Option<_>>()?;
+        let cap = if n > 1 { s[1] / hd } else { rows };
+        let whole = (hd < 2 || s[3] == 1) && (rows < 2 || s[2] == hd) && (n < 2 || (s[1] == cap * hd && cap >= rows)) && (b < 2 || s[0] == n * cap * hd);
+        whole.then(|| (&x.storage::<f32>()[x.layout().start_offset()..], cap))
+    }
 
     impl super::HostAttnOps for Flex {
         fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
-            let (q, k, v) = (q.to_contiguous(), k.to_contiguous(), v.to_contiguous());
+            let q = q.to_contiguous();
+            let k = if heads(&k).is_some() { k } else { k.to_contiguous() };
+            let v = if heads(&v).is_some() { v } else { v.to_contiguous() };
             let dims: [usize; 4] = q.layout().shape().dims();
             let [_, nkv, kv, _]: [usize; 4] = k.layout().shape().dims();
-            let (qs, ks, vs) = (
-                q.as_slice::<f32>().expect("contiguous f32"),
-                k.as_slice::<f32>().expect("contiguous f32"),
-                v.as_slice::<f32>().expect("contiguous f32"),
-            );
+            let (qs, ks, vs) = (q.as_slice::<f32>().expect("contiguous f32"), heads(&k).expect("whole heads"), heads(&v).expect("whole heads"));
             FlexTensor::from_data(TensorData::new(super::attend_host(qs, ks, vs, dims, [nkv, kv], scale, causal), dims))
         }
+
+        fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self> {
+            match past.dtype() {
+                DType::F16 => append_f16(past, &new),
+                _ => append_f32(past, &new),
+            }
+        }
     }
+
+    macro_rules! append_rows {
+        ($($name:ident: $e:ty),*) => {$(
+            fn $name(mut past: FlexTensor, new: &FlexTensor) -> FlexTensor {
+                let [b, n, rows, hd]: [usize; 4] = past.layout().shape().dims();
+                let t = new.layout().shape()[2];
+                let (heads, all, dtype) = (b * n, rows + t, past.dtype());
+                let new = new.to_contiguous();
+                let new = new.storage::<$e>();
+                // Is this a cache made below, nobody else's, with room for the rows?
+                let cap = past.storage::<$e>().len() / (heads * hd).max(1);
+                let layout = |rows: usize, cap: usize| Layout::new([b, n, rows, hd].into(), [n * cap * hd, cap * hd, hd, 1].map(usize::cast_signed).to_vec(), 0);
+                let made_here = past.layout().start_offset() == 0 && past.layout().strides() == layout(rows, cap).strides() && past.storage::<$e>().len() == heads * cap * hd;
+                let write = |to: &mut [$e], cap: usize| {
+                    for (h, src) in new.chunks_exact(t * hd).enumerate() {
+                        to[(h * cap + rows) * hd..][..t * hd].copy_from_slice(src);
+                    }
+                };
+                if made_here
+                    && all <= cap
+                    && let Some(to) = past.try_storage_mut::<$e>()
+                {
+                    write(to, cap);
+                    return past.with_layout(layout(all, cap));
+                }
+                // A quarter more than is there: each row is copied a few times in
+                // all, however long the text gets.
+                let cap = all + (all / 4).max(MIN_ROOM);
+                let mut buf = FlexTensor::zeros([b, n, cap, hd].into(), dtype);
+                let old = past.to_contiguous();
+                let to = buf.try_storage_mut::<$e>().expect("a fresh buffer");
+                for (h, src) in old.storage::<$e>().chunks_exact((rows * hd).max(1)).enumerate() {
+                    to[h * cap * hd..][..rows * hd].copy_from_slice(src);
+                }
+                write(to, cap);
+                buf.with_layout(layout(all, cap))
+            }
+        )*};
+    }
+    append_rows!(append_f32: f32, append_f16: burn::tensor::f16);
 }
 
-/// Host body of [`attention`] over row-major slices.
+/// `new [b, heads, t, hd]` after `past [b, heads, rows, hd]`, on the host.
+///
+/// In place, into room kept behind each head's rows, where `past` is the
+/// only holder of a cache this made; else into a new one with room. A step
+/// that copies its whole cache costs the more the longer the text is: at a
+/// few thousand tokens as much as the model's products.
+pub fn append(past: Tensor<4>, new: Tensor<4>) -> Tensor<4> {
+    Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_append(past.into_dispatch(), new.into_dispatch()))
+}
+
+/// Host body of [`attention`] over row-major slices; `k` and `v` come with
+/// the rows each of their heads has room for (`kv` of them filled).
 #[must_use]
 pub fn attend_host(
     q: &[f32],
-    k: &[f32],
-    v: &[f32],
+    (k, k_cap): (&[f32], usize),
+    (v, v_cap): (&[f32], usize),
     [b, nh, t, hd]: [usize; 4],
     [nkv, kv]: [usize; 2],
     scale: f32,
@@ -110,9 +182,8 @@ pub fn attend_host(
             // SAFETY: each task owns the rows `[bh][r0..r0 + rows]` of
             // `out`, which outlives the loop.
             let ot = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add((bh * t + r0) * hd), rows * hd) };
-            let range = kh * kv * hd..(kh + 1) * kv * hd;
             let p = Tile { r0, rows, hd, kv, kvp, past, scale, causal, direct };
-            tile(&q[(bh * t + r0) * hd..][..rows * hd], &k[range.clone()], &v[range], ot, p);
+            tile(&q[(bh * t + r0) * hd..][..rows * hd], &k[kh * k_cap * hd..][..kv * hd], &v[kh * v_cap * hd..][..kv * hd], ot, p);
         };
         if b * nh * t * kv * hd < SERIAL_MACS {
             (0..b * nh * tiles).for_each(one);
@@ -125,7 +196,7 @@ pub fn attend_host(
     // runs along contiguous keys (vectorises over a key block).
     let mut kt = vec![0f32; b * nkv * hd * kvp];
     kt.par_chunks_mut(hd * kvp).enumerate().for_each(|(bh, dst)| {
-        let src = &k[bh * kv * hd..][..kv * hd];
+        let src = &k[bh * k_cap * hd..][..kv * hd];
         for j in 0..kv {
             for d in 0..hd {
                 dst[d * kvp + j] = src[j * hd + d];
@@ -141,7 +212,7 @@ pub fn attend_host(
         let kh = bi * nkv + h / group;
         let qh = &q[bh * t * hd..][..t * hd];
         let kth = &kt[kh * hd * kvp..][..hd * kvp];
-        let vh = &v[kh * kv * hd..][..kv * hd];
+        let vh = &v[kh * v_cap * hd..][..kv * hd];
         oh.par_chunks_mut(QT * hd).enumerate().for_each(|(ti, ot)| {
             let r0 = ti * QT;
             let rows = ot.len() / hd;
@@ -376,10 +447,47 @@ mod tests {
             let k = data(b * nkv * kv * hd, 2);
             let v = data(b * nkv * kv * hd, 3);
             let scale = 1.0 / (hd as f32).sqrt();
-            let got = attend_host(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, causal);
+            let got = attend_host(&q, (&k, kv), (&v, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
             let want = reference(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, causal);
             let err = got.iter().zip(&want).map(|(&g, &w)| (f64::from(g) - w).abs()).fold(0f64, f64::max);
             assert!(err < 2e-5, "shape {:?}: max err {err}", (b, nh, nkv, t, kv, hd, causal));
+        }
+    }
+
+    /// Rows appended a few at a time are the rows appended at once, for a
+    /// cache with one holder, one that is also held elsewhere, and one cut
+    /// back; attention reads it where it is.
+    #[test]
+    fn an_appended_cache_is_the_concatenation() {
+        let device = crate::backend::cpu_device();
+        let t = |n: usize, seed: u32| Tensor::<1>::from_data(burn::tensor::TensorData::new(data(2 * 3 * n * 4, seed), [2 * 3 * n * 4]), &device).reshape([2, 3, n, 4]);
+        let flat = |x: &Tensor<4>| x.clone().cast(DType::F32).into_data().try_into_vec::<f32>().unwrap();
+        for dtype in [DType::F32, DType::F16] {
+            // Heads and rows swapped, as the projections come.
+            let mut want = t(5, 1).cast(dtype);
+            let mut got = want.clone();
+            let (mut held, mut kept) = (None, 0);
+            for i in 0..200u32 {
+                let new = t(1 + i as usize % 3, i + 2).cast(dtype);
+                want = Tensor::cat(vec![want, new.clone()], 2);
+                got = append(got, new.swap_dims(1, 2).swap_dims(1, 2));
+                if i == 50 {
+                    held = Some((got.clone(), flat(&got)));
+                }
+                if i == 120 {
+                    (want, got) = (want.narrow(2, 0, 90), got.narrow(2, 0, 90));
+                }
+                if i % 40 == 0 {
+                    assert_eq!(flat(&got), flat(&want), "after {i}");
+                    kept += 1;
+                }
+            }
+            assert_eq!((flat(&got), kept), (flat(&want), 5));
+            let (held, was) = held.unwrap();
+            assert_eq!(flat(&held), was, "another holder's cache is not written to");
+            let q = t(1, 77).cast(dtype);
+            let out = |c: &Tensor<4>| flat(&attention(q.clone(), c.clone(), c.clone(), 0.5, true));
+            assert_eq!(out(&got), out(&want));
         }
     }
 }

@@ -1,0 +1,47 @@
+//! Where a prompt's time goes on an accelerator: a tuned GGUF model's prefill
+//! timed as it runs, then once more with every profiler scope waiting for the
+//! device ([`mummu::prof::set_sync`]), so that each scope's own time is its
+//! kernels'. The waits undo the backend's fusion across scopes: the synced
+//! total is larger than the real one, its shares are what to read.
+//!
+//! `prefill-profile <gguf> <tokens>...`
+
+use std::time::Instant;
+
+use mummu::models::CausalLm;
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let path = std::path::PathBuf::from(&a[1]);
+    let device = mummu::backend::cuda_device();
+    let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
+    let mut m = ob.graph;
+    let sample = ob.tokenizer.expect("tokenizer").encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+    mummu::auto::tune_graph(&mut m, &mummu::auto::file_id(&path), sample, &device).expect("tune");
+    let prefill = |n: usize| {
+        let ids: Vec<u32> = (0..n as u32).map(|i| 100 + (i * 37) % 5000).collect();
+        let mut c = m.new_cache();
+        let t = Instant::now();
+        let y = m.forward(&ids, 0, &mut c, &device);
+        let queued = t.elapsed().as_secs_f64() * 1e3;
+        let _ = y.into_data();
+        (t.elapsed().as_secs_f64() * 1e3, queued)
+    };
+    let sizes: Vec<usize> = a[2..].iter().map(|s| s.parse().expect("tokens")).collect();
+    for &n in &sizes {
+        prefill(n);
+        let mut ms: Vec<(f64, f64)> = (0..5).map(|_| prefill(n)).collect();
+        ms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        println!("{n} tokens: {:.1} ms (min {:.1}, max {:.1}), {:.0} tok/s, {:.1} ms to queue it", ms[2].0, ms[0].0, ms[4].0, n as f64 / ms[2].0 * 1e3, ms[2].1);
+    }
+    mummu::prof::set_sync(|| {
+        let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());
+    });
+    for &n in &sizes {
+        mummu::prof::reset();
+        mummu::prof::set_enabled(true);
+        let (ms, _) = prefill(n);
+        mummu::prof::set_enabled(false);
+        println!("{n} tokens, every scope waited for: {ms:.1} ms (self time, us)\n{}", mummu::prof::folded());
+    }
+}
