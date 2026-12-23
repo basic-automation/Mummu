@@ -126,6 +126,21 @@ mod tests {
         assert_eq!(current_stream(), own);
     }
 
+    /// A graph's tuned pool runs its forwards on other threads: what they
+    /// put on the device is still the caller's.
+    #[test]
+    fn a_graph_on_its_own_pool_stays_on_the_callers_stream() {
+        let (home, seen) = (Home::new(), std::sync::Mutex::new(Vec::new()));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let here = home.run(|| {
+            let stream = current_stream();
+            pool.install(|| on_stream(stream, || seen.lock().unwrap().push(current_stream())));
+            stream
+        });
+        assert_eq!(*seen.lock().unwrap(), [here]);
+        assert_ne!(pool.install(current_stream), here, "and the worker gets its own back");
+    }
+
     #[test]
     fn it_nests_on_one_thread_and_survives_a_panic() {
         let home = Home::new();
