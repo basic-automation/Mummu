@@ -61,6 +61,10 @@ pub struct Loaded {
     /// On the host only because another process was using the card's compute:
     /// the placement watch unloads it once the card is free.
     exiled: bool,
+    /// The captured-step race still to be run on this model, in the moments
+    /// nothing wants it (see `placement::tick`); it answers on the ordinary
+    /// step until then.
+    racing: Option<mummu::onboard::static_step::Tuning>,
     /// Decode states kept between requests, resumed by any later prompt
     /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
     /// next turn prefills only what is new. Dies with this load.
@@ -74,6 +78,41 @@ impl Loaded {
     /// failed, and is nobody's answer.
     fn condemned(&self) -> bool {
         self.fault_epoch != recovery::fault_epoch()
+    }
+}
+
+/// Requests that want the model slot now, whoever holds it. An idle-time race
+/// on the resident model asks this at every token and gives way.
+static WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held by whatever wants the slot, from the moment it does.
+pub(crate) struct Wanted(());
+
+impl Wanted {
+    pub(crate) fn enter() -> Self {
+        WANTED.fetch_add(1, SeqCst);
+        Self(())
+    }
+
+    /// [`Self::enter`] for callers that only try the slot: waits until an
+    /// idle-time race has let go of it (a token's time; 5 s at most).
+    fn enter_and_wait() -> Self {
+        let me = Self::enter();
+        let t = Instant::now();
+        while placement::racing() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        me
+    }
+
+    pub(crate) fn any() -> bool {
+        WANTED.load(SeqCst) > 0
+    }
+}
+
+impl Drop for Wanted {
+    fn drop(&mut self) {
+        WANTED.fetch_sub(1, SeqCst);
     }
 }
 
@@ -322,6 +361,7 @@ pub fn load_in_flight() -> Option<std::path::PathBuf> {
 /// the slot — no load can have been in flight — and `progress::evicted`
 /// declines to touch a working phase in any case.
 pub fn unload_all() -> bool {
+    let _wanted = Wanted::enter_and_wait();
     decoder::release_wait(RELEASE_BUDGET);
     crate::retrieval::unload_all();
     let freed = SLOT.clear();
@@ -380,6 +420,7 @@ pub fn evict_for_placement(why: &str) -> bool {
 ///   notes are not touched, and whatever it holds that was loaded before
 ///   the failure is refused by the fault stamp at its next acquire.
 pub fn evict_after_device_failure() -> mummu::cache::Cleared {
+    let _wanted = Wanted::enter_and_wait();
     decoder::release_wait(RELEASE_BUDGET);
     let outcome = SLOT.try_clear();
     match &outcome {
@@ -536,7 +577,7 @@ fn load_any(
     models_root: &Path,
     device: &Device,
     backend: BackendChoice,
-) -> Result<(Stored, Tokenizer), String> {
+) -> Result<(Stored, Tokenizer, Option<mummu::onboard::static_step::Tuning>), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -596,16 +637,18 @@ fn load_any(
             });
         }
     };
-    if let Err(e) = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue) {
+    let mut racing = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue).unwrap_or_else(|e| {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
-    }
+        None
+    });
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
     // weight read, which is where a split model's token goes.
     if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
         lm.graph.static_on.store(true, SeqCst);
+        racing = None;
     }
-    Ok((lm, tokenizer))
+    Ok((lm, tokenizer, racing))
 }
 
 /// The first weights shard of a safetensors checkpoint, whose content
@@ -1473,6 +1516,7 @@ pub fn accelerator_room(backend: BackendChoice) -> u64 {
 /// retrieval model's accelerator forwards run under (see
 /// [`mummu::cache::ModelSlot::lock`]).
 pub async fn hold_slot() -> mummu::cache::SlotLock<'static, Loaded> {
+    let _wanted = Wanted::enter();
     SLOT.lock().await
 }
 
@@ -1574,6 +1618,7 @@ async fn drive(
 ) -> Result<ChatResult, ChatError> {
     let (spec, models_root) = (req.spec, req.models_root);
     let key = spec.dir(models_root);
+    let _wanted = Wanted::enter();
     // The queue clock. Everything from here until this request holds the
     // slot or joins a batch is waiting, less only the load it may run: most
     // of a queued request's wait is for whoever holds the slot. A client that
@@ -2594,7 +2639,7 @@ fn load_for_slot(
         drop(loaded);
         return Err(failed_load(&fault.devices, &fault.cause));
     }
-    let (lm, tokenizer) = match loaded {
+    let (lm, tokenizer, racing) = match loaded {
         Ok(Ok(parts)) => parts,
         // An eager readback in a loader reports cubecl's failure as text.
         Ok(Err(e)) if recovery::is_device_failure(&e) => {
@@ -2625,6 +2670,7 @@ fn load_for_slot(
         backend: plan.backend,
         devices: keys,
         exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
+        racing,
         reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }

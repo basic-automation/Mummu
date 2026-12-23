@@ -1383,25 +1383,7 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
-    // Where the weights run comes first: every later race times the model as
-    // it will be served.
-    tune_placement(graph, id, &prompt, device)?;
-    // Host threads matter to whatever has work on the host.
-    if crate::backend::is_flex(device) {
-        tune_graph_threads(graph, id, &prompt, device)?;
-    } else if crate::onboard::place::split(graph) {
-        tune_graph_threads(graph, &format!("{id}-split"), &prompt, device)?;
-    }
-    let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
-    if crate::backend::is_flex(device) {
-        // On the knobs as picked: the prefill arms decide what a row costs.
-        tune_micro_batch(graph, id, &prompt, device)?;
-        tune_team(graph, id, &prompt, device)?;
-    }
-    // Then speculation's lossy acceptance, on the weights as tuned.
-    crate::spec::tune_acceptance(&*graph, &prompt, device)?;
-    // And whether verification runs the output layer lazily.
-    crate::spec::tune_lazy_head(&*graph, &prompt, device)?;
+    let picks = tune_graph_settings(graph, id, &prompt, device)?;
     // And on an accelerator, whether decode replays the captured static
     // step (`capture::generate_auto`) or runs the ordinary one.
     if !crate::backend::is_flex(device) {
@@ -1410,13 +1392,46 @@ pub fn tune_graph(
     Ok(picks)
 }
 
+/// [`tune_graph`] short of the captured-step race.
+fn tune_graph_settings(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    // Where the weights run comes first: every later race times the model as
+    // it will be served.
+    tune_placement(graph, id, prompt, device)?;
+    // Host threads matter to whatever has work on the host.
+    if crate::backend::is_flex(device) {
+        tune_graph_threads(graph, id, prompt, device)?;
+    } else if crate::onboard::place::split(graph) {
+        tune_graph_threads(graph, &format!("{id}-split"), prompt, device)?;
+    }
+    let picks = tune_graph_knobs(graph, id, prompt.to_vec(), device)?;
+    if crate::backend::is_flex(device) {
+        // On the knobs as picked: the prefill arms decide what a row costs.
+        tune_micro_batch(graph, id, prompt, device)?;
+        tune_team(graph, id, prompt, device)?;
+    }
+    // Then speculation's lossy acceptance, on the weights as tuned.
+    crate::spec::tune_acceptance(&*graph, prompt, device)?;
+    // And whether verification runs the output layer lazily.
+    crate::spec::tune_lazy_head(&*graph, prompt, device)?;
+    Ok(picks)
+}
+
 /// [`tune_graph`] for a model about to serve, without holding up its first
 /// load for a full tune. Weights this machine has tuned: the cached choices
 /// are applied to `graph` (a knob the cache lacks, because this graph offers
 /// one the tuned copy did not, is raced on `graph` itself). Untuned weights:
 /// `queue` puts the full tune in the background ([`crate::init`]) unless one
-/// is already pending, and `graph` serves exact settings until the next load;
-/// only the captured-step race (seconds, accelerators only) runs now.
+/// is already pending, and `graph` serves exact settings until the next load.
+///
+/// The captured-step race (accelerators only) never runs here: on a busy
+/// machine it held a model's first answer back for nine minutes. When its
+/// verdict is not cached it is returned, for the caller to advance while
+/// nothing wants the model; the ordinary step serves meanwhile.
 ///
 /// # Errors
 /// The sample fails.
@@ -1426,18 +1441,17 @@ pub fn tune_served(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
     queue: impl FnOnce(),
-) -> Result<(), String> {
+) -> Result<Option<crate::onboard::static_step::Tuning>, String> {
     let split = crate::onboard::place::split(graph);
     if knobs_cached(&graph_key(id, split)) {
-        return tune_graph(graph, id, prompt, device).map(|_| ());
-    }
-    if !split && !background_pending(id) {
+        tune_graph_settings(graph, id, &prompt, device)?;
+    } else if !split && !background_pending(id) {
         queue();
     }
-    if !crate::backend::is_flex(device) {
-        crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
+    if crate::backend::is_flex(device) {
+        return Ok(None);
     }
-    Ok(())
+    Ok(crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err())
 }
 
 /// The graph's host pools: the fastest of pinned pools over the fastest
