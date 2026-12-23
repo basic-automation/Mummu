@@ -135,7 +135,10 @@ mod tests {
             .tensor("blk.0.ffn_up_exps.weight", &dims(up_out), 12, o1 as u64)
             .tensor("blk.0.ffn_down_exps.weight", &dims(D), 14, o2 as u64)
             .build_with_payload(&payload);
-        let p = std::env::temp_dir().join(format!("mummu-bank-{}-{up_out}.gguf", std::process::id()));
+        // One file a call: tests run side by side and each deletes its own.
+        static FILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("mummu-bank-{}-{n}.gguf", std::process::id()));
         std::fs::write(&p, bytes).unwrap();
         let f = GgufFile::open(&p).unwrap();
         (p, f)
