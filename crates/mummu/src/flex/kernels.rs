@@ -62,6 +62,7 @@
 //! logged (throttled) so a model that keeps falling off the fast path is
 //! visible, per the SPEC 1 contract.
 
+use super::elementwise::simd;
 use half::f16;
 use mummu_num::{f32_from_i32, f32_from_usize, f64_from_usize, narrow, trunc_i8, trunc_i32};
 use rayon::prelude::*;
@@ -290,61 +291,14 @@ impl PackedQ4 {
         assert!(n0 <= n1 && n1 <= self.n, "row range");
         assert_eq!(out.len(), n1 - n0, "output length");
         assert_eq!(acts.qs.len(), self.k, "activation length");
-        let groups = self.groups();
-        if integer {
-            let use_vnni = vnni_available();
-            let mut combined = vec![0.0f32; groups];
-            let mut row = vec![0u8; self.k];
-            for (i, n) in (n0..n1).enumerate() {
-                let rs = self.row_scales(n);
-                for g in 0..groups {
-                    combined[g] = rs[g].to_f32() * acts.scales[g];
-                }
-                if use_vnni {
-                    #[cfg(target_arch = "x86_64")]
-                    // SAFETY: vnni_available() checked; slice lengths
-                    // asserted above.
-                    unsafe {
-                        out[i] = row_dot_vnni(self.row_qs(n), &acts.qs, &combined);
-                    }
-                } else {
-                    unpack_row(self.row_qs(n), &mut row);
-                    let mut y = 0.0f32;
-                    for (g, &cg) in combined[..groups].iter().enumerate() {
-                        let mut dot = 0i32;
-                        for j in 0..GROUP {
-                            let kk = g * GROUP + j;
-                            dot += (i32::from(row[kk]) - 8) * i32::from(acts.qs[kk]);
-                        }
-                        // Two roundings on purpose: matches the scalar
-                        // reference bit for bit.
-                        let scaled = cg * f32_from_i32(dot);
-                        y += scaled;
-                    }
-                    out[i] = y;
-                }
-            }
-        } else {
-            let mut row = vec![0u8; self.k];
-            for (i, n) in (n0..n1).enumerate() {
-                unpack_row(self.row_qs(n), &mut row);
-                let rs = self.row_scales(n);
-                let mut y = 0.0f32;
-                for (g, sg) in rs[..groups].iter().enumerate() {
-                    let s = sg.to_f32();
-                    let mut acc = 0.0f32;
-                    for j in 0..GROUP {
-                        let kk = g * GROUP + j;
-                        // Two roundings on purpose: matches gemv_q4n_f32
-                        // bit for bit.
-                        let prod = (f32::from(row[kk]) - 8.0) * x[kk];
-                        acc += prod;
-                    }
-                    let scaled = s * acc;
-                    y += scaled;
-                }
-                out[i] = y;
-            }
+        let mut combined = vec![0.0f32; self.groups()];
+        for (n, out) in (n0..n1).zip(out) {
+            *out = if integer {
+                combine_scales(self.row_scales(n), &acts.scales, None, &mut combined);
+                row_int(self.row_qs(n), &acts.qs, &combined, None)
+            } else {
+                row_f32(self.row_qs(n), self.row_scales(n), x, None)
+            };
         }
     }
 }
@@ -469,7 +423,8 @@ impl Q8Acts {
 // Kernels
 // ---------------------------------------------------------------------------
 
-/// Is the VNNI fast path available on this CPU?
+/// Has this CPU the AVX-512 VNNI kernels? Everywhere else the integer path
+/// runs [`row_int_loop`], the same math as a loop the compiler vectorises.
 #[must_use]
 pub fn vnni_available() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -482,6 +437,129 @@ pub fn vnni_available() -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     {
         false
+    }
+}
+
+/// `combined[g] = sw(g) * sx(g)` for the groups of `chunks` (all: `None`).
+fn combine_scales(sw: &[f16], sx: &[f32], chunks: Option<&[usize]>, combined: &mut [f32]) {
+    let groups = combined.len();
+    let Some(chunks) = chunks else {
+        for ((c, sw), sx) in combined.iter_mut().zip(sw).zip(sx) {
+            *c = sw.to_f32() * sx;
+        }
+        return;
+    };
+    // `2c` alone is the tail group.
+    for g in chunks.iter().flat_map(|c| [2 * c, 2 * c + 1]).filter(|&g| g < groups) {
+        combined[g] = sw[g].to_f32() * sx[g];
+    }
+}
+
+/// `sum (nibble - 8) * qx` over `N` weights in the nibbles at `shift`. The
+/// fixed width is what lets it vectorise.
+#[inline(always)]
+fn nibble_dot<const N: usize>(qs: &[u8], qx: &[i8], shift: u32) -> f32 {
+    let (qs, qx) = (qs.first_chunk::<N>().expect("a group"), qx.first_chunk::<N>().expect("a group"));
+    let mut dot = 0i32;
+    for i in 0..N {
+        #[allow(clippy::cast_possible_wrap)]
+        let w = ((qs[i] >> shift) & 0x0F) as i8 - 8;
+        dot += i32::from(w) * i32::from(qx[i]);
+    }
+    f32_from_i32(dot)
+}
+
+simd! {
+    /// `y = sum_g combined[g] * sum_{k in g} (stored[k] - 8) * qx[k]` over
+    /// `chunks` (all: `None`): [`gemv_q4n_scalar`]'s row, bit for bit. The
+    /// inner sums become `sdot` on ARM and `vpmaddwd` on x86.
+    fn row_int_loop(qs: &[u8], qx: &[i8], combined: &[f32], chunks: Option<&[usize]>, y: &mut f32) {
+        let full = qx.len() / CHUNK;
+        *y = 0.0;
+        for i in 0..chunks.map_or(qx.len().div_ceil(CHUNK), <[usize]>::len) {
+            let c = chunks.map_or(i, |c| c[i]);
+            let (qs, qx) = (&qs[c * GROUP..], &qx[c * CHUNK..]);
+            if c < full {
+                *y += combined[2 * c] * nibble_dot::<GROUP>(qs, qx, 0);
+                *y += combined[2 * c + 1] * nibble_dot::<GROUP>(qs, &qx[GROUP..], 4);
+            } else {
+                // One group: its low nibbles, then its high ones.
+                const H: usize = GROUP / 2;
+                *y += combined[2 * c] * (nibble_dot::<H>(qs, qx, 0) + nibble_dot::<H>(qs, &qx[H..], 4));
+            }
+        }
+    }
+}
+
+/// One weight row on the integer path, by the fastest kernel this CPU has.
+/// `qs` holds `qx.len() / 2` bytes, `combined` one scale per group.
+fn row_int(qs: &[u8], qx: &[i8], combined: &[f32], chunks: Option<&[usize]>) -> f32 {
+    debug_assert!(qs.len() * 2 == qx.len() && combined.len() * GROUP == qx.len());
+    #[cfg(target_arch = "x86_64")]
+    if vnni_available() {
+        // SAFETY: the features were detected; lengths as documented.
+        return unsafe {
+            match chunks {
+                None => row_dot_vnni(qs, qx, combined),
+                Some(c) => row_dot_vnni_chunks(qs, qx, combined, c),
+            }
+        };
+    }
+    let mut y = 0.0;
+    row_int_loop(qs, qx, combined, chunks, &mut y);
+    y
+}
+
+simd! {
+    /// One weight row against un-quantized activations, over `chunks` (all:
+    /// `None`), in 16 running sums. Every caller of the exact path goes
+    /// through here, so they agree bit for bit; a chunk whose activations
+    /// are zero adds nothing.
+    fn row_f32_loop(qs: &[u8], sw: &[f16], x: &[f32], chunks: Option<&[usize]>, y: &mut f32) {
+        const L: usize = GROUP / 2;
+        let mut acc = [0.0f32; L];
+        let mut group = |a: &[u8], b: &[u8], shift: [u32; 2], x: &[f32], s: f32| {
+            let (a, b) = (a.first_chunk::<L>().expect("a group"), b.first_chunk::<L>().expect("a group"));
+            let (xa, xb) = x[..GROUP].split_at(L);
+            for i in 0..L {
+                let wa = f32::from((a[i] >> shift[0]) & 0x0F) - 8.0;
+                let wb = f32::from((b[i] >> shift[1]) & 0x0F) - 8.0;
+                acc[i] += s * (wa * xa[i] + wb * xb[i]);
+            }
+        };
+        let full = x.len() / CHUNK;
+        for i in 0..chunks.map_or(x.len().div_ceil(CHUNK), <[usize]>::len) {
+            let c = chunks.map_or(i, |c| c[i]);
+            let (qs, x) = (&qs[c * GROUP..], &x[c * CHUNK..]);
+            if c < full {
+                group(qs, &qs[L..], [0, 0], x, sw[2 * c].to_f32());
+                group(qs, &qs[L..], [4, 4], &x[GROUP..], sw[2 * c + 1].to_f32());
+            } else {
+                group(qs, qs, [0, 4], x, sw[2 * c].to_f32());
+            }
+        }
+        *y = acc.iter().sum();
+    }
+}
+
+fn row_f32(qs: &[u8], sw: &[f16], x: &[f32], chunks: Option<&[usize]>) -> f32 {
+    let mut y = 0.0;
+    row_f32_loop(qs, sw, x, chunks, &mut y);
+    y
+}
+
+simd! {
+    /// Row `r` of `x` `[m][k]` dotted with `w` `[k]`, for every `r`.
+    fn dots(w: &[f32], x: &[f32], put: &mut dyn FnMut(usize, f32)) {
+        for (r, x) in x.chunks_exact(w.len()).enumerate() {
+            let mut acc = [0.0f32; 16];
+            for (w, x) in w.as_chunks::<16>().0.iter().zip(x.as_chunks::<16>().0) {
+                for i in 0..16 {
+                    acc[i] += w[i] * x[i];
+                }
+            }
+            put(r, acc.iter().sum());
+        }
     }
 }
 
@@ -521,12 +599,12 @@ pub fn gemv_q4n_auto(w: &PackedQ4, x: &[f32], out: &mut [f32]) {
     assert_eq!(x.len(), w.k, "activation length");
     assert_eq!(out.len(), w.n, "output length");
     let acts = Q8Acts::quantize(x);
-    if acts.quality > quality_limit() || !vnni_available() {
+    if acts.quality > quality_limit() {
         log_fallback(w.k, w.n, acts.quality);
         gemv_q4n_f32(w, x, out);
         return;
     }
-    gemv_q4n_vnni(w, &acts, out);
+    gemv_q4n_int(w, &acts, out);
 }
 
 /// Throttled dispatch log: the SPEC contract requires the decision to be
@@ -540,27 +618,21 @@ fn log_fallback(k: usize, n: usize, quality: f32) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if seen.get_or_insert_with(HashSet::new).insert((k, n)) {
         eprintln!(
-            "[mummu] vnni gemv [{k} x {n}]: exact f32 path (act quality {quality:.4}, vnni {})",
-            vnni_available()
+            "[mummu] packed gemv [{k} x {n}]: exact f32 path (act quality {quality:.4})"
         );
     }
 }
 
-/// The VNNI fast path. Rows are split across the rayon pool; each worker
+/// The integer path. Rows are split across the rayon pool; each worker
 /// walks its rows' packed bytes sequentially (the stream the layout was
 /// built for).
 ///
 /// # Panics
 /// If `acts` were quantized from a vector of length other than `w.k`, or if
 /// `out.len() != w.n`.
-pub fn gemv_q4n_vnni(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
+pub fn gemv_q4n_int(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
     assert_eq!(acts.qs.len(), w.k);
     assert_eq!(out.len(), w.n);
-    if !vnni_available() {
-        // Same math, scalar — never wrong, only slower.
-        gemv_q4n_scalar(w, acts, out);
-        return;
-    }
     // Chunk rows so each rayon task amortizes its setup; 16 rows ≈ 40-140 KB
     // of packed stream per task at production K.
     let rows_per_task = 16usize;
@@ -572,23 +644,8 @@ pub fn gemv_q4n_vnni(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
             let mut combined = vec![0.0f32; w.groups()];
             for (i, o) in chunk.iter_mut().enumerate() {
                 let n = n0 + i;
-                // combined[g] = sw(n,g)·sx(g).
-                let rs = w.row_scales(n);
-                for g in 0..combined.len() {
-                    combined[g] = rs[g].to_f32() * acts.scales[g];
-                }
-                // SAFETY: vnni_available() checked above; slices are exactly
-                // k/2 packed bytes, k i8 activations, k/64 chunk pairs.
-                #[cfg(target_arch = "x86_64")]
-                {
-                    *o = unsafe { row_dot_vnni(w.row_qs(n), &acts.qs, &combined) };
-                }
-                // vnni_available() is false off x86_64, so the scalar path returned above.
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = (o, &combined);
-                    unreachable!("VNNI path off x86_64");
-                }
+                combine_scales(w.row_scales(n), &acts.scales, None, &mut combined);
+                *o = row_int(w.row_qs(n), &acts.qs, &combined, None);
             }
         });
 }
@@ -683,58 +740,22 @@ pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chu
     };
     let row_of = |i: usize| rows.map_or(i, |r| r[i]);
     let acts = Q8Acts::quantize(x);
-    if acts.quality > quality_limit() || !vnni_available() {
+    if acts.quality > quality_limit() {
         log_fallback(w.k, w.n, acts.quality);
-        let groups = w.groups();
         out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
-            let mut row = vec![0u8; w.k];
             for (idx, slot) in chunk.iter_mut().enumerate() {
                 let n = row_of(task * 16 + idx);
-                unpack_row(w.row_qs(n), &mut row);
-                let rs = w.row_scales(n);
-                let mut y = 0.0f32;
-                for &c in chunks {
-                    for grp in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
-                        let scale = rs[grp].to_f32();
-                        let mut acc = 0.0f32;
-                        for lane in 0..GROUP {
-                            let kk = grp * GROUP + lane;
-                            // As `gemv_q4n_f32`, term for term.
-                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
-                            acc += prod;
-                        }
-                        let scaled = scale * acc;
-                        y += scaled;
-                    }
-                }
-                *slot = y;
+                *slot = row_f32(w.row_qs(n), w.row_scales(n), x, Some(chunks));
             }
         });
         return;
     }
     out.par_chunks_mut(16).enumerate().for_each(|(t, chunk)| {
         let mut combined = vec![0.0f32; w.groups()];
-        let groups = combined.len();
         for (i, o) in chunk.iter_mut().enumerate() {
             let n = row_of(t * 16 + i);
-            let rs = w.row_scales(n);
-            // Only the read chunks' scales (`2c`, `2c + 1`; `2c` alone is
-            // the tail group).
-            for &c in chunks {
-                for g in [2 * c, 2 * c + 1].into_iter().filter(|&g| g < groups) {
-                    combined[g] = rs[g].to_f32() * acts.scales[g];
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                // SAFETY: vnni_available() checked above; shapes as gemv_q4n_vnni.
-                *o = unsafe { row_dot_vnni_chunks(w.row_qs(n), &acts.qs, &combined, chunks) };
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = (o, &combined);
-                unreachable!("VNNI path off x86_64");
-            }
+            combine_scales(w.row_scales(n), &acts.scales, Some(chunks), &mut combined);
+            *o = row_int(w.row_qs(n), &acts.qs, &combined, Some(chunks));
         }
     });
 }
@@ -749,7 +770,7 @@ pub fn gemv_q4n_auto_sparse(w: &PackedQ4, x: &[f32], rows: Option<&[usize]>, chu
 #[must_use]
 pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
     enum Prep {
-        Vnni(Q8Acts),
+        Int(Q8Acts),
         F32,
     }
     let preps: Vec<Prep> = jobs
@@ -757,11 +778,11 @@ pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
         .map(|(w, x)| {
             assert_eq!(x.len(), w.k, "activation length");
             let acts = Q8Acts::quantize(x);
-            if acts.quality > quality_limit() || !vnni_available() {
+            if acts.quality > quality_limit() {
                 log_fallback(w.k, w.n, acts.quality);
                 Prep::F32
             } else {
-                Prep::Vnni(acts)
+                Prep::Int(acts)
             }
         })
         .collect();
@@ -775,44 +796,16 @@ pub fn gemv_q4n_auto_multi(jobs: &[(&PackedQ4, &[f32])]) -> Vec<Vec<f32>> {
     tasks.into_par_iter().for_each(|(j, n0, chunk)| {
         let (w, x) = jobs[j];
         match &preps[j] {
-            Prep::Vnni(acts) => {
+            Prep::Int(acts) => {
                 let mut combined = vec![0.0f32; w.groups()];
                 for (i, o) in chunk.iter_mut().enumerate() {
-                    let rs = w.row_scales(n0 + i);
-                    for g in 0..combined.len() {
-                        combined[g] = rs[g].to_f32() * acts.scales[g];
-                    }
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        // SAFETY: Vnni only when vnni_available().
-                        *o = unsafe { row_dot_vnni(w.row_qs(n0 + i), &acts.qs, &combined) };
-                    }
-                    #[cfg(not(target_arch = "x86_64"))]
-                    {
-                        let _ = (o, &combined);
-                        unreachable!("VNNI path off x86_64");
-                    }
+                    combine_scales(w.row_scales(n0 + i), &acts.scales, None, &mut combined);
+                    *o = row_int(w.row_qs(n0 + i), &acts.qs, &combined, None);
                 }
             }
             Prep::F32 => {
-                let groups = w.groups();
-                let mut row = vec![0u8; w.k];
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    unpack_row(w.row_qs(n0 + i), &mut row);
-                    let rs = w.row_scales(n0 + i);
-                    let mut y = 0.0f32;
-                    for (grp, sg) in rs[..groups].iter().enumerate() {
-                        let scale = sg.to_f32();
-                        let mut acc = 0.0f32;
-                        for lane in 0..GROUP {
-                            let kk = grp * GROUP + lane;
-                            let prod = (f32::from(row[kk]) - 8.0) * x[kk];
-                            acc += prod;
-                        }
-                        let scaled = scale * acc;
-                        y += scaled;
-                    }
-                    *slot = y;
+                for (i, o) in chunk.iter_mut().enumerate() {
+                    *o = row_f32(w.row_qs(n0 + i), w.row_scales(n0 + i), x, None);
                 }
             }
         }
@@ -917,32 +910,12 @@ pub fn gemv_q4n_scalar(w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
 pub fn gemv_q4n_f32(w: &PackedQ4, x: &[f32], out: &mut [f32]) {
     assert_eq!(x.len(), w.k);
     assert_eq!(out.len(), w.n);
-    let groups = w.groups();
-    out.par_chunks_mut(16)
-        .enumerate()
-        .for_each(|(task, chunk)| {
-            let mut row = vec![0u8; w.k];
-            for (idx, slot) in chunk.iter_mut().enumerate() {
-                let row_idx = task * 16 + idx;
-                unpack_row(w.row_qs(row_idx), &mut row);
-                let rs = w.row_scales(row_idx);
-                let mut y = 0.0f32;
-                for (grp, sg) in rs[..groups].iter().enumerate() {
-                    let scale = sg.to_f32();
-                    let mut acc = 0.0f32;
-                    for lane in 0..GROUP {
-                        let kk = grp * GROUP + lane;
-                        // Two roundings on purpose: this is the exact
-                        // reference the dispatch tests compare bitwise.
-                        let prod = (f32::from(row[kk]) - 8.0) * x[kk];
-                        acc += prod;
-                    }
-                    let scaled = scale * acc;
-                    y += scaled;
-                }
-                *slot = y;
-            }
-        });
+    out.par_chunks_mut(16).enumerate().for_each(|(task, chunk)| {
+        for (idx, slot) in chunk.iter_mut().enumerate() {
+            let n = task * 16 + idx;
+            *slot = row_f32(w.row_qs(n), w.row_scales(n), x, None);
+        }
+    });
 }
 
 /// Per-row hard bound on the fast path's activation-quantization error.
@@ -1030,12 +1003,12 @@ pub fn gemm_q4n_auto(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
         return;
     }
     let acts = Q8ActsBatch::quantize(x, m, w.k);
-    if acts.worst_quality > quality_limit() || !vnni_available() {
+    if acts.worst_quality > quality_limit() {
         log_fallback(w.k, w.n, acts.worst_quality);
         gemm_q4n_f32(w, x, m, out);
         return;
     }
-    gemm_q4n_vnni(w, &acts, out);
+    gemm_q4n_int(w, &acts, out);
 }
 
 /// Row-block width the VNNI GEMM holds in registers: 8 f32 accumulators of
@@ -1061,13 +1034,9 @@ const GEMM_PANEL: usize = 64;
 /// # Panics
 /// If `out.len() != m * w.n` for the batch's `m` rows, or if any
 /// activation row was quantized from a vector of length other than `w.k`.
-pub fn gemm_q4n_vnni(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
+pub fn gemm_q4n_int(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
     let m = acts.rows.len();
     assert_eq!(out.len(), m * w.n, "output batch shape");
-    if !vnni_available() {
-        gemm_q4n_scalar(w, acts, out);
-        return;
-    }
     for r in &acts.rows {
         assert_eq!(r.qs.len(), w.k, "activation row length");
     }
@@ -1111,31 +1080,29 @@ pub fn gemm_q4n_vnni(w: &PackedQ4, acts: &Q8ActsBatch, out: &mut [f32]) {
                         dst[g] = rsf[g] * sx[g];
                     }
                 }
-                // SAFETY: vnni_available() checked; slices sized by the
-                // asserts above; each (row, col) written exactly once.
-                #[cfg(target_arch = "x86_64")]
-                unsafe {
-                    let mut ys = [0.0f32; GEMM_MR];
-                    row_dot_vnni_mr(
-                        w.row_qs(col),
-                        &acts.rows[mb..mb + mrl],
-                        &combined,
-                        groups,
-                        &mut ys[..mrl],
-                    );
-                    for (r, &y) in ys[..mrl].iter().enumerate() {
-                        *out_ptr.0.add((mb + r) * n + col) = y;
-                    }
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = (&combined, &out_ptr);
-                    unreachable!("VNNI path off x86_64");
+                let mut ys = [0.0f32; GEMM_MR];
+                rows_int(w.row_qs(col), &acts.rows[mb..mb + mrl], &combined, groups, &mut ys[..mrl]);
+                for (r, &y) in ys[..mrl].iter().enumerate() {
+                    // SAFETY: each (row, col) is written exactly once.
+                    unsafe { *out_ptr.0.add((mb + r) * n + col) = y };
                 }
             }
             mb += mrl;
         }
     });
+}
+
+/// [`row_int`] of one weight row against each of `act_rows` (up to
+/// [`GEMM_MR`]), their scales in rows of `groups`.
+fn rows_int(qs: &[u8], act_rows: &[Q8Acts], combined: &[f32], groups: usize, ys: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if vnni_available() {
+        // SAFETY: the features were detected; the caller sized the slices.
+        return unsafe { row_dot_vnni_mr(qs, act_rows, combined, groups, ys) };
+    }
+    for ((a, c), y) in act_rows.iter().zip(combined.chunks_exact(groups)).zip(ys) {
+        *y = row_int(qs, &a.qs, c, None);
+    }
 }
 
 /// One weight row against up to [`GEMM_MR`] activation rows: the m=1
@@ -1252,21 +1219,11 @@ pub fn gemm_q4n_f32(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
                     wf[kk] = (f32::from(row[kk]) - 8.0) * scale;
                 }
             }
-            for ri in 0..m {
-                let xr = &x[ri * w.k..(ri + 1) * w.k];
-                let mut acc = 0.0f32;
-                for kk in 0..w.k {
-                    // Two roundings on purpose: this is the exact reference
-                    // the dispatch tests compare bitwise.
-                    let prod = wf[kk] * xr[kk];
-                    acc += prod;
-                }
+            dots(&wf, x, &mut |ri, y| {
                 // SAFETY: each (ri, col) is written exactly once by the one
                 // task owning `col`.
-                unsafe {
-                    *out_ptr.0.add(ri * n + col) = acc;
-                }
-            }
+                unsafe { *out_ptr.0.add(ri * n + col) = y };
+            });
         }
     });
 }
@@ -1331,7 +1288,7 @@ pub fn calibrate_split() -> u8 {
 /// [`calibrate_split`]).
 pub fn gemv_q4n_split(s: u8, w: &PackedQ4, acts: &Q8Acts, out: &mut [f32]) {
     let _ = s;
-    gemv_q4n_vnni(w, acts, out);
+    gemv_q4n_int(w, acts, out);
 }
 
 #[cfg(test)]
@@ -1427,18 +1384,14 @@ mod tests {
     /// VNNI and scalar compute the same integer dots — results agree to fold
     /// order (1e-5 relative).
     #[test]
-    fn vnni_matches_scalar() {
-        if !vnni_available() {
-            eprintln!("[skip] no AVX-512 VNNI on this host");
-            return;
-        }
+    fn integer_path_matches_scalar() {
         for (k, n) in [(64, 16), (128, 33), (192, 5), (5120, 64)] {
             let vals = wave(k * n, 0.13);
             let w = PackedQ4::from_f32(&vals, k, n);
             let x = wave(k, 0.007);
             let acts = Q8Acts::quantize(&x);
             let mut simd = vec![0.0f32; n];
-            gemv_q4n_vnni(&w, &acts, &mut simd);
+            gemv_q4n_int(&w, &acts, &mut simd);
             let mut scalar = vec![0.0f32; n];
             gemv_q4n_scalar(&w, &acts, &mut scalar);
             let scale = scalar.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
@@ -1451,6 +1404,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The portable integer loop is the scalar reference bit for bit, with
+    /// and without a tail group, whole and chunk by chunk; the exact loop
+    /// matches a textbook sum and skips zero chunks without a trace.
+    #[test]
+    fn portable_rows_match_their_references() {
+        for (k, n) in [(32, 3), (64, 5), (96, 4), (320, 7), (4096 + 32, 2)] {
+            let w = PackedQ4::from_f32(&wave(k * n, 0.13), k, n);
+            let mut x = wave(k, 0.007);
+            if k > CHUNK {
+                x[..CHUNK].fill(0.0);
+            }
+            let acts = Q8Acts::quantize(&x);
+            let deq = w.dequantize();
+            let mut want = vec![0.0f32; n];
+            gemv_q4n_scalar(&w, &acts, &mut want);
+            let some: Vec<usize> = (usize::from(k > CHUNK)..k.div_ceil(CHUNK)).collect();
+            for i in 0..n {
+                let mut combined = vec![0.0f32; w.groups()];
+                combine_scales(w.row_scales(i), &acts.scales, None, &mut combined);
+                for chunks in [None, Some(&some[..])] {
+                    let mut y = 0.0;
+                    row_int_loop(w.row_qs(i), &acts.qs, &combined, chunks, &mut y);
+                    assert_eq!(y.to_bits(), want[i].to_bits(), "[{k}x{n}] row {i}, {chunks:?}");
+                }
+                let whole = row_f32(w.row_qs(i), w.row_scales(i), &x, None);
+                assert_eq!(whole.to_bits(), row_f32(w.row_qs(i), w.row_scales(i), &x, Some(&some)).to_bits());
+                let sum: f64 = (0..k).map(|j| f64::from(deq[j * n + i]) * f64::from(x[j])).sum();
+                assert!((f64::from(whole) - sum).abs() < 1e-4, "[{k}x{n}] row {i}: {whole} vs {sum}");
+            }
+        }
+    }
+
+    /// Prints the time of one 4096-wide row on each kernel this CPU has.
+    #[test]
+    #[ignore = "timing measurement"]
+    fn row_kernels_bench() {
+        let (k, n) = (4096usize, 1usize);
+        let w = PackedQ4::from_f32(&wave(k * n, 0.13), k, n);
+        let x = wave(k, 0.007);
+        let acts = Q8Acts::quantize(&x);
+        let mut combined = vec![0.0f32; w.groups()];
+        combine_scales(w.row_scales(0), &acts.scales, None, &mut combined);
+        let time = |name: &str, f: &mut dyn FnMut() -> f32| {
+            let best = (0..300)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    (0..50).for_each(|_| {
+                        std::hint::black_box(f());
+                    });
+                    t.elapsed().as_nanos() / 50
+                })
+                .min();
+            println!("{name}: {best:?} ns");
+        };
+        time("integer, chosen", &mut || row_int(w.row_qs(0), &acts.qs, &combined, None));
+        time("integer, portable", &mut || {
+            let mut y = 0.0;
+            row_int_loop(w.row_qs(0), &acts.qs, &combined, None, &mut y);
+            y
+        });
+        time("exact", &mut || row_f32(w.row_qs(0), w.row_scales(0), &x, None));
+        let mut out = [0.0f32];
+        time("scalar integer", &mut || {
+            gemv_q4n_scalar(&w, &acts, &mut out);
+            out[0]
+        });
+        time("exact, serial sums (before)", &mut || {
+            let mut row = vec![0u8; k];
+            unpack_row(w.row_qs(0), &mut row);
+            let mut y = 0.0f32;
+            for (g, s) in w.row_scales(0).iter().enumerate() {
+                let mut acc = 0.0f32;
+                for j in g * GROUP..(g + 1) * GROUP {
+                    acc += (f32::from(row[j]) - 8.0) * x[j];
+                }
+                y += s.to_f32() * acc;
+            }
+            y
+        });
     }
 
     /// End-to-end against a plain f32 GEMV on the dequantized weights, at the
@@ -1557,18 +1591,14 @@ mod tests {
     /// agreement to f32 fold order, across row-block and panel boundaries
     /// (m and n chosen to exercise partial blocks on both axes).
     #[test]
-    fn gemm_vnni_matches_scalar() {
-        if !vnni_available() {
-            eprintln!("[skip] no AVX-512 VNNI on this host");
-            return;
-        }
+    fn gemm_int_matches_scalar() {
         for (k, n, m) in [(64, 16, 2), (128, 96, 8), (192, 130, 11), (5120, 80, 9)] {
             let vals = wave(k * n, 0.171);
             let w = PackedQ4::from_f32(&vals, k, n);
             let x = wave(m * k, 0.0077);
             let acts = Q8ActsBatch::quantize(&x, m, k);
             let mut simd = vec![0.0f32; m * n];
-            gemm_q4n_vnni(&w, &acts, &mut simd);
+            gemm_q4n_int(&w, &acts, &mut simd);
             let mut scalar = vec![0.0f32; m * n];
             gemm_q4n_scalar(&w, &acts, &mut scalar);
             let scale = scalar.iter().fold(1e-6f32, |mx, v| mx.max(v.abs()));

@@ -2945,11 +2945,9 @@ mod knob_tests {
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
         assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
-        if crate::flex::kernels::vnni_available() {
-            let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
-            let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
-            assert!(l < t, "the limit is raced before twin vs i8");
-        }
+        let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
+        let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
+        assert!(l < t, "the limit is raced before twin vs i8");
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
