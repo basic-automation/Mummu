@@ -56,6 +56,11 @@ fn a_model_answers_on_any_thread() {
                 let dev = mummu::backend::cuda_device();
                 let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
                 ob.graph.static_on.store(true, Ordering::Relaxed);
+                // As auto leaves it: forwards run on the graph's own pools.
+                for pool in [&ob.graph.pool, &ob.graph.prefill_pool] {
+                    let workers = rayon::ThreadPoolBuilder::new().num_threads(4).build().expect("pool");
+                    *pool.write().expect("unshared") = Some(std::sync::Arc::new(workers));
+                }
                 Box::new(ob.graph)
             })
         })

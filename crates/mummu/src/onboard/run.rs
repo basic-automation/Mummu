@@ -285,8 +285,11 @@ impl Graph {
             // A decode step as one parallel region, where auto raced it
             // faster and the machine is as quiet as it was then.
             let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
+            // The worker is another thread: the caller's device stream goes
+            // with the forward.
+            let stream = crate::home::current_stream();
             return p.install(|| {
-                let run = || self.run_scoped(ids, embeds, past, cache, device, until);
+                let run = || crate::home::on_stream(stream, || self.run_scoped(ids, embeds, past, cache, device, until));
                 if team { crate::flex::team::scoped(run) } else { run() }
             });
         }

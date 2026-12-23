@@ -78,10 +78,13 @@ pub struct Stored {
     entries: HashMap<ParamId, String>,
 }
 
-impl From<Graph> for Stored {
-    fn from(graph: Graph) -> Self {
-        Self { graph, pack: None, entries: HashMap::new() }
-    }
+/// `graph`, all of it on `device`.
+fn whole(graph: Graph, device: &Device) -> Stored {
+    let mut m = Stored { graph, pack: None, entries: HashMap::new() };
+    // Said on every node: one left to follow the run's device would look for
+    // its weights there once other layers have moved.
+    set_devices(&mut m.graph, &Layout::on(device, &|_| Precision::F32));
+    m
 }
 
 impl Stored {
@@ -91,7 +94,7 @@ impl Stored {
     /// As [`crate::onboard::onboard_gguf`].
     pub fn open_gguf(path: &Path, device: &Device) -> Result<Self, String> {
         taking(device);
-        Ok(crate::onboard::onboard_gguf(path, device, crate::onboard::Options::default())?.graph.into())
+        Ok(whole(crate::onboard::onboard_gguf(path, device, crate::onboard::Options::default())?.graph, device))
     }
 
     /// A safetensors checkpoint directory, by its `config.json`.
@@ -111,7 +114,7 @@ impl Stored {
             Some("olmoe") => ingest::olmoe(&olmoe::load_from_dir(dir, device).map_err(|e| e.to_string())?),
             other => return Err(format!("no safetensors loader for model type {other:?}")),
         };
-        Ok(graph.into())
+        Ok(whole(graph, device))
     }
 
     /// A `.mummu` pack laid out as `layout` says.
@@ -153,8 +156,7 @@ impl Stored {
         layer_nodes(&self.graph).len()
     }
 
-    /// The device layer `l` runs on; `None` past the trunk, or when the
-    /// layer simply follows the run's device.
+    /// The device layer `l` runs on; `None` past the trunk.
     #[must_use]
     pub fn layer_device(&self, l: usize) -> Option<Device> {
         self.graph.nodes[layer_nodes(&self.graph).get(l)?.start].device.clone()

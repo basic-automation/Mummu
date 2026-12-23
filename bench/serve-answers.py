@@ -102,7 +102,7 @@ def check(s):
 
     def ask(label, messages, want, **more):
         try:
-            text, ttft, _, _ = s.chat(messages, **more)
+            text, ttft, _, _ = s.chat(messages, **{"tokens": 200, **more})
         except Exception as e:  # any failure is a finding
             text, ttft = f"<{type(e).__name__}: {e}>", 0
         ok = want(text) if callable(want) else any(w in text.lower() for w in want)
