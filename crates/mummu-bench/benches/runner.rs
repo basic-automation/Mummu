@@ -19,7 +19,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use mummu::backend::inventory;
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2::{self, LoadedQwen2};
+use mummu::onboard::Graph;
 use tokenizers::Tokenizer;
 
 /// Decode steps timed per criterion sample: long enough to amortize per-step
@@ -72,7 +72,7 @@ fn bench_qwen2_on(
         "{group_name}: device computes in {:?}, not the {expect_dtype:?} this row claims",
         mummu::backend::float_dtype(device)
     );
-    let loaded: LoadedQwen2 = qwen2::load_from_dir(dir, device).expect("weights load checked");
+    let loaded: Graph = mummu::onboard::onboard_dir(dir, device).expect("weights load checked");
     let ids = prompt_ids(dir);
 
     // TTFT: fresh cache, full prefill, first token argmax (the id readback is

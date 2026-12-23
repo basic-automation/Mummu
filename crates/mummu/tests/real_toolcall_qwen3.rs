@@ -16,7 +16,6 @@ use std::path::PathBuf;
 
 use mummu::chat::{ChatMl, ToolSpec, Turn, parse_tool_calls};
 use mummu::models::CausalLm;
-use mummu::models::qwen3;
 use mummu::tok_config::{TokenizerConfig, ToolCallConvention};
 use tokenizers::Tokenizer;
 
@@ -68,7 +67,7 @@ async fn qwen3_emits_a_parseable_hermes_tool_call() {
         .to_vec();
 
     let device = mummu::backend::gpu_device();
-    let loaded = qwen3::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     // Generous budget: Qwen3 may emit a <think>…</think> block before the call.
     let ids = loaded
         .greedy_generate(&prompt, 512, &device)

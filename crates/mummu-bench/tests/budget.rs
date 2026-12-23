@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::f64_from_usize;
 use tokenizers::Tokenizer;
 
@@ -65,7 +64,7 @@ async fn qwen2_stays_inside_its_perf_budgets() {
     assert!(ids.len() >= 16, "budget prompt suspiciously short");
 
     let device = mummu::backend::gpu_device();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
 
     // Warm-up: first-run autotune + pipeline compilation must not count.
     let mut cache = loaded.new_cache();

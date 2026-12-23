@@ -1,7 +1,7 @@
 //! Teacher-forced per-op comparison against a FULL-precision llama.cpp dump:
 //! a parity DIAGNOSTIC, off unless `MUMMU_TRACE=teacher=<dump dir>`. Any graph node carrying a
-//! [`super::ir::Tag`] is taught/compared under its tag's name; the qwen4exp
-//! ingest tags its nodes with llama.cpp's names.
+//! [`super::ir::Tag`] is taught/compared under its tag's name; [`super::build`]
+//! tags its nodes with llama.cpp's names.
 //!
 //! Why: the first-forward gate compares tail logprobs at -15..-20 nats after
 //! 48 layers of llama.cpp's activation-quantization noise, which cannot tell a

@@ -35,7 +35,7 @@ yields its worker instead of parking it:
 use std::path::Path;
 
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
+use mummu::onboard;
 
 async fn answer(prompt: &[u32]) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
     // The runtime probe picks the GPU when there is one, the CPU otherwise.
@@ -45,9 +45,10 @@ async fn answer(prompt: &[u32]) -> Result<Vec<u32>, Box<dyn std::error::Error>> 
         mummu::backend::cpu_device()
     };
 
-    // A directory holding config.json / tokenizer.json / model.safetensors.
-    let dir = Path::new("path/to/qwen2.5-1.5b-instruct");
-    let model = qwen2::load_from_dir(dir, &device)?;
+    // A GGUF, or a directory holding config.json / tokenizer.json /
+    // *.safetensors. The architecture is read off the file.
+    let path = Path::new("path/to/qwen2.5-1.5b-instruct");
+    let model = onboard::open(path, &device)?;
 
     // `prompt` is token ids from the checkpoint's own tokenizer.
     Ok(model.greedy_generate(prompt, 32, &device).await?)
@@ -121,15 +122,13 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   real tokenizer) and `check_eos_agrees` (`config.json`'s `eos_token_id` must match the resolved EOS).
   Cross-checked on real weights: all 26 of Qwen3-0.6B's added-token ids agree byte-for-byte with
   `tokenizer.json`, and its `config.json` EOS 151645 agrees with the resolved `<|im_end|>`. The safetensors
-  loaders **enforce all of this at load**: `load_from_dir` (Qwen2/Qwen3/LFM2.5) runs the gate right after
+  loaders **enforce all of this at load**: `onboard::onboard_dir` runs the gate right after
   `config.json` parses and before any weights are read — a sibling `tokenizer_config.json` whose EOS
   disagrees with `config.json`, whose chat-template speaks a different tool-call convention than the
   family's renderer, or — when a `tokenizer.json` sits beside it — whose declared added-token ids don't
   match that real tokenizer, is a loud `ImportError::Inconsistent` instead of a model that silently
   mis-stops, mis-templates, or mis-tokenizes. Both sibling files are optional (a GGUF-derived dir has
-  neither → no behavior change). On a successful safetensors load the parsed `TokenizerConfig` is surfaced
-  on the returned `Loaded{Qwen2,Qwen3,Lfm2}` struct (`tokenizer_config`), so a consumer reads config-driven
-  EOS/BOS/PAD ids straight off the model; a GGUF load surfaces `None` (self-contained).
+  neither → no behavior change).
 - **Fallback chat renderer for un-ported models** (optional feature `jinja-template`) —
   `mummu::template::ImportedTemplate` renders a checkpoint's **own** imported `chat_template` Jinja, so a
   model whose family has no hardcoded renderer is still promptable from the authority on its prompt
@@ -170,25 +169,15 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   blocks whole (its per-head q/k RMSNorm, absent qkv bias, and decoupled `head_dim` were all already
   supported), loads from safetensors **and** a single Q4_K_M GGUF, and handles Qwen3's `<think>`
   reasoning mode.
-- **Mixture-of-experts** — `nn::SparseMoe` is a softmax top-k router over a **fused expert bank**
-  (`[experts, out, in]` — the row-major twin of GGUF's `ffn_*_exps`, so 64 experts load as three
-  tensors per layer, not 192); `models::olmoe` drives it config-first off `olmoe.*` GGUF metadata.
-  **OLMoE-1B-7B** (64 experts, top-8 routing, 1B active / 7B total) runs from the one official
-  4.21 GB Q4_K_M file — 16 layers × 64 experts loaded and "2 + 2 equals 4." greedy-decoded at
-  1.15 s/token on the CPU backend (~28 GB f32 resident; a 16 GB card waits on keep-quantized VRAM,
-  tracked in P9). Attention learned OLMoE's whole-projection q/k RMSNorm placement, inferred from the
-  loaded norm's own width, so every existing checkpoint loads byte-unchanged.
-  It also loads from the **HF safetensors** release, where the 64 experts are stored as separate
-  tensors across three shards: the importer fuses `experts.{0..63}.{gate,up,down}_proj` into the same
-  `[64, 1024, 2048]` banks, in numeric (not lexicographic) member order, validating group completeness
-  before reading a payload byte. Proven on the real 13.84 GB bf16 checkpoint — 16 layers checked-loaded
-  in 136.1 s, and layer 5 / expert 37's `gate_proj` read straight from the raw shard bytes is
-  **bit-identical to slot 37 of the fused bank across all 2 097 152 values**. The fuse streams to a
-  temp file rather than RAM, so a checkpoint this size costs the model's footprint, not the model plus
-  a second copy of itself. The **GGUF** path streams the same way: its dequant plans the whole output
-  before reading a payload byte, then writes header + f32 tensors straight to a temp file that
-  `burn-store` mmaps back, so loading the 1B-7B costs **26.5 GB of measured private commit — the model
-  alone** — where the old in-RAM dequant paid for the payload twice on top of it.
+- **One loader for language models** — `mummu::onboard` reads what a model is made of off its header (the
+  tensors present, their shapes, the metadata) and builds it from the shared blocks: attention with or
+  without bias, q/k norm, output gate or sparse indexer; short convolutions; Gated DeltaNet; dense or routed
+  feed-forward parts; shared experts; residual streams; n-gram rows; draft layers; tied heads. A GGUF (split
+  or not) and a safetensors directory (sharded or not) go through the same code. An architecture it has never
+  heard of loads when it is made of these blocks; a tensor or a setting none of them takes is refused by name.
+- **Mixture-of-experts** — every feed-forward part is rows of one expert pool: a routed layer's experts as the
+  file stores them (stacked, or one tensor each across shards), a dense layer's converted on load. Expert
+  weights are windows of the mapped file, so a routed model costs its own size to load.
 - **All three models are parity-verified** — the two-leg P7 gate passes for Qwen2.5-1.5B on the
   reference GPU: single-forward top-5 logits match a Candle f32 reference (max |Δlogit| 2.7e-5,
   `tests/parity_qwen2.rs` + the committed `tools/candle-probe` fixture) and a 24-token greedy sequence
@@ -295,15 +284,15 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   disk usage, and traversal-safe removal; model switching rides `ModelSlot`.
 - **GGUF import, end to end** — `mummu::gguf` parses the llama.cpp container (typed, bounded metadata;
   fully validated tensor table) and dequantizes **every storage dtype** (F32/F16/BF16, the legacy
-  Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks, and the Q2_K–Q6_K superblocks) to f32; `qwen2::load_from_gguf`
-  turns the one file into a running model — hyperparameters from the GGUF metadata, weights bridged
-  through the same checked-load pipeline as safetensors (tied *and* untied lm-heads). Proven against
+  Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks, and the Q2_K–Q6_K superblocks) to f32; `onboard::open`
+  turns the one file into a running model — hyperparameters from the GGUF metadata, block-quantized
+  weights mapped and run as stored (tied *and* untied lm-heads). Proven against
   the model's true weights (`tests/real_gguf.rs`): F32 norms **bit-exact** vs the bf16 safetensors of
   the same checkpoint, Q4_K rows at cosine 0.9975, and the real Qwen2.5-1.5B **Q4_K_M file greedy-decodes
   "2+2 equals 4." on the GPU** with first-token top-1 identical to the bf16 build (logit cosine 0.977).
   The tokenizer comes from the GGUF too (`tokenizer_from_gguf`: per-family pre-regex → ByteLevel → BPE,
   byte-identical ids vs the checkpoint's `tokenizer.json`) — **one .gguf file is the whole model**.
-  Works for the **LFM2.5 hybrid** as well (`lfm2::load_from_gguf`: layer kinds from the per-layer
+  Works for the **LFM2.5 hybrid** as well (`onboard::open`: layer kinds from the per-layer
   kv-head array, conv kernels un-squeezed bit-exactly): the official LiquidAI Q4_K_M greedy-decodes
   "2 + 2 equals 4." with top-1 identical to bf16 (logit cosine 0.991). Next: keep-quantized VRAM
   (tracked in P9). *(2026-09-22)* **Ternary checkpoints in a folded Hadamard basis** — the Prism ML
@@ -343,9 +332,8 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   (`modules.json`, `1_Pooling/`, `config_sentence_transformers.json`), which the hub downloader now
   fetches beside the weights, and a custom task instruction is spliced into the checkpoint's own prompt
   shape (Qwen3-Embedding's `Query:` vs harrier's `Query: ` — one byte apart, both kept). Sharded
-  safetensors load shard by shard (`import::load_checked_shards`: a param is missing only when no shard
-  has it). `mummu::rerank::Reranker` scores (query, document) pairs with Qwen3-Reranker exactly as its
-  template renders them, computing only the two head rows it reads (`LoadedQwen3::head_rows`, of
+  safetensors load by the same code (a tensor is missing only when no shard has it). `mummu::rerank::Reranker` scores (query, document) pairs with Qwen3-Reranker exactly as its
+  template renders them, computing only the two head rows it reads (`Graph::head_rows`, of
   151 669). `mummu::rag` is the model-free glue: sentence-respecting chunking with overlaps that open on
   a whole sentence, an exact cosine `Index` with an atomic on-disk format, and the grounding system
   prompt (numbered sources, cite inline, say so when the sources do not hold the answer). Catalog

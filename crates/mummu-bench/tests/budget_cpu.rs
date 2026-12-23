@@ -13,7 +13,6 @@ use std::time::Instant;
 
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::f64_from_usize;
 use tokenizers::Tokenizer;
 
@@ -46,7 +45,7 @@ async fn qwen2_05b_cpu_decode_stays_inside_its_budget() {
         .to_vec();
 
     let device = mummu::backend::cpu_device();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
 
     // Prefill (uncounted warm-up: first-run dispatch paths), then time decode.
     let mut cache = loaded.new_cache();

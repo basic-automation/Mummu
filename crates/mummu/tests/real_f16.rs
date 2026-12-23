@@ -21,7 +21,6 @@ use std::path::PathBuf;
 
 use mummu::backend::inventory;
 use mummu::models::CausalLm;
-use mummu::models::{qwen2, qwen3};
 use tokenizers::Tokenizer;
 
 fn qwen2_dir() -> Option<PathBuf> {
@@ -61,7 +60,7 @@ async fn qwen2_decodes_coherently_in_f16_on_gpu() {
     // FloatCastAdapter (load_from_dir targets the backend float dtype).
     let device =
         mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("f16 weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("f16 weights load checked");
 
     // Claim 3 (coherent output): greedy still answers arithmetic.
     let start = std::time::Instant::now();
@@ -115,9 +114,9 @@ async fn real_qwen3_decodes_coherently_in_f16() {
         .to_vec();
 
     // bf16 -> f16 on load; the build must not NaN through the qk-norm + softmax.
-    let model = qwen3::load_from_dir(&dir, &device).expect("f16 weights load checked");
+    let model = mummu::onboard::onboard_dir(&dir, &device).expect("f16 weights load checked");
     let smoke = model
-        .sanity_check(&prompt, model.config.vocab_size, &device)
+        .sanity_check(&prompt, model.vocab, &device)
         .await
         .expect("f16 forward is finite and non-degenerate (no overflow to NaN)");
     eprintln!(
@@ -196,7 +195,7 @@ async fn qwen3_4b_gguf_downloads_and_emits_a_tool_call_in_f16() {
 
     let device =
         mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
-    let model = mummu::models::qwen3::load_from_gguf(&path, &device).expect("checked f16 load");
+    let model = mummu::onboard::open(&path, &device).expect("checked f16 load");
     // Generous budget: the 4B thinks before calling the tool.
     let ids = model
         .greedy_generate(&prompt, 512, &device)

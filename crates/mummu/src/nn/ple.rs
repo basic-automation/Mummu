@@ -26,7 +26,7 @@
 //! header's multipliers, prime head vocabularies and offsets from the
 //! transformers seed and asserts they equal the shipped GGUF's.
 //!
-//! The window-reset token is `qwen4exp.ple.eos_token_id` (248044 in the
+//! The window-reset token is `ple.eos_token_id` (248044 in the
 //! shipped file), NOT the tokenizer EOS (`tokenizer.ggml.eos_token_id`,
 //! 248046): the two differ, and hashing with the wrong one silently selects
 //! wrong rows after every document boundary.
@@ -169,7 +169,7 @@ pub struct PleHash {
     pub head_vocab_sizes: Vec<u64>,
     /// Start of each head's slice of the table.
     pub head_offsets: Vec<u64>,
-    /// The window-reset token (`qwen4exp.ple.eos_token_id`).
+    /// The window-reset token (`ple.eos_token_id`).
     pub eos: u32,
 }
 
@@ -242,20 +242,22 @@ impl PleHash {
         })
     }
 
-    /// The hash parameters from a qwen4exp header's `qwen4exp.ple.*` keys.
+    /// The hash parameters from a header's `{architecture}.ple.*` keys.
     ///
-    /// The reset token is read from `qwen4exp.ple.eos_token_id` and a missing
+    /// The reset token is read from `ple.eos_token_id` and a missing
     /// key is an error — falling back to the tokenizer EOS would pick a
     /// different id (248046 vs 248044 in the shipped file) and silently hash
     /// wrong rows after every EOS.
     ///
     /// # Errors
     ///
-    /// A `qwen4exp.ple.*` key or array that is missing, not a non-negative
+    /// A `ple.*` key or array that is missing, not a non-negative
     /// integer, past the header bound, or (for the reset token) not a
     /// `u32`; then everything [`Self::new`] refuses.
     pub fn from_gguf(f: &GgufFile) -> Result<Self, String> {
+        let arch = f.architecture().unwrap_or_default();
         let uint = |key: &str| -> Result<u64, String> {
+            let key = &format!("{arch}.ple.{key}");
             let v = f
                 .get(key)
                 .ok_or_else(|| format!("GGUF metadata missing {key}"))?;
@@ -267,6 +269,7 @@ impl PleHash {
             usize::try_from(uint(key)?).map_err(|_| format!("{key} does not fit usize"))
         };
         let array = |key: &str| -> Result<Vec<u64>, String> {
+            let key = &format!("{arch}.ple.{key}");
             let vals = f
                 .get(key)
                 .and_then(GgufValue::as_array)
@@ -285,14 +288,14 @@ impl PleHash {
                 })
                 .collect()
         };
-        let eos = u32::try_from(uint("qwen4exp.ple.eos_token_id")?)
-            .map_err(|_| "qwen4exp.ple.eos_token_id does not fit u32".to_string())?;
+        let eos = u32::try_from(uint("eos_token_id")?)
+            .map_err(|_| "ple.eos_token_id does not fit u32".to_string())?;
         Self::new(
-            usize_at("qwen4exp.ple.ngram_size")?,
-            usize_at("qwen4exp.ple.heads_per_ngram")?,
-            array("qwen4exp.ple.layer_multipliers")?,
-            array("qwen4exp.ple.head_vocab_sizes")?,
-            array("qwen4exp.ple.head_offsets")?,
+            usize_at("ngram_size")?,
+            usize_at("heads_per_ngram")?,
+            array("layer_multipliers")?,
+            array("head_vocab_sizes")?,
+            array("head_offsets")?,
             eos,
         )
     }

@@ -1064,7 +1064,7 @@ fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Resul
     Ok(())
 }
 
-/// [`place`] for a graph whose family loader put the trunk on a device: its
+/// [`place`] for a graph whose weights were loaded onto a device: its
 /// experts, by the weights id their file's blocks are registered under.
 pub(super) fn place_loaded(g: &mut Graph) {
     let Some((device, id)) = routed(g).next().map(|r| {
@@ -1631,11 +1631,10 @@ pub(crate) fn plan_by_size(g: &Graph, room: u64) -> (Vec<bool>, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{qwen2, qwen35};
-    use crate::onboard::ingest;
+    use crate::onboard::toys::Toy;
 
     fn hybrid() -> Graph {
-        ingest::qwen35(&qwen35::toy_for_tests(&crate::backend::cpu_device()))
+        Toy::delta().graph(&crate::backend::cpu_device())
     }
 
     /// Keys and values grow with the context, recurrent state does not, and
@@ -1649,7 +1648,7 @@ mod tests {
         assert_eq!(at(4096) - at(2048), grown / 2, "keys and values, per token");
         assert!(at(2048) > grown / 2, "and recurrent state beside them, once");
         assert!(reserve(&g, 16_384, &host, 0) - at(16_384) > reserve(&g, 4096, &host, 0) - at(4096));
-        let only_kv = ingest::qwen2(&qwen2::toy_for_tests(32, &host));
+        let only_kv = Toy::plain().graph(&host);
         assert_eq!(only_kv.static_bytes(1, 4096, &host), 2 * only_kv.static_bytes(1, 2048, &host));
     }
 
@@ -1787,7 +1786,7 @@ mod memory_tests {
         let host = crate::backend::cpu_device();
         let Some(gpu) = crate::auto::accelerator(&host) else { return };
         let Some(pools) = gpu.memory_pool_report() else { return };
-        let g = crate::onboard::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &host));
+        let g = crate::onboard::toys::Toy::plain().graph(&host);
         let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);
         assert!(reserve(&g, IDLE_CTX, &gpu, 0) >= largest);
         assert_eq!(reserve(&g, IDLE_CTX, &gpu, 1 << 50), 1 << 50, "never less than was seen");

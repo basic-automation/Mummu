@@ -30,7 +30,6 @@ use std::path::PathBuf;
 
 use llama_ref::{LlamaServer, logprobs_at};
 use mummu::models::CausalLm;
-use mummu::models::lfm2;
 use tokenizers::Tokenizer;
 
 const PROMPT: &str = "List the first five prime numbers.";
@@ -151,7 +150,7 @@ fn first_forward_leg(tier: &Tier) {
     );
 
     let device = mummu::backend::gpu_device();
-    let loaded = lfm2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let mut cache = loaded.new_cache();
     let logits = loaded
         .forward(&ids, 0, &mut cache, &device)
@@ -201,7 +200,7 @@ async fn greedy_leg(tier: &Tier) {
         .expect("reference completion");
 
     let device = mummu::backend::gpu_device();
-    let loaded = lfm2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let out_ids = loaded
         .greedy_generate(&ids, MAX_TOKENS, &device)
         .await

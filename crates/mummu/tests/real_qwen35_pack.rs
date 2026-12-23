@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use burn::tensor::Tensor;
 use mummu::disk::{self, Remote, Stored};
 use mummu::models::CausalLm;
-use mummu::models::qwen35;
+use mummu::onboard::Graph;
 use mummu::pack::{Pack, Precision};
 use mummu::quant::QuantPolicy;
 
@@ -110,8 +110,7 @@ fn qwen35_pack_round_trips_every_level() {
     };
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");
-    let cfg = qwen35::Qwen35Config::from_gguf(&f).expect("config");
-    let trunk = cfg.num_layers;
+    let trunk = mummu::onboard::features::Features::of(&f).expect("features").layers.len();
     drop(f);
     let rendered = mummu::chat::ChatMl::qwen3().render(&[mummu::chat::Turn::user(
         "What is 2+2? Answer in one short sentence.",
@@ -127,7 +126,7 @@ fn qwen35_pack_round_trips_every_level() {
     let pack_dir = import_pack_once(&path, trunk);
     report_blobs(&pack_dir);
 
-    let logits_of = |m: &qwen35::LoadedQwen35| {
+    let logits_of = |m: &Graph| {
         let mut cache = m.new_cache();
         m.forward(&prompt, 0, &mut cache, &device)
     };
@@ -139,7 +138,7 @@ fn qwen35_pack_round_trips_every_level() {
 
     // 1. F32: the pack is a copy of the source.
     let ref_logits = {
-        let m = qwen35::load_from_gguf(&path, &device).expect("gguf f32 load");
+        let m = mummu::onboard::open(&path, &device).expect("gguf f32 load");
         logits_of(&m)
     };
     let ref_top = argmax(&ref_logits);
@@ -170,8 +169,9 @@ fn qwen35_pack_round_trips_every_level() {
         (Precision::Q4, QuantPolicy::Q4),
     ] {
         let stream = {
-            let m = qwen35::load_from_gguf_quantized(&path, &device, policy)
-                .expect("streaming quantized load");
+            let m = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options { quant: policy })
+                .expect("streaming quantized load")
+                .graph;
             logits_of(&m)
         };
         let packed = pack_logits(precision);

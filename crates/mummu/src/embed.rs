@@ -7,7 +7,7 @@
 //! - **Decoder embedders** (`harrier-oss-v1`, `Qwen3-Embedding`): a Qwen3
 //!   trunk run causally, pooled at the **last token** (the `<|endoftext|>`
 //!   their tokenizer appends), L2-normalized, with an instruction prefix on
-//!   the *query* side only — [`crate::models::qwen3::Qwen3Trunk`].
+//!   the *query* side only — [`crate::onboard::onboard_trunk`].
 //!
 //! Nothing here is per-checkpoint code. How a checkpoint pools, whether it
 //! normalizes, and which prompt it wants in front of a query are all read
@@ -27,7 +27,6 @@ use tokenizers::Tokenizer;
 
 use crate::import::ImportError;
 use crate::models::minilm;
-use crate::models::qwen3;
 
 /// How token states become one sentence vector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -276,7 +275,7 @@ pub struct Embedder {
 
 impl Embedder {
     /// Load the embedder checkpoint in `dir`, dispatching on `config.json`'s
-    /// `model_type`: `bert` → the `MiniLM` encoder, `qwen3` → a Qwen3 trunk.
+    /// `model_type`: `bert` → the `MiniLM` encoder, else a decoder's trunk.
     ///
     /// # Errors
     ///
@@ -313,8 +312,9 @@ impl Embedder {
                     &tok_path,
                 )
             }
-            "qwen3" => {
-                let trunk = qwen3::load_trunk_from_dir(dir, device)?;
+            // Any causal decoder: its features are read off its files.
+            _ => {
+                let trunk = crate::onboard::onboard_trunk(dir, device)?;
                 let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
                 Self::assemble(
                     trunk,
@@ -325,12 +325,6 @@ impl Embedder {
                     &tok_path,
                 )
             }
-            other => Err(ImportError::Parse {
-                file: cfg_path,
-                reason: format!(
-                    "model_type {other:?} is not an embedder this build implements (bert, qwen3)"
-                ),
-            }),
         }
     }
 

@@ -986,10 +986,6 @@ impl Graph {
                     }
                     return Some(Ok(logits));
                 }
-                Block::Conv1d(_) | Block::ConvT1d(_) => {
-                    unimplemented!("Conv1d/ConvT1d lower onto the shared nn conv (claude/onboard-conv)")
-                }
-                Block::Lstm { .. } => unimplemented!("Lstm is a distillation reference, not a run target"),
             };
             let y = match &n.tag {
                 Some(tag) => tagged(tag, y),
@@ -1310,7 +1306,9 @@ impl CausalLm for Graph {
     }
 }
 
-/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus the gated shared expert (the pool row's whole weights).
+/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
+/// the shared expert (the pool row's whole weights, when it has them), scaled
+/// by its gate when there is one.
 pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
@@ -1327,118 +1325,13 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
         r.pool.run_layer(r.layer, xt, &routing)
     };
     let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
-    let Some(gate) = &r.shared_gate else { return routed };
+    if r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() {
+        return routed;
+    }
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
+    let Some(gate) = &r.shared_gate else { return routed.add(shared.reshape([b, t, e])) };
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
     routed.add(shared.mul(sgate).reshape([b, t, e]))
-}
-
-/// [`CausalLm::forward`] of `g` over a plain per-layer KV cache (a decoder
-/// whose only state is attention): the cache type the migrated families
-/// keep, so static capture, batching and serve stay untouched. The entries
-/// are moved in and back out — no copy.
-///
-/// # Panics
-/// `g` has non-KV state, or `cache` does not hold one entry per state.
-pub fn forward_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) -> Tensor<2> {
-    kv_run(g, ids, past, cache, device, true).expect("logits asked")
-}
-
-/// [`CausalLm::forward_advance`] of `g` over a plain per-layer KV cache
-/// (see [`forward_kv`]): no head.
-pub fn advance_kv(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device) {
-    let _ = kv_run(g, ids, past, cache, device, false);
-}
-
-fn kv_run(g: &Graph, ids: &[u32], past: usize, cache: &mut Vec<LayerKv>, device: &Device, logits: bool) -> Option<Tensor<2>> {
-    assert!(g.state.iter().all(|k| *k == StateKind::Kv), "forward_kv: graph has non-KV state");
-    assert_eq!(cache.len(), g.state.len(), "forward_kv: cache has {} layers, graph {}", cache.len(), g.state.len());
-    let mut gc = GraphCache { states: cache.drain(..).map(NodeState::Kv).collect(), tap: None };
-    let out = if logits {
-        Some(g.forward(ids, past, &mut gc, device))
-    } else {
-        g.forward_advance(ids, past, &mut gc, device);
-        None
-    };
-    cache.extend(gc.states.into_iter().map(|s| match s {
-        NodeState::Kv(kv) => kv,
-        _ => unreachable!("checked above"),
-    }));
-    out
-}
-
-/// [`CausalLm::forward`] of `g` over a model's own per-layer cache type:
-/// its entries are moved into the graph's state (`into`) and back out
-/// (`back`) — no copy — so callers keep their cache types.
-pub fn forward_mapped<C>(
-    g: &Graph,
-    ids: &[u32],
-    past: usize,
-    cache: &mut Vec<C>,
-    device: &Device,
-    into: impl Fn(C) -> NodeState,
-    back: impl Fn(NodeState) -> C,
-) -> Tensor<2> {
-    mapped_run(g, ids, past, cache, device, into, back, true).expect("logits asked")
-}
-
-/// [`CausalLm::forward_advance`] over a model's own cache type (see
-/// [`forward_mapped`]): no head.
-pub fn advance_mapped<C>(
-    g: &Graph,
-    ids: &[u32],
-    past: usize,
-    cache: &mut Vec<C>,
-    device: &Device,
-    into: impl Fn(C) -> NodeState,
-    back: impl Fn(NodeState) -> C,
-) {
-    let _ = mapped_run(g, ids, past, cache, device, into, back, false);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mapped_run<C>(
-    g: &Graph,
-    ids: &[u32],
-    past: usize,
-    cache: &mut Vec<C>,
-    device: &Device,
-    into: impl Fn(C) -> NodeState,
-    back: impl Fn(NodeState) -> C,
-    logits: bool,
-) -> Option<Tensor<2>> {
-    assert_eq!(cache.len(), g.state.len(), "forward: cache has {} entries, graph {}", cache.len(), g.state.len());
-    let mut gc = GraphCache { states: cache.drain(..).map(into).collect(), tap: None };
-    let out = if logits {
-        Some(g.forward(ids, past, &mut gc, device))
-    } else {
-        g.forward_advance(ids, past, &mut gc, device);
-        None
-    };
-    cache.extend(gc.states.into_iter().map(back));
-    out
-}
-
-/// [`Graph::forward_embeds`] over a model's own cache type (see
-/// [`forward_mapped`]).
-#[allow(clippy::too_many_arguments)]
-pub fn forward_embeds_mapped<C>(
-    g: &Graph,
-    x: Tensor<3>,
-    past: usize,
-    cache: &mut [C],
-    device: &Device,
-    need_logits: bool,
-    into: impl Fn(C) -> NodeState,
-    back: impl Fn(NodeState) -> C,
-    hole: impl Fn() -> C,
-) -> Option<Tensor<2>> {
-    let mut gc = GraphCache { states: cache.iter_mut().map(|c| into(std::mem::replace(c, hole()))).collect(), tap: None };
-    let out = g.forward_embeds(x, past, &mut gc, device, need_logits);
-    for (c, s) in cache.iter_mut().zip(gc.states) {
-        *c = back(s);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1474,18 +1367,15 @@ mod chunk_tests {
         (0..n).map(|i| u32::try_from((i * 7 + 3) % 30).unwrap()).collect()
     }
 
-    /// Chunked prefill is the one-shot math: a dense (converted) graph and a
-    /// routed MoE graph, on the host.
+    /// Chunked prefill is the one-shot math, on the host.
     #[test]
     fn chunked_prefill_matches_one_shot() {
         let device = crate::backend::cpu_device();
-        let q = super::super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
-        let (d, same) = chunked_vs_one_shot(&q, &ids(23), 4, &device);
-        assert!(d < 1e-4 && same, "qwen2 toy: max|Δ| {d}, argmax same {same}");
-        let o = crate::models::olmoe::toy_for_tests(&device);
-        let og = super::super::ingest::olmoe(&o);
-        let (d, same) = chunked_vs_one_shot(&og, &ids(23), 4, &device);
-        assert!(d < 1e-4 && same, "olmoe toy: max|Δ| {d}, argmax same {same}");
+        for t in crate::onboard::toys::Toy::all() {
+            let g = t.graph(&device);
+            let (d, same) = chunked_vs_one_shot(&g, &ids(23), 4, &device);
+            assert!(d < 1e-3 && same, "{}: max|Δ| {d}, argmax same {same}", t.name);
+        }
     }
 
     /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token

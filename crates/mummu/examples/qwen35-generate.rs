@@ -16,7 +16,6 @@ use std::io::Write as _;
 use std::time::Instant;
 
 use mummu::models::CausalLm;
-use mummu::models::qwen35;
 use mummu::quant::QuantPolicy;
 use mummu_num::f32_from_usize;
 
@@ -94,7 +93,7 @@ async fn run(
     device: &burn::tensor::Device,
 ) {
     let t0 = Instant::now();
-    let loaded = qwen35::load_from_gguf_quantized(path, device, policy).expect("model loads");
+    let loaded = mummu::onboard::onboard_gguf(path, device, mummu::onboard::Options { quant: policy }).expect("model loads").graph;
     eprintln!(
         "[qwen35-generate] loaded in {:.1}s",
         t0.elapsed().as_secs_f32()

@@ -1,0 +1,385 @@
+//! Where a model's weights come from. [`super::build`] asks for tensors by
+//! their GGUF names; a [`Weights`] hands each over as a parameter, wherever
+//! and at whatever level it holds it.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use burn::module::{Param, ParamId};
+use burn::tensor::{Device, Tensor};
+
+use super::arch::RopePairs;
+use super::features::{Features, Kind, Mixer, Places, Want};
+use crate::gguf::GgufFile;
+use crate::nn::ExpertExec;
+use crate::nn::kquant::{self, KQuantWeight};
+use crate::nn::ple::{PleHash, PleInput, PleTable};
+use crate::quant::QuantPolicy;
+
+/// Experts as pool units, `[row][expert]`.
+pub type Rows = Vec<Vec<Arc<dyn ExpertExec>>>;
+
+/// Weights by GGUF name.
+pub trait Weights {
+    /// A projection's weight, `[in, out]`.
+    ///
+    /// # Errors
+    /// A name the source does not hold, or a read that fails.
+    fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String>;
+
+    /// The token table, `[vocab, hidden]`.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`].
+    fn table(&mut self, name: &str) -> Result<Param<Tensor<2>>, String>;
+
+    /// A small float tensor, flat.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`].
+    fn vector(&mut self, name: &str) -> Result<Tensor<1>, String>;
+
+    /// The experts of `layers`, one row each, `n` in a row.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`].
+    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String>;
+
+    /// The n-gram rows and their hash, for a layer that mixes in `width`
+    /// values a token.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`], or rows of another width.
+    fn ngram(&mut self, width: usize) -> Result<PleInput, String>;
+}
+
+/// The rows of a q or k projection of `heads` heads whose first `dim`
+/// components are stored as adjacent rotary pairs, in the order the kernels
+/// rotate: row `i` of the result is row `out[i]` of the file.
+fn unpaired(rows: usize, heads: usize, dim: usize) -> Vec<usize> {
+    let d = rows / heads.max(1);
+    (0..rows)
+        .map(|r| {
+            let (h, i) = (r / d, r % d);
+            let at = if i >= dim { i } else if i < dim / 2 { 2 * i } else { 2 * (i - dim / 2) + 1 };
+            h * d + at
+        })
+        .collect()
+}
+
+/// A GGUF file (or a checkpoint directory seen as one, [`super::hf`]): its
+/// own blocks where native kernels run them, mapped rather than read; the
+/// rest as floats, a block format without a kernel packed at 8 bits.
+pub struct FileWeights<'a> {
+    f: &'a GgufFile,
+    device: &'a Device,
+    /// The weights id native blocks are registered under.
+    group: String,
+    wants: HashMap<String, Want>,
+    places: Places,
+    /// Heads of the q/k projections whose rows need [`unpaired`].
+    paired: HashMap<String, usize>,
+    rope_dim: usize,
+    /// The level every projection worth packing is packed again at.
+    repack: QuantPolicy,
+    done: u64,
+    bytes: u64,
+}
+
+impl<'a> FileWeights<'a> {
+    /// The tensors of `x`, which were read off `f`'s header; `repack` other
+    /// than `Off` rounds every projection again.
+    ///
+    /// # Errors
+    /// `f` is not the file `x` describes.
+    pub fn new(f: &'a GgufFile, x: &Features, device: &'a Device, repack: QuantPolicy) -> Result<Self, String> {
+        let mut paired = HashMap::new();
+        if x.rope.pairs == RopePairs::Adjacent {
+            for (l, layer) in x.blocks() {
+                if let Mixer::Attention(a) = layer.mixer {
+                    for (n, heads) in [("q", a.shape.num_heads), ("k", a.shape.num_kv_heads)] {
+                        paired.insert(format!("blk.{l}.attn_{n}.weight"), heads);
+                        paired.insert(format!("blk.{l}.attn_{n}.bias"), heads);
+                    }
+                }
+            }
+        }
+        let wants = x.tensors();
+        crate::progress::begin(crate::progress::Phase::Loading, wants.len() as u64, crate::progress::Unit::Tensors);
+        Ok(Self {
+            f,
+            device,
+            group: crate::auto::file_id(&f.path),
+            places: x.places(f)?,
+            wants: wants.into_iter().map(|w| (w.name.clone(), w)).collect(),
+            paired,
+            rope_dim: x.rope.dim,
+            repack,
+            done: 0,
+            bytes: 0,
+        })
+    }
+
+    fn step(&mut self, bytes: u64) {
+        self.done += 1;
+        self.bytes += bytes;
+        crate::progress::advance(self.done, self.bytes);
+    }
+
+    /// The matrix `name`'s blocks when native kernels run them on this
+    /// device; else its values, row by row, `[out, in]`.
+    fn rows(&mut self, name: &str) -> Result<([usize; 2], Result<KQuantWeight, Vec<f32>>, bool), String> {
+        let want = self.wants.get(name).ok_or_else(|| format!("no model here has a '{name}'"))?;
+        let size = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
+        let (inp, out) = (size(want.dims[0])?, size(want.dims[1])?);
+        let (at, part) = self.places[name].clone();
+        let info = &self.f.tensors[at];
+        let whole = size(info.dims[1])?;
+        let order = self.paired.get(name).map(|&h| unpaired(out, h, self.rope_dim));
+        let keep = !crate::import::float_load() && (self.repack == QuantPolicy::Off || want.kind == Kind::Table);
+        let native = (keep && kquant::supported(self.device)).then(|| kquant::Kind::of(info.dtype)).flatten();
+        if info.dtype != crate::gguf::GgmlType::F32 && want.kind == Kind::Matrix {
+            crate::nn::refarith::register_linear(inp, out, info.dtype);
+        }
+        // A block format is a rounding already made: pack it again, but
+        // never round a float the file kept as one.
+        let blocky = info.dtype.block_size() > 1;
+        let bytes = info.byte_len() * out as u64 / whole.max(1) as u64;
+        let e = |e: crate::gguf::GgufError| e.to_string();
+        let native = match native {
+            Some(kind) => KQuantWeight::new(kind, whole, inp, self.f.tensor_mapped(&info.name).map_err(e)?),
+            None => None,
+        };
+        let got = if let Some(w) = native {
+            let w = part.map_or_else(|| w.clone(), |r| w.split_rows(r));
+            Ok(match order {
+                Some(o) => {
+                    let (raw, row) = (w.raw(), w.raw().len() / out);
+                    let moved: Vec<u8> = o.iter().flat_map(|&r| raw[r * row..(r + 1) * row].iter().copied()).collect();
+                    KQuantWeight::new(w.kind, out, inp, moved).ok_or_else(|| format!("'{name}': not whole blocks"))?
+                }
+                None => w,
+            })
+        } else {
+            let mut v = self.f.read_tensor_f32(&info.name).map_err(e)?;
+            if let Some(r) = part {
+                v = v[r.start * inp..r.end * inp].to_vec();
+            }
+            Err(match order {
+                Some(o) => o.iter().flat_map(|&r| v[r * inp..(r + 1) * inp].iter().copied()).collect(),
+                None => v,
+            })
+        };
+        self.step(bytes);
+        Ok(([inp, out], got, blocky))
+    }
+}
+
+impl Weights for FileWeights<'_> {
+    fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        let ([inp, out], w, blocky) = self.rows(name)?;
+        Ok(match w {
+            Ok(w) => kquant::param(w, self.device, &self.group),
+            Err(v) => {
+                let policy = match self.repack {
+                    _ if name.ends_with("ffn_gate_inp.weight") => QuantPolicy::Off, // A router decides which experts run: never rounded.
+                    QuantPolicy::Off if blocky && !crate::import::float_load() => QuantPolicy::Q8,
+                    p => p,
+                };
+                Param::from_tensor(crate::import::packed_or_float(&v, out, inp, policy, self.device))
+            }
+        })
+    }
+
+    fn table(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        let ([hidden, vocab], w, _) = self.rows(name)?;
+        Ok(match w {
+            Ok(w) => {
+                let id = ParamId::new();
+                Param::initialized(id, kquant::token_table(id, w, self.device, &self.group, [vocab, hidden]))
+            }
+            Err(v) => Param::from_tensor(crate::import::device_tensor(v, [vocab, hidden], self.device)),
+        })
+    }
+
+    fn vector(&mut self, name: &str) -> Result<Tensor<1>, String> {
+        let (at, _) = *self.places.get(name).as_ref().ok_or_else(|| format!("no model here has a '{name}'"))?;
+        let info = &self.f.tensors[*at];
+        let mut v = self.f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
+        if let Some(&h) = self.paired.get(name) {
+            v = unpaired(v.len(), h, self.rope_dim).into_iter().map(|r| v[r]).collect();
+        }
+        let n = v.len();
+        self.step(info.byte_len());
+        Ok(crate::import::device_tensor(v, [n], self.device))
+    }
+
+    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+        let hidden = self.wants.get("token_embd.weight").map_or(0, |w| w.dims[0]);
+        let hidden = usize::try_from(hidden).map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(layers.len());
+        for &l in layers {
+            out.push(super::bank::expert_row(self.f, l, n, hidden, self.repack)?);
+            for p in ["gate", "up", "down"] {
+                let at = self.places[&format!("blk.{l}.ffn_{p}_exps.weight")].0;
+                self.step(self.f.tensors[at].byte_len());
+            }
+        }
+        Ok(out)
+    }
+
+    fn ngram(&mut self, width: usize) -> Result<PleInput, String> {
+        let hash = PleHash::from_gguf(self.f)?;
+        let table = PleTable::open(self.f, hash.total_rows())?;
+        if hash.n_heads() * table.row_width() != width {
+            return Err(format!("{} n-gram rows of {} a token, the layer that mixes them in reads {width}", hash.n_heads(), table.row_width()));
+        }
+        self.step(0);
+        Ok(PleInput { hash, table })
+    }
+}
+
+/// Made-up weights for tests: any features, no file.
+#[cfg(any(test, feature = "toy-models"))]
+pub struct Made {
+    wants: HashMap<String, Want>,
+    device: Device,
+    seed: u64,
+    ngram: Option<(PleHash, usize)>,
+}
+
+#[cfg(any(test, feature = "toy-models"))]
+impl Made {
+    /// Weights for `x` on `device`. The n-gram rows, when `x` mixes some in,
+    /// hash with `ngram`.
+    #[must_use]
+    pub fn new(x: &Features, device: &Device, ngram: Option<PleHash>) -> Self {
+        let width = x.layers.iter().find_map(|l| l.ngram).map_or(0, |n| n.width);
+        let ngram = ngram.map(|h| {
+            let w = width / h.n_heads();
+            (h, w)
+        });
+        Self { wants: x.tensors().into_iter().map(|w| (w.name.clone(), w)).collect(), device: device.clone(), seed: 0x5eed, ngram }
+    }
+
+    /// `n` values around `mean`, `spread` to either side, the same for a name
+    /// whatever was asked for before.
+    fn values(&self, name: &str, n: usize, mean: f32, spread: f32) -> Vec<f32> {
+        let mut s = name.bytes().fold(self.seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)) | 1;
+        (0..n)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                #[allow(clippy::cast_precision_loss)]
+                let u = (s >> 40) as f32 / (1u64 << 24) as f32;
+                mean + spread * (2.0 * u - 1.0)
+            })
+            .collect()
+    }
+
+    fn dims(&self, name: &str) -> Result<Vec<usize>, String> {
+        let w = self.wants.get(name).ok_or_else(|| format!("no model here has a '{name}'"))?;
+        w.dims.iter().map(|&d| usize::try_from(d).map_err(|e| e.to_string())).collect()
+    }
+
+    /// The values of tensor `name` in a file's order, with its shape there.
+    ///
+    /// # Errors
+    /// A name the features do not have.
+    pub fn stored(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), String> {
+        let w = self.wants.get(name).ok_or_else(|| format!("no model here has a '{name}'"))?;
+        let d = self.dims(name)?;
+        #[allow(clippy::cast_precision_loss)]
+        let spread = |inp: usize| (3.0 / inp as f32).sqrt();
+        Ok(match w.kind {
+            Kind::Matrix => (w.dims.clone(), self.values(name, d[0] * d[1], 0.0, spread(d[0]))),
+            Kind::Table => (w.dims.clone(), self.values(name, d[0] * d[1], 0.0, 1.0)),
+            // Scales near one, decay rates below zero, the rest small.
+            Kind::Vector => {
+                let (mean, spread) = if name.ends_with("ssm_a") {
+                    (-1.0, 0.5)
+                } else if name.contains("norm") {
+                    (1.0, 0.2)
+                } else {
+                    (0.0, 0.4)
+                };
+                (w.dims.clone(), self.values(name, d.iter().product(), mean, spread))
+            }
+            Kind::Bank => {
+                let one = |e: usize| self.values(&format!("{name}.{e}"), d[0] * d[1], 0.0, spread(d[0]));
+                (w.dims.clone(), (0..d[2]).flat_map(one).collect())
+            }
+            Kind::Rows => {
+                let (hash, width) = self.ngram.as_ref().ok_or("no hash for the n-gram rows")?;
+                let rows = usize::try_from(hash.total_rows()).map_err(|e| e.to_string())?;
+                (vec![*width as u64, rows as u64], self.values(name, rows * width, 0.0, 1.0))
+            }
+        })
+    }
+
+    fn matrix_of(&self, v: &[f32], d: &[u64]) -> Param<Tensor<2>> {
+        let [inp, out] = [d[0], d[1]].map(|d| usize::try_from(d).expect("a toy's size"));
+        Param::from_tensor(crate::import::packed_or_float(v, out, inp, QuantPolicy::Off, &self.device))
+    }
+}
+
+#[cfg(any(test, feature = "toy-models"))]
+impl Weights for Made {
+    fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        let (d, v) = self.stored(name)?;
+        Ok(self.matrix_of(&v, &d))
+    }
+
+    fn table(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        let (_, v) = self.stored(name)?;
+        let d = self.dims(name)?;
+        Ok(Param::from_tensor(crate::import::device_tensor(v, [d[1], d[0]], &self.device)))
+    }
+
+    fn vector(&mut self, name: &str) -> Result<Tensor<1>, String> {
+        let (_, v) = self.stored(name)?;
+        let n = v.len();
+        Ok(crate::import::device_tensor(v, [n], &self.device))
+    }
+
+    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+        use crate::nn::{DeviceExpert, ExpertWeights};
+        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+        let mut out = Vec::new();
+        for l in layers {
+            let bank = |p: &str| self.stored(&format!("blk.{l}.ffn_{p}_exps.weight"));
+            let banks = [bank("gate")?, bank("up")?, bank("down")?];
+            let one = |e: usize| {
+                let [gate, up, down] = [0, 1, 2].map(|p| {
+                    let (d, v) = &banks[p];
+                    let len = v.len() / n;
+                    self.matrix_of(&v[e * len..(e + 1) * len], d)
+                });
+                let bytes = banks.iter().map(|(_, v)| 4 * (v.len() / n) as u64).sum();
+                Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, self.device.clone(), tier, bytes)) as Arc<dyn ExpertExec>
+            };
+            out.push((0..n).map(one).collect());
+        }
+        Ok(out)
+    }
+
+    fn ngram(&mut self, _: usize) -> Result<PleInput, String> {
+        let (_, v) = self.stored(crate::nn::ple::PLE_TABLE_TENSOR)?;
+        let (hash, _) = self.ngram.clone().ok_or("no hash for the n-gram rows")?;
+        let rows = hash.total_rows();
+        let bytes = v.into_iter().flat_map(f32::to_le_bytes).collect();
+        Ok(PleInput { hash, table: PleTable::from_bytes(bytes, crate::gguf::GgmlType::F32, rows)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpaired;
+
+    #[test]
+    fn adjacent_pairs_become_halves() {
+        // Two heads of 6, 4 of them rotated: (0,1) and (2,3) turn together.
+        assert_eq!(unpaired(12, 2, 4), [0, 2, 1, 3, 4, 5, 6, 8, 7, 9, 10, 11]);
+    }
+}

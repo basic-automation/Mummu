@@ -20,7 +20,6 @@
 use std::path::Path;
 
 use mummu::import::ImportError;
-use mummu::models::qwen3;
 use tokenizers::Tokenizer;
 use tokenizers::models::bpe::{BPE, Vocab};
 
@@ -64,7 +63,7 @@ fn load_from_dir_rejects_an_eos_mismatch_before_reading_weights() {
         }"#,
     );
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         Err(ImportError::Inconsistent { reason, .. }) => {
             assert!(
                 reason.contains('9'),
@@ -90,7 +89,7 @@ fn load_from_dir_rejects_a_foreign_tool_call_convention() {
         }"#,
     );
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         Err(ImportError::Inconsistent { .. }) => {}
         Err(other) => panic!("expected Inconsistent for a foreign convention, got {other:?}"),
         Ok(_) => panic!("expected the gate to reject, but the load succeeded"),
@@ -113,7 +112,7 @@ fn load_from_dir_passes_the_gate_when_metadata_agrees() {
         }"#,
     );
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         // The gate passed; the load then fails on the empty weights — any error
         // that is NOT Inconsistent proves the agreeing checkpoint cleared it.
         Err(ImportError::Inconsistent { .. }) => {
@@ -148,7 +147,7 @@ fn load_from_dir_rejects_a_foreign_convention_from_a_standalone_jinja_file() {
     )
     .expect("write chat_template.jinja");
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         Err(ImportError::Inconsistent { .. }) => {}
         Err(other) => {
             panic!("expected Inconsistent for a foreign .jinja convention, got {other:?}")
@@ -198,7 +197,7 @@ fn load_from_dir_rejects_an_added_token_id_mismatch_before_reading_weights() {
     );
     write_tokenizer_json(&dir, &[("<|end|>", 5), ("<|extra|>", 999)]);
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         Err(ImportError::Inconsistent { reason, file }) => {
             assert!(
                 file.ends_with("tokenizer.json"),
@@ -233,7 +232,7 @@ fn load_from_dir_passes_the_gate_when_tokenizer_ids_agree() {
     );
     write_tokenizer_json(&dir, &[("<|end|>", 5), ("<|extra|>", 6)]);
     let device = mummu::backend::cpu_device();
-    match qwen3::load_from_dir(&dir, &device) {
+    match mummu::onboard::onboard_dir(&dir, &device) {
         Err(ImportError::Inconsistent { reason, .. }) => {
             panic!("agreeing tokenizer ids must clear the gate, but it was rejected: {reason}")
         }

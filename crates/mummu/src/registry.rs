@@ -10,26 +10,27 @@ use std::path::{Path, PathBuf};
 
 use crate::hub::{self, HubError, Progress};
 
-/// Which from-scratch implementation loads this checkpoint.
+/// What this checkpoint is, as the catalogue lists it: which task it serves
+/// and how it is talked to. Loading does not ask: [`crate::onboard`] reads the
+/// features off the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Architecture {
-    /// `models::qwen2` — Qwen2 / Qwen2.5 decoder tiers.
+    /// Qwen2 / Qwen2.5 decoder tiers.
     Qwen2,
-    /// `models::qwen3` — Qwen3 dense decoder (per-head q/k norm, no qkv bias,
+    /// Qwen3 dense decoder (per-head q/k norm, no qkv bias,
     /// decoupled `head_dim`); the function-calling tier (4B / 9B).
     Qwen3,
-    /// `models::lfm2` — LFM2 / LFM2.5 hybrid conv+attention.
+    /// LFM2 / LFM2.5 hybrid conv+attention.
     Lfm2,
     /// `models::minilm` — all-MiniLM BERT sentence embedder.
     MiniLm,
-    /// `models::olmoe` — `OLMoE` sparse mixture-of-experts decoder (the zoo's
-    /// first `MoE`). Imports from GGUF (experts pre-fused) or from HF
-    /// safetensors (experts fused on import).
+    /// `OLMoE` sparse mixture-of-experts decoder (the zoo's
+    /// first `MoE`).
     Olmoe,
-    /// `models::qwen35` — Qwen3.5/3.8 hybrid: Gated `DeltaNet` linear
-    /// attention + gated full attention every 4th layer. GGUF import only.
+    /// Qwen3.5/3.8 hybrid: Gated `DeltaNet` linear
+    /// attention + gated full attention every 4th layer.
     Qwen35,
-    /// `embed::Embedder` over a `models::qwen3` trunk — a decoder embedder
+    /// `embed::Embedder` over a Qwen3 trunk — a decoder embedder
     /// (`harrier-oss-v1`, `Qwen3-Embedding`): last-token pooling, an
     /// instruction on the query side, both read from the checkpoint's
     /// sentence-transformers files.
@@ -68,12 +69,11 @@ impl Architecture {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WeightFormat {
     /// `config.json` + `tokenizer.json` + `model.safetensors` (or a shard
-    /// index); fetched by [`hub::fetch_model`], loaded by `load_from_dir`.
+    /// index); fetched by [`hub::fetch_model`], loaded by [`crate::onboard::onboard_dir`].
     #[default]
     Safetensors,
     /// One self-contained `.gguf` file in the repo (config + tokenizer +
-    /// weights in the metadata); loaded by the architecture's
-    /// `load_from_gguf` + [`crate::tokenizer::tokenizer_from_gguf`].
+    /// weights in the metadata); loaded by [`crate::onboard::onboard_gguf`].
     Gguf {
         /// The file name inside the repo, e.g. `qwen2.5-1.5b-instruct-q4_k_m.gguf`.
         file: String,
@@ -158,7 +158,7 @@ impl ModelSpec {
 
     /// Download this model into `models_root` (resumable, cache-first; see
     /// [`hub::fetch_model`] / [`hub::fetch_file`]) and return its directory,
-    /// ready for the architecture's `load_from_dir` / `load_from_gguf`.
+    /// ready for [`crate::onboard::open`].
     ///
     /// # Errors
     ///
@@ -347,8 +347,8 @@ fn olmoe_entries() -> Vec<ModelSpec> {
             disk_bytes_estimate: 4_210_000_000,
         },
         // The same MoE from its HF source: 3 bf16 safetensors shards + an
-        // index, with the 64 experts stored separately. `load_from_dir` fuses
-        // them into the `[experts, out, in]` banks the module holds.
+        // index, with the 64 experts stored separately. They become rows
+        // of the expert pool like the stacked ones.
         ModelSpec {
             name: "olmoe-1b-7b-0125-instruct".into(),
             repo: "allenai/OLMoE-1B-7B-0125-Instruct".into(),

@@ -1867,58 +1867,56 @@ fn tune_graph_knobs(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
-    // A routed MoE's own pool (OLMoE, qwen35moe, …): the same knobs with its top-k.
-    let routed = graph.nodes.iter().find_map(|n| match &n.block {
-        crate::onboard::ir::Block::Routed(r) => Some((Arc::clone(&r.pool), r.top_k)),
-        _ => None,
-    });
-    // The native k-quant sites' precision (native / f32 / Q8), first: the
-    // pool knobs then race on the weights that will actually run.
-    // Float linears (an f32 / bf16 checkpoint's) may go to Q8 or Q4 at
-    // load, judged like any lossy knob.
-    // Those of a file that stores the levels were placed at one.
-    if graph.sources.is_none() {
-        graph.register_float_linears(&format!("graph-{id}"));
-    }
-    let float_group = format!("graph-{id}");
-    // The host-path alternatives (fused GDN, packed-GEMV limit, twin vs
-    // plain i8, …) race with them, judged like any knob.
-    let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::Delta { .. }));
-    let host = Arc::clone(&graph.host);
-    // Experts at home on the host run its kernels, whatever the trunk's device.
+    let knobs = graph_knobs(graph, id, device);
     let split = crate::onboard::place::split(graph);
-    let host_side = if split { crate::backend::cpu_device() } else { device.clone() };
-    let precision = || {
-        crate::nn::kquant::precision_knob(id)
-            .into_iter()
-            .chain(crate::nn::precision::precision_knob(&float_group))
-            .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
-            .chain(crate::flex::switches::host_knobs(&host, &host_side, has_gdn))
-    };
-    // Routed experts with their top-k, else the converted dense FFNs (clustered
-    // first, so a keep-fraction has units to drop), else no pool at all.
-    let pool = match routed {
-        Some((pool, k)) => Some((pool, Some(k))),
-        None => {
-            // Clusters are whole quant blocks: an FFN that is not made of them
-            // stays one unit per layer.
-            let blocks = |w: crate::nn::ExpertWeights| {
-                let width = w.gate.val().dims()[1];
-                width > 0 && width.is_multiple_of(crate::onboard::moe::CLUSTER_BLOCK)
-            };
-            if crate::onboard::moe::pool(graph)
-                .is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks)))
-            {
-                crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
-            }
-            crate::onboard::moe::pool(graph).map(|p| (p, None))
-        }
-    };
-    let mut knobs: Vec<_> = precision().collect();
-    if let Some((pool, top_k)) = &pool {
-        knobs.extend(pool_knobs(pool, *top_k, device));
-    }
     tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs))
+}
+
+/// Every setting `graph` is offered, by the blocks and weights it has and
+/// where they are; what they belong to is not asked:
+///
+/// - native k-quant weights, float linears: their precision;
+/// - work on the host: its kernels' switches, the fused recurrence only with
+///   a `DeltaNet`;
+/// - routed layers: their pool's ([`pool_knobs`], with the top-k);
+/// - dense layers: their pool's, clustered first so that a keep-fraction has
+///   units to drop.
+pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &burn::tensor::Device) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
+    use crate::onboard::{Block, moe};
+    // Precision first: the other knobs then race on the weights that will
+    // actually run. Float linears (an f32 / bf16 checkpoint's) may go to Q8
+    // or Q4 at load, judged like any lossy knob; those of a file that stores
+    // the levels were placed at one.
+    let floats = format!("graph-{id}");
+    if graph.sources.is_none() {
+        graph.register_float_linears(&floats);
+    }
+    let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, Block::Delta { .. }));
+    // Experts at home on the host run its kernels, whatever the trunk's device.
+    let host_side = if crate::onboard::place::split(graph) { crate::backend::cpu_device() } else { device.clone() };
+    let mut knobs: Vec<(Knob, Box<dyn Fn(usize)>)> = crate::nn::kquant::precision_knob(id)
+        .into_iter()
+        .chain(crate::nn::precision::precision_knob(&floats))
+        .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
+        .chain(crate::flex::switches::host_knobs(&graph.host, &host_side, has_gdn))
+        .collect();
+    let routed = graph.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some((Arc::clone(&r.pool), r.top_k)) } else { None });
+    if let Some((pool, k)) = routed {
+        knobs.extend(pool_knobs(&pool, Some(k), device));
+    }
+    // Clusters are whole quant blocks: an FFN that is not made of them stays
+    // one unit per layer.
+    let blocks = |w: crate::nn::ExpertWeights| {
+        let width = w.gate.val().dims()[1];
+        width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
+    };
+    if moe::ffn_pool(graph).is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks))) {
+        moe::partition(graph, id, GRAPH_CLUSTERS);
+    }
+    if let Some(pool) = moe::ffn_pool(graph) {
+        knobs.extend(pool_knobs(&pool, None, device));
+    }
+    knobs
 }
 
 /// Where a routed pool on an accelerator routes the layers whose experts are

@@ -26,7 +26,7 @@ use std::path::PathBuf;
 
 use burn::tensor::DType;
 use mummu::backend::inventory;
-use mummu::models::{CausalLm, qwen3};
+use mummu::models::CausalLm;
 use tokenizers::Tokenizer;
 
 fn qwen3_dir() -> Option<PathBuf> {
@@ -60,7 +60,7 @@ async fn f32_model_survives_an_f16_model_having_locked_the_device_policy() {
     let f16_top = {
         let device =
             mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
-        let model = qwen3::load_from_dir(&dir, &device).expect("f16 weights load checked");
+        let model = mummu::onboard::onboard_dir(&dir, &device).expect("f16 weights load checked");
         let mut cache = model.new_cache();
         let logits = model.forward(&prompt, 0, &mut cache, &device);
         assert_eq!(
@@ -69,7 +69,7 @@ async fn f32_model_survives_an_f16_model_having_locked_the_device_policy() {
             "the f16 model's logits must be f16"
         );
         let smoke = model
-            .sanity_check(&prompt, model.config.vocab_size, &device)
+            .sanity_check(&prompt, model.vocab, &device)
             .await
             .expect("f16 forward is finite and non-degenerate");
         eprintln!(
@@ -84,7 +84,7 @@ async fn f32_model_survives_an_f16_model_having_locked_the_device_policy() {
     // pinned creation site must still produce f32 tensors, and the strict
     // f32 readback that used to die TypeMismatch must succeed.
     let device = mummu::backend::gpu_device();
-    let model = qwen3::load_from_dir(&dir, &device).expect("f32 weights load checked");
+    let model = mummu::onboard::onboard_dir(&dir, &device).expect("f32 weights load checked");
     let mut cache = model.new_cache();
     let logits = model.forward(&prompt, 0, &mut cache, &device);
     assert_eq!(
@@ -96,9 +96,9 @@ async fn f32_model_survives_an_f16_model_having_locked_the_device_policy() {
         .into_data()
         .try_to_vec()
         .expect("strict f32 readback (the 2026-07-23 TypeMismatch site)");
-    assert_eq!(strict.len(), model.config.vocab_size, "full logit row");
+    assert_eq!(strict.len(), model.vocab, "full logit row");
     let smoke = model
-        .sanity_check(&prompt, model.config.vocab_size, &device)
+        .sanity_check(&prompt, model.vocab, &device)
         .await
         .expect("f32 forward is finite and non-degenerate");
     eprintln!(

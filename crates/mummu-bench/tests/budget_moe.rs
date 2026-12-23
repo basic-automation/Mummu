@@ -21,7 +21,6 @@ use std::time::Instant;
 use mummu::decode::argmax_id;
 use mummu::gguf::{GgufFile, GgufValue};
 use mummu::models::CausalLm;
-use mummu::models::olmoe;
 use mummu_num::f64_from_usize;
 
 /// From bench/BASELINE.md (recorded 0.76 s/token warm on 2026-08-03). The
@@ -71,7 +70,7 @@ async fn olmoe_moe_cpu_decode_stays_inside_its_budget() {
 
     let device = mummu::backend::cpu_device();
     let start = Instant::now();
-    let loaded = olmoe::load_from_gguf(&path, &device).expect("gguf load checked");
+    let loaded = mummu::onboard::open(&path, &device).expect("gguf load checked");
     let load_secs = start.elapsed().as_secs_f64();
 
     // Prefill (uncounted warm-up), then time the decode steps.

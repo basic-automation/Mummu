@@ -92,6 +92,7 @@ pub fn project_param(x: Tensor<2>, p: &burn::module::Param<Tensor<2>>) -> Tensor
     }
 }
 
+#[cfg(test)]
 /// A bank of same-shape projections at once: `x [1|e, rows, in]` against
 /// `weight [e, out, in]` (the fused GGUF `*_exps` layout) → `[e, rows, out]`.
 /// Float banks only (a packed bank is never reshaped; per-expert storage

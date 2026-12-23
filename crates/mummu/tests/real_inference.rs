@@ -18,11 +18,11 @@ use std::path::PathBuf;
 
 use mummu::backend::use_gpu;
 use mummu::models::CausalLm;
-use mummu::models::qwen2::{self, LoadedQwen2};
+use mummu::onboard::Graph;
 use tokenizers::Tokenizer;
 
 /// One model for the whole suite (see the module docs).
-static QWEN2_SLOT: mummu::cache::ModelSlot<LoadedQwen2> = mummu::cache::ModelSlot::new();
+static QWEN2_SLOT: mummu::cache::ModelSlot<Graph> = mummu::cache::ModelSlot::new();
 
 fn qwen2_dir() -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var_os("MUMMU_QWEN2_DIR")?);
@@ -36,10 +36,10 @@ fn qwen2_dir() -> Option<PathBuf> {
 /// does is a future under burn 0.22, so the guard form is the one that works:
 /// hold it, await, drop it to release the slot (which is what serializes
 /// generations and keeps one checkpoint in VRAM).
-async fn gpu_model(dir: &std::path::Path) -> mummu::cache::SlotGuard<'static, LoadedQwen2> {
+async fn gpu_model(dir: &std::path::Path) -> mummu::cache::SlotGuard<'static, Graph> {
     let device = mummu::backend::gpu_device();
     QWEN2_SLOT
-        .acquire(dir, |d| qwen2::load_from_dir(d, &device))
+        .acquire(dir, |d| mummu::onboard::onboard_dir(d, &device))
         .await
         .expect("weights load checked")
 }
@@ -90,7 +90,7 @@ async fn qwen2_greedy_decodes_coherent_text_on_default_device() {
         )
     } else {
         let device = mummu::backend::cpu_device();
-        let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+        let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
         (
             loaded
                 .greedy_generate(&prompt, 32, &device)
@@ -214,7 +214,7 @@ async fn qwen2_model_slot_reuses_the_loaded_model() {
                 if round > 0 {
                     loads_after_warm += 1;
                 }
-                qwen2::load_from_dir(d, &device)
+                mummu::onboard::onboard_dir(d, &device)
             })
             .await
             .expect("slot load")

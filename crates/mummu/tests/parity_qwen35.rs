@@ -22,21 +22,21 @@ use std::path::PathBuf;
 
 use llama_ref::{LlamaServer, logprobs_at};
 use mummu::models::CausalLm;
-use mummu::models::qwen35::{self, LoadedQwen35};
+use mummu::onboard::Graph;
 use tokenizers::Tokenizer;
 
 /// One model for both legs (the `real_inference` pattern): a 2B at f32 is
 /// ~7.5 GB and `CubeCL` retains freed pool memory per device, so two
 /// independent loads in one sequential run exceed the 16 GB reference card.
-static QWEN35_SLOT: mummu::cache::ModelSlot<LoadedQwen35> = mummu::cache::ModelSlot::new();
+static QWEN35_SLOT: mummu::cache::ModelSlot<Graph> = mummu::cache::ModelSlot::new();
 
 /// Run `f` with the shared GPU model (loading it on first use).
 /// The shared GPU model as a guard the caller awaits through — `ModelSlot::with`
 /// takes a sync closure, and generation is a future under burn 0.22.
-async fn gpu_model(gguf: &std::path::Path) -> mummu::cache::SlotGuard<'static, LoadedQwen35> {
+async fn gpu_model(gguf: &std::path::Path) -> mummu::cache::SlotGuard<'static, Graph> {
     let device = mummu::backend::gpu_device();
     QWEN35_SLOT
-        .acquire(gguf, |p| qwen35::load_from_gguf(p, &device))
+        .acquire(gguf, |p| mummu::onboard::open(p, &device))
         .await
         .expect("weights load checked")
 }

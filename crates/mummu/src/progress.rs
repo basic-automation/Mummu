@@ -611,10 +611,9 @@ impl Snapshot {
 ///
 /// The state is process-wide and `cargo test` runs in parallel threads, so a
 /// test that asserts a phase has to exclude every other test that publishes
-/// one. That is no longer only this module's own tests: the shared GGUF
-/// dequant pass counts itself (see [`crate::gguf::GgufFile`]), so a
-/// `dequant_to_safetensors` test running alongside would move the phase out
-/// from under an assertion here. Hence crate-internal rather than private to
+/// one. That is no longer only this module's own tests: the shared loader
+/// counts itself ([`crate::onboard::weights`]), so a test that loads a model
+/// would move the phase out from under an assertion here. Hence crate-internal rather than private to
 /// the tests below.
 #[cfg(test)]
 pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
