@@ -5,7 +5,8 @@
 //!
 //! Needs a CUDA card and one GGUF per kind of per-request state: qwen2.5
 //! (`MUMMU_QWEN2_GGUF`, attention), LFM2 (`MUMMU_LFM2_GGUF`, short-conv
-//! windows) and qwen3.5 (`MUMMU_QWEN35_GGUF`, `DeltaNet`).
+//! windows) and qwen3.5 (`MUMMU_QWEN35_GGUF`, `DeltaNet`). `OLMoE`
+//! (`MUMMU_OLMOE_GGUF`) adds a step that routes to experts.
 
 #![cfg(feature = "cuda")]
 
@@ -43,6 +44,158 @@ fn a_reused_session_decodes_what_a_fresh_one_does_for_every_state_kind() {
         }
     }
     assert!(bad.is_empty(), "a reused session answered from the previous request's state: {bad:?}");
+}
+
+/// A step that routes to experts records too, once all of them are on the
+/// card: it decodes what the ordinary step decodes, reused or fresh.
+#[test]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
+fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
+    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let dev = mummu::backend::cuda_device();
+    let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
+    for n in &g.nodes {
+        if let mummu::onboard::ir::Block::Routed(r) = &n.block {
+            r.pool.set_device_routed(true);
+        }
+    }
+    assert!(g.static_capturable(&dev), "every expert on the card, routed there");
+    let prompt: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
+    let (want, margin) = ordinary(&g, &prompt, 48, &dev);
+    g.static_on.store(true, Ordering::Relaxed);
+    let got = greedy(&g, &prompt, 48, &dev);
+    same_but_for_ties(&got, &want, &margin, "recorded");
+    assert_eq!(greedy(&g, &prompt, 48, &dev), got, "a reused recording");
+
+    // How far the static step is from the ordinary one with nothing cut: other
+    // attention kernels, and a router that may tip to another expert.
+    let ids = ordinary(&g, &prompt, 40, &dev).0;
+    let whole = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
+    eprintln!("the static step uncut: within {whole:.1e}");
+    assert!(whole < 1e-3, "{whole}");
+
+    // Too little room for all of them: the step is recorded in parts, with
+    // some experts of a layer on the card and the others at home.
+    mummu::onboard::place::limit(&mut g, 3 << 30);
+    let _ = mummu::onboard::place::after_request(&mut g);
+    let pool = g.nodes.iter().find_map(|n| if let mummu::onboard::ir::Block::Routed(r) = &n.block { Some(std::sync::Arc::clone(&r.pool)) } else { None }).expect("OLMoE routes");
+    for l in 0..pool.num_layers() {
+        let on: Vec<u16> = (0..64u16).filter(|e| (usize::from(*e) + l) % 3 > l % 2).collect();
+        pool.set_resident(l, if l % 5 == 4 { &[] } else { &on }, &dev).expect("room for part of a layer");
+    }
+    assert!(!g.static_capturable(&dev), "the host has work in the step");
+    // Step by step over the same tokens from the same prefill. A native block
+    // at home rounds its activations to 8 bits: two inputs apart by a part in
+    // a million round differently here and there, and the layers after that
+    // grow it. So the recording is held to the ordinary step with the experts
+    // at home on exact activations, where nothing grows.
+    let homes = |mode: u8| {
+        for l in 0..pool.num_layers() {
+            for e in 0..64 {
+                pool.home(l, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode));
+            }
+        }
+    };
+    homes(mummu::nn::kquant::F32);
+    let (exact, plain) = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    eprintln!("recorded in parts, exact activations at home: within {exact:.1e}");
+    assert!(exact < 1e-3, "{exact}");
+    // Experts change places between steps and the recordings go on.
+    let moves = pool.moves();
+    let on = pool.bank(0).expect("partly resident").experts();
+    let mut other: Vec<u16> = (0..64u16).filter(|e| !on.contains(e)).chain(on.iter().copied()).take(on.len()).collect();
+    other.sort_unstable();
+    assert!(pool.exchange(0, &other).is_some());
+    let exact = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
+    eprintln!("after an exchange: within {exact:.1e}");
+    assert!(exact < 1e-3 && pool.moves() == moves, "{exact}");
+    // As it is served: both ways round, each to its own side, so they may be
+    // further apart than either is from exact (independent errors: 1.4 times).
+    homes(mummu::nn::kquant::NATIVE);
+    let (far, native) = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    let rounding = apart(&plain, &native);
+    eprintln!("recorded in parts, native: within {far:.1e}; the rounding at home alone: {rounding:.1e}");
+    assert!(far < 2.0 * rounding, "{far} against {rounding}");
+    let first = greedy(&g, &prompt, 24, &dev);
+    assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
+}
+
+/// The largest relative difference of a step's logits, recorded in parts
+/// against ordinary, over `ids` after `prompt`. Both start from one prefill
+/// (which arm a prompt's products run is raced, so two prefills need not
+/// agree to the bit), and the ordinary logits; once with all ordinary steps first, once in turns.
+fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> (f32, Vec<Vec<f32>>) {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use mummu::capture::StaticDecode as _;
+    use mummu::models::CausalLm as _;
+    let int = mummu::backend::int_dtype(dev);
+    let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+    let mut worst = 0f32;
+    let mut before: Option<Vec<Vec<f32>>> = None;
+    for in_turns in [false, true] {
+        let mut cache = g.new_cache();
+        let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
+        let mut st = g.static_state(1, 256, dev);
+        g.seed_static(&mut st, 0, &cache);
+        let mut ordinary = |i: usize| host(g.forward(&[ids[i]], prompt.len() + i, &mut cache, dev));
+        let mut parts = |i: usize| {
+            let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(ids[i]).unwrap()], [1, 1]), (dev, int));
+            let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).unwrap()], [1]), (dev, int));
+            host(g.forward_static(&t, &p, &mut st, 256))
+        };
+        let n = 0..ids.len();
+        let (want, got): (Vec<_>, Vec<_>) = if in_turns {
+            n.map(|i| (ordinary(i), parts(i))).unzip()
+        } else {
+            (n.clone().map(&mut ordinary).collect(), n.map(&mut parts).collect())
+        };
+        let far = apart(&want, &got);
+        eprintln!("each step's distance, in turns {in_turns}: at most {far:.1e}; ordinary against the ordinary before: {:.1e}", before.as_ref().map_or(0.0, |b| apart(b, &want)));
+        worst = worst.max(far);
+        before = Some(want);
+    }
+    (worst, before.expect("two rounds"))
+}
+
+/// The largest relative difference of two runs' logits at a step.
+fn apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0f32, |worst, (a, b)| {
+        assert_eq!(a.len(), b.len());
+        let (n, d) = a.iter().zip(b).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
+        if n.is_finite() { worst.max((n / d).sqrt()) } else { f32::INFINITY }
+    })
+}
+
+/// `n` greedy tokens by the ordinary step, and how sure it was of each.
+fn ordinary(g: &Graph, prompt: &[u32], n: usize, dev: &burn::tensor::Device) -> (Vec<u32>, Vec<f32>) {
+    use mummu::models::CausalLm as _;
+    let mut cache = g.new_cache();
+    let (mut ids, mut margin) = (Vec::new(), Vec::new());
+    let mut row = g.forward(prompt, 0, &mut cache, dev);
+    for i in 0..n {
+        let v = row.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+        let mut best = [(f32::MIN, 0u32); 2];
+        for (id, &x) in (0u32..).zip(&v) {
+            if x > best[0].0 {
+                best = [(x, id), best[0]];
+            } else if x > best[1].0 {
+                best[1] = (x, id);
+            }
+        }
+        ids.push(best[0].1);
+        margin.push(best[0].0 - best[1].0);
+        row = g.forward(&[best[0].1], prompt.len() + i, &mut cache, dev);
+    }
+    (ids, margin)
+}
+
+/// Another summation order may tip a tie, nothing else.
+fn same_but_for_ties(got: &[u32], want: &[u32], margin: &[f32], what: &str) {
+    assert!(!got.is_empty(), "{what}: nothing");
+    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+        assert!(margin[i] < 0.05, "{what}: token {i} is {} instead of {}, by a margin of {}", got[i], want[i], margin[i]);
+    }
 }
 
 fn reuse_equals_fresh(path: &str) {

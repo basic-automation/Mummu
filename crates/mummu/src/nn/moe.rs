@@ -885,6 +885,8 @@ pub struct ExpertPool {
     seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
     /// The device-routed race ([`Self::run_routed_device`]).
     grouped: GroupedRace,
+    /// See [`Self::moves`].
+    pub(super) moves: std::sync::atomic::AtomicU64,
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
@@ -929,6 +931,7 @@ impl ExpertPool {
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
+            moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
                 .map(|l| l.into_iter().map(std::sync::RwLock::new).collect())
@@ -1086,7 +1089,7 @@ impl ExpertPool {
     /// The executor serving `(layer, expert)`: its copy on a device when
     /// the row holds one ([`super::residency`]), else its home executor.
     pub fn get(&self, layer: usize, expert: usize) -> std::sync::Arc<dyn ExpertExec> {
-        self.bank(layer).and_then(|b| b.get(expert).cloned()).unwrap_or_else(|| self.home(layer, expert))
+        self.bank(layer).and_then(|b| b.get(expert)).unwrap_or_else(|| self.home(layer, expert))
     }
 
     /// Replace one expert's home executor (the hot-swap). The old one is
@@ -1098,6 +1101,7 @@ impl ExpertPool {
         expert: usize,
         next: std::sync::Arc<dyn ExpertExec>,
     ) -> std::sync::Arc<dyn ExpertExec> {
+        self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
         *self.banks[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut slot = self.slots[layer][expert]
             .write()
@@ -1905,6 +1909,84 @@ impl ExpertPool {
         self.grouped.verdict.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Is it still open whether a decode step routes on the device?
+    #[must_use]
+    pub fn route_undecided(&self) -> bool {
+        self.grouped.verdict.load(std::sync::atomic::Ordering::Relaxed) == 0
+    }
+
+    /// One token through a row whose experts are not all on `xt`'s
+    /// accelerator: routed there by the one fused kernel, the route and `xt`
+    /// read back together, so the layer waits for the device once.
+    ///
+    /// `None`: not one token, or no accelerator that has the kernel.
+    #[must_use]
+    pub fn run_routed_split(&self, layer: usize, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm_topk_prob: bool) -> Option<Tensor<2>> {
+        if xt.dims()[0] != 1 || !super::kquant::supported(&xt.device()) || crate::backend::is_flex(&xt.device()) || super::refarith::enabled() || experts_only() {
+            return None;
+        }
+        let logits = super::linear2(router, xt.clone());
+        let e = logits.dims()[1];
+        let read = {
+            let _s = crate::prof::scope("moe.route");
+            burn::tensor::Transaction::default().register(super::kquant_gpu::moe_route(logits, k, norm_topk_prob)).register(xt.clone()).execute()
+        };
+        let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
+        let (route, x) = (read.next()?, read.next()?);
+        let mut per_expert = vec![(Vec::new(), Vec::new()); e];
+        for (&w, &id) in route[..k].iter().zip(&route[k..]) {
+            // An id is exact in f32; a NaN row's is out of range and the
+            // caller's logits say so.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            if let Some(slot) = per_expert.get_mut(id as usize) {
+                *slot = (vec![0], vec![w]);
+            }
+        }
+        Some(self.run_layer_read(layer, xt.clone(), &Routing { tokens: 1, per_expert }, Some(x)))
+    }
+
+    /// The experts of one token's `route` (`k` weights, then `k` ids) whose
+    /// home is not covered by the row's bank, run at home over `x`: their
+    /// weighted sum, `None` when there are none. Counts the token's use of
+    /// the row.
+    #[must_use]
+    pub fn run_away(&self, layer: usize, x: &[f32], route: &[f32]) -> Option<Vec<f32>> {
+        use std::sync::atomic::Ordering;
+        let k = route.len() / 2;
+        let bank = self.bank(layer);
+        // Ascending ids: the order every path sums in.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let mut picked: Vec<(usize, (Vec<i32>, Vec<f32>))> = route[k..].iter().zip(&route[..k]).map(|(&id, &w)| (id as usize, (vec![0], vec![w]))).filter(|(e, _)| *e < self.hits[layer].len()).collect();
+        picked.sort_unstable_by_key(|p| p.0);
+        for (e, _) in &picked {
+            self.hits[layer][*e].fetch_add(1, Ordering::Relaxed);
+        }
+        self.counted[layer].fetch_add(1, Ordering::Relaxed);
+        let away: Vec<super::residency::Routed<'_>> = picked.iter().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).map(|(e, r)| (*e, r)).collect();
+        if away.is_empty() {
+            return None;
+        }
+        let homes: Vec<std::sync::Arc<dyn ExpertExec>> = away.iter().map(|(e, _)| self.home(layer, *e)).collect();
+        let _s = crate::prof::scope("moe.home");
+        Some(Self::run_homes(x, [1, x.len()], &away, &homes, &crate::backend::cpu_device()))
+    }
+
+    /// Counts every change of what a row holds on a device: a recording
+    /// made before one reads weights that may be gone.
+    #[must_use]
+    pub fn moves(&self) -> u64 {
+        self.moves.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Does a decode step of `layer` run without the host: every expert in
+    /// one native bank on `device`, and the device-made route chosen? Then
+    /// the step can be recorded.
+    #[must_use]
+    pub fn routes_on_device(&self, layer: usize, device: &Device) -> bool {
+        self.grouped.verdict.load(std::sync::atomic::Ordering::Relaxed) == 1
+            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
+    }
+
     /// Count `n` routed rows on `(layer, e)` (what a run records).
     pub fn hits_add(&self, layer: usize, e: usize, n: u64) {
         self.hits[layer][e].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -1931,6 +2013,11 @@ impl ExpertPool {
     /// difference of their outputs) over the first calls, which answer
     /// with `per_expert`; the faster wins when it agrees.
     ///
+    /// `step`: this is one step of a decode, however many sequences `xt`
+    /// holds, which nothing may read back from when the choice is the device
+    /// ([`Self::routes_on_device`]). Else more than one row is a prompt,
+    /// which stays with `per_expert`.
+    ///
     /// # Panics
     /// A readback failure while racing.
     pub fn run_routed_device(
@@ -1940,12 +2027,13 @@ impl ExpertPool {
         xt: Tensor<2>,
         k: usize,
         norm_topk_prob: bool,
+        step: bool,
         per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
     ) -> Tensor<2> {
         use std::sync::atomic::Ordering;
         let verdict = self.grouped.verdict.load(Ordering::Relaxed);
         let [bt, _] = xt.dims();
-        if verdict == 2 || bt != 1 || super::refarith::enabled() {
+        if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
             return per_expert(xt);
         }
         let Some(bank) = self.bank(layer).filter(|b| b.whole() && *b.device() == xt.device()) else { return per_expert(xt) };
@@ -2068,6 +2156,12 @@ impl ExpertPool {
     /// Panics if the input fails to read back as f32, or if an expert's
     /// worker thread panicked.
     pub fn run_layer(&self, layer: usize, xt: Tensor<2>, routing: &Routing) -> Tensor<2> {
+        self.run_layer_read(layer, xt, routing, None)
+    }
+
+    /// [`Self::run_layer`], `host` being `xt`'s values when the caller read
+    /// them along with the routing.
+    fn run_layer_read(&self, layer: usize, xt: Tensor<2>, routing: &Routing, host: Option<Vec<f32>>) -> Tensor<2> {
         use super::residency::Routed;
         use std::sync::atomic::Ordering;
         let [bt, h] = xt.dims();
@@ -2092,10 +2186,10 @@ impl ExpertPool {
         // The input first: the routing was just read back, so the device is
         // idle and this waits for nothing. Read after the residents' launch
         // it would wait for them, and nothing would overlap.
-        let host: Vec<f32> = {
+        let host: Vec<f32> = host.unwrap_or_else(|| {
             let _s = crate::prof::scope("moe.read");
             xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("MoE input read back")
-        };
+        });
         let on_device = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active));
         let out = {
             let _s = crate::prof::scope("moe.home");
@@ -2145,6 +2239,26 @@ impl ExpertPool {
             }
             return out;
         }
+        // The same for native k-quant blocks, on the pool the step runs on,
+        // unless one expert to a thread is measured faster.
+        if bt == 1
+            && !experts_only()
+            && !super::refarith::enabled()
+            && let Some(sites) = execs.iter().map(|e| e.kquant_sites()).collect::<Option<Vec<_>>>()
+        {
+            let weights: Vec<f32> = active.iter().map(|(_, (_, w))| w[0]).collect();
+            let step = || super::kquant::experts_step(&sites, &weights, host);
+            let run = || if rayon::current_thread_index().is_some() { step() } else { expert_cpu_pool().install(step) };
+            let y = HOME_STEP.pick(active.len(), |way| {
+                (way == 0).then(run).flatten().unwrap_or_else(|| Self::run_homes_each(host, [bt, h], active, execs))
+            });
+            return y;
+        }
+        Self::run_homes_each(host, [bt, h], active, execs)
+    }
+
+    /// [`Self::run_homes`], an expert at a time to each thread.
+    fn run_homes_each(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Vec<f32> {
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -2196,6 +2310,51 @@ impl ExpertPool {
             }
         }
         out
+    }
+}
+
+/// How a step's experts at home run, per number of them: all in one step
+/// ([`super::kquant::experts_step`]) or one to a thread.
+static HOME_STEP: Quicker = Quicker::new();
+
+/// The faster of two ways to the same bits, by the work itself: each call is
+/// answered by one way and timed, the ways alternate first, then the faster
+/// answers and the other gets one call in [`Self::RETIME`], so the choice
+/// follows the machine's load. Nothing is computed twice.
+struct Quicker {
+    /// Per size (log2, the last one and above): both ways' faded
+    /// nanoseconds, and the calls.
+    sizes: [[std::sync::atomic::AtomicU64; 3]; 5],
+}
+
+impl Quicker {
+    const RETIME: u64 = 64;
+
+    const fn new() -> Self {
+        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 5] }
+    }
+
+    fn pick<R>(&self, size: usize, f: impl FnOnce(usize) -> R) -> R {
+        let mut out = None;
+        self.pick_timed(size, |way| {
+            let t = std::time::Instant::now();
+            out = Some(f(way));
+            u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        });
+        out.expect("one way ran")
+    }
+
+    /// [`Self::pick`] of a call that says how long it took, in nanoseconds.
+    fn pick_timed(&self, size: usize, f: impl FnOnce(usize) -> u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cell = &self.sizes[(size.max(1).ilog2() as usize).min(4)];
+        let n = cell[2].fetch_add(1, Relaxed);
+        let faster = usize::from(cell[1].load(Relaxed) < cell[0].load(Relaxed));
+        let way = if n < 16 { usize::from(n % 2 == 1) } else if n % Self::RETIME == 0 { 1 - faster } else { faster };
+        let ns = f(way).max(1);
+        // The first two calls of a way fault its pages in.
+        let old = if n < 4 { 0 } else { cell[way].load(Relaxed) };
+        cell[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
     }
 }
 
@@ -3128,6 +3287,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The faster way ends up answering, and still does when they swap.
+    #[test]
+    fn the_quicker_way_wins_and_can_lose_again() {
+        let q = Quicker::new();
+        let wins = |ns: [u64; 2], calls: usize| -> usize {
+            let mut n = 0;
+            for _ in 0..calls {
+                q.pick_timed(3, |w| {
+                    n += w;
+                    ns[w]
+                });
+            }
+            n
+        };
+        wins([20_000, 400_000], 16);
+        assert!(wins([20_000, 400_000], 64) <= 1, "way 0 is faster");
+        wins([400_000, 20_000], 128);
+        assert!(wins([400_000, 20_000], 64) >= 63, "way 1 became faster");
     }
 
     /// A row with some experts resident computes what the row at home

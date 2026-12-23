@@ -29,6 +29,7 @@ pub mod layers;
 pub mod moe;
 pub mod mtp;
 pub mod parts;
+mod pieces;
 pub mod place;
 pub mod pool;
 pub mod rehome;

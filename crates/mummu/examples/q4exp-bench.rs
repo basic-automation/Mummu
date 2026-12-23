@@ -4,8 +4,9 @@
 //! prefill plus one decode step) at 128/512 tokens, first call and settled,
 //! and decode steps (median of 5 passes, and the first pass alone).
 //!
-//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof]` -> the answer on
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk]` -> the answer on
 //! stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use synthetic token ids
+//! (`talk` stops after the chat answers)
 //! (vocab-safe, repeating 1000..21000 pattern).
 
 use std::time::Instant;
@@ -49,6 +50,47 @@ fn main() {
         eprintln!("[q4exp-bench] answer: {:?}", tok.decode(&answer, false).unwrap_or_default());
     }
 
+    // Real text, a different request each time, the placement free to follow
+    // the use between them (as the server lets it).
+    let mut talk = Vec::new();
+    for q in [
+        "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+        "Explain how a bicycle stays upright, for a curious teenager.",
+        "Describe the main causes of the French Revolution.",
+        "Write a Python function that merges two sorted lists, and explain it.",
+        "What should I consider when planning a small vegetable garden?",
+        "Summarize how photosynthesis works.",
+    ] {
+        let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
+        // As the server decodes: ordinary, then with the static step (whole
+        // or in parts), marginal over the first token.
+        let mut texts = Vec::new();
+        for on in [false, true] {
+            m.static_on.store(on, std::sync::atomic::Ordering::Relaxed);
+            let greedy = mummu::decode::SamplerOptions::greedy();
+            let run = |n: usize| {
+                let t = Instant::now();
+                let more = |_| std::ops::ControlFlow::Continue(());
+                let ids = pollster::block_on(mummu::capture::generate_auto(&m, &prompt, n, &greedy, &device, more, None)).expect("generate").ids;
+                (ids, t.elapsed().as_secs_f64())
+            };
+            run(if on { 4 } else { 1 });
+            let (_, first) = run(1);
+            let (ids, all) = run(128);
+            talk.push((ids.len() - 1) as f64 / (all - first));
+            texts.push(ids);
+        }
+        m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
+        let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
+        eprintln!("[q4exp-bench] talk ordinary {:.1} static {:.1} tok/s, same first {same} of {}: {:?}", talk[talk.len() - 2], talk[talk.len() - 1], texts[0].len(), tok.decode(&texts[1], false).unwrap_or_default().chars().take(160).collect::<String>());
+        let _ = mummu::onboard::place::after_request(&mut m);
+        eprintln!("[q4exp-bench] then {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
+    }
+
+    if a.iter().any(|s| s == "talk") {
+        return;
+    }
     let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
     let mut ttft = std::collections::BTreeMap::new();
     for n in [128usize, 512, 4096] {
