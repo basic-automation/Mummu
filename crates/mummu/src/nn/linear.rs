@@ -75,7 +75,9 @@ fn host_row(x: &Tensor<2>) -> Option<Vec<f32>> {
 }
 
 /// `x · gate/up/down` as one `SwiGLU` layer: for a decode row over native
-/// host blocks one call ([`super::kquant::experts_step`]), else
+/// host blocks one call ([`super::kquant::experts_step`]), for prompt rows on
+/// an accelerator where it wins the tiled layer
+/// ([`super::kquant::swiglu_tiled`]), else
 /// [`swiglu_param`] and [`project_param`].
 pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3]) -> Tensor<2> {
     if !super::refarith::enabled()
@@ -88,7 +90,15 @@ pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor
         let n = y.len();
         return Tensor::from_data(TensorData::new(y, [1, n]), (&x.device(), DType::F32));
     }
-    project_param(swiglu_param(x, gate, up), down)
+    if let Some(y) = super::kquant::swiglu_tiled(&x, [gate, up, down]) {
+        return y;
+    }
+    let acts = {
+        let _s = crate::prof::scope("ffn.gate_up");
+        swiglu_param(x, gate, up)
+    };
+    let _s = crate::prof::scope("ffn.down");
+    project_param(acts, down)
 }
 
 /// The bias-free core of [`linear2`]: `x [rows, in] · weight [in, out]`.
