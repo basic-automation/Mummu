@@ -402,8 +402,7 @@ pub fn head_topk(
     let acts = Q8Acts::quantize(x);
     // Same dispatch rule as gemv_q4n_auto, so every evaluated row equals
     // what the dense head would have computed for it.
-    let integer_ok =
-        acts.quality <= super::kernels::quality_limit() && super::kernels::vnni_available();
+    let integer_ok = acts.quality <= super::kernels::quality_limit();
     let x_norm = x.iter().map(|v| v * v).sum::<f32>().sqrt();
     let sx_max = acts.max_scale();
     // eps term only applies to the integer path's activation rounding.

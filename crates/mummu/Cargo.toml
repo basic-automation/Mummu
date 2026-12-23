@@ -119,8 +119,9 @@ mummu-testkit = { path = "../mummu-testkit" }
 # listing it here too keeps the gate running in a plain `cargo test`.
 hf-chat-template = { workspace = true }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
-# `sched_setaffinity` for `backend::use_fast_cores` (big.LITTLE phones).
+[target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
+# `sched_setaffinity` for `backend::use_fast_cores` (big.LITTLE phones); on
+# Apple the thread quality class, `sysctl` and `statvfs`.
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

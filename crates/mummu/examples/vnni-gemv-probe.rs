@@ -73,7 +73,7 @@ fn main() {
         let mut out = vec![0.0f32; n];
 
         let ms_vnni = time_ms(20, || {
-            kernels::gemv_q4n_vnni(&w, &acts, &mut out);
+            kernels::gemv_q4n_int(&w, &acts, &mut out);
             std::hint::black_box(&out);
         });
         let bytes_vnni = w.streamed_bytes();
@@ -106,7 +106,7 @@ fn main() {
             .collect();
         let mut idx = 0usize;
         let ms_stream = time_ms(3 * copies, || {
-            kernels::gemv_q4n_vnni(&ws[idx % copies], &acts, &mut out);
+            kernels::gemv_q4n_int(&ws[idx % copies], &acts, &mut out);
             idx += 1;
             std::hint::black_box(&out);
         });

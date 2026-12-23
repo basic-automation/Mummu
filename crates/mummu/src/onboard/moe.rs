@@ -349,10 +349,13 @@ pub struct PlainMlp {
 }
 
 impl PlainMlp {
-    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+    /// `[n, d]` → `[n, d']`.
+    #[must_use]
+    pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let [n, h] = x.dims();
         let y = crate::nn::linear(&self.down, self.act.apply(crate::nn::linear(&self.up, x.reshape([1, n, h]))));
-        y.reshape([n, h])
+        let out = y.dims()[2];
+        y.reshape([n, out])
     }
 }
 

@@ -571,7 +571,7 @@ impl Graph {
         until: &Until,
         slots: &mut [Option<Tensor<3>>],
         span: std::ops::Range<usize>,
-        diag: &mut Diag,
+        diag: &mut Diag<'_>,
     ) -> Option<Result<Tensor<2>, Tensor<3>>> {
         let mut spliced = false;
         // The output of the node named here, already computed: a norm over
@@ -721,6 +721,12 @@ impl Graph {
                         }
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
+                    (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
+                        let table = |k: &usize| side.get(*k).unwrap_or_else(|| panic!("the graph reads input {k} beside the main one")).clone().to_device(nd).unsqueeze::<4>();
+                        let (cos, sin) = (table(cos), table(sin));
+                        attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false }, &mut None, None)
+                    }
+                    (AttnKind::Turned { .. }, Exec::Static { .. }) => unreachable!("static_form_ok refuses graphs of several inputs"),
                     (AttnKind::Cross { memory }, Exec::Dynamic { cache, .. }) => {
                         let NodeState::Memory(Some(m)) = &cache.states[*memory] else {
                             panic!("cross-attention before set_memory")
@@ -1044,6 +1050,9 @@ impl Graph {
                     return Some(Ok(logits));
                 }
             };
+            if let (Some(seen), Some(tag)) = (diag.seen, &n.tag) {
+                seen(&tag.name, &y);
+            }
             let y = match &n.tag {
                 Some(tag) => tagged(tag, y),
                 None => y,
@@ -1085,15 +1094,28 @@ impl Graph {
     /// and `side` inputs ([`Block::Side`]): the values of
     /// [`Graph::outputs`], in that order.
     pub fn run_all(&self, ids: &[u32], side: &[Tensor<3>], device: &Device) -> Vec<Tensor<3>> {
-        debug_assert!(self.state.is_empty() && !self.outputs.is_empty());
+        self.run_with(ids, None, side, device, None)
+    }
+
+    /// [`Self::encode`] with `side` inputs; `seen` is given every named
+    /// node's output ([`super::ir::Tag`]).
+    pub fn encode_with(&self, features: Tensor<3>, side: &[Tensor<3>], device: &Device, seen: Option<Seen<'_>>) -> Tensor<3> {
+        self.run_with(&[], Some(features), side, device, seen).remove(0)
+    }
+
+    fn run_with(&self, ids: &[u32], features: Option<Tensor<3>>, side: &[Tensor<3>], device: &Device, seen: Option<Seen<'_>>) -> Vec<Tensor<3>> {
+        debug_assert!(self.state.is_empty());
         self.on_pool(usize::MAX, device, || {
             crate::flex::switches::scoped(Some(Arc::clone(&self.host)), || {
                 let mut cache = self.fresh_cache();
                 let mut slots: Slots = vec![None; self.num_slots];
-                let mut cx = Exec::Dynamic { ids, past: 0, cache: &mut cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None, side };
-                let end = self.walk_span(&mut cx, device, &Until::Hidden, &mut slots, 0..self.nodes.len(), &mut Diag::default());
+                let mut cx = Exec::Dynamic { ids, past: 0, cache: &mut cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: features, side };
+                let mut diag = Diag { seen, ..Diag::default() };
+                let end = self.walk_span(&mut cx, device, &Until::Hidden, &mut slots, 0..self.nodes.len(), &mut diag);
                 debug_assert!(end.is_none(), "a head ends a language model");
-                self.outputs.iter().map(|&s| slots[s].clone().expect("finalize checked it")).collect()
+                let last = [diag.last];
+                let outputs = if self.outputs.is_empty() { &last[..] } else { &self.outputs };
+                outputs.iter().map(|&s| slots[s].clone().expect("finalize checked it")).collect()
             })
         })
     }
@@ -1291,10 +1313,15 @@ impl Graph {
 /// trimmed weight (`None` while it builds).
 pub type TrimHeads = Arc<std::sync::Mutex<std::collections::HashMap<usize, Option<(Arc<Vec<u32>>, Tensor<2>)>>>>;
 
+/// What is shown the named outputs of a run ([`Graph::encode_with`]).
+pub type Seen<'a> = &'a (dyn Fn(&str, &Tensor<3>) + Sync);
+
 /// Per-walk diagnostic state.
 #[derive(Default)]
-struct Diag {
+struct Diag<'a> {
     last: usize,
+    /// Given every named node's output.
+    seen: Option<Seen<'a>>,
     pools: Option<super::diag::PoolTrace>,
     /// Lookahead verify: the predicted input of FFN node `.0`.
     spec: Option<(usize, Tensor<3>)>,

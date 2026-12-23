@@ -44,8 +44,8 @@
 //! standard downgrade contract); [`force_disable`] is the programmatic
 //! kill switch tests use.
 
+use super::elementwise::{self, simd};
 use mummu_num::f32_from_usize;
-use rayon::prelude::*;
 
 /// The activation applied to the gate `z` in the `DeltaNet`'s gated output
 /// `RMSNorm` (`RMS(o) * gamma * act(z)`).
@@ -266,6 +266,138 @@ fn assert_shapes(
     assert_eq!(mid.gamma.len(), ds, "norm gain");
 }
 
+/// The FIR of one channel per element and the ring's roll, for a kernel
+/// of `K = T + 1` taps: a fixed `K` is what lets the loop vectorise across
+/// channels.
+#[inline(always)]
+fn fir_fixed<const K: usize, const T: usize>(mixed: &[f32], taps: &[f32], ring: &mut [f32], out: &mut [f32]) {
+    let taps = taps.as_chunks::<K>().0;
+    let ring = ring.as_chunks_mut::<T>().0;
+    for (((&new, w), old), out) in mixed.iter().zip(taps).zip(ring).zip(out) {
+        let mut acc = new * w[T];
+        for i in 0..T {
+            acc += old[i] * w[i];
+        }
+        *out = acc;
+        let mut next = [new; T];
+        next[..T - 1].copy_from_slice(&old[1..]);
+        *old = next;
+    }
+}
+
+simd! {
+    /// Pass 1: FIR, ring roll and `SiLU`, one sweep over the mix.
+    fn conv_silu(mixed: &[f32], taps: &[f32], ring: &mut [f32], out: &mut [f32]) {
+        let kk = taps.len() / mixed.len();
+        match kk {
+            2 => fir_fixed::<2, 1>(mixed, taps, ring, out),
+            3 => fir_fixed::<3, 2>(mixed, taps, ring, out),
+            4 => fir_fixed::<4, 3>(mixed, taps, ring, out),
+            _ => {
+                let old = ring.chunks_exact_mut(kk - 1);
+                for (((&new, w), old), out) in mixed.iter().zip(taps.chunks_exact(kk)).zip(old).zip(out.iter_mut()) {
+                    let mut acc = new * w[kk - 1];
+                    for (r, w) in old.iter().zip(w) {
+                        acc += r * w;
+                    }
+                    *out = acc;
+                    old.copy_within(1.., 0);
+                    old[kk - 2] = new;
+                }
+            }
+        }
+        for x in out {
+            *x *= elementwise::sigmoid(*x);
+        }
+    }
+}
+
+/// `sum a[i] * b[i]` in 16 running sums, so it vectorises.
+#[inline(always)]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let ((a, ra), (b, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let mut acc = [0f32; 16];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..16 {
+            acc[i] += a[i] * b[i];
+        }
+    }
+    acc.iter().sum::<f32>() + ra.iter().zip(rb).map(|(a, b)| a * b).sum::<f32>()
+}
+
+/// What one value head reads: its key head's normalized `q` and `k`, its
+/// slices of `v` and `z`, and its scalar gates.
+#[derive(Clone, Copy)]
+struct Head<'a> {
+    q: &'a [f32],
+    k: &'a [f32],
+    v: &'a [f32],
+    z: &'a [f32],
+    gain: &'a [f32],
+    beta: f32,
+    decay: f32,
+    norm_eps: f32,
+    gate: GdnGate,
+}
+
+simd! {
+    /// Passes 2 and 3 and the epilogue of one value head over its state
+    /// `s_mat` `[ds][ds]`; `tmp` holds `3 * ds` floats.
+    fn head_step(h: Head<'_>, s_mat: &mut [f32], out: &mut [f32], tmp: &mut [f32]) {
+        let ds = h.q.len();
+        let (stq, tmp) = tmp.split_at_mut(ds);
+        let (stk, dv) = tmp.split_at_mut(ds);
+        stq.fill(0.0);
+        stk.fill(0.0);
+        // Read pass: stq = S^T q, stk = S^T k, one stream over S. Four rows
+        // per sweep, added in row order, load and store the sums a quarter
+        // as often.
+        let mut rows = s_mat.chunks_exact(4 * ds);
+        let at = ds / 4 * 4;
+        for ((rows, q), k) in rows.by_ref().zip(h.q.as_chunks::<4>().0).zip(h.k.as_chunks::<4>().0) {
+            let (r0, rows) = rows.split_at(ds);
+            let (r1, rows) = rows.split_at(ds);
+            let (r2, r3) = rows.split_at(ds);
+            let (stq, stk, r3) = (&mut stq[..ds], &mut stk[..ds], &r3[..ds]);
+            for j in 0..ds {
+                stq[j] = stq[j] + r0[j] * q[0] + r1[j] * q[1] + r2[j] * q[2] + r3[j] * q[3];
+                stk[j] = stk[j] + r0[j] * k[0] + r1[j] * k[1] + r2[j] * k[2] + r3[j] * k[3];
+            }
+        }
+        for ((row, &q), &k) in rows.remainder().chunks_exact(ds).zip(&h.q[at..]).zip(&h.k[at..]) {
+            for ((&s, stq), stk) in row.iter().zip(&mut *stq).zip(&mut *stk) {
+                *stq += s * q;
+                *stk += s * k;
+            }
+        }
+        let qk = dot(h.q, h.k);
+
+        // dv = beta * (v - gamma * S^T k); o = gamma * S^T q + (q.k) dv.
+        // (q is pre-scaled, so (q.k) carries the attention scale too,
+        // exactly the sequential order, which scales q before both the
+        // output read and the correction term.) `stq` becomes `o`.
+        for (((dv, o), &sk), &v) in dv.iter_mut().zip(&mut *stq).zip(&*stk).zip(h.v) {
+            *dv = h.beta * (v - h.decay * sk);
+            *o = h.decay * *o + qk * *dv;
+        }
+
+        // Write pass: S = gamma * S + k (x) dv.
+        for (row, &k) in s_mat.chunks_exact_mut(ds).zip(h.k) {
+            for (s, &dv) in row.iter_mut().zip(&*dv) {
+                *s = h.decay * *s + k * dv;
+            }
+        }
+
+        // Gated RMSNorm epilogue: RMS(o) * gamma_norm * act(z).
+        let inv = 1.0 / (dot(stq, stq) / f32_from_usize(ds) + h.norm_eps).sqrt();
+        let silu = h.gate == GdnGate::Silu;
+        for (((out, &o), &gain), &z) in out.iter_mut().zip(&*stq).zip(h.gain).zip(h.z) {
+            let act = elementwise::sigmoid(z);
+            *out = o * inv * gain * if silu { z * act } else { act };
+        }
+    }
+}
+
 /// One fused GDN decode step (batch 1, one token). See the module doc for
 /// the pass structure. Arguments:
 ///
@@ -275,11 +407,15 @@ fn assert_shapes(
 /// - `gated`: the output, `[d_inner]` — the vector the out projection
 ///   consumes (already RMS-normed and z-gated).
 ///
-/// Every multiply-then-add below is written as two statements on purpose:
-/// two roundings, matching the tensor path and the 1e-5 oracle in
-/// `models/qwen35.rs` — a fused multiply-add would round once and drift.
-/// Names: `q`, `k`, `z` are the paper's symbols; `stq`/`stk` are `Sᵀq` /
-/// `Sᵀk`, `s_mat` the head's state `S`.
+/// The kernels are plain loops the compiler vectorises for the widest
+/// vectors this CPU has ([`simd`]). `std::simd` versions of the same loops
+/// ran at the same speed (2026-12-23, within 5% at AVX2 and AVX-512), so
+/// they stay plain and build on stable Rust. The state passes round like
+/// the tensor path (a product, then a sum); only the sums over a head and
+/// the activations differ from it, in the last bits.
+///
+/// Heads are independent and run on the decode step's team where one is
+/// open ([`super::team`]), else on the rayon pool.
 ///
 /// # Panics
 /// On any slice length mismatch — a wiring bug, never a workload.
@@ -291,127 +427,50 @@ pub fn gdn_step(
     gated: &mut [f32],
 ) {
     assert_shapes(mid, input, ring, state, gated);
-    let GdnInputs {
-        mixed,
-        z,
-        beta_logits,
-        alpha_logits,
-    } = input;
-    let (hk, ds, kk) = (mid.hk, mid.ds, mid.kk);
+    let (hk, hv, ds) = (mid.hk, mid.hv, mid.ds);
 
-    // Pass 1: FIR + ring roll + SiLU, one sweep over the mix.
-    let taps = kk - 1;
     let mut conv_out = vec![0f32; mid.conv_dim];
-    for ch in 0..mid.conv_dim {
-        let taps_w = &mid.conv_w[ch * kk..(ch + 1) * kk];
-        let ring_ch = &mut ring[ch * taps..(ch + 1) * taps];
-        let mut acc = mixed[ch] * taps_w[taps];
-        for tap in 0..taps {
-            let tap_term = ring_ch[tap] * taps_w[tap];
-            acc += tap_term;
-        }
-        // Roll: drop the oldest, append this token's mix value.
-        for tap in 0..taps - 1 {
-            ring_ch[tap] = ring_ch[tap + 1];
-        }
-        ring_ch[taps - 1] = mixed[ch];
-        conv_out[ch] = silu(acc);
-    }
+    conv_silu(input.mixed, &mid.conv_w, ring, &mut conv_out);
 
     // Split is an offset.
-    let (q_raw, rest) = conv_out.split_at(mid.key_dim);
-    let (k_raw, v_all) = rest.split_at(mid.key_dim);
+    let (qk, v_all) = conv_out.split_at_mut(2 * mid.key_dim);
+    let (q_all, k_all) = qk.split_at_mut(mid.key_dim);
 
     // L2-normalize q and k per k-head; the attention scale folds into q.
-    let mut qn = vec![0f32; mid.key_dim];
-    let mut kn = vec![0f32; mid.key_dim];
-    for head in 0..hk {
-        let seg = head * ds..(head + 1) * ds;
-        let sum_sq = |xs: &[f32]| xs.iter().map(|e| e * e).sum::<f32>();
-        let nq = mid.l2.norm(sum_sq(&q_raw[seg.clone()]), mid.l2_eps);
-        let nk = mid.l2.norm(sum_sq(&k_raw[seg.clone()]), mid.l2_eps);
-        let (sq, sk) = (mid.scale / nq, 1.0 / nk);
-        for idx in seg {
-            qn[idx] = q_raw[idx] * sq;
-            kn[idx] = k_raw[idx] * sk;
+    for (xs, scale) in [(&mut *q_all, mid.scale), (&mut *k_all, 1.0)] {
+        for x in xs.chunks_exact_mut(ds) {
+            let by = scale / mid.l2.norm(dot(x, x), mid.l2_eps);
+            x.iter_mut().for_each(|x| *x *= by);
         }
     }
 
-    // Passes 2+3 per value head, heads across the pool. Each head owns its
-    // disjoint state and output slices; q/k/v/gates are shared reads.
-    state
-        .par_chunks_mut(ds * ds)
-        .zip(gated.par_chunks_mut(ds))
-        .enumerate()
-        .for_each(|(head, (s_mat, out))| {
-            let kh = head % hk;
-            let q = &qn[kh * ds..(kh + 1) * ds];
-            let k = &kn[kh * ds..(kh + 1) * ds];
-            let vh = &v_all[head * ds..(head + 1) * ds];
-            let zh = &z[head * ds..(head + 1) * ds];
-            let beta = sigmoid(beta_logits[head]);
-            let decay_log = softplus(alpha_logits[head] + mid.dt_bias[head]) * mid.a[head];
-            let gamma = decay_log.exp();
-
-            let mut scratch = vec![0f32; 2 * ds];
-            let (stq, stk) = scratch.split_at_mut(ds);
-            // Read pass: stq = S^T q, stk = S^T k — one stream over S.
-            for ri in 0..ds {
-                let row = &s_mat[ri * ds..(ri + 1) * ds];
-                let (qi, ki) = (q[ri], k[ri]);
-                for cj in 0..ds {
-                    let q_term = row[cj] * qi;
-                    stq[cj] += q_term;
-                    let k_term = row[cj] * ki;
-                    stk[cj] += k_term;
-                }
-            }
-            let qk: f32 = q.iter().zip(k).map(|(qa, kb)| qa * kb).sum();
-
-            // dv = beta * (v - gamma * S^T k); o = gamma * S^T q + (q.k) dv.
-            // (q is pre-scaled, so (q.k) carries the attention scale too —
-            // exactly the sequential order, which scales q before both the
-            // output read and the correction term.)
-            let mut o_and_dv = vec![0f32; 2 * ds];
-            let (o_head, dv) = o_and_dv.split_at_mut(ds);
-            for cj in 0..ds {
-                let decayed_k = gamma * stk[cj];
-                dv[cj] = beta * (vh[cj] - decayed_k);
-                let decayed_q = gamma * stq[cj];
-                let correction = qk * dv[cj];
-                o_head[cj] = decayed_q + correction;
-            }
-
-            // Write pass: S = gamma * S + k (x) dv.
-            for ri in 0..ds {
-                let row = &mut s_mat[ri * ds..(ri + 1) * ds];
-                let ki = k[ri];
-                for cj in 0..ds {
-                    let decayed = gamma * row[cj];
-                    let update = ki * dv[cj];
-                    row[cj] = decayed + update;
-                }
-            }
-
-            // Gated RMSNorm epilogue: RMS(o) * gamma_norm * act(z). The
-            // gate match sits outside the loop so each arm stays a plain
-            // inlined scalar loop — the qwen35 (silu) arm is the loop that
-            // was here before the gate became a parameter.
-            let ms = o_head.iter().map(|e| e * e).sum::<f32>() / f32_from_usize(ds);
-            let inv = 1.0 / (ms + mid.norm_eps).sqrt();
-            match mid.gate {
-                GdnGate::Silu => {
-                    for cj in 0..ds {
-                        out[cj] = o_head[cj] * inv * mid.gamma[cj] * silu(zh[cj]);
-                    }
-                }
-                GdnGate::Sigmoid => {
-                    for cj in 0..ds {
-                        out[cj] = o_head[cj] * inv * mid.gamma[cj] * sigmoid(zh[cj]);
-                    }
-                }
-            }
-        });
+    let (state_at, gated_at) = (state.as_mut_ptr() as usize, gated.as_mut_ptr() as usize);
+    let (q_all, k_all, v_all) = (&*q_all, &*k_all, &*v_all);
+    super::team::each(hv, |head| {
+        // SAFETY: each head owns its own `ds * ds` of `state` and `ds` of
+        // `gated` (lengths asserted above); both outlive the call.
+        let (s_mat, out) = unsafe {
+            (
+                std::slice::from_raw_parts_mut((state_at as *mut f32).add(head * ds * ds), ds * ds),
+                std::slice::from_raw_parts_mut((gated_at as *mut f32).add(head * ds), ds),
+            )
+        };
+        let key = (head % hk) * ds..(head % hk + 1) * ds;
+        let val = head * ds..(head + 1) * ds;
+        let decay_log = softplus(input.alpha_logits[head] + mid.dt_bias[head]) * mid.a[head];
+        let h = Head {
+            q: &q_all[key.clone()],
+            k: &k_all[key],
+            v: &v_all[val.clone()],
+            z: &input.z[val],
+            gain: &mid.gamma,
+            beta: sigmoid(input.beta_logits[head]),
+            decay: decay_log.exp(),
+            norm_eps: mid.norm_eps,
+            gate: mid.gate,
+        };
+        head_step(h, s_mat, out, &mut vec![0f32; 3 * ds]);
+    });
 }
 
 #[cfg(test)]
@@ -471,6 +530,85 @@ mod tests {
         let v_act = silu(1.0);
         let expect_s = 0.5 * v_act; // beta = sigmoid(0) = 0.5, k = 1
         assert!((state[0] - expect_s).abs() < 1e-6, "state {state:?}");
+    }
+
+    /// Whole steps against the textbook recurrence in f64, with the state
+    /// and ring carried along: kernels of 2 to 6 taps, head widths that do
+    /// and do not fill a vector or a group of four rows, shared key heads.
+    #[test]
+    fn steps_match_the_textbook_recurrence() {
+        let wave = |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| ((f32_from_usize(i) + 1.0) * f).sin()).collect() };
+        for (kk, ds) in [(2usize, 3usize), (3, 6), (4, 16), (4, 37), (5, 8), (6, 5), (4, 128)] {
+            let (hk, hv) = (2usize, 4usize);
+            let (key_dim, d_inner) = (hk * ds, hv * ds);
+            let conv_dim = 2 * key_dim + d_inner;
+            let mid = GdnMiddle {
+                hk,
+                hv,
+                ds,
+                kk,
+                conv_dim,
+                key_dim,
+                d_inner,
+                l2_eps: 1e-6,
+                l2: GdnL2::AddEps,
+                norm_eps: 1e-6,
+                scale: 1.0 / f32_from_usize(ds).sqrt(),
+                conv_w: wave(conv_dim * kk, 0.77),
+                dt_bias: wave(hv, 0.7),
+                a: wave(hv, 0.3).iter().map(|v| -v.abs() - 0.1).collect(),
+                gamma: wave(ds, 0.11),
+                gate: GdnGate::Silu,
+            };
+            let (mut ring, mut state) = (vec![0f32; mid.ring_len()], wave(mid.state_len(), 0.37));
+            let w64 = |v: &[f32]| -> Vec<f64> { v.iter().map(|v| f64::from(*v)).collect() };
+            let mut want_s = w64(&state);
+            let sig = |x: f64| 1.0 / (1.0 + (-x).exp());
+            let mixes: Vec<Vec<f32>> = (0..5u8).map(|t| wave(conv_dim, 0.19 + 0.1 * f32::from(t))).collect();
+            for t in 0..mixes.len() {
+                let (z, beta, alpha) = (wave(d_inner, 0.23), wave(hv, 0.5), wave(hv, 0.9));
+                let mut out = vec![0f32; d_inner];
+                let input = GdnInputs { mixed: &mixes[t], z: &z, beta_logits: &beta, alpha_logits: &alpha };
+                gdn_step(&mid, input, &mut ring, &mut state, &mut out);
+
+                let conv: Vec<f64> = (0..conv_dim)
+                    .map(|ch| {
+                        let x: f64 = (0..kk.min(t + 1))
+                            .map(|back| f64::from(mixes[t - back][ch]) * f64::from(mid.conv_w[ch * kk + kk - 1 - back]))
+                            .sum();
+                        x * sig(x)
+                    })
+                    .collect();
+                let unit = |x: &[f64]| -> Vec<f64> {
+                    let n = (x.iter().map(|x| x * x).sum::<f64>() + 1e-6).sqrt();
+                    x.iter().map(|x| x / n).collect()
+                };
+                for h in 0..hv {
+                    let at = (h % hk) * ds;
+                    let (q, k) = (unit(&conv[at..at + ds]), unit(&conv[key_dim + at..key_dim + at + ds]));
+                    let v = &conv[2 * key_dim + h * ds..][..ds];
+                    let beta = sig(f64::from(beta[h]));
+                    let decay = (f64::from(alpha[h] + mid.dt_bias[h]).exp().ln_1p() * f64::from(mid.a[h])).exp();
+                    let s = &mut want_s[h * ds * ds..(h + 1) * ds * ds];
+                    s.iter_mut().for_each(|s| *s *= decay);
+                    let mut o = vec![0f64; ds];
+                    for j in 0..ds {
+                        let dv = beta * (v[j] - (0..ds).map(|i| s[i * ds + j] * k[i]).sum::<f64>());
+                        (0..ds).for_each(|i| s[i * ds + j] += k[i] * dv);
+                        o[j] = (0..ds).map(|i| s[i * ds + j] * q[i]).sum::<f64>() * f64::from(mid.scale);
+                    }
+                    let rms = (o.iter().map(|o| o * o).sum::<f64>() / f64::from(u32::try_from(ds).unwrap()) + 1e-6).sqrt();
+                    for j in 0..ds {
+                        let z = f64::from(z[h * ds + j]);
+                        let want = o[j] / rms * f64::from(mid.gamma[j]) * z * sig(z);
+                        let got = f64::from(out[h * ds + j]);
+                        assert!((got - want).abs() < 2e-4, "taps {kk}, width {ds}, step {t}, head {h}, {j}: {got} vs {want}");
+                    }
+                }
+                let worst = state.iter().zip(&want_s).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0.0, f64::max);
+                assert!(worst < 1e-4, "taps {kk}, width {ds}, step {t}: state off by {worst}");
+            }
+        }
     }
 
     /// The two-pass output correction equals the naive three-pass order on
