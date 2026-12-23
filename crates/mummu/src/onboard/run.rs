@@ -349,10 +349,15 @@ impl Graph {
         let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
         let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
-        if bytes(t) <= free {
+        // Beside weights that did not all fit, a piece is no larger than the
+        // reserve is made for: a larger one takes more, the reserve grows to
+        // what it took, and the next one finds that room free and grows too
+        // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
+        let most = if super::place::split(self) { super::place::PIECE } else { t };
+        if t <= most && bytes(t) <= free {
             return t;
         }
-        let mut c = t.next_power_of_two() / 2;
+        let mut c = (t.next_power_of_two() / 2).min(most.max(1));
         while c > 64 && bytes(c) > free {
             c /= 2;
         }
@@ -559,6 +564,12 @@ impl Graph {
             Some(Err(y)) => Some(y.device()),
             None => slots[last].as_ref().map(Tensor::device),
         }
+    }
+
+    /// [`Self::walk_span`] of a decode step's part: the logits, when `span`
+    /// has the head.
+    pub(super) fn walk_part(&self, cx: &mut Exec<'_>, device: &Device, slots: &mut Slots, span: std::ops::Range<usize>) -> Option<Tensor<2>> {
+        self.walk_span(cx, device, &Until::Logits, slots, span, &mut Diag::default()).and_then(Result::ok)
     }
 
     /// Nodes `span` over `slots`: `Some` when a head returned (or the
@@ -997,7 +1008,7 @@ impl Graph {
                     }
                     x
                 }
-                Block::Routed(r) => routed(r, arg(0)),
+                Block::Routed(r) => routed(r, arg(0), matches!(cx, Exec::Static { .. })),
                 Block::MtpInput(m) => {
                     let x = arg(0);
                     let [b, t, _] = x.dims();
@@ -1426,9 +1437,9 @@ impl CausalLm for Graph {
 }
 
 /// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
-/// the shared expert (the pool row's whole weights, when it has them), scaled
-/// by its gate when there is one.
-pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
+/// the shared expert ([`with_shared`]). `step`: `b` sequences' next tokens,
+/// one each, not a prompt.
+pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
@@ -1436,6 +1447,9 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
+        if let Some(y) = r.route.plain().and_then(|norm| r.pool.run_routed_split(r.layer, &r.router, &xt, k, norm)) {
+            return y;
+        }
         let routing = {
             let _s = crate::prof::scope("moe.route");
             crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, xt.clone()), r.n_experts, k)
@@ -1443,17 +1457,24 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
         r.pool.run_layer(r.layer, xt, &routing)
     };
     let routed = match r.route.plain() {
-        Some(norm) => r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm, &per_expert),
+        Some(norm) => r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm, step, &per_expert),
         None => per_expert(xt.clone()),
-    }
-    .reshape([b, t, e]);
+    };
+    with_shared(r, xt, routed.reshape([b * t, e])).reshape([b, t, e])
+}
+
+/// `routed` (the experts' sum over `xt [rows, E]`) plus the shared expert
+/// (the pool row's whole weights, when it has them), scaled by its gate when
+/// there is one.
+pub(super) fn with_shared(r: &super::ir::RoutedFfn, xt: Tensor<2>, routed: Tensor<2>) -> Tensor<2> {
     if r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() {
         return routed;
     }
+    let e = xt.dims()[1];
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
-    let Some(gate) = &r.shared_gate else { return routed.add(shared.reshape([b, t, e])) };
+    let Some(gate) = &r.shared_gate else { return routed.add(shared) };
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
-    routed.add(shared.mul(sgate).reshape([b, t, e]))
+    routed.add(shared.mul(sgate))
 }
 
 #[cfg(test)]

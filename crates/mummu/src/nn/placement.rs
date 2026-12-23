@@ -530,6 +530,31 @@ pub fn repays(p: &Problem<'_>, rates: &[Rates], held: &[Option<(usize, Vec<u16>)
 pub const HOST_MARGIN: f64 = 1.5;
 
 /// All of `r`, at the level that takes the least room.
+/// `on`, residents of `row`, with the least used ones replaced by busier
+/// experts at home wherever the runs it moves to the device repay the upload
+/// ([`MOVE_MARGIN`] over [`HORIZON`]). As many as before, ascending.
+#[must_use]
+pub fn busier(row: &Row, rates: &Rates, on: &[u16], upload_bps: f64) -> Vec<u16> {
+    let miss_s = (rates.mixed[2] - rates.mixed[1]).max(0.0) * row.calls;
+    if row.uses.is_none() || miss_s <= 0.0 || upload_bps <= 0.0 {
+        return on.to_vec();
+    }
+    let p = |e: u16| row.p(usize::from(e));
+    let mut here = on.to_vec();
+    here.sort_by(|&a, &b| p(a).total_cmp(&p(b)).then(b.cmp(&a)));
+    let mut home: Vec<u16> = every(row).into_iter().filter(|e| !on.contains(e)).collect();
+    home.sort_by(|&a, &b| p(b).total_cmp(&p(a)).then(a.cmp(&b)));
+    let needed = MOVE_MARGIN * row.unit_bytes as f64 / upload_bps / (miss_s * HORIZON);
+    for (h, e) in here.iter_mut().zip(home) {
+        if p(e) - p(*h) <= needed {
+            break;
+        }
+        *h = e;
+    }
+    here.sort_unstable();
+    here
+}
+
 fn every(r: &Row) -> Vec<u16> {
     if let Some(l) = r.open().min_by_key(|l| l.bytes) {
         return vec![l.id];
@@ -552,6 +577,11 @@ pub trait Devices {
     /// # Errors
     /// Its home could not be read again: it stays where it is.
     fn release(&mut self, row: usize) -> Result<(), String>;
+    /// Replace `row`'s residents on `d` by as many others, in place. `false`:
+    /// this device cannot, nothing changed.
+    fn exchange(&mut self, _d: usize, _row: usize, _experts: &[u16]) -> bool {
+        false
+    }
     /// Every release is done: hand the memory back before anything arrives.
     fn settle(&mut self) {}
 }
@@ -571,6 +601,15 @@ pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Opti
     held.resize(rows.len(), None);
     let (mut left, mut stuck) = (false, None);
     for l in 0..rows.len() {
+        if let (Some((d, was)), Some((at, on))) = (&held[l], &want[l])
+            && rows[l].units > 1
+            && d == at
+            && was != on
+            && was.len() == on.len()
+            && devs.exchange(*at, l, on)
+        {
+            held[l] = want[l].clone();
+        }
         if held[l].is_some() && held[l] != want[l] {
             match devs.release(l) {
                 Ok(()) => held[l] = None,
@@ -687,6 +726,18 @@ mod tests {
 
     fn row(units: usize, k: usize) -> Row {
         Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None, levels: Vec::new() }
+    }
+
+    /// Busier experts change places with idle ones, only where it pays, and
+    /// a settled row stays as it is.
+    #[test]
+    fn busier_experts_take_the_idle_ones_places() {
+        let r = skewed(16, 4, 4, 0.8, 8);
+        let got = busier(&r, &rates(), &[0, 1, 2, 9], 1e10);
+        assert_eq!(got, [8, 9, 10, 11], "the hot four are 8 to 11");
+        assert_eq!(busier(&r, &rates(), &got, 1e10), got);
+        assert_eq!(busier(&r, &rates(), &[0, 1, 2, 9], 1e3), [0, 1, 2, 9], "uploads never repaid");
+        assert_eq!(busier(&row(16, 4), &rates(), &[0, 1], 1e10), [0, 1], "nothing counted yet");
     }
 
     /// A row whose first `hot` experts take `share` of its runs, rotated
