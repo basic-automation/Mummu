@@ -405,9 +405,39 @@ mod x86 {
         n: usize,
         rows: std::ops::Range<usize>,
     ) {
-        // Block-outer: one block of the panel (8 KB) stays in L1 while
-        // every row tile of the chunk passes over it; the float
-        // accumulators live in `acc` `[rows][NR]` (L2) between blocks.
+        // SAFETY: forwarded contract; the features were detected.
+        unsafe {
+            by_block(a, y, ldy, n, rows, |f, r, left, b| {
+                match left {
+                    1 => tile::<1>(kind, a, p, f, r, b),
+                    2 => tile::<2>(kind, a, p, f, r, b),
+                    3 => tile::<3>(kind, a, p, f, r, b),
+                    _ => tile::<MR>(kind, a, p, f, r, b),
+                }
+                left.min(MR)
+            });
+        }
+    }
+
+    /// Runs `step(f, r, left, b)` over every block `b` and the activation
+    /// rows `rows`: it adds block `b` of up to `left` rows from `r` to `f`
+    /// `[..][NR]` and returns how many it took.
+    ///
+    /// Blocks outside, rows inside: one block of the panel (8 KB) stays in
+    /// L1 while every row of the chunk passes over it; the float
+    /// accumulators live in a `[rows][NR]` buffer (L2) between blocks.
+    ///
+    /// # Safety
+    /// `y` as [`super::reference`].
+    #[inline(always)]
+    unsafe fn by_block(
+        a: &BlockActs,
+        y: *mut f32,
+        ldy: usize,
+        n: usize,
+        rows: std::ops::Range<usize>,
+        step: impl Fn(*mut f32, usize, usize, usize) -> usize,
+    ) {
         thread_local! {
             static ACC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -418,19 +448,10 @@ mod x86 {
             acc.resize(len * NR, 0.0);
             let f = acc.as_mut_ptr();
             for b in 0..a.nb {
-                let mut r = rows.start;
-                // SAFETY: forwarded contract; `f` holds `len` rows.
-                unsafe {
-                    while r + MR <= rows.end {
-                        tile::<MR>(kind, a, p, f.add((r - rows.start) * NR), r, b);
-                        r += MR;
-                    }
-                    match rows.end - r {
-                        3 => tile::<3>(kind, a, p, f.add((r - rows.start) * NR), r, b),
-                        2 => tile::<2>(kind, a, p, f.add((r - rows.start) * NR), r, b),
-                        1 => tile::<1>(kind, a, p, f.add((r - rows.start) * NR), r, b),
-                        _ => {}
-                    }
+                let mut i = 0;
+                while i < len {
+                    // SAFETY: row `i` of `len` in the buffer.
+                    i += step(unsafe { f.add(i * NR) }, rows.start + i, len - i, b);
                 }
             }
             for i in 0..len {
@@ -515,106 +536,123 @@ mod x86 {
         }
     }
 
-    /// AVX2 (no VNNI): 8 outputs per vector, four vectors per panel;
-    /// `vpmaddubsw` (u8 × i8 pairs; weights ≤ 63 so no lane saturates)
-    /// then `vpmaddwd` by ones.
+    /// AVX2 (no VNNI): 8 outputs per vector, tiles of 6 rows by half a
+    /// panel (12 accumulators, 2 weights, 1 broadcast: 15 of 16 registers).
+    ///
+    /// `vpmaddubsw` gives `i16` pair sums, and they stay `i16` for as many
+    /// steps as cannot overflow: a pair is at most `2 * 128 * wmax`, so 8
+    /// steps of `Q4_K` (30720), 4 of `Q5_K` (31744), 2 of `Q6_K` (32256).
+    /// `vpmaddwd` by the sub-block scale then widens and scales at once.
     ///
     /// # Safety
     /// AVX2 + FMA detected; `y` as [`super::reference`].
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn avx2(kind: Kind, a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>) {
-        let mut r = rows.start;
-        while r + 2 <= rows.end {
-            // SAFETY: forwarded contract.
-            unsafe { tile2::<2>(kind, a, p, y, ldy, n, r) };
-            r += 2;
-        }
-        if r < rows.end {
-            // SAFETY: forwarded contract.
-            unsafe { tile2::<1>(kind, a, p, y, ldy, n, r) };
+        // SAFETY: forwarded contract.
+        unsafe {
+            match kind {
+                Kind::Q4K => avx2_steps::<8>(kind, a, p, y, ldy, n, rows),
+                Kind::Q5K => avx2_steps::<4>(kind, a, p, y, ldy, n, rows),
+                _ => avx2_steps::<2>(kind, a, p, y, ldy, n, rows),
+            }
         }
     }
 
     #[target_feature(enable = "avx2,fma")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn tile2<const R: usize>(
-        kind: Kind,
-        a: &BlockActs,
-        p: &Panel,
-        y: *mut f32,
-        ldy: usize,
-        n: usize,
-        r0: usize,
-    ) {
-        const V: usize = NR / 8;
-        let (nb, ns) = (a.nb, subs(kind));
-        let k4 = QK / ns / 4;
+    unsafe fn avx2_steps<const S: usize>(kind: Kind, a: &BlockActs, p: &Panel, y: *mut f32, ldy: usize, n: usize, rows: std::ops::Range<usize>) {
+        // SAFETY: forwarded contract.
+        unsafe {
+            by_block(a, y, ldy, n, rows, |f, r, left, b| match left {
+                1 => {
+                    half_tiles::<1, S>(kind, a, p, f, r, b);
+                    1
+                }
+                2 | 3 => {
+                    half_tiles::<2, S>(kind, a, p, f, r, b);
+                    2
+                }
+                4 | 5 => {
+                    half_tiles::<4, S>(kind, a, p, f, r, b);
+                    4
+                }
+                _ => {
+                    half_tiles::<6, S>(kind, a, p, f, r, b);
+                    6
+                }
+            });
+        }
+    }
+
+    /// Block `b` of rows `r0..r0 + R`, accumulated into `f` `[R][NR]`, half
+    /// a panel at a time; `S` four-input steps per `i16` sum.
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn half_tiles<const R: usize, const S: usize>(kind: Kind, a: &BlockActs, p: &Panel, f: *mut f32, r0: usize, b: usize) {
+        /// Vectors per tile.
+        const V: usize = 2;
+        let ns = subs(kind);
         let np = ns / 2;
         let q6 = kind == Kind::Q6K;
         // SAFETY (whole body): as `tile`.
         unsafe {
-            let ones = _mm256_set1_epi16(1);
-            let qs = a.qs.as_ptr();
-            let pq = p.q.as_ptr();
-            let mut acc = [[_mm256_setzero_ps(); V]; R];
-            for b in 0..nb {
+            let act: [*const i8; R] = std::array::from_fn(|i| a.qs.as_ptr().add((b * a.m + r0 + i) * QK));
+            for v0 in (0..NR / 8).step_by(V) {
+                let pq = p.q.as_ptr().add(b * QK * NR + 32 * v0);
                 let mut iblk = [[_mm256_setzero_si256(); V]; R];
+                let mut t = 0;
                 for s in 0..ns {
-                    let mut isub = [[_mm256_setzero_si256(); V]; R];
-                    let t0 = s * k4;
-                    for t in t0..t0 + k4 {
-                        let wp = pq.add((b * (QK / 4) + t) * NR * 4);
-                        let w: [__m256i; V] = std::array::from_fn(|v| _mm256_loadu_si256(wp.add(32 * v).cast()));
-                        for i in 0..R {
-                            let av = _mm256_set1_epi32(
-                                qs.add((b * a.m + r0 + i) * QK + 4 * t).cast::<i32>().read_unaligned(),
-                            );
-                            for v in 0..V {
-                                let d = _mm256_madd_epi16(_mm256_maddubs_epi16(w[v], av), ones);
-                                isub[i][v] = _mm256_add_epi32(isub[i][v], d);
+                    // The scale in both halves of each lane.
+                    let sc: [__m256i; V] = std::array::from_fn(|v| {
+                        let x = _mm256_loadu_si256(p.sc.as_ptr().add((b * ns + s) * NR + 8 * (v0 + v)).cast());
+                        _mm256_blend_epi16::<0xAA>(x, _mm256_slli_epi32::<16>(x))
+                    });
+                    for _ in 0..QK / ns / 4 / S {
+                        let mut sum = [[_mm256_setzero_si256(); V]; R];
+                        for _ in 0..S {
+                            let w: [__m256i; V] = std::array::from_fn(|v| _mm256_loadu_si256(pq.add(t * NR * 4 + 32 * v).cast()));
+                            for i in 0..R {
+                                let av = _mm256_set1_epi32(act[i].add(4 * t).cast::<i32>().read_unaligned());
+                                for v in 0..V {
+                                    sum[i][v] = _mm256_add_epi16(sum[i][v], _mm256_maddubs_epi16(w[v], av));
+                                }
                             }
+                            t += 1;
                         }
-                    }
-                    let scp = p.sc.as_ptr().add((b * ns + s) * NR);
-                    for v in 0..V {
-                        let sv = _mm256_loadu_si256(scp.add(8 * v).cast());
                         for i in 0..R {
-                            iblk[i][v] = _mm256_add_epi32(iblk[i][v], _mm256_mullo_epi32(isub[i][v], sv));
+                            for v in 0..V {
+                                iblk[i][v] = _mm256_add_epi32(iblk[i][v], _mm256_madd_epi16(sum[i][v], sc[v]));
+                            }
                         }
                     }
                 }
                 let mut corr = [[_mm256_setzero_si256(); V]; R];
                 for pp in 0..np {
-                    let pr = p.pair.as_ptr().add((b * np + pp) * NR * 2);
-                    for v in 0..V {
-                        let mv = _mm256_loadu_si256(pr.add(16 * v).cast());
-                        for i in 0..R {
-                            let ap = _mm256_set1_epi32(a.pairs[(b * a.m + r0 + i) * np + pp]);
-                            corr[i][v] = _mm256_add_epi32(corr[i][v], _mm256_madd_epi16(mv, ap));
+                    let pr = p.pair.as_ptr().add(((b * np + pp) * NR + 8 * v0) * 2);
+                    let m: [__m256i; V] = std::array::from_fn(|v| _mm256_loadu_si256(pr.add(16 * v).cast()));
+                    for i in 0..R {
+                        let ap = _mm256_set1_epi32(a.pairs[(b * a.m + r0 + i) * np + pp]);
+                        for v in 0..V {
+                            corr[i][v] = _mm256_add_epi32(corr[i][v], _mm256_madd_epi16(m[v], ap));
                         }
                     }
                 }
                 for v in 0..V {
-                    let dv = _mm256_loadu_ps(p.d.as_ptr().add(b * NR + 8 * v));
-                    let nv = _mm256_loadu_ps(p.dmin.as_ptr().add(b * NR + 8 * v));
+                    let at = 8 * (v0 + v);
+                    let dv = _mm256_loadu_ps(p.d.as_ptr().add(b * NR + at));
+                    let nv = _mm256_loadu_ps(p.dmin.as_ptr().add(b * NR + at));
                     for i in 0..R {
                         let ad = _mm256_set1_ps(a.d[b * a.m + r0 + i]);
+                        let fp = f.add(i * NR + at);
+                        let mut acc = _mm256_loadu_ps(fp);
                         if q6 {
                             let x = _mm256_sub_epi32(iblk[i][v], _mm256_slli_epi32::<5>(corr[i][v]));
-                            acc[i][v] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(x), _mm256_mul_ps(dv, ad), acc[i][v]);
+                            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(x), _mm256_mul_ps(dv, ad), acc);
                         } else {
-                            acc[i][v] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iblk[i][v]), _mm256_mul_ps(dv, ad), acc[i][v]);
-                            acc[i][v] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(corr[i][v]), _mm256_mul_ps(nv, ad), acc[i][v]);
+                            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(iblk[i][v]), _mm256_mul_ps(dv, ad), acc);
+                            acc = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(corr[i][v]), _mm256_mul_ps(nv, ad), acc);
                         }
+                        _mm256_storeu_ps(fp, acc);
                     }
                 }
-            }
-            for i in 0..R {
-                let mut t = [0f32; NR];
-                for v in 0..V {
-                    _mm256_storeu_ps(t.as_mut_ptr().add(8 * v), acc[i][v]);
-                }
-                std::ptr::copy_nonoverlapping(t.as_ptr(), y.add((r0 + i) * ldy), n);
             }
         }
     }
@@ -825,6 +863,50 @@ mod tests {
                 if let Some(got) = gemm(&w, &x, m, None) {
                     for (g, e) in got.iter().zip(&want) {
                         assert!((g - e).abs() <= 1e-5 * scale, "{kind:?} m={m} kernel: {g} vs {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The largest sums a block can hold, every sign the same way: no
+    /// kernel's narrow accumulators wrap.
+    #[test]
+    fn extreme_values_do_not_overflow() {
+        let (m, nb) = (13, 2);
+        for (kind, top, scale) in [(Kind::Q4K, 15u8, 63), (Kind::Q5K, 31, 63), (Kind::Q6K, 63, -128)] {
+            let (ns, np) = (subs(kind), subs(kind) / 2);
+            for act in [-128i8, 127] {
+                let mut p = Panel::new(nb, ns);
+                p.q.fill(top);
+                p.sc.fill(scale);
+                p.pair.fill(scale as i16);
+                p.d.fill(1.0);
+                p.dmin.fill(0.5);
+                let half = (i32::from(act) * (128 / np) as i32) as i16;
+                let a = BlockActs {
+                    m,
+                    nb,
+                    qs: vec![act; m * nb * QK],
+                    d: vec![1.0; m * nb],
+                    pairs: vec![i32::from(half as u16) | (i32::from(half) << 16); m * nb * np],
+                };
+                let run = |k: Kernel| {
+                    let mut y = vec![0f32; m * NR];
+                    // SAFETY: all of `[m, NR]`; `k` runs on this CPU.
+                    unsafe { k(kind, &a, &p, y.as_mut_ptr(), NR, NR, 0..m) };
+                    y
+                };
+                let want = run(reference);
+                assert!(want[0] != 0.0);
+                let mut kernels: Vec<Kernel> = kernel().into_iter().collect();
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    kernels.push(x86::avx2);
+                }
+                for k in kernels {
+                    for (g, e) in run(k).iter().zip(&want) {
+                        assert!((g - e).abs() <= 1e-5 * e.abs(), "{kind:?} {act}: {g} vs {e}");
                     }
                 }
             }

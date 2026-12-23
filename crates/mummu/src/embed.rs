@@ -296,6 +296,35 @@ impl Embedder {
         Self::assemble(trunk, decoder, tokenizer, sentence, positions, &tok_path)
     }
 
+    /// Load the embedder of one GGUF file: the network, tokenizer and pooling
+    /// are all in it.
+    ///
+    /// # Errors
+    ///
+    /// [`ImportError::Parse`] for a file that does not read, or whose
+    /// network, tokenizer or pooling this crate does not implement.
+    pub fn load_from_gguf(path: &Path, device: &Device) -> Result<Self, ImportError> {
+        let in_file = |reason: String| ImportError::Parse { file: path.to_path_buf(), reason };
+        let f = crate::gguf::GgufFile::open_sharded(path).map_err(|e| in_file(e.to_string()))?;
+        let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).map_err(in_file)?;
+        let pooling = f
+            .get("general.architecture")
+            .and_then(crate::gguf::GgufValue::as_str)
+            .and_then(|arch| f.get(&format!("{arch}.pooling_type")))
+            .and_then(crate::gguf::GgufValue::as_u64);
+        let pooling = match pooling {
+            None | Some(0) => None,
+            Some(1) => Some(Pooling::Mean),
+            Some(2) => Some(Pooling::Cls),
+            Some(3) => Some(Pooling::LastToken),
+            Some(other) => return Err(in_file(format!("pooling type {other} makes no sentence vector"))),
+        };
+        let trunk = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
+        let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
+        let decoder = !trunk.state.is_empty();
+        Self::assemble(trunk, decoder, tokenizer, SentenceConfig { pooling, ..Default::default() }, positions, path)
+    }
+
     fn assemble(
         encoder: crate::onboard::Graph,
         decoder: bool,

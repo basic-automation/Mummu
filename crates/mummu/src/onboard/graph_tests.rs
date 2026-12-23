@@ -175,14 +175,15 @@ fn head_rows_are_the_matching_columns_of_the_logits() {
 /// run, in every mode, and a graph without a head has none to run.
 #[test]
 fn pooling_in_pieces_is_pooling_at_once() {
-    use super::pool::{POOL_CHUNK, pooled};
+    use super::pool::pooled;
     use crate::embed::Pooling;
     let d = crate::backend::cpu_device();
     let mut t = Toy::tied();
     t.x = t.x.headless();
     let g = t.graph(&d);
     assert!(g.nodes.iter().all(|n| !matches!(n.block, Block::Head(_))));
-    let ids: Vec<u32> = (0..u32::try_from(POOL_CHUNK + 37).unwrap()).map(|i| (i * 7 + 3) % 64).collect();
+    let ids: Vec<u32> = (0..549).map(|i| (i * 7 + 3) % 64).collect();
+    g.host.set_micro_batch(128);
     let all = g.hidden(&ids, 0, &mut g.fresh_cache(), &d);
     let [_, n, h] = all.dims();
     for (pooling, want) in [
