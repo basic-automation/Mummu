@@ -1401,15 +1401,24 @@ mod simd {
 
     type Rows = fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32));
 
-    /// The output rows of every job as one list of tasks.
+    /// The output rows of every job as one list of tasks, cut as the race of
+    /// this shape says.
     fn run(jobs: &mut [Job<'_>], f: Rows) {
         let threads = rayon::current_num_threads();
+        let shape = crate::flex::grain::Shape {
+            out: jobs.iter().map(|j| j.w.out).sum(),
+            bytes: jobs.iter().map(|j| j.w.raw().len()).sum(),
+            rows: jobs.first().map_or(0, |j| j.a.m),
+        };
+        crate::flex::grain::raced(shape, threads, |each| cut(jobs, f, each * threads));
+    }
+
+    /// The output rows of every job as about `pieces` tasks.
+    fn cut(jobs: &mut [Job<'_>], f: Rows, pieces: usize) {
         // The job, its first output row and how many.
         type Task = (usize, usize, usize);
         let total: usize = jobs.iter().map(|j| j.w.out).sum();
-        // Eight tasks a thread: long enough for the hardware prefetcher to
-        // settle on each stream, short enough to even out a late thread.
-        let chunk = total.div_ceil(8 * threads).next_multiple_of(CHUNK).max(CHUNK);
+        let chunk = total.div_ceil(pieces).next_multiple_of(CHUNK).max(CHUNK);
         let tasks: SmallVec<[Task; 8 * 16]> =
             jobs.iter().enumerate().flat_map(|(i, j)| (0..j.w.out).step_by(chunk).map(move |o| (i, o, chunk.min(j.w.out - o)))).collect();
         let ys: SmallVec<[usize; 16]> = jobs
