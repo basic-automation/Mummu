@@ -1391,7 +1391,7 @@ mod chunk_tests {
         let q = super::super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
         let (d, same) = chunked_vs_one_shot(&q, &ids(23), 4, &device);
         assert!(d < 1e-4 && same, "qwen2 toy: max|Δ| {d}, argmax same {same}");
-        let o = crate::models::olmoe::tests::toy_for_tests(&device);
+        let o = crate::models::olmoe::toy_for_tests(&device);
         let og = super::super::ingest::olmoe(&o);
         let (d, same) = chunked_vs_one_shot(&og, &ids(23), 4, &device);
         assert!(d < 1e-4 && same, "olmoe toy: max|Δ| {d}, argmax same {same}");

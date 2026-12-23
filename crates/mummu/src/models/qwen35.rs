@@ -3312,7 +3312,20 @@ mod tests {
     fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
         use crate::onboard::{Block, Graph, rehome};
         let host = crate::backend::cpu_device();
-        for (name, m) in [("dense", toy_model()), ("routed", toy_routed())] {
+        // The host's packed weights too: the card packs its own.
+        let packed = || {
+            struct Pack;
+            impl burn::module::ModuleMapper for Pack {
+                fn map_float<const D: usize>(&mut self, p: burn::module::Param<Tensor<D>>) -> burn::module::Param<Tensor<D>> {
+                    use crate::quant::QuantPolicy::Q8;
+                    if D == 2 && Q8.eligible(&p.val().dims()) { p.map(|t| crate::quant::quantize_weight(Q8, t)) } else { p }
+                }
+            }
+            let mut m = toy_model();
+            m.model.layers = m.model.layers.into_iter().map(|l| burn::module::Module::map(l, &mut Pack)).collect();
+            m
+        };
+        for (name, m) in [("dense", toy_model()), ("routed", toy_routed()), ("packed", packed())] {
             let mut g = crate::onboard::ingest::qwen35(&m);
             rehome::movable(&g).expect("every block of it moves");
             let parts = rehome::parts(&g);
@@ -3345,7 +3358,9 @@ mod tests {
                     }
                 }
                 for (a, b) in run(&g, &card).iter().flatten().zip(want.iter().flatten()) {
-                    assert!((a - b).abs() < 2e-3 * b.abs().max(1.0), "{name}, {what} on the card: {a} vs {b}");
+                    // Integer kernels round their inputs, each device its own way.
+                    let near = if name == "packed" { 5e-2 } else { 2e-3 };
+                    assert!((a - b).abs() < near * b.abs().max(1.0), "{name}, {what} on the card: {a} vs {b}");
                 }
                 for (i, a) in away {
                     rehome::recall(&mut g, &parts[i], a);

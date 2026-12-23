@@ -789,11 +789,6 @@ pub(crate) mod tests {
         crate::onboard::tests::real_parity("olmoe q4", &prompt, 8, |i, p| m.forward_reference(i, p, &mut a, &device), |i, p| m.forward(i, p, &mut b, &device));
     }
 
-    /// A fused toy model ([`toy_config`]).
-    pub(crate) fn toy_for_tests(device: &Device) -> LoadedOlmoe {
-        let cfg = toy_config();
-        LoadedOlmoe { model: build(&cfg, true, Experts::Fused, device), config: cfg, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() }
-    }
 
     /// A synthetic toy `MoE` config: 4 experts, top-2, MHA, untied head.
     fn toy_config() -> OlmoeConfig {
