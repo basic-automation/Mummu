@@ -6,9 +6,37 @@
 //! everywhere else). See the module docs in [`kernels`].
 
 pub mod conv_i8;
+pub mod elementwise;
 pub mod gdn;
 pub mod head;
 pub mod insitu;
 pub mod kernels;
 pub mod registry;
 pub mod switches;
+pub mod team;
+
+/// Keeps the C allocator from handing a forward's large buffers back to the
+/// kernel after every op. A prompt's activations are tens of megabytes each,
+/// freed and allocated again layer after layer; at glibc's default
+/// thresholds each round trip unmaps the pages and faults them back in,
+/// which cost a fifth of the prefill speed on a 1.5B model. glibc raises the
+/// thresholds itself only when a block that large happens to be freed first.
+/// Peak memory is the same: the blocks kept are the ones about to be reused.
+/// glibc only (other allocators keep their own caches); once per process.
+pub(crate) fn keep_large_blocks() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        /// The largest value every glibc accepts (half a 64 MiB heap).
+        const MMAP: libc::c_int = 32 << 20;
+        /// Free memory kept at the top of a heap.
+        const TRIM: libc::c_int = 256 << 20;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `mallopt` takes plain integers and locks internally.
+            unsafe {
+                libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP);
+                libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM);
+            }
+        });
+    }
+}
