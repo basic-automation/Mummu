@@ -127,13 +127,16 @@ pub enum Arm {
     Whole,
     /// Rows in part or not at all.
     Hot,
+    /// The whole trunk, then the rows that pay most: a part timed alone does
+    /// not show what the parts around it save, so this is worth a race.
+    Trunk,
     /// No row on a device.
     Host,
 }
 
 /// The arms auto times, in a fixed order (their place is what it saves).
 /// The first allows every option, so it is the best by prediction.
-pub const RACED: [Arm; 4] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Host];
+pub const RACED: [Arm; 5] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Trunk, Arm::Host];
 
 /// Where every row goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -248,7 +251,7 @@ impl Problem<'_> {
     /// left out.
     fn options(r: &Row, rates: &Rates, arm: Arm) -> Vec<Vec<u16>> {
         let mut out = vec![Vec::new()];
-        if matches!(arm, Arm::Mixed | Arm::Hot) {
+        if matches!(arm, Arm::Mixed | Arm::Hot | Arm::Trunk) {
             let mut hot = every(r);
             hot.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
             let mut sizes: Vec<usize> = (1..PART_STEPS).map(|i| r.units * i / PART_STEPS).filter(|&n| n > 0 && n < r.units).collect();
@@ -259,7 +262,7 @@ impl Problem<'_> {
                 on
             }));
         }
-        if matches!(arm, Arm::Mixed | Arm::Whole | Arm::All) {
+        if matches!(arm, Arm::Mixed | Arm::Whole | Arm::Trunk | Arm::All) {
             out.push(every(r));
         }
         out.retain(|on| on.is_empty() || row_s(r, rates, on) < row_s(r, rates, &[]));
@@ -312,6 +315,10 @@ impl Problem<'_> {
         use mummu_schedule::choices::{ChainItem, Choice, Sided, granule, place_chain};
         let room = self.rooms.first().copied().unwrap_or(0);
         let rate = |r: usize| (&self.rows[r], &rates[self.rows[r].class]);
+        // Only when there is room for all of it: else it is Mixed's to say
+        // what spills.
+        let trunk: u64 = self.links.iter().map(|l| self.rows[l.part].bytes()).sum();
+        let stay = arm != Arm::Trunk || trunk > room || self.links.iter().any(|l| rate(l.part).1.full_s >= f64::MAX);
         let options: Vec<Vec<(bool, Vec<u16>, u64, f64)>> = self
             .links
             .iter()
@@ -331,7 +338,9 @@ impl Problem<'_> {
                         }
                     }
                 }
-                out.push((false, Vec::new(), 0, part.calls * pr.host_s));
+                if stay {
+                    out.push((false, Vec::new(), 0, part.calls * pr.host_s));
+                }
                 out
             })
             .collect();
@@ -863,6 +872,12 @@ mod tests {
             assert!((q.predict(&rates, &p.rows) - p.predicted_s).abs() < 1e-9, "{mib}");
         }
         assert!(solve(9, 0.1e-3).rows.iter().all(Option::is_none));
+        // The arm that keeps the trunk together does so whatever parts cost.
+        let room = [45 * MIB];
+        let slow = vec![rates[0], Rates { full_s: 9e-3, ..rates[1] }, rates[2]];
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &room };
+        assert!(p.solve(Arm::Trunk, &slow).rows[..4].iter().all(Option::is_some));
+        assert!(p.solve(Arm::Mixed, &slow).rows[..2].iter().all(Option::is_none));
         // Crossing costs more than the card saves: everything stays home.
         assert!(solve(20, 1.0).rows.iter().all(Option::is_none));
         // Nothing of the trunk was timed on the device: nothing goes.
