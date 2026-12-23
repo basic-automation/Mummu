@@ -102,6 +102,7 @@ burn-flex = { workspace = true }
 rayon = { workspace = true }
 burn-store = { workspace = true }
 cubecl-runtime = { workspace = true }
+cubecl-environment = { workspace = true }
 
 [dev-dependencies]
 # The shared integration-test fixtures (llama.cpp harness, parity verdict,
