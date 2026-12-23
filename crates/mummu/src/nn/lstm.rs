@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use burn::tensor::{Tensor, TensorData};
 
+use crate::flex::elementwise::{sigmoid, tanh};
+
 /// One LSTM direction on the host. `xw`: `[T][4H]` input projections (with
 /// bias), already in step order; `whh`: `[H][4H]`. Returns `[T][H]`.
 #[must_use]
@@ -28,34 +30,49 @@ pub fn lstm_dir(xw: &[f32], whh: &[f32], hh: usize) -> Vec<f32> {
 /// final state, for a stream that continues in the next call.
 #[must_use]
 pub fn lstm_dir_from(xw: &[f32], whh: &[f32], hh: usize, init: Option<(Vec<f32>, Vec<f32>)>) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
-    let h4 = 4 * hh;
-    let t = xw.len() / h4;
-    let sig = |v: f32| 1.0 / (1.0 + (-v).exp());
+    let t = xw.len() / (4 * hh);
     let (mut h, mut c) = init.unwrap_or_else(|| (vec![0.0f32; hh], vec![0.0f32; hh]));
-    let mut g = vec![0.0f32; h4];
     let mut out = vec![0.0f32; t * hh];
-    for step in 0..t {
-        g.copy_from_slice(&xw[step * h4..(step + 1) * h4]);
-        // g += h · Whh as a sum of scaled rows: contiguous axpy, vectorised.
-        for (k, &hk) in h.iter().enumerate() {
-            if hk != 0.0 {
-                let row = &whh[k * h4..(k + 1) * h4];
-                for (gj, wj) in g.iter_mut().zip(row) {
-                    *gj += hk * wj;
+    steps(xw, whh, &mut h, &mut c, &mut vec![0.0f32; 4 * hh], &mut out);
+    (out, (h, c))
+}
+
+crate::flex::elementwise::simd! {
+    /// The recurrence over every step of `xw`; `g` holds one step's gates.
+    /// Plain loops the compiler vectorises (`std::simd` versions ran at the
+    /// same speed, 2026-12-23).
+    fn steps(xw: &[f32], whh: &[f32], h: &mut [f32], c: &mut [f32], g: &mut [f32], out: &mut [f32]) {
+        let hh = h.len();
+        let h4 = 4 * hh;
+        for (x, out) in xw.chunks_exact(h4).zip(out.chunks_exact_mut(hh)) {
+            g.copy_from_slice(x);
+            // g += h · Whh as a sum of scaled rows, four rows per sweep.
+            let mut rows = whh.chunks_exact(4 * h4);
+            let (h_fours, h_rest) = h.as_chunks::<4>();
+            for (rows, k) in rows.by_ref().zip(h_fours) {
+                let (r0, rows) = rows.split_at(h4);
+                let (r1, rows) = rows.split_at(h4);
+                let (r2, r3) = rows.split_at(h4);
+                for ((((g, a), b), c), d) in g.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
+                    *g = *g + k[0] * a + k[1] * b + k[2] * c + k[3] * d;
                 }
             }
+            for (row, k) in rows.remainder().chunks_exact(h4).zip(h_rest) {
+                for (g, w) in g.iter_mut().zip(row) {
+                    *g += k * w;
+                }
+            }
+            let (gi, rest) = g.split_at(hh);
+            let (gf, rest) = rest.split_at(hh);
+            let (gg, go) = rest.split_at(hh);
+            let (go, h, c) = (&go[..hh], &mut h[..hh], &mut c[..hh]);
+            for j in 0..hh {
+                c[j] = sigmoid(gf[j]) * c[j] + sigmoid(gi[j]) * tanh(gg[j]);
+                h[j] = sigmoid(go[j]) * tanh(c[j]);
+            }
+            out.copy_from_slice(h);
         }
-        for j in 0..hh {
-            let i = sig(g[j]);
-            let f = sig(g[hh + j]);
-            let gg = g[2 * hh + j].tanh();
-            let o = sig(g[3 * hh + j]);
-            c[j] = f * c[j] + i * gg;
-            h[j] = o * c[j].tanh();
-        }
-        out[step * hh..(step + 1) * hh].copy_from_slice(&h);
     }
-    (out, (h, c))
 }
 
 fn host<const D: usize>(t: Tensor<D>) -> Vec<f32> {
@@ -441,6 +458,33 @@ mod tests {
                 let r: f32 = (0..2).map(|k| q[i * 2 + k] * b[k * 5 + j]).sum();
                 assert!((r - a[i * 5 + j]).abs() < 1e-4, "{i},{j}: {r} vs {}", a[i * 5 + j]);
             }
+        }
+    }
+
+    /// The recurrence against the textbook one, over widths that do and do
+    /// not fill a vector or a group of four rows, from a running state.
+    #[test]
+    fn the_recurrence_matches_its_definition() {
+        for hh in [1usize, 3, 6, 16, 37] {
+            let v = |n: usize, k: f32| -> Vec<f32> { (0..n).map(|i| ((i as f32 + 1.0) * k).sin()).collect() };
+            let (t, h4) = (11, 4 * hh);
+            let (xw, whh, h0, c0) = (v(t * h4, 0.71), v(hh * h4, 1.37), v(hh, 0.3), v(hh, 0.9));
+            let (out, (h, c)) = lstm_dir_from(&xw, &whh, hh, Some((h0.clone(), c0.clone())));
+            let wide = |v: &[f32]| -> Vec<f64> { v.iter().map(|v| f64::from(*v)).collect() };
+            let (mut wh, mut wc) = (wide(&h0), wide(&c0));
+            let sig = |v: f64| 1.0 / (1.0 + (-v).exp());
+            for s in 0..t {
+                let g: Vec<f64> = (0..h4)
+                    .map(|j| f64::from(xw[s * h4 + j]) + (0..hh).map(|k| wh[k] * f64::from(whh[k * h4 + j])).sum::<f64>())
+                    .collect();
+                for j in 0..hh {
+                    wc[j] = sig(g[hh + j]) * wc[j] + sig(g[j]) * g[2 * hh + j].tanh();
+                    wh[j] = sig(g[3 * hh + j]) * wc[j].tanh();
+                    assert!((f64::from(out[s * hh + j]) - wh[j]).abs() < 1e-4, "H {hh}, step {s}, unit {j}");
+                }
+            }
+            assert_eq!(h, out[(t - 1) * hh..]);
+            assert!(c.iter().zip(&wc).all(|(a, b)| (f64::from(*a) - b).abs() < 1e-4));
         }
     }
 

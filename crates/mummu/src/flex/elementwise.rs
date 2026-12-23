@@ -58,8 +58,13 @@ pub(crate) use simd;
 /// error about 2 ulp.
 #[inline(always)]
 pub(crate) fn exp(x: f32) -> f32 {
+    // Adding 1.5 * 2^23 rounds to the nearest integer (ties to even) and
+    // leaves it in the low mantissa bits. `n as i32` would do the same, but
+    // its saturation and NaN checks triple the vectorised loop's time.
+    const ROUND: f32 = 12_582_912.0;
     let x = x.clamp(-87.0, 88.0);
-    let n = (x * std::f32::consts::LOG2_E).round_ties_even();
+    let shifted = x * std::f32::consts::LOG2_E + ROUND;
+    let n = shifted - ROUND;
     let r = n.mul_add(-0.693_359_4, x);
     let r = n.mul_add(2.121_944_4e-4, r);
     let mut y = 1.987_569_1e-4_f32;
@@ -69,20 +74,81 @@ pub(crate) fn exp(x: f32) -> f32 {
     y = y.mul_add(r, 1.666_666_5e-1);
     y = y.mul_add(r, 5e-1);
     y = (y * r).mul_add(r, r) + 1.0;
-    // `n` is in [-126, 127]: build 2^n from the exponent bits.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let bits = ((n as i32 + 127) as u32) << 23;
+    // `n` is in [-126, 127]: build 2^n from the exponent bits (the shift
+    // drops `ROUND`'s own bits).
+    let bits = shifted.to_bits().wrapping_add(127) << 23;
     y * f32::from_bits(bits)
 }
 
-/// burn-flex's `x.mul(sigmoid(x))`, times `u`, without its branch on the
-/// sign (random over gate values, so mispredicted half the time): the same
-/// `exp(-|x|)` and the same division on both sides.
-fn silu_mul_row(g: &mut [f32], u: &[f32]) {
-    for (g, &u) in g.iter_mut().zip(u) {
-        let e = (-g.abs()).exp();
-        let num = if *g >= 0.0 { 1.0 } else { e };
-        *g = *g * (num / (1.0 + e)) * u;
+/// The logistic function by [`exp`], for loops that vectorise.
+#[inline(always)]
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + exp(-x))
+}
+
+/// `tanh`, branch-free like [`exp`]: Cephes' odd polynomial below 0.625,
+/// `1 - 2 / (e^2|x| + 1)` above, about 2 ulp.
+#[inline(always)]
+pub(crate) fn tanh(x: f32) -> f32 {
+    let (a, z) = (x.abs(), x * x);
+    let mut p = -5.704_988_7e-3_f32;
+    p = p.mul_add(z, 2.063_908_9e-2);
+    p = p.mul_add(z, -5.373_971_6e-2);
+    p = p.mul_add(z, 1.333_144_2e-1);
+    p = p.mul_add(z, -3.333_328e-1);
+    let small = (p * z).mul_add(x, x);
+    let big = (1.0 - 2.0 / (exp(a + a) + 1.0)).copysign(x);
+    if a < 0.625 { small } else { big }
+}
+
+/// `2^(i/32)` as f64 bits, less `i << 47`: the table of [`exp_neg_abs`].
+static EXP2_32: [u64; 32] = [
+    0x3ff0_0000_0000_0000, 0x3fef_d9b0_d315_8574, 0x3fef_b558_6cf9_890f, 0x3fef_9301_d012_5b51,
+    0x3fef_72b8_3c7d_517b, 0x3fef_5487_3168_b9aa, 0x3fef_387a_6e75_6238, 0x3fef_1e9d_f51f_dee1,
+    0x3fef_06fe_0a31_b715, 0x3fee_f1a7_373a_a9cb, 0x3fee_dea6_4c12_3422, 0x3fee_ce08_6061_892d,
+    0x3fee_bfda_d536_2a27, 0x3fee_b42b_569d_4f82, 0x3fee_ab07_dd48_5429, 0x3fee_a47e_b03a_5585,
+    0x3fee_a09e_667f_3bcd, 0x3fee_9f75_e8ec_5f74, 0x3fee_a114_73eb_0187, 0x3fee_a589_994c_ce13,
+    0x3fee_ace5_422a_a0db, 0x3fee_b737_b0cd_c5e5, 0x3fee_c491_82a3_f090, 0x3fee_d503_b23e_255d,
+    0x3fee_e89f_995a_d3ad, 0x3fee_ff76_f2fb_5e47, 0x3fef_199b_dd85_529c, 0x3fef_3720_dcef_9069,
+    0x3fef_5818_dcfb_a487, 0x3fef_7c97_337b_9b5f, 0x3fef_a4af_a2a4_90da, 0x3fef_d076_5b6e_4540,
+];
+
+/// `(-|x|).exp()` with the C library's own bits, in a loop that vectorises:
+/// the algorithm glibc and Android's libm use for `expf` (Arm Optimized
+/// Routines, MIT), one f64 polynomial and a 32-entry table. Compared with
+/// glibc over every f32 from 0 to infinity on 2026-12-23: one value differs
+/// (`x = 63.09946`, by one ulp of 4e-28).
+#[inline(always)]
+fn exp_neg_abs(x: f32) -> f32 {
+    const ROUND: f64 = 6_755_399_441_055_744.0; // 1.5 * 2^52
+    const C0: f64 = 0.055_503_615_593_415_35 / 32_768.0;
+    const C1: f64 = 0.240_228_452_244_572_2 / 1024.0;
+    const C2: f64 = 0.693_147_180_691_620_3 / 32.0;
+    let a = x.abs();
+    // Past 104 the result is zero in f32; a NaN stays one.
+    let a = if a > 104.0 { 104.0 } else { a };
+    let z = -f64::from(a) * (32.0 * std::f64::consts::LOG2_E);
+    let shifted = z + ROUND;
+    let r = z - (shifted - ROUND);
+    let k = shifted.to_bits();
+    #[allow(clippy::cast_possible_truncation)]
+    let scale = f64::from_bits(EXP2_32[(k & 31) as usize].wrapping_add(k << 47));
+    let y = (C0 * r + C1) * (r * r) + (C2 * r + 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let y = (y * scale) as f32;
+    y
+}
+
+simd! {
+    /// burn-flex's `x.mul(sigmoid(x))`, times `u`, without its branch on the
+    /// sign (random over gate values, so mispredicted half the time): the
+    /// same `exp(-|x|)` and the same division on both sides.
+    fn silu_mul_row(g: &mut [f32], u: &[f32]) {
+        for (g, &u) in g.iter_mut().zip(u) {
+            let e = exp_neg_abs(*g);
+            let num = if *g >= 0.0 { 1.0 } else { e };
+            *g = *g * (num / (1.0 + e)) * u;
+        }
     }
 }
 
@@ -350,6 +416,32 @@ mod tests {
             let want = f64::from(x).exp();
             assert!(((f64::from(exp(x)) - want) / want).abs() < 1e-6, "exp({x})");
         }
+    }
+
+    /// Every 997th f32 of the range (all of them were checked by hand).
+    #[test]
+    fn exp_neg_abs_has_the_c_librarys_bits() {
+        for b in (0..=f32::INFINITY.to_bits()).step_by(997) {
+            let x = f32::from_bits(b);
+            let (got, want) = (exp_neg_abs(x), (-x).exp());
+            // Other C libraries may round a last bit differently.
+            let ulps = got.to_bits().abs_diff(want.to_bits());
+            assert!(ulps <= u32::from(!cfg!(all(target_os = "linux", target_env = "gnu"))), "exp(-{x}): {got} vs {want}");
+        }
+        assert!(exp_neg_abs(f32::NAN).is_nan() && exp(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn tanh_and_sigmoid_are_accurate() {
+        for i in -40_000..=40_000 {
+            #[allow(clippy::cast_precision_loss)]
+            let x = i as f32 * 5e-4;
+            let want = f64::from(x).tanh();
+            assert!((f64::from(tanh(x)) - want).abs() <= 4e-7 * want.abs(), "tanh({x})");
+            let want = 1.0 / (1.0 + (-f64::from(x)).exp());
+            assert!((f64::from(sigmoid(x)) - want).abs() <= 1e-6 * want, "sigmoid({x})");
+        }
+        assert_eq!((tanh(1e30), tanh(-1e30), sigmoid(1e30)), (1.0, -1.0, 1.0));
     }
 
     /// The fused conv equals the tensor path over a prompt, a continuation
