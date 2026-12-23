@@ -67,6 +67,12 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     same_but_for_ties(&got, &want, &margin, "recorded");
     assert_eq!(greedy(&g, &prompt, 48, &dev), got, "a reused recording");
 
+    // How far the static step is from the ordinary one with nothing cut: other
+    // attention kernels, and a router that may tip to another expert.
+    let ids = ordinary(&g, &prompt, 40, &dev).0;
+    let whole = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    eprintln!("the static step uncut: within {whole:.1e}");
+
     // Too little room for all of them: the step is recorded in parts, with
     // some experts of a layer on the card and the others at home.
     mummu::onboard::place::limit(&mut g, 3 << 30);
