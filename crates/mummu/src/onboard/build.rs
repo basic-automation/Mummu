@@ -306,7 +306,9 @@ impl<'a> Write<'a> {
                     self.quiet(Block::Tap, &[s.res], s.res);
                 }
                 // What follows is work per token: only the rows asked for.
-                self.quiet(Block::LogitSpan, &[s.res], s.res);
+                if head.is_some() {
+                    self.quiet(Block::LogitSpan, &[s.res], s.res);
+                }
                 self.push(Block::HcMix(hc), &[s.res], s.inp, || Tag::new("result_norm"));
                 s.inp
             }

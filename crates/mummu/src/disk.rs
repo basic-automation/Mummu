@@ -454,6 +454,8 @@ pub struct Experts {
     pack: Pack,
     /// `(layer, index)` → its gate, up and down entries.
     at: HashMap<(usize, usize), [usize; 3]>,
+    /// The layers that route, in order: the rows of their pool.
+    layers: Vec<usize>,
 }
 
 impl Experts {
@@ -473,8 +475,15 @@ impl Experts {
                 [Some(g), Some(u), Some(d)] => Ok((k, [g, u, d])),
                 _ => Err(format!("the pack is missing projections of expert {k:?}")),
             })
-            .collect::<Result<_, String>>()?;
-        Ok(Self { pack, at })
+            .collect::<Result<HashMap<(usize, usize), _>, String>>()?;
+        let layers = at.keys().map(|k| k.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        Ok(Self { pack, at, layers })
+    }
+
+    /// The layer of row `row` of the experts' pool.
+    #[must_use]
+    pub fn layer(&self, row: usize) -> Option<usize> {
+        self.layers.get(row).copied()
     }
 
     #[must_use]

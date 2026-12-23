@@ -131,40 +131,7 @@ fn load(f: &GgufFile, x: &features::Features, device: &Device, opts: Options) ->
 }
 
 #[cfg(test)]
-pub(crate) fn load_old(f: &crate::gguf::GgufFile, path: &Path, device: &Device, opts: Options) -> Result<Graph, String> {
-    Ok(match f.architecture() {
-        Some("qwen2") => {
-            let mut m = crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            m.quantize_linears(opts.quant);
-            ingest::qwen2(&m)
-        }
-        Some("qwen3") => {
-            let mut m = crate::models::qwen3::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            m.quantize_linears(opts.quant);
-            ingest::qwen3(&m)
-        }
-        Some("lfm2") => {
-            let m = crate::models::lfm2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            ingest::lfm2(&m)
-        }
-        Some("olmoe") => {
-            let m = crate::models::olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            ingest::olmoe(&m)
-        }
-        Some("qwen35" | "qwen35moe") => {
-            let m = crate::models::qwen35::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            ingest::qwen35(&m)
-        }
-        Some("qwen4exp") => {
-            let m = crate::models::qwen4exp::load_from_gguf(path, device).map_err(|e| e.to_string())?;
-            ingest::qwen4exp(&m)
-        }
-        other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
-    })
-}
-
-#[cfg(test)]
-mod compare;
+mod graph_tests;
 #[cfg(test)]
 mod loader_tests;
 #[cfg(test)]

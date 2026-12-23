@@ -14,7 +14,8 @@
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
 use mummu::gguf::GgufFile;
-use mummu::models::qwen4exp::Qwen4expConfig;
+use mummu::nn::ple::PleHash;
+use mummu::onboard::features::{Features, FeedForward, Mixer, QkNorm, SharedExpert, Streams};
 
 /// First shard of the split set, when the fixture is present.
 fn first_shard() -> Option<std::path::PathBuf> {
@@ -50,108 +51,54 @@ fn the_shipped_header_parses_to_the_expected_config() {
         return;
     };
     let f = GgufFile::open_sharded(&first).expect("split set opens");
-    let c = Qwen4expConfig::from_gguf(&f).expect("qwen4exp config parses");
+    let x = Features::of(&f).expect("features from the header");
 
     // Values observed in the shipped UD-Q4_K_XL header. These are the shape
     // the rest of the port must satisfy, so drift should fail loudly here.
-    assert_eq!(c.num_layers, 48);
-    assert_eq!(c.hidden_size, 2560);
-    assert_eq!(c.num_attention_heads, 24);
-    assert_eq!(c.num_key_value_heads, 2);
-    assert_eq!(c.head_dim, 256);
-    assert_eq!(c.rope_dim, 64);
-    assert_eq!(c.full_attention_interval, 4);
-    assert_eq!(c.attention_layers(), 12, "12 attention, 36 DeltaNet");
-    // DeltaNet at qwen35's shape — the reason that port is reusable here.
-    assert_eq!(c.conv_kernel, 4);
-    assert_eq!(c.d_state, 128);
-    assert_eq!(c.n_k_heads, 16);
-    assert_eq!(c.d_inner, 6144);
-    // MoE in every layer.
-    assert_eq!(c.expert_count, 512);
-    assert_eq!(c.expert_used_count, 10);
-    assert_eq!(c.expert_ffn_size, 640);
-    assert_eq!(c.expert_shared_ffn_size, 640);
-    // The three mechanisms with no equivalent anywhere in the zoo yet.
-    assert_eq!(c.hyper_connection_count, 4);
-    assert_eq!(c.hyper_connection_low_rank, 320);
-    assert_eq!(c.indexer_top_k, 2048);
-    assert_eq!(c.ple_layers, vec![1]);
-    assert_eq!(c.ple_ngram_size, 3);
-    assert_eq!(c.ple_heads_per_ngram, 8);
-    assert_eq!(c.ple_row_width, 160);
-    assert_eq!(
-        c.ple_layer_multipliers.len(),
-        c.ple_ngram_size,
-        "one hash multiplier per n-gram position"
-    );
-    // SIXTEEN head vocabularies, not eight: `heads_per_ngram` is 8 but the
-    // table carries 16 slices, which is the "16 rows per token" the 2026-09-11
-    // assessment measured. Asserted against the file so the two never drift.
-    assert_eq!(
-        c.ple_head_offsets.len(),
-        16,
-        "sixteen PLE head vocabularies"
-    );
-    assert_eq!(c.ple_head_vocab_sizes.len(), 16);
-    // Each head's vocabulary is a distinct prime near 20 M and the offsets are
-    // a CONTIGUOUS partition of the table — offset[i+1] == offset[i] +
-    // vocab[i]. That is the property a row lookup depends on, so prove it
-    // rather than assume it: a header where it fails would index the wrong
-    // head's slice and return plausible-but-wrong embeddings.
-    for i in 0..c.ple_head_offsets.len() - 1 {
-        assert_eq!(
-            c.ple_head_offsets[i + 1],
-            c.ple_head_offsets[i] + c.ple_head_vocab_sizes[i],
-            "PLE head {i} does not abut head {}",
-            i + 1
-        );
+    assert_eq!((x.layers.len(), x.hidden, x.vocab), (48, 2560, 248_320));
+    assert_eq!(x.rope.dim, 64);
+    let mut attention = 0;
+    for (l, layer) in x.layers.iter().enumerate() {
+        match layer.mixer {
+            Mixer::Attention(a) => {
+                attention += 1;
+                assert_eq!((l + 1) % 4, 0, "every fourth layer");
+                assert_eq!((a.shape.num_heads, a.shape.num_kv_heads, a.shape.head_dim), (24, 2, 256));
+                assert!(a.output_gate && a.qk_norm == Some(QkNorm::Head));
+                // Block size 4, so attention is dense up to 2048 + 4 - 1 tokens.
+                assert_eq!(a.indexer.map(|i| (i.ratio, i.top_k)), Some((4, 2048)));
+            }
+            other => assert_eq!(other, Mixer::DeltaNet, "layer {l}"),
+        }
+        let shared = Some(SharedExpert { width: 640, gated: true });
+        assert_eq!(layer.ffn, FeedForward::Routed { width: 640, experts: 512, top_k: 10, renormalize: true, shared }, "layer {l}");
+        assert_eq!(layer.ngram.is_some(), l == 1);
     }
-    assert_eq!(c.ple_total_rows(), 320_001_446, "summed head vocabularies");
-    // The PLE window resets on ITS OWN token, which is not the tokenizer
-    // EOS: hashing with 248046 would select wrong rows after every
+    assert_eq!(attention, 12, "12 attention, 36 DeltaNet");
+    let d = x.delta.expect("DeltaNet layers");
+    assert_eq!((d.conv_kernel, d.d_state, d.n_k_heads, d.d_inner), (4, 128, 16, 6144));
+    assert_eq!(x.streams, Some(Streams { count: 4, rank: 320 }));
+    // The tokenizer's end and the n-gram window's own reset token, which is
+    // not it: hashing with the first would select wrong rows after every
     // document boundary.
-    assert_eq!(c.ple_eos_token_id, 248_044, "qwen4exp.ple.eos_token_id");
-    assert_eq!(c.eos_token_id, 248_046, "tokenizer.ggml.eos_token_id");
-    assert_eq!(c.ple_image_token_id, Some(248_056));
-    assert_eq!(c.vocab_size, 248_320);
-    assert_eq!(c.ple_embed_width(), 2560, "16 rows of 160 per token");
-    // QSA block size 4 on exactly the 12 attention layers, so dense
-    // attention is exact up to 2048 + 4 - 1 cached tokens.
-    for (l, &r) in c.attention_compress_ratios.iter().enumerate() {
-        assert_eq!(r, if c.is_attention(l) { 4 } else { 0 }, "layer {l} ratio");
-    }
-    assert_eq!(c.dense_attention_limit(), Some(2051));
+    assert_eq!(x.eos, [248_046, 248_044]);
 
-    // Tie the config to the tensor it indexes. The table is stored padded:
-    // the header's vocabularies sum to fewer rows than the tensor carries,
-    // because IQ4_NL blocks 32 elements and the row count is rounded up. A
-    // lookup must therefore bound on the SUMMED vocab, not the tensor's dim.
-    let ple = f
-        .tensor("per_layer_token_embd.weight")
-        .expect("PLE table present");
-    println!(
-        "PLE tensor dims {:?} dtype {:?}; header rows {} (pad {})",
-        ple.dims,
-        ple.dtype,
-        c.ple_total_rows(),
-        ple.dims[1] - c.ple_total_rows()
-    );
-    assert_eq!(
-        ple.dims[0], c.ple_row_width as u64,
-        "row width matches header"
-    );
-    assert!(
-        ple.dims[1] >= c.ple_total_rows(),
-        "tensor must hold at least every head's vocabulary"
-    );
-    println!(
-        "qwen4exp: {} layers ({} attn), {} experts top-{}, PLE {} rows x {} wide",
-        c.num_layers,
-        c.attention_layers(),
-        c.expert_count,
-        c.expert_used_count,
-        c.ple_total_rows(),
-        c.ple_row_width
-    );
+    let h = PleHash::from_gguf(&f).expect("the n-gram hash");
+    assert_eq!((h.ngram_size, h.heads_per_ngram, h.multipliers.len(), h.eos), (3, 8, 3, 248_044));
+    // SIXTEEN head vocabularies, not eight: `heads_per_ngram` is 8 but the
+    // table carries 16 slices.
+    assert_eq!((h.head_offsets.len(), h.head_vocab_sizes.len()), (16, 16));
+    // Each head's vocabulary is a distinct prime near 20 M and the offsets are
+    // a CONTIGUOUS partition of the table — the property a row lookup depends
+    // on, so prove it rather than assume it.
+    for i in 0..15 {
+        assert_eq!(h.head_offsets[i + 1], h.head_offsets[i] + h.head_vocab_sizes[i], "head {i} does not abut the next");
+    }
+    assert_eq!(h.total_rows(), 320_001_446, "summed head vocabularies");
+    // The table is stored padded: a lookup must bound on the SUMMED vocab,
+    // not the tensor's dim.
+    let ple = f.tensor("per_layer_token_embd.weight").expect("PLE table present");
+    println!("PLE tensor dims {:?} dtype {:?}; header rows {}", ple.dims, ple.dtype, h.total_rows());
+    assert_eq!(ple.dims[0], 160, "row width");
+    assert!(ple.dims[1] >= h.total_rows(), "tensor must hold at least every head's vocabulary");
 }

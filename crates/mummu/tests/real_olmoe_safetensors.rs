@@ -22,7 +22,7 @@
 
 use std::path::PathBuf;
 
-use mummu::models::{CausalLm, olmoe};
+use mummu::models::CausalLm;
 use mummu::registry;
 use mummu::safetensors::{SafetensorsHeader, checkpoint_shards};
 
@@ -66,29 +66,15 @@ async fn olmoe_safetensors_fuses_and_decodes_on_cpu() {
 
     let device = Dev::default();
     let started = std::time::Instant::now();
-    let loaded = olmoe::load_from_dir(&dir, &device).expect("fused safetensors load");
-    println!(
-        "loaded {} layers x {} experts in {:.1} s",
-        loaded.config.num_hidden_layers,
-        loaded.config.num_experts,
-        started.elapsed().as_secs_f32()
-    );
-    assert_eq!(loaded.config.num_experts, 64);
-    assert_eq!(loaded.config.num_experts_per_tok, 8);
-    // The sibling tokenizer_config.json is surfaced when the dir has one, and
-    // is legitimately absent otherwise (a registry fetch pulls config.json +
-    // tokenizer.json + weights only) — the loader must reflect the dir, not
-    // invent a config.
-    assert_eq!(
-        loaded.tokenizer_config.is_some(),
-        dir.join("tokenizer_config.json").is_file(),
-        "surfaced tokenizer_config must match what the dir actually ships"
-    );
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("fused safetensors load");
+    let pool = mummu::onboard::moe::pool(&loaded).expect("its experts");
+    println!("loaded {} layers x {} experts in {:.1} s", pool.num_layers(), pool.row_len(0), started.elapsed().as_secs_f32());
+    assert_eq!(pool.row_len(0), 64);
 
     // Liveness: a real forward, checked for finiteness / width / spread.
     let probe: Vec<u32> = vec![100, 200, 300, 400];
     let smoke = loaded
-        .sanity_check(&probe, loaded.config.vocab_size, &device)
+        .sanity_check(&probe, loaded.vocab, &device)
         .await
         .expect("a fused load computes a live distribution");
     println!("sanity: top {} spread {:.1}", smoke.top_id, smoke.spread);
@@ -136,27 +122,11 @@ fn fused_expert_slot_is_bit_exact_against_the_raw_shard_bytes() {
         truth_bytes.len()
     );
 
-    // What the loader produced, read back out of the loaded module.
-    let device = Dev::default();
-    let loaded = olmoe::load_from_dir(&dir, &device).expect("fused safetensors load");
-    let mummu::nn::MoeFfn::Fused(moe) = &loaded.model.layers[LAYER].mlp else {
-        panic!("a safetensors load keeps the fused bank");
-    };
-    let bank = moe.experts.gate.val();
-    let dims = bank.dims();
-    println!("fused bank dims {dims:?}");
-    assert_eq!(dims[0], loaded.config.num_experts, "leading expert axis");
-    assert_eq!(
-        [dims[1] as u64, dims[2] as u64],
-        [shape[0], shape[1]],
-        "each slot keeps the source [out, in] shape"
-    );
-
-    let slot: Vec<f32> = bank
-        .slice(EXPERT..EXPERT + 1)
-        .into_data()
-        .try_into_vec()
-        .expect("readback");
+    // What the loader reads for that expert, by its GGUF name.
+    let slot = mummu::onboard::hf::open(&dir, true)
+        .expect("header")
+        .read_tensor_f32(&format!("blk.{LAYER}.ffn_gate_exps.{EXPERT}.weight"))
+        .expect("read");
     // The checkpoint is bf16; the loader cast it to the backend float (f32).
     // Compare against the same cast applied to the truth bytes: bf16 -> f32
     // is exact (it is a 16-bit truncation of f32), so this is bit-equality.

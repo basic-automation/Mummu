@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn late_arrivals_decode_as_they_would_alone() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_graph(&device);
+        let model = crate::onboard::toys::served(&device);
         let prompts: [&[u32]; 4] = [
             &[3, 14, 15],
             &[9, 26, 5, 35, 8],
@@ -879,7 +879,7 @@ mod tests {
     #[test]
     fn a_cancelled_sequence_leaves_the_others_unchanged() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_graph(&device);
+        let model = crate::onboard::toys::served(&device);
         let prompts: [&[u32]; 3] = [&[3, 14, 15], &[9, 26, 5], &[11, 12]];
         let mut plan = [
             planned(0, prompts[0], 10),
@@ -926,7 +926,7 @@ mod tests {
         let mut plan = [planned(0, prompt, 16), planned(1, &[5, 6], 12)];
         plan[0].opts = sampled.clone();
         for toy in 0..16 {
-            let model = crate::models::qwen3::toy_graph(&device);
+            let model = crate::onboard::toys::served(&device);
             let got = run(&model, &device, 2, StepMode::Captured, &plan);
             let alone = pollster::block_on(
                 model.generate(prompt, 16, &sampled, &device, |_| ControlFlow::Continue(())),

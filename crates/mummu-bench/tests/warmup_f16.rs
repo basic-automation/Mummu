@@ -25,7 +25,6 @@ use burn::tensor::DType;
 use mummu::backend::inventory;
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::f64_from_usize;
 use tokenizers::Tokenizer;
 
@@ -70,7 +69,7 @@ async fn f16_decode_warms_up_within_a_bounded_number_of_tokens() {
     let device =
         mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
     let load_start = Instant::now();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let load_s = load_start.elapsed().as_secs_f64();
 
     // NO warm-up pass: the cold cost is the measurement. The first prefill is

@@ -35,7 +35,7 @@ pub use conv::{
     fold_weight_norm,
 };
 pub use gdn::{
-    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2, HybridCache, gdn_l2_probe,
+    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GdnGate, GdnL2,
 };
 pub use linear::{linear, linear2, linear_copied_to, linear_from, project_param};
 /// The packed-aware projection, for [`crate::backend::gpu_race`]'s probe.

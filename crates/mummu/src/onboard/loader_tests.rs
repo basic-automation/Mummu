@@ -99,7 +99,16 @@ fn the_toys_answer_as_the_family_loaders_did() {
     }
 }
 
-const GOLDEN: [(&str, [f32; 4]); 0] = [];
+const GOLDEN: [(&str, [f32; 4]); 8] = [
+    ("plain", [0.40363204, -0.66901416, 0.5023711, 1.0213788]),
+    ("tied", [-5.834078, -6.2210026, 3.6975193, 2.8391554]),
+    ("conv", [-5.2162642, -5.8771987, -3.6952713, -1.6029]),
+    ("routed", [0.64715, -0.8965158, -0.18515041, 0.8640534]),
+    ("delta", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
+    ("delta_draft", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
+    ("delta_routed_draft", [0.18610352, -0.06232834, 0.22401455, 1.2696408]),
+    ("streams", [0.041870117, -0.41637328, 0.9506291, -0.68346107]),
+];
 
 fn refused(header: crate::gguf::tests::TestGguf, tensors: Vec<(String, Vec<u64>, Vec<f32>)>) -> String {
     onboard_gguf(&write(header, tensors, false), &host(), Options::default()).err().expect("refused")
@@ -209,13 +218,11 @@ fn adjacent_rotary_pairs_are_put_back() {
     }
 }
 
-/// Weights stored in a rotated basis, as Prism's converter stores them,
-/// answer as the plain ones when the header says so. Two projections are left
-/// plain: the contract is per weight.
-#[test]
-fn a_folded_checkpoint_answers_as_the_plain_one() {
-    use crate::nn::hadamard::{Fold, HadamardSpec, tiled_to_grouped_host};
-    let _serial = crate::flex::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+/// A toy, and files of its weights stored in a rotated basis as Prism's
+/// converter stores them: one that says so, one that does not. Two
+/// projections are left plain: the contract is per weight.
+pub(super) fn folded() -> (Toy, PathBuf, PathBuf) {
+    use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
     let mut t = Toy::delta();
     t.x.output = Output::Head;
     let d = t.x.delta.unwrap();
@@ -265,6 +272,17 @@ fn a_folded_checkpoint_answers_as_the_plain_one() {
         .kv_str_array("prism.hadamard.inverse_weight_names", &["token_embd.weight"])
         .kv_u32("prism.hadamard.gdn_v_grouped", 1);
     let path = write(header, all.clone(), false);
+    let bare = write(t.header(), all, false);
+    (t, path, bare)
+}
+
+/// Weights stored in a rotated basis answer as the plain ones when the header
+/// says they are.
+#[test]
+fn a_folded_checkpoint_answers_as_the_plain_one() {
+    use crate::nn::hadamard::Fold;
+    let _serial = crate::flex::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (t, path, bare) = folded();
     let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap();
     let f = x.folded.expect("the contract is found");
     assert!(f.head && f.table);
@@ -273,7 +291,7 @@ fn a_folded_checkpoint_answers_as_the_plain_one() {
     let want = logits(&t.graph(&host()));
     near("folded", &want, &logits(&load(&path)));
     // Without the contract the same weights are another model.
-    let bare = logits(&load(&write(t.header(), all, false)));
+    let bare = logits(&load(&bare));
     assert!(want.iter().zip(&bare).any(|(a, b)| (a - b).abs() > 1e-2));
 }
 
@@ -439,7 +457,9 @@ fn family_names_appear_in_the_table_only() {
             }
             seen += 1;
             let text = std::fs::read_to_string(&p).unwrap();
-            let code = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            // Tests may name a model; they stand last in a file.
+            let end = ["mod ", "pub(crate) mod ", "pub mod "].iter().filter_map(|m| text.find(&format!("#[cfg(test)]\n{m}"))).min();
+            let code = &text[..end.unwrap_or(text.len())];
             for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 let named = ["\"qwen", "\"lfm", "\"olmoe", "\"llama", "\"gemma", "\"mistral", "qwen4exp."].iter().find(|n| line.contains(**n));
                 assert!(named.is_none(), "{name}:{}: {line}", i + 1);

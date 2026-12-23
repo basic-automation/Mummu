@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use mummu::backend::use_gpu;
 use mummu::gguf::GgufFile;
 use mummu::models::CausalLm;
-use mummu::models::qwen3;
+use mummu::onboard::features::{Features, Mixer};
 
 fn dir() -> Option<PathBuf> {
     std::env::var_os("MUMMU_QWEN3_DIR")
@@ -74,58 +74,29 @@ async fn real_qwen3_safetensors_loads_and_decodes_on_gpu() {
         .get_ids()
         .to_vec();
 
-    let model = qwen3::load_from_dir(&dir, &device).expect("safetensors load is checked");
+    let model = mummu::onboard::onboard_dir(&dir, &device).expect("safetensors load is checked");
     // The decoupled shape holds on the real weights: Qwen3-0.6B's head_dim
     // (128) is a config field of its own, not hidden / heads (1024 / 16 =
     // 64), so heads x head_dim is NOT the hidden size — the shape a loader
     // that derived head_dim would get wrong.
-    assert_ne!(
-        model.config.num_attention_heads * model.config.head_dim,
-        model.config.hidden_size,
-        "Qwen3-0.6B's head_dim is decoupled from hidden / heads"
-    );
-    eprintln!(
-        "[real_qwen3] {} layers · hidden {} · {} heads · {} kv · head_dim {} · tied {}",
-        model.config.num_hidden_layers,
-        model.config.hidden_size,
-        model.config.num_attention_heads,
-        model.config.num_key_value_heads,
-        model.config.head_dim,
-        model.config.tie_word_embeddings,
-    );
-
-    // The sibling tokenizer_config.json is surfaced on the loaded struct so a
-    // consumer can read config-driven EOS/BOS ids (P3). The cached Qwen3-0.6B
-    // ships one; its resolved EOS agrees with config.json's (the load-time gate
-    // guarantees it), and add_bos_token is false (ChatML).
-    let tc = model
-        .tokenizer_config
-        .as_ref()
-        .expect("Qwen3-0.6B ships a tokenizer_config.json, surfaced on the loaded struct");
-    eprintln!(
-        "[real_qwen3] tokenizer_config: eos_id {:?} · bos_id {:?} · add_bos {}",
-        tc.eos_id(),
-        tc.bos_id(),
-        tc.add_bos_token,
-    );
-    assert_eq!(tc.eos_id(), Some(151_645), "config-driven EOS = <|im_end|>");
-    assert!(
-        model.config.eos_token_id.contains(151_645),
-        "surfaced EOS agrees with config.json"
-    );
+    let x = Features::of(&mummu::onboard::hf::open(&dir, true).expect("header")).expect("features");
+    let Mixer::Attention(a) = x.layers[0].mixer else { panic!("attention") };
+    assert_ne!(a.shape.num_heads * a.shape.head_dim, x.hidden, "Qwen3-0.6B's head_dim is decoupled from hidden / heads");
+    eprintln!("[real_qwen3] {} layers · hidden {} · {:?} · {:?}", x.layers.len(), x.hidden, a.shape, x.output);
+    assert!(model.is_eos(151_645), "<|im_end|> ends an answer");
 
     // The post-import sanity smoke passes on the real weights: one forward
     // yields finite, vocab-wide, non-degenerate logits (the liveness gate an
     // app runs right after install).
     let smoke = model
-        .sanity_check(&prompt, model.config.vocab_size, &device)
+        .sanity_check(&prompt, model.vocab, &device)
         .await
         .expect("real weights pass the import sanity smoke");
     eprintln!(
         "[real_qwen3] sanity smoke: top_id {} · top_logit {:.3} · spread {:.3}",
         smoke.top_id, smoke.top_logit, smoke.spread
     );
-    assert!((smoke.top_id as usize) < model.config.vocab_size);
+    assert!((smoke.top_id as usize) < model.vocab);
 
     let ids = model
         .greedy_generate(&prompt, 48, &device)
@@ -178,14 +149,7 @@ async fn real_qwen3_gguf_loads_and_agrees_with_safetensors() {
         "tokenizer-from-GGUF diverges from tokenizer.json"
     );
 
-    let gguf_model = qwen3::load_from_gguf(&path, &device).expect("gguf load is checked");
-    // A GGUF is self-contained — the load path reads no sibling
-    // tokenizer_config.json, so the surfaced field is None (EOS still rides
-    // config.eos_token_id, derived from GGUF metadata).
-    assert!(
-        gguf_model.tokenizer_config.is_none(),
-        "a GGUF load surfaces no tokenizer_config"
-    );
+    let gguf_model = mummu::onboard::open(&path, &device).expect("gguf load is checked");
     let ids = gguf_model
         .greedy_generate(&prompt, 48, &device)
         .await
@@ -204,7 +168,7 @@ async fn real_qwen3_gguf_loads_and_agrees_with_safetensors() {
     };
     drop(gguf_model);
 
-    let st_model = qwen3::load_from_dir(&dir, &device).expect("safetensors load");
+    let st_model = mummu::onboard::onboard_dir(&dir, &device).expect("safetensors load");
     let st_logits = {
         let mut cache = st_model.new_cache();
         st_model

@@ -17,7 +17,7 @@ fn real_qwen2_speculative_decode_is_exact_and_reports_speedup() {
         return;
     };
     let device = mummu::backend::cpu_device();
-    let m = mummu::models::qwen2::load_from_gguf(&path, &device).expect("load");
+    let m = mummu::onboard::open(&path, &device).expect("load");
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer");
     // A prompt whose answer repeats its input (what prompt lookup drafts

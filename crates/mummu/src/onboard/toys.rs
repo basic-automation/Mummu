@@ -298,6 +298,15 @@ impl Toy {
     }
 }
 
+/// A toy without a stop token, its static step kept on: what the drivers of a
+/// server are tested over.
+#[must_use]
+pub fn served(device: &Device) -> Graph {
+    let g = Toy::tied().endless().graph(device);
+    g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+    g
+}
+
 /// `tensors` behind `header`, in a new directory.
 #[cfg(test)]
 pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterator<Item = (String, Vec<u64>, Vec<f32>)>, blocks: bool) -> std::path::PathBuf {
