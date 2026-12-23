@@ -29,7 +29,7 @@ use std::time::Instant;
 
 use mummu::capture::{DecodeRequest, StaticDecode, StepMode, generate, generate_batch_greedy};
 use mummu::decode::SamplerOptions;
-use mummu::models::{qwen3, qwen35};
+use mummu::disk::Stored;
 use mummu_num::f64_from_usize;
 
 const TOKENS: usize = 160;
@@ -267,21 +267,27 @@ fn batch_scaling<M: StaticDecode + Sync + 'static>(model: &M, encode: impl Fn(&s
     }
 }
 
-fn qwen3() -> (qwen3::LoadedQwen3, tokenizers::Tokenizer) {
+/// A resident model with its static step kept on.
+fn served(m: Stored) -> Stored {
+    m.graph.static_on.store(true, Ordering::SeqCst);
+    m
+}
+
+fn qwen3() -> (Stored, tokenizers::Tokenizer) {
     let dir = dir();
-    let model = qwen3::load_from_dir(&dir, &gpu()).expect("loads");
+    let model = served(Stored::open_dir(&dir, &gpu()).expect("loads"));
     let tok = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer");
     (model, tok)
 }
 
-fn qwen35() -> (qwen35::LoadedQwen35, tokenizers::Tokenizer) {
+fn qwen35() -> (Stored, tokenizers::Tokenizer) {
     let path = std::env::var_os("MUMMU_QWEN35_GGUF")
         .map(PathBuf::from)
         .expect("set MUMMU_QWEN35_GGUF to a qwen35 GGUF");
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");
     drop(f);
-    (qwen35::load_from_gguf(&path, &gpu()).expect("loads"), tok)
+    (served(Stored::open_gguf(&path, &gpu()).expect("loads")), tok)
 }
 
 fn chat(tok: &tokenizers::Tokenizer, user: &str) -> Vec<u32> {
@@ -298,7 +304,7 @@ const STORY: &str = "Write a long story about a lighthouse keeper.";
 #[ignore = "needs the local Qwen3 safetensors dir (MUMMU_QWEN3_DIR) + GPU"]
 fn captured_decode_matches_and_runs_faster() {
     let (model, tok) = qwen3();
-    compare_modes(&model, &chat(&tok, STORY), |ids| {
+    compare_modes(&model.graph, &chat(&tok, STORY), |ids| {
         tok.decode(ids, true).unwrap_or_default()
     });
 }
@@ -307,7 +313,7 @@ fn captured_decode_matches_and_runs_faster() {
 #[ignore = "needs the local Qwen3 safetensors dir (MUMMU_QWEN3_DIR) + GPU"]
 fn batched_decode_matches_each_slot_and_scales() {
     let (model, tok) = qwen3();
-    batch_scaling(&model, |user| chat(&tok, user));
+    batch_scaling(&model.graph, |user| chat(&tok, user));
 }
 
 /// The production family: `DeltaNet` layers whose recurrent state the step
@@ -316,7 +322,7 @@ fn batched_decode_matches_each_slot_and_scales() {
 #[ignore = "needs a local qwen35 GGUF (MUMMU_QWEN35_GGUF) + GPU"]
 fn qwen35_captured_decode_matches_and_runs_faster() {
     let (model, tok) = qwen35();
-    compare_modes(&model, &chat(&tok, STORY), |ids| {
+    compare_modes(&model.graph, &chat(&tok, STORY), |ids| {
         tok.decode(ids, true).unwrap_or_default()
     });
 }
@@ -325,7 +331,7 @@ fn qwen35_captured_decode_matches_and_runs_faster() {
 #[ignore = "needs a local qwen35 GGUF (MUMMU_QWEN35_GGUF) + GPU"]
 fn qwen35_batched_decode_matches_each_slot_and_scales() {
     let (model, tok) = qwen35();
-    batch_scaling(&model, |user| chat(&tok, user));
+    batch_scaling(&model.graph, |user| chat(&tok, user));
 }
 
 /// What this process holds on the card, MiB, per the driver.
@@ -364,7 +370,7 @@ fn batch_memory_returns_to_the_driver() {
     for slots in [1usize, 2, 4, 8, 16] {
         let batch: Vec<&[u32]> = prompts[..slots].iter().map(Vec::as_slice).collect();
         let _ =
-            generate_batch_greedy(&model, &batch, 32, &device, StepMode::Captured).expect("batch");
+            generate_batch_greedy(&model.graph, &batch, 32, &device, StepMode::Captured).expect("batch");
         let held = card_mib_of_this_process();
         eprintln!("[real_capture] after {slots:>2} slots: {held} MiB held on the card");
         let base = *baseline.get_or_insert(held);

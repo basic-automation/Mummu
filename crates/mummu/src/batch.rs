@@ -115,6 +115,9 @@ pub struct Admission<'a> {
     /// batch, so every chunk spent on a prompt nobody waits for is a chunk
     /// every live sequence waits through.
     pub cancel: Option<&'a Cancel>,
+    /// States kept between requests: the prompt's prefill resumes from the
+    /// longest prefix one covers, and leaves its own behind.
+    pub reuse: Option<&'a crate::reuse::Store>,
 }
 
 struct Seq {
@@ -286,6 +289,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             opts,
             mut constraint,
             cancel,
+            reuse,
         } = adm;
         assert!(!prompt_ids.is_empty(), "admit: empty prompt");
         assert!(max_tokens >= 1, "admit: max_tokens must be >= 1");
@@ -306,9 +310,15 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         self.make_room(model, slot + 1, prompt_len);
         // The prompt, on the ordinary path, in the same chunks as
         // `generate_loop`'s prefill.
-        let mut cache = model.new_cache();
         let chunk = prefill_chunk_len();
-        let mut done = 0usize;
+        // A hit still to be judged runs the prompt three times over: not
+        // while other sequences wait on this one.
+        let resumed = reuse
+            .filter(|r| self.seqs.is_empty() || r.verdict() == crate::reuse::Verdict::Accepted)
+            .and_then(|r| r.resume_for(model, prompt_ids, &self.device));
+        let mut done = resumed.as_ref().map_or(0, |r| r.at);
+        let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
+        let mut recorder = crate::reuse::Recorder::new(prompt_len, chunk, &cache);
         let mut logits = None;
         while done < prompt_len {
             if abandoned() {
@@ -322,6 +332,12 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 model.forward_advance(&prompt_ids[done..end], done, &mut cache, &self.device);
             }
             done = end;
+            if reuse.is_some() {
+                recorder.at(done, prompt_len, &cache);
+            }
+        }
+        if let Some(r) = reuse {
+            r.keep(prompt_ids, recorder.points);
         }
         let logits = logits.expect("a non-empty prompt");
         // The prompt's working set peaks now; it may be handed back before
@@ -785,6 +801,7 @@ pub(crate) fn run<M: StaticDecode + Sync + 'static>(
                             opts: &p.opts,
                             constraint: None,
                             cancel: None,
+                            reuse: None,
                         },
                     )
                     .expect("admits");
@@ -836,7 +853,7 @@ mod tests {
     #[test]
     fn late_arrivals_decode_as_they_would_alone() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_for_tests(&device);
+        let model = crate::models::qwen3::toy_graph(&device);
         let prompts: [&[u32]; 4] = [
             &[3, 14, 15],
             &[9, 26, 5, 35, 8],
@@ -865,7 +882,7 @@ mod tests {
     #[test]
     fn a_cancelled_sequence_leaves_the_others_unchanged() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_for_tests(&device);
+        let model = crate::models::qwen3::toy_graph(&device);
         let prompts: [&[u32]; 3] = [&[3, 14, 15], &[9, 26, 5], &[11, 12]];
         let mut plan = [
             planned(0, prompts[0], 10),
@@ -912,7 +929,7 @@ mod tests {
         let mut plan = [planned(0, prompt, 16), planned(1, &[5, 6], 12)];
         plan[0].opts = sampled.clone();
         for toy in 0..16 {
-            let model = crate::models::qwen3::toy_for_tests(&device);
+            let model = crate::models::qwen3::toy_graph(&device);
             let got = run(&model, &device, 2, StepMode::Captured, &plan);
             let alone = pollster::block_on(
                 model.generate(prompt, 16, &sampled, &device, |_| ControlFlow::Continue(())),

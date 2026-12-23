@@ -1,8 +1,8 @@
 //! The decode thread: generations on a model on the card, batched, with
-//! their captured steps kept between requests. A qwen35 model split across
-//! the card and the host batches too — its step runs op by op (nothing to
-//! capture with layers on the host), and every sequence in it shares each
-//! host layer's weight read, which is where a split model's token time goes.
+//! their captured steps kept between requests. A model split across the card
+//! and the host batches too — its step runs op by op (nothing to capture with
+//! layers on the host), and every sequence in it shares each host layer's
+//! weight read, which is where a split model's token time goes.
 //!
 //! A captured graph replays on the cubecl stream of the thread that recorded
 //! it, and requests land on whichever tokio worker is free — so a graph that
@@ -42,10 +42,10 @@ use mummu::home::HOME;
 use mummu::capture::{StaticDecode, StepMode};
 use mummu::constrain::Constraint;
 use mummu::decode::{Cancel, Finish, SamplerOptions};
-use mummu::models::{qwen3, qwen35};
+use mummu::onboard::Graph;
 use tokenizers::Tokenizer;
 
-use super::{AnyLm, BackendChoice, Loaded, device_of, evict_held, recovery};
+use super::{BackendChoice, Loaded, device_of, evict_held, recovery};
 use crate::recovery::{ChatError, DeviceKey};
 
 /// How long a session keeps admitting new requests before it lets the slot
@@ -151,31 +151,14 @@ fn sender() -> &'static mpsc::Sender<Msg> {
 }
 
 /// Whether `m` decodes through the thread for a request of `prompt_len`
-/// tokens and `max_tokens`: a Qwen3 / qwen35 model on the card (a qwen35
-/// one may have layers on the host), a static step mode, no images.
+/// tokens and `max_tokens`: a model on the card (some of its layers may be
+/// on the host) whose static step auto kept, a static step mode, no images.
 pub(super) fn applies(m: &Loaded, prompt_len: usize, max_tokens: usize, images: bool) -> bool {
     if images || m.backend == BackendChoice::Cpu || mummu::capture::step_mode() == StepMode::Dynamic
     {
         return false;
     }
-    let device = device_of(m.backend);
-    match &m.lm {
-        AnyLm::Qwen3(q) => {
-            q.static_supported(&device) && mummu::batch::fits(q, prompt_len, max_tokens)
-        }
-        AnyLm::Qwen35(q) => {
-            q.static_supported(&device) && mummu::batch::fits(q, prompt_len, max_tokens)
-        }
-        _ => false,
-    }
-}
-
-fn context_of(m: &Loaded) -> usize {
-    match &m.lm {
-        AnyLm::Qwen3(q) => mummu::batch::context(q),
-        AnyLm::Qwen35(q) => mummu::batch::context(q),
-        _ => 0,
-    }
+    m.lm.graph.static_supported(&device_of(m.backend)) && mummu::batch::fits(&m.lm.graph, prompt_len, max_tokens)
 }
 
 /// Hand the slot `guard` holds (model `key`, named `model`) to the thread,
@@ -192,7 +175,7 @@ pub(super) fn start(
         tokenizer: Arc::clone(&guard.tokenizer),
         devices: guard.devices.clone(),
         backend: guard.backend,
-        context: context_of(&guard),
+        context: mummu::batch::context(&guard.lm.graph),
     };
     // Published before the thread sees the job: a request that arrives in
     // between joins rather than queueing behind a slot about to be busy.
@@ -276,17 +259,11 @@ pub(super) fn release_wait(budget: Duration) {
     }
 }
 
-/// The batcher for one model family.
-enum AnyBatcher {
-    Qwen3(Batcher<qwen3::LoadedQwen3>),
-    Qwen35(Batcher<qwen35::LoadedQwen35>),
-}
-
 /// The batcher kept between sessions, and what it was made for.
 struct Cached {
     key: PathBuf,
     load_id: u64,
-    batcher: AnyBatcher,
+    batcher: Batcher<Graph>,
     idle_since: Option<Instant>,
 }
 
@@ -402,15 +379,7 @@ impl Thread {
             self.drop_cache("another model");
             let device = device_of(guard.backend);
             let mode = mummu::capture::step_mode();
-            let batcher = match &guard.lm {
-                AnyLm::Qwen3(q) => {
-                    Batcher::new(q, &device, max_slots(), mode).map(AnyBatcher::Qwen3)
-                }
-                AnyLm::Qwen35(q) => {
-                    Batcher::new(q, &device, max_slots(), mode).map(AnyBatcher::Qwen35)
-                }
-                _ => None,
-            };
+            let batcher = Batcher::new(&guard.lm.graph, &device, max_slots(), mode);
             self.cached = batcher.map(|batcher| Cached {
                 key: key.clone(),
                 load_id,
@@ -420,11 +389,7 @@ impl Thread {
         }
         if let Some(c) = &mut self.cached {
             c.idle_since = None;
-            let epoch = super::placement::epoch();
-            match &mut c.batcher {
-                AnyBatcher::Qwen3(b) => b.set_epoch(epoch),
-                AnyBatcher::Qwen35(b) => b.set_epoch(epoch),
-            }
+            c.batcher.set_epoch(super::placement::epoch());
         }
         self.held = Some(Held {
             guard,
@@ -455,11 +420,7 @@ impl Thread {
             ))));
             return None;
         };
-        let room = match &cached.batcher {
-            AnyBatcher::Qwen3(b) => b.has_room(),
-            AnyBatcher::Qwen35(b) => b.has_room(),
-        };
-        if !room {
+        if !cached.batcher.has_room() {
             return Some(job);
         }
         if job.joined {
@@ -505,14 +466,10 @@ impl Thread {
             opts: &opts,
             constraint,
             cancel: Some(&cancel),
+            reuse: Some(&held.guard.reuse),
         };
-        let model = &held.guard.lm;
         let outcome = guarded(held.guard.fault_epoch, &held.guard.devices, || {
-            match (&mut cached.batcher, model) {
-                (AnyBatcher::Qwen3(b), AnyLm::Qwen3(m)) => b.admit(m, adm),
-                (AnyBatcher::Qwen35(b), AnyLm::Qwen35(m)) => b.admit(m, adm),
-                _ => Err("the cached batcher is for another model".to_owned()),
-            }
+            cached.batcher.admit(&held.guard.lm.graph, adm)
         });
         match outcome {
             Ok((id, events)) => {
@@ -553,10 +510,7 @@ impl Thread {
     /// Admit what waited for a slot, while there is room.
     fn admit_waiting(&mut self) {
         loop {
-            let room = self.cached.as_ref().is_some_and(|c| match &c.batcher {
-                AnyBatcher::Qwen3(b) => b.has_room(),
-                AnyBatcher::Qwen35(b) => b.has_room(),
-            });
+            let room = self.cached.as_ref().is_some_and(|c| c.batcher.has_room());
             let Some(job) = self
                 .held
                 .as_mut()
@@ -576,10 +530,7 @@ impl Thread {
 
     fn cancel(&mut self, id: SeqId) {
         if let Some(c) = &mut self.cached {
-            match &mut c.batcher {
-                AnyBatcher::Qwen3(b) => b.cancel(id),
-                AnyBatcher::Qwen35(b) => b.cancel(id),
-            }
+            c.batcher.cancel(id);
         }
     }
 
@@ -592,13 +543,8 @@ impl Thread {
             self.admit_waiting();
             return;
         }
-        let model = &held.guard.lm;
         let outcome = guarded(held.guard.fault_epoch, &held.guard.devices, || {
-            match (&mut cached.batcher, model) {
-                (AnyBatcher::Qwen3(b), AnyLm::Qwen3(m)) => b.step(m),
-                (AnyBatcher::Qwen35(b), AnyLm::Qwen35(m)) => b.step(m),
-                _ => Err("the cached batcher is for another model".to_owned()),
-            }
+            cached.batcher.step(&held.guard.lm.graph)
         });
         let events = match outcome {
             Ok(events) => events,
@@ -729,15 +675,7 @@ impl Thread {
         if let Some(held) = &self.held {
             let device = device_of(held.guard.backend);
             let mode = mummu::capture::step_mode();
-            let batcher = match &held.guard.lm {
-                AnyLm::Qwen3(q) => {
-                    Batcher::new(q, &device, max_slots(), mode).map(AnyBatcher::Qwen3)
-                }
-                AnyLm::Qwen35(q) => {
-                    Batcher::new(q, &device, max_slots(), mode).map(AnyBatcher::Qwen35)
-                }
-                _ => None,
-            };
+            let batcher = Batcher::new(&held.guard.lm.graph, &device, max_slots(), mode);
             self.cached = batcher.map(|batcher| Cached {
                 key: held.key.clone(),
                 load_id: held.guard.load_id,
@@ -750,10 +688,7 @@ impl Thread {
 
     fn drop_cache(&mut self, why: &str) {
         if let Some(mut c) = self.cached.take() {
-            match &mut c.batcher {
-                AnyBatcher::Qwen3(b) => b.release(),
-                AnyBatcher::Qwen35(b) => b.release(),
-            }
+            c.batcher.release();
             eprintln!("[mummu-serve] decode thread: dropped the cached graphs and state ({why})");
         }
     }
@@ -885,18 +820,11 @@ fn guarded<T>(
 /// live batch would break its state — kept beside each layer — for every
 /// sequence in it. A joiner that does not fit queues for the slot instead,
 /// where its own context is planned for before its prefill.
-fn charge(batcher: &AnyBatcher, held: &Held, job: &Job) -> Charge {
+fn charge(batcher: &Batcher<Graph>, held: &Held, job: &Job) -> Charge {
     let guard = &held.guard;
     let (prompt, max) = (job.prompt_ids.len(), job.max_tokens);
-    let (state, host_need) = match (batcher, &guard.lm) {
-        (AnyBatcher::Qwen3(b), AnyLm::Qwen3(m)) => {
-            (b.charge(m, prompt, max), b.charge_host(m, prompt, max))
-        }
-        (AnyBatcher::Qwen35(b), AnyLm::Qwen35(m)) => {
-            (b.charge(m, prompt, max), b.charge_host(m, prompt, max))
-        }
-        _ => (Some(0), 0),
-    };
+    let graph = &guard.lm.graph;
+    let (state, host_need) = (batcher.charge(graph, prompt, max), batcher.charge_host(graph, prompt, max));
     let Some(state) = state else {
         return Charge::Unknown;
     };
@@ -1185,14 +1113,13 @@ mod tests {
         let gib = |x: f64| mummu_num::trunc_u64(x * f64::from(1u32 << 30));
         // The Bonsai's linear-attention widths, from the projections its
         // load logged: [5120 x 10240] in, [6144 x 5120] out.
-        let cfg = mummu::models::qwen35::Qwen35Config {
-            d_inner: 6144,
-            n_v_heads: 48,
-            ..super::super::cfg_27b_for_tests()
-        };
+        let mut facts = super::super::facts_27b_for_tests();
+        for l in facts.layers.iter_mut().filter(|l| l.per_token == 0) {
+            l.fixed = 3 * (6144 + 2 * 16 * 128) + 48 * 128 * 128;
+        }
         let card = 16_376u64 << 20;
         let prefill = |on_card: std::ops::Range<usize>, prompt, residual| {
-            super::super::placement::prefill_working_set(&cfg, on_card, prompt, card, residual)
+            super::super::placement::prefill_working_set(&facts, on_card, prompt, card, residual)
         };
 
         let incident = CardCharge {

@@ -21,7 +21,8 @@ use std::sync::Arc;
 use burn::tensor::{Device, Tensor};
 
 use mummu::models::CausalLm;
-use mummu::models::olmoe::{self, LoadedOlmoe};
+use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::models::olmoe;
 use mummu::nn::{ExpertExec, ExpertPool};
 use mummu::pack::{Pack, Precision};
 use mummu::tier::{
@@ -51,18 +52,9 @@ fn argmax(t: &Tensor<2>) -> u32 {
 }
 
 /// Load one expert onto the backend a tier device denotes (0 = CPU, 1 = wgpu).
-fn load_expert(pack: &Pack, layer: usize, index: usize, tier: Tier) -> Arc<dyn ExpertExec> {
-    match tier.device {
-        0 => Arc::new(
-            olmoe::load_expert_from_pack(pack, layer, index, tier, &Device::default())
-                .expect("cpu expert"),
-        ),
-        1 => Arc::new(
-            olmoe::load_expert_from_pack(pack, layer, index, tier, &Device::default())
-                .expect("gpu expert"),
-        ),
-        other => panic!("no device {other}"),
-    }
+fn load_expert(pack: &disk::Experts, layer: usize, index: usize, tier: Tier) -> Arc<dyn ExpertExec> {
+    assert!(tier.device < 2, "no device {}", tier.device);
+    Arc::new(pack.load(layer, index, tier, &Device::default()).expect("expert"))
 }
 
 /// Import the GGUF into a pack beside it once (reused across runs).
@@ -75,7 +67,7 @@ fn import_pack_once(path: &Path) -> PathBuf {
             path,
             &pack_dir,
             &Precision::ALL,
-            &olmoe::pack_actions,
+            &|t| disk::import_action(t, usize::MAX),
             |i, n, name| {
                 if i % 100 == 0 {
                     eprintln!("[tiered-gate] import {i}/{n} {name}");
@@ -93,7 +85,7 @@ fn import_pack_once(path: &Path) -> PathBuf {
 
 /// One executor per expert, placed by `tier_of(layer, expert)`.
 fn build_pool(
-    pack: &Pack,
+    pack: &disk::Experts,
     layers: usize,
     epl: usize,
     tier_of: impl Fn(usize, usize) -> Tier,
@@ -111,7 +103,8 @@ fn build_pool(
 
 /// What the three stages share: the pack, the prompt, and the geometry.
 struct Gate {
-    pack: Pack,
+    pack: disk::Experts,
+    path: PathBuf,
     pack_dir: PathBuf,
     prompt: Vec<u32>,
     tok: tokenizers::Tokenizer,
@@ -123,14 +116,20 @@ struct Gate {
 }
 
 impl Gate {
-    fn logits_of(&self, m: &LoadedOlmoe) -> Tensor<2> {
+    fn logits_of<M: CausalLm>(&self, m: &M) -> Tensor<2> {
         let mut cache = m.new_cache();
         m.forward(&self.prompt, 0, &mut cache, &self.device)
     }
 
+    /// The pack's model over `pool`, its trunk's projections at `level`.
+    fn pooled(&self, pool: &Arc<ExpertPool>, level: Precision) -> Stored {
+        Stored::open_pack(&self.pack_dir, &Layout::on(&self.device, &|_| level), Remote::Experts(Arc::clone(pool))).expect("pack load")
+    }
+
     /// Greedy-decode the prompt through `model` and decode the ids.
-    async fn greedy_text(&self, model: &LoadedOlmoe, what: &str) -> (Vec<u32>, String) {
+    async fn greedy_text(&self, model: &Stored, what: &str) -> (Vec<u32>, String) {
         let ids = model
+            .graph
             .generate(
                 &self.prompt,
                 48,
@@ -147,8 +146,8 @@ impl Gate {
     /// 1. Pooled execution is exact: all-Q8 pool ≡ same-backend all-Q8 model.
     fn stage_exact_pool(&self) {
         let ref_q8 = {
-            let m = olmoe::load_from_pack(&self.pack_dir, &self.device, &|_| Precision::Q8)
-                .expect("q8 pack load");
+            // The same quantizer, straight from the source, no pool.
+            let m = olmoe::load_from_gguf_quantized(&self.path, &self.device, mummu::quant::QuantPolicy::Q8).expect("q8 load");
             self.logits_of(&m)
         };
         let q8_tier = Tier {
@@ -156,10 +155,8 @@ impl Gate {
             precision: Precision::Q8,
         };
         let pool_q8 = build_pool(&self.pack, self.layers, self.epl, |_, _| q8_tier);
-        let pooled = olmoe::load_trunk_from_pack(&self.pack_dir, &self.device)
-            .expect("trunk load")
-            .with_pool(pool_q8.clone());
-        let pooled_logits = self.logits_of(&pooled);
+        let pooled = self.pooled(&pool_q8, Precision::Q8);
+        let pooled_logits = self.logits_of(&pooled.graph);
         let d: f32 = ref_q8
             .clone()
             .sub(pooled_logits.clone())
@@ -189,7 +186,7 @@ impl Gate {
     /// 2. A genuinely mixed plan: f32 on the GPU (if present), int8/int4 on
     ///    the CPU. Returns the devices, the plan, the pool and the model for
     ///    the hot-swap stage.
-    async fn stage_mixed_plan(&self) -> (Vec<TierDevice>, TierPlan, Arc<ExpertPool>, LoadedOlmoe) {
+    async fn stage_mixed_plan(&self) -> (Vec<TierDevice>, TierPlan, Arc<ExpertPool>, Stored) {
         let gib = u64::from(1u32 << 30);
         let mut devices = vec![TierDevice {
             name: "cpu".into(),
@@ -224,15 +221,13 @@ impl Gate {
             t0.elapsed().as_secs_f32(),
             pool.used_bytes(devices.len())
         );
-        let mixed = olmoe::load_trunk_from_pack(&self.pack_dir, &self.device)
-            .expect("trunk load")
-            .with_pool(pool.clone());
+        let mixed = self.pooled(&pool, Precision::Q8);
         let f32_top = {
-            let m = olmoe::load_from_pack(&self.pack_dir, &self.device, &|_| Precision::F32)
-                .expect("f32 pack load");
-            argmax(&self.logits_of(&m))
+            let f32_tier = Tier { device: 0, precision: Precision::F32 };
+            let all = build_pool(&self.pack, self.layers, self.epl, |_, _| f32_tier);
+            argmax(&self.logits_of(&self.pooled(&all, Precision::F32).graph))
         };
-        let mixed_top = argmax(&self.logits_of(&mixed));
+        let mixed_top = argmax(&self.logits_of(&mixed.graph));
         eprintln!("[tiered-gate] mixed first token {mixed_top} (f32 {f32_top})");
         assert_eq!(
             mixed_top, f32_top,
@@ -259,7 +254,7 @@ impl Gate {
         devices: &[TierDevice],
         plan: &TierPlan,
         pool: &ExpertPool,
-        mixed: &LoadedOlmoe,
+        mixed: &Stored,
     ) {
         let hits = pool.take_hits();
         let mut hotness = Vec::new();
@@ -315,7 +310,7 @@ async fn olmoe_tiered_experts_match_then_answer_across_devices() {
 
     let pack_dir = import_pack_once(&path);
     let pack = Pack::open(&pack_dir).expect("pack opens");
-    let costs = olmoe::pack_expert_costs(&pack).expect("expert costs");
+    let costs = disk::expert_costs(&pack);
     let header = pack.header().unwrap();
     let cfg = olmoe::OlmoeConfig::from_gguf(&header).unwrap();
     drop(header);
@@ -328,7 +323,8 @@ async fn olmoe_tiered_experts_match_then_answer_across_devices() {
     );
 
     let gate = Gate {
-        pack,
+        pack: disk::Experts::new(pack).expect("expert index"),
+        path,
         pack_dir,
         prompt,
         tok,

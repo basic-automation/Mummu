@@ -6,8 +6,7 @@
 //! cargo run --release --example pack-import -- <model.gguf> <out dir> [q4,q8,f16,f32]
 //! ```
 //!
-//! The architecture is read from the GGUF header (`qwen35`, `olmoe`). The
-//! pack is built in `<out dir>.importing` and renamed on success, so an
+//! The pack is built in `<out dir>.importing` and renamed on success, so an
 //! interrupted run never leaves a directory the loaders would accept.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
@@ -16,32 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mummu::gguf::GgufFile;
-use mummu::models::{olmoe, qwen35};
-use mummu::pack::{ImportAction, Pack, Precision};
+use mummu::disk;
+use mummu::pack::{Pack, Precision};
 use mummu_num::f64_from_u64;
-
-/// The per-tensor import decision for one architecture.
-type ActionMap = Box<dyn Fn(&mummu::gguf::GgufTensorInfo) -> Option<ImportAction>>;
-
-/// The importer for the header's architecture; exits with a message for an
-/// architecture without one.
-fn action_map(arch: &str, header: &GgufFile) -> ActionMap {
-    match arch {
-        "qwen35" => {
-            let cfg = qwen35::Qwen35Config::from_gguf(header).unwrap_or_else(|e| {
-                eprintln!("qwen35 config: {e}");
-                std::process::exit(1);
-            });
-            let trunk = cfg.num_layers;
-            Box::new(move |info| qwen35::pack_actions(info, trunk))
-        }
-        "olmoe" => Box::new(olmoe::pack_actions),
-        other => {
-            eprintln!("no pack importer for architecture {other:?}");
-            std::process::exit(1);
-        }
-    }
-}
 
 /// P9 stage 3(c): partition the dense FFNs in place (exact; enables tiering).
 fn partition_in_place(out: &Path) {
@@ -50,14 +26,12 @@ fn partition_in_place(out: &Path) {
         std::process::exit(1);
     });
     let header = pack.header().expect("pack header");
-    let trunk = qwen35::Qwen35Config::from_gguf(&header)
-        .expect("config")
-        .num_layers;
+    let trunk = disk::trunk_layers(&header).expect("trunk depth");
     drop(header);
     let t = Instant::now();
     mummu::partition::partition_pack(
         &mut pack,
-        &qwen35::ffn_names(trunk),
+        &mummu::partition::ffn_names(trunk),
         mummu::partition::DEFAULT_CLUSTERS,
         |i, n| {
             if i % 8 == 0 {
@@ -97,8 +71,10 @@ fn main() {
         eprintln!("{}: {e}", gguf.display());
         std::process::exit(1);
     });
-    let arch = header.architecture().unwrap_or("").to_string();
-    let map = action_map(&arch, &header);
+    let trunk = disk::trunk_layers(&header).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", gguf.display());
+        std::process::exit(1);
+    });
     drop(header);
 
     let tmp = out.with_extension("importing");
@@ -110,7 +86,7 @@ fn main() {
     );
     let started = Instant::now();
     let mut last_pct = usize::MAX;
-    let manifest = mummu::pack::import_gguf(&gguf, &tmp, &precisions, &*map, |i, n, name| {
+    let manifest = mummu::pack::import_gguf(&gguf, &tmp, &precisions, &|t| disk::import_action(t, trunk), |i, n, name| {
         let pct = i * 100 / n.max(1);
         if pct != last_pct && pct % 5 == 0 {
             last_pct = pct;
@@ -136,8 +112,8 @@ fn main() {
             std::process::exit(1);
         });
     }
-    let folded = Pack::open(&out)
-        .and_then(|p| mummu::partition::pack_is_hadamard_folded(&p))
+    let (folded, routed) = Pack::open(&out)
+        .and_then(|p| Ok((mummu::partition::pack_is_hadamard_folded(&p)?, disk::expert_shape(&p).is_some())))
         .unwrap_or_else(|e| {
             eprintln!("reopen pack: {e}");
             std::process::exit(1);
@@ -147,7 +123,7 @@ fn main() {
             "  Hadamard-folded checkpoint: FFNs stay in their original neuron order (not partitioned)"
         );
     }
-    if arch == "qwen35" && !folded {
+    if !routed && !folded {
         partition_in_place(&out);
     }
     let total: u64 = precisions

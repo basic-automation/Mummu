@@ -2078,6 +2078,14 @@ pub(crate) mod tests {
             self
         }
 
+        pub(crate) fn kv_f32(mut self, key: &str, value: f32) -> Self {
+            Self::push_str(&mut self.kvs, key);
+            self.kvs.extend_from_slice(&6u32.to_le_bytes());
+            self.kvs.extend_from_slice(&value.to_le_bytes());
+            self.kv_count += 1;
+            self
+        }
+
         pub(crate) fn kv_str_array(mut self, key: &str, values: &[&str]) -> Self {
             Self::push_str(&mut self.kvs, key);
             self.kvs.extend_from_slice(&9u32.to_le_bytes());
