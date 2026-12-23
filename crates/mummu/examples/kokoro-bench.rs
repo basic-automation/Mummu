@@ -1,4 +1,4 @@
-//! Kokoro-82M speed: `kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu [SPEED]`.
+//! Kokoro-82M speed: `kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu|igpu [SPEED]`.
 //!
 //! `IDS.txt`: one sentence of phoneme ids per line (Tang's G2P output); the
 //! first line is the warm-up, the rest are timed — the same protocol as Tang's
@@ -15,7 +15,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     assert!(
         a.len() >= 5,
-        "usage: kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu [SPEED]"
+        "usage: kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu|igpu [SPEED]"
     );
     let speed: f32 = a.get(5).map_or(1.0, |s| s.parse().expect("speed"));
     let lines: Vec<Vec<u32>> = std::fs::read_to_string(&a[3])
@@ -30,6 +30,8 @@ fn main() {
     let t0 = Instant::now();
     let device = if a[4] == "gpu" {
         mummu::backend::gpu_device()
+    } else if a[4] == "igpu" {
+        mummu::backend::integrated_gpu_device()
     } else {
         mummu::backend::cpu_device()
     };

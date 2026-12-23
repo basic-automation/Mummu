@@ -130,3 +130,8 @@ libc = { workspace = true }
 # VRAM walk binds its own frozen COM ABI in backend.rs — windows-sys 0.60+
 # dropped COM interface bindings entirely.)
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Imports host memory into Vulkan (examples/device-throughput.rs); the version
+# wgpu-hal builds on, so its handles are the same types.
+ash = { version = "0.38", default-features = false }

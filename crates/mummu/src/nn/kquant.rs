@@ -39,6 +39,8 @@ mod group;
 #[path = "kquant_coarse.rs"]
 pub(crate) mod coarse;
 pub(crate) use group::products_row;
+#[path = "kquant_shared.rs"]
+mod shared;
 
 /// A block format this module computes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -303,7 +305,7 @@ impl KQuantWeight {
     #[must_use]
     pub fn matmul_gemm(&self, x: &[f32], m: usize) -> Option<Vec<f32>> {
         assert_eq!(x.len(), m * self.inp, "activation shape");
-        panel::gemm(self, x, m)
+        panel::gemm(self, x, m, None)
     }
 
     /// Does [`Self::matmul_gemm`] run here?
@@ -1696,6 +1698,8 @@ pub struct Site {
     gpu: Option<super::kquant_gpu::GpuWeight>,
     /// The 4-bit copy of an output layer ([`coarse`]), once asked for.
     coarse: OnceLock<Option<KQuantWeight>>,
+    /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
+    share: shared::Share,
 }
 
 fn registry() -> &'static RwLock<HashMap<ParamId, Arc<Site>>> {
@@ -1867,6 +1871,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         device: device.clone(),
         group: group.to_string(),
         coarse: OnceLock::new(),
+        share: shared::Share::default(),
     };
     if let Ok(mut r) = registry().write() {
         r.insert(id, Arc::new(s));
@@ -2240,7 +2245,10 @@ impl Site {
             .convert::<f32>()
             .try_into_vec::<f32>()
             .expect("f32 activations");
-        let y = self.w.matmul_gemm(&xs, m).expect("gemm available");
+        let y = self
+            .share
+            .matmul(&self.w, &xs, m)
+            .unwrap_or_else(|| self.w.matmul_gemm(&xs, m).expect("gemm available"));
         Tensor::from_data(
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
