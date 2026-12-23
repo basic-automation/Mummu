@@ -214,6 +214,32 @@ pub(crate) fn write_all<const D: usize>(
     t.inplace(|x| x.slice_assign(at, new));
 }
 
+/// The end of a recorded step: its own argmax becomes the token input and
+/// its position moves on by one, both in place, so a greedy sequence replays
+/// step after step with nothing uploaded in between (the refresh cost 0.26 ms
+/// a token on CUDA, against a step of 2.8-3.5 ms).
+///
+/// The position stops at `len - 1`, the bucket's last: recording runs the
+/// step several times, and a row written past the bucket would land in
+/// another head's cache. (Rows written between the position and there are
+/// rewritten before any step attends to them.)
+fn feed_forward(logits: &Tensor<2>, tokens: &Mutex<Tensor<2, Int>>, positions: &Mutex<Tensor<1, Int>>, len: usize) {
+    let mut t = lock(tokens);
+    let id = logits.clone().argmax(1).cast(t.dtype());
+    t.inplace(|x| x.slice_assign([0..1, 0..1], id));
+    let mut p = lock(positions);
+    let next = p.clone().add_scalar(1).clamp_max(index(len - 1));
+    p.inplace(|x| x.slice_assign([0..1], next));
+}
+
+/// The token input as the last replay left it: that step's argmax.
+fn read_token(tokens: &Mutex<Tensor<2, Int>>) -> u32 {
+    let data = lock(tokens).clone().into_data().convert::<i64>();
+    let id = data.iter::<i64>().next().expect("one token");
+    // Out of range (a NaN row's sentinel) is reported by the decode loop.
+    u32::try_from(id).unwrap_or(u32::MAX)
+}
+
 pub(crate) fn index(v: impl TryInto<i32>) -> i32 {
     v.try_into()
         .unwrap_or_else(|_| panic!("token ids and positions fit i32"))
@@ -532,7 +558,12 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let mut recorder = reuse.map(|_| {
         crate::reuse::Recorder::new(prompt_len, crate::decode::prefill_chunk_len(), dynamic.as_ref().expect("set"))
     });
-    let step = |ids: &[u32], past: usize, need_logits: bool| -> Option<Tensor<2>> {
+    // What the last replay left in the input buffers: its own argmax and
+    // the next position ([`feed_forward`]). A step that is asked for just
+    // that has nothing to upload.
+    let mut fed: Option<(u32, usize)> = None;
+    let greedy = opts.temperature == 0.0;
+    let step = |ids: &[u32], past: usize, need_logits: bool| -> Option<crate::decode::StepOut> {
         if past < prompt_len {
             let cache = dynamic
                 .as_mut()
@@ -551,31 +582,42 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
                     store.keep(prompt_ids, r.points);
                 }
             }
-            return out;
+            return out.map(Into::into);
         }
         if let Some(cache) = dynamic.take() {
             model.seed_static(&mut lock(kv), 0, &cache);
         }
         debug_assert_eq!(ids.len(), 1, "decode steps are one token");
         ensure_room(kv, graphs, max_ctx, past, ceiling, device);
-        write_all(tokens, vec![index(ids[0])], [1, 1], device);
-        write_all(positions, vec![index(past)], [1], device);
-        // The refreshes are queued writes (fusion is lazy); the replay below
-        // is a direct dispatch that does not wait for the queue.
-        let _ = Device::sync(device);
+        let refresh = || {
+            write_all(tokens, vec![index(ids[0])], [1, 1], device);
+            write_all(positions, vec![index(past)], [1], device);
+            // The refreshes are queued writes (fusion is lazy); the replay
+            // below is a direct dispatch that does not wait for the queue.
+            let _ = Device::sync(device);
+        };
         let len = bucket(past, *max_ctx);
         if mode == StepMode::Static {
-            return Some(model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len));
+            refresh();
+            return Some(model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len).into());
+        }
+        // The buffers hold this very input when the pick was the argmax the
+        // last replay fed forward and its position is still in the bucket.
+        if fed.take() != Some((ids[0], past)) {
+            refresh();
         }
         // A few graphs at most: each keeps its working set on the card.
         if !graphs.contains_key(&len) && graphs.len() >= KEPT_GRAPHS {
             drop_graphs(graphs, device);
         }
+        let recorded = graphs.contains_key(&len);
         let graph = graphs.entry(len).or_insert_with(|| {
             let (kv, tokens, positions) = (Arc::clone(&session_kv), Arc::clone(&session_tokens), Arc::clone(&session_positions));
             let erased = ModelPtr(std::ptr::from_ref(model).cast::<()>());
             let record: Step<'static> = Box::new(move || {
-                forward_erased::<M>(erased, &lock(&tokens), &lock(&positions), &mut lock(&kv), len)
+                let logits = forward_erased::<M>(erased, &lock(&tokens), &lock(&positions), &mut lock(&kv), len);
+                feed_forward(&logits, &tokens, &positions, len);
+                logits
             });
             let started = std::time::Instant::now();
             let graph = capture_rewound(&*session_kv, device, record);
@@ -590,6 +632,10 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
             );
             graph
         });
+        if !recorded {
+            // Recording ran the step, which moved its inputs forward.
+            refresh();
+        }
         // SAFETY: every buffer the graph touched is alive for its whole life
         // (the session owns the state and the two input buffers next to the
         // graphs, the model owns the session, and `ensure_room` /
@@ -597,8 +643,11 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         // nothing else uses them concurrently (one sequence, one thread); and
         // the refreshes above were issued — and synced — on this thread's
         // stream before the replay. See `burn::tensor::Graph::replay`.
-        let out = unsafe { graph.replay() };
-        Some(out.clone())
+        let logits = unsafe { graph.replay() }.clone();
+        let argmax = if greedy { Some(read_token(tokens)) } else { None };
+        // `len - 1` is where the fed position stops ([`feed_forward`]).
+        fed = argmax.filter(|_| past + 1 < len).map(|id| (id, past + 1));
+        Some(crate::decode::StepOut { logits, argmax })
     };
     let out = crate::decode::generate_loop_from(
         step,
