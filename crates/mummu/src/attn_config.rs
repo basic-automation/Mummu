@@ -1,21 +1,10 @@
-//! Attention-shaping configuration a checkpoint may declare that the shared
-//! blocks do not implement: **`RoPE` frequency scaling** (`rope_scaling`) and
-//! **sliding-window attention** (`sliding_window`).
-//!
-//! [`crate::nn::rope_tables`] computes plain rotary frequencies and
-//! [`crate::nn::causal_mask`] a full causal mask. Every model currently in the
-//! zoo is fine — their configs ship `rope_scaling: null` and no *enabled*
-//! window — but this is the silent-wrong-answer class of gap: a checkpoint
-//! that carries `rope_scaling` (Qwen2.5 past its 32 k native context via `YaRN`)
-//! or an enabled `sliding_window` (Mistral-family; Gemma 2/3's alternating
-//! layers) would load clean, pass the short-prompt parity probes, and degrade
-//! numerically only far out in the context — exactly where nothing looks.
-//!
-//! So the cheap half first: **parse the fields and refuse the load, naming the
-//! mode**. That converts silent degradation into an error a consumer can act
-//! on. Implementing the modes is the second half (scaled `rope_tables` + a
-//! windowed mask as config-driven variants of the same blocks), gated on a
-//! long-context parity leg the short probes cannot see by construction.
+//! Attention-shaping configuration a checkpoint may declare: **`RoPE`
+//! frequency scaling** (`rope_scaling`: linear, llama3 and yarn become factors
+//! on the shared rotary table, [`crate::nn::Rope`]; any other mode is refused
+//! by name) and **sliding-window attention** (`sliding_window`), which no
+//! block does: [`crate::nn::causal_mask`] is a full causal mask, so an
+//! *enabled* window is refused. Passed over, either would load clean, pass
+//! short prompts and degrade only far out in the context, where nothing looks.
 //!
 //! The trap this module exists to not fall into: **`sliding_window` being
 //! present does not mean it is on**. Every Qwen2.5 checkpoint ships
@@ -43,9 +32,7 @@ pub struct RopeScaling {
     /// carrying both disagreeing values is visible instead of arbitrated.
     #[serde(default, rename = "type")]
     pub legacy_type: Option<String>,
-    /// Context-extension factor (`YaRN` / linear / dynamic-NTK). Unused until
-    /// the scaled tables land; parsed so the eventual implementation reads the
-    /// same struct the rejection does.
+    /// Context-extension factor.
     #[serde(default)]
     pub factor: Option<f64>,
     /// The context length the checkpoint was trained at, before scaling.
@@ -70,7 +57,7 @@ const PLAIN_ROPE_TYPES: [&str; 3] = ["default", "none", "null"];
 impl RopeScaling {
     /// The declared mode, lowercased, or `"default"` when the object names
     /// none. Both spellings are consulted; `rope_type` wins when they agree in
-    /// meaning, and a disagreement is reported by [`Self::check`] rather than
+    /// meaning, and a disagreement is reported by [`Self::factors`] rather than
     /// silently resolved.
     #[must_use]
     pub fn kind(&self) -> String {
@@ -89,20 +76,21 @@ impl RopeScaling {
         PLAIN_ROPE_TYPES.contains(&k.as_str())
     }
 
-    /// Refuse anything that is not plain rotary, naming the mode.
+    /// What the declared mode does to the frequencies of `dim` rotated
+    /// components at base `theta`: a divisor for each pair, and a factor on
+    /// the cosines and sines. `None` when it changes nothing.
     ///
     /// `whose` labels the source in the message (`"qwen2 config.json"`,
     /// `"GGUF qwen2.rope.scaling.type"`) so a consumer knows which file to
-    /// look at. Returns `Ok(())` for a plain/absent mode — the only case the
-    /// shared blocks actually compute.
+    /// look at.
     ///
     /// # Errors
     ///
     /// A message naming `whose` when the object nests a per-layer-type
-    /// `RoPE` map, when `rope_type` and the legacy `type` name different modes, or
-    /// when the mode is anything but plain rotary (yarn, linear, dynamic, …).
-    pub fn check(&self, whose: &str) -> Result<(), String> {
-        debug_assert!(!whose.is_empty(), "check: `whose` must name a source");
+    /// `RoPE` map, when `rope_type` and the legacy `type` name different modes,
+    /// or for a mode, or a setting of one, that is not implemented.
+    pub fn factors(&self, dim: usize, theta: f32, whose: &str) -> Result<Option<(Vec<f32>, f32)>, String> {
+        debug_assert!(!whose.is_empty(), "factors: `whose` must name a source");
         // A per-layer-type map (Gemma 3 and friends) names no mode of its own,
         // so it would otherwise read as plain. Refuse on the nesting itself —
         // whatever the sub-objects say, per-layer RoPE is not implemented.
@@ -127,19 +115,66 @@ impl RopeScaling {
                  '{old}'; refusing rather than guessing which one the weights were trained with"
             ));
         }
-        if self.is_plain() {
-            return Ok(());
-        }
         let kind = self.kind();
-        let factor = self
-            .factor
-            .map_or_else(|| "unspecified".to_string(), |f| format!("{f}"));
-        Err(format!(
-            "{whose}: rope_scaling mode '{kind}' (factor {factor}) is not implemented — Mummu \
-             computes plain rotary frequencies, so this checkpoint would load clean and degrade \
-             numerically past its original context instead of failing. Run it at its unscaled \
-             context, or wait for scaled RoPE (ROADMAP P2)"
-        ))
+        let whole = self.factor.unwrap_or(1.0);
+        if self.is_plain() {
+            // A factor without a mode would be passed over.
+            return if (whole - 1.0).abs() < 1e-9 { Ok(None) } else { Err(format!("{whose}: rope_scaling has a factor of {whole} and no mode")) };
+        }
+        if !["linear", "llama3", "yarn"].contains(&kind.as_str()) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' is not implemented (linear, llama3 and yarn are)"));
+        }
+        if self.factor.is_none() || !(whole.is_finite() && whole >= 1.0) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' with factor {:?}", self.factor));
+        }
+        const KNOWN: [&str; 14] = [
+            "low_freq_factor", "high_freq_factor", "beta_fast", "beta_slow", "mscale", "mscale_all_dim", "yarn_log_multiplier", "attention_factor",
+            "attn_factor", "finetuned", "truncate", "rope_theta", "partial_rotary_factor", "mrope_section",
+        ];
+        if let Some(k) = self.extra.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+            return Err(format!("{whose}: rope_scaling mode '{kind}' has a '{k}', which nothing here computes"));
+        }
+        let extra = |k: &str| self.extra.get(k).and_then(serde_json::Value::as_f64);
+        let pairs = dim / 2;
+        #[allow(clippy::cast_precision_loss)]
+        let (trained, d, base) = (self.original_max_position_embeddings.map(|n| n as f64), dim as f64, f64::from(theta));
+        let trained = || trained.filter(|&n| n > 0.0).ok_or_else(|| format!("{whose}: rope_scaling mode '{kind}' without the context length it was trained at"));
+        let tau = std::f64::consts::TAU;
+        let mut gain = 1.0;
+        #[allow(clippy::cast_precision_loss)]
+        let divide: Vec<f64> = match kind.as_str() {
+            "linear" => vec![whole; pairs],
+            // Slow pairs by the whole factor, fast ones not at all, those
+            // between by how often they turn in the trained context.
+            "llama3" => {
+                let (trained, low, high) = (trained()?, extra("low_freq_factor").unwrap_or(1.0), extra("high_freq_factor").unwrap_or(4.0));
+                let one = |k: usize| {
+                    let turns = trained / (tau * base.powf(2.0 * k as f64 / d));
+                    let kept = ((turns - low) / (high - low)).clamp(0.0, 1.0);
+                    1.0 / (kept + (1.0 - kept) / whole)
+                };
+                (0..pairs).map(one).collect()
+            }
+            _ => {
+                let trained = trained()?;
+                let at = |beta: f64| d * (trained / (beta * tau)).ln() / (2.0 * base.ln());
+                let low = at(extra("beta_fast").unwrap_or(32.0)).floor().max(0.0);
+                let high = at(extra("beta_slow").unwrap_or(1.0)).ceil().min(d - 1.0);
+                let span = (high - low).max(0.001);
+                let grown = |by: f64| if whole <= 1.0 { 1.0 } else { 0.1 * by * whole.ln() + 1.0 };
+                gain = extra("attention_factor").unwrap_or_else(|| {
+                    let all = extra("mscale_all_dim").or_else(|| extra("yarn_log_multiplier")).filter(|&m| m != 0.0);
+                    all.map_or_else(|| grown(1.0), |all| grown(extra("mscale").unwrap_or(1.0)) / grown(all)) * extra("attn_factor").unwrap_or(1.0)
+                });
+                let one = |k: usize| {
+                    let slow = ((k as f64 - low) / span).clamp(0.0, 1.0);
+                    1.0 / ((1.0 - slow) + slow / whole)
+                };
+                (0..pairs).map(one).collect()
+            }
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(Some((divide.into_iter().map(|v| v as f32).collect(), gain as f32)))
     }
 
     /// Read `<arch>.rope.scaling.*` out of a GGUF header. `None` when the
@@ -160,7 +195,16 @@ impl RopeScaling {
             .get(&format!("{arch}.rope.scaling.original_context_length"))
             .and_then(GgufValue::as_u64)
             .and_then(|v| usize::try_from(v).ok());
-        if ty.is_none() && factor.is_none() && original.is_none() {
+        let prefix = format!("{arch}.rope.scaling.");
+        let number = |v: &GgufValue| v.as_f32().map(serde_json::Value::from).or_else(|| v.as_u64().map(serde_json::Value::from)).or_else(|| v.as_bool().map(serde_json::Value::from));
+        let extra: std::collections::BTreeMap<_, _> = f
+            .metadata
+            .iter()
+            .filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?, v)))
+            .filter(|(k, _)| !["type", "factor", "original_context_length"].contains(k))
+            .map(|(k, v)| (k.to_owned(), number(v).unwrap_or_default()))
+            .collect();
+        if ty.is_none() && factor.is_none() && original.is_none() && extra.is_empty() {
             return None;
         }
         Some(Self {
@@ -168,7 +212,7 @@ impl RopeScaling {
             legacy_type: None,
             factor,
             original_max_position_embeddings: original,
-            extra: std::collections::BTreeMap::new(),
+            extra,
         })
     }
 }
@@ -252,7 +296,7 @@ mod tests {
         let s = RopeScaling::default();
         assert_eq!(s.kind(), "default");
         assert!(s.is_plain());
-        assert!(s.check("test").is_ok());
+        assert_eq!(s.factors(64, 1e4, "test"), Ok(None));
     }
 
     #[test]
@@ -260,38 +304,62 @@ mod tests {
         for ty in ["default", "none", "NULL", " Default "] {
             let s = parse(&format!(r#"{{"rope_type": "{ty}"}}"#));
             assert!(s.is_plain(), "{ty} should read as plain");
-            assert!(s.check("test").is_ok());
+            assert_eq!(s.factors(64, 1e4, "test"), Ok(None));
         }
     }
 
+    /// Divisors as transformers' `_compute_*_parameters` give them.
     #[test]
-    fn yarn_is_refused_and_the_message_names_the_mode_and_factor() {
-        let s = parse(
-            r#"{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}"#,
-        );
-        assert_eq!(s.kind(), "yarn");
-        assert_eq!(s.factor, Some(4.0));
-        assert_eq!(s.original_max_position_embeddings, Some(32768));
-        let err = s
-            .check("qwen2 config.json")
-            .expect_err("yarn must be refused");
-        assert!(err.contains("qwen2 config.json"), "{err}");
-        assert!(err.contains("yarn"), "{err}");
-        assert!(err.contains('4'), "{err}");
+    fn llama3_yarn_and_linear_give_a_divisor_for_each_pair() {
+        let near = |got: &[f32], at: [usize; 4], want: [f32; 4]| {
+            for (i, w) in at.into_iter().zip(want) {
+                assert!((got[i] / w - 1.0).abs() < 1e-5, "pair {i}: {} for {w}", got[i]);
+            }
+        };
+        let s = parse(r#"{"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192}"#);
+        let (d, gain) = s.factors(128, 5e5, "test").unwrap().unwrap();
+        near(&d, [20, 28, 30, 40], [1.000000, 1.000000, 1.553415, 8.000000]);
+        assert!(d.len() == 64 && (gain - 1.0).abs() < 1e-9);
+
+        let s = parse(r#"{"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768}"#);
+        let (d, gain) = s.factors(128, 1e6, "test").unwrap().unwrap();
+        near(&d, [10, 30, 35, 60], [1.000000, 1.446809, 2.125000, 4.000000]);
+        assert!((gain - 1.138629).abs() < 1e-5, "{gain}");
+        // Said outright, or cancelled by the other scale.
+        for more in [r#""attention_factor": 1.0"#, r#""mscale": 1.0, "mscale_all_dim": 1.0"#] {
+            let s = parse(&format!(r#"{{"type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768, {more}}}"#));
+            assert!((s.factors(128, 1e6, "test").unwrap().unwrap().1 - 1.0).abs() < 1e-6);
+        }
+
+        let (d, _) = parse(r#"{"type": "linear", "factor": 2.0}"#).factors(8, 1e4, "test").unwrap().unwrap();
+        assert_eq!(d, [2.0; 4]);
+    }
+
+    #[test]
+    fn a_mode_without_what_it_needs_is_refused() {
+        for (json, says) in [
+            (r#"{"rope_type": "yarn", "factor": 4.0}"#, "trained"),
+            (r#"{"rope_type": "yarn", "original_max_position_embeddings": 32768}"#, "factor"),
+            (r#"{"rope_type": "linear", "factor": 2.0, "mystery": 1.0}"#, "mystery"),
+            (r#"{"factor": 2.0}"#, "no mode"),
+        ] {
+            let e = parse(json).factors(64, 1e4, "qwen2 config.json").expect_err(json);
+            assert!(e.contains(says) && e.contains("qwen2 config.json"), "{e}");
+        }
     }
 
     #[test]
     fn the_legacy_type_spelling_is_read_too() {
         let s = parse(r#"{"type": "linear", "factor": 2.0}"#);
         assert_eq!(s.kind(), "linear");
-        assert!(s.check("test").is_err());
+        assert!(s.factors(64, 1e4, "test").unwrap().is_some());
     }
 
     #[test]
-    fn llama3_and_dynamic_are_refused_by_name() {
-        for ty in ["llama3", "dynamic", "longrope", "someone_invented_this"] {
+    fn other_modes_are_refused_by_name() {
+        for ty in ["dynamic", "longrope", "someone_invented_this"] {
             let s = parse(&format!(r#"{{"rope_type": "{ty}"}}"#));
-            let err = s.check("test").expect_err("non-plain must be refused");
+            let err = s.factors(64, 1e4, "test").expect_err("must be refused");
             assert!(err.contains(ty), "message should name '{ty}': {err}");
         }
     }
@@ -299,14 +367,11 @@ mod tests {
     #[test]
     fn two_disagreeing_spellings_are_refused_rather_than_arbitrated() {
         let s = parse(r#"{"rope_type": "yarn", "type": "linear"}"#);
-        let err = s.check("test").expect_err("disagreement must be refused");
+        let err = s.factors(64, 1e4, "test").expect_err("disagreement must be refused");
         assert!(err.contains("yarn") && err.contains("linear"), "{err}");
         // The same mode written twice is not a disagreement.
-        let same = parse(r#"{"rope_type": "Linear", "type": "linear"}"#);
-        let err = same
-            .check("test")
-            .expect_err("linear is still unimplemented");
-        assert!(!err.contains("two different modes"), "{err}");
+        let same = parse(r#"{"rope_type": "Linear", "type": "linear", "factor": 2.0}"#);
+        assert!(same.factors(64, 1e4, "test").is_ok());
     }
 
     /// The hole this `extra` map exists to close: a Gemma-3-style per-layer
@@ -320,7 +385,7 @@ mod tests {
         );
         assert_eq!(s.rope_type, None, "the nested map names no top-level mode");
         let err = s
-            .check("gemma3 config.json")
+            .factors(64, 1e4, "gemma3 config.json")
             .expect_err("nesting must refuse");
         assert!(err.contains("full_attention"), "{err}");
         assert!(err.contains("sliding_attention"), "{err}");
@@ -331,10 +396,9 @@ mod tests {
     #[test]
     fn scalar_extras_do_not_trip_the_nesting_check() {
         let s = parse(r#"{"rope_type": "default", "beta_fast": 32, "attention_factor": 1.0}"#);
-        assert!(s.check("test").is_ok(), "scalar extras are harmless");
-        let yarn = parse(r#"{"rope_type": "yarn", "factor": 4.0, "beta_slow": 1}"#);
-        let err = yarn.check("test").expect_err("yarn is still refused");
-        assert!(err.contains("yarn"), "{err}");
+        assert_eq!(s.factors(64, 1e4, "test"), Ok(None), "scalar extras are harmless");
+        let yarn = parse(r#"{"rope_type": "yarn", "factor": 4.0, "beta_slow": 1, "original_max_position_embeddings": 2048}"#);
+        assert!(yarn.factors(64, 1e4, "test").unwrap().is_some());
     }
 
     #[test]

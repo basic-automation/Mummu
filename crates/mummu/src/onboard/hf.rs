@@ -95,16 +95,36 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
 
     // The base stands at the top level, beside the scaling, or in both.
     let nested = |k: &str| c.get(k).filter(|v| v.is_object());
+    let mut out_scaling = Vec::new();
     let mut base = c.get("rope_theta").and_then(float);
     for k in ["rope_scaling", "rope_parameters"] {
         let Some(v) = nested(k) else { continue };
         let scaling: RopeScaling = serde_json::from_value(v.clone()).map_err(|e| format!("{whose}: {k}: {e}"))?;
-        scaling.check(&whose)?;
         if let Some(b) = v.get("rope_theta").and_then(float) {
             if base.is_some_and(|a| a.to_bits() != b.to_bits()) {
                 return Err(format!("{whose}: rope_theta given twice and disagreeing: {base:?} and {b} (in {k})"));
             }
             base = Some(b);
+        }
+        // Read back as any header's is.
+        if !scaling.is_plain() || scaling.factor.is_some() || scaling.legacy_type.is_some() || scaling.extra.values().any(Value::is_object) {
+            // Its own refusals first: two modes, a map by layer type.
+            scaling.factors(2, 10_000.0, &whose)?;
+            let mut put = |k: &str, v| out_scaling.push((format!("{arch}.rope.scaling.{k}"), v));
+            put("type", GgufValue::Str(scaling.kind()));
+            #[allow(clippy::cast_possible_truncation)]
+            if let Some(f) = scaling.factor {
+                put("factor", GgufValue::F32(f as f32));
+            }
+            let trained = scaling.original_max_position_embeddings.map(|n| n as u64).or_else(|| size("max_position_embeddings"));
+            if let Some(n) = trained {
+                put("original_context_length", GgufValue::U64(n));
+            }
+            for (k, v) in &scaling.extra {
+                if let Some(v) = float(v) {
+                    put(k, GgufValue::F32(v));
+                }
+            }
         }
     }
     put("rope.freq_base", GgufValue::F32(base.ok_or_else(|| format!("{whose}: no rope_theta"))?));
@@ -126,6 +146,7 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
         Some(v) => id(v),
         None => None,
     };
+    out.extend(out_scaling);
     if let Some(v) = eos {
         out.push(("tokenizer.ggml.eos_token_id".into(), v));
     }
