@@ -34,6 +34,11 @@ const QK: usize = 256;
 
 #[path = "kquant_gemm.rs"]
 mod panel;
+#[path = "kquant_group.rs"]
+mod group;
+#[path = "kquant_coarse.rs"]
+pub(crate) mod coarse;
+pub(crate) use group::products_row;
 #[path = "kquant_shared.rs"]
 mod shared;
 
@@ -314,7 +319,7 @@ impl KQuantWeight {
     pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
         assert_eq!(x.len(), m * self.inp, "activation shape");
         let mut y = vec![0f32; m * self.out];
-        Acts::with_cached(self.kind, x, m, self.inp, |acts| simd::rows(self, acts, &mut y));
+        Acts::with_cached(self.kind, x, m, self.inp, |a| simd::rows(&mut [group::Job { w: self, a, y: &mut y }]));
         y
     }
 }
@@ -1392,30 +1397,50 @@ fn bytemuck_i8(b: &[u8]) -> &[i8] {
 }
 
 mod simd {
-    use super::{Acts, KQuantWeight, rows_generic};
+    use super::group::Job;
+    use super::{Acts, KQuantWeight, SmallVec, rows_generic};
 
     /// Fewest output rows per task.
     const CHUNK: usize = 16;
 
-    fn run(
-        w: &KQuantWeight,
-        a: &Acts,
-        y: &mut [f32],
-        f: fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)),
-    ) {
-        let (m, out) = (a.m, w.out);
-        let yp = y.as_mut_ptr() as usize;
-        // Eight tasks a thread: long enough for the hardware prefetcher to
-        // settle on each stream, short enough to even out a late thread.
-        let chunk = out.div_ceil(8 * rayon::current_num_threads()).next_multiple_of(CHUNK);
-        crate::flex::team::each(out.div_ceil(chunk), |c| {
-            let o0 = c * chunk;
-            let n = chunk.min(out - o0);
+    type Rows = fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32));
+
+    /// The output rows of every job as one list of tasks, cut as the race of
+    /// this shape says.
+    fn run(jobs: &mut [Job<'_>], f: Rows) {
+        let threads = rayon::current_num_threads();
+        let shape = crate::flex::grain::Shape {
+            out: jobs.iter().map(|j| j.w.out).sum(),
+            bytes: jobs.iter().map(|j| j.w.raw().len()).sum(),
+            rows: jobs.first().map_or(0, |j| j.a.m),
+        };
+        crate::flex::grain::raced(shape, threads, |each| cut(jobs, f, each * threads));
+    }
+
+    /// The output rows of every job as about `pieces` tasks.
+    fn cut(jobs: &mut [Job<'_>], f: Rows, pieces: usize) {
+        // The job, its first output row and how many.
+        type Task = (usize, usize, usize);
+        let total: usize = jobs.iter().map(|j| j.w.out).sum();
+        let chunk = total.div_ceil(pieces).next_multiple_of(CHUNK).max(CHUNK);
+        let tasks: SmallVec<[Task; 8 * 16]> =
+            jobs.iter().enumerate().flat_map(|(i, j)| (0..j.w.out).step_by(chunk).map(move |o| (i, o, chunk.min(j.w.out - o)))).collect();
+        let ys: SmallVec<[usize; 16]> = jobs
+            .iter_mut()
+            .map(|j| {
+                assert_eq!(j.y.len(), j.a.m * j.w.out, "output shape");
+                j.y.as_mut_ptr() as usize
+            })
+            .collect();
+        let jobs = &*jobs;
+        crate::flex::team::each(tasks.len(), |t| {
+            let (i, o0, n) = tasks[t];
+            let (w, a, y) = (jobs[i].w, jobs[i].a, ys[i]);
             f(w, a, o0, n, &mut |r, o, v| {
-                debug_assert!(r < m);
-                // SAFETY: tasks own disjoint output columns; `y` outlives
-                // the parallel loop.
-                unsafe { *(yp as *mut f32).add(r * out + o) = v };
+                debug_assert!(r < a.m);
+                // SAFETY: tasks own disjoint output columns of their job's
+                // `y`, which outlives the parallel loop.
+                unsafe { *(y as *mut f32).add(r * w.out + o) = v };
             });
         });
     }
@@ -1489,7 +1514,7 @@ mod simd {
     }
 
     /// The widest variant this CPU runs, chosen once.
-    fn pick() -> fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)) {
+    fn pick() -> Rows {
         static PICK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let p = *PICK.get_or_init(|| {
             #[cfg(target_arch = "x86_64")]
@@ -1536,12 +1561,17 @@ mod simd {
     pub(super) static SCALAR: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
+    /// Output rows `o..o + n` of one product on this thread.
+    pub(super) fn some(w: &KQuantWeight, a: &Acts, o: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+        pick()(w, a, o, n, put);
+    }
+
+    pub(super) fn rows(jobs: &mut [Job<'_>]) {
         if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
-            run(w, a, y, |w, a, o, n, f| rows_generic(w, a, o, n, f));
+            run(jobs, |w, a, o, n, f| rows_generic(w, a, o, n, f));
             return;
         }
-        run(w, a, y, pick());
+        run(jobs, pick());
     }
 
     /// Output rows `[o0, o0 + n)` of every row of `a`, each handed to `p`
@@ -1555,9 +1585,9 @@ mod simd {
     }
 
     /// Output rows per task when `rows` of them, `times` over, are one job
-    /// of the current pool.
-    pub(super) fn share(rows: usize, times: usize) -> usize {
-        (rows * times).div_ceil(4 * rayon::current_num_threads()).next_multiple_of(CHUNK)
+    /// of `pieces` tasks.
+    pub(super) fn share(rows: usize, times: usize, pieces: usize) -> usize {
+        (rows * times).div_ceil(pieces).next_multiple_of(CHUNK)
     }
 }
 
@@ -1569,7 +1599,8 @@ mod simd {
 /// Run one to a thread, a layer with a single expert at home waits as long
 /// as one with eight (Qwen4-35B: 0.99 ms with none of eight to compute
 /// against 1.28 with all of them). The kernels, the activation and the order
-/// of the sum are the per-expert path's, so the bits are too.
+/// of the sum are the per-expert path's, so the bits are too. A dense
+/// `SwiGLU` layer is one expert of weight 1.
 ///
 /// `None`: a site does not run its file blocks on the host, or the shapes
 /// differ.
@@ -1586,39 +1617,51 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32])
     let quantized = |q: bool| sites.iter().flat_map(|s| &s[..2]).find(|s| q80(s.w.kind) == q).map(|s| Acts::quantize(s.w.kind, x, 1, hidden));
     let (q8, q8k) = (quantized(true), quantized(false));
     let acts = |k: Kind| if q80(k) { q8.as_ref() } else { q8k.as_ref() }.expect("quantized above");
-    let per = simd::share(mid, sites.len());
-    let spans = mid.div_ceil(per);
+    let threads = rayon::current_num_threads();
+    let shape = |out: usize, part: std::ops::Range<usize>| crate::flex::grain::Shape {
+        out: sites.len() * out,
+        bytes: sites.iter().flat_map(|s| &s[part.clone()]).map(|s| s.w.bytes()).sum(),
+        rows: 1,
+    };
     let mut act = vec![0f32; sites.len() * mid];
     let ap = act.as_mut_ptr() as usize;
-    crate::flex::team::each(sites.len() * spans, |t| {
-        let (e, o0) = (t / spans, t % spans * per);
-        let n = per.min(mid - o0);
-        let [gate, up, _] = &sites[e];
-        // SAFETY: each task owns rows `[o0, o0 + n)` of expert `e`'s
-        // activation, and `act` outlives the job.
-        let g = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(e * mid + o0), n) };
-        let mut u = vec![0f32; n];
-        simd::span(&gate.w, acts(gate.w.kind), o0, n, &mut |_, o, v| g[o - o0] = v);
-        simd::span(&up.w, acts(up.w.kind), o0, n, &mut |_, o, v| u[o - o0] = v);
-        crate::flex::elementwise::silu_mul_row(g, &u);
-    });
+    let first = |each: usize| {
+        let per = simd::share(mid, sites.len(), each * threads);
+        let spans = mid.div_ceil(per);
+        crate::flex::team::each(sites.len() * spans, |t| {
+            let (e, o0) = (t / spans, t % spans * per);
+            let n = per.min(mid - o0);
+            let [gate, up, _] = &sites[e];
+            // SAFETY: each task owns rows `[o0, o0 + n)` of expert `e`'s
+            // activation, and `act` outlives the job.
+            let g = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(e * mid + o0), n) };
+            let mut u = vec![0f32; n];
+            simd::span(&gate.w, acts(gate.w.kind), o0, n, &mut |_, o, v| g[o - o0] = v);
+            simd::span(&up.w, acts(up.w.kind), o0, n, &mut |_, o, v| u[o - o0] = v);
+            crate::flex::elementwise::silu_mul_row(g, &u);
+        });
+    };
+    crate::flex::grain::raced(shape(mid, 0..2), threads, first);
     let mids: Vec<Acts> = sites.iter().zip(act.chunks_exact(mid)).map(|(s, a)| Acts::quantize(s[2].w.kind, a, 1, mid)).collect();
-    let per = simd::share(out, 1);
     let mut y = vec![0f32; out];
     let yp = y.as_mut_ptr() as usize;
-    crate::flex::team::each(out.div_ceil(per), |t| {
-        let o0 = t * per;
-        let n = per.min(out - o0);
-        // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
-        let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
-        for ((s, a), &w) in sites.iter().zip(&mids).zip(weights) {
-            simd::span(&s[2].w, a, o0, n, &mut |_, o, v| {
-                // Two roundings, as the scatter of the per-expert path.
-                let scaled = w * v;
-                y[o - o0] += scaled;
-            });
-        }
-    });
+    let second = |each: usize| {
+        let per = simd::share(out, 1, each * threads);
+        crate::flex::team::each(out.div_ceil(per), |t| {
+            let o0 = t * per;
+            let n = per.min(out - o0);
+            // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
+            let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
+            for ((s, a), &w) in sites.iter().zip(&mids).zip(weights) {
+                simd::span(&s[2].w, a, o0, n, &mut |_, o, v| {
+                    // Two roundings, as the scatter of the per-expert path.
+                    let scaled = w * v;
+                    y[o - o0] += scaled;
+                });
+            }
+        });
+    };
+    crate::flex::grain::raced(shape(out, 2..3), threads, second);
     Some(y)
 }
 
@@ -1653,6 +1696,8 @@ pub struct Site {
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
+    /// The 4-bit copy of an output layer ([`coarse`]), once asked for.
+    coarse: OnceLock<Option<KQuantWeight>>,
     /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
     share: shared::Share,
 }
@@ -1825,6 +1870,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         route,
         device: device.clone(),
         group: group.to_string(),
+        coarse: OnceLock::new(),
         share: shared::Share::default(),
     };
     if let Ok(mut r) = registry().write() {
