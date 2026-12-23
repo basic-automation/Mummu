@@ -12,11 +12,15 @@
 //!   sample output stays [`Output::acceptable`] against full precision and
 //!   that is measurably faster, timed back-to-back with the incumbent.
 //!
+//! What a language model's choices lose, here and in the captured step and
+//! speculation, comes out of one budget: [`crate::ledger`].
+//!
 //! Results live in [`crate::persist`], so the first load pays for the tune
 //! and later loads read it. New models get every rule here by implementing
 //! the trait; a rule added here reaches every model that implements it.
 
 use crate::flex::switches::judged;
+use crate::ledger::{self, Ledger};
 use std::sync::Arc;
 
 /// A layer that can run in int8 after calibration.
@@ -163,24 +167,39 @@ pub const SPEED_BUDGET: f64 = 0.03;
 /// The paired sigma at which a sample resolves the quality budget (user
 /// rule: the paired standard error of the PPL ratio at most one third of
 /// the budget). Inside one sigma of a resolved sample is a tie (goes to
-/// the faster arm); an unresolved sample cannot call a tie, so a loss it
+/// the faster arm, at its measured loss); an unresolved sample cannot call a tie, so a loss it
 /// measures is charged at its one-sigma upper bound. Without this a short
 /// tuning sample (sigma of several percent) "tied" a 4.5% loss (OLMoE's
 /// `moe-top-k` 8 -> 7 on the host, 2026-12-20).
 pub const RESOLVED_SIGMA: f64 = QUALITY_BUDGET / 3.0;
 
-/// The quality loss a measured `(loss, sigma)` is charged: nothing inside
-/// one sigma of a resolved sample (a tie: sigma is a noise check, not a
-/// tolerance), the loss itself on a resolved sample, its one-sigma upper
-/// bound on one that does not resolve the budget ([`RESOLVED_SIGMA`]).
+/// The quality loss a measured `(loss, sigma)` is charged against the budget:
+/// the loss itself on a resolved sample, its one-sigma upper bound on one
+/// that does not resolve the budget ([`RESOLVED_SIGMA`]). A tie is charged
+/// too: sigma decides who wins, not whether something was lost, and ties
+/// charged nothing add up to a loss nobody counted. A gain counts only
+/// beyond one sigma.
 #[must_use]
 pub fn charged((loss, sigma): (f64, f64)) -> f64 {
     if sigma > RESOLVED_SIGMA {
         loss + sigma
-    } else if loss <= sigma {
+    } else if loss < 0.0 && -loss <= sigma {
         0.0
     } else {
         loss
+    }
+}
+
+/// `loss` as a share of the budget `left`: at most 1 passes.
+fn share(loss: f64, left: f64) -> f64 {
+    if loss <= 0.0 {
+        0.0
+    } else if ledger::fits(loss, left) {
+        (loss / left).min(1.0)
+    } else if left > 0.0 {
+        (loss / left).max(1.0 + f64::EPSILON)
+    } else {
+        f64::INFINITY
     }
 }
 
@@ -244,17 +263,6 @@ fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
         })
         .collect()
 }
-
-/// Speculation's divergence budget ([`crate::spec`]): mean KL(reference ‖ candidate) in
-/// nats per teacher-forced token. Set from measured noise (the sample
-/// below, 2026-12-13): near-lossless changes measure 0.0003 (Q8 linears of
-/// Qwen3.5-2B, BF16 and Q8_0 sources) to 0.0057 (a Q4_K_M file's native
-/// k-quant kernels vs f32 or block-32 Q8, qwen2.5-1.5B and LFM2.5-1.2B),
-/// with 1-2 near-tie top-1 flips in 50 rows. A real loss (Q4 linears of the
-/// same 2B) measures 0.15. The budget is about twice the worst near-lossless
-/// reading and 15x under the lossy one.
-pub const LOGITS_KL_LIMIT: f64 = 0.01;
-
 
 /// Teacher-forced next-token divergence of `cand` from `base` (rows of
 /// `vocab` logits over the same token sequence): the mean KL(base ‖ cand)
@@ -416,6 +424,12 @@ pub trait AutoModel {
     fn describe_knob(&self, _knob: usize, setting: usize) -> String {
         format!("setting {setting}")
     }
+    /// The budget the knobs' losses come out of, and their entry in it
+    /// ([`crate::ledger`]). Default: all of [`QUALITY_BUDGET`], shared with
+    /// nothing.
+    fn ledger(&self) -> Option<(Ledger, &str)> {
+        None
+    }
     /// Gather what the knobs need (calibration statistics, clusterings,
     /// routers) from a run of the sample, or restore it from `cached` (a
     /// string this returned before). Returns the state to cache. Called
@@ -465,20 +479,25 @@ pub struct Knob {
     pub raced_inside: bool,
 }
 
-/// A setting must beat the incumbent by this share of its time to count as
-/// "measurably faster".
-pub const KNOB_SPEED_MARGIN: f64 = 0.03;
+/// A setting must be faster than the incumbent by this share to count as
+/// faster, whether it loses quality or not (user rule: differences under 1%
+/// are noise; a best-of-two interleaved race repeats within ~0.5%).
+pub const KNOB_SPEED_MARGIN: f64 = 0.01;
+
+/// Is an arm `gain` faster (0.02: 2%) taken, `loss` its quality loss against
+/// the incumbent (`None`, or not above 0: as good) and `given_up` the speed
+/// already given up for quality? It has to be measurably faster, and any
+/// loss smaller than the gain, unless keeping quality would pass
+/// [`SPEED_BUDGET`].
+#[must_use]
+pub(crate) fn take_faster(gain: f64, loss: Option<f64>, given_up: f64) -> bool {
+    gain >= KNOB_SPEED_MARGIN && loss.is_none_or(|l| l <= 0.0 || gain > l || gain > SPEED_BUDGET - given_up)
+}
 
 /// A setting whose sample takes this many times the incumbent's, twice in
 /// a row (the first run may build its weights or kernels), cannot win any
 /// race: it is dropped before its quality is judged, the dear part.
 pub const HOPELESS_SLOWDOWN: f64 = 2.0;
-
-/// The speed trade's noise floor: an end-to-end gain below this share is
-/// not a gain (a best-of-two interleaved race repeats within ~0.5%).
-/// Finer than [`KNOB_SPEED_MARGIN`], which guards lossless picks: with a 3%
-/// floor no measurable gain could ever lose to a loss inside the 3% budget.
-pub const TRADE_SPEED_NOISE: f64 = 0.01;
 
 thread_local! {
     /// End-to-end speed given up for quality so far this tune (share of the
@@ -486,15 +505,17 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
-    /// What the picks made before this tune lost, out of the same budget.
-    static LOST_BEFORE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// What this tune may lose: what the model's other choices leave
+    /// ([`crate::ledger`]).
+    static QUALITY_LEFT: std::cell::Cell<f64> = const { std::cell::Cell::new(QUALITY_BUDGET) };
     /// The incumbent's sample time this tune (seconds; infinite: unknown).
     static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
 }
 
-/// The quality budget the picks before this tune left ([`QUALITY_BUDGET`]).
-fn quality_left() -> f64 {
-    (QUALITY_BUDGET - LOST_BEFORE.get()).max(QUALITY_BUDGET / 100.0)
+/// `out`'s distance from `base` on the sample alone, in what this tune may
+/// lose where the output is measured in log-probs.
+fn sample_distance(out: &Output, base: &Output) -> f64 {
+    out.ppl_loss(base).map_or_else(|| out.distance(base), |l| share(charged(l), QUALITY_LEFT.get()))
 }
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
@@ -548,7 +569,7 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
         _ => vec![(out, base)],
     };
     let mut worst: Option<(f64, f64)> = None;
-    let clearly_over = |l: (f64, f64)| l.0 - l.1 > quality_left();
+    let clearly_over = |l: (f64, f64)| l.0 - l.1 > QUALITY_LEFT.get();
     for (part, (a, b)) in pairs.into_iter().enumerate() {
         let (Output::Logits { rows: a, vocab }, Output::Logits { rows: b, .. }) = (a, b) else {
             return Ok((out.distance(base), out.ppl_loss(base)));
@@ -585,14 +606,13 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
         }
     }
     let l = worst.unwrap_or((0.0, 0.0));
-    Ok((charged(l) / quality_left(), Some(l)))
+    Ok((share(charged(l), QUALITY_LEFT.get()), Some(l)))
 }
 
 /// A race is decided after one pair when the two times differ by at least
-/// this share (five times [`KNOB_SPEED_MARGIN`]): a second pair, whose
-/// only role is to absorb drift between trials, has never reversed a gap
-/// that wide.
-pub const RACE_CLEAR_GAP: f64 = 5.0 * KNOB_SPEED_MARGIN;
+/// this share: a second pair, whose only role is to absorb drift between
+/// trials, has never reversed a gap that wide.
+pub const RACE_CLEAR_GAP: f64 = 0.15;
 
 /// Best-of-two times of settings `a` and `b` of `knob`, interleaved
 /// (a, b, a, b): load on a shared machine drifts between trials, so each
@@ -783,28 +803,22 @@ pub fn search_knob_ordered<M: AutoModel>(
         };
         // The trade (user rule, 2026-12-19): % speed vs % quality.
         let gain = tc / t - 1.0;
-        let take = match dq {
-            Some(d) if d > 0.0 && t < tc => {
-                let left = SPEED_BUDGET - SPEED_GIVEN_UP.with(std::cell::Cell::get);
-                // A gain inside timing noise is no gain: the faster arm must
-                // be measurably faster ([`TRADE_SPEED_NOISE`]) to trade.
-                let take = gain >= TRADE_SPEED_NOISE && (gain > d || gain > left);
-                if trace {
-                    eprintln!(
-                        "mummu::auto: knob {knob} {}: speed +{:.2}% vs quality -{:.2}% -> {}",
-                        m.describe_knob(knob, s),
-                        gain * 100.0,
-                        d * 100.0,
-                        if take { "faster" } else { "better quality" },
-                    );
-                }
-                if !take && gain >= TRADE_SPEED_NOISE {
-                    SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
-                }
-                Some(take)
+        let take = take_faster(gain, dq, SPEED_GIVEN_UP.get());
+        let trade = dq.filter(|d| *d > 0.0 && t < tc);
+        if let Some(d) = trade {
+            if trace {
+                eprintln!(
+                    "mummu::auto: knob {knob} {}: speed +{:.2}% vs quality -{:.2}% -> {}",
+                    m.describe_knob(knob, s),
+                    gain * 100.0,
+                    d * 100.0,
+                    if take { "faster" } else { "better quality" },
+                );
             }
-            _ => None,
-        };
+            if !take && gain >= KNOB_SPEED_MARGIN {
+                SPEED_GIVEN_UP.with(|c| c.set(c.get() + gain));
+            }
+        }
         if trace {
             eprintln!(
                 "mummu::auto: knob {knob} {}: {:.1} ms vs {} {:.1} ms",
@@ -814,15 +828,15 @@ pub fn search_knob_ordered<M: AutoModel>(
                 tc * 1e3,
             );
         }
-        if take == Some(false) {
+        if trade.is_some() && !take {
             continue;
         }
-        if take == Some(true) || t < tc * (1.0 - KNOB_SPEED_MARGIN) {
+        if take {
             if order == JudgeOrder::RaceFirst {
                 pending.push((s, out));
                 // Judge the skipped milder settings first, then this one:
                 // the first unacceptable one ends the family.
-                if pending.iter().any(|(ps, po)| unacceptable(m, *ps, po.distance(base))) {
+                if pending.iter().any(|(ps, po)| unacceptable(m, *ps, sample_distance(po, base))) {
                     break;
                 }
                 pending.clear();
@@ -852,6 +866,10 @@ struct KnobCache {
     picks: Vec<(String, usize)>,
     /// Tuned on a loaded machine: provisional, redone on a quiet load.
     busy: bool,
+    /// The relative PPL loss the picks were measured to have together
+    /// (`None`: never recorded, or not an output measured so).
+    #[serde(default)]
+    loss: Option<f64>,
 }
 
 /// Pick and apply every knob's setting (cached per weights × machine with
@@ -886,29 +904,68 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         (0..n).for_each(|i| m.set_knob(i, 0));
         return Ok(vec![0; n]);
     }
+    let book = m.ledger().map(|(l, c)| (l, c.to_string()));
+    let debit = |loss: Option<f64>| {
+        if let Some((ledger, choice)) = &book {
+            ledger.debit(choice, loss.unwrap_or(0.0));
+        }
+    };
     let state = m.prepare_knobs(cached.as_ref().and_then(|c| c.state.as_deref()))?;
     let knobs = m.knobs();
     if knobs.is_empty() {
+        debit(None);
         return Ok(Vec::new());
     }
-    if let Some(c) = cached.filter(|c| !c.busy || machine_busy(all)) {
+    QUALITY_LEFT.set(book.as_ref().map_or(QUALITY_BUDGET, |(l, c)| l.left(c)));
+    if let Some(mut c) = cached.filter(|c| !c.busy || machine_busy(all)) {
         let picks: Option<Vec<usize>> = knobs
             .iter()
             .map(|k| c.picks.iter().find(|(n, _)| *n == k.name).map(|(_, s)| (*s).min(k.settings - 1)))
             .collect();
         if let Some(mut picks) = picks {
-            for (i, s) in picks.iter_mut().enumerate() {
-                if m.load_knob(i, *s).is_err() {
-                    *s = 0; // e.g. offline now: exact until it loads again
+            // What the picks lose has to fit beside the model's other
+            // choices. Picks from before losses were recorded are judged
+            // once, not raced again.
+            let lossy = picks.iter().any(|&s| s > 0);
+            let known = if lossy && book.is_some() { c.loss } else { Some(0.0) };
+            let loss = match known {
+                Some(l) => l,
+                None => {
+                    // They fail to run: nothing to keep.
+                    let (l, all) = judge_picks(m, &picks).unwrap_or((f64::INFINITY, false));
+                    if all && l.is_finite() {
+                        c.loss = Some(l);
+                        if let Ok(j) = serde_json::to_string(&c) {
+                            crate::persist::write(&key, &j);
+                        }
+                    }
+                    l
                 }
-                m.set_knob(i, *s);
-                if trace && *s > 0 {
-                    eprintln!("mummu::auto: knob {} at {} (cached)", knobs[i].name, m.describe_knob(i, *s));
+            };
+            if ledger::fits(loss, QUALITY_LEFT.get()) {
+                for (i, s) in picks.iter_mut().enumerate() {
+                    if m.load_knob(i, *s).is_err() {
+                        *s = 0; // e.g. offline now: exact until it loads again
+                    }
+                    m.set_knob(i, *s);
+                    if trace && *s > 0 {
+                        eprintln!("mummu::auto: knob {} at {} (cached)", knobs[i].name, m.describe_knob(i, *s));
+                    }
                 }
+                debit(Some(loss));
+                return Ok(picks);
             }
-            return Ok(picks);
+            if trace {
+                eprintln!(
+                    "mummu::auto: cached picks lose {:.3}%, {:.3}% is left beside the other choices: tuning again",
+                    loss * 100.0,
+                    QUALITY_LEFT.get() * 100.0
+                );
+            }
         }
     }
+    // Exact until the race is over, and if it fails.
+    debit(None);
     let t0 = std::time::Instant::now();
     SPEED_GIVEN_UP.with(|c| c.set(0.0));
     QUALITY_USED.with(|c| c.set(0.0));
@@ -928,15 +985,14 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let busy = machine_busy(all);
     // One sample run's and one judgement's cost decide the check order
     // (the self-judgement also warms the judge's memo of the reference).
-    let t = std::time::Instant::now();
-    let _ = m.run_sample()?;
-    let run_s = t.elapsed().as_secs_f64();
+    let (run_s, _) = timed(m)?;
     INCUMBENT_S.with(|c| c.set(run_s));
-    let t = std::time::Instant::now();
+    let t = clock::now();
     let _ = base.distance(&base);
-    let order = JudgeOrder::for_costs(run_s, t.elapsed().as_secs_f64());
+    let judge_s = clock::now().duration_since(t).as_secs_f64();
+    let order = JudgeOrder::for_costs(run_s, judge_s);
     if trace {
-        eprintln!("mummu::auto: sample {run_s:.2} s, judge {:.2} s -> {order:?}", t.elapsed().as_secs_f64());
+        eprintln!("mummu::auto: sample {run_s:.2} s, judge {judge_s:.2} s -> {order:?}");
     }
     let mut picks = Vec::with_capacity(knobs.len());
     for (i, k) in knobs.iter().enumerate() {
@@ -950,10 +1006,12 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // add up and a judged sample is noisy near the bar: the combination
     // itself must pass. While it does not, the latest non-zero pick goes
     // back to exact.
+    let mut loss = book.is_some().then_some(0.0);
     while picks.iter().any(|&s| s > 0) {
         let out = judged(|| m.run_sample())?;
-        let d = judge(m, &out, &base)?.0;
+        let (d, l) = judge(m, &out, &base)?;
         if d <= 1.0 {
+            loss = l.map(charged);
             break;
         }
         let i = picks.iter().rposition(|&s| s > 0).expect("a non-zero pick");
@@ -966,11 +1024,31 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     if trace {
         eprintln!("mummu::auto: knobs tuned in {:.1} s{}", t0.elapsed().as_secs_f64(), if busy { " (busy: provisional)" } else { "" });
     }
-    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy };
+    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss };
     if let Ok(j) = serde_json::to_string(&c) {
         crate::persist::write(&key, &j);
     }
+    debit(loss);
     Ok(picks)
+}
+
+/// The loss of `picks` together against every knob exact, as the end of a
+/// tune measures it, and whether all of them were available to measure.
+/// Leaves them set.
+fn judge_picks<M: AutoModel>(m: &mut M, picks: &[usize]) -> Result<(f64, bool), String> {
+    (0..picks.len()).for_each(|i| m.set_knob(i, 0));
+    let (_, base) = timed(m)?;
+    m.prepare_judge()?;
+    let mut all = true;
+    for (i, &s) in picks.iter().enumerate() {
+        if m.load_knob(i, s).is_ok() {
+            m.set_knob(i, s);
+        } else {
+            all = false;
+        }
+    }
+    let (_, out) = judged(|| timed(m))?;
+    Ok((judge(m, &out, &base)?.1.map_or(f64::INFINITY, charged), all))
 }
 
 /// Linux `MemAvailable` in bytes (`None` elsewhere): what placement sizes
@@ -1232,6 +1310,8 @@ struct LmKnobs<'a, M: crate::models::CausalLm> {
     sample: LmSample,
     device: burn::tensor::Device,
     knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+    /// What the knobs' losses are entered in, and as what.
+    book: (Ledger, &'static str),
     /// Is `setting` of a knob worth trying (`None`: always)?
     may: Option<Box<dyn Fn(usize) -> Result<(), String> + 'a>>,
     /// Where each knob is set now (to go exact and back).
@@ -1247,9 +1327,10 @@ impl<'a, M: crate::models::CausalLm> LmKnobs<'a, M> {
         prompt: Vec<u32>,
         device: burn::tensor::Device,
         knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+        book: (Ledger, &'static str),
     ) -> Self {
         let set = std::cell::RefCell::new(vec![0; knobs.len()]);
-        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, may: None, set }
+        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, book, may: None, set }
     }
 }
 
@@ -1267,6 +1348,9 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
         let long: Vec<u32> = self.sample.prompt.iter().copied().cycle().take(PREFILL_AFFECTED).collect();
         let y = self.model.forward(&long, 0, &mut self.model.new_cache(), &self.device);
         y.into_data().convert::<f32>().try_into_vec::<f32>().map(|_| ()).map_err(|e| format!("{e:?}"))
+    }
+    fn ledger(&self) -> Option<(Ledger, &str)> {
+        Some((self.book.0.clone(), self.book.1))
     }
     fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
         Vec::new()
@@ -1309,7 +1393,7 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
 /// the kind of output a reader sees.
 pub const LM_SAMPLE_TEXT: &str = "The water cycle describes how water moves between the oceans, the air and the land. Explain it simply, step by step:";
 
-/// prompt's), judged by their divergence from the reference ([`LOGITS_KL_LIMIT`]).
+/// prompt's), judged by their perplexity loss ([`QUALITY_BUDGET`]).
 /// prompt's: one disagreement is the 98 % bar).
 pub const LM_SAMPLE_STEPS: usize = 49;
 
@@ -1372,7 +1456,8 @@ pub const GRAPH_CLUSTERS: usize = 32;
 /// [`pool_knobs`] offers for the pool is tuned through the standard text
 /// judge, then speculation's lossy acceptance
 /// ([`crate::spec::tune_acceptance`]) and lazy verify head
-/// ([`crate::spec::tune_lazy_head`]). A graph without a converted pool has
+/// ([`crate::spec::tune_lazy_head`]). What each of them loses comes out of
+/// one budget ([`crate::ledger`]). A graph without a converted pool has
 /// no knobs to tune.
 ///
 /// # Errors
@@ -1415,7 +1500,7 @@ fn tune_graph_settings(
         tune_team(graph, id, prompt, device)?;
     }
     // Then speculation's lossy acceptance, on the weights as tuned.
-    crate::spec::tune_acceptance(&*graph, prompt, device)?;
+    crate::spec::tune_acceptance(&*graph, id, prompt, device)?;
     // And whether verification runs the output layer lazily.
     crate::spec::tune_lazy_head(&*graph, prompt, device)?;
     Ok(picks)
@@ -1564,7 +1649,7 @@ fn tune_team(
         }
     }
     let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
-    let i = if times[i] < times[0] * (1.0 - KNOB_SPEED_MARGIN) { i } else { 0 };
+    let i = if take_faster(times[0] / times[i] - 1.0, None, 0.0) { i } else { 0 };
     set(&arms[i]);
     if trace_on() {
         eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
@@ -1775,25 +1860,17 @@ fn race_threads(
 /// The pick saved here is the one the next load starts from.
 fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
     use crate::onboard::place;
-    LOST_BEFORE.set(0.0);
+    let ledger = Ledger::of(id, device);
     // Which of the levels their file stores the weights run at, first: it
     // decides what fits.
     if let Some((settings, id)) = place::levels(graph) {
-        let key = format!("{KNOBS_KEY}-loss-{id}");
-        QUALITY_USED.set(f64::NAN);
-        race_moves(graph, id, prompt, device, (place::LEVEL_KNOB, settings), place::set_level, |_, _| Ok(()))?;
-        // The knobs after it are judged against the weights as picked: what
-        // the pick lost is out of their budget.
-        let raced = QUALITY_USED.replace(0.0);
-        if raced.is_nan() {
-            LOST_BEFORE.set(crate::persist::read(&key).and_then(|l| l.parse().ok()).unwrap_or(0.0));
-        } else {
-            LOST_BEFORE.set(raced.max(0.0));
-            crate::persist::write(&key, &raced.max(0.0).to_string());
-        }
+        race_moves(graph, id, prompt, device, (place::LEVEL_KNOB, settings, (ledger.clone(), ledger::LEVELS)), place::set_level, |_, _| Ok(()))?;
+    } else {
+        ledger.debit(ledger::LEVELS, 0.0);
     }
     let settings = place::arms(graph);
     if settings == 0 {
+        ledger.debit(ledger::PLACEMENT, 0.0);
         return Ok(());
     }
     let id = place::race_id(id);
@@ -1803,7 +1880,7 @@ fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], d
             sample.draw_chunk(&*graph, JUDGE_CHUNKS + chunk, device)?;
         }
     }
-    race_moves(graph, id, prompt, device, (place::KNOB, settings), place::set_arm, place::worth)
+    race_moves(graph, id, prompt, device, (place::KNOB, settings, (ledger, ledger::PLACEMENT)), place::set_arm, place::worth)
 }
 
 /// Tune one knob whose settings (`set`) move the weights of `graph` between
@@ -1813,7 +1890,7 @@ fn race_moves(
     id: String,
     prompt: &[u32],
     device: &burn::tensor::Device,
-    (name, settings): (&str, usize),
+    (name, settings, book): (&str, usize, (Ledger, &'static str)),
     set: fn(&mut crate::onboard::Graph, usize),
     worth: fn(&crate::onboard::Graph, usize) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1821,7 +1898,7 @@ fn race_moves(
     place::hold(graph, true);
     let cell = Moving(std::sync::RwLock::new(&mut *graph));
     let knob = Knob { name: name.into(), settings, raced_inside: false };
-    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| set(&mut cell.write(), s)))]);
+    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| set(&mut cell.write(), s)))], book);
     m.may = Some(Box::new(|s| worth(&cell.read(), s)));
     let r = tune_knobs(&mut m);
     drop(m);
@@ -1869,7 +1946,8 @@ fn tune_graph_knobs(
 ) -> Result<Vec<usize>, String> {
     let knobs = graph_knobs(graph, id, device);
     let split = crate::onboard::place::split(graph);
-    tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs))
+    let book = (Ledger::of(id, device), ledger::KNOBS);
+    tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs, book))
 }
 
 /// Every setting `graph` is offered, by the blocks and weights it has and
@@ -2266,9 +2344,10 @@ fn pool_of(ranked: &[usize], n: usize) -> Result<rayon::ThreadPool, String> {
 }
 
 /// The graph pool's priority race: normal priority only when it beats the
-/// demoted pool by [`KNOB_SPEED_MARGIN`] (`td`, `tn`: their best times).
+/// demoted pool by 3%, more than noise: a normal pool takes the machine from
+/// whoever is using it, so a tie is no reason for one (`td`, `tn`: their best times).
 fn pool_priority_normal(td: f64, tn: f64) -> bool {
-    tn < td * (1.0 - KNOB_SPEED_MARGIN)
+    tn < td * 0.97
 }
 
 fn pool_of_with(ranked: &[usize], n: usize, demote: bool) -> Result<rayon::ThreadPool, String> {
@@ -2722,6 +2801,155 @@ mod knob_tests {
         QUALITY_USED.with(|c| c.set(0.0));
         let mut m = Trade { s: 0, ms: [40_800, 40_000] };
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    #[test]
+    fn one_bar_for_arms_that_lose_and_arms_that_do_not() {
+        let search = |m: &mut dyn FnMut() -> usize| {
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            QUALITY_USED.with(|c| c.set(0.0));
+            m()
+        };
+        // 2% faster, nothing lost: taken. Half a percent is noise.
+        for (us, pick) in [(9_800, 1), (9_950, 0)] {
+            let mut m = Booked::new("one-bar", ledger::KNOBS, 0.0, us);
+            let base = m.run_sample().unwrap();
+            assert_eq!(search(&mut || search_knob(&mut m, 0, 2, &base).unwrap()), pick, "{us} us");
+        }
+        // 2% faster at a loss of 0.5%: taken; of 2.5%: not.
+        for (kl, pick) in [(0.005, 1), (0.025, 0)] {
+            let mut m = Booked::new("one-bar", ledger::KNOBS, kl, 9_800);
+            let base = m.run_sample().unwrap();
+            assert_eq!(search(&mut || search_knob(&mut m, 0, 2, &base).unwrap()), pick, "{kl}");
+        }
+    }
+
+    /// One choice of a model that makes several: setting 0 samples in 10 ms,
+    /// setting 1 in `us` and gives up `kl` nats a token on the drawn texts
+    /// (`tie`: all of it on the first text, so inside one sigma).
+    struct Booked {
+        id: &'static str,
+        choice: &'static str,
+        kl: f64,
+        tie: bool,
+        us: u64,
+        s: usize,
+        samples: std::cell::Cell<usize>,
+    }
+
+    impl Booked {
+        fn new(id: &'static str, choice: &'static str, kl: f64, us: u64) -> Self {
+            Self { id, choice, kl, tie: false, us, s: 0, samples: std::cell::Cell::new(0) }
+        }
+        fn book(&self) -> Ledger {
+            Ledger::of(self.id, &crate::backend::cpu_device())
+        }
+        fn key(&self) -> String {
+            format!("{KNOBS_KEY}-{}-{}", self.weights_id(), crate::persist::cpu_fingerprint())
+        }
+        fn save(&self, pick: usize, loss: Option<f64>) {
+            let c = KnobCache { state: None, picks: vec![("k".into(), pick)], busy: false, loss };
+            crate::persist::write(&self.key(), &serde_json::to_string(&c).unwrap());
+        }
+        fn entry(&self) -> f64 {
+            self.book().entries().get(self.choice).copied().unwrap_or(0.0)
+        }
+    }
+
+    impl AutoModel for Booked {
+        fn weights_id(&self) -> String {
+            format!("{}-{}", self.id, self.choice)
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            self.samples.set(self.samples.get() + 1);
+            clock::spend(std::time::Duration::from_micros(if self.s == 1 { self.us } else { 10_000 }));
+            let x = if self.s == 1 && self.kl > 0.0 { 0.01 } else { 0.0 };
+            Ok(Output::Logits { rows: vec![0.0, 0.0, 0.0, x], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+        fn ledger(&self) -> Option<(Ledger, &str)> {
+            Some((self.book(), self.choice))
+        }
+        fn more_rows(&self, _: usize, chunk: usize) -> Result<Option<Vec<f64>>, String> {
+            let kl = match (self.s, self.tie) {
+                (0, _) => 0.0,
+                (_, false) => self.kl,
+                (_, true) => if chunk == 0 { self.kl * JUDGE_MIN_CHUNKS as f64 } else { 0.0 },
+            };
+            Ok(Some(vec![kl; 127]))
+        }
+    }
+
+    #[test]
+    fn two_choices_that_fit_alone_do_not_fit_together() {
+        // Each is twice as fast for 2%, whichever is raced first.
+        for (id, first, second) in [("book-a", ledger::PLACEMENT, ledger::KNOBS), ("book-b", ledger::KNOBS, ledger::PLACEMENT)] {
+            let mut a = Booked::new(id, first, 0.02, 5_000);
+            let mut b = Booked::new(id, second, 0.02, 5_000);
+            assert_eq!(tune_knobs(&mut a).unwrap(), [1]);
+            assert!((a.entry() - 0.02f64.exp_m1()).abs() < 1e-9);
+            assert_eq!(tune_knobs(&mut b).unwrap(), [0]);
+            assert_eq!(b.entry(), 0.0);
+            // What is left is there to be used.
+            let mut c = Booked::new(id, ledger::LEVELS, 0.009, 5_000);
+            assert_eq!(tune_knobs(&mut c).unwrap(), [1]);
+        }
+    }
+
+    #[test]
+    fn a_tie_is_entered_at_its_measured_loss() {
+        let mut m = Booked { tie: true, ..Booked::new("book-tie", ledger::KNOBS, 0.008, 9_800) };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1], "a tie goes to the faster arm");
+        assert!((m.entry() - 0.008f64.exp_m1()).abs() < 1e-9, "{}", m.entry());
+        assert!(m.book().left(ledger::PLACEMENT) < 0.0221);
+        // Unresolved: its upper bound. A gain only counts beyond the noise.
+        assert_eq!(charged((0.004, 0.02)), 0.024);
+        assert_eq!((charged((-0.004, 0.005)), charged((-0.006, 0.005))), (0.0, -0.006));
+    }
+
+    #[test]
+    fn saved_picks_are_kept_while_they_fit_and_raced_again_when_not() {
+        let mut m = Booked::new("book-saved", ledger::KNOBS, 0.01, 5_000);
+        m.save(1, Some(0.02));
+        // It fits: used as it is, without a run, and entered.
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1]);
+        assert_eq!((m.samples.get(), m.entry()), (0, 0.02));
+        // Another choice has taken 1.5% since: raced again, and what it is
+        // measured to lose now does fit.
+        m.book().debit(ledger::CAPTURED_STEP, 0.015);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1]);
+        assert!(m.samples.get() > 0 && (m.entry() - 0.01f64.exp_m1()).abs() < 1e-9);
+        // With 2.5% taken it does not.
+        m.book().debit(ledger::CAPTURED_STEP, 0.025);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [0]);
+        assert_eq!((m.s, m.entry()), (0, 0.0));
+    }
+
+    #[test]
+    fn picks_saved_without_a_loss_are_judged_once() {
+        let mut m = Booked::new("book-old", ledger::KNOBS, 0.01, 5_000);
+        m.save(1, None);
+        // As an older version wrote it.
+        let old = crate::persist::read(&m.key()).unwrap().replace(",\"loss\":null", "");
+        assert!(!old.contains("loss"));
+        crate::persist::write(&m.key(), &old);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1]);
+        assert_eq!(m.samples.get(), 2, "the reference and the picks, no race");
+        assert!((m.entry() - 0.01f64.exp_m1()).abs() < 1e-9);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1]);
+        assert_eq!(m.samples.get(), 2, "recorded now");
+        // Exact picks lose nothing: no judgement either.
+        m.save(0, None);
+        assert_eq!((tune_knobs(&mut m).unwrap(), m.samples.get(), m.entry()), (vec![0], 2, 0.0));
     }
 
     #[test]
