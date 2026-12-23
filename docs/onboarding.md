@@ -38,7 +38,7 @@ generalised so that every other model gets it too.**
 ## The onboarding steps
 
 ### 1. Read the features
-A language model needs no code of its own to load. `onboard::features` reads
+A model needs no code of its own to load. `onboard::features` reads
 what each layer is made of off the header: the tensors present, their shapes
 and the metadata (attention with its bias, q/k norm, output gate and sparse
 indexer; short conv; DeltaNet; dense or routed feed-forward, with a shared
@@ -53,8 +53,13 @@ the values: native blocks mapped from the file, floats read.
 - **`onboard::arch` is the only place with family names.** An entry holds what
   the file does not state (a rotary order, a gate's activation). A family that
   needs nothing special has none.
-- A safetensors directory is the same thing: `onboard::hf` gives its tensors
-  their GGUF names and its `config.json` the GGUF keys.
+- A checkpoint directory is the same thing, safetensors or a PyTorch state
+  dict (`crate::pytorch`): `onboard::hf` gives its tensors their GGUF names
+  and its `config.json` the GGUF keys.
+- An encoder is other values of the same features: attention both ways,
+  learned positions, norms after each part, frames through a stem of
+  convolutions in place of a token table. An encoder-decoder file is two
+  models (`onboard::parts`), the decoder with cross-attention.
 - Storage tricks are undone here: matrices stacked into one tensor
   (`attn_qkv_gate`, an attention's three in `attn_qkv`, a gate on top of its
   `ffn_up`) are read as their parts, experts in tensors of their own become
@@ -180,7 +185,8 @@ A feature is generalised when any model can use it without new code. Ask:
 | spec research (Lever) | lazy verify head | `CausalLm::forward_rows_hidden` + `head_logits`: the output layer on the first draft's row, the rest only if it is kept; `spec::tune_lazy_head` races it against the eager head (same tokens required), run by `tune_graph` |
 | spec research (PLD, suffix decoding) | model-free drafting | `spec::PromptLookup` for every model: longest earlier suffix (≤12 tokens), majority continuation across its occurrences, agreement as confidence for the early stop |
 | qwen35moe | NextN on routed files only | dense `qwen35` files load their NextN block too; its FFN converts like any dense FFN into the same `Graph::mtp` |
-| whisper | cross-attention, conv stem | attention kind; shared conv nodes |
+| whisper | cross-attention, conv stem | attention kind; shared conv nodes; both read off the header by `onboard::features` |
+| minilm | learned positions, norms after each part, a GELU layer without a gate | features of the one builder |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |
 | kokoro | streaming windows | `nn::stream` |
 | kokoro | pinned thread pool | shared `WorkPool` |

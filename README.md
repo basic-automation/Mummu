@@ -106,8 +106,8 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
 - **Shared blocks, generic over `B: Backend`** — cache-aware GQA attention (optional per-head q/k
   RMSNorm), manual RoPE, SwiGLU, and LFM2's double-gated causal short-conv with rolling decode state;
   unit tests prove prefill+decode ≡ full-forward for both cache kinds.
-- **Checked safetensors + PyTorch import** — bf16→backend-float cast adapter, per-architecture key
-  remaps, and a fail-loud load (never silently zero-init); `config.json`-driven hyperparameters.
+- **Checked safetensors + PyTorch import** — one table of tensor names for every family, and a fail-loud
+  load (a tensor missing, left over or of another shape is refused); `config.json`-driven hyperparameters.
   `pytorch_model.bin` state dicts load through the same checked path (safetensors preferred when both
   exist) — proven byte-identical on MiniLM's real Hub checkpoint in both formats.
 - **`tokenizer_config.json` import** — `mummu::tok_config::TokenizerConfig` parses the conventions HF keeps
@@ -170,11 +170,12 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   blocks whole (its per-head q/k RMSNorm, absent qkv bias, and decoupled `head_dim` were all already
   supported), loads from safetensors **and** a single Q4_K_M GGUF, and handles Qwen3's `<think>`
   reasoning mode.
-- **One loader for language models** — `mummu::onboard` reads what a model is made of off its header (the
+- **One loader** — `mummu::onboard` reads what a model is made of off its header (the
   tensors present, their shapes, the metadata) and builds it from the shared blocks: attention with or
   without bias, q/k norm, output gate or sparse indexer; short convolutions; Gated DeltaNet; dense or routed
-  feed-forward parts; shared experts; residual streams; n-gram rows; draft layers; tied heads. A GGUF (split
-  or not) and a safetensors directory (sharded or not) go through the same code. An architecture it has never
+  feed-forward parts; shared experts; residual streams; n-gram rows; draft layers; tied heads; encoders with
+  learned positions; cross-attention and a convolution stem. A GGUF (split or not), a safetensors directory
+  (sharded or not) and a PyTorch state dict go through the same code, sentence encoders and Whisper included. An architecture it has never
   heard of loads when it is made of these blocks; a tensor or a setting none of them takes is refused by name.
 - **Mixture-of-experts** — every feed-forward part is rows of one expert pool: a routed layer's experts as the
   file stores them (stacked, or one tensor each across shards), a dense layer's converted on load. Expert
