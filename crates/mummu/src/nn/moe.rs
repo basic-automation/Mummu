@@ -201,9 +201,7 @@ impl ExpertWeights {
     /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
-        use super::linear::project_param;
-        let acts = super::linear::swiglu_param(x, &self.gate, &self.up);
-        project_param(acts, &self.down)
+        super::linear::swiglu_layer(x, [&self.gate, &self.up, &self.down])
     }
 
     /// [`Self::swiglu`] with each weight prepared by `prep` first (the
@@ -2144,6 +2142,20 @@ impl ExpertPool {
                 }
             }
             return out;
+        }
+        // The same over experts in a file's own blocks, on the pool the step
+        // runs on (its team is awake), else on the experts'.
+        if bt == 1
+            && !experts_only()
+            && !super::refarith::enabled()
+            && let Some(sites) = execs.iter().map(|e| e.kquant_sites()).collect::<Option<Vec<_>>>()
+        {
+            let weights: Vec<f32> = active.iter().map(|(_, (_, w))| w[0]).collect();
+            let run = || super::kquant::experts_row(&sites, &weights, host);
+            let out = if rayon::current_thread_index().is_some() { run() } else { expert_cpu_pool().install(run) };
+            if let Some(out) = out {
+                return out;
+            }
         }
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows

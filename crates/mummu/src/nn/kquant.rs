@@ -34,6 +34,9 @@ const QK: usize = 256;
 
 #[path = "kquant_gemm.rs"]
 mod panel;
+#[path = "kquant_group.rs"]
+mod group;
+pub(crate) use group::{experts_row, products_row};
 
 /// A block format this module computes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -312,7 +315,7 @@ impl KQuantWeight {
     pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
         assert_eq!(x.len(), m * self.inp, "activation shape");
         let mut y = vec![0f32; m * self.out];
-        Acts::with_cached(self.kind, x, m, self.inp, |acts| simd::rows(self, acts, &mut y));
+        Acts::with_cached(self.kind, x, m, self.inp, |a| simd::rows(&mut [group::Job { w: self, a, y: &mut y }]));
         y
     }
 }
@@ -1390,30 +1393,41 @@ fn bytemuck_i8(b: &[u8]) -> &[i8] {
 }
 
 mod simd {
-    use super::{Acts, KQuantWeight, rows_generic};
+    use super::group::Job;
+    use super::{Acts, KQuantWeight, SmallVec, rows_generic};
 
     /// Fewest output rows per task.
     const CHUNK: usize = 16;
 
-    fn run(
-        w: &KQuantWeight,
-        a: &Acts,
-        y: &mut [f32],
-        f: fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)),
-    ) {
-        let (m, out) = (a.m, w.out);
-        let yp = y.as_mut_ptr() as usize;
+    type Rows = fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32));
+
+    /// The output rows of every job as one list of tasks.
+    fn run(jobs: &mut [Job<'_>], f: Rows) {
+        let threads = rayon::current_num_threads();
+        // The job, its first output row and how many.
+        type Task = (usize, usize, usize);
+        let total: usize = jobs.iter().map(|j| j.w.out).sum();
         // Eight tasks a thread: long enough for the hardware prefetcher to
         // settle on each stream, short enough to even out a late thread.
-        let chunk = out.div_ceil(8 * rayon::current_num_threads()).next_multiple_of(CHUNK);
-        crate::flex::team::each(out.div_ceil(chunk), |c| {
-            let o0 = c * chunk;
-            let n = chunk.min(out - o0);
+        let chunk = total.div_ceil(8 * threads).next_multiple_of(CHUNK).max(CHUNK);
+        let tasks: SmallVec<[Task; 8 * 16]> =
+            jobs.iter().enumerate().flat_map(|(i, j)| (0..j.w.out).step_by(chunk).map(move |o| (i, o, chunk.min(j.w.out - o)))).collect();
+        let ys: SmallVec<[usize; 16]> = jobs
+            .iter_mut()
+            .map(|j| {
+                assert_eq!(j.y.len(), j.a.m * j.w.out, "output shape");
+                j.y.as_mut_ptr() as usize
+            })
+            .collect();
+        let jobs = &*jobs;
+        crate::flex::team::each(tasks.len(), |t| {
+            let (i, o0, n) = tasks[t];
+            let (w, a, y) = (jobs[i].w, jobs[i].a, ys[i]);
             f(w, a, o0, n, &mut |r, o, v| {
-                debug_assert!(r < m);
-                // SAFETY: tasks own disjoint output columns; `y` outlives
-                // the parallel loop.
-                unsafe { *(yp as *mut f32).add(r * out + o) = v };
+                debug_assert!(r < a.m);
+                // SAFETY: tasks own disjoint output columns of their job's
+                // `y`, which outlives the parallel loop.
+                unsafe { *(y as *mut f32).add(r * w.out + o) = v };
             });
         });
     }
@@ -1487,7 +1501,7 @@ mod simd {
     }
 
     /// The widest variant this CPU runs, chosen once.
-    fn pick() -> fn(&KQuantWeight, &Acts, usize, usize, &mut dyn FnMut(usize, usize, f32)) {
+    fn pick() -> Rows {
         static PICK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let p = *PICK.get_or_init(|| {
             #[cfg(target_arch = "x86_64")]
@@ -1534,12 +1548,12 @@ mod simd {
     pub(super) static SCALAR: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    pub(super) fn rows(w: &KQuantWeight, a: &Acts, y: &mut [f32]) {
+    pub(super) fn rows(jobs: &mut [Job<'_>]) {
         if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
-            run(w, a, y, |w, a, o, n, f| rows_generic(w, a, o, n, f));
+            run(jobs, |w, a, o, n, f| rows_generic(w, a, o, n, f));
             return;
         }
-        run(w, a, y, pick());
+        run(jobs, pick());
     }
 }
 
