@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn every_mode_decodes_the_same_tokens() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_graph(&device);
+        let model = crate::onboard::toys::served(&device);
         let prompt = [3u32, 14, 15, 9, 26];
         let runs: Vec<Vec<u32>> = [StepMode::Dynamic, StepMode::Static, StepMode::Captured]
             .into_iter()
@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn a_batch_decodes_each_slot_as_it_would_alone() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_graph(&device);
+        let model = crate::onboard::toys::served(&device);
         let prompts: [&[u32]; 3] = [&[3, 14, 15], &[9, 26, 5, 35, 8, 9, 7], &[1]];
         for mode in [StepMode::Static, StepMode::Captured] {
             let batch = generate_batch_greedy(&model, &prompts, 10, &device, mode).unwrap();
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn crossing_a_bucket_boundary_changes_nothing() {
         let device = crate::backend::cpu_device();
-        let model = crate::models::qwen3::toy_graph(&device);
+        let model = crate::onboard::toys::served(&device);
         let prompt: Vec<u32> = (0..250).map(|i| (i * 7 + 3) % 64).collect();
         let dynamic = greedy_decode(&model, &prompt, 12, &device, StepMode::Dynamic);
         let captured = greedy_decode(&model, &prompt, 12, &device, StepMode::Captured);

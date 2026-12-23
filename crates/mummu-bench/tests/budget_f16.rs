@@ -26,7 +26,6 @@ use burn::tensor::DType;
 use mummu::backend::inventory;
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::f64_from_usize;
 use tokenizers::Tokenizer;
 
@@ -73,7 +72,7 @@ async fn qwen2_f16_stays_inside_its_perf_budgets() {
 
     let device =
         mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
 
     // Warm-up: first-run autotune + pipeline compilation must not count.
     // TWO passes, not one — a single f16 prefill leaves the prefill kernels

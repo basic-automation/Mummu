@@ -190,6 +190,11 @@ fn identity(g: &Graph) -> (usize, u64, usize) {
     (std::ptr::from_ref(g) as usize, first.map_or(0, |r| r.pool.moves()), first.map_or(0, |r| r.pool.top_k(r.top_k)))
 }
 
+/// Is the shared expert of `r`, if it has one, on `device`?
+pub(super) fn shared_on(r: &RoutedFfn, device: &Device) -> bool {
+    r.pool.whole_weights(r.layer).map_or(r.shared_gate.is_none(), |w| w.gate.val().device() == *device)
+}
+
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
     let mut behind_indexer = false;
     g.nodes
@@ -213,7 +218,7 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
                     if n.device.as_ref().unwrap_or(device) == device
                         && r.router.weight.val().device() == *device
                         && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
-                        && (r.shared_gate.is_none() || r.pool.whole_weights(r.layer).is_some_and(|w| w.gate.val().device() == *device)) =>
+                        && shared_on(r, device) =>
                 {
                     Kind::Split
                 }

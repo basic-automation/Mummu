@@ -13,7 +13,6 @@
 use std::path::PathBuf;
 
 use mummu::models::CausalLm;
-use mummu::models::olmoe;
 use mummu::quant::QuantPolicy;
 
 fn gguf_path() -> Option<PathBuf> {
@@ -41,14 +40,14 @@ async fn olmoe_per_expert_q8_agrees_with_f32_and_answers() {
     let device = mummu::backend::cpu_device();
 
     let f32_top = {
-        let loaded = olmoe::load_from_gguf(&path, &device).expect("f32 load");
+        let loaded = mummu::onboard::open(&path, &device).expect("f32 load");
         loaded
             .first_token(&prompt, 1, &device)
             .await
             .expect("probe")[0]
     };
 
-    let q = olmoe::load_from_gguf_quantized(&path, &device, QuantPolicy::Q8).expect("q8 load");
+    let q = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options { quant: QuantPolicy::Q8 }).expect("q8 load").graph;
     let q_top = q.first_token(&prompt, 1, &device).await.expect("probe")[0];
     assert_eq!(
         q_top, f32_top,

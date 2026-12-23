@@ -18,9 +18,12 @@ use crate::nn::kquant::{self, KQuantWeight, Kind};
 use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
 use crate::quant::QuantPolicy;
 
-/// One projection of one layer: its tensor's name and `[in, out]`.
+/// One projection of one layer: its tensor's name and `[in, out]`. A bank
+/// whose experts are tensors of their own has their names instead
+/// (`ffn_gate_exps.7.weight`).
 struct Part {
     name: String,
+    each: Vec<String>,
     inp: usize,
     out: usize,
     kind: Option<Kind>,
@@ -31,6 +34,16 @@ struct Part {
 fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3], String> {
     let part = |p: &str| -> Result<Part, String> {
         let name = format!("blk.{layer}.ffn_{p}_exps.weight");
+        let each: Vec<String> = (0..n).map(|e| format!("blk.{layer}.ffn_{p}_exps.{e}.weight")).collect();
+        if f.tensor(&name).is_none() && f.tensor(&each[0]).is_some() {
+            let dims = &f.tensor(&each[0]).expect("just seen").dims;
+            if let Some(e) = each.iter().find(|e| f.tensor(e).is_none_or(|t| t.dims != *dims)) {
+                return Err(format!("{e}: missing, or not shaped as the other experts"));
+            }
+            let &[inp, out] = dims.as_slice() else { return Err(format!("{}: dims {dims:?}, want 2", each[0])) };
+            let size = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
+            return Ok(Part { name, each, inp: size(inp)?, out: size(out)?, kind: None });
+        }
         let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
         let dims: Vec<usize> = info.dims.iter().map(|&d| usize::try_from(d).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
         let &[inp, out, e] = dims.as_slice() else {
@@ -40,7 +53,7 @@ fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3
             return Err(format!("{name}: {e} experts, the header says {n}"));
         }
         let kind = Kind::of(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
-        Ok(Part { name, inp, out, kind })
+        Ok(Part { name, each: Vec::new(), inp, out, kind })
     };
     let [g, u, d] = [part("gate")?, part("up")?, part("down")?];
     if g.inp != hidden || (u.inp, u.out) != (g.inp, g.out) || (d.inp, d.out) != (g.out, g.inp) {
@@ -66,7 +79,15 @@ fn native_on(device: &Device, policy: QuantPolicy) -> bool {
 /// A missing bank, one whose shape disagrees with the others or the header,
 /// or a payload that does not read.
 pub fn expert_rows(f: &GgufFile, layers: usize, n_experts: usize, hidden: usize, policy: QuantPolicy) -> Result<Vec<Vec<Arc<dyn ExpertExec>>>, String> {
-    (0..layers).map(|l| row(f, &parts(f, l, n_experts, hidden)?, n_experts, policy)).collect()
+    (0..layers).map(|l| expert_row(f, l, n_experts, hidden, policy)).collect()
+}
+
+/// Layer `layer`'s row of [`expert_rows`].
+///
+/// # Errors
+/// As [`expert_rows`].
+pub fn expert_row(f: &GgufFile, layer: usize, n_experts: usize, hidden: usize, policy: QuantPolicy) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+    row(f, &parts(f, layer, n_experts, hidden)?, n_experts, policy)
 }
 
 /// Bytes `t` holds: one a parameter packed (block scales aside), else its
@@ -91,7 +112,8 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, policy: QuantPolicy) -> Result
             let whole = KQuantWeight::new(kind, p.out * n, p.inp, blocks).ok_or_else(|| format!("{}: not whole {kind:?} blocks", p.name))?;
             kquant::bank_params(&whole, n, &group)
         } else {
-            let values = f.read_tensor_f32(&p.name).map_err(|e| e.to_string())?;
+            let read = |name: &String| f.read_tensor_f32(name).map_err(|e| e.to_string());
+            let values = if p.each.is_empty() { read(&p.name)? } else { p.each.iter().map(read).collect::<Result<Vec<_>, _>>()?.concat() };
             let ws: Vec<Tensor<2>> =
                 values.par_chunks_exact(p.out * p.inp).map(|v| crate::import::packed_or_float(v, p.out, p.inp, policy, device)).collect();
             bytes += ws.iter().map(held).sum::<u64>();

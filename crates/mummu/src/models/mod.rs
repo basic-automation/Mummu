@@ -1,4 +1,5 @@
-//! The model zoo: from-scratch architectures on the shared `nn` blocks, all
+//! What a language model does ([`CausalLm`]), and the models whose loaders are
+//! their own: every language model's is [`crate::onboard`]. All
 //! generic over `B: Backend`, all config-driven (hyperparameters come from the
 //! checkpoint's `config.json`, never hardcoded).
 
@@ -8,13 +9,7 @@ use crate::decode::{Generated, OnToken, SamplerOptions, argmax_id, generate_loop
 use crate::spec::SpecCache;
 
 pub mod kokoro;
-pub mod lfm2;
 pub mod minilm;
-pub mod olmoe;
-pub mod qwen2;
-pub mod qwen3;
-pub mod qwen35;
-pub mod qwen4exp;
 pub mod whisper;
 
 /// Upper bound on one [`CausalLm::warm_up`] call.

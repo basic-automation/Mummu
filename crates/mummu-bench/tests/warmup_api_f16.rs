@@ -20,7 +20,6 @@ use burn::tensor::DType;
 use mummu::backend::inventory;
 use mummu::decode::argmax_id;
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::f64_from_usize;
 use tokenizers::Tokenizer;
 
@@ -57,7 +56,7 @@ async fn warm_up_puts_the_first_burst_at_steady_state() {
 
     let device =
         mummu::backend::gpu_device_f16().expect("f16 device settings lock once per process");
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
 
     // The API under test — the whole cold cost is meant to land here.
     let warm_start = Instant::now();

@@ -173,7 +173,7 @@ fn main() {
     let device = if args.get(4).map(String::as_str) == Some("gpu") { mummu::backend::gpu_device() } else { mummu::backend::cpu_device() };
     match kind {
         "qwen4" => {
-            let m = mummu::models::qwen4exp::load_from_gguf(&path, &device).expect("load");
+            let m = mummu::onboard::open(&path, &device).expect("load");
             let prompt: Vec<u32> = vec![
                 248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455,
                 198,
@@ -210,7 +210,7 @@ fn main() {
             end_to_end(&g, &prompt, &device, &tok);
         }
         _ => {
-            let m = mummu::models::qwen2::load_from_gguf(&path, &device).expect("load");
+            let m = mummu::onboard::open(&path, &device).expect("load");
             let f = mummu::gguf::GgufFile::open(&path).expect("gguf");
             let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer");
             let text = "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n";

@@ -3,7 +3,9 @@
 
 use burn::tensor::Tensor;
 
-use super::ir::{Block, Graph, Origin, StateKind};
+use super::ir::{Block, Graph, Origin};
+use super::reference::Reference;
+use super::toys::Toy;
 use crate::models::CausalLm;
 
 fn host(t: Tensor<2>) -> Vec<f32> {
@@ -19,7 +21,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 /// Prefill, then three decode steps, through both models: per-step logits
 /// cosine >= 0.999 (and close in absolute terms), then 24 greedy tokens equal.
-fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
+pub(super) fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
     let device = crate::backend::cpu_device();
     let prompt = [3u32, 14, 15, 9, 26, 5];
     let (mut ca, mut cb) = (old.new_cache(), new.new_cache());
@@ -44,102 +46,10 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
     assert_eq!(ga, gb, "greedy sequences differ");
 }
 
-/// The deleted hand-written qwen2/qwen3 forward, kept as the parity
-/// reference: embed, N x {norm, attn, +, norm, `SwiGLU`, +}, norm, head.
-///
-/// It checks the graph's wiring, not the kernels: attention goes through
-/// `forward_causal`, so on the host both sides run the kernel auto's race
-/// picked (bit-equality needs the same one). The tiled kernel itself is
-/// checked against an f64 reference in `nn/attn_host.rs`.
-struct Reference<'a> {
-    embed: &'a burn::nn::Embedding,
-    layers: Vec<(&'a burn::nn::RmsNorm, &'a crate::nn::GqaAttention, &'a burn::nn::RmsNorm, &'a crate::nn::SwiGluMlp)>,
-    norm: &'a burn::nn::RmsNorm,
-    head: Option<&'a burn::nn::Linear>,
-    shape: crate::nn::HeadShape,
-    theta: f32,
-    hidden: usize,
-}
-
-macro_rules! reference {
-    ($m:expr) => {{
-        let m = $m;
-        Reference {
-            embed: &m.model.embed_tokens,
-            layers: m
-                .model
-                .layers
-                .iter()
-                .map(|l| (&l.input_layernorm, &l.self_attn, &l.post_attention_layernorm, &l.mlp))
-                .collect(),
-            norm: &m.model.norm,
-            head: m.model.lm_head.as_ref(),
-            shape: crate::nn::HeadShape {
-                num_heads: m.config.num_attention_heads,
-                num_kv_heads: m.config.num_key_value_heads,
-                head_dim: m.config.head_dim,
-            },
-            theta: m.config.rope_theta,
-            hidden: m.config.hidden_size,
-        }
-    }};
-}
-
-impl CausalLm for Reference<'_> {
-    type Cache = Vec<crate::nn::LayerKv>;
-    fn new_cache(&self) -> Self::Cache {
-        vec![None; self.layers.len()]
-    }
-    fn is_eos(&self, _id: u32) -> bool {
-        false
-    }
-    fn forward(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) -> Tensor<2> {
-        use burn::tensor::{Int, TensorData};
-        let t = ids.len();
-        let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
-        let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (device, crate::backend::int_dtype(device)))
-            .reshape([1, t]);
-        let mut x = crate::nn::kquant::embed(&self.embed, input);
-        let (cos, sin) = crate::nn::rope_tables(t, past, self.shape.head_dim, self.theta, device);
-        let mask = (t > 1).then(|| crate::nn::causal_mask(t, past, device));
-        for ((n1, attn, n2, mlp), kv) in self.layers.iter().zip(cache.iter_mut()) {
-            let h = attn.forward_causal(n1.forward(x.clone()), self.shape, &cos, &sin, mask.as_ref(), kv);
-            x = x.add(h);
-            let h2 = n2.forward(x.clone());
-            x = x.add(mlp.forward(h2));
-        }
-        let last = crate::models::logit_rows(self.norm.forward(x), self.hidden);
-        match self.head {
-            Some(h) => crate::nn::linear2(h, last),
-            None => last.matmul(crate::nn::kquant::embed_table(&self.embed.weight).swap_dims(0, 1)),
-        }
-    }
-}
-
-#[test]
-fn qwen2_graph_matches_the_hand_written_forward() {
-    let device = crate::backend::cpu_device();
-    let m = crate::models::qwen2::toy_for_tests(32, &device);
-    let g = super::ingest::qwen2(&m);
-    assert_eq!(g.state, vec![StateKind::Kv; 2]);
-    parity(&reference!(&m), &g);
-    // The migrated model runs the same graph.
-    parity(&reference!(&m), &m);
-}
-
-#[test]
-fn qwen3_graph_matches_the_hand_written_forward() {
-    let device = crate::backend::cpu_device();
-    let m = crate::models::qwen3::toy_for_tests(&device);
-    let g = super::ingest::qwen3(&m);
-    parity(&reference!(&m), &g);
-    parity(&reference!(&m), &m);
-}
-
 #[test]
 fn graph_speculative_decode_rolls_back_exactly() {
     let device = crate::backend::cpu_device();
-    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let g = Toy::plain().endless().graph(&device);
     crate::decode::spec_check::rollback_exact(&g);
     let (drafted, _) = crate::decode::spec_check::greedy_identical(&g, 40);
     assert!(drafted > 0, "prompt lookup must have drafted");
@@ -151,7 +61,7 @@ fn graph_speculative_decode_rolls_back_exactly() {
 #[test]
 fn a_pooled_graph_still_gives_every_row() {
     let device = crate::backend::cpu_device();
-    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let g = Toy::plain().endless().graph(&device);
     let n = crate::spec::MAX_WINDOW + 4;
     let ids: Vec<u32> = (0..n as u32).map(|i| 1 + i % 20).collect();
     let pool = || rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
@@ -174,7 +84,7 @@ fn a_pooled_graph_still_gives_every_row() {
 #[test]
 fn finalize_moves_last_reads_and_clones_the_rest() {
     let device = crate::backend::cpu_device();
-    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let g = Toy::plain().endless().graph(&device);
     // Node 1 is the first norm: it reads the residual, which the Add reads
     // again, so it must clone; node 2 (attention) reads its own branch last.
     assert!(matches!(g.nodes[1].block, Block::RmsNorm(_)));
@@ -196,9 +106,9 @@ fn finalize_rejects_a_read_before_write() {
 #[test]
 fn keep_all_is_bit_exact_with_the_dense_ffn() {
     let device = crate::backend::cpu_device();
-    let m = crate::models::qwen2::toy_for_tests(128, &device);
-    let mut g = super::ingest::qwen2(&m);
-    let r = reference!(&m);
+    let mut g = Toy::plain().graph(&device);
+    let first = Toy::plain().graph(&device);
+    let r = Reference(&first);
     let prompt = [3u32, 14, 15, 9, 26];
     let exact = |g: &Graph| {
         let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
@@ -220,8 +130,7 @@ fn keep_all_is_bit_exact_with_the_dense_ffn() {
 #[test]
 fn lossy_keep_routes_over_views() {
     let device = crate::backend::cpu_device();
-    let m = crate::models::qwen2::toy_for_tests(128, &device);
-    let mut g = super::ingest::qwen2(&m);
+    let mut g = Toy::plain().graph(&device);
     super::moe::partition(&mut g, "", 4);
     let pool = super::moe::pool(&g).unwrap();
     // Every view at keep 1.0 without the fused path = the dense sum
@@ -252,50 +161,6 @@ fn minilm_graph_embedding_matches_the_model_forward() {
     let d = embedding_distance(&new, &old);
     assert!(d <= 1.0, "distance {d}");
     assert!(cosine(&new, &old) > 0.9999, "cosine {}", cosine(&new, &old));
-}
-
-/// A Qwen3 encoder graph pools what the hand-written trunk (the reference
-/// loop without its head) gives, for every pooling mode.
-#[test]
-fn qwen3_graph_embedding_matches_the_reference_trunk() {
-    use crate::embed::Pooling;
-    let device = crate::backend::cpu_device();
-    let m = crate::models::qwen3::toy_for_tests(&device);
-    let g = super::ingest::qwen3_stack(&m.model, &m.config, false);
-    let r = reference!(&m);
-    let ids = [3u32, 14, 15, 9, 26, 5, 1];
-    // The reference's final normed hidden states, via its logit rows with
-    // the head swapped for identity: rebuild from the loop.
-    let hidden = {
-        use burn::tensor::{Int, TensorData};
-        let t = ids.len();
-        let ids32: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).unwrap()).collect();
-        let input = Tensor::<1, Int>::from_data(TensorData::new(ids32, [t]), (&device, crate::backend::int_dtype(&device)))
-            .reshape([1, t]);
-        let mut x = crate::nn::kquant::embed(&r.embed, input);
-        let (cos, sin) = crate::nn::rope_tables(t, 0, r.shape.head_dim, r.theta, &device);
-        let mask = crate::nn::causal_mask(t, 0, &device);
-        for (n1, attn, n2, mlp) in &r.layers {
-            let mut kv = None;
-            let h = attn.forward(n1.forward(x.clone()), r.shape, &cos, &sin, Some(&mask), &mut kv);
-            x = x.add(h);
-            let h2 = n2.forward(x.clone());
-            x = x.add(mlp.forward(h2));
-        }
-        r.norm.forward(x)
-    };
-    let h = r.hidden;
-    let t = ids.len();
-    for (pooling, want) in [
-        (Pooling::LastToken, hidden.clone().narrow(1, t - 1, 1).reshape([1, h])),
-        (Pooling::Cls, hidden.clone().narrow(1, 0, 1).reshape([1, h])),
-        (Pooling::Mean, hidden.clone().sum_dim(1).reshape([1, h]).div_scalar(7.0)),
-    ] {
-        let got = host(super::pool::embed(&g, &ids, pooling, true, &device));
-        let want = host(super::pool::l2_normalize(want));
-        assert!(embedding_distance(&got, &want) <= 1.0, "{pooling:?}");
-        assert!(cosine(&got, &want) > 0.9999, "{pooling:?}: cosine {}", cosine(&got, &want));
-    }
 }
 
 /// Static-vs-dynamic parity for any graph: prefill `prompt` into `cache`
@@ -340,8 +205,7 @@ pub(crate) fn static_parity(g: &super::Graph, mut cache: super::GraphCache, prom
 #[test]
 fn static_step_logits_equal_the_dynamic_forward() {
     let device = crate::backend::cpu_device();
-    let m = crate::models::qwen2::toy_for_tests(32, &device);
-    let g = super::ingest::qwen2(&m);
+    let g = Toy::plain().graph(&device);
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(g.static_ok(&device));
     assert!(g.static_capturable(&device), "plain attention + FFN capture");
@@ -350,57 +214,26 @@ fn static_step_logits_equal_the_dynamic_forward() {
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
 
-/// Real-weight parity: `old` and `new` are forwards `(ids, past) -> logits`
-/// over their own caches. Prefill `prompt`, then `steps` greedy decode steps
-/// fed from `old`'s argmax. Asserts cosine ≥ 0.999 per step and identical
-/// greedy tokens; prints max |Δ| and whether every step was bit-identical.
-pub(crate) fn real_parity(
-    name: &str,
-    prompt: &[u32],
-    steps: usize,
-    mut old: impl FnMut(&[u32], usize) -> Tensor<2>,
-    mut new: impl FnMut(&[u32], usize) -> Tensor<2>,
-) {
-    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
-    let (mut ids, mut past) = (prompt.to_vec(), 0usize);
-    let (mut worst_cos, mut worst_abs, mut exact) = (1.0f64, 0.0f32, true);
-    let mut toks = (Vec::new(), Vec::new());
-    for step in 0..=steps {
-        let t = std::time::Instant::now();
-        let a = host(old(&ids, past));
-        let ta = t.elapsed();
-        let t = std::time::Instant::now();
-        let b = host(new(&ids, past));
-        let tb = t.elapsed();
-        let c = cosine(&a, &b);
-        let d = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        exact &= a == b;
-        worst_cos = worst_cos.min(c);
-        worst_abs = worst_abs.max(d);
-        let (ga, gb) = (argmax(&a), argmax(&b));
-        toks.0.push(ga);
-        toks.1.push(gb);
-        eprintln!("{name} step {step}: cos {c:.7} max|Δ| {d:.2e} old {ta:.2?} new {tb:.2?} tok {ga}/{gb}");
-        past += ids.len();
-        ids = vec![ga];
-    }
-    eprintln!("{name}: worst cos {worst_cos:.7}, max|Δ| {worst_abs:.2e}, bit-identical {exact}, greedy {:?}", toks.0);
-    assert!(worst_cos >= 0.999, "{name}: cosine {worst_cos}");
-    assert_eq!(toks.0, toks.1, "{name}: greedy differs");
-}
-
-/// qwen2.5 Q4 (`MUMMU_GGUF_PATH`): the hand-written forward vs the graph.
+/// A real language model (`MUMMU_GGUF_PATH`) against the plain forward:
+/// a prompt and greedy steps fed from its argmax.
 #[test]
-#[ignore = "needs MUMMU_GGUF_PATH (qwen2 GGUF)"]
-fn real_qwen2_graph_parity() {
+#[ignore = "needs MUMMU_GGUF_PATH (any language model)"]
+fn real_graph_matches_the_plain_forward() {
     let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
     let device = crate::backend::cpu_device();
-    let mut m = crate::models::qwen2::load_from_gguf(&path, &device).unwrap();
-    m.quantize_linears(crate::quant::QuantPolicy::Q4);
-    let r = reference!(&m);
-    let (mut ca, mut cb) = (r.new_cache(), m.new_cache());
-    let prompt: Vec<u32> = vec![151644, 872, 198, 3838, 374, 279, 6722, 315, 9625, 30, 151645, 198, 151644, 77091, 198];
-    real_parity("qwen2.5-1.5b q4", &prompt, 8, |i, p| r.forward(i, p, &mut ca, &device), |i, p| m.forward(i, p, &mut cb, &device));
+    let g = super::open(&path, &device).unwrap();
+    let r = Reference(&g);
+    let argmax = |v: &[f32]| v.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i as u32).unwrap();
+    let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
+    let (mut ids, mut past) = (vec![785u32, 6722, 315, 9625, 374, 12095, 13, 576, 6722, 315, 9856, 374], 0);
+    for step in 0..9 {
+        let (a, b) = (host(r.forward(&ids, past, &mut ca, &device)), host(g.forward(&ids, past, &mut cb, &device)));
+        let c = cosine(&a, &b);
+        eprintln!("step {step}: cosine {c:.7}, tokens {} {}", argmax(&a), argmax(&b));
+        assert!(c >= 0.999, "step {step}: cosine {c}");
+        past += ids.len();
+        ids = vec![argmax(&a)];
+    }
 }
 
 /// The expand node repeats rows by the counts read from its second input.
@@ -432,7 +265,7 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
     use std::sync::atomic::Ordering::Relaxed;
     let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = crate::backend::cpu_device();
-    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let g = Toy::plain().graph(&device);
     let id = format!("race-in-pieces-{}", std::process::id());
     forget(&id);
     let prompt: Vec<u32> = (1..13).collect();

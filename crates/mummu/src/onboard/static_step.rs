@@ -301,7 +301,7 @@ impl Graph {
             && n.block.state().is_none_or(|(_, k)| super::parts::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && (r.shared_gate.is_none() || r.pool.has_whole(r.layer)),
+                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::parts::shared_on(r, device),
                 Block::PosSlice(_) | Block::Expand { .. } => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,

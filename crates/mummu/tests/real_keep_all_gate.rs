@@ -87,21 +87,21 @@ fn path(var: &str) -> Option<PathBuf> {
 fn keep_all_on_real_weights() {
     let device = mummu::backend::cpu_device();
     if let Some(p) = path("MUMMU_LFM2_GGUF") {
-        let load = || mummu::models::lfm2::load_from_gguf(&p, &device).expect("lfm2");
+        let load = || mummu::onboard::open(&p, &device).expect("lfm2");
         let f = run(&mummu::import::with_float_load(load));
         gate("lfm2", &f);
         let m = load();
         agreement("lfm2", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
     }
     if let Some(p) = path("MUMMU_QWEN35_GGUF") {
-        let load = || mummu::models::qwen35::load_from_gguf(&p, &device).expect("qwen35");
+        let load = || mummu::onboard::open(&p, &device).expect("qwen35");
         let f = run(&mummu::import::with_float_load(load));
         gate("qwen35", &f);
         let m = load();
         agreement("qwen35", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
     }
     if let Some(p) = path("MUMMU_OLMOE_GGUF") {
-        let load = || mummu::models::olmoe::load_from_gguf(&p, &device).expect("olmoe");
+        let load = || mummu::onboard::open(&p, &device).expect("olmoe");
         let f = run(&mummu::import::with_float_load(load));
         gate("olmoe", &f);
         let m = load();
@@ -111,7 +111,7 @@ fn keep_all_on_real_weights() {
         let same = agreement("olmoe", &f, &run_forced(&m, &f, f.len() / 9), f.len() / 9);
         assert!(same >= 7, "olmoe: native load disagrees with f32 on {} of 9 rows", 9 - same);
         // Packed experts: the grouped routed decode vs the per-expert loop.
-        let q = mummu::models::olmoe::load_from_gguf_quantized(&p, &device, mummu::quant::QuantPolicy::Q4).expect("olmoe q4");
+        let q = mummu::onboard::onboard_gguf(&p, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q4 }).expect("olmoe q4").graph;
         let grouped = run(&q);
         mummu::nn::set_experts_only(true);
         let alone = run(&q);

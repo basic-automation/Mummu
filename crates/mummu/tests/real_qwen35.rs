@@ -13,7 +13,6 @@ use std::path::PathBuf;
 
 use mummu::backend::use_gpu;
 use mummu::models::CausalLm;
-use mummu::models::qwen35;
 
 fn gguf_path() -> Option<PathBuf> {
     let p = PathBuf::from(std::env::var_os("MUMMU_QWEN35_GGUF")?);
@@ -44,15 +43,16 @@ async fn qwen35_q8_agrees_with_f32_and_stays_correct() {
     let device = mummu::backend::cpu_device();
 
     let f32_top = {
-        let loaded = qwen35::load_from_gguf(&path, &device).expect("f32 load");
+        let loaded = mummu::onboard::open(&path, &device).expect("f32 load");
         loaded
             .first_token(&prompt, 1, &device)
             .await
             .expect("probe")[0]
     };
 
-    let q8 = qwen35::load_from_gguf_quantized(&path, &device, mummu::quant::QuantPolicy::Q8)
-        .expect("q8 load");
+    let q8 = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options { quant: mummu::quant::QuantPolicy::Q8 })
+        .expect("q8 load")
+        .graph;
     let q8_top = q8.first_token(&prompt, 1, &device).await.expect("probe")[0];
     assert_eq!(q8_top, f32_top, "Q8's first-token argmax diverges from f32");
 
@@ -96,7 +96,7 @@ async fn qwen35_greedy_decodes_coherent_text_on_default_device() {
 
     let (ids, label) = if use_gpu() {
         let device = mummu::backend::gpu_device();
-        let loaded = qwen35::load_from_gguf(&path, &device).expect("weights load checked");
+        let loaded = mummu::onboard::open(&path, &device).expect("weights load checked");
         (
             loaded
                 .generate(
@@ -112,7 +112,7 @@ async fn qwen35_greedy_decodes_coherent_text_on_default_device() {
         )
     } else {
         let device = mummu::backend::cpu_device();
-        let loaded = qwen35::load_from_gguf(&path, &device).expect("weights load checked");
+        let loaded = mummu::onboard::open(&path, &device).expect("weights load checked");
         (
             loaded
                 .generate(

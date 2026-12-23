@@ -21,8 +21,6 @@
 //! argmax would have picked anyway), and sampling uses the standard
 //! speculative acceptance rule, so the output distribution is unchanged.
 
-use crate::models::lfm2::HybridKv;
-use crate::models::qwen35::{DeltaState, Qwen35Kv};
 use crate::nn::LayerKv;
 
 /// How the driver speculates.
@@ -64,97 +62,6 @@ pub fn tensor_bytes<const D: usize>(t: &burn::tensor::Tensor<D>) -> u64 {
 #[must_use]
 pub fn kv_bytes(kv: &LayerKv) -> u64 {
     kv.as_ref().map_or(0, |(k, v)| tensor_bytes(k) + tensor_bytes(v))
-}
-
-fn truncate_kv(kv: &mut LayerKv, len: usize) {
-    if let Some((k, v)) = kv.take() {
-        let have = k.dims()[2];
-        *kv = Some(if have > len {
-            (k.narrow(2, 0, len), v.narrow(2, 0, len))
-        } else {
-            (k, v)
-        });
-    }
-}
-
-impl SpecCache for Vec<LayerKv> {
-    fn can_truncate(&self) -> bool {
-        true
-    }
-    fn bytes(&self) -> u64 {
-        self.iter().map(kv_bytes).sum()
-    }
-    fn truncate_to(&mut self, len: usize) {
-        self.iter_mut().for_each(|kv| truncate_kv(kv, len));
-    }
-    fn snapshot(&self) -> Self {
-        self.clone()
-    }
-}
-
-impl SpecCache for Vec<HybridKv> {
-    fn can_truncate(&self) -> bool {
-        self.iter().all(|l| matches!(l, HybridKv::Attn(_)))
-    }
-    fn bytes(&self) -> u64 {
-        self.iter()
-            .map(|l| match l {
-                HybridKv::Attn(kv) => kv_bytes(kv),
-                HybridKv::Conv(c) => c.as_ref().as_ref().map_or(0, |t| tensor_bytes(t)),
-            })
-            .sum()
-    }
-    fn truncate_to(&mut self, len: usize) {
-        for l in self.iter_mut() {
-            if let HybridKv::Attn(kv) = l {
-                truncate_kv(kv, len);
-            }
-        }
-    }
-    fn snapshot(&self) -> Self {
-        self.iter()
-            .map(|l| match l {
-                HybridKv::Conv(c) => HybridKv::Conv(Box::new((**c).clone())),
-                HybridKv::Attn(kv) => HybridKv::Attn(Box::new((**kv).clone())),
-            })
-            .collect()
-    }
-}
-
-fn snapshot_delta(d: &DeltaState) -> DeltaState {
-    DeltaState {
-        conv: d.conv.clone(),
-        state: d.state.clone(),
-        host_conv: d.host_conv.clone(),
-        host_state: d.host_state.clone(),
-        middle: d.middle.clone(),
-    }
-}
-
-fn snapshot_qwen35(layers: &[Qwen35Kv]) -> Vec<Qwen35Kv> {
-    layers
-        .iter()
-        .map(|l| match l {
-            Qwen35Kv::Attn(kv) => Qwen35Kv::Attn(kv.clone()),
-            Qwen35Kv::Delta(d) => Qwen35Kv::Delta(snapshot_delta(d)),
-        })
-        .collect()
-}
-
-impl SpecCache for Vec<Qwen35Kv> {
-    fn can_truncate(&self) -> bool {
-        self.iter().all(|l| matches!(l, Qwen35Kv::Attn(_)))
-    }
-    fn truncate_to(&mut self, len: usize) {
-        for l in self.iter_mut() {
-            if let Qwen35Kv::Attn(kv) = l {
-                truncate_kv(kv, len);
-            }
-        }
-    }
-    fn snapshot(&self) -> Self {
-        snapshot_qwen35(self)
-    }
 }
 
 /// Proposes tokens to verify. A model with multi-token-prediction heads

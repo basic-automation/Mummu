@@ -1,0 +1,470 @@
+//! The one loader: every combination of features found, built and refused as
+//! the header says, whatever the architecture is called.
+
+use std::path::{Path, PathBuf};
+
+use burn::tensor::{Device, Tensor};
+
+use super::features::{Features, FeedForward, Mixer, Output, QkNorm, Want};
+use super::toys::{Toy, write};
+use super::{Graph, Options, onboard_dir, onboard_gguf, onboard_trunk};
+use crate::gguf::GgufFile;
+use crate::models::CausalLm as _;
+
+const IDS: [u32; 7] = [5, 17, 40, 3, 22, 9, 61];
+
+fn host() -> Device {
+    crate::backend::cpu_device()
+}
+
+fn values(t: Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+}
+
+/// A prompt, then two single tokens.
+fn logits(g: &Graph) -> Vec<f32> {
+    let mut c = g.new_cache();
+    let mut out = values(g.forward(&IDS, 0, &mut c, &host()));
+    for (i, id) in [33u32, 8].into_iter().enumerate() {
+        out.extend(values(g.forward(&[id], IDS.len() + i, &mut c, &host())));
+    }
+    out
+}
+
+fn load(path: &Path) -> Graph {
+    onboard_gguf(path, &host(), Options::default()).unwrap().graph
+}
+
+/// Hold the switch that would let two forwards take different kernels.
+fn steady() -> std::sync::RwLockReadGuard<'static, ()> {
+    crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn near(what: &str, a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(worst <= 1e-4 * peak, "{what}: apart by {worst} (peak {peak})");
+}
+
+/// A toy's tensors as its file would hold them, for a test to change.
+fn stored(t: &Toy) -> Vec<(String, Vec<u64>, Vec<f32>)> {
+    let made = t.weights(&host());
+    let one = |w: Want| {
+        let (dims, v) = made.stored(&w.name).unwrap();
+        (w.name, dims, v)
+    };
+    t.x.tensors().into_iter().map(one).collect()
+}
+
+/// What `Features` says, but for the rotation (which does not compare).
+fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
+    (
+        (x.hidden, x.vocab, x.eps, x.rope, x.layers.clone(), x.draft, x.drafts),
+        (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
+    )
+}
+
+/// The features of every toy are read back off its file, under any name whose
+/// table entry leaves nothing special, and the file loads as the model it was
+/// written from.
+#[test]
+fn every_combination_of_features_is_found_and_built() {
+    let _path = steady();
+    for t in Toy::all() {
+        let path = t.file(false);
+        let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+        assert_eq!(told(&x), told(&t.x), "{}", t.name);
+        let want = logits(&t.graph(&host()));
+        near(t.name, &want, &logits(&load(&path)));
+        // A name nobody has heard of, made of the same blocks.
+        let plain = super::arch::facts(t.arch);
+        if (plain.delta_gate, plain.renormalize) == (super::arch::Facts::default().delta_gate, true) {
+            let renamed = Toy { arch: "somebody", ..t.clone() };
+            near(t.name, &want, &logits(&load(&renamed.file(false))));
+        }
+    }
+}
+
+/// First logits of each toy as the loaders this one replaced computed them
+/// (each family's own config, name table, module tree and wiring).
+#[test]
+fn the_toys_answer_as_the_family_loaders_did() {
+    let _path = steady();
+    for (name, want) in GOLDEN {
+        let t = Toy::all().into_iter().find(|t| t.name == name).unwrap();
+        let got = logits(&load(&t.file(false)));
+        let at = got.len() - super::toys::VOCAB;
+        near(name, &want, &got[at..at + 4]);
+    }
+}
+
+const GOLDEN: [(&str, [f32; 4]); 8] = [
+    ("plain", [0.40363204, -0.66901416, 0.5023711, 1.0213788]),
+    ("tied", [-5.834078, -6.2210026, 3.6975193, 2.8391554]),
+    ("conv", [-5.2162642, -5.8771987, -3.6952713, -1.6029]),
+    ("routed", [0.64715, -0.8965158, -0.18515041, 0.8640534]),
+    ("delta", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
+    ("delta_draft", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
+    ("delta_routed_draft", [0.18610352, -0.06232834, 0.22401455, 1.2696408]),
+    ("streams", [0.041870117, -0.41637328, 0.9506291, -0.68346107]),
+];
+
+fn refused(header: crate::gguf::tests::TestGguf, tensors: Vec<(String, Vec<u64>, Vec<f32>)>) -> String {
+    onboard_gguf(&write(header, tensors, false), &host(), Options::default()).err().expect("refused")
+}
+
+/// What no block takes is refused by its name: a tensor, a key, a missing
+/// part, another shape.
+#[test]
+fn what_no_block_takes_is_refused_by_name() {
+    for t in Toy::all() {
+        let mut more = stored(&t);
+        more.push(("blk.1.attn_mystery.weight".into(), vec![4, 4], vec![0.0; 16]));
+        let e = refused(t.header(), more);
+        assert!(e.contains("blk.1.attn_mystery.weight"), "{}: {e}", t.name);
+
+        let e = refused(t.header().kv_f32(&format!("{}.attention.mystery_scale", t.arch), 0.5), stored(&t));
+        assert!(e.contains("attention.mystery_scale"), "{}: {e}", t.name);
+
+        let mut fewer = stored(&t);
+        let last = t.x.layers.len() - 1;
+        let gone = format!("blk.{last}.attn_output.weight");
+        fewer.retain(|(n, ..)| *n != gone);
+        let e = refused(t.header(), fewer);
+        assert!(e.contains(&gone), "{}: {e}", t.name);
+
+        let mut other = stored(&t);
+        let table = other.iter_mut().find(|(n, ..)| n.ends_with("attn_k.weight")).unwrap();
+        table.1 = vec![table.1[1], table.1[0]];
+        let e = refused(t.header(), other);
+        assert!(e.contains("attn_k.weight"), "{}: {e}", t.name);
+    }
+}
+
+/// Settings that change the arithmetic are honoured or refused, not passed
+/// over.
+#[test]
+fn settings_no_block_honours_are_refused() {
+    let t = Toy::plain();
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    for (key, v) in [("logit_scale", 0.25), ("residual_scale", 0.5), ("embedding_scale", 12.0)] {
+        let e = refused(t.header().kv_f32(&k(key), v), stored(&t));
+        assert!(e.contains(key), "{e}");
+        // At the value that leaves the plain model it says nothing.
+        load(&write(t.header().kv_f32(&k(key), 1.0), stored(&t), false));
+    }
+    let e = refused(t.header().kv_str(&k("rope.scaling.type"), "yarn"), stored(&t));
+    assert!(e.contains("yarn"), "{e}");
+    let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
+    assert!(e.contains("128"), "{e}");
+    load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
+    let e = refused(Toy { arch: "gemma2", ..t.clone() }.header(), stored(&t));
+    assert!(e.contains("gemma2"), "{e}");
+}
+
+/// Matrices a converter stacked into one tensor load as the parts they are,
+/// blocks or floats.
+#[test]
+fn stacked_matrices_load_as_their_parts() {
+    let _path = steady();
+    let t = Toy::streams();
+    let stack = |blocks: bool| {
+        let mut all = stored(&t);
+        for (whole, [a, b]) in [
+            ("hc_attn_down_inject", ["hc_attn_down", "hc_attn_inject"]),
+            ("hc_ffn_down_inject", ["hc_ffn_down", "hc_ffn_inject"]),
+            ("attn_qkv_gate", ["attn_qkv", "attn_gate"]),
+            ("ssm_beta_alpha", ["ssm_beta", "ssm_alpha"]),
+        ] {
+            for l in 0..t.x.layers.len() + 1 {
+                let name = |f: &str| format!("blk.{l}.{f}.weight");
+                let mut take = |f: &str| all.iter().position(|(n, ..)| *n == name(f)).map(|i| all.remove(i));
+                let (Some((_, da, mut va)), Some((_, db, vb))) = (take(a), take(b)) else { continue };
+                va.extend(vb);
+                all.push((name(whole), vec![da[0], da[1] + db[1]], va));
+            }
+        }
+        write(t.header(), all, blocks)
+    };
+    near("floats", &logits(&t.graph(&host())), &logits(&load(&stack(false))));
+    // The stacks' heights differ from their parts', so not the same matrices
+    // are in blocks: near, by what 8 bits round.
+    let (a, b) = (logits(&load(&t.file(true))), logits(&load(&stack(true))));
+    let peak = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.1 * peak));
+}
+
+/// A family whose q and k rows are stored for adjacent rotary pairs computes
+/// what the same weights in the kernels' order do.
+#[test]
+fn adjacent_rotary_pairs_are_put_back() {
+    for (t, blocks) in [(Toy::plain(), false), (Toy::tied(), false), (Toy::plain(), true)] {
+        let mut all = stored(&t);
+        for (name, dims, v) in &mut all {
+            let Some(heads) = [("attn_q.", 2), ("attn_k.", 1)].iter().find(|(f, _)| name.contains(f)).map(|(_, h)| *h) else { continue };
+            // Row `2i + j` of a head is what the kernels want at `i + 16j`.
+            let row = if dims.len() == 2 { usize::try_from(dims[0]).unwrap() } else { 1 };
+            let from = v.clone();
+            for h in 0..heads {
+                for (i, j) in (0..16).flat_map(|i| [(i, 0), (i, 1)]) {
+                    let (to, at) = (h * 32 + 2 * i + j, h * 32 + i + 16 * j);
+                    v[to * row..(to + 1) * row].copy_from_slice(&from[at * row..(at + 1) * row]);
+                }
+            }
+        }
+        let theirs = Toy { arch: "llama", ..t.clone() };
+        near(t.name, &logits(&load(&t.file(blocks))), &logits(&load(&write(theirs.header(), all, blocks))));
+    }
+}
+
+/// A toy, and files of its weights stored in a rotated basis as Prism's
+/// converter stores them: one that says so, one that does not. Two
+/// projections are left plain: the contract is per weight.
+pub(super) fn folded() -> (Toy, PathBuf, PathBuf) {
+    use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
+    let mut t = Toy::delta();
+    t.x.output = Output::Head;
+    let d = t.x.delta.unwrap();
+    let block = 32u32;
+    let folded: Vec<String> = stored(&t)
+        .into_iter()
+        .map(|(n, ..)| n)
+        .filter(|n| {
+            let field = n.rsplitn(3, '.').nth(1).unwrap_or("");
+            ["attn_q", "attn_v", "attn_output", "attn_qkv", "ssm_out", "ffn_gate", "ffn_up", "ffn_down", "output"].contains(&field)
+        })
+        .collect();
+    let mut all = stored(&t);
+    let signs: Vec<(usize, Vec<f32>)> = [64usize, 128].map(|w| (w, mummu_mix::hadamard::sign_diagonal(w as u64 * 11 + 3, w))).to_vec();
+    let spec = HadamardSpec {
+        block: block as usize,
+        signs: signs.iter().cloned().collect(),
+        weights: folded.iter().cloned().collect(),
+        inverses: std::iter::once("token_embd.weight".to_string()).collect(),
+        gdn_v_grouped: true,
+    };
+    for (name, dims, v) in &mut all {
+        if !(spec.folds(name) || spec.inverts(name)) {
+            continue;
+        }
+        // A file's row is one output's weights over the inputs.
+        for row in v.chunks_exact_mut(usize::try_from(dims[0]).unwrap()) {
+            if name.ends_with("ssm_out.weight") {
+                let g = tiled_to_grouped_host(row, d.n_k_heads, d.n_v_heads, d.d_state);
+                row.copy_from_slice(&g);
+            }
+            spec.forward_host(row).unwrap();
+        }
+    }
+    let names: Vec<&str> = folded.iter().map(String::as_str).collect();
+    let ints = |v: &[f32]| -> Vec<i32> { v.iter().map(|&s| if s > 0.0 { 1 } else { -1 }).collect() };
+    let header = t
+        .header()
+        .kv_u32("prism.hadamard.version", 1)
+        .kv_u32("prism.hadamard.block_size", block)
+        .kv_str("prism.hadamard.transform", "normalized-sylvester-walsh-hadamard")
+        .kv_str("prism.hadamard.axis", "input-last-dimension")
+        .kv_str("prism.hadamard.sign_mode", "explicit")
+        .kv_i32_array("prism.hadamard.sign_widths", &[64, 128])
+        .kv_i32_array("prism.hadamard.sign_values", &signs.iter().flat_map(|(_, v)| ints(v)).collect::<Vec<_>>())
+        .kv_str_array("prism.hadamard.weight_names", &names)
+        .kv_str_array("prism.hadamard.inverse_weight_names", &["token_embd.weight"])
+        .kv_u32("prism.hadamard.gdn_v_grouped", 1);
+    let path = write(header, all.clone(), false);
+    let bare = write(t.header(), all, false);
+    (t, path, bare)
+}
+
+/// Weights stored in a rotated basis answer as the plain ones when the header
+/// says they are.
+#[test]
+fn a_folded_checkpoint_answers_as_the_plain_one() {
+    use crate::nn::hadamard::Fold;
+    let _serial = crate::flex::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (t, path, bare) = folded();
+    let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap();
+    let f = x.folded.expect("the contract is found");
+    assert!(f.head && f.table);
+    assert!(f.layers[0].has(Fold::Qkv) && !f.layers[0].has(Fold::Z) && f.layers[0].has(Fold::Out));
+    assert!(f.layers[1].has(Fold::Q) && !f.layers[1].has(Fold::K) && f.layers[1].has(Fold::V));
+    let want = logits(&t.graph(&host()));
+    near("folded", &want, &logits(&load(&path)));
+    // Without the contract the same weights are another model.
+    let bare = logits(&load(&bare));
+    assert!(want.iter().zip(&bare).any(|(a, b)| (a - b).abs() > 1e-2));
+}
+
+/// Experts one tensor each, as checkpoints keep them, beside stacked ones.
+fn unstacked(all: Vec<(String, Vec<u64>, Vec<f32>)>) -> Vec<(String, Vec<u64>, Vec<f32>)> {
+    all.into_iter()
+        .flat_map(|(n, d, v)| {
+            let Some(prefix) = n.strip_suffix("_exps.weight") else { return vec![(n, d, v)] };
+            let len = v.len() / usize::try_from(d[2]).unwrap();
+            v.chunks(len).enumerate().map(|(e, v)| (format!("{prefix}_exps.{e}.weight"), d[..2].to_vec(), v.to_vec())).collect()
+        })
+        .collect()
+}
+
+#[test]
+fn experts_in_tensors_of_their_own_are_the_same_rows() {
+    let t = Toy::routed();
+    near("unstacked", &logits(&t.graph(&host())), &logits(&load(&write(t.header(), unstacked(stored(&t)), false))));
+}
+
+/// `t` as a Hugging Face checkpoint in two shards.
+fn checkpoint(t: &Toy, config: &str) -> PathBuf {
+    let hf = |n: &str| -> String {
+        let n = match n {
+            "token_embd.weight" => return "model.embed_tokens.weight".into(),
+            "output_norm.weight" => return "model.norm.weight".into(),
+            "token_embd_norm.weight" => return "model.embedding_norm.weight".into(),
+            "output.weight" => return "lm_head.weight".into(),
+            n => n.replace("blk.", "model.layers."),
+        };
+        let conv = t.arch == "lfm2";
+        let mut n = n.replace(".attn_output.", if conv { ".self_attn.out_proj." } else { ".self_attn.o_proj." });
+        for p in ["q", "k", "v"] {
+            let norm = if conv { "layernorm" } else { "norm" };
+            n = n.replace(&format!(".attn_{p}_norm."), &format!(".self_attn.{p}_{norm}.")).replace(&format!(".attn_{p}."), &format!(".self_attn.{p}_proj."));
+        }
+        n = n.replace(".attn_norm.", if conv { ".operator_norm." } else { ".input_layernorm." });
+        n = n.replace(".ffn_norm.", if conv { ".ffn_norm." } else { ".post_attention_layernorm." });
+        for (p, w) in [("gate", "w1"), ("down", "w2"), ("up", "w3")] {
+            let dense = if conv { format!(".feed_forward.{w}.") } else { format!(".mlp.{p}_proj.") };
+            n = n.replace(&format!(".ffn_{p}."), &dense);
+            for e in 0..4 {
+                n = n.replace(&format!(".ffn_{p}_exps.{e}."), &format!(".mlp.experts.{e}.{p}_proj."));
+            }
+        }
+        n.replace(".ffn_gate_inp.", ".mlp.gate.").replace(".shortconv.conv.", ".conv.conv.").replace(".shortconv.", ".conv.")
+    };
+    let dir = write(t.header(), [], false).parent().unwrap().to_path_buf();
+    let all = unstacked(stored(t));
+    let half = all.len() / 2;
+    let mut index = serde_json::Map::new();
+    for (i, part) in [&all[..half], &all[half..]].into_iter().enumerate() {
+        let file = format!("model-0000{}-of-00002.safetensors", i + 1);
+        let (mut header, mut payload) = (serde_json::Map::new(), Vec::<u8>::new());
+        for (n, d, v) in part {
+            let mut shape: Vec<u64> = d.iter().rev().copied().collect();
+            if n.contains("shortconv.conv.") {
+                shape.insert(1, 1);
+            }
+            let start = payload.len();
+            payload.extend(v.iter().flat_map(|v| v.to_le_bytes()));
+            header.insert(hf(n), serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [start, payload.len()] }));
+            index.insert(hf(n), file.clone().into());
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend(header);
+        bytes.extend(payload);
+        std::fs::write(dir.join(file), bytes).unwrap();
+    }
+    std::fs::write(dir.join("model.safetensors.index.json"), serde_json::json!({ "weight_map": index }).to_string()).unwrap();
+    std::fs::write(dir.join("config.json"), config).unwrap();
+    dir
+}
+
+fn config(t: &Toy, more: &str) -> String {
+    let theta = if t.arch == "lfm2" { r#""rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "norm_eps": 1e-6"# } else { r#""rope_theta": 10000.0, "rms_norm_eps": 1e-6"# };
+    format!(
+        r#"{{"model_type": "{}", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 32, "max_position_embeddings": 512, "eos_token_id": [0, 7], {theta} {more}}}"#,
+        t.arch
+    )
+}
+
+/// A checkpoint directory is the model its GGUF is: names, shards, stacked
+/// and single experts, the depthwise kernel's extra axis.
+#[test]
+fn a_checkpoint_directory_is_the_model_its_gguf_is() {
+    let _path = steady();
+    for (t, more) in [
+        (Toy::plain(), r#", "tie_word_embeddings": false, "sliding_window": 128, "use_sliding_window": false"#),
+        (Toy::tied(), r#", "tie_word_embeddings": true, "rope_scaling": null"#),
+        (Toy::conv(), r#", "conv_L_cache": 3"#),
+        (Toy::routed(), r#", "num_experts": 4, "num_experts_per_tok": 2, "norm_topk_prob": false"#),
+    ] {
+        let dir = checkpoint(&t, &config(&t, more));
+        let g = onboard_dir(&dir, &host()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
+        assert_eq!(g.eos, [0, 7], "{}: every stop id", t.arch);
+        near(t.arch, &logits(&t.graph(&host())), &logits(&g));
+        // Up to the final norm: what the head of the whole model reads.
+        let trunk = onboard_trunk(&dir, &host()).unwrap();
+        let hidden = |g: &Graph| {
+            let h = g.hidden(&IDS, 0, &mut g.fresh_cache(), &host());
+            let [_, t, d] = h.dims();
+            values(h.reshape([t, d]))
+        };
+        near(t.arch, &hidden(&g), &hidden(&trunk));
+    }
+}
+
+#[test]
+fn a_checkpoints_settings_are_honoured_or_refused() {
+    let t = Toy::tied();
+    let why = |more: &str| onboard_dir(&checkpoint(&t, &config(&t, more)), &host()).err().expect("refused").to_string();
+    for (more, says) in [
+        (r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#, "linear"),
+        (r#", "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0}"#, "yarn"),
+        (r#", "rope_parameters": {"rope_type": "default", "rope_theta": 5000.0}"#, "twice"),
+        (r#", "sliding_window": 128"#, "128"),
+        (r#", "sliding_window": 128, "use_sliding_window": true"#, "128"),
+        (r#", "hidden_act": "gelu""#, "gelu"),
+        (r#", "tie_word_embeddings": false"#, "not tied"),
+    ] {
+        let e = why(more);
+        assert!(e.contains(says), "{more}: {e}");
+    }
+}
+
+/// Feature tests read these off the graph or the header, not off a name.
+#[test]
+fn a_layers_kind_follows_from_its_tensors() {
+    let of = |t: Toy| Features::of(&GgufFile::open(&t.file(false)).unwrap()).unwrap();
+    let x = of(Toy::mixture());
+    assert!(matches!(x.layers[0], super::features::Layer { mixer: Mixer::ShortConv { kernel: 3 }, ffn: FeedForward::Routed { shared: Some(_), .. }, .. }));
+    assert_eq!(x.layers[1].mixer, Mixer::DeltaNet);
+    let Mixer::Attention(gated) = x.layers[2].mixer else { panic!("attention") };
+    assert!(gated.output_gate && gated.qk_norm == Some(QkNorm::Head) && !gated.bias);
+    let Mixer::Attention(plain) = of(Toy::plain()).layers[0].mixer else { panic!("attention") };
+    assert!(plain.bias && plain.qk_norm.is_none() && !plain.output_gate);
+    let Mixer::Attention(whole) = of(Toy::routed()).layers[0].mixer else { panic!("attention") };
+    assert_eq!(whole.qk_norm, Some(QkNorm::Projection));
+}
+
+/// Architectures are known by name in [`super::arch`] alone: no other code of
+/// the graph path, the tuner or the kernels compares against one.
+#[test]
+fn family_names_appear_in_the_table_only() {
+    // By task or format, not by architecture: the model catalogue, chat
+    // formats, tokenizer splits, image projectors; and what is not a language model.
+    let apart = ["onboard/arch.rs", "registry.rs", "chat.rs", "tokenizer.rs", "template.rs", "tok_config.rs", "manage.rs", "vision.rs"];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let (mut dirs, mut seen) = (vec![root.clone()], 0);
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let name = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+            if !name.ends_with(".rs") || apart.contains(&name.as_str()) || name.contains("tests.rs") || name.ends_with("toys.rs") {
+                continue;
+            }
+            seen += 1;
+            let text = std::fs::read_to_string(&p).unwrap();
+            // Tests may name a model; they stand last in a file.
+            let end = ["mod ", "pub(crate) mod ", "pub mod "].iter().filter_map(|m| text.find(&format!("#[cfg(test)]\n{m}"))).min();
+            let code = &text[..end.unwrap_or(text.len())];
+            for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
+                let named = ["\"qwen", "\"lfm", "\"olmoe", "\"llama", "\"gemma", "\"mistral", "qwen4exp."].iter().find(|n| line.contains(**n));
+                assert!(named.is_none(), "{name}:{}: {line}", i + 1);
+            }
+        }
+    }
+    assert!(seen > 50, "the sources are there");
+}

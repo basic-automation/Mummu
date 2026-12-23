@@ -12,7 +12,6 @@ use std::path::PathBuf;
 
 use mummu::chat::{ChatMl, ToolSpec, Turn, parse_tool_calls_lfm};
 use mummu::models::CausalLm;
-use mummu::models::lfm2;
 use tokenizers::Tokenizer;
 
 fn lfm2_dir() -> Option<PathBuf> {
@@ -51,7 +50,7 @@ async fn lfm2_emits_a_parseable_pythonic_tool_call() {
         .to_vec();
 
     let device = mummu::backend::gpu_device();
-    let loaded = lfm2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let ids = loaded
         .greedy_generate(&prompt, 128, &device)
         .await

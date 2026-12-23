@@ -175,7 +175,8 @@ impl Sources {
         Ok(())
     }
 
-    fn expert(&self, x: &Experts, layer: usize, e: usize, rank: u16) -> Result<DeviceExpert, String> {
+    fn expert(&self, x: &Experts, row: usize, e: usize, rank: u16) -> Result<DeviceExpert, String> {
+        let layer = x.layer(row).ok_or_else(|| format!("the pack has no row {row} of experts"))?;
         let precision = [self.floats, Precision::Q8, Precision::Q4][usize::from(rank.min(RANKS - 1))];
         x.load(layer, e, Tier { device: 0, precision }, &crate::backend::cpu_device())
     }

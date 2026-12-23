@@ -15,7 +15,6 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use mummu::models::qwen35;
 use mummu::pack::Pack;
 use mummu::partition::{DEFAULT_CLUSTERS, partition_pack};
 
@@ -38,23 +37,11 @@ fn main() {
         eprintln!("{} is already partitioned", dir.display());
         return;
     }
-    let names = match pack.manifest.architecture.as_str() {
-        "qwen35" => {
-            let header = pack.header().unwrap_or_else(|e| {
-                eprintln!("header: {e}");
-                std::process::exit(1);
-            });
-            let cfg = qwen35::Qwen35Config::from_gguf(&header).unwrap_or_else(|e| {
-                eprintln!("qwen35 config: {e}");
-                std::process::exit(1);
-            });
-            qwen35::ffn_names(cfg.num_layers)
-        }
-        other => {
-            eprintln!("no FFN partitioner for architecture {other:?}");
-            std::process::exit(1);
-        }
-    };
+    let layers = pack.header().and_then(|h| mummu::onboard::features::Features::of(&h)).map(|x| x.layers.len()).unwrap_or_else(|e| {
+        eprintln!("header: {e}");
+        std::process::exit(1);
+    });
+    let names = mummu::partition::ffn_names(layers);
     let started = Instant::now();
     partition_pack(&mut pack, &names, clusters, |i, n| {
         eprintln!("  layer {i}/{n}  ({:.0}s)", started.elapsed().as_secs_f32());

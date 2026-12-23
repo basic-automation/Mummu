@@ -210,7 +210,7 @@ async fn hub_fetches_and_runs_lfm2_230m_on_cpu() {
     }
 
     let device = mummu::backend::cpu_device();
-    let loaded = mummu::models::lfm2::load_from_dir(&dir, &device).expect("checked load");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("checked load");
     let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer loads");
     let raw = mummu::chat::ChatMl::lfm2().render(&[mummu::chat::Turn::user(
         "What is 2 + 2? Answer in one short sentence.",

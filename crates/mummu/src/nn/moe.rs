@@ -1,21 +1,21 @@
-//! Sparse mixture-of-experts `SwiGLU` feed-forward (OLMoE-style): a softmax
-//! top-k router over a bank of `SwiGLU` experts stored as **fused 3-D tensors**
-//! — exactly the GGUF `ffn_{gate,up,down}_exps` layout, so a checkpoint's
-//! expert bank loads as one tensor per projection instead of `num_experts`
-//! separate matrices.
+//! The expert pool: what every feed-forward part runs through. A routed
+//! layer's experts and a dense layer's clusters are units of its rows, each
+//! wherever placement put it; [`route_logits`] says which tokens run which.
 //!
-//! First cut is **dense-mask compute**: every expert processes every token and
-//! the router's sparse weight row (zero for the unrouted experts) scales the
-//! results away. That wastes `1 - k/E` of the FLOPs but keeps the whole
-//! forward on-device (no data-dependent gather, no host readback of routing
-//! decisions) and is numerically identical to the sparse formulation. A
-//! gather-based path is a perf follow-up, not a correctness one.
+//! The dense-mask mixture at the top (`SparseMoe`, every expert over every
+//! token) and the one over separate experts exist for the tests: the
+//! arithmetic the pool is held to.
 
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig};
-use burn::tensor::{DType, Device, Distribution, Int, Tensor, TensorData, activation};
-use mummu_num::{f64_from_u64, f64_from_usize, trunc_u64};
+use burn::nn::Linear;
+use burn::tensor::{DType, Device, Tensor, TensorData, activation};
+#[cfg(test)]
+use burn::{nn::LinearConfig, tensor::{Distribution, Int}};
+#[cfg(test)]
+use mummu_num::f64_from_usize;
+use mummu_num::{f64_from_u64, trunc_u64};
 
+#[cfg(test)]
 /// The expert bank: `num_experts` `SwiGLU` MLPs as three fused params in
 /// `[experts, out, in]` layout (the row-major twin of ggml's
 /// `ffn_*_exps.weight`). Forward transposes lazily; no per-expert modules.
@@ -29,6 +29,7 @@ pub struct MoeExperts {
     pub down: Param<Tensor<3>>,
 }
 
+#[cfg(test)]
 /// Router + expert bank. Field names follow the HF `Olmoe` checkpoint layout
 /// (`mlp.gate` is the router Linear, `mlp.experts` the bank).
 #[derive(Module, Debug)]
@@ -38,6 +39,7 @@ pub struct SparseMoe {
     pub experts: MoeExperts,
 }
 
+#[cfg(test)]
 /// Shape config for [`SparseMoe`].
 #[derive(Debug, Clone)]
 pub struct SparseMoeConfig {
@@ -49,6 +51,7 @@ pub struct SparseMoeConfig {
     pub num_experts_per_tok: usize,
 }
 
+#[cfg(test)]
 impl SparseMoeConfig {
     /// Initialize the module (random weights; real weights come from import).
     ///
@@ -99,6 +102,7 @@ impl SparseMoeConfig {
     }
 }
 
+#[cfg(test)]
 impl SparseMoe {
     /// `[b, t, hidden]` → `[b, t, hidden]`.
     ///
@@ -220,6 +224,7 @@ impl ExpertWeights {
     }
 }
 
+#[cfg(test)]
 /// The P9 `MoE` variant of [`SparseMoe`]: the same router, but experts as
 /// separate (typically quantized) weight triples and **routed** compute.
 ///
@@ -235,6 +240,7 @@ pub struct SparseMoePerExpert {
     pub experts: Vec<ExpertWeights>,
 }
 
+#[cfg(test)]
 impl SparseMoePerExpert {
     /// `[b, t, hidden]` → `[b, t, hidden]`. Router math identical to
     /// [`SparseMoe::forward`]; expert compute is gather → three 2-D
@@ -373,62 +379,6 @@ impl SparseMoePerExpert {
             out = out.select_assign(0, rows_t, y.mul(scale), burn::tensor::IndexingUpdateOp::Add);
         }
         out
-    }
-}
-
-/// A sparse `MoE` feed-forward whose expert weights are either one fused
-/// float bank ([`SparseMoe`], dense-mask compute) or separate, possibly
-/// quantized, triples ([`SparseMoePerExpert`], routed compute — optionally
-/// through an [`ExpertPool`]). A model holds this and never branches on the
-/// storage itself: the import decides the variant, the forward is one call.
-#[derive(Module, Debug)]
-pub enum MoeFfn {
-    Fused(SparseMoe),
-    PerExpert(SparseMoePerExpert),
-}
-
-impl MoeFfn {
-    /// `[b, t, hidden]` → `[b, t, hidden]`. With `pool = Some((pool, layer))`
-    /// a per-expert layer's experts execute in the pool (its own experts are
-    /// placeholders then); a fused layer ignores the pool.
-    #[must_use]
-    pub fn forward(
-        &self,
-        x: Tensor<3>,
-        top_k: usize,
-        norm_topk_prob: bool,
-        pool: Option<(&ExpertPool, usize)>,
-    ) -> Tensor<3> {
-        match (self, pool) {
-            (Self::Fused(m), _) => m.forward(x, top_k, norm_topk_prob),
-            (Self::PerExpert(m), Some((pool, layer))) => m.forward_pooled(x, pool.top_k(top_k), norm_topk_prob, pool, layer),
-            (Self::PerExpert(m), None) => m.forward(x, top_k, norm_topk_prob),
-        }
-    }
-
-    /// The routing projection, whichever way the experts are stored.
-    #[must_use]
-    pub fn router(&self) -> &Linear {
-        match self {
-            Self::Fused(m) => &m.gate,
-            Self::PerExpert(m) => &m.gate,
-        }
-    }
-
-    /// Mutable [`Self::router`], for importers.
-    pub fn router_mut(&mut self) -> &mut Linear {
-        match self {
-            Self::Fused(m) => &mut m.gate,
-            Self::PerExpert(m) => &mut m.gate,
-        }
-    }
-
-    /// The per-expert triples, `None` for a fused bank.
-    pub fn experts_mut(&mut self) -> Option<&mut Vec<ExpertWeights>> {
-        match self {
-            Self::Fused(_) => None,
-            Self::PerExpert(m) => Some(&mut m.experts),
-        }
     }
 }
 

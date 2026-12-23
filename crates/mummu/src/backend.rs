@@ -163,7 +163,7 @@ fn race_probe(device: &burn::tensor::Device) -> Option<f64> {
         let ctx = 256;
         let dtype = float_dtype(&device);
         // Block-quantized, as a quantized checkpoint's linears sit on a GPU
-        // (import::load_policy), and projected through the same op.
+        // (onboard::weights), and projected through the same op.
         let ws: Vec<Tensor<2>> = (0..8)
             .map(|_| {
                 let w = Tensor::<2>::random(

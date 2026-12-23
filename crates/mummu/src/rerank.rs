@@ -1,7 +1,7 @@
 //! Cross-encoder reranking with the Qwen3-Reranker family.
 //!
 //! A Qwen3-Reranker checkpoint *is* a Qwen3 causal LM — the arch
-//! [`crate::models::qwen3`] already runs and parity-verifies — asked one
+//! [`crate::onboard`] already runs and parity-verifies — asked one
 //! question per (query, document) pair: does this document meet the
 //! requirement, "yes" or "no"? The relevance score is the probability the
 //! model puts on "yes" against "no" at the first answer position,
@@ -10,7 +10,7 @@
 //! module reports before its identity activation.
 //!
 //! Only two of the 151 669 head rows are ever read, so the head projection
-//! is restricted to them ([`LoadedQwen3::head_rows`]); everything else is the
+//! is restricted to them ([`Graph::head_rows`]); everything else is the
 //! ordinary prefill.
 //!
 //! The prompt is the checkpoint's own: the exact bytes its
@@ -26,7 +26,8 @@ use serde_json::Value;
 use tokenizers::Tokenizer;
 
 use crate::import::ImportError;
-use crate::models::qwen3::{self, LoadedQwen3};
+use crate::embed::Pooling;
+use crate::onboard::{Graph, pool};
 
 /// The system turn every Qwen3-Reranker prompt opens with.
 pub const SYSTEM: &str = "Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".";
@@ -76,7 +77,7 @@ pub struct Score {
 
 /// A loaded Qwen3-Reranker.
 pub struct Reranker {
-    lm: LoadedQwen3,
+    lm: Graph,
     tokenizer: Tokenizer,
     yes: u32,
     no: u32,
@@ -169,11 +170,8 @@ impl Reranker {
         let prefix_ids = encode(&prefix())?;
         let suffix_ids = encode(SUFFIX)?;
 
-        let lm = qwen3::load_from_dir(dir, device)?;
-        let positions = lm
-            .config
-            .max_position_embeddings
-            .unwrap_or(MAX_RERANK_TOKENS);
+        let lm = crate::onboard::onboard_dir(dir, device)?;
+        let positions = lm.max_positions.unwrap_or(MAX_RERANK_TOKENS);
         let max_tokens = positions.min(MAX_RERANK_TOKENS);
         if prefix_ids.len() + suffix_ids.len() + 16 > max_tokens {
             return Err(inconsistent(
@@ -250,7 +248,7 @@ impl Reranker {
         device: &Device,
     ) -> Result<(f32, usize), String> {
         let (ids, _) = self.prompt_ids(query, document, instruction)?;
-        let hidden = self.lm.last_hidden(&ids, device);
+        let hidden = pool::pooled(&self.lm, &ids, Pooling::LastToken, device);
         let logits = self
             .lm
             .head_rows(hidden, &[self.no, self.yes], device)

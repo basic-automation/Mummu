@@ -30,7 +30,6 @@ use std::path::PathBuf;
 
 use gguf_compare::{compare_against_llama_cpp, next_port};
 use mummu::backend::inventory;
-use mummu::models::{qwen2, qwen3};
 
 /// Max |Δlogprob| for the f16 legs. The f32 legs run at 7.5e-1 against
 /// measured 2.66e-1 (Qwen2) / 4.02e-1 (Qwen3); f16 adds its own rounding on
@@ -86,7 +85,7 @@ async fn qwen2_q4_gguf_matches_llama_cpp_in_f16() {
         next_port(PORT_BASE),
         LOGPROB_ABS_TOLERANCE,
         &f16,
-        |p, d| qwen2::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         |user| {
             mummu::chat::ChatMl::qwen2().render(&[
                 mummu::chat::Turn::system("You are a helpful assistant."),
@@ -111,7 +110,7 @@ async fn qwen3_q4_gguf_matches_llama_cpp_in_f16() {
         next_port(PORT_BASE),
         LOGPROB_ABS_TOLERANCE,
         &f16,
-        |p, d| qwen3::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         |user| {
             mummu::chat::ChatMl::qwen2().render(&[
                 mummu::chat::Turn::system("You are a helpful assistant."),

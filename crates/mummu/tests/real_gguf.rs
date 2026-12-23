@@ -14,7 +14,8 @@ use mummu::attn_config::{RopeScaling, sliding_window_from_gguf};
 use mummu::backend::use_gpu;
 use mummu::gguf::{GgmlType, GgufFile, GgufValue};
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
+use mummu::onboard::features::Features;
+use mummu::onboard::Graph;
 use mummu_num::f64_from_u64;
 
 fn gguf_path() -> Option<PathBuf> {
@@ -90,7 +91,7 @@ fn real_qwen2_gguf_header_parses_and_describes_the_model() {
 /// The attention-shaping half of the same header: a llama.cpp GGUF declares
 /// `<arch>.rope.scaling.*` and `<arch>.attention.sliding_window` only for
 /// models that use them, so the zoo's own files must parse to "no scaling, no
-/// window" — and `Qwen2Config::from_gguf` must accept them. Header-only, so it
+/// window" — and `Features::of` must accept them. Header-only, so it
 /// needs no GPU and no dequantization.
 #[test]
 #[ignore = "needs a local GGUF model file (MUMMU_GGUF_PATH)"]
@@ -113,12 +114,11 @@ fn real_qwen2_gguf_header_declares_no_rope_scaling_and_no_window() {
     );
 
     // And the whole config still parses through the new validation.
-    let cfg = qwen2::Qwen2Config::from_gguf(&f).expect("gguf config parses");
-    assert!(cfg.rope_scaling.is_none() && cfg.sliding_window.is_none());
-    assert_eq!(cfg.hidden_size, 1536, "Qwen2.5-1.5B hidden size");
+    let x = Features::of(&f).expect("the header's features");
+    assert_eq!(x.hidden, 1536, "Qwen2.5-1.5B hidden size");
     eprintln!(
         "[real_gguf] context_length = {:?} · theta {}",
-        cfg.max_position_embeddings, cfg.rope_theta
+        x.max_positions, x.rope.theta
     );
 }
 
@@ -385,7 +385,6 @@ fn real_lfm2_gguf_tokenizer_matches_the_hf_tokenizer() {
 #[tokio::test]
 #[ignore = "needs the local LFM2.5 GGUF (MUMMU_LFM2_GGUF_PATH) + safetensors dir (MUMMU_LFM2_DIR) + GPU"]
 async fn real_lfm2_gguf_loads_and_decodes_on_gpu() {
-    use mummu::models::lfm2;
     let Some(path) = lfm2_gguf_path() else {
         panic!("set MUMMU_LFM2_GGUF_PATH to the lfm2.5-1.2b q4_k_m gguf");
     };
@@ -407,15 +406,10 @@ async fn real_lfm2_gguf_loads_and_decodes_on_gpu() {
         .get_ids()
         .to_vec();
 
-    let gguf_model = lfm2::load_from_gguf(&path, &device).expect("gguf load is checked");
-    assert_eq!(gguf_model.config.num_hidden_layers, 16);
+    let gguf_model = mummu::onboard::open(&path, &device).expect("gguf load is checked");
+    assert_eq!(gguf_model.state.len(), 16);
     assert_eq!(
-        gguf_model
-            .config
-            .layer_types
-            .iter()
-            .filter(|t| *t == "conv")
-            .count(),
+        gguf_model.state.iter().filter(|k| **k == mummu::onboard::StateKind::Conv).count(),
         10,
         "the 1.2B is 10 conv + 6 attention"
     );
@@ -427,7 +421,7 @@ async fn real_lfm2_gguf_loads_and_decodes_on_gpu() {
     eprintln!("[real_gguf/lfm2] Q4_K_M greedy: {text:?}");
     assert!(text.contains('4'), "expected the answer 4 in: {text:?}");
 
-    let logits_of = |m: &lfm2::LoadedLfm2| -> Vec<f32> {
+    let logits_of = |m: &Graph| -> Vec<f32> {
         let mut cache = m.new_cache();
         m.forward(&prompt, 0, &mut cache, &device)
             .into_data()
@@ -436,7 +430,7 @@ async fn real_lfm2_gguf_loads_and_decodes_on_gpu() {
     };
     let gguf_logits = logits_of(&gguf_model);
     drop(gguf_model);
-    let st_model = lfm2::load_from_dir(&dir, &device).expect("safetensors load");
+    let st_model = mummu::onboard::onboard_dir(&dir, &device).expect("safetensors load");
     let st_logits = logits_of(&st_model);
     drop(st_model);
 
@@ -496,9 +490,9 @@ async fn real_qwen2_gguf_loads_and_decodes_on_gpu() {
         .to_vec();
 
     // Leg 1: the GGUF-loaded model decodes a coherent, correct answer.
-    let gguf_model = qwen2::load_from_gguf(&path, &device).expect("gguf load is checked");
-    assert_eq!(gguf_model.config.vocab_size, 151_936);
-    assert_eq!(gguf_model.config.num_hidden_layers, 28);
+    let gguf_model = mummu::onboard::open(&path, &device).expect("gguf load is checked");
+    assert_eq!(gguf_model.vocab, 151_936);
+    assert_eq!(gguf_model.state.len(), 28);
     let ids = gguf_model
         .greedy_generate(&prompt, 32, &device)
         .await
@@ -507,7 +501,7 @@ async fn real_qwen2_gguf_loads_and_decodes_on_gpu() {
     eprintln!("[real_gguf] Q4_K_M greedy: {text:?}");
     assert!(text.contains('4'), "expected the answer 4 in: {text:?}");
 
-    let logits_of = |m: &qwen2::LoadedQwen2| -> Vec<f32> {
+    let logits_of = |m: &Graph| -> Vec<f32> {
         let mut cache = m.new_cache();
         m.forward(&prompt, 0, &mut cache, &device)
             .into_data()
@@ -528,7 +522,7 @@ async fn real_qwen2_gguf_loads_and_decodes_on_gpu() {
     // loads (drop first) keep peak VRAM at one model.
     let gguf_logits = logits_of(&gguf_model);
     drop(gguf_model);
-    let st_model = qwen2::load_from_dir(&dir, &device).expect("safetensors load");
+    let st_model = mummu::onboard::onboard_dir(&dir, &device).expect("safetensors load");
     let st_logits = logits_of(&st_model);
     drop(st_model);
 

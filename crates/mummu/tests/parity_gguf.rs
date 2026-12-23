@@ -25,7 +25,6 @@ use std::path::PathBuf;
 use gguf_compare::{compare_against_llama_cpp, next_port};
 
 use mummu::gguf::GgufFile;
-use mummu::models::{lfm2, olmoe, qwen2, qwen3};
 
 /// Max |Δlogprob| over the top-k between our load (weights dequantized to f32
 /// once, wgpu compute) and llama.cpp on the SAME `Q4_K_M` file (CPU kernels
@@ -58,7 +57,7 @@ async fn qwen2_q4_gguf_matches_llama_cpp_on_the_same_file() {
         next_port(PORT_BASE),
         LOGPROB_ABS_TOLERANCE,
         &mummu::backend::gpu_device(),
-        |p, d| qwen2::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         |user| {
             mummu::chat::ChatMl::qwen2().render(&[
                 mummu::chat::Turn::system("You are a helpful assistant."),
@@ -83,7 +82,7 @@ async fn qwen3_q4_gguf_matches_llama_cpp_on_the_same_file() {
         next_port(PORT_BASE),
         LOGPROB_ABS_TOLERANCE,
         &mummu::backend::gpu_device(),
-        |p, d| qwen3::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         |user| {
             mummu::chat::ChatMl::qwen2().render(&[
                 mummu::chat::Turn::system("You are a helpful assistant."),
@@ -107,7 +106,7 @@ async fn lfm2_q4_gguf_matches_llama_cpp_on_the_same_file() {
         next_port(PORT_BASE),
         LOGPROB_ABS_TOLERANCE,
         &mummu::backend::gpu_device(),
-        |p, d| lfm2::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         |user| mummu::chat::ChatMl::lfm2().render(&[mummu::chat::Turn::user(user)]),
     )
     .await;
@@ -149,7 +148,7 @@ async fn olmoe_q4_gguf_matches_llama_cpp_on_the_same_file() {
         LOGPROB_ABS_TOLERANCE,
         // The host, not the card: the ~28 GB f32 build does not fit 16 GiB.
         &mummu::backend::cpu_device(),
-        |p, d| olmoe::load_from_gguf(p, d).expect("gguf load checked"),
+        |p, d| mummu::onboard::open(p, d).expect("gguf load checked"),
         move |user| format!("{bos}<|user|>\n{user}\n<|assistant|>\n"),
     )
     .await;
