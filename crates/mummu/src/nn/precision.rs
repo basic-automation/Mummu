@@ -65,6 +65,16 @@ pub fn register(id: ParamId, w: Tensor<2>, group: &str) {
     }
 }
 
+/// Forget the sites of `ids`: their model is gone, and a site holds its
+/// weight.
+pub fn unregister(ids: &[ParamId]) {
+    if let Ok(mut r) = registry().write() {
+        for s in ids.iter().filter_map(|id| r.remove(id)) {
+            s.set_mode(FLOAT);
+        }
+    }
+}
+
 /// Register every convertible 2-D float param of `m` under `group`.
 pub fn register_module<M: Module>(m: &M, group: &str) {
     struct V<'a>(&'a str);

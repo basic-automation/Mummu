@@ -55,12 +55,14 @@ impl std::fmt::Debug for Sources {
     }
 }
 
-/// A linear weight stored at an integer level. Not a router: it decides
-/// which experts run, so it is never rounded.
+/// A linear weight with a lower level worth having. Not a router: it decides
+/// which experts run, so it is never rounded. Not a ternary source's: its
+/// own values are the smallest level it has, and the others only round them.
 fn choosable(e: &TensorEntry) -> bool {
     matches!(e.role, Role::Linear | Role::Expert { .. })
         && !e.name.contains("ffn_gate_inp")
-        && [Precision::Q2, Precision::Q4, Precision::Q8].iter().any(|p| e.precisions.contains_key(p))
+        && !e.precisions.contains_key(&Precision::Q2)
+        && [Precision::Q4, Precision::Q8].iter().any(|p| e.precisions.contains_key(p))
 }
 
 fn numel(e: &TensorEntry) -> u64 {
@@ -193,5 +195,26 @@ impl Sources {
             Some((_, &i)) => Err(format!("'{}' is in no part of the graph, so it was never read", self.pack.manifest.tensors[i].name)),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pack::Blob;
+
+    /// A ternary weight has one level, its own; a float one has all three; a
+    /// router and a vector are never rounded.
+    #[test]
+    fn only_a_lower_level_worth_having_is_a_choice() {
+        let entry = |name: &str, role, levels: &[Precision]| {
+            let blob = Blob { values_offset: 0, values_len: 64, scales_offset: 0, scales_len: 0 };
+            TensorEntry { name: name.into(), role, shape: vec![64, 64], precisions: levels.iter().map(|&p| (p, blob)).collect() }
+        };
+        use Precision::{F16, F32, Q2, Q4 as P4, Q8 as P8};
+        assert!(choosable(&entry("blk.0.ffn_up.weight", Role::Linear, &[P4, P8, F16, F32])));
+        assert!(!choosable(&entry("blk.0.ffn_up.weight", Role::Linear, &[Q2, P4, P8])));
+        assert!(!choosable(&entry("blk.0.ffn_gate_inp.weight", Role::Linear, &[P4, P8, F32])));
+        assert!(!choosable(&entry("blk.0.attn_norm.weight", Role::Vector, &[F32])));
     }
 }
