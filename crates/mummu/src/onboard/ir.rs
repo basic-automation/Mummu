@@ -34,13 +34,7 @@ pub enum Origin {
     Partitioned { score: f32 },
 }
 
-/// Rotary position embedding of an attention node.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rope {
-    /// Rotated width per head (`head_dim` unless partial `RoPE`).
-    pub dim: usize,
-    pub theta: f32,
-}
+pub use crate::nn::{Gate, Rope};
 
 /// Which attention the node runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,15 +87,6 @@ impl Folds {
     pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
         crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
     }
-}
-
-/// How a [`RoutedFfn`] turns router logits into expert members.
-#[derive(Clone, Copy)]
-pub enum Gate {
-    /// Softmax → top-k (optionally renormalized), on the router's device
-    /// through the shared linear path; members run through
-    /// [`ExpertPool::run_layer`], each where it lives.
-    Softmax { norm_topk_prob: bool },
 }
 
 /// A routed mixture — every native `MoE` — whose experts, routed AND
@@ -203,6 +188,8 @@ pub enum Block {
     /// Learned absolute positions `past..past + t` added (a sliced table,
     /// `t` from the input).
     PosSlice(Embedding),
+    /// Every value times a constant.
+    Scale(f32),
     /// Hyper-connection stream expansion: `[b, t, E]` → `H` identical
     /// stream-major copies `[b, t, H·E]` (the residual's start).
     HcExpand { streams: usize },
@@ -275,6 +262,7 @@ impl Block {
             Self::Conv(_) => "conv",
             Self::Transpose => "transpose",
             Self::PosSlice(_) => "pos_slice",
+            Self::Scale(_) => "scale",
             Self::HcExpand { .. } => "hc_expand",
             Self::HcMix(_) => "hc_mix",
             Self::HcCombine { .. } => "hc_combine",

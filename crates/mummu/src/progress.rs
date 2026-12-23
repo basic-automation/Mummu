@@ -617,10 +617,23 @@ impl Snapshot {
 /// the tests below.
 #[cfg(test)]
 pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
-    static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// [`test_serial`] for a load of any other test: `None` while a test has the
+/// state to itself, and the load then leaves it alone.
+#[cfg(test)]
+pub(crate) fn test_turn() -> Option<MutexGuard<'static, ()>> {
+    match SERIAL.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(g)) => Some(g.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Read the current state. Cheap: nine relaxed loads and one short `String`

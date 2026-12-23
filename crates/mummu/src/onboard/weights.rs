@@ -84,6 +84,9 @@ pub struct FileWeights<'a> {
     repack: QuantPolicy,
     done: u64,
     bytes: u64,
+    /// The progress state is one a process, and tests run side by side.
+    #[cfg(test)]
+    turn: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl<'a> FileWeights<'a> {
@@ -105,7 +108,15 @@ impl<'a> FileWeights<'a> {
             }
         }
         let wants = x.tensors();
-        crate::progress::begin(crate::progress::Phase::Loading, wants.len() as u64, crate::progress::Unit::Tensors);
+        #[cfg(test)]
+        let turn = crate::progress::test_turn();
+        #[cfg(test)]
+        let counts = turn.is_some();
+        #[cfg(not(test))]
+        let counts = true;
+        if counts {
+            crate::progress::begin(crate::progress::Phase::Loading, wants.len() as u64, crate::progress::Unit::Tensors);
+        }
         Ok(Self {
             f,
             device,
@@ -117,12 +128,18 @@ impl<'a> FileWeights<'a> {
             repack,
             done: 0,
             bytes: 0,
+            #[cfg(test)]
+            turn,
         })
     }
 
     fn step(&mut self, bytes: u64) {
         self.done += 1;
         self.bytes += bytes;
+        #[cfg(test)]
+        if self.turn.is_none() {
+            return;
+        }
         crate::progress::advance(self.done, self.bytes);
     }
 
@@ -137,7 +154,7 @@ impl<'a> FileWeights<'a> {
         let whole = size(info.dims[1])?;
         let order = self.paired.get(name).map(|&h| unpaired(out, h, self.rope_dim));
         let keep = !crate::import::float_load() && (self.repack == QuantPolicy::Off || want.kind == Kind::Table);
-        let native = (keep && kquant::supported(self.device)).then(|| kquant::Kind::of(info.dtype)).flatten();
+        let native = (keep && kquant::supported(self.device)).then(|| crate::gguf::kernel_kind(info.dtype)).flatten().filter(|k| inp.is_multiple_of(k.block()));
         if info.dtype != crate::gguf::GgmlType::F32 && want.kind == Kind::Matrix {
             crate::nn::refarith::register_linear(inp, out, info.dtype);
         }
@@ -147,7 +164,7 @@ impl<'a> FileWeights<'a> {
         let bytes = info.byte_len() * out as u64 / whole.max(1) as u64;
         let e = |e: crate::gguf::GgufError| e.to_string();
         let native = match native {
-            Some(kind) => KQuantWeight::new(kind, whole, inp, self.f.tensor_mapped(&info.name).map_err(e)?),
+            Some(kind) => self.f.tensor_blocks(&info.name).map_err(e)?.and_then(|b| KQuantWeight::new(kind, whole, inp, b)),
             None => None,
         };
         let got = if let Some(w) = native {
@@ -299,6 +316,8 @@ impl Made {
             Kind::Vector => {
                 let (mean, spread) = if name.ends_with("ssm_a") {
                     (-1.0, 0.5)
+                } else if name == "rope_freqs.weight" {
+                    (2.5, 1.5)
                 } else if name.contains("norm") {
                     (1.0, 0.2)
                 } else {

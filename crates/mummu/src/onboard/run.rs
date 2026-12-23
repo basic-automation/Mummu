@@ -8,7 +8,7 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
 use crate::models::CausalLm;
-use crate::nn::{ConvState, DeltaState, LayerKv, PositionTables, causal_mask, rope_tables};
+use crate::nn::{ConvState, DeltaState, LayerKv, PositionTables, causal_mask};
 use crate::spec::SpecCache;
 
 /// One stateful node's decode state.
@@ -119,7 +119,7 @@ impl SpecCache for GraphCache {
 /// Position tables shared by every attention node with the same `RoPE`.
 #[derive(Clone)]
 pub(super) struct Positions {
-    tables: Vec<((usize, u32), (Tensor<4>, Tensor<4>))>,
+    tables: Vec<(super::ir::Rope, (Tensor<4>, Tensor<4>))>,
     mask: Option<Tensor<4>>,
     /// A QSA indexer's kept-cell mask for the NEXT attention node (taken
     /// by it, replacing `mask`).
@@ -127,12 +127,11 @@ pub(super) struct Positions {
 }
 
 impl Positions {
-    fn get(&mut self, dim: usize, theta: f32, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
-        let key = (dim, theta.to_bits());
-        if let Some(i) = self.tables.iter().position(|(k, _)| *k == key) {
+    fn get(&mut self, rope: &super::ir::Rope, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
+        if let Some(i) = self.tables.iter().position(|(k, _)| k == rope) {
             return &self.tables[i].1;
         }
-        self.tables.push((key, rope_tables(t, past, dim, theta, device)));
+        self.tables.push((rope.clone(), rope.tables(t, past, device)));
         &self.tables.last().expect("just pushed").1
     }
 }
@@ -660,8 +659,8 @@ impl Graph {
                         attn.forward_unrotated(arg(0), *shape, mask.as_ref(), kv, None)
                     }
                     (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) => {
-                        let r = rope.expect("causal attention carries its RoPE");
-                        let (cos, sin) = pos.get(r.dim, r.theta, ids.len(), *past, device).clone();
+                        let r = rope.as_ref().expect("causal attention carries its RoPE");
+                        let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
                         let sparse = pos.sparse.take();
                         let causal_mask = sparse.is_none();
                         let mask = sparse.or_else(|| pos.mask.clone());
@@ -840,6 +839,7 @@ impl Graph {
                         }
                     }
                 }
+                Block::Scale(by) => arg(0).mul_scalar(*by),
                 Block::HcExpand { streams } => {
                     let x = crate::nn::refarith::perturb_embedding(arg(0));
                     let [b, t, e] = x.dims();
@@ -1314,18 +1314,21 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
-    let super::ir::Gate::Softmax { norm_topk_prob } = r.route;
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
         let routing = {
             let _s = crate::prof::scope("moe.route");
-            crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob)
+            crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, xt.clone()), r.n_experts, k)
         };
         r.pool.run_layer(r.layer, xt, &routing)
     };
-    let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
+    let routed = match r.route.plain() {
+        Some(norm) => r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm, &per_expert),
+        None => per_expert(xt.clone()),
+    }
+    .reshape([b, t, e]);
     if r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() {
         return routed;
     }

@@ -52,7 +52,7 @@ fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3
         if e != n {
             return Err(format!("{name}: {e} experts, the header says {n}"));
         }
-        let kind = Kind::of(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
+        let kind = crate::gguf::kernel_kind(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
         Ok(Part { name, each: Vec::new(), inp, out, kind })
     };
     let [g, u, d] = [part("gate")?, part("up")?, part("down")?];
@@ -107,7 +107,7 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, policy: QuantPolicy) -> Result
     let mut banks = Vec::with_capacity(3);
     for p in parts {
         let params: Vec<Param<Tensor<2>>> = if let Some(kind) = p.kind.filter(|_| native_on(device, policy)) {
-            let blocks = f.tensor_mapped(&p.name).map_err(|e| e.to_string())?;
+            let blocks = f.tensor_blocks(&p.name).map_err(|e| e.to_string())?.ok_or("no native blocks")?;
             bytes += blocks.len() as u64;
             let whole = KQuantWeight::new(kind, p.out * n, p.inp, blocks).ok_or_else(|| format!("{}: not whole {kind:?} blocks", p.name))?;
             kquant::bank_params(&whole, n, &group)

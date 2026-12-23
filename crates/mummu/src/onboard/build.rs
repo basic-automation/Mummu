@@ -33,10 +33,10 @@ enum Mix {
 }
 
 /// A layer's feed-forward part, loaded: the whole of a dense one, or a
-/// router with the expert every token shares.
+/// router (and the bias on its choice) with the expert every token shares.
 enum Ffn {
     Dense(SwiGluMlp),
-    Routed { router: Linear, shared: Option<SwiGluMlp>, gate: Option<Param<Tensor<1>>> },
+    Routed { router: Linear, shared: Option<SwiGluMlp>, gate: Option<Param<Tensor<1>>>, bias: Option<Param<Tensor<1>>> },
 }
 
 struct Parts {
@@ -67,8 +67,20 @@ impl Reader<'_> {
     }
 
     fn norm(&mut self, name: &str) -> Result<RmsNorm, String> {
+        self.norm_at(name, self.x.eps)
+    }
+
+    /// A norm that reads the residual, which is kept in units of what each
+    /// part adds to it ([`Scales::part`](super::features::Scales)): the parts
+    /// then add as they are, only the token rows are scaled, and a norm sees
+    /// no difference with its epsilon in the same units.
+    fn residual_norm(&mut self, name: &str) -> Result<RmsNorm, String> {
+        self.norm_at(name, self.x.eps / f64::from(self.x.scales.part).powi(2))
+    }
+
+    fn norm_at(&mut self, name: &str, eps: f64) -> Result<RmsNorm, String> {
         let gamma = self.src.vector(name)?;
-        let mut n = crate::nn::rms_norm(gamma.dims()[0], self.x.eps, &self.host);
+        let mut n = crate::nn::rms_norm(gamma.dims()[0], eps, &self.host);
         n.gamma = Param::from_tensor(gamma);
         Ok(n)
     }
@@ -147,7 +159,7 @@ impl Reader<'_> {
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
-            Around::Norms([self.norm(&b("attn_norm.weight"))?, self.norm(&b(layer.ffn_norm))?])
+            Around::Norms([self.residual_norm(&b("attn_norm.weight"))?, self.residual_norm(&b(layer.ffn_norm))?])
         };
         let mix = match &layer.mixer {
             Mixer::Attention(a) => self.attention(l, a)?,
@@ -162,9 +174,10 @@ impl Reader<'_> {
         };
         let ffn = match layer.ffn {
             FeedForward::Dense { .. } => Ffn::Dense(self.mlp(l, "")?),
-            FeedForward::Routed { shared, .. } => Ffn::Routed {
+            FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
                 shared: shared.map(|_| self.mlp(l, "_shexp")).transpose()?,
+                bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
                 gate: shared.filter(|s| s.gated).map(|_| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?,
             },
         };
@@ -199,6 +212,7 @@ struct Slots {
 /// A graph being written.
 struct Write<'a> {
     x: &'a Features,
+    rope: Rope,
     g: Graph,
     s: Slots,
     /// Name nodes for the diagnostics (the trunk's only: the draft layer's
@@ -207,9 +221,9 @@ struct Write<'a> {
 }
 
 impl<'a> Write<'a> {
-    fn new(x: &'a Features, modality: Modality) -> Self {
+    fn new(x: &'a Features, rope: &Rope, modality: Modality) -> Self {
         let s = if x.streams.is_some() { Slots { res: 0, mix: 1, inp: 2, out: 3 } } else { Slots { res: 0, mix: 1, inp: 1, out: 1 } };
-        Self { x, g: Graph::new(modality, x.hidden, x.vocab, x.eos.clone()), s, named: true }
+        Self { x, rope: rope.clone(), g: Graph::new(modality, x.hidden, x.vocab, x.eos.clone()), s, named: true }
     }
 
     fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, tag: impl FnOnce() -> Tag) {
@@ -269,7 +283,7 @@ impl<'a> Write<'a> {
                     let state = self.g.new_state(StateKind::Index);
                     self.quiet(Block::Indexer { indexer, state }, &[s.inp], s.inp);
                 }
-                let rope = Some(Rope { dim: self.x.rope.dim, theta: self.x.rope.theta });
+                let rope = Some(self.rope.clone());
                 (Block::Attn { attn, kind: AttnKind::Causal, shape: a.shape, rope, output_gate: a.output_gate, state, had }, "attn_output")
             }
             (Mix::ShortConv(conv, kernel), _) => (Block::ShortConv { conv, kernel, state: self.g.new_state(StateKind::Conv) }, "block_out"),
@@ -330,6 +344,12 @@ enum Last {
     Streams(HyperConnection),
 }
 
+/// Whether the final norm takes the logits' divisor: a head is linear in it,
+/// and an encoder has no logits.
+fn head_divides(x: &Features) -> bool {
+    x.output != Output::Hidden && x.scales.logits.to_bits() != 1f32.to_bits()
+}
+
 /// The model `x` describes over the weights of `src`: its graph, the draft
 /// graph on [`Graph::mtp`].
 ///
@@ -341,8 +361,22 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut parts = x.blocks().map(|(l, layer)| r.parts(l, layer)).collect::<Result<Vec<_>, _>>()?;
     let last = match x.streams {
         Some(_) => Last::Streams(r.streams("output_hc", false)?),
-        None => Last::Norm(r.norm(x.out_norm)?),
+        None => {
+            let mut n = r.residual_norm(x.out_norm)?;
+            if head_divides(x) {
+                n.gamma = Param::from_tensor(n.gamma.val().div_scalar(x.scales.logits));
+            }
+            Last::Norm(n)
+        }
     };
+    let mut rope = x.rope();
+    if x.rope.stored {
+        let v = r.src.vector("rope_freqs.weight")?.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
+        if !v.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return Err("'rope_freqs.weight' holds a factor that is not positive".into());
+        }
+        rope.divide = Some(v.into());
+    }
     let head = match x.output {
         Output::Head => Some(Head::Linear(r.linear("output.weight")?)),
         Output::Tied => Some(Head::Tied),
@@ -372,7 +406,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut parts = parts.into_iter();
 
     let modality = if head.is_some() { Modality::CausalLm } else { Modality::Encoder };
-    let mut w = Write::new(x, modality);
+    let mut w = Write::new(x, &rope, modality);
     let s = w.s;
     match x.streams {
         None => w.quiet(Block::Embed(embed.clone()), &[], s.res),
@@ -381,6 +415,10 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let first = if x.streams.is_some() { s.inp } else { s.res };
     if let Some(f) = x.folded.as_ref().filter(|f| f.table) {
         w.quiet(Block::Rotate { rot: f.rot.clone(), inverse: true }, &[first], first);
+    }
+    let table = x.scales.table / x.scales.part;
+    if table.to_bits() != 1f32.to_bits() {
+        w.quiet(Block::Scale(table), &[first], first);
     }
     if let Some(streams) = x.streams {
         w.quiet(Block::HcExpand { streams: streams.count }, &[s.inp], s.res);
@@ -399,7 +437,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     w.g.max_positions = x.max_positions;
     let mut g = w.tail(last, head, draft.is_some())?;
     if let (Some((input, last)), Some(layer)) = (draft, &x.draft) {
-        let mut w = Write::new(x, Modality::CausalLm);
+        let mut w = Write::new(x, &rope, Modality::CausalLm);
         w.named = false;
         w.quiet(Block::Features, &[], s.inp);
         w.quiet(Block::MtpInput(input), &[s.inp], s.res);
@@ -450,11 +488,11 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
             (Ffn::Dense(_), _) => Ok(Block::Ffn(rows.next().ok_or("one row a dense layer")?)),
-            (Ffn::Routed { router, gate, .. }, FeedForward::Routed { experts, top_k, renormalize, .. }) => Ok(Block::Routed(RoutedFfn {
+            (Ffn::Routed { router, gate, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Block::Routed(RoutedFfn {
                 router: router.clone(),
                 n_experts: experts,
                 top_k,
-                route: Gate::Softmax { norm_topk_prob: renormalize },
+                route: Gate { score: route.score, renormalize: route.renormalize, bias: bias.clone() },
                 pool: Arc::clone(pool.as_ref().ok_or("routed layers have a pool")?),
                 layer: routed.iter().position(|&r| r == l).ok_or("a routed layer")?,
                 shared_gate: gate.clone(),
