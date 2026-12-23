@@ -1,0 +1,430 @@
+//! Which of several equal ways to launch a kernel is fastest for a shape:
+//! raced once per machine, never while somebody waits if that can be helped.
+//!
+//! A race compiles and times one to two dozen variants, and a model's first
+//! answer meets some twenty shapes: 15 to 25 s on an RTX 4070 Ti SUPER when
+//! each raced where it was first launched (2026-12-22). So:
+//!
+//! - a pick is persisted per machine, device and shape ([`crate::persist`]);
+//! - a process with idle time to race in says so ([`race_later`]). A shape
+//!   without a pick then launches on the caller's default and is noted, and
+//!   [`settle`] races what was noted, on buffers of its own;
+//! - any other process races at first use.
+//!
+//! Kernels keep their variants, and how each is launched, to themselves; this
+//! module only knows a shape's numbers and a variant's ([`Config`]).
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+
+/// One way to launch a kernel, in the kernel's own terms.
+pub type Config = [u32; 3];
+
+/// What a kernel's timing depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Shape {
+    /// The kernel and its version: a new one races again.
+    pub kernel: &'static str,
+    pub device: String,
+    pub dims: [usize; 8],
+}
+
+impl Shape {
+    fn key(&self) -> String {
+        let dims: Vec<String> = self.dims.iter().map(ToString::to_string).collect();
+        format!("launch-{}-{}-{}-{}", self.kernel, crate::persist::machine_fingerprint(), self.device, dims.join("x"))
+    }
+}
+
+/// A race: the winner and its milliseconds, `None` when it gave way (its
+/// [`Timer`] says so) or when what it was to time is gone.
+pub type Race = Box<dyn Fn(&Timer<'_>) -> Option<(Config, f64)> + Send>;
+
+/// A race noted for later, and the device bytes its own buffers take.
+pub struct Later {
+    pub race: Race,
+    pub bytes: u64,
+}
+
+struct Noted {
+    shape: Shape,
+    default: Config,
+    later: Later,
+}
+
+#[derive(Default)]
+struct State {
+    picks: HashMap<Shape, Config>,
+    /// Raced for the first time since it was asked last, over a default that
+    /// was launched and lost.
+    changed: bool,
+    noted: VecDeque<Noted>,
+    /// Defaults handed out, until the shape's race is run.
+    defaults: HashMap<Shape, Config>,
+    /// What a race that gave way had timed.
+    times: HashMap<Shape, Vec<(Config, f64)>>,
+}
+
+type Stop = fn() -> bool;
+
+/// The picks of a process.
+#[derive(Default)]
+pub struct Launches {
+    later: AtomicBool,
+    /// Set while [`Self::settle`] runs: racing is allowed, until this says to
+    /// stop.
+    settling: Mutex<Option<Stop>>,
+    state: Mutex<State>,
+}
+
+/// Times one shape's variants, and says when to give way.
+pub struct Timer<'a> {
+    of: &'a Launches,
+    shape: &'a Shape,
+    gave_way: std::cell::Cell<bool>,
+}
+
+impl<'a> Timer<'a> {
+    fn new(of: &'a Launches, shape: &'a Shape) -> Self {
+        Self { of, shape, gave_way: std::cell::Cell::new(false) }
+    }
+
+    /// Milliseconds a run of `config` takes: warmed, then the best of three
+    /// batches of `reps` runs (one stall must not lose a race). `None`:
+    /// somebody wants the device, give way; what was timed is kept.
+    pub fn time(&self, config: Config, reps: u32, run: &dyn Fn(), sync: &dyn Fn()) -> Option<f64> {
+        if let Some(ms) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)).map(|t| t.1) {
+            return Some(ms);
+        }
+        if self.of.stopped() {
+            self.gave_way.set(true);
+            return None;
+        }
+        run();
+        sync();
+        let ms = (0..3)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                (0..reps).for_each(|_| run());
+                sync();
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
+            })
+            .fold(f64::INFINITY, f64::min);
+        self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms));
+        Some(ms)
+    }
+
+    /// The fastest of `configs` ([`Self::time`]).
+    pub fn fastest(&self, configs: impl IntoIterator<Item = Config>, reps: u32, run: &dyn Fn(Config), sync: &dyn Fn()) -> Option<(Config, f64)> {
+        let mut best: Option<(Config, f64)> = None;
+        for c in configs {
+            let ms = self.time(c, reps, &|| run(c), sync)?;
+            if best.is_none_or(|b| ms < b.1) {
+                best = Some((c, ms));
+            }
+        }
+        best
+    }
+}
+
+/// What [`settle`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settled {
+    /// Races finished.
+    pub raced: usize,
+    /// A pick now differs from the default that was launched: what was
+    /// recorded over it is behind.
+    pub changed: bool,
+    /// Every shape that has room is raced.
+    pub done: bool,
+}
+
+impl Launches {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn settling(&self) -> MutexGuard<'_, Option<Stop>> {
+        self.settling.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopped(&self) -> bool {
+        let stop = *self.settling();
+        stop.is_some_and(|s| s())
+    }
+
+    /// The pick for `shape`, if this machine has raced it.
+    fn known(&self, shape: &Shape) -> Option<Config> {
+        if let Some(&c) = self.state().picks.get(shape) {
+            return Some(c);
+        }
+        if self.state().defaults.contains_key(shape) {
+            return None;
+        }
+        let v = crate::persist::read(&shape.key())?;
+        let v: Vec<u32> = v.split_whitespace().map_while(|n| n.parse().ok()).collect();
+        let c = Config::try_from(v).ok()?;
+        self.state().picks.insert(shape.clone(), c);
+        Some(c)
+    }
+
+    fn record(&self, shape: &Shape, c: Config) {
+        crate::persist::write(&shape.key(), &format!("{} {} {}", c[0], c[1], c[2]));
+        let mut s = self.state();
+        s.picks.insert(shape.clone(), c);
+        s.times.remove(shape);
+        s.changed |= s.defaults.remove(shape).is_some_and(|d| d != c);
+    }
+
+    fn pick(&self, shape: &Shape, default: impl FnOnce() -> Config, now: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>, later: impl FnOnce() -> Later) -> (Config, bool) {
+        if let Some(c) = self.known(shape) {
+            return (c, true);
+        }
+        let wait = self.later.load(Ordering::Relaxed);
+        if !wait || self.settling().is_some() {
+            if let Some((c, _)) = now(&Timer::new(self, shape)) {
+                self.record(shape, c);
+                return (c, true);
+            }
+        }
+        if let Some(&d) = self.state().defaults.get(shape) {
+            return (d, false);
+        }
+        let default = default();
+        if wait {
+            let later = later();
+            let mut s = self.state();
+            if s.defaults.insert(shape.clone(), default).is_none() {
+                s.noted.push_back(Noted { shape: shape.clone(), default, later });
+            }
+        }
+        (default, false)
+    }
+
+    fn settle(&self, room: u64, stop: Stop) -> Settled {
+        struct Off<'a>(&'a Launches);
+        impl Drop for Off<'_> {
+            fn drop(&mut self) {
+                *self.0.settling() = None;
+            }
+        }
+        *self.settling() = Some(stop);
+        let _off = Off(self);
+        let (mut raced, mut kept, mut done) = (0, Vec::new(), true);
+        loop {
+            if stop() {
+                done = self.state().noted.is_empty();
+                break;
+            }
+            let Some(n) = self.state().noted.pop_front() else { break };
+            if self.known(&n.shape).is_some() {
+                continue;
+            }
+            if n.later.bytes > room {
+                kept.push(n);
+                continue;
+            }
+            // Dropped if it panics: a race that fails is not tried again.
+            let timer = Timer::new(self, &n.shape);
+            match (n.later.race)(&timer) {
+                Some((c, _)) => {
+                    self.record(&n.shape, c);
+                    raced += 1;
+                }
+                None if timer.gave_way.get() => {
+                    kept.push(n);
+                    done = false;
+                    break;
+                }
+                None => {
+                    self.state().defaults.remove(&n.shape);
+                }
+            }
+        }
+        let mut s = self.state();
+        while let Some(n) = kept.pop() {
+            s.noted.push_front(n);
+        }
+        Settled { raced, changed: std::mem::take(&mut s.changed), done }
+    }
+
+    fn forget(&self) {
+        let noted = {
+            let mut s = self.state();
+            let noted = std::mem::take(&mut s.noted);
+            for n in &noted {
+                debug_assert_eq!(s.defaults.get(&n.shape), Some(&n.default));
+                s.defaults.remove(&n.shape);
+            }
+            noted
+        };
+        drop(noted);
+    }
+}
+
+fn process() -> &'static Launches {
+    static P: OnceLock<Launches> = OnceLock::new();
+    P.get_or_init(Launches::default)
+}
+
+/// Shapes without a pick wait for [`settle`] from here on: for a process that
+/// calls it whenever nothing wants the device.
+pub fn race_later(on: bool) {
+    process().later.store(on, Ordering::Relaxed);
+}
+
+/// How `shape` launches, and whether that is its pick for good. Without one:
+/// raced here (`now`, on the caller's buffers), or `default` while the race
+/// waits ([`race_later`]) as `later` says to run it.
+pub fn pick(shape: &Shape, default: impl FnOnce() -> Config, now: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>, later: impl FnOnce() -> Later) -> (Config, bool) {
+    process().pick(shape, default, now, later)
+}
+
+/// This machine's pick for `shape`, when it has one.
+pub fn known(shape: &Shape) -> Option<Config> {
+    process().known(shape)
+}
+
+/// Race the shapes noted so far, those whose buffers fit in `room` bytes.
+/// `stop` is asked between two variants; the race it ends goes on from there
+/// the next time. Call it where the model's own work runs
+/// ([`crate::home`]), with nothing else running.
+pub fn settle(room: u64, stop: fn() -> bool) -> Settled {
+    process().settle(room, stop)
+}
+
+/// Shapes are waiting for [`settle`].
+#[must_use]
+pub fn waiting() -> bool {
+    !process().state().noted.is_empty()
+}
+
+/// Drop the races that wait, with whatever they hold: their model is gone.
+/// The shapes are noted again when they are launched again.
+pub fn forget() {
+    process().forget();
+}
+
+/// A buffer like another one, made when a race needs it: a waiting race holds
+/// no weight on the device.
+pub(crate) struct Like<R: burn_cubecl::CubeRuntime> {
+    client: cubecl::prelude::ComputeClient<R>,
+    device: R::Device,
+    meta: cubecl::zspace::metadata::Metadata,
+    dtype: burn::tensor::DType,
+}
+
+impl<R: burn_cubecl::CubeRuntime> Like<R> {
+    pub(crate) fn new(t: &burn_cubecl::tensor::CubeTensor<R>) -> Self {
+        Self { client: t.client.clone(), device: t.device.clone(), meta: (*t.meta).clone(), dtype: t.dtype }
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        let last: usize = self.meta.shape().iter().zip(self.meta.strides().iter()).map(|(&n, &s)| n.saturating_sub(1) * s).sum();
+        ((last + 1) * self.dtype.size()) as u64
+    }
+
+    /// Unwritten: no kernel raced here takes longer for one number than for
+    /// another.
+    pub(crate) fn make(&self) -> burn_cubecl::tensor::CubeTensor<R> {
+        let handle = self.client.empty(self.bytes() as usize);
+        burn_cubecl::tensor::CubeTensor::new(self.client.clone(), handle, self.meta.clone(), self.device.clone(), self.dtype)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn shape(kernel: &'static str) -> Shape {
+        Shape { kernel, device: "toy".into(), dims: [1; 8] }
+    }
+
+    const CONFIGS: [Config; 3] = [[1, 0, 0], [2, 0, 0], [3, 0, 0]];
+
+    /// A race whose second variant wins, counting the variants it timed.
+    fn race(timed: Arc<AtomicUsize>) -> impl Fn(&Timer<'_>) -> Option<(Config, f64)> + Send + 'static {
+        move |t| {
+            t.fastest(
+                CONFIGS,
+                1,
+                &|c| {
+                    timed.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(if c[0] == 2 { 1 } else { 12 }));
+                },
+                &|| (),
+            )
+        }
+    }
+
+    fn ask(l: &Launches, s: &Shape, timed: &Arc<AtomicUsize>) -> (Config, bool) {
+        l.pick(s, || [3, 0, 0], &race(Arc::clone(timed)), || Later { race: Box::new(race(Arc::clone(timed))), bytes: 10 })
+    }
+
+    #[test]
+    fn a_race_runs_at_first_use_and_once_per_machine() {
+        let (s, timed) = (shape("toy-now"), Arc::default());
+        assert_eq!(ask(&Launches::default(), &s, &timed), ([2, 0, 0], true));
+        assert_eq!(timed.load(Ordering::Relaxed), 12);
+        // Another process: the pick is read back.
+        assert_eq!(ask(&Launches::default(), &s, &timed), ([2, 0, 0], true));
+        assert_eq!(timed.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn a_process_with_idle_time_answers_first_and_races_then() {
+        let (l, s, timed) = (Launches::default(), shape("toy-later"), Arc::default());
+        l.later.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false), "the default, at once");
+        }
+        assert_eq!((timed.load(Ordering::Relaxed), l.state().noted.len()), (0, 1), "noted once, not raced");
+        // No room for its buffers: it waits, and holds up nothing.
+        assert_eq!(l.settle(9, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(l.settle(10, || false), Settled { raced: 1, changed: true, done: true });
+        assert_eq!(ask(&l, &s, &timed), ([2, 0, 0], true));
+        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(timed.load(Ordering::Relaxed), 12);
+    }
+
+    thread_local! {
+        static LEFT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn a_race_gives_way_between_two_variants_and_goes_on_from_there() {
+        fn stop() -> bool {
+            LEFT.set(LEFT.get().saturating_sub(1));
+            LEFT.get() == 0
+        }
+        let (l, s, timed) = (Launches::default(), shape("toy-stop"), Arc::default());
+        l.later.store(true, Ordering::Relaxed);
+        ask(&l, &s, &timed);
+        // Asked once before the race and once before each variant.
+        LEFT.set(4);
+        assert_eq!(l.settle(10, stop), Settled { raced: 0, changed: false, done: false });
+        assert_eq!(timed.load(Ordering::Relaxed), 8, "two of three variants");
+        assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false), "still the default");
+        assert_eq!(l.settle(10, || false), Settled { raced: 1, changed: true, done: true });
+        assert_eq!(timed.load(Ordering::Relaxed), 12, "the third, and no variant twice");
+    }
+
+    #[test]
+    fn a_model_that_goes_takes_its_waiting_races_with_it() {
+        let (l, s, timed) = (Launches::default(), shape("toy-forget"), Arc::default());
+        l.later.store(true, Ordering::Relaxed);
+        // What it was to time is gone: dropped, and nothing waits for it.
+        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(|_| None), bytes: 0 });
+        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        assert!(l.state().noted.is_empty());
+        ask(&l, &s, &timed);
+        l.forget();
+        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false));
+        assert_eq!(l.state().noted.len(), 1, "noted again");
+    }
+}

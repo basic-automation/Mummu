@@ -442,6 +442,7 @@ pub fn try_q4s_head(x: &Tensor<2>, w: &Tensor<2>) -> Option<Tensor<2>> {
 
 mod cube_impl {
     use super::Q4GemvOps;
+    use crate::nn::launch::{self as nn_launch, Like};
     use burn::backend::tensor::{FloatTensor, QuantizedTensor};
     use burn::tensor::Shape;
     use burn_cubecl::{
@@ -835,9 +836,6 @@ mod cube_impl {
         }
     }
 
-    /// The autotune answers, keyed by `(device, n, k_len, per_word, layout)`.
-    type SplitCache = std::collections::HashMap<(String, usize, usize, usize, Layout), usize>;
-
     /// Which packed layout a split was tuned for — the two kernels share
     /// shapes (a Q8S and a ternary weight can both be `[5120, 17408]`) but
     /// not timings.
@@ -860,8 +858,8 @@ mod cube_impl {
         per_word: usize,
     }
 
-    /// The measured best split for one (device, shape, packing), cached for
-    /// the process.
+    /// The measured best split for one (device, shape, packing), raced once
+    /// per machine ([`crate::nn::launch`]).
     ///
     /// Autotune rather than arithmetic, because the arithmetic was wrong and
     /// because the published numbers for these exact shapes disagree across
@@ -876,25 +874,14 @@ mod cube_impl {
         layout: Layout,
         candidates: Option<Vec<usize>>,
         launch: &dyn Fn(usize) -> CubeTensor<R>,
+        later: impl FnOnce() -> (u64, MakeRun),
     ) -> usize {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<SplitCache>> =
-            std::sync::OnceLock::new();
         let GemvShape {
             n,
             n_words,
             k_len,
             per_word,
         } = shape;
-        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let key = (format!("{device:?}"), n, k_len, per_word, layout);
-        if let Some(&hit) = cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key)
-        {
-            return hit;
-        }
-
         let props = client.properties();
         // Usable L2 for a streaming weight; 3/4 is the common working
         // fraction once the activation and output tiles are accounted for.
@@ -927,34 +914,35 @@ mod cube_impl {
             }
             out
         });
-        let mut best = (candidates.first().copied().unwrap_or(1), f64::INFINITY);
-        for cand in candidates {
-            let run = || launch(cand);
-            // Warm (kernel compile, autotune, pool), then time. `sync`
-            // blocks until the device drains, which is what makes these
-            // numbers comparable — a launch alone returns immediately.
-            run();
-            let _ = cubecl::future::block_on(client.sync());
-            let t0 = std::time::Instant::now();
-            for _ in 0..8 {
-                run();
-            }
-            let _ = cubecl::future::block_on(client.sync());
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / 8.0;
-            if ms < best.1 {
-                best = (cand, ms);
-            }
-        }
-        eprintln!(
-            "[mummu] gemv split for [{k_len} x {n}] (per_word {per_word}, {layout:?}): {:#x} at {:.3} ms",
-            best.0, best.1
-        );
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key, best.0);
-        best.0
+        let shape = nn_launch::Shape {
+            kernel: "packed-gemv-v1",
+            device: format!("{device:?}"),
+            dims: [n, k_len, per_word, layout as usize, 0, 0, 0, 0],
+        };
+        let config = |c: usize| [u32::try_from(c).expect("split and grid fit u32"), 0, 0];
+        // A split of 16 over 8 workgroups where the shape allows it, the
+        // widest it allows otherwise.
+        let wide = kblock_config(16, 8);
+        let default = if candidates.contains(&wide) { wide } else { candidates.last().copied().unwrap_or(1) };
+        let race = move |client: &ComputeClient<R>, t: &nn_launch::Timer<'_>, run: &dyn Fn(usize)| {
+            // `sync` blocks until the device drains, which is what makes
+            // these numbers comparable: a launch alone returns immediately.
+            let best = t.fastest(candidates.iter().map(|&c| config(c)), 3, &|c| run(c[0] as usize), &|| {
+                let _ = cubecl::future::block_on(client.sync());
+            })?;
+            eprintln!("[mummu] gemv split for [{k_len} x {n}] (per_word {per_word}, {layout:?}): {:#x} at {:.3} ms", best.0[0], best.1);
+            Some(best)
+        };
+        let (c, _) = nn_launch::pick(&shape, || config(default), &|t| race(client, t, &|c| drop(launch(c))), || {
+            let (bytes, make) = later();
+            let (client, race) = (client.clone(), race.clone());
+            nn_launch::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+        });
+        c[0] as usize
     }
+
+    /// Allocates a launch's buffers and returns the launch over them.
+    type MakeRun = Box<dyn Fn() -> Box<dyn Fn(usize)> + Send>;
 
     /// A packed weight as the GEMV launches read it.
     struct PackedView<'a, R: CubeRuntime> {
@@ -1163,6 +1151,21 @@ mod cube_impl {
             layout,
             (layout == Layout::KBlocks).then(|| kblock_candidates(k_len, per_word)),
             &launch,
+            || {
+                let like = [&x, &w_vals, &w_scales].map(Like::new);
+                let bytes = like.iter().map(Like::bytes).sum();
+                let make: MakeRun = Box::new(move || {
+                    let [x, values, scales] = like.each_ref().map(Like::make);
+                    Box::new(move |config| {
+                        let view = PackedView { values: &values, scales: &scales, width, per_word, cubes };
+                        drop(match layout {
+                            Layout::NBlocks => launch_nblocks(&x.client, &x, &view, config),
+                            Layout::KBlocks => launch_kblocks(&x.client, &x, &view, config),
+                        });
+                    })
+                });
+                (bytes, make)
+            },
         );
         let shared_ok = |s: usize| 32 * s * per_word * 4 <= 32 << 10;
         match layout {

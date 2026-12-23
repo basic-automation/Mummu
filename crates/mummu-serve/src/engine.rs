@@ -70,6 +70,7 @@ pub struct Loaded {
     /// nothing wants it (see `placement::tick`); it answers on the ordinary
     /// step until then.
     racing: Option<mummu::onboard::static_step::Tuning>,
+    _waiting: placement::WaitingRaces,
 }
 
 impl Loaded {
@@ -2672,6 +2673,7 @@ fn load_for_slot(
         devices: keys,
         exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
         racing,
+        _waiting: placement::WaitingRaces,
         reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }

@@ -9,6 +9,7 @@ use mummu_num::f32_from_usize;
 
 use super::MAX_CONTEXT_TOKENS;
 use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
+use super::launch::{Config, Later, Shape, Timer};
 use super::rope::apply_rope;
 
 /// Per-layer KV cache entry: cached keys and values, each `[b, nkv, seq, hd]`.
@@ -769,136 +770,144 @@ fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Opt
     Tensor::cat(parts, 2)
 }
 
+/// One attention call's tensors, as the paths race over them: held by a race
+/// that waits ([`super::launch`]), and small beside any weight.
+#[derive(Clone)]
+struct Call {
+    query: Tensor<4>,
+    keys: Tensor<4>,
+    values: Tensor<4>,
+    mask: Option<Tensor<4>>,
+    scale: f32,
+    causal: bool,
+}
+
+impl Call {
+    fn fused(&self) -> Tensor<4> {
+        super::attn_gpu::attention(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.causal)
+    }
+
+    fn mma(&self) -> Tensor<4> {
+        super::attn_gpu::attention_mma(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.causal)
+    }
+
+    fn materialised(&self) -> Tensor<4> {
+        let group = self.query.dims()[1] / self.keys.dims()[1];
+        materialised(self.query.clone(), self.keys.clone(), self.values.clone(), self.mask.as_ref(), self.scale, group, self.query.dtype())
+    }
+
+    /// Milliseconds of `f` as `config` (see [`Timer::time`]).
+    fn time(&self, t: &Timer<'_>, config: Config, f: impl Fn() -> Tensor<4>) -> Option<f64> {
+        let device = self.query.device();
+        // An output lives until after the sync: a fusion backend may drop
+        // work whose result is never held.
+        let held = std::cell::RefCell::new(None);
+        t.time(config, 1, &|| *held.borrow_mut() = Some(f()), &|| {
+            let _ = device.sync();
+        })
+    }
+}
+
+/// What a race between attention paths depends on: the head shape, and `t`
+/// and `kv` rounded up to a power of two.
+fn path_shape(kernel: &'static str, query: &Tensor<4>, k_all: &Tensor<4>, masked: bool, causal: bool) -> Shape {
+    let [b, nh, t, hd] = query.dims();
+    let [_, nkv, kv, _] = k_all.dims();
+    let dims = [b, nh, nkv, hd, t.next_power_of_two(), kv.next_power_of_two(), usize::from(causal), usize::from(masked)];
+    Shape { kernel, device: format!("{:?}", query.device()), dims }
+}
+
+/// The answer of the yes / no race `race` for this call, `default` while it
+/// waits.
+fn path_wins(
+    shape: &Shape,
+    (query, k_all, v_all, mask): (&Tensor<4>, &Tensor<4>, &Tensor<4>, Option<&Tensor<4>>),
+    (scale, causal): (f32, bool),
+    default: bool,
+    race: fn(&Call, &Timer<'_>) -> Option<(Config, f64)>,
+) -> bool {
+    if let Some(c) = super::launch::known(shape) {
+        return c[0] == 1;
+    }
+    let call = Call { query: query.clone(), keys: k_all.clone(), values: v_all.clone(), mask: mask.cloned(), scale, causal };
+    let (c, _) = super::launch::pick(shape, || [u32::from(default), 0, 0], &|t| race(&call, t), || {
+        let [b, nh, t, _] = query.dims();
+        // Scores and probabilities, and as much again to compute them.
+        let scores = (b * nh * t * k_all.dims()[2] * 4).min(SCORE_BUDGET_BYTES);
+        let call = call.clone();
+        Later { bytes: 3 * scores as u64, race: Box::new(move |t| race(&call, t)) }
+    });
+    c[0] == 1
+}
+
 /// May the tensor-core kernel ([`super::attn_gpu::attention_mma`]) take
 /// this call, and does it beat the f32 path that would run here (the
 /// fused kernel or the materialised one, [`fused_wins`]'s pick)? Only multi-row
 /// (prefill) calls of a model whose judge accepted `gpu-prefill-half`.
-/// Timed once per (device, head shape, power-of-two `t` and `kv`),
-/// interleaved, best of three; a non-finite output never wins.
+/// Raced once per machine and (device, head shape, power-of-two `t` and `kv`),
+/// best of three; a non-finite output never wins. The f32 path until then.
 fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    type Key = (String, [usize; 4], usize, usize, bool);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
-    let [b, nh, t, hd] = query.dims();
-    let [_, nkv, kv, _] = k_all.dims();
-    let device = query.device();
-    if t < 16 || !super::attn_gpu::mma_supported(&device, hd) || !crate::flex::switches::half_prefill_on() {
+    let [_, _, t, hd] = query.dims();
+    if t < 16 || !super::attn_gpu::mma_supported(&query.device(), hd) || !crate::flex::switches::half_prefill_on() {
         return false;
     }
     // While auto judges the switch the arm must be what the judge sees.
     if crate::flex::switches::half_prefill_forced() {
         return true;
     }
-    let key: Key = (format!("{device:?}"), [b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-        return w;
-    }
-    let exact_fused = fused_wins(query, k_all, v_all, mask, scale, causal);
-    let mma = || super::attn_gpu::attention_mma(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
-    let exact = || {
-        if exact_fused {
-            super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal)
-        } else {
-            materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, query.dtype())
+    let shape = path_shape("attention-mma-v1", query, k_all, mask.is_some(), causal);
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), false, |c, t| {
+        let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.causal);
+        // NaN or overflow anywhere makes the f32 sum non-finite.
+        let finite = c.mma().abs().sum().into_data().convert::<f32>().try_into_vec::<f32>().is_ok_and(|v| v.first().is_some_and(|x| x.is_finite()));
+        if !finite {
+            return Some(([0; 3], f64::INFINITY));
         }
-    };
-    // NaN or overflow anywhere makes the f32 sum non-finite.
-    let finite = mma().abs().sum().into_data().convert::<f32>().try_into_vec::<f32>().is_ok_and(|v| v.first().is_some_and(|x| x.is_finite()));
-    let mut w = false;
-    if finite {
-        let time = |f: &dyn Fn() -> Tensor<4>| {
-            let y = f();
-            let _ = device.sync();
-            drop(y);
-            (0..3)
-                .map(|_| {
-                    let t0 = std::time::Instant::now();
-                    let y = f();
-                    let _ = device.sync();
-                    let e = t0.elapsed().as_secs_f64();
-                    drop(y);
-                    e
-                })
-                .fold(f64::MAX, f64::min)
-        };
-        let tm = time(&mma);
-        let tf = time(&exact);
-        w = tm < tf;
+        let tm = c.time(t, [1, 0, 0], || c.mma())?;
+        let tf = c.time(t, [0, 0, 0], || if exact_fused { c.fused() } else { c.materialised() })?;
         if crate::auto::trace_on() {
-            eprintln!("auto: attention t~{} kv~{} hd {hd} group {}: mma {:.3} ms vs {} f32 {:.3} ms", key.2, key.3, nh / nkv, tm * 1e3, if exact_fused { "fused" } else { "materialised" }, tf * 1e3);
+            let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.causal).dims;
+            eprintln!("auto: attention t~{} kv~{} hd {} group {}: mma {tm:.3} ms vs {} f32 {tf:.3} ms", d[4], d[5], d[3], d[1] / d[2], if exact_fused { "fused" } else { "materialised" });
         }
-    }
-    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
-    w
+        Some(([u32::from(tm < tf), 0, 0], tm.min(tf)))
+    })
 }
 
-/// Does the fused kernel beat the materialised path at this shape? Timed
-/// once per (device, head shape, power-of-two `t` and `kv`), the two paths
-/// interleaved, best of three each.
+/// Does the fused kernel beat the materialised path at this shape? Raced
+/// once per machine and (device, head shape, power-of-two `t` and `kv`), best
+/// of three each. The fused kernel until then: it computes the same f32
+/// attention, and it is one kernel to compile where the other path is several
+/// matmuls to tune.
 fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    type Key = (String, [usize; 4], usize, usize, bool);
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
-    let [b, nh, t, hd] = query.dims();
-    let [_, nkv, kv, _] = k_all.dims();
-    let device = query.device();
-    let key: Key = (format!("{device:?}"), [b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal);
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-        return w;
-    }
-    let ambient = query.dtype();
-    let sync = || {
-        let _ = device.sync();
-    };
-    // Quality first, judged against an exact (f64, host) reference on
-    // sampled rows: the fused path races only if it is as good as or
-    // better than the materialised path on those rows. (The materialised
-    // path is not the reference: its CUDA matmuls may run TF32, which on
-    // large attention logits moves outputs by percent.)
-    let mat_out = materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, ambient);
-    let fused_out = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal).cast(ambient);
-    let (err_f, err_m) = sampled_errors(query, k_all, v_all, &fused_out, &mat_out, scale, causal);
-    if !(err_f <= err_m * 1.05 + 1e-6) {
-        if crate::auto::trace_on() {
-            eprintln!("auto: attention t~{} kv~{}: fused rejected, sampled rel err {err_f:.2e} vs materialised {err_m:.2e}", key.2, key.3);
+    let shape = path_shape("attention-path-v1", query, k_all, mask.is_some(), causal);
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), true, |c, t| {
+        // Quality first, judged against an exact (f64, host) reference on
+        // sampled rows: the fused path races only if it is as good as or
+        // better than the materialised path on those rows. (The materialised
+        // path is not the reference: its CUDA matmuls may run TF32, which on
+        // large attention logits moves outputs by percent.)
+        let (mat_out, fused_out) = (c.materialised(), c.fused().cast(c.query.dtype()));
+        let (err_f, err_m) = sampled_errors(&c.query, &c.keys, &c.values, &fused_out, &mat_out, c.scale, c.causal);
+        let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.causal).dims;
+        if !(err_f <= err_m * 1.05 + 1e-6) {
+            if crate::auto::trace_on() {
+                eprintln!("auto: attention t~{} kv~{}: fused rejected, sampled rel err {err_f:.2e} vs materialised {err_m:.2e}", d[4], d[5]);
+            }
+            return Some(([0; 3], f64::INFINITY));
         }
-        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, false);
-        return false;
-    }
-    let fused = || {
-        let _ = super::attn_gpu::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
-        sync();
-    };
-    let mat = || {
-        let _ = materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, nh / nkv, ambient);
-        sync();
-    };
-    // Warm (compile, the kernel's own launch tune).
-    sync();
-    fused();
-    mat();
-    let (mut tf, mut tm) = (f64::MAX, f64::MAX);
-    for _ in 0..3 {
-        let t0 = std::time::Instant::now();
-        fused();
-        tf = tf.min(t0.elapsed().as_secs_f64());
-        let t0 = std::time::Instant::now();
-        mat();
-        tm = tm.min(t0.elapsed().as_secs_f64());
-    }
-    let w = tf <= tm;
-    if crate::auto::trace_on() {
-        eprintln!(
-            "auto: attention t~{} kv~{} hd {hd} group {}: fused {:.3} ms (sampled rel err {err_f:.2e}) vs materialised {:.3} ms ({err_m:.2e})",
-            key.2,
-            key.3,
-            nh / nkv,
-            tf * 1e3,
-            tm * 1e3
-        );
-    }
-    cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, w);
-    w
+        let tf = c.time(t, [1, 0, 0], || c.fused())?;
+        let tm = c.time(t, [0, 0, 0], || c.materialised())?;
+        if crate::auto::trace_on() {
+            eprintln!(
+                "auto: attention t~{} kv~{} hd {} group {}: fused {tf:.3} ms (sampled rel err {err_f:.2e}) vs materialised {tm:.3} ms ({err_m:.2e})",
+                d[4],
+                d[5],
+                d[3],
+                d[1] / d[2]
+            );
+        }
+        Some(([u32::from(tf <= tm), 0, 0], tf.min(tm)))
+    })
 }
 
 /// The host tiled kernel's view of this call ([`super::attn_host`]), when

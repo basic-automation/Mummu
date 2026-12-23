@@ -136,6 +136,7 @@ pub trait StepGpuOps: Backend {
 #[cfg(feature = "cuda")]
 mod cube_impl {
     use super::StepGpuOps;
+    use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
@@ -678,67 +679,162 @@ mod cube_impl {
     /// Device, head dim, group, KV heads stepped, bucket.
     type Key = (String, usize, usize, usize, usize);
 
-    /// The launch shape for `key`, timed once. The candidates run on copies
-    /// of the caches with the slots at the bucket's last position (its
-    /// slowest step), so timing never touches the real state.
-    fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config)) -> Config {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Config>>> = std::sync::OnceLock::new();
+    /// The launch shape for `key`, raced once per machine ([`launch`]). The
+    /// candidates run on caches of their own with the slots at the bucket's
+    /// last position (its slowest step), so timing never touches the real
+    /// state: `run` on copies of the caller's, `later` on new ones.
+    fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config), later: impl FnOnce() -> (u64, MakeRun)) -> Config {
         #[cfg(test)]
         if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(&c) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-            return c;
-        }
-        let len = key.4;
-        let time = |c: Config| {
-            run(c);
-            let _ = cubecl::future::block_on(client.sync());
-            // Best of three batches: one stall must not lose a race.
-            (0..3)
-                .map(|_| {
-                    let t0 = std::time::Instant::now();
-                    for _ in 0..16 {
-                        run(c);
-                    }
+        let (device, hd, group, heads, len) = key;
+        let shape = launch::Shape { kernel: "attention-step-v1", device, dims: [hd, group, heads, len, 0, 0, 0, 0] };
+        let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
+            let time = |c: Config| {
+                t.time(c.into(), 16, &|| run(c), &|| {
                     let _ = cubecl::future::block_on(client.sync());
-                    t0.elapsed().as_secs_f64() * 1e3 / 16.0
                 })
-                .fold(f64::INFINITY, f64::min)
-        };
-        // One workgroup per head first (each shape is a kernel to compile),
-        // then spread the winner's keys over more workgroups (a launch
-        // argument, no new kernel past the first).
-        let mut best = ((0u32, 0u32, 0u32), f64::INFINITY);
-        let phases = phases_fit(len, key.2).then(|| time(PHASES));
-        for planes in [8u32, 16, 32] {
-            for unroll in [1u32, 4] {
-                let ms = time((planes, 1, unroll));
-                if ms < best.1 {
-                    best = ((planes, 1, unroll), ms);
+            };
+            // One workgroup per head first (each shape is a kernel to
+            // compile), then spread the winner's keys over more workgroups (a
+            // launch argument, no new kernel past the first).
+            let mut best = ((0u32, 0u32, 0u32), f64::INFINITY);
+            let phases = if phases_fit(len, group) { Some(time(PHASES)?) } else { None };
+            for planes in [8u32, 16, 32] {
+                for unroll in [1u32, 4] {
+                    let ms = time((planes, 1, unroll))?;
+                    if ms < best.1 {
+                        best = ((planes, 1, unroll), ms);
+                    }
                 }
             }
-        }
-        let (planes, _, unroll) = best.0;
-        for splits in [2u32, 4, 8, 16, 32] {
-            if (planes * splits) as usize > len {
-                break;
+            let (planes, _, unroll) = best.0;
+            for splits in [2u32, 4, 8, 16, 32] {
+                if (planes * splits) as usize > len {
+                    break;
+                }
+                let ms = time((planes, splits, unroll))?;
+                if ms < best.1 {
+                    best = ((planes, splits, unroll), ms);
+                }
             }
-            let ms = time((planes, splits, unroll));
-            if ms < best.1 {
-                best = ((planes, splits, unroll), ms);
+            if let Some(ms) = phases.filter(|ms| *ms < best.1) {
+                best = (PHASES, ms);
+            }
+            eprintln!(
+                "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
+                best.0.0, best.0.1, best.0.2, best.1
+            );
+            Some((best.0.into(), best.1))
+        };
+        let default = || if phases_fit(len, group) { PHASES } else { (8, 1, 4) }.into();
+        let (c, _) = launch::pick(&shape, default, &|t| race(client, t, run), || {
+            let (bytes, make) = later();
+            let client = client.clone();
+            launch::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+        });
+        c.into()
+    }
+
+    /// Allocates a launch's buffers and returns the launch over them.
+    type MakeRun = Box<dyn Fn() -> Box<dyn Fn(Config)> + Send>;
+
+    /// What one attention step reads and writes, but for its positions and
+    /// caches.
+    struct Step<R: CubeRuntime> {
+        q: CubeTensor<R>,
+        k_new: CubeTensor<R>,
+        v_new: CubeTensor<R>,
+        cos: CubeTensor<R>,
+        sin: CubeTensor<R>,
+        out: CubeTensor<R>,
+        len: usize,
+    }
+
+    impl<R: CubeRuntime> Step<R> {
+        fn launch(&self, (planes, splits, unroll): Config, positions: &CubeTensor<R>, kc: &CubeTensor<R>, vc: &CubeTensor<R>) {
+            let Self { q, k_new, v_new, cos, sin, out, len } = self;
+            let len = *len;
+            let [k, nh, _, hd] = q.meta.shape().dims::<4>();
+            let nkv = kc.meta.shape()[1];
+            let rope = cos.meta.shape()[3];
+            let group = nh / nkv;
+            let heads = k * nkv;
+            let (client, device) = (&q.client, &q.device);
+            let scale = 1.0 / (hd as f32).sqrt();
+            if (planes, splits, unroll) == PHASES {
+                attention_phases_kernel::launch::<R>(
+                    client,
+                    CubeCount::Static(u32::try_from(heads).expect("heads fit u32"), 1, 1),
+                    CubeDim::new_2d(32, planes),
+                    hd / 32,
+                    q.clone().into_tensor_arg(),
+                    k_new.clone().into_tensor_arg(),
+                    v_new.clone().into_tensor_arg(),
+                    cos.clone().into_tensor_arg(),
+                    sin.clone().into_tensor_arg(),
+                    positions.clone().into_tensor_arg(),
+                    kc.clone().into_tensor_arg(),
+                    vc.clone().into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    scale,
+                    rope as u32,
+                    hd as u32,
+                    group as u32,
+                    len as u32,
+                );
+                return;
+            }
+            let (part, ml) = if splits == 1 {
+                // Neither is written: any buffer of rank 2 stands in.
+                (out.clone(), out.clone())
+            } else {
+                let s = splits as usize;
+                (
+                    empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([s * heads * group * hd])),
+                    empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([s * heads * group * 2])),
+                )
+            };
+            attention_step_kernel::launch::<R>(
+                client,
+                CubeCount::Static(splits, u32::try_from(heads).expect("heads fit u32"), 1),
+                CubeDim::new_2d(32, planes),
+                hd / 32,
+                q.clone().into_tensor_arg(),
+                k_new.clone().into_tensor_arg(),
+                v_new.clone().into_tensor_arg(),
+                cos.clone().into_tensor_arg(),
+                sin.clone().into_tensor_arg(),
+                positions.clone().into_tensor_arg(),
+                kc.clone().into_tensor_arg(),
+                vc.clone().into_tensor_arg(),
+                part.clone().into_tensor_arg(),
+                ml.clone().into_tensor_arg(),
+                scale,
+                rope as u32,
+                heads as u32,
+                splits,
+                hd as u32,
+                group as u32,
+                planes,
+                splits == 1,
+                unroll,
+            );
+            if splits > 1 {
+                attention_merge_kernel::launch::<R>(
+                    client,
+                    cubes(heads * group * hd, 256),
+                    CubeDim::new_1d(256),
+                    part.into_tensor_arg(),
+                    ml.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    (heads * group) as u32,
+                    splits,
+                    hd as u32,
+                );
             }
         }
-        if let Some(ms) = phases.filter(|ms| *ms < best.1) {
-            best = (PHASES, ms);
-        }
-        eprintln!(
-            "[mummu] decode attention hd {} group {} x{} heads, {} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
-            key.1, key.2, key.3, len, best.0.0, best.0.1, best.0.2, best.1
-        );
-        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
-        best.0
     }
 
     /// `t`, or a copy when somebody else holds its buffer.
@@ -765,100 +861,41 @@ mod cube_impl {
             let (kc, vc) = (owned(kc), owned(vc));
             let [k, nh, _, hd] = q.meta.shape().dims::<4>();
             let [_, nkv, _, _] = kc.meta.shape().dims::<4>();
-            let rope = cos.meta.shape()[3];
             let group = nh / nkv;
             let heads = k * nkv;
             let client = q.client.clone();
             let device = q.device.clone();
-            let scale = 1.0 / (hd as f32).sqrt();
             let out = empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([k, nh * hd]));
-            let launch = |(planes, splits, unroll): Config, positions: &CubeTensor<R>, kc: &CubeTensor<R>, vc: &CubeTensor<R>| {
-                if (planes, splits, unroll) == PHASES {
-                    attention_phases_kernel::launch::<R>(
-                        &client,
-                        CubeCount::Static(u32::try_from(heads).expect("heads fit u32"), 1, 1),
-                        CubeDim::new_2d(32, planes),
-                        hd / 32,
-                        q.clone().into_tensor_arg(),
-                        k_new.clone().into_tensor_arg(),
-                        v_new.clone().into_tensor_arg(),
-                        cos.clone().into_tensor_arg(),
-                        sin.clone().into_tensor_arg(),
-                        positions.clone().into_tensor_arg(),
-                        kc.clone().into_tensor_arg(),
-                        vc.clone().into_tensor_arg(),
-                        out.clone().into_tensor_arg(),
-                        scale,
-                        rope as u32,
-                        hd as u32,
-                        group as u32,
-                        len as u32,
-                    );
-                    return;
-                }
-                let (part, ml) = if splits == 1 {
-                    // Neither is written: any buffer of rank 2 stands in.
-                    (out.clone(), out.clone())
-                } else {
-                    let s = splits as usize;
-                    (
-                        empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([s * heads * group * hd])),
-                        empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([s * heads * group * 2])),
-                    )
-                };
-                attention_step_kernel::launch::<R>(
-                    &client,
-                    CubeCount::Static(splits, u32::try_from(heads).expect("heads fit u32"), 1),
-                    CubeDim::new_2d(32, planes),
-                    hd / 32,
-                    q.clone().into_tensor_arg(),
-                    k_new.clone().into_tensor_arg(),
-                    v_new.clone().into_tensor_arg(),
-                    cos.clone().into_tensor_arg(),
-                    sin.clone().into_tensor_arg(),
-                    positions.clone().into_tensor_arg(),
-                    kc.clone().into_tensor_arg(),
-                    vc.clone().into_tensor_arg(),
-                    part.clone().into_tensor_arg(),
-                    ml.clone().into_tensor_arg(),
-                    scale,
-                    rope as u32,
-                    heads as u32,
-                    splits,
-                    hd as u32,
-                    group as u32,
-                    planes,
-                    splits == 1,
-                    unroll,
-                );
-                if splits > 1 {
-                    attention_merge_kernel::launch::<R>(
-                        &client,
-                        cubes(heads * group * hd, 256),
-                        CubeDim::new_1d(256),
-                        part.into_tensor_arg(),
-                        ml.into_tensor_arg(),
-                        out.clone().into_tensor_arg(),
-                        (heads * group) as u32,
-                        splits,
-                        hd as u32,
-                    );
-                }
-            };
+            let step = Step { q, k_new, v_new, cos, sin, out, len };
             let key = (format!("{device:?}"), hd, group, heads, len);
-            // Raced lazily: the copies exist only while a race runs.
-            let trial = std::cell::OnceCell::new();
-            let config = config_for(&client, key, &|c| {
-                let (p, kt, vt) = trial.get_or_init(|| {
+            // Every slot at the bucket's last position.
+            let last = {
+                let (client, device, dtype) = (client.clone(), device.clone(), positions.dtype);
+                move || {
                     let last = vec![i32::try_from(len - 1).expect("bucket fits i32"); k];
                     let handle = client.create_from_slice(i32::as_bytes(&last));
-                    let p = CubeTensor::new_contiguous(client.clone(), device.clone(), Shape::new([k]), handle, positions.dtype);
-                    (p, kc.copy(), vc.copy())
+                    CubeTensor::new_contiguous(client.clone(), device.clone(), Shape::new([k]), handle, dtype)
+                }
+            };
+            // The copies exist only while a race runs.
+            let trial = std::cell::OnceCell::new();
+            let run = |c| {
+                let (p, kt, vt) = trial.get_or_init(|| (last(), kc.copy(), vc.copy()));
+                step.launch(c, p, kt, vt);
+            };
+            let config = config_for(&client, key, &run, || {
+                let like = [&step.q, &step.k_new, &step.v_new, &step.cos, &step.sin, &step.out, &kc, &vc].map(Like::new);
+                let bytes = like.iter().map(Like::bytes).sum();
+                let last = last.clone();
+                let make: MakeRun = Box::new(move || {
+                    let [q, k_new, v_new, cos, sin, out, kc, vc] = like.each_ref().map(Like::make);
+                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len }, last());
+                    Box::new(move |c| step.launch(c, &p, &kc, &vc))
                 });
-                launch(c, p, kt, vt);
+                (bytes, make)
             });
-            launch(config, &positions, &kc, &vc);
-            (out, kc, vc)
+            step.launch(config, &positions, &kc, &vc);
+            (step.out, kc, vc)
         }
 
         fn conv_step(bcx: FloatTensor<Self>, window: FloatTensor<Self>, taps: FloatTensor<Self>) -> (FloatTensor<Self>, FloatTensor<Self>) {
