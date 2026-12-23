@@ -101,6 +101,7 @@ fn what_came_before_changes_the_next_token() {
 fn speculation_answers_as_plain_decoding() {
     let _path = steady();
     let d = crate::backend::cpu_device();
+    let mut drafted = 0;
     for t in Toy::all() {
         let g = t.clone().endless().graph(&d);
         assert_eq!(g.mtp.is_some(), t.x.draft.is_some(), "{}", t.name);
@@ -115,11 +116,14 @@ fn speculation_answers_as_plain_decoding() {
             assert_eq!(m.propose(&prompt, 3).len(), 3, "{}", t.name);
         }
         crate::decode::spec_check::rollback_exact(&g);
-        let (drafted, _) = crate::decode::spec_check::greedy_identical(&g, 40);
-        assert!(drafted > 0, "{}: it drafted", t.name);
+        let (n, _) = crate::decode::spec_check::greedy_identical(&g, 40);
+        // A text that never repeats gives a prompt lookup nothing.
+        assert!(n > 0 || g.mtp.is_none(), "{}: a draft layer drafts", t.name);
+        drafted += n;
         let seeded = crate::decode::SamplerOptions { temperature: 0.8, top_p: 0.95, top_k: 20, seed: 7 };
         crate::decode::spec_check::identical(&g, &seeded, 24);
     }
+    assert!(drafted > 0, "speculation ran");
 }
 
 /// The fixed-shape step computes the ordinary one's logits on every graph
@@ -215,6 +219,7 @@ fn hybrid() -> Toy {
     let mut t = Toy::delta();
     t.x.output = Output::Tied;
     t.x.layers.push(t.x.layers[0]);
+    t.x.max_positions = None;
     t
 }
 
@@ -445,6 +450,7 @@ fn fused_gdn_decode_matches_tensor_decode_with_add_eps_l2() {
         let mut toy = hybrid();
         let d = toy.x.delta.as_mut().unwrap();
         (d.eps, d.gate, d.l2) = (0.25, GdnGate::Sigmoid, l2);
+        toy.x.eps = 0.25;
         toy.graph(&device)
     };
     let (add, clamp) = (form(GdnL2::AddEps), form(GdnL2::ClampNorm));

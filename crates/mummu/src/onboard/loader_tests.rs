@@ -440,8 +440,8 @@ fn a_layers_kind_follows_from_its_tensors() {
 #[test]
 fn family_names_appear_in_the_table_only() {
     // By task or format, not by architecture: the model catalogue, chat
-    // formats, tokenizer splits; and what is not a language model.
-    let apart = ["onboard/arch.rs", "registry.rs", "chat.rs", "tokenizer.rs", "template.rs", "tok_config.rs", "manage.rs"];
+    // formats, tokenizer splits, image projectors; and what is not a language model.
+    let apart = ["onboard/arch.rs", "registry.rs", "chat.rs", "tokenizer.rs", "template.rs", "tok_config.rs", "manage.rs", "vision.rs"];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let (mut dirs, mut seen) = (vec![root.clone()], 0);
     while let Some(dir) = dirs.pop() {
