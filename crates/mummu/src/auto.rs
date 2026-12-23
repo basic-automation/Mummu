@@ -1972,6 +1972,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         .chain(crate::nn::precision::precision_knob(&floats))
         .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
         .chain(crate::flex::switches::host_knobs(&graph.host, &host_side, has_gdn))
+        .chain(graph.coarse_head_fits().then(|| crate::flex::switches::coarse_head_knob(&graph.host)))
         .collect();
     let routed = graph.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some((Arc::clone(&r.pool), r.top_k)) } else { None });
     if let Some((pool, k)) = routed {

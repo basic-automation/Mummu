@@ -75,7 +75,7 @@ fn host_row(x: &Tensor<2>) -> Option<Vec<f32>> {
 }
 
 /// `x · gate/up/down` as one `SwiGLU` layer: for a decode row over native
-/// host blocks one call ([`super::kquant::experts_row`]), for prompt rows on
+/// host blocks one call ([`super::kquant::experts_step`]), for prompt rows on
 /// an accelerator where it wins the tiled layer
 /// ([`super::kquant::swiglu_tiled`]), else
 /// [`swiglu_param`] and [`project_param`].
@@ -85,7 +85,7 @@ pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor
         && crate::backend::is_flex(&x.device())
         && let (Some(g), Some(u), Some(d)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id), super::kquant::site(&down.id))
         && let Some(row) = host_row(&x)
-        && let Some(y) = super::kquant::experts_row(&[[g, u, d]], &[1.0], &row)
+        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row)
     {
         let n = y.len();
         return Tensor::from_data(TensorData::new(y, [1, n]), (&x.device(), DType::F32));
