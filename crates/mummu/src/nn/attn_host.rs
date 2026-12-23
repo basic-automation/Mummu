@@ -168,29 +168,8 @@ pub fn attend_host(
     // Key rows of the transpose below, padded to whole key blocks so the
     // score loop has a fixed trip count (its accumulators stay in registers).
     let kvp = kv.next_multiple_of(KB);
-    // A few query rows (decode, a verify window) cannot pay for transposing
-    // the whole cache: they dot the keys as stored.
-    let direct = t * group < DIRECT_ROWS;
-    if direct {
-        let mut out = vec![0f32; b * nh * t * hd];
-        let op = out.as_mut_ptr() as usize;
-        let tiles = t.div_ceil(QT);
-        let one = |i: usize| {
-            let (bh, r0) = (i / tiles, i % tiles * QT);
-            let rows = QT.min(t - r0);
-            let kh = bh / nh * nkv + bh % nh / group;
-            // SAFETY: each task owns the rows `[bh][r0..r0 + rows]` of
-            // `out`, which outlives the loop.
-            let ot = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add((bh * t + r0) * hd), rows * hd) };
-            let p = Tile { r0, rows, hd, kv, kvp, past, scale, causal, direct };
-            tile(&q[(bh * t + r0) * hd..][..rows * hd], &k[kh * k_cap * hd..][..kv * hd], &v[kh * v_cap * hd..][..kv * hd], ot, p);
-        };
-        if b * nh * t * kv * hd < SERIAL_MACS {
-            (0..b * nh * tiles).for_each(one);
-        } else {
-            crate::flex::team::each(b * nh * tiles, one);
-        }
-        return out;
+    if t * group < DIRECT_ROWS {
+        return attend_direct(q, (k, k_cap), (v, v_cap), [b, nh, t, hd], [nkv, kv], scale, causal);
     }
     // K transposed per KV head, `[b, nkv, hd, kv]`: the score loop then
     // runs along contiguous keys (vectorises over a key block).
@@ -217,10 +196,208 @@ pub fn attend_host(
             let r0 = ti * QT;
             let rows = ot.len() / hd;
             debug_assert!(ti < tiles);
-            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, causal, direct });
+            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, causal });
         });
     });
     out
+}
+
+/// [`attend_host`] for a few query rows (decode, a verify window), which
+/// cannot pay for transposing the whole cache: they dot the keys as stored.
+///
+/// All rows that share a KV head go through its keys and values together, a
+/// span of keys to a task: a long cache streams from memory once, however
+/// many query heads read it, and few KV heads still keep every thread busy.
+/// Each task leaves its own maximum, sum and weighted values; one softmax is
+/// put together from them.
+fn attend_direct(
+    q: &[f32],
+    (k, k_cap): (&[f32], usize),
+    (v, v_cap): (&[f32], usize),
+    [b, nh, t, hd]: [usize; 4],
+    [nkv, kv]: [usize; 2],
+    scale: f32,
+    causal: bool,
+) -> Vec<f32> {
+    // The query heads of a KV head are neighbours, so its rows are too.
+    let rows = nh / nkv * t;
+    let heads = b * nkv;
+    let threads = rayon::current_num_threads();
+    let run = |pieces: usize| {
+        let span = kv.div_ceil(pieces.div_ceil(heads)).next_multiple_of(KB);
+        let spans = kv.div_ceil(span);
+        // Per task and row: the maximum, the sum, then the values.
+        let part = rows * (2 + hd);
+        let mut parts = vec![0f32; heads * spans * part];
+        let to = parts.as_mut_ptr() as usize;
+        let one = |i: usize| {
+            let (h, j0) = (i / spans, i % spans * span);
+            let n = span.min(kv - j0);
+            // SAFETY: each task owns its part; `parts` outlives the loop.
+            let to = unsafe { std::slice::from_raw_parts_mut((to as *mut f32).add(i * part), part) };
+            let p = Span { t, hd, j0, past: if causal { kv - t.min(kv) } else { kv }, scale };
+            keys(&q[h * rows * hd..][..rows * hd], &k[(h * k_cap + j0) * hd..][..n * hd], &v[(h * v_cap + j0) * hd..][..n * hd], to, p);
+        };
+        if pieces == 1 {
+            (0..heads * spans).for_each(one);
+        } else {
+            crate::flex::team::each(heads * spans, one);
+        }
+        let mut out = vec![0f32; b * nh * t * hd];
+        for (r, o) in out.chunks_exact_mut(hd).enumerate() {
+            let (h, r) = (r / rows, r % rows);
+            let mine = || (0..spans).map(|s| &parts[(h * spans + s) * part..][r * (2 + hd)..][..2 + hd]);
+            let top = mine().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0f32;
+            for p in mine().filter(|p| p[1] > 0.0) {
+                let share = exp(p[0] - top);
+                sum += p[1] * share;
+                for (o, &v) in o.iter_mut().zip(&p[2..]) {
+                    *o = share.mul_add(v, *o);
+                }
+            }
+            let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+            o.iter_mut().for_each(|o| *o *= inv);
+        }
+        out
+    };
+    if b * nh * t * kv * hd < SERIAL_MACS {
+        return run(1);
+    }
+    // The cache grows by a row a step: lengths within a factor of two race
+    // together.
+    let shape = crate::flex::grain::Shape { out: b * nh * t * hd, bytes: heads * kv.next_power_of_two() * hd * 8, rows: 1 };
+    crate::flex::grain::raced(shape, threads, |each| run(each * threads))
+}
+
+/// Keys `j0..` of one KV head for [`keys`].
+#[derive(Clone, Copy)]
+struct Span {
+    /// Consecutive query rows of a head: row `i` sees `past + i + 1` keys.
+    t: usize,
+    hd: usize,
+    j0: usize,
+    past: usize,
+    scale: f32,
+}
+
+fn keys(q: &[f32], k: &[f32], v: &[f32], o: &mut [f32], p: Span) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,fma")]
+        unsafe fn avx512(q: &[f32], k: &[f32], v: &[f32], o: &mut [f32], p: Span) {
+            keys_body(q, k, v, o, p);
+        }
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn avx2(q: &[f32], k: &[f32], v: &[f32], o: &mut [f32], p: Span) {
+            keys_body(q, k, v, o, p);
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") && std::arch::is_x86_feature_detected!("avx512vl") {
+            // SAFETY: the features were detected at runtime.
+            return unsafe { avx512(q, k, v, o, p) };
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: the features were detected at runtime.
+            return unsafe { avx2(q, k, v, o, p) };
+        }
+    }
+    keys_body(q, k, v, o, p);
+}
+
+/// Every query row against the keys and values given: per row its largest
+/// score, the sum of `exp(score - largest)` and the values weighted so.
+#[inline(always)]
+fn keys_body(q: &[f32], k: &[f32], v: &[f32], o: &mut [f32], Span { t, hd, j0, past, scale }: Span) {
+    let rows = q.len() / hd;
+    let mut s = [[0f32; KB]; DIRECT_ROWS];
+    for r in o.chunks_exact_mut(2 + hd) {
+        r.fill(0.0);
+        r[0] = f32::NEG_INFINITY;
+    }
+    for (b, (k, v)) in k.chunks(KB * hd).zip(v.chunks(KB * hd)).enumerate() {
+        let (n, j0) = (k.len() / hd, j0 + b * KB);
+        for (j, kr) in k.chunks_exact(hd).enumerate() {
+            let mut r = 0;
+            while r + RG <= rows {
+                let d = dots::<RG>(&q[r * hd..], kr);
+                (0..RG).for_each(|g| s[r + g][j] = d[g]);
+                r += RG;
+            }
+            while r < rows {
+                s[r][j] = dots::<1>(&q[r * hd..], kr)[0];
+                r += 1;
+            }
+        }
+        for (r, (s, o)) in s.iter_mut().zip(o.chunks_exact_mut(2 + hd)).enumerate() {
+            let seen = (past + r % t + 1).saturating_sub(j0).min(n);
+            if seen == 0 {
+                continue;
+            }
+            s[seen..].fill(f32::NEG_INFINITY);
+            s[..seen].iter_mut().for_each(|x| *x *= scale);
+            let mut most = [f32::NEG_INFINITY; 16];
+            for c in s.chunks_exact(16) {
+                for (a, &b) in most.iter_mut().zip(c) {
+                    *a = a.max(b);
+                }
+            }
+            let top = most.iter().copied().fold(o[0], f32::max);
+            let share = exp(o[0] - top);
+            let mut sums = [0f32; 16];
+            for c in s.chunks_exact_mut(16) {
+                for (a, x) in sums.iter_mut().zip(c) {
+                    // A key it does not see: exp of a huge negative is 0.
+                    let e = if *x == f32::NEG_INFINITY { 0.0 } else { exp(*x - top) };
+                    *x = e;
+                    *a += e;
+                }
+            }
+            o[1] = if o[1] > 0.0 { o[1] * share } else { 0.0 } + sums.iter().sum::<f32>();
+            o[0] = top;
+            let o = &mut o[2..];
+            if share != 1.0 {
+                let share = if share.is_finite() { share } else { 0.0 };
+                o.iter_mut().for_each(|o| *o *= share);
+            }
+            // Four keys a pass over the row: a quarter of its loads and
+            // stores.
+            for (v, w) in v.chunks(4 * hd).zip(s[..seen].chunks(4)) {
+                if let ([a, b, c, d], true) = (w, v.len() == 4 * hd) {
+                    let ((v0, v1), (v2, v3)) = (v[..2 * hd].split_at(hd), v[2 * hd..].split_at(hd));
+                    for ((((o, x0), x1), x2), x3) in o.iter_mut().zip(v0).zip(v1).zip(v2).zip(v3) {
+                        *o = d.mul_add(*x3, c.mul_add(*x2, b.mul_add(*x1, a.mul_add(*x0, *o))));
+                    }
+                } else {
+                    for (w, v) in w.iter().zip(v.chunks_exact(hd)) {
+                        for (o, x) in o.iter_mut().zip(v) {
+                            *o = w.mul_add(*x, *o);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `G` query rows, one behind the other in `q`, times one key.
+#[inline(always)]
+fn dots<const G: usize>(q: &[f32], k: &[f32]) -> [f32; G] {
+    const L: usize = 32;
+    let hd = k.len();
+    let mut sums = [[0f32; L]; G];
+    let whole = hd / L * L;
+    for (c, k) in k.chunks_exact(L).enumerate() {
+        for (g, sum) in sums.iter_mut().enumerate() {
+            let q = &q[g * hd + c * L..][..L];
+            for i in 0..L {
+                sum[i] = q[i].mul_add(k[i], sum[i]);
+            }
+        }
+    }
+    std::array::from_fn(|g| {
+        let tail: f32 = q[g * hd + whole..][..hd - whole].iter().zip(&k[whole..]).map(|(a, b)| a * b).sum();
+        sums[g].iter().sum::<f32>() + tail
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -233,8 +410,6 @@ struct Tile {
     past: usize,
     scale: f32,
     causal: bool,
-    /// `k` is `[kv, hd]` as stored, not transposed.
-    direct: bool,
 }
 
 fn tile(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Tile) {
@@ -286,7 +461,7 @@ const RG: usize = 4;
 #[inline(always)]
 #[allow(clippy::many_single_char_names, clippy::needless_range_loop)]
 fn body<const HD: usize>(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Tile) {
-    let Tile { r0, rows, kv, kvp, past, scale, causal, direct, .. } = p;
+    let Tile { r0, rows, kv, kvp, past, scale, causal, .. } = p;
     let hd = if HD == MAX_HEAD_DIM { p.hd } else { HD };
     debug_assert!(hd <= HD);
     let mut m = [f32::NEG_INFINITY; QT];
@@ -301,22 +476,6 @@ fn body<const HD: usize>(q: &[f32], kt: &[f32], v: &[f32], o: &mut [f32], p: Til
         // Scores: S[r][j] = q_r . k_j over a padded key block, RG rows per
         // pass (rows past the tile repeat the last row and are dropped).
         let mut r = 0;
-        while direct && r < rows {
-            let qr = &q[r * hd..][..hd];
-            for (jj, x) in s[r][..nb].iter_mut().enumerate() {
-                let kr = &kt[(j0 + jj) * hd..][..hd];
-                let mut lanes = [0f32; 32];
-                let (qc, kc) = (qr.chunks_exact(32), kr.chunks_exact(32));
-                let tail: f32 = qc.remainder().iter().zip(kc.remainder()).map(|(a, b)| a * b).sum();
-                for (a, b) in qc.zip(kc) {
-                    for i in 0..32 {
-                        lanes[i] = a[i].mul_add(b[i], lanes[i]);
-                    }
-                }
-                *x = lanes.iter().sum::<f32>() + tail;
-            }
-            r += 1;
-        }
         while r < rows {
             let mut acc = [[0f32; KB]; RG];
             for d in 0..hd {
@@ -442,12 +601,21 @@ mod tests {
             (1, 12, 2, 1, 700, 128, true),
             (1, 4, 4, 9, 90, 40, true),
             (1, 6, 3, 5, 5, 8, false),
+            (1, 12, 2, 2, 1503, 128, true),
+            (1, 16, 16, 1, 1000, 128, true),
+            (2, 6, 2, 3, 900, 40, true),
         ] {
             let q = data(b * nh * t * hd, 1);
             let k = data(b * nkv * kv * hd, 2);
             let v = data(b * nkv * kv * hd, 3);
             let scale = 1.0 / (hd as f32).sqrt();
-            let got = attend_host(&q, (&k, kv), (&v, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
+            let run = || attend_host(&q, (&k, kv), (&v, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
+            let got = run();
+            // However it is cut into tasks.
+            for _ in 0..4 {
+                let err = run().iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(err < 1e-5, "another cut: {err}");
+            }
             let want = reference(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, causal);
             let err = got.iter().zip(&want).map(|(&g, &w)| (f64::from(g) - w).abs()).fold(0f64, f64::max);
             assert!(err < 2e-5, "shape {:?}: max err {err}", (b, nh, nkv, t, kv, hd, causal));
@@ -488,6 +656,32 @@ mod tests {
             let q = t(1, 77).cast(dtype);
             let out = |c: &Tensor<4>| flat(&attention(q.clone(), c.clone(), c.clone(), 0.5, true));
             assert_eq!(out(&got), out(&want));
+        }
+    }
+
+    /// Rough, in process: a decode step's attention over 28 layers of cache.
+    #[test]
+    #[ignore = "benchmark"]
+    fn direct_hot() {
+        for (nh, nkv, hd) in [(12, 2, 128), (16, 16, 128)] {
+            for kv in [128usize, 512, 1500, 4096] {
+                let layers: Vec<_> = (0..28).map(|l| (data(nkv * kv * hd, l + 2), data(nkv * kv * hd, l + 50))).collect();
+                let q = data(nh * hd, 1);
+                let mut ms: Vec<f64> = (0..60)
+                    .map(|_| {
+                        crate::flex::team::scoped(|| {
+                            let t = std::time::Instant::now();
+                            for (k, v) in &layers {
+                                std::hint::black_box(attend_host(&q, (k, kv), (v, kv), [1, nh, 1, hd], [nkv, kv], 0.09, true));
+                            }
+                            t.elapsed().as_secs_f64() * 1e3
+                        })
+                    })
+                    .skip(20)
+                    .collect();
+                ms.sort_by(f64::total_cmp);
+                println!("{nh} heads over {nkv}, {kv} keys, 28 layers: p10 {:.2} ms, median {:.2} ms", ms[4], ms[20]);
+            }
         }
     }
 }
