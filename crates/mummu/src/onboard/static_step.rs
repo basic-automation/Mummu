@@ -483,18 +483,15 @@ impl Graph {
                         ds.host_state.as_ref().map(|hs| Tensor::<1>::from_data(burn::tensor::TensorData::new(hs.clone(), [h * k * v]), &dev).reshape([1, h, k, v]))
                     });
                     let (Some(conv), Some(state)) = (conv, state) else { panic!("seed_static: DeltaNet state {i} was never prefilled") };
-                    let (cd, sd) = (dst.conv.dtype(), dst.state.dtype());
-                    let conv = conv.to_device(&dev).cast(cd);
-                    let state = state.to_device(&dev).cast(sd);
+                    assert_eq!((conv.dims(), state.dims()), ([1, c, t], [1, h, k, v]), "one slot's DeltaNet state");
                     crate::nn::static_kv::overwrite_slot(&mut dst.conv, slot, conv);
                     crate::nn::static_kv::overwrite_slot(&mut dst.state, slot, state);
                 }
                 (Idx::Conv(c), NodeState::Conv(window)) => {
                     let dst = &mut st.conv[c];
                     let [_, d, t] = dst.dims();
-                    let (dev, dt) = (dst.device(), dst.dtype());
-                    let w = window.as_ref().expect("seed_static: a prefilled conv window").clone().to_device(&dev).cast(dt);
-                    debug_assert_eq!(w.dims(), [1, d, t], "one slot's window");
+                    let w = window.as_ref().expect("seed_static: a prefilled conv window").clone();
+                    assert_eq!(w.dims(), [1, d, t], "one slot's window");
                     crate::nn::static_kv::overwrite_slot(dst, slot, w);
                 }
                 (Idx::PerSlot(j), s) => st.per_slot[j][slot] = snapshot_node(s),
@@ -548,13 +545,13 @@ pub struct StaticVerdict {
 }
 
 fn verdict_key(id: &str) -> String {
-    format!("onboard-static-v7-{id}-{}", crate::persist::cpu_fingerprint())
+    format!("onboard-static-v8-{id}-{}", crate::persist::machine_fingerprint())
 }
 
 /// Drop the cached static-step verdict for `id`, so the next [`tune`]
 /// races again.
 pub fn forget(id: &str) {
-    crate::persist::forget(&verdict_key(id));
+    crate::persist::remove(&verdict_key(id));
 }
 
 /// Decide the static step for `g`: time steady greedy decode both ways on
@@ -646,7 +643,7 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     // The arms alternate in pairs. After `MIN_PAIRS` (and every pair up
     // to `MAX_PAIRS`) the race stops once one arm wins it consistently:
     // the median ratio of the pairs' per-token times is beyond the noise
-    // floor (the larger of `NOISE_FLOOR` and the standard error of that
+    // floor (the larger of `NOISE_FLOOR` and two standard errors of that
     // median) AND the arm won at least two thirds of the pairs. A race
     // that never resolves is a tie and goes to the faster median (the
     // user's rule: ties go to the faster arm); see `Race::captured_wins`.
@@ -694,8 +691,8 @@ pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) 
     let r = race().inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
     if r.pairs == 0 {
         eprintln!("[mummu] static decode step off: every sampled text ended early, nothing to time");
+        // Not a verdict: nothing is cached, and the next load races again.
         g.static_on.store(false, Ordering::Relaxed);
-        crate::persist::write(&key, "0");
         return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
     }
     let (dyn_ids, dyn_t, st_ids, st_t) = (r.d_ids.clone(), r.d_med, r.c_ids.clone(), r.c_med);
@@ -739,8 +736,8 @@ struct Race {
     /// Median of the pairs' `ordinary / captured` times: above 1 the
     /// captured step is faster. Paired, because the pairs' texts differ.
     ratio: f64,
-    /// Relative noise: max(floor, the median ratio's standard error, from
-    /// the pairs' interquartile spread).
+    /// Relative noise: max(floor, two standard errors of the median
+    /// ratio, from the pairs' interquartile spread).
     noise: f64,
     /// One arm wins by more than `noise` on the median ratio and in >= 2/3
     /// of the pairs.
@@ -761,7 +758,7 @@ impl Race {
         let ratio = at(&ratios, 0.5);
         // sigma ~ IQR / 1.349; the median's standard error 1.253 sigma / sqrt(n).
         let se = (at(&ratios, 0.75) - at(&ratios, 0.25)) / 1.349 * 1.253 / (pairs.max(1) as f64).sqrt();
-        let noise = floor.max(se / ratio);
+        let noise = floor.max(2.0 * se / ratio);
         let resolved = (ratio - 1.0 > noise && 3 * c_won >= 2 * pairs) || (1.0 / ratio - 1.0 > noise && 3 * (pairs - c_won) >= 2 * pairs);
         Self { d_med: at(&ds, 0.5), c_med: at(&cs, 0.5), pairs, c_won, ratio, noise, resolved, ..Self::default() }
     }
@@ -828,5 +825,8 @@ mod race_tests {
         // must not decide, whatever its margin.
         let r = Race::judge(&[1.9, 5.1, 5.0, 5.3, 4.0], &[3.0; 5], 0.01);
         assert!(r.resolved && r.captured_wins() && r.c_won == 4);
+        // Five pairs this scattered do not settle it: more are run.
+        let r = Race::judge(&[1.0, 1.1, 1.3, 1.9, 2.0], &[1.0; 5], 0.01);
+        assert!(!r.resolved && r.captured_wins());
     }
 }

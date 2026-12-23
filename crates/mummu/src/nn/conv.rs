@@ -74,15 +74,21 @@ impl ShortConv {
         );
 
         let bcx = super::linear(&self.in_proj, x); // [b, t, 3d]
+        // The host's one-pass kernel, else the tensor expression.
+        let y = crate::flex::elementwise::gated_conv(&bcx, &self.conv.weight.val(), state)
+            .unwrap_or_else(|| self.gated_middle(bcx, kk, state));
+        super::linear(&self.out_proj, y) // the one linear path: packed weights
+    }
+
+    /// `C * conv(B * X)` of `bcx [b, t, 3d]`, as tensor ops; `state` rolled.
+    pub(crate) fn gated_middle(&self, bcx: Tensor<3>, kk: usize, state: &mut ConvState) -> Tensor<3> {
+        let d = bcx.dims()[2] / 3;
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
         let bx = bb.mul(xx).swap_dims(1, 2); // input gate, channel-major [b, d, t]
-
         let conv_out = causal_conv(&self.conv, bx, kk, state);
-
-        let conv_out = conv_out.swap_dims(1, 2); // [b, t, d]
-        super::linear(&self.out_proj, cc.mul(conv_out)) // output gate + proj (the one linear path: packed weights)
+        cc.mul(conv_out.swap_dims(1, 2)) // output gate, [b, t, d]
     }
 
     /// One decode step over the first `k` rows of a fixed `[slots, d, K-1]`

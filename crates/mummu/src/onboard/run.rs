@@ -221,6 +221,38 @@ impl Graph {
         self.run_from(ids, None, past, cache, device, until)
     }
 
+    /// [`Self::run`] for a caller that reads only the last row (logits) or
+    /// nothing: on the host a long prompt walks the graph in micro-batches
+    /// ([`crate::flex::switches::Profile::micro_batch`], raced by auto), so
+    /// a layer's activations stay in cache between its ops. Exact, like the
+    /// decode driver's own chunking: each batch attends to every cached row.
+    fn run_micro(
+        &self,
+        ids: &[u32],
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+    ) -> Result<Tensor<2>, Tensor<3>> {
+        let n = self.host.micro_batch();
+        if ids.len() <= n || !crate::backend::is_flex(device) || crate::models::all_rows() {
+            return self.run(ids, past, cache, device, until);
+        }
+        let last = (ids.len() - 1) / n * n;
+        let mut taps = Vec::new();
+        for at in (0..last).step_by(n) {
+            let _ = self.run(&ids[at..at + n], past + at, cache, device, &Until::Hidden);
+            taps.extend(cache.tap.take());
+        }
+        let out = self.run(&ids[last..], past + last, cache, device, until);
+        if !taps.is_empty() {
+            // The tap covers every row of the call, as one walk's does.
+            taps.extend(cache.tap.take());
+            cache.tap = Some(Tensor::cat(taps, 1));
+        }
+        out
+    }
+
     /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
     pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
         if let Ok(mut g) = slot.write() {
@@ -237,6 +269,9 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
+        if crate::backend::is_flex(device) {
+            crate::flex::keep_large_blocks();
+        }
         // On the tuned pool (the prefill one for a prompt), unless
         // already on a pool.
         let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
@@ -247,7 +282,13 @@ impl Graph {
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            return p.install(|| self.run_scoped(ids, embeds, past, cache, device, until));
+            // A decode step as one parallel region, where auto raced it
+            // faster and the machine is as quiet as it was then.
+            let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
+            return p.install(|| {
+                let run = || self.run_scoped(ids, embeds, past, cache, device, until);
+                if team { crate::flex::team::scoped(run) } else { run() }
+            });
         }
         self.run_scoped(ids, embeds, past, cache, device, until)
     }
@@ -728,7 +769,7 @@ impl Graph {
                             ahead = Some((ni + 1, normed));
                             sum
                         }
-                        _ => a.add(b),
+                        _ => crate::flex::elementwise::add(a, b),
                     }
                 }
                 Block::Mul => arg(0).mul(arg(1)),
@@ -1009,14 +1050,14 @@ impl CausalLm for Graph {
 
     fn forward(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) -> Tensor<2> {
         debug_assert_eq!(self.modality, Modality::CausalLm);
-        self.run(new_ids, past, cache, device, &Until::Logits)
+        self.run_micro(new_ids, past, cache, device, &Until::Logits)
             .expect("a causal-LM graph ends in a Head")
     }
 
     /// The caches advance; the head (and nothing after the last block's
     /// output) is skipped.
     fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
-        let _ = self.run(new_ids, past, cache, device, &Until::Hidden);
+        let _ = self.run_micro(new_ids, past, cache, device, &Until::Hidden);
     }
 
     fn is_eos(&self, id: u32) -> bool {

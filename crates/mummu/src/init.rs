@@ -54,6 +54,20 @@ fn tune_lm(path: &std::path::Path) -> Result<(), String> {
     crate::auto::tune_graph(&mut ob.graph, &crate::auto::file_id(path), prompt, &device).map(|_| ())
 }
 
+/// Tune the weights `id` in the background with `tune` (load a host copy,
+/// run [`crate::auto::tune_graph`] on it), for a checkpoint [`InitModel`]
+/// cannot name; same thread rules as [`init`].
+pub fn tune_in_background(id: &str, tune: impl FnOnce() -> Result<(), String> + Send + 'static) {
+    if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+        return;
+    }
+    crate::auto::background_queue(id);
+    drop(spawn(vec![(id.to_string(), Box::new(move |pool: &Arc<rayon::ThreadPool>| pool.install(tune)))]));
+}
+
+/// One queued tune: the weights id and the work.
+type Job = (String, Box<dyn FnOnce(&Arc<rayon::ThreadPool>) -> Result<(), String> + Send>);
+
 /// What [`init`] returns: the background tune's progress.
 #[derive(Debug)]
 pub struct InitHandle {
@@ -93,16 +107,21 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
     if let Some(d) = cache_dir {
         crate::persist::set_dir(d);
     }
-    let done = Arc::new(AtomicBool::new(false));
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
-    let mut queued = Vec::new();
+    let mut queued: Vec<Job> = Vec::new();
     for m in models {
         let id = m.weights_id();
         if !m.tuned(&id) && !off {
             crate::auto::background_queue(&id);
-            queued.push((m, id));
+            queued.push((id, Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool))));
         }
     }
+    spawn(queued)
+}
+
+/// Run `queued` one after another on the background thread.
+fn spawn(queued: Vec<Job>) -> InitHandle {
+    let done = Arc::new(AtomicBool::new(false));
     if queued.is_empty() {
         done.store(true, Ordering::Release);
         return InitHandle { done, thread: None };
@@ -113,10 +132,9 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
         .spawn(move || {
             lower_priority();
             let pool = Arc::new(slow_pool());
-            for (m, id) in queued {
+            for (id, tune) in queued {
                 let t = std::time::Instant::now();
-                let r = m.tune(&pool);
-                match r {
+                match tune(&pool) {
                     Ok(()) => {
                         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace") {
                             eprintln!("mummu::init: {id} tuned in {:.1} s (background)", t.elapsed().as_secs_f64());

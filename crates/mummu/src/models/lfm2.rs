@@ -676,7 +676,7 @@ impl LoadedLfm2 {
                         num_kv_heads: cfg.num_key_value_heads,
                         head_dim: cfg.head_dim(),
                     };
-                    attn.forward(h, shape, &cos, &sin, mask.as_ref(), kv_state.as_mut())
+                    attn.forward_causal(h, shape, &cos, &sin, mask.as_ref(), kv_state.as_mut())
                 }
                 // Layer kind and cache kind disagree — a caller bug.
                 _ => unreachable!("LFM2 forward: layer/cache kind mismatch"),
@@ -690,6 +690,34 @@ impl LoadedLfm2 {
         let w = crate::nn::kquant::embed_table(&self.model.embed_tokens.weight); // tied lm-head
         last.matmul(w.swap_dims(0, 1))
     }
+}
+
+/// A random-weight toy hybrid (conv, attention, conv) without an EOS id,
+/// for tests elsewhere.
+#[cfg(any(test, feature = "toy-models"))]
+#[doc(hidden)]
+#[must_use]
+pub fn toy_for_tests(device: &Device) -> LoadedLfm2 {
+    let config = Lfm2Config {
+        vocab_size: 48,
+        hidden_size: 16,
+        num_hidden_layers: 3,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        norm_eps: 1e-5,
+        rope_theta: 1e4,
+        rope_parameters: None,
+        rope_scaling: None,
+        max_position_embeddings: Some(512),
+        sliding_window: None,
+        conv_l_cache: 3,
+        block_ff_dim: 48,
+        block_multiple_of: 8,
+        block_auto_adjust_ff_dim: true,
+        layer_types: vec!["conv".into(), "full_attention".into(), "conv".into()],
+        eos_token_id: EosIds::None,
+    };
+    LoadedLfm2 { model: build(&config, device), config, tokenizer_config: None, graph: std::sync::OnceLock::new() }
 }
 
 #[cfg(test)]
@@ -752,25 +780,7 @@ mod tests {
 
     /// A 3-layer toy hybrid: conv, attention, conv.
     fn toy_config() -> Lfm2Config {
-        Lfm2Config {
-            vocab_size: 48,
-            hidden_size: 16,
-            num_hidden_layers: 3,
-            num_attention_heads: 4,
-            num_key_value_heads: 2,
-            norm_eps: 1e-5,
-            rope_theta: 1e4,
-            rope_parameters: None,
-            rope_scaling: None,
-            max_position_embeddings: Some(512),
-            sliding_window: None,
-            conv_l_cache: 3,
-            block_ff_dim: 48,
-            block_multiple_of: 8,
-            block_auto_adjust_ff_dim: true,
-            layer_types: vec!["conv".into(), "full_attention".into(), "conv".into()],
-            eos_token_id: EosIds::One(7),
-        }
+        Lfm2Config { eos_token_id: EosIds::One(7), ..toy_config_without_eos() }
     }
 
     /// [`toy_config`] with no EOS id, for tests that need a decode to run its
@@ -778,10 +788,7 @@ mod tests {
     /// about one draw in 800 makes EOS (7) one of the first three greedy
     /// tokens, which stops the decode short of the bound.
     fn toy_config_without_eos() -> Lfm2Config {
-        Lfm2Config {
-            eos_token_id: EosIds::None,
-            ..toy_config()
-        }
+        toy_for_tests(&crate::backend::cpu_device()).config
     }
 
     #[test]

@@ -169,6 +169,9 @@ pub const SPEED_BUDGET: f64 = 0.03;
 #[must_use]
 pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
     let rows = logits_kl_rows(cand, base, vocab);
+    if rows.iter().any(|k| !k.is_finite()) {
+        return (f64::INFINITY, 0.0);
+    }
     let n = rows.len().max(1) as f64;
     let mean = rows.iter().sum::<f64>() / n;
     let var = rows.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
@@ -185,7 +188,13 @@ fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
     };
     (0..n)
         .map(|i| {
-            let (la, lb) = (log_softmax(&cand[i * vocab..(i + 1) * vocab]), log_softmax(&base[i * vocab..(i + 1) * vocab]));
+            let (a, b) = (&cand[i * vocab..(i + 1) * vocab], &base[i * vocab..(i + 1) * vocab]);
+            // Broken output, not zero divergence: every NaN comparison below
+            // is false, and `max(0.0)` drops a NaN sum.
+            if a.iter().any(|v| !v.is_finite()) && b.iter().all(|v| v.is_finite()) {
+                return f64::INFINITY;
+            }
+            let (la, lb) = (log_softmax(a), log_softmax(b));
             lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0)
         })
         .collect()
@@ -427,9 +436,9 @@ pub(crate) fn trace_on() -> bool {
 }
 
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
-    let t = std::time::Instant::now();
+    let t = clock::now();
     let o = m.run_sample()?;
-    Ok((t.elapsed().as_secs_f64(), o))
+    Ok((clock::now().duration_since(t).as_secs_f64(), o))
 }
 
 /// A race is decided after one pair when the two times differ by at least
@@ -451,9 +460,9 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) 
         if !inside {
             return Ok(timed(m)?.0);
         }
-        let t = std::time::Instant::now();
+        let t = clock::now();
         m.run_affected()?;
-        Ok(t.elapsed().as_secs_f64())
+        Ok(clock::now().duration_since(t).as_secs_f64())
     };
     if inside {
         for s in [a, b] {
@@ -850,15 +859,14 @@ impl LmSample {
 /// (the arm itself is still raced per shape bucket where it runs).
 const PREFILL_AFFECTED: usize = 1024;
 
-/// [`AutoModel`] for a causal LM whose only tunables are knobs (closures
-/// over the model's shared pools): what qwen35 and qwen4exp hand to
-/// [`tune_knobs`].
-pub struct LmKnobs<'a, M: crate::models::CausalLm> {
-    pub model: &'a M,
-    pub id: String,
-    pub sample: LmSample,
-    pub device: burn::tensor::Device,
-    pub knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+/// [`AutoModel`] for a graph-run language model, whose only tunables are
+/// knobs. Private: [`tune_graph`] is the one way to tune a language model.
+struct LmKnobs<'a, M: crate::models::CausalLm> {
+    model: &'a M,
+    id: String,
+    sample: LmSample,
+    device: burn::tensor::Device,
+    knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
 }
 
 impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
@@ -925,24 +933,6 @@ pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(us
     )
 }
 
-/// Tune a model's shared expert pool: every knob [`pool_knobs`] offers for
-/// it, judged by the standard text judge on the model's own sample (the
-/// one call every causal LM with a pool makes).
-///
-/// # Errors
-/// The sample fails.
-pub fn tune_ffn_router<M: crate::models::CausalLm>(
-    model: &M,
-    pool: Arc<crate::nn::ExpertPool>,
-    id: String,
-    prompt: Vec<u32>,
-    device: &burn::tensor::Device,
-) -> Result<Vec<usize>, String> {
-    let knobs = pool_knobs(&pool, None, device, &id);
-    let mut m = LmKnobs { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-    tune_knobs(&mut m)
-}
-
 /// The setting auto chose (and cached on this machine) for knob `knob` of
 /// the weights tuned under `id` (`None`: not tuned here yet).
 #[must_use]
@@ -985,6 +975,11 @@ pub fn tune_graph(
         tune_graph_threads(graph, id, &prompt, device)?;
     }
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
+    if crate::backend::is_flex(device) {
+        // On the knobs as picked: the prefill arms decide what a row costs.
+        tune_micro_batch(graph, id, &prompt, device)?;
+        tune_team(graph, id, &prompt, device)?;
+    }
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
     // And whether verification runs the output layer lazily.
@@ -995,6 +990,68 @@ pub fn tune_graph(
         crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
     }
     Ok(picks)
+}
+
+/// [`tune_graph`] for a model about to serve, without holding up its first
+/// load for a full tune. Weights this machine has tuned: the cached choices
+/// are applied to `graph` (a knob the cache lacks, because this graph offers
+/// one the tuned copy did not, is raced on `graph` itself). Untuned weights:
+/// `queue` puts the full tune in the background ([`crate::init`]) unless one
+/// is already pending, and `graph` serves exact settings until the next load;
+/// only the captured-step race (seconds, accelerators only) runs now.
+///
+/// # Errors
+/// The sample fails.
+pub fn tune_served(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+    queue: impl FnOnce(),
+) -> Result<(), String> {
+    if knobs_cached(&format!("graph-{id}")) {
+        return tune_graph(graph, id, prompt, device).map(|_| ());
+    }
+    if !background_pending(id) {
+        queue();
+    }
+    if !crate::backend::is_flex(device) {
+        crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
+    }
+    Ok(())
+}
+
+/// The settings [`tune_graph`] leaves on a graph, to carry over to one
+/// rebuilt from the same model (e.g. after its layers moved device).
+pub(crate) struct GraphTune {
+    static_on: Arc<std::sync::atomic::AtomicBool>,
+    pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    host: Arc<crate::flex::switches::Profile>,
+    ffn: Option<(f32, usize)>,
+}
+
+impl GraphTune {
+    pub(crate) fn of(g: &crate::onboard::Graph) -> Self {
+        Self {
+            static_on: Arc::clone(&g.static_on),
+            pool: Arc::clone(&g.pool),
+            prefill_pool: Arc::clone(&g.prefill_pool),
+            host: Arc::clone(&g.host),
+            ffn: crate::onboard::moe::pool(g).map(|p| (p.keep_fraction(), p.probe_stride())),
+        }
+    }
+
+    pub(crate) fn apply(self, g: &mut crate::onboard::Graph) {
+        g.static_on = self.static_on;
+        g.pool = self.pool;
+        g.prefill_pool = self.prefill_pool;
+        g.host = self.host;
+        if let (Some((keep, stride)), Some(p)) = (self.ffn, crate::onboard::moe::pool(g)) {
+            p.set_keep_fraction(keep);
+            p.set_probe_stride(stride);
+        }
+    }
 }
 
 /// The graph's host pools: the fastest of pinned pools over the fastest
@@ -1039,6 +1096,142 @@ fn tune_graph_threads(
                 .map_err(|e| format!("{e:?}"))
         })?;
     graph.set_pool(&graph.prefill_pool, pool_of_with(&ranked, n, !normal)?);
+    Ok(())
+}
+
+/// Race one parallel region per decode step ([`crate::flex::team`]) against
+/// separate rayon calls: the calls on the raced decode pool, the region at
+/// every thread count that race had (a region's cost per kernel does not
+/// grow with its width, so the best width can differ). Same kernels, same
+/// results, so time alone decides, by [`KNOB_SPEED_MARGIN`]. Cached like the
+/// thread counts.
+fn tune_team(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::models::CausalLm as _;
+    /// Decode steps per timed run.
+    const STEPS: usize = 16;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("decode-team-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let busy = machine_busy(all);
+    let ranked = crate::backend::cpus_ranked();
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= all)
+            && (it.next().is_none() || busy)
+        {
+            if n > 0 {
+                graph.set_pool(&graph.pool, pool_of(&ranked, n)?);
+            }
+            graph.host.set_team(n > 0);
+            return Ok(());
+        }
+    }
+    let raced = graph.pool.read().ok().and_then(|p| p.clone());
+    let run = || -> Result<f64, String> {
+        let mut c = graph.new_cache();
+        let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+        host(graph.forward(prompt, 0, &mut c, device))?;
+        let t = std::time::Instant::now();
+        for i in 0..STEPS {
+            host(graph.forward(&prompt[i % prompt.len()..][..1], prompt.len() + i, &mut c, device))?;
+        }
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // (threads, pool); 0 threads: rayon calls on the raced pool.
+    let mut arms: Vec<(usize, Option<Arc<rayon::ThreadPool>>)> = vec![(0, raced.clone())];
+    for n in std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(|n| *n < all).chain([all]) {
+        arms.push((n, Some(Arc::new(pool_of(&ranked, n)?))));
+    }
+    let set = |(n, pool): &(usize, Option<Arc<rayon::ThreadPool>>)| {
+        if let Ok(mut g) = graph.pool.write() {
+            g.clone_from(pool);
+        }
+        graph.host.set_team(*n > 0);
+    };
+    let mut times = vec![f64::MAX; arms.len()];
+    for _ in 0..3 {
+        for (arm, t) in arms.iter().zip(&mut times) {
+            set(arm);
+            *t = t.min(run()?);
+        }
+    }
+    let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    let i = if times[i] < times[0] * (1.0 - KNOB_SPEED_MARGIN) { i } else { 0 };
+    set(&arms[i]);
+    if trace_on() {
+        eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
+    }
+    crate::persist::write(&key, &format!("{}{}", arms[i].0, if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// Race the host prompt micro-batch
+/// ([`crate::flex::switches::MICRO_BATCH_STEPS`]) on a prompt of the widest
+/// step: best of two rounds, a candidate more than [`RACE_CLEAR_GAP`]
+/// behind after the first is out. Lossless (the same rows in smaller
+/// walks), so time alone decides. Cached per weights × machine; redone on a
+/// quiet load when taken on a busy one, and left alone in the idle-priority
+/// background, like the thread counts.
+fn tune_micro_batch(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::flex::switches::MICRO_BATCH_STEPS as STEPS;
+    use crate::models::CausalLm as _;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("micro-batch-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let busy = machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|n| STEPS.contains(n))
+            && (it.next().is_none() || busy)
+        {
+            graph.host.set_micro_batch(n);
+            return Ok(());
+        }
+    }
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(STEPS[STEPS.len() - 1]).collect();
+    let run = |ids: &[u32]| -> Result<f64, String> {
+        let t = std::time::Instant::now();
+        let mut c = graph.new_cache();
+        graph.forward(ids, 0, &mut c, device).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // Warm: the kernel races each batch size runs on first use.
+    for n in STEPS {
+        graph.host.set_micro_batch(n);
+        run(&long)?;
+    }
+    let mut times = [f64::MAX; STEPS.len()];
+    for round in 0..2 {
+        let best = times.iter().copied().fold(f64::MAX, f64::min);
+        for (n, t) in STEPS.iter().zip(&mut times) {
+            if round > 0 && *t > best * (1.0 + RACE_CLEAR_GAP) {
+                continue;
+            }
+            graph.host.set_micro_batch(*n);
+            *t = t.min(run(&long)?);
+        }
+    }
+    let i = (0..STEPS.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    graph.host.set_micro_batch(STEPS[i]);
+    if trace_on() {
+        eprintln!("auto: graph prompt micro-batch {:?} -> {}", STEPS.iter().zip(&times).collect::<Vec<_>>(), STEPS[i]);
+    }
+    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
     Ok(())
 }
 
@@ -1200,29 +1393,36 @@ fn tune_graph_knobs(
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
             .chain(crate::flex::switches::host_knobs(&host, device, has_gdn))
     };
-    if let Some((pool, k)) = routed {
-        let gid = format!("graph-{id}");
-        let knobs = precision().chain(pooled_moe_knobs(&pool, k, device, &gid)).collect();
-        let id = gid;
-        let mut m = LmKnobs { model: &*graph, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-        return tune_knobs(&mut m);
-    }
-    let Some(pool) = crate::onboard::moe::pool(graph) else { return Ok(Vec::new()) };
-    if pool.num_layers() > 0 && (0..pool.num_layers()).all(|l| pool.has_whole(l)) {
-        crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
-    }
-    let Some(pool) = crate::onboard::moe::pool(graph) else {
-        let knobs: Vec<_> = precision().collect();
-        if knobs.is_empty() {
-            return Ok(Vec::new());
+    // Routed experts with their top-k, else the converted dense FFNs (clustered
+    // first, so a keep-fraction has units to drop), else no pool at all.
+    let pool = match routed {
+        Some((pool, k)) => Some((pool, Some(k))),
+        None => {
+            // Clusters are whole quant blocks: an FFN that is not made of them
+            // stays one unit per layer.
+            let blocks = |w: crate::nn::ExpertWeights| {
+                let width = w.gate.val().dims()[1];
+                width > 0 && width.is_multiple_of(crate::onboard::moe::CLUSTER_BLOCK)
+            };
+            if crate::onboard::moe::pool(graph)
+                .is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks)))
+            {
+                crate::onboard::moe::partition(graph, id, GRAPH_CLUSTERS);
+            }
+            crate::onboard::moe::pool(graph).map(|p| (p, None))
         }
-        let mut m = LmKnobs { model: &*graph, id: format!("graph-{id}"), sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-        return tune_knobs(&mut m);
     };
-    let gid = format!("graph-{id}");
-    let knobs = precision().chain(pool_knobs(&pool, None, device, &gid)).collect();
-    let mut m = LmKnobs { model: &*graph, id: gid, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device: device.clone(), knobs };
-    tune_knobs(&mut m)
+    let mut knobs: Vec<_> = precision().collect();
+    if let Some((pool, top_k)) = &pool {
+        knobs.extend(pool_knobs(pool, *top_k, device, &float_group));
+    }
+    tune_knobs(&mut LmKnobs {
+        model: &*graph,
+        id: float_group,
+        sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
+        device: device.clone(),
+        knobs,
+    })
 }
 
 /// Router-lookahead prefetch over `pool` (lossless; on only when faster):
@@ -1284,12 +1484,24 @@ pub fn placement_knob_on(
     tiers: Vec<(burn::tensor::Device, u64)>,
     id: String,
 ) -> (Knob, Arc<dyn Fn(usize)>) {
+    // A pool loaded with a placement of its own (tiers reloaded from a pack)
+    // keeps it at setting 0: that is what the fast tier has to beat.
+    let loaded = std::sync::Mutex::new(None);
     (
         Knob { name: "hot-placement".into(), settings: tiers.len() + 1, raced_inside: false },
         Arc::new(move |s| {
+            let mut loaded = loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(p) = pool.take_loaded_placement() {
+                *loaded = Some(p);
+            }
             pool.detach_placement();
             pool.set_cold_pool(None);
-            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else { return };
+            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else {
+                if let Some(p) = loaded.take() {
+                    pool.attach_placement(p);
+                }
+                return;
+            };
             // Seed the hotness from what ran so far (merged into what is
             // persisted), so the first plan already reflects the traffic.
             let _ = hotness_for(&pool, &id);
@@ -1329,7 +1541,7 @@ fn hotness_for(pool: &crate::nn::ExpertPool, id: &str) -> Vec<u64> {
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
 /// - pools whose units stage (every expert kind that can be copied or read
-///   ahead): lookahead prefetch, the miss split onto `device` and expert
+///   ahead) and live on one device: lookahead prefetch, the miss split onto `device` and expert
 ///   placement (lossless, on only when measured faster).
 ///
 /// Every lossy setting is judged by the model's own sample through the
@@ -1352,7 +1564,7 @@ pub fn pool_knobs(
         }
         None => {}
     }
-    if pool.stageable() {
+    if pool.stageable() && !spans_devices(pool) {
         knobs.push(prefetch_knob(Arc::clone(pool)));
         // A model running on the host still has the machine's GPU: the
         // miss split and a placement tier may use it (judged by speed like
@@ -1387,6 +1599,16 @@ pub fn pool_knobs(
         }
     }
     knobs
+}
+
+/// Are `pool`'s units already tiered over several devices? Then its loader
+/// placed them (and re-tiers them, [`crate::nn::ExpertPool::placement_step`]):
+/// staging copies on top would move units between two GPU runtimes, which
+/// has no direct copy.
+fn spans_devices(pool: &crate::nn::ExpertPool) -> bool {
+    let mut devices = (0..pool.num_layers()).flat_map(|l| (0..pool.row_len(l)).map(move |e| pool.home(l, e).tier().device));
+    let first = devices.next();
+    devices.any(|d| Some(d) != first)
 }
 
 /// The GPU a model running on the host may also use (`None`: the run
@@ -1425,17 +1647,6 @@ pub fn joint_pool_knobs(
             (k, set)
         })
         .collect()
-}
-
-/// [`pool_knobs`] for a pooled routed `MoE` of top-k `k`.
-#[must_use]
-pub fn pooled_moe_knobs(
-    pool: &Arc<crate::nn::ExpertPool>,
-    k: usize,
-    device: &burn::tensor::Device,
-    id: &str,
-) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    pool_knobs(pool, Some(k), device, id)
 }
 
 /// The routed-MoE top-k knob: setting `s` caps k at `k - s`, down to `k/2`.
@@ -1746,6 +1957,30 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
     Ok(best.1)
 }
 
+/// The clock sample races read. Tests of the race logic spend made-up time on
+/// it instead of sleeping: a sleep on a busy machine takes as long as it likes,
+/// and three such tests failed at random (2026-12-22).
+pub(crate) mod clock {
+    use std::time::Instant;
+
+    #[cfg(test)]
+    thread_local!(static FAKE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+
+    pub fn now() -> Instant {
+        #[cfg(test)]
+        if let Some(t) = FAKE.with(std::cell::Cell::get) {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// Let `d` pass on this thread's clock, which only moves by this from now on.
+    #[cfg(test)]
+    pub fn spend(d: std::time::Duration) {
+        FAKE.with(|c| c.set(Some(c.get().unwrap_or_else(Instant::now) + d)));
+    }
+}
+
 #[cfg(test)]
 mod knob_tests {
     use super::*;
@@ -1764,7 +1999,7 @@ mod knob_tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let ms = if self.flat { 12 } else { 20 - 4 * self.s as u64 };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            clock::spend(std::time::Duration::from_millis(ms));
             let n = 50;
             let mut rows = vec![0f32; n * 2];
             for i in 0..n {
@@ -1805,7 +2040,7 @@ mod knob_tests {
             "trade".into()
         }
         fn run_sample(&self) -> Result<Output, String> {
-            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            clock::spend(std::time::Duration::from_micros(self.ms[self.s]));
             let gap = if self.s == 1 { 0.5 } else { 1.0 };
             let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
             Ok(Output::Logits { rows, vocab: 2 })
@@ -1834,6 +2069,16 @@ mod knob_tests {
         assert_eq!(base.distance(&base), 0.0);
     }
 
+    /// Non-finite logits are the worst output, never a zero-KL match.
+    #[test]
+    fn non_finite_logits_are_not_acceptable() {
+        let out = |rows: Vec<f32>| Output::Logits { rows, vocab: 2 };
+        let base = out(vec![0.0, 1.0, 1.0, 0.0]);
+        assert!(!out(vec![f32::NAN; 4]).acceptable(&base));
+        assert!(!out(vec![0.0, 1.0, f32::INFINITY, 0.0]).acceptable(&base));
+        assert!(base.acceptable(&base));
+    }
+
     #[test]
     fn trade_takes_faster_arm_when_gain_beats_loss() {
         SPEED_GIVEN_UP.with(|c| c.set(0.0));
@@ -1855,7 +2100,7 @@ mod knob_tests {
             self.0.run_sample()
         }
         fn run_affected(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
+            clock::spend(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
             Ok(())
         }
         fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
@@ -1936,6 +2181,26 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
+    }
+
+    /// A pool its loader already tiered over several devices gets no staging
+    /// knob; the same units on one device do.
+    #[test]
+    fn a_pool_tiered_over_devices_is_not_staged_again() {
+        use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+        let dev = crate::backend::cpu_device();
+        let pool = |second: usize| {
+            let unit = |device| {
+                let w = |d| burn::module::Param::from_tensor(burn::tensor::Tensor::<2>::zeros(d, &dev));
+                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]) };
+                let tier = crate::tier::Tier { device, precision: crate::pack::Precision::F32 };
+                Arc::new(DeviceExpert::new(weights, dev.clone(), tier, 64)) as Arc<dyn ExpertExec>
+            };
+            Arc::new(ExpertPool::new(vec![vec![unit(0), unit(second)]]))
+        };
+        let names = |p: &Arc<ExpertPool>| pool_knobs(p, Some(2), &dev, "span").into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
+        assert!(names(&pool(0)).iter().any(|n| n == "hot-placement"));
+        assert_eq!(names(&pool(1)), ["moe-top-k-2"]);
     }
 
     #[test]

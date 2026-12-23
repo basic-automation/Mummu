@@ -47,7 +47,6 @@ fn main() {
                     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
                     rt.block_on(mummu::capture::generate(&g, req, |_| std::ops::ControlFlow::Continue(()), None)).expect("gen").ids
                 };
-                let dt = t.elapsed().as_secs_f64();
                 (ids, t.elapsed().as_secs_f64())
             };
             let (short_ids, ts) = run(ngen / 4);

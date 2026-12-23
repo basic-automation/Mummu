@@ -667,6 +667,16 @@ impl Window {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn busy_between_counts_only_others_on_the_given_cpus() {
+        let a = [(0, (0, 0)), (1, (0, 0)), (2, (0, 0))].into_iter().collect();
+        let b = [(0, (90, 100)), (1, (30, 100)), (2, (100, 100))].into_iter().collect();
+        // Own time (70) out, CPU 2 not ours: (120 - 70) / 200.
+        assert_eq!(busy_between(&[0, 1], (&a, 10), (&b, 80)), Some(0.25));
+        assert_eq!(busy_between(&[0, 1], (&a, 0), (&a, 0)), None);
+    }
+
     #[test]
     fn prompt_lookup_copies_what_followed_the_latest_match() {
         let mut d = PromptLookup::default();
@@ -949,6 +959,64 @@ pub fn machine_busy() -> bool {
     others_busy().is_some_and(|f| f > 0.9)
 }
 
+/// Has other work kept over half of this process's CPUs busy lately (the
+/// load at which auto calls a timing skewed)? For callers on a hot path:
+/// never sleeps, it compares `/proc/stat` with the reading of at least half
+/// a second ago and answers from the last comparison in between. `false`
+/// until there is one, and where the counters cannot be read.
+#[must_use]
+pub fn loaded_now() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+        type Reading = (Instant, std::collections::HashMap<usize, (u64, u64)>, u64);
+        static LAST: std::sync::Mutex<Option<Reading>> = std::sync::Mutex::new(None);
+        static LOADED: AtomicBool = AtomicBool::new(false);
+        /// Between readings: about 0.2 ms of work each.
+        const EVERY: Duration = Duration::from_millis(500);
+        /// An older reading spans idle time between requests: start over.
+        const STALE: Duration = Duration::from_secs(3);
+        // A caller that finds another one reading uses the last answer.
+        if let Ok(mut last) = LAST.try_lock() {
+            let age = last.as_ref().map(|l| l.0.elapsed());
+            if age.is_none_or(|a| a >= EVERY) {
+                let new = (Instant::now(), cpu_jiffies(), self_jiffies());
+                let busy = last
+                    .as_ref()
+                    .filter(|_| age.is_some_and(|a| a < STALE))
+                    .and_then(|old| busy_between(&allowed_cpus(), (&old.1, old.2), (&new.1, new.2)));
+                LOADED.store(busy.is_some_and(|f| f > 0.5), Ordering::Relaxed);
+                *last = Some(new);
+            }
+        }
+        LOADED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        false
+    }
+}
+
+/// Fraction of `cpus` other processes kept busy between two readings of
+/// ([`cpu_jiffies`], [`self_jiffies`]); `None` when no time passed.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn busy_between(
+    cpus: &[usize],
+    (a, sa): (&std::collections::HashMap<usize, (u64, u64)>, u64),
+    (b, sb): (&std::collections::HashMap<usize, (u64, u64)>, u64),
+) -> Option<f64> {
+    let (mut busy, mut total) = (0u64, 0u64);
+    for c in cpus {
+        if let (Some(x), Some(y)) = (a.get(c), b.get(c)) {
+            busy += y.0.saturating_sub(x.0);
+            total += y.1.saturating_sub(x.1);
+        }
+    }
+    let busy = busy.saturating_sub(sb.saturating_sub(sa));
+    (total > 0).then(|| (busy as f64 / total as f64).clamp(0.0, 1.0))
+}
+
 /// The CPUs this process may run on (its `sched_getaffinity` mask).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn allowed_cpus() -> Vec<usize> {
@@ -1010,18 +1078,7 @@ pub fn others_busy() -> Option<f64> {
         let (a, sa) = (cpu_jiffies(), self_jiffies());
         std::thread::sleep(std::time::Duration::from_millis(100));
         let (b, sb) = (cpu_jiffies(), self_jiffies());
-        let (mut busy, mut total) = (0u64, 0u64);
-        for c in &cpus {
-            if let (Some(x), Some(y)) = (a.get(c), b.get(c)) {
-                busy += y.0.saturating_sub(x.0);
-                total += y.1.saturating_sub(x.1);
-            }
-        }
-        if total == 0 {
-            return None;
-        }
-        let busy = busy.saturating_sub(sb.saturating_sub(sa));
-        Some((busy as f64 / total as f64).clamp(0.0, 1.0))
+        busy_between(&cpus, (&a, sa), (&b, sb))
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
