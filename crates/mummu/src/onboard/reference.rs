@@ -102,6 +102,7 @@ impl Reference<'_> {
                     let c = rot.on(device);
                     if *inverse { c.inverse(x(0)) } else { c.forward(x(0)) }
                 }
+                Block::Attn { kind: AttnKind::Turned { .. }, .. } => panic!("the plain forward has no rotation given beside the rows"),
                 Block::Attn { attn, shape, rope: None, kind, state, .. } => {
                     // Scores over the whole of what is seen, head by head.
                     let x = x(0);

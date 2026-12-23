@@ -70,6 +70,7 @@ impl Toy {
             post: false,
             causal: true,
             positions: None,
+            given: false,
             rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
             scales: Scales::NONE,
             layers,
