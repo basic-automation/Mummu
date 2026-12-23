@@ -922,8 +922,8 @@ pub fn install_panic_hook() {
 /// Record one panic if it is a device failure. Runs inside the panic hook, so
 /// it takes one lock, allocates a little, and cannot panic itself.
 fn note_panic(thread: Option<&str>, message: &str) {
-    if !is_device_failure(message) {
-        // A kernel gap mummu catches and retries, or an ordinary bug: not
+    if !is_device_failure(message) || mummu::onboard::place::recovering() {
+        // An allocation the library makes room for and runs again. A kernel gap mummu catches and retries, or an ordinary bug: not
         // the device's failure, wherever it happened (module header).
         return;
     }

@@ -223,8 +223,36 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        let chunk = self.prefill_chunk(ids.len(), past, device);
-        self.run_pieces(ids, past, cache, device, until, chunk)
+        let mut chunk = self.prefill_chunk(ids.len(), past, device);
+        if ids.len() == 1 || crate::backend::is_flex(device) || !super::place::placed(self) {
+            return self.run_pieces(ids, past, cache, device, until, chunk);
+        }
+        // A prompt on a card shared with this model's own weights: when an
+        // allocation fails, weights go home and it runs again from the state
+        // it started with, in smaller pieces.
+        let before = cache.snapshot();
+        loop {
+            let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
+                Ok(out) => {
+                    super::place::note_request(self, past + ids.len());
+                    return out;
+                }
+                Err(e) => e,
+            };
+            *cache = before.snapshot();
+            let sent = super::place::make_room_after_failure(self);
+            let smaller = self.advances_in_pieces() && chunk > 64;
+            assert!(sent || smaller, "{e}");
+            if smaller {
+                chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
+            }
+            eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights: {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
+        }
+    }
+
+    /// Can the state advance a piece of a prompt at a time?
+    fn advances_in_pieces(&self) -> bool {
+        !self.state.is_empty() && self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index))
     }
 
     /// [`Self::run`] in pieces of at most `chunk` tokens.
@@ -313,10 +341,7 @@ impl Graph {
     /// (at least 64, and 64 when the driver does not say). Host runs and graphs whose state cannot advance a
     /// piece at a time run in one shot.
     fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
-        if t <= 64 || crate::backend::is_flex(device) || self.state.is_empty() {
-            return t;
-        }
-        if !self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index)) {
+        if t <= 64 || crate::backend::is_flex(device) || !self.advances_in_pieces() {
             return t;
         }
         super::place::make_room(self, past + t);

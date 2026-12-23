@@ -81,6 +81,8 @@ pub struct State {
     /// for.
     reserve: u64,
     ctx: usize,
+    /// The most the allocator held for a request ([`note_request`]).
+    seen: u64,
     /// Bytes something else is about to take (a vision tower).
     beside: u64,
     /// Most bytes weights may take, whatever is free ([`limit`]).
@@ -632,7 +634,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         }
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
-    let reserve = reserve(g, IDLE_CTX, device);
+    let seen = read::<u64>(&seen_key(id)).unwrap_or(0);
+    let reserve = reserve(g, IDLE_CTX, device, seen);
     if trunk_at_home {
         let host = crate::backend::cpu_device();
         g.nodes.iter_mut().for_each(|n| n.device = Some(host.clone()));
@@ -657,6 +660,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         parts,
         reserve,
         ctx: IDLE_CTX,
+        seen,
         beside: 0,
         most,
         looked: (0, 0.0),
@@ -727,6 +731,11 @@ pub fn withdraw(g: &mut Graph) {
     }
 }
 
+/// Are some of `g`'s weights on an accelerator by this module's plan?
+pub(super) fn placed(g: &Graph) -> bool {
+    state(g).is_some()
+}
+
 /// Is `g` placed?
 fn state(g: &Graph) -> Option<()> {
     lock(g).as_ref().map(|_| ())
@@ -782,11 +791,120 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) {
 }
 
 /// Bytes a request of `ctx` tokens may need beside the weights: the graph's
-/// state, and a prompt piece's transients twice over (the allocator keeps
-/// the last piece's pages while it carves the next one's).
-fn reserve(g: &Graph, ctx: usize, device: &Device) -> u64 {
+/// state, a prompt piece's transients twice over (the allocator keeps the
+/// last piece's pages while it carves the next one's), and the pages all of
+/// it is carved from ([`pages`]). Never less than requests were seen to take
+/// (`seen`, [`note_request`]).
+fn reserve(g: &Graph, ctx: usize, device: &Device, seen: u64) -> u64 {
     let peak = g.piece_memory(ctx.saturating_sub(PIECE), false).peak_bytes(PIECE);
-    g.static_bytes(1, ctx, device) + 2 * peak as u64
+    (g.static_bytes(1, ctx, device) + 2 * peak as u64 + pages(device)).max(seen)
+}
+
+/// One page of every size `device`'s allocator hands out. It takes memory
+/// from the driver a page at a time, a small tensor's as well: a request of
+/// any size may open one more of each.
+fn pages(device: &Device) -> u64 {
+    device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size).sum())
+}
+
+/// What a model's requests were seen to take is saved under.
+fn seen_key(id: &str) -> String {
+    format!("request-memory-v1-{id}-{}", crate::backend::gpu_race().name)
+}
+
+/// A prompt of `ctx` tokens just ran: what the allocator holds for it beside
+/// the weights (which are persistent, not in its pools) is what the next one
+/// takes. The idle reserve keeps at least that.
+pub(super) fn note_request(g: &Graph, ctx: usize) {
+    if ctx > IDLE_CTX {
+        return;
+    }
+    let mut slot = lock(g);
+    let Some(st) = slot.as_mut() else { return };
+    let held: u64 = st.device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size * p.pages).sum());
+    if held > st.seen {
+        st.seen = held;
+        st.reserve = st.reserve.max(held);
+        write(&seen_key(&st.id), &held);
+    }
+}
+
+/// Attempts in progress ([`attempt`]).
+static RECOVERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Is a forward running whose failed allocations are handled here (its
+/// weights go home and it runs again)? A host watching for device failures
+/// ignores those; one that cannot be handled panics on the caller's thread.
+#[must_use]
+pub fn recovering() -> bool {
+    RECOVERING.load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// Run `f` and wait for its work on `device`: `Err` when something of it
+/// failed there. The device works again after: reporting a queue of errors
+/// empties it, and what never got memory is dropped with `f`'s result.
+pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
+    struct Leave;
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            RECOVERING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    RECOVERING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _leave = Leave;
+    let caught = |f: &mut dyn FnMut() -> Result<(), String>| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+            Err(p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_else(|| "a panic".into()))
+        })
+    };
+    let (mut f, mut out) = (Some(f), None);
+    let ran = caught(&mut || {
+        out = f.take().map(|f| f());
+        Ok(())
+    });
+    let mut wait = || Device::sync(device).map_err(|e| e.to_string());
+    let landed = caught(&mut wait);
+    match (ran.and(landed), out) {
+        (Ok(()), Some(r)) => Ok(r),
+        (Err(e), out) => {
+            drop(out);
+            // What was queued behind the first error reports too.
+            let _ = (0..4).find(|_| caught(&mut wait).is_ok());
+            Err(e)
+        }
+        (Ok(()), None) => Err("nothing ran".into()),
+    }
+}
+
+/// An allocation failed inside a forward: send experts home, the ones that
+/// cost least to lose, until a page of every size fits again. `false`: none
+/// is left to send. The room stays free for the requests that follow.
+pub(super) fn make_room_after_failure(g: &Graph) -> bool {
+    let mut slot = lock(g);
+    let Some(st) = slot.as_mut() else { return false };
+    let need = pages(&st.device).max(1);
+    st.reserve += need;
+    let sent = pool_of(g).is_some_and(|pool| send_home(st, &pool, need));
+    on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    sent
+}
+
+/// Drop the device copies of the experts that cost least to lose, `need`
+/// bytes of them or all there are.
+fn send_home(st: &mut State, pool: &ExpertPool, need: u64) -> bool {
+    let t = st.parts.len();
+    let rows = st.items();
+    // The trunk's state for a running request is on its devices: it is out
+    // of the question, so it is not in the problem.
+    let held: Held = st.held.iter().enumerate().map(|(i, h)| h.clone().filter(|_| i >= t)).collect();
+    let out = plan::shed(&rows, &st.rates, &held, 0, need);
+    for &l in &out {
+        let _ = on_stream(st.stream, || pool.set_resident(l - t, &[], &st.device));
+        st.held[l] = None;
+    }
+    on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    !out.is_empty()
 }
 
 /// The name of auto's placement knob; a setting is a place in [`RACED`].
@@ -899,7 +1017,7 @@ pub fn idle(g: &mut Graph) -> bool {
             // The long request is over: what it needed is not reserved on.
             if st.ctx > IDLE_CTX {
                 st.ctx = IDLE_CTX;
-                st.reserve = reserve(g, IDLE_CTX, &st.device);
+                st.reserve = reserve(g, IDLE_CTX, &st.device, st.seen);
             }
         }
         due
@@ -945,7 +1063,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
 
 fn grow(g: &Graph, st: &mut State, ctx: usize) {
     if ctx > st.ctx {
-        st.reserve = reserve(g, ctx, &st.device);
+        st.reserve = reserve(g, ctx, &st.device, st.seen);
         st.ctx = ctx;
     }
 }
@@ -960,17 +1078,8 @@ pub(super) fn make_room(g: &Graph, ctx: usize) {
     let (Some(st), Some(pool)) = (slot.as_mut(), pool_of(g)) else { return };
     grow(g, st, ctx);
     let Some(room) = st.room().filter(|r| st.held_bytes() > *r) else { return };
-    let t = st.parts.len();
-    let rows = st.items();
-    // The trunk is out of the question, so it is not in the problem.
-    let held: Held = st.held.iter().enumerate().map(|(i, h)| h.clone().filter(|_| i >= t)).collect();
-    let out = plan::shed(&rows, &st.rates, &held, 0, st.held_bytes() - room);
-    for l in out {
-        let _ = on_stream(st.stream, || pool.set_resident(l - t, &[], &st.device));
-        st.held[l] = None;
-    }
-    on_stream(st.stream, || crate::backend::return_memory(&st.device));
-    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    let need = st.held_bytes() - room;
+    send_home(st, &pool, need);
     eprintln!("[mummu] placement: a {ctx}-token context needs the room, experts went home");
     st.say();
 }
@@ -998,4 +1107,34 @@ pub fn describe_placement(g: &Graph) -> Option<String> {
         if st.links.is_empty() { "experts" } else { "token" },
         st.predicted_s * 1e3
     ))
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    /// A failure is an `Err` with its message, the caller goes on, and only
+    /// what runs inside counts as being handled.
+    #[test]
+    fn a_failed_attempt_is_reported_not_fatal() {
+        let host = crate::backend::cpu_device();
+        let e = attempt(&host, || -> u32 {
+            assert!(recovering());
+            panic!("failed to reserve 64 bytes")
+        });
+        assert!(e.unwrap_err().contains("failed to reserve"));
+        assert_eq!(attempt(&host, || 7), Ok(7));
+    }
+
+    /// The reserve follows the allocator: it covers its largest page.
+    #[test]
+    fn the_reserve_covers_the_allocators_pages() {
+        let host = crate::backend::cpu_device();
+        let Some(gpu) = crate::auto::accelerator(&host) else { return };
+        let Some(pools) = gpu.memory_pool_report() else { return };
+        let g = crate::onboard::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &host));
+        let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);
+        assert!(reserve(&g, IDLE_CTX, &gpu, 0) >= largest);
+        assert_eq!(reserve(&g, IDLE_CTX, &gpu, 1 << 50), 1 << 50, "never less than was seen");
+    }
 }
