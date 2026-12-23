@@ -994,7 +994,7 @@ mod race_tests {
     fn race(name: &str) -> Tuning {
         let device = crate::backend::cpu_device();
         Tuning {
-            key: verdict_key(name),
+            key: verdict_key(name, ""),
             ledger: Ledger::of(name, &device),
             prompt: Vec::new(),
             steps: 1,
