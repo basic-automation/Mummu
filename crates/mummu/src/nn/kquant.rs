@@ -1953,6 +1953,7 @@ impl Site {
             Later {
                 // The arms' own weight, as floats.
                 bytes: (self.w.inp * self.w.out * 4) as u64,
+                long: true,
                 race: Box::new(move |t| {
                     let s = find.as_ref()?.upgrade()?;
                     race(&s, &Tensor::ones([rows, inp], (&s.device, crate::backend::float_dtype(&s.device))), half, t)

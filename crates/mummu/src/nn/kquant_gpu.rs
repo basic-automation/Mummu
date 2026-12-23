@@ -1108,7 +1108,7 @@ mod cube_impl {
         let (c, _) = launch::pick(&shape, || default, &|t| race(client, t, run), || {
             let (bytes, make) = later();
             let client = client.clone();
-            launch::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+            launch::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
         });
         c[0]
     }
@@ -1742,9 +1742,9 @@ mod tests {
         launch::race_later(true);
         let first = (host(site.forward(x.clone())), host(site.forward(x.clone().slice([0..1]))), host(attend()));
         assert!(launch::waiting(), "noted, not raced");
-        assert!(!launch::settle(u64::MAX, || true).done, "gives way");
+        assert!(!launch::settle(u64::MAX, true, || true).done, "gives way");
         // The route, the kernel at one row and at several, the attention.
-        let s = launch::settle(u64::MAX, || false);
+        let s = launch::settle(u64::MAX, true, || false);
         assert!(s.done && s.raced >= 3, "{s:?}");
         let after = (host(site.forward(x.clone())), host(site.forward(x.slice([0..1]))), host(attend()));
         let again = launch::waiting();

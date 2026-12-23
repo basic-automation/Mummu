@@ -1796,7 +1796,7 @@ fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], d
     if settings == 0 {
         return Ok(());
     }
-    let id = place::race_id(id);
+    let id = place::race_id(id, device);
     if !knobs_cached(&id) {
         let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
         for chunk in 0..PLACEMENT_CHUNKS {

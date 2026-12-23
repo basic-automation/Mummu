@@ -456,6 +456,11 @@ pub(super) fn racing() -> bool {
 /// Longest stretch of launch races between two looks at the machine.
 const SETTLE_SLICE: Duration = Duration::from_secs(5);
 
+/// How long nobody has wanted the model when a race may start that cannot give
+/// way for seconds. Long enough that a chat's next message is unlikely to land
+/// on it; the other races do not wait for it.
+const QUIET: Duration = Duration::from_secs(20);
+
 /// When the launch races running now give way whatever else happens.
 static SLICE_END: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -488,7 +493,7 @@ fn race(m: &mut Loaded) {
         let room = free_for_new(m.backend);
         let _work = crate::sysmon::DeviceWork::enter();
         *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now() + SETTLE_SLICE);
-        let s = mummu::home::HOME.run(|| launch::settle(room, give_way));
+        let s = mummu::home::HOME.run(|| launch::settle(room, super::Wanted::nobody_for(QUIET), give_way));
         if s.raced > 0 {
             eprintln!("[mummu-serve] {} kernel launch shapes raced{}", s.raced, if s.done { ", none left" } else { "" });
         }
@@ -497,9 +502,6 @@ fn race(m: &mut Loaded) {
             // still holds.
             super::decoder::release();
             mummu::home::HOME.run(|| m.lm.graph.decode_session.clear());
-            if let Some(race) = &mut m.racing {
-                race.restart();
-            }
         }
         if !s.done {
             return;
