@@ -48,10 +48,12 @@ impl InitModel {
 /// Onboard the GGUF at `path` on the host and tune its graph's pool.
 fn tune_lm(path: &std::path::Path) -> Result<(), String> {
     let device = crate::backend::cpu_device();
-    let mut ob = crate::onboard::onboard_gguf(path, &device, crate::onboard::Options::default())?;
+    let ob = crate::onboard::onboard_gguf(path, &device, crate::onboard::Options::default())?;
     let tok = ob.tokenizer.ok_or("the GGUF carries no tokenizer")?;
     let prompt = tok.encode(crate::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
-    crate::auto::tune_graph(&mut ob.graph, &crate::auto::file_id(path), prompt, &device).map(|_| ())
+    // Its weights leave the registries with it.
+    let mut lm = crate::disk::Stored::from(ob.graph);
+    crate::auto::tune_graph(&mut lm.graph, &crate::auto::file_id(path), prompt, &device).map(|_| ())
 }
 
 /// Tune the weights `id` in the background with `tune` (load a host copy,
