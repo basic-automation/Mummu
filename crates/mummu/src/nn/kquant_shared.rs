@@ -355,7 +355,7 @@ impl Share {
         }
         let threads = rayon::current_num_threads();
         let shape = Shape {
-            kernel: "kq_gemm_shared_v1",
+            kernel: "kq_gemm_shared_v2",
             device: name()?.to_string(),
             dims: [w.kind as usize, w.inp, w.out, m.next_power_of_two(), threads, 0, 0, 0],
         };
@@ -385,6 +385,21 @@ impl Share {
     }
 }
 
+/// Bytes of the largest cache any core has; a large one's where the system does
+/// not say.
+fn cache_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let size = |cpu: usize, i: usize| {
+            let s = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cache/index{i}/size")).ok()?;
+            let kib: usize = s.trim().strip_suffix('K')?.parse().ok()?;
+            Some(kib << 10)
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        (0..cpus).flat_map(|c| (0..4).filter_map(move |i| size(c, i))).max().unwrap_or(128 << 20)
+    })
+}
+
 /// The share of `w`'s rows the GPU should compute for `m` activation rows:
 /// none unless another one is faster by the margin every choice between equal
 /// answers needs. On `pool`, or where it is called.
@@ -400,14 +415,26 @@ fn race(w: &KQuantWeight, m: usize, t: &Timer<'_>, pool: Option<&rayon::ThreadPo
             (seed >> 8) as f32 / 8_388_608.0 - 1.0
         })
         .collect();
+    // A prompt meets each weight once a pass, so it comes from memory, which
+    // the GPU reads too. Timed again and again on one weight, the host reads
+    // its cache instead and sharing looks free: few rows then went to the GPU
+    // that the host was faster with (qwen2.5, 128 rows: 11% of the prompt).
+    let copies = (cache_bytes() * 3 / 2).div_ceil(w.bytes.len()).max(2);
+    let far = KQuantWeight::new(w.kind, w.out * copies, w.inp, w.bytes.repeat(copies))?;
+    let next = std::cell::Cell::new(0);
     let time = |c: u32, round: u32| {
         let rows = rows_of(w.out, c).min(w.out);
         let held = if rows == 0 { None } else { Held::new(w, rows) };
         if held.is_none() && rows > 0 {
             return Some(f64::INFINITY);
         }
-        let product = || drop(std::hint::black_box(super::panel::gemm(w, &x, m, held.as_ref())));
-        t.time([c, round, 0], 1, &|| pool.map_or_else(product, |p| p.install(product)), &|| {})
+        let run = || {
+            let i = next.replace((next.get() + 1) % copies);
+            let w = far.split_rows(i * w.out..(i + 1) * w.out);
+            let product = || drop(std::hint::black_box(super::panel::gemm(&w, &x, m, held.as_ref())));
+            pool.map_or_else(product, |p| p.install(product));
+        };
+        t.time([c, round, 0], 1, &run, &|| {})
     };
     let alone = time(0, 0)?;
     let mut best = (0, alone);
