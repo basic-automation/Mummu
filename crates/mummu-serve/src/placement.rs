@@ -441,6 +441,46 @@ fn weights_moved(m: &mut Loaded) {
     EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::decoder::release();
     m.reuse.forget();
+    if let Some(race) = &mut m.racing {
+        race.restart();
+    }
+}
+
+/// Whether an idle-time race holds the model slot now.
+static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn racing() -> bool {
+    RACING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// One piece of the captured-step race the load left for later, on the
+/// resident model nobody wants now. It gives way at the next token once
+/// somebody does.
+fn race(m: &mut Loaded) {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            RACING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let Some(tuning) = &mut m.racing else { return };
+    RACING.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _done = Done;
+    if super::Wanted::any() {
+        return;
+    }
+    let _work = crate::sysmon::DeviceWork::enter();
+    match mummu::home::HOME.run(|| tuning.advance(&m.lm.graph, &super::Wanted::any)) {
+        Ok(None) => {}
+        Ok(Some(v)) => {
+            eprintln!("[mummu-serve] static decode step {} from the next request on", if v.on { "on" } else { "off" });
+            m.racing = None;
+        }
+        Err(e) => {
+            eprintln!("[mummu-serve] static decode race dropped: {e}");
+            m.racing = None;
+        }
+    }
 }
 
 /// The weights' id and device of the last load, for a failure that leaves no
@@ -547,9 +587,19 @@ fn tick() {
         }
         if place::held(&m.lm.graph).is_none() {
             move_whole = yielded.then_some("another process is using the GPU's compute");
+            if !yielded && let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| race(m))) {
+                failure = Some((key.display().to_string(), m.backend, crate::recovery::payload_text(&*p)));
+            }
             return;
         }
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| follow(m, yielded))) {
+        let look = |m: &mut Loaded| {
+            let moved = follow(m, yielded);
+            if !moved && !yielded {
+                race(m);
+            }
+            moved
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| look(m))) {
             Ok(true) => weights_moved(m),
             Ok(false) => {}
             Err(p) => failure = Some((key.display().to_string(), m.backend, crate::recovery::payload_text(&*p))),

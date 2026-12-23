@@ -554,179 +554,273 @@ pub fn forget(id: &str) {
     crate::persist::remove(&verdict_key(id));
 }
 
-/// Decide the static step for `g`: time steady greedy decode both ways on
-/// several continuations of `prompt` (marginal per-token cost between
-/// `steps` and `8 * steps` tokens, warmed, 5..15 alternating pairs, each
-/// over its own text, until one arm wins consistently; see [`Race`]), keep
-/// static only when auto's quality judge passes it and it wins the race.
-/// Cached per `id` × machine.
+/// Decide the static step for `g` now (see [`Tuning`]): the verdict cached
+/// per `id` × machine, else the whole race.
 ///
 /// # Errors
 /// A decode fails.
 pub fn tune(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, String> {
-    let key = verdict_key(id);
-    if let Some(v) = crate::persist::read(&key) {
-        let on = v.trim() == "1";
-        g.static_on.store(on, Ordering::Relaxed);
-        return Ok(StaticVerdict { on, tok_s: None, cached: true });
+    let mut t = match Tuning::start(g, id, prompt, steps, device) {
+        Ok(verdict) => return Ok(verdict),
+        Err(t) => t,
+    };
+    loop {
+        if let Some(v) = t.advance(g, &|| false)? {
+            return Ok(v);
+        }
     }
-    g.static_on.store(true, Ordering::Relaxed);
-    if !g.static_ok(device) {
+}
+
+const MIN_PAIRS: usize = 5;
+const MAX_PAIRS: usize = 15;
+
+/// The static step's race, in pieces.
+///
+/// It times steady greedy decode both ways on several continuations of a
+/// prompt (marginal per-token cost between `steps` and `8 * steps` tokens,
+/// warmed, 5..15 alternating pairs, each over its own text, until one arm
+/// wins consistently; see [`Race`]), and keeps static only when auto's
+/// quality judge passes it and it wins the race.
+///
+/// On a busy machine that takes minutes, so a server does not run it before
+/// a model's first answer: the ordinary step serves until [`Self::advance`],
+/// called while nothing else wants the model, has decided.
+#[derive(Debug)]
+pub struct Tuning {
+    key: String,
+    prompt: Vec<u32>,
+    steps: usize,
+    device: Device,
+    warmed: bool,
+    seed: u64,
+    /// Per-token seconds of the finished pairs, ordinary and captured.
+    d: Vec<f64>,
+    c: Vec<f64>,
+    /// The last pair's text and both arms' tokens after it.
+    last: (Vec<u32>, Vec<u32>, Vec<u32>),
+}
+
+/// Why a piece ended early.
+enum Halt {
+    Stopped,
+    Failed(String),
+}
+
+impl From<String> for Halt {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl Tuning {
+    /// The verdict when it is known without a race (cached, or `g` cannot
+    /// take the static step), applied to `g`; else the race to run, with `g`
+    /// on the ordinary step meanwhile.
+    ///
+    /// # Errors
+    /// The race still to run.
+    #[allow(clippy::result_large_err)]
+    pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
+        let key = verdict_key(id);
+        if let Some(v) = crate::persist::read(&key) {
+            let on = v.trim() == "1";
+            g.static_on.store(on, Ordering::Relaxed);
+            return Ok(StaticVerdict { on, tok_s: None, cached: true });
+        }
+        g.static_on.store(true, Ordering::Relaxed);
+        let ok = g.static_ok(device);
         g.static_on.store(false, Ordering::Relaxed);
-        crate::persist::write(&key, "0");
-        return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
+        if !ok {
+            crate::persist::write(&key, "0");
+            return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
+        }
+        eprintln!("[mummu] static decode step: racing ordinary vs captured");
+        Err(Self {
+            key,
+            prompt: prompt.to_vec(),
+            steps,
+            device: device.clone(),
+            warmed: false,
+            seed: 0,
+            d: Vec::new(),
+            c: Vec::new(),
+            last: Default::default(),
+        })
     }
-    // One greedy decode of `n` tokens in `mode`: the dynamic arm on the
-    // ordinary graph runner, the captured one through the captured driver:
-    // each is what a real request runs.
-    let once = |prompt: &[u32], mode: crate::capture::StepMode, n: usize| -> Result<(Vec<u32>, f64), String> {
+
+    /// Start over: `g`'s weights moved, so what was timed no longer holds.
+    pub fn restart(&mut self) {
+        self.warmed = false;
+        self.seed = 0;
+        self.d.clear();
+        self.c.clear();
+    }
+
+    /// Run the next piece: the warm-up, one pair, or the judgement. `None`:
+    /// there is more to do. `stop` is asked at every token; once it says so
+    /// the piece is dropped, to be run again, and the finished pairs stay.
+    /// `g` is on the ordinary step whenever this returns without a verdict.
+    ///
+    /// # Errors
+    /// A decode fails: the step stays off and nothing is cached.
+    pub fn advance(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<Option<StaticVerdict>, String> {
+        g.static_on.store(true, Ordering::Relaxed);
+        let r = self.piece(g, stop);
+        if !matches!(r, Ok(Some(_))) {
+            g.static_on.store(false, Ordering::Relaxed);
+        }
+        match r {
+            Ok(v) => Ok(v),
+            Err(Halt::Stopped) => Ok(None),
+            Err(Halt::Failed(e)) => Err(e),
+        }
+    }
+
+    /// One greedy decode of `n` tokens in `mode`: the dynamic arm on the
+    /// ordinary graph runner (`generate_constrained`, speculation included),
+    /// the captured one through the captured driver: each is what a real
+    /// request runs, and the verdict is which of the two it should get.
+    fn once(&self, g: &Graph, prompt: &[u32], mode: crate::capture::StepMode, n: usize, stop: &dyn Fn() -> bool) -> Result<(Vec<u32>, f64), Halt> {
+        use std::ops::ControlFlow::{Break, Continue};
+        if stop() {
+            return Err(Halt::Stopped);
+        }
+        let device = &self.device;
+        let on_token = |_| if stop() { Break(()) } else { Continue(()) };
+        let greedy = crate::decode::SamplerOptions::greedy();
         let t = std::time::Instant::now();
         let ids = if mode == crate::capture::StepMode::Dynamic {
-            let greedy = crate::decode::SamplerOptions::greedy();
-            cubecl::future::block_on(crate::models::generate_constrained(
-                g,
-                prompt,
-                n,
-                &greedy,
-                device,
-                |_| std::ops::ControlFlow::Continue(()),
-                None,
-            ))?
-            .ids
+            cubecl::future::block_on(crate::models::generate_constrained(g, prompt, n, &greedy, device, on_token, None))?.ids
         } else if !Graph::static_capturable(g, device) {
             // Only the batcher steps such a graph statically.
             crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?.pop().unwrap_or_default()
         } else {
-            let greedy = crate::decode::SamplerOptions::greedy();
             let req = crate::capture::DecodeRequest { prompt_ids: prompt, max_tokens: n, opts: &greedy, device, mode };
-            cubecl::future::block_on(crate::capture::generate(g, req, |_| std::ops::ControlFlow::Continue(()), None))?.ids
+            cubecl::future::block_on(crate::capture::generate(g, req, on_token, None))?.ids
         };
-        Ok((ids, t.elapsed().as_secs_f64()))
-    };
-    const MIN_PAIRS: usize = 5;
-    const MAX_PAIRS: usize = 15;
-    // What the race decodes: several different texts, one per pair. The
-    // ordinary arm speculates, and how much that pays is a property of the
-    // text: on one looping continuation LFM2.5 reads 540 tok/s ordinary
-    // against 333 captured, while on five chat prompts it is 187-249
-    // against 299-333 (examples/decode-race). One text decides for its own
-    // luck, so each pair starts from a cut of the prompt (mid-sentence, any
-    // LM goes on writing) continued by a draw of the model's own
-    // (temperature 1, its own seed).
-    let text = |seed: u64| -> Result<Vec<u32>, String> {
+        let took = t.elapsed().as_secs_f64();
+        if stop() { Err(Halt::Stopped) } else { Ok((ids, took)) }
+    }
+
+    /// What a pair decodes: several different texts, one per pair. The
+    /// ordinary arm speculates, and how much that pays is a property of the
+    /// text: on one looping continuation LFM2.5 reads 540 tok/s ordinary
+    /// against 333 captured, while on five chat prompts it is 187-249
+    /// against 299-333 (examples/decode-race). One text decides for its own
+    /// luck, so each pair starts from a cut of the prompt (mid-sentence, any
+    /// LM goes on writing) continued by a draw of the model's own
+    /// (temperature 1, its own seed).
+    fn text(&self, g: &Graph, seed: u64, stop: &dyn Fn() -> bool) -> Result<Vec<u32>, Halt> {
+        use std::ops::ControlFlow::{Break, Continue};
+        let prompt = &self.prompt;
         let cut = [prompt.len(), prompt.len() * 2 / 3, prompt.len() / 2, prompt.len() / 3][seed as usize % 4].max(prompt.len().min(4));
         let draw = crate::decode::SamplerOptions { temperature: 1.0, seed, ..crate::decode::SamplerOptions::greedy() };
-        let more = |_| std::ops::ControlFlow::Continue(());
-        let cont = cubecl::future::block_on(crate::models::generate_constrained(g, &prompt[..cut], 2 * steps, &draw, device, more, None))?.ids;
+        let on_token = |_| if stop() { Break(()) } else { Continue(()) };
+        let cont = cubecl::future::block_on(crate::models::generate_constrained(g, &prompt[..cut], 2 * self.steps, &draw, &self.device, on_token, None))?.ids;
+        if stop() {
+            return Err(Halt::Stopped);
+        }
         Ok(prompt[..cut].iter().copied().chain(cont).collect())
-    };
-    // Steady-state decode rate, measured the way `examples/decode-race`
-    // does: the marginal cost per token between a `steps` run and an
-    // `8 * steps` run, so prefill and the per-call recording of the
-    // captured step (paid once per request, not per token) do not decide
-    // the race. Each arm is warmed once first (JIT, autotune, allocator),
-    // then the race below alternates them for 5..15 pairs and judges the
-    // median of the pairs' ratios, so a transient stall on one rep cannot
-    // flip the verdict.
-    // The ordinary arm is the real request path (`generate_constrained`,
-    // speculation included), the captured arm the bare static step: the
-    // verdict is which of the two a real request should get.
-    let marginal = |text: &[u32], mode: crate::capture::StepMode| -> Result<(Vec<u32>, f64), String> {
-        let (_, short) = once(text, mode, steps)?;
-        let (ids, long) = once(text, mode, 8 * steps)?;
+    }
+
+    /// Steady-state decode rate, measured the way `examples/decode-race`
+    /// does: the marginal cost per token between a `steps` run and an
+    /// `8 * steps` run, so prefill and the per-call recording of the
+    /// captured step (paid once per request, not per token) do not decide
+    /// the race.
+    fn marginal(&self, g: &Graph, text: &[u32], mode: crate::capture::StepMode, stop: &dyn Fn() -> bool) -> Result<(Vec<u32>, f64), Halt> {
+        let steps = self.steps;
+        let (_, short) = self.once(g, text, mode, steps, stop)?;
+        let (ids, long) = self.once(g, text, mode, 8 * steps, stop)?;
         let extra = ids.len().saturating_sub(steps);
         // Noise larger than the extra tokens' cost leaves no marginal rate:
         // use the whole run's.
         let per = if extra > 0 && long > short { (long - short) / extra as f64 } else { long / ids.len().max(1) as f64 };
         Ok((ids, per))
-    };
-    // The arms alternate in pairs. After `MIN_PAIRS` (and every pair up
-    // to `MAX_PAIRS`) the race stops once one arm wins it consistently:
-    // the median ratio of the pairs' per-token times is beyond the noise
-    // floor (the larger of `NOISE_FLOOR` and two standard errors of that
-    // median) AND the arm won at least two thirds of the pairs. A race
-    // that never resolves is a tie and goes to the faster median (the
-    // user's rule: ties go to the faster arm); see `Race::captured_wins`.
-    const NOISE_FLOOR: f64 = 0.01;
-    let race = || -> Result<Race, String> {
+    }
+
+    fn piece(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<Option<StaticVerdict>, Halt> {
         use crate::capture::StepMode::{Captured, Dynamic};
-        let first = text(0)?;
-        marginal(&first, Dynamic)?;
-        marginal(&first, Captured)?;
-        let (mut d, mut c) = (Vec::new(), Vec::new());
-        let mut last = (first, Vec::new(), Vec::new());
-        // A continuation the model ends early has too few tokens to time
-        // and is passed over; a model that ends all of them has no decode
-        // for the captured step to speed up, and keeps the ordinary one.
-        for seed in 0..3 * MAX_PAIRS as u64 {
-            let text = text(seed)?;
+        // The arms alternate in pairs. After `MIN_PAIRS` (and every pair up
+        // to `MAX_PAIRS`) the race stops once one arm wins it consistently:
+        // the median ratio of the pairs' per-token times is beyond the noise
+        // floor (the larger of `NOISE_FLOOR` and two standard errors of that
+        // median) AND the arm won at least two thirds of the pairs. A race
+        // that never resolves is a tie and goes to the faster median (the
+        // user's rule: ties go to the faster arm); see `Race::captured_wins`.
+        const NOISE_FLOOR: f64 = 0.01;
+        if !self.warmed {
+            // Each arm once first (JIT, autotune, allocator).
+            let first = self.text(g, 0, stop)?;
+            self.marginal(g, &first, Dynamic, stop)?;
+            self.marginal(g, &first, Captured, stop)?;
+            self.warmed = true;
+            return Ok(None);
+        }
+        let done = self.d.len() >= MAX_PAIRS || (self.d.len() >= MIN_PAIRS && Race::judge(&self.d, &self.c, NOISE_FLOOR).resolved);
+        if !done && self.seed < 3 * MAX_PAIRS as u64 {
+            let text = self.text(g, self.seed, stop)?;
             let mut runs = [(Vec::new(), 0.0), (Vec::new(), 0.0)];
             // Alternate which arm goes first, so neither always runs on
             // the clocks/caches the other left behind.
-            let order = if d.len() % 2 == 0 { [Dynamic, Captured] } else { [Captured, Dynamic] };
+            let order = if self.d.len() % 2 == 0 { [Dynamic, Captured] } else { [Captured, Dynamic] };
             for arm in order {
-                let (ids, t) = marginal(&text, arm)?;
-                if ids.len() < 4 * steps {
+                let (ids, t) = self.marginal(g, &text, arm, stop)?;
+                // A continuation the model ends early has too few tokens to
+                // time and is passed over; a model that ends all of them has
+                // no decode for the captured step to speed up, and keeps the
+                // ordinary one.
+                if ids.len() < 4 * self.steps {
                     break;
                 }
                 eprintln!("[mummu] static tune rep: {} {:.1} tok/s over {} tokens", if arm == Dynamic { "ordinary" } else { "captured" }, 1.0 / t, ids.len());
                 runs[usize::from(arm == Captured)] = (ids, t);
             }
+            self.seed += 1;
             let [(d_ids, dt), (c_ids, ct)] = runs;
-            if d_ids.is_empty() || c_ids.is_empty() {
-                continue;
+            if !d_ids.is_empty() && !c_ids.is_empty() {
+                self.d.push(dt);
+                self.c.push(ct);
+                self.last = (text, d_ids, c_ids);
             }
-            d.push(dt);
-            c.push(ct);
-            last = (text, d_ids, c_ids);
-            if (d.len() >= MIN_PAIRS && Race::judge(&d, &c, NOISE_FLOOR).resolved) || d.len() >= MAX_PAIRS {
-                break;
-            }
+            return Ok(None);
         }
-        let (text, d_ids, c_ids) = last;
-        Ok(Race { text, d_ids, c_ids, ..Race::judge(&d, &c, NOISE_FLOOR) })
-    };
-    // A failed arm leaves the step off: the verdict was never measured.
-    eprintln!("[mummu] static decode step: racing ordinary vs captured");
-    let r = race().inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
-    if r.pairs == 0 {
-        eprintln!("[mummu] static decode step off: every sampled text ended early, nothing to time");
-        // Not a verdict: nothing is cached, and the next load races again.
-        g.static_on.store(false, Ordering::Relaxed);
-        return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
+        if self.d.is_empty() {
+            eprintln!("[mummu] static decode step off: every sampled text ended early, nothing to time");
+            // Not a verdict: nothing is cached, and the next load races again.
+            g.static_on.store(false, Ordering::Relaxed);
+            return Ok(Some(StaticVerdict { on: false, tok_s: None, cached: false }));
+        }
+        let r = Race::judge(&self.d, &self.c, NOISE_FLOOR);
+        let (text, dyn_ids, st_ids) = &self.last;
+        // Quality: the static step's teacher-forced logits over the ordinary
+        // arm's own text, judged against the ordinary step's by auto's text
+        // judge (KL + top-1 agreement) — as good or better, not bit-identical:
+        // the static kernels sum in another order and may tip a near-tie.
+        let distance = static_distance(g, text, dyn_ids, &self.device, stop)?;
+        let on = distance <= 1.0 && r.captured_wins();
+        g.static_on.store(on, Ordering::Relaxed);
+        crate::persist::write(&self.key, if on { "1" } else { "0" });
+        let rate = |t: f64| 1.0 / t;
+        eprintln!(
+            "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} texts (captured x{:.2}, won {}, noise {:.1}%, {}), judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
+            if on { "on" } else { "off" },
+            rate(r.d_med),
+            rate(r.c_med),
+            r.pairs,
+            r.ratio,
+            r.c_won,
+            r.noise * 100.0,
+            if r.resolved { "resolved" } else { "tie" },
+            st_ids == dyn_ids
+        );
+        Ok(Some(StaticVerdict { on, tok_s: Some((rate(r.d_med), rate(r.c_med))), cached: false }))
     }
-    let (dyn_ids, dyn_t, st_ids, st_t) = (r.d_ids.clone(), r.d_med, r.c_ids.clone(), r.c_med);
-    // Quality: the static step's teacher-forced logits over the ordinary
-    // arm's own text, judged against the ordinary step's by auto's text
-    // judge (KL + top-1 agreement) — as good or better, not bit-identical:
-    // the static kernels sum in another order and may tip a near-tie.
-    let distance = static_distance(g, &r.text, &dyn_ids, device).inspect_err(|_| g.static_on.store(false, Ordering::Relaxed))?;
-    let on = distance <= 1.0 && r.captured_wins();
-    g.static_on.store(on, Ordering::Relaxed);
-    crate::persist::write(&key, if on { "1" } else { "0" });
-    let rate = |t: f64| 1.0 / t;
-    eprintln!(
-        "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} texts (captured x{:.2}, won {}, noise {:.1}%, {}), judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
-        if on { "on" } else { "off" },
-        rate(dyn_t),
-        rate(st_t),
-        r.pairs,
-        r.ratio,
-        r.c_won,
-        r.noise * 100.0,
-        if r.resolved { "resolved" } else { "tie" },
-        st_ids == dyn_ids
-    );
-    Ok(StaticVerdict { on, tok_s: Some((rate(dyn_t), rate(st_t))), cached: false })
 }
 
 /// The static-step speed race over alternating pairs of per-token times.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Race {
-    /// The last pair's text and both arms' tokens after it.
-    text: Vec<u32>,
-    d_ids: Vec<u32>,
-    c_ids: Vec<u32>,
     /// Median per-token seconds, ordinary and captured.
     d_med: f64,
     c_med: f64,
@@ -760,7 +854,7 @@ impl Race {
         let se = (at(&ratios, 0.75) - at(&ratios, 0.25)) / 1.349 * 1.253 / (pairs.max(1) as f64).sqrt();
         let noise = floor.max(2.0 * se / ratio);
         let resolved = (ratio - 1.0 > noise && 3 * c_won >= 2 * pairs) || (1.0 / ratio - 1.0 > noise && 3 * (pairs - c_won) >= 2 * pairs);
-        Self { d_med: at(&ds, 0.5), c_med: at(&cs, 0.5), pairs, c_won, ratio, noise, resolved, ..Self::default() }
+        Self { d_med: at(&ds, 0.5), c_med: at(&cs, 0.5), pairs, c_won, ratio, noise, resolved }
     }
 
     /// The captured step wins on the faster median. A resolved race is a
@@ -777,7 +871,7 @@ impl Race {
 /// step's, over `prompt` followed by `text` (the ordinary arm's greedy
 /// tokens). Both prefill the prompt on the ordinary path; then each feeds
 /// the same tokens one step at a time.
-fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device) -> Result<f64, String> {
+fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device, stop: &dyn Fn() -> bool) -> Result<f64, Halt> {
     use crate::capture::StaticDecode as _;
     use crate::models::CausalLm as _;
     let rows = |t: Tensor<2>| -> Result<Vec<f32>, String> {
@@ -793,6 +887,9 @@ fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device) -> 
     let (mut dynamic, mut stat) = (first.clone(), first);
     let vocab = dynamic.len();
     for (i, &id) in text.iter().enumerate().take(text.len().saturating_sub(1)) {
+        if stop() {
+            return Err(Halt::Stopped);
+        }
         let past = prompt.len() + i;
         dynamic.extend(rows(g.forward(&[id], past, &mut cache, device))?);
         let tokens = Tensor::<2, Int>::from_data(burn::tensor::TensorData::new(vec![crate::capture::index(id)], [1, 1]), (device, int));
