@@ -855,7 +855,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
     if crate::flex::switches::half_prefill_forced() {
         return true;
     }
-    let shape = path_shape("attention-mma-v1", query, k_all, mask.is_some(), causal);
+    let shape = path_shape("attention-mma-v2", query, k_all, mask.is_some(), causal);
     path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), false, |c, t| {
         let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.causal);
         // NaN or overflow anywhere makes the f32 sum non-finite.
@@ -946,7 +946,7 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
     }
     let ambient = query.dtype();
     let stored = format!(
-        "host-attn-v1-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}",
+        "host-attn-v2-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}",
         MACHINE.get_or_init(crate::persist::cpu_fingerprint),
         key.1,
         key.2,
@@ -1103,6 +1103,10 @@ pub fn kv_append_as(
         (k_new, v_new)
     };
     let (k_all, v_all) = match kv.take() {
+        // On the host into the room behind the cached rows.
+        Some((pk, pv)) if crate::backend::is_flex(&pk.device()) && pk.dtype() == k_new.dtype() && matches!(pk.dtype(), DType::F32 | DType::F16) => {
+            (super::attn_host::append(pk, k_new), super::attn_host::append(pv, v_new))
+        }
         Some((pk, pv)) => (
             Tensor::cat(vec![pk, k_new], 2),
             Tensor::cat(vec![pv, v_new], 2),
