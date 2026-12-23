@@ -446,6 +446,11 @@ impl MoeLayer<Linear> {
     pub fn fwd2(&self, x: Tensor<2>) -> Tensor<2> {
         self.forward(x.unsqueeze::<3>()).squeeze_dim::<2>(0)
     }
+
+    /// `[b, t, in]` → `[b, t, out]` through the expert path.
+    pub fn fwd3(&self, x: Tensor<3>) -> Tensor<3> {
+        self.forward(x)
+    }
 }
 
 // ------------------------------------------------------------------- LSTM

@@ -21,6 +21,7 @@
 //! argmax would have picked anyway), and sampling uses the standard
 //! speculative acceptance rule, so the output distribution is unchanged.
 
+use crate::ledger::{ACCEPTANCE, Ledger};
 use crate::nn::LayerKv;
 
 /// How the driver speculates.
@@ -1165,7 +1166,7 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
         tl = tl.max(b);
         same &= ia == ib;
     }
-    let on = same && tl > te * (1.0 + crate::auto::KNOB_SPEED_MARGIN);
+    let on = same && crate::auto::take_faster(tl / te - 1.0, None, 0.0);
     if trace {
         eprintln!(
             "mummu::auto: spec lazy head: {tl:.2} tok/s vs eager {te:.2} (same tokens: {same}) -> {}",
@@ -1190,6 +1191,94 @@ fn accept_key(spec_key: &str) -> String {
     format!("{spec_key}-accept")
 }
 
+/// Acceptance as tuned for one set of weights: `<setting> <loss>` under a
+/// key of its own, the loss also in the weights' [`Ledger`]. The decode
+/// driver knows its model only by shape and reads [`accept_pick`], which
+/// the last weights of that shape to be tuned or loaded set.
+struct Acceptance {
+    ledger: Ledger,
+    drivers: String,
+    key: String,
+}
+
+impl Acceptance {
+    fn new(id: &str, spec_key: &str, device: &burn::tensor::Device) -> Self {
+        let drivers = accept_key(spec_key);
+        Self { ledger: Ledger::of(id, device), key: format!("{drivers}-{id}"), drivers }
+    }
+
+    /// The saved setting in effect, if its loss fits beside the model's
+    /// other choices. One saved without a loss (before there was a ledger,
+    /// or for other weights of this shape) is measured by `loss_of` first.
+    /// One that does not fit is taken out of use.
+    fn saved(&self, loss_of: impl FnOnce(usize) -> Result<f64, String>) -> Result<Option<usize>, String> {
+        let own = crate::persist::read(&self.key).and_then(|v| {
+            let (s, l) = v.trim().split_once(' ')?;
+            Some((s.parse::<usize>().ok()?.min(ACCEPT_STEPS.len() - 1), l.parse::<f64>().ok()?))
+        });
+        let (s, loss) = match own {
+            Some(own) => own,
+            None => {
+                let shared = crate::persist::read(&self.drivers).and_then(|v| v.trim().parse::<usize>().ok());
+                let Some(s) = shared.map(|s| s.min(ACCEPT_STEPS.len() - 1)) else {
+                    self.ledger.debit(ACCEPTANCE, 0.0);
+                    return Ok(None);
+                };
+                (s, if s == 0 { 0.0 } else { loss_of(s)? })
+            }
+        };
+        if self.ledger.fits(ACCEPTANCE, loss) {
+            self.keep(s, loss);
+            return Ok(Some(s));
+        }
+        crate::persist::remove(&self.key);
+        crate::persist::remove(&self.drivers);
+        self.ledger.debit(ACCEPTANCE, 0.0);
+        Ok(None)
+    }
+
+    /// Put setting `s`, measured to lose `loss`, in effect.
+    fn keep(&self, s: usize, loss: f64) {
+        crate::persist::write(&self.key, &format!("{s} {loss}"));
+        crate::persist::write(&self.drivers, &s.to_string());
+        self.ledger.debit(ACCEPTANCE, loss);
+    }
+
+    /// The setting to take and its loss. `run` gives tokens/s and loss of a
+    /// setting; mildest first, up to the first that loses more than the
+    /// model's other choices leave, each raced against the current pick.
+    fn race(&self, mut run: impl FnMut(usize) -> Result<(f64, f64), String>) -> Result<(usize, f64), String> {
+        let left = self.ledger.left(ACCEPTANCE);
+        let mut cur = (0, 0.0);
+        for s in 1..ACCEPT_STEPS.len() {
+            // Interleaved, best of two each: other load only ever slows a run.
+            let (mut ts, mut tc, mut loss) = (0f64, 0f64, 0f64);
+            for _ in 0..2 {
+                let (r, l) = run(s)?;
+                ts = ts.max(r);
+                loss = loss.max(l);
+                tc = tc.max(run(cur.0)?.0);
+            }
+            if crate::auto::trace_on() {
+                eprintln!(
+                    "mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, loses {:.3}% of {:.3}% left",
+                    ACCEPT_STEPS[s],
+                    ACCEPT_STEPS[cur.0],
+                    loss * 100.0,
+                    left * 100.0
+                );
+            }
+            if !crate::ledger::fits(loss, left) {
+                break;
+            }
+            if crate::auto::take_faster(ts / tc - 1.0, Some(loss - cur.1), 0.0) {
+                cur = (s, loss);
+            }
+        }
+        Ok(cur)
+    }
+}
+
 /// The acceptance setting [`tune_acceptance`] cached under the model's
 /// spec key (0, exact, when none).
 #[must_use]
@@ -1199,33 +1288,31 @@ pub fn accept_pick(spec_key: &str) -> usize {
         .map_or(0, |s: usize| s.min(ACCEPT_STEPS.len() - 1))
 }
 
-/// Auto's choice of lossy acceptance for `m` on this machine — speculation
-/// must be as good or better than plain decoding, not identical. Each
-/// setting (mildest first) generates greedily from `prompt` with a fixed
-/// two-token window, raced against the current pick, and is judged by the
-/// text judge's budget: the mean log-probability given up per generated
-/// token (`ln p(pick) − ln p(kept draft)`, 0 for exact) must stay within
-/// [`crate::auto::LOGITS_KL_LIMIT`]. The fastest acceptable setting is
-/// cached (read by [`crate::decode::speculative_loop`] in
-/// [`Mode::Auto`]); `MUMMU_AUTO=off` keeps exact.
+/// Auto's choice of lossy acceptance for `m` (the weights `id`) on this
+/// machine — speculation must be as good or better than plain decoding, not
+/// identical. Each setting (mildest first) generates greedily from `prompt`
+/// with a fixed two-token window, raced against the current pick. What it
+/// loses is the log-probability given up per generated token
+/// (`ln p(pick) − ln p(kept draft)`, 0 for exact) as a rise in perplexity,
+/// and has to fit in what the model's other choices leave of the quality
+/// budget ([`crate::ledger`]). The pick is cached (read by
+/// [`crate::decode::speculative_loop`] in [`Mode::Auto`]);
+/// `MUMMU_AUTO=off` keeps exact.
 ///
 /// # Errors
 /// A generation fails.
 pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
     m: &M,
+    id: &str,
     prompt: &[u32],
     device: &burn::tensor::Device,
 ) -> Result<usize, String> {
     if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
         return Ok(0);
     }
-    let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
     let mut cache = m.new_cache();
     let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
-    let key = accept_key(&crate::decode::spec_key(m, vocab, device));
-    if let Some(v) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()) {
-        return Ok(v.min(ACCEPT_STEPS.len() - 1));
-    }
+    let accept = Acceptance::new(id, &crate::decode::spec_key(m, vocab, device), device);
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
@@ -1244,43 +1331,75 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
             Some(s),
         ))?;
         let n = g.ids.len().max(1) as f64;
-        Ok((
-            n / t.elapsed().as_secs_f64(),
-            crate::decode::take_spec_regret() / n,
-        ))
+        Ok((n / t.elapsed().as_secs_f64(), (crate::decode::take_spec_regret() / n).exp_m1()))
     };
-    let _ = run(0)?; // warm
-    let mut cur = 0;
-    for s in 1..ACCEPT_STEPS.len() {
-        // Interleaved, best of two each: other load only ever slows a run.
-        let (mut ts, mut tc, mut regret) = (0f64, 0f64, 0f64);
-        for _ in 0..2 {
-            let (r, g) = run(s)?;
-            ts = ts.max(r);
-            regret = regret.max(g);
-            tc = tc.max(run(cur)?.0);
-        }
-        let d = regret / crate::auto::LOGITS_KL_LIMIT;
-        if trace {
-            eprintln!(
-                "mummu::auto: spec-accept {}: {ts:.2} tok/s vs {} {tc:.2}, judge distance {d:.3}",
-                ACCEPT_STEPS[s], ACCEPT_STEPS[cur]
-            );
-        }
-        if d > 1.0 {
-            break;
-        }
-        if ts > tc * (1.0 + crate::auto::KNOB_SPEED_MARGIN) {
-            cur = s;
-        }
+    if let Some(s) = accept.saved(|s| Ok(run(s)?.1))? {
+        return Ok(s);
     }
-    if trace {
-        eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[cur]);
+    let _ = run(0)?; // warm
+    let (s, loss) = accept.race(run)?;
+    if crate::auto::trace_on() {
+        eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[s]);
     }
     if !machine_busy() {
-        crate::persist::write(&key, &cur.to_string());
+        accept.keep(s, loss);
     }
-    Ok(cur)
+    Ok(s)
+}
+
+#[cfg(test)]
+mod acceptance_tests {
+    use super::*;
+    use crate::ledger::KNOBS;
+
+    fn accept(name: &str) -> Acceptance {
+        Acceptance::new(name, &format!("specdec-{name}"), &crate::backend::cpu_device())
+    }
+
+    /// Each setting 20% faster than the last and losing 1% more.
+    fn run(s: usize) -> Result<(f64, f64), String> {
+        Ok((1.2f64.powi(i32::try_from(s).unwrap()), 0.01 * s as f64))
+    }
+
+    #[test]
+    fn acceptance_gets_what_the_other_choices_leave() {
+        let a = accept("accept-left");
+        assert_eq!(a.race(run).unwrap().0, 3, "the whole budget");
+        a.ledger.debit(KNOBS, 0.015);
+        assert_eq!(a.race(run).unwrap().0, 1);
+        a.ledger.debit(KNOBS, 0.03);
+        assert_eq!(a.race(run).unwrap().0, 0);
+        // 2% faster and nothing lost: taken, like any other arm.
+        assert_eq!(a.race(|s| Ok((if s == 1 { 1.02 } else { 1.0 }, 0.0))).unwrap().0, 1);
+    }
+
+    #[test]
+    fn a_saved_setting_that_no_longer_fits_is_not_kept() {
+        let measured = |_| -> Result<f64, String> { panic!("its loss is on record") };
+        let a = accept("accept-saved");
+        a.keep(2, 0.02);
+        // Another process: only what is on disk.
+        let a = accept("accept-saved");
+        assert_eq!(a.saved(measured).unwrap(), Some(2));
+        assert_eq!((a.ledger.entries()[ACCEPTANCE], accept_pick("specdec-accept-saved")), (0.02, 2));
+        a.ledger.debit(KNOBS, 0.02);
+        assert_eq!(a.saved(measured).unwrap(), None);
+        assert_eq!(accept_pick("specdec-accept-saved"), 0, "exact until it is raced again");
+        assert!(!a.ledger.entries().contains_key(ACCEPTANCE));
+    }
+
+    /// A pick another set of weights of the same shape made, or one from
+    /// before losses were recorded.
+    #[test]
+    fn a_setting_without_a_loss_is_measured_on_these_weights() {
+        let a = accept("accept-old");
+        for (loss, kept) in [(0.01, Some(3)), (0.04, None)] {
+            crate::persist::remove(&a.key);
+            crate::persist::write(&a.drivers, "3");
+            assert_eq!(a.saved(|s| { assert_eq!(s, 3); Ok(loss) }).unwrap(), kept);
+            assert_eq!(accept_pick("specdec-accept-old"), kept.unwrap_or(0));
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

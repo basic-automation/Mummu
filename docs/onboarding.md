@@ -189,9 +189,7 @@ A feature is generalised when any model can use it without new code. Ask:
 | minilm | learned positions, norms after each part, a GELU layer without a gate | features of the one builder |
 | kokoro | STFT/iSTFT with phase-edge fix | `nn/stft.rs` |
 | kokoro | streaming windows | `nn::stream` |
-| kokoro | pinned thread pool | `Graph::pool`, one slot shared by its three graphs |
-| kokoro | its whole network | three graphs built by `onboard::speech`: the text encoder (an ALBERT: narrow rows, one layer run twelve times) by the one builder, the rest from nodes any graph can hold (LSTM, transposed conv, style-conditioned norms, residual conv stacks, STFT) |
-| kokoro | frame gate, branch drop, magnitude threshold, LSTM pruning and low rank | `onboard::knobs`: offered to any graph that holds the blocks, judged by `mummu::auto` |
+| kokoro | pinned thread pool | shared `WorkPool` |
 | kokoro | per-chunk int8 conv plan, silence skip | int8 experts, `ExpertPool::run_int8` |
 | kokoro | duration alignment | generic expand node (gather from counts) |
 | kokoro | shifted-GEMM conv | `nn/conv.rs`, used by every conv |

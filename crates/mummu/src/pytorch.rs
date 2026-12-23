@@ -31,16 +31,6 @@ pub struct StateDict {
 }
 
 impl StateDict {
-    /// The values of `t`.
-    ///
-    /// # Errors
-    /// It holds no floats.
-    pub fn values(&self, t: &Entry) -> Result<Vec<f32>, String> {
-        let kind = t.dtype.ok_or_else(|| format!("'{}' holds no floats", t.name))?;
-        let len = t.shape.iter().product::<usize>() * usize::try_from(kind.bytes_per_block()).map_err(|e| e.to_string())?;
-        crate::gguf::dequantize(kind, &self.bytes[t.at..t.at + len])
-    }
-
     /// Read the state dict at `path`; nested dicts' keys are joined by dots.
     /// Doubles are kept as `f32`.
     ///

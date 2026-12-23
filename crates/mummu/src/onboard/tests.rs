@@ -235,35 +235,6 @@ fn expand_node_repeats_rows_by_counts() {
     assert_eq!(v, vec![1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
 }
 
-/// The nodes that only rearrange or reduce values.
-#[test]
-fn rearranging_nodes_do_what_they_say() {
-    use super::ir::Modality;
-    use burn::tensor::TensorData;
-    let dev = crate::backend::cpu_device();
-    let of = |v: &[f32], shape: [usize; 3]| Tensor::<3>::from_data(TensorData::new(v.to_vec(), shape), &dev);
-    let run = |block: Block, side: &[Tensor<3>]| {
-        let mut g = Graph::new(Modality::FeatureEncoder, 0, 0, Vec::new());
-        let from: Vec<usize> = (0..side.len()).collect();
-        for k in &from {
-            g.push(Block::Side(*k), &[], *k, Origin::Exact);
-        }
-        g.push(block, &from, side.len(), Origin::Exact);
-        g.outputs = vec![side.len(), 0];
-        g.finalize().unwrap();
-        let mut out = g.run_all(&[], side, &dev);
-        assert_eq!(out.pop().unwrap().into_data(), side[0].clone().into_data(), "an input may be an output too");
-        let y = out.remove(0);
-        (y.dims(), y.into_data().try_into_vec::<f32>().unwrap())
-    };
-    let x = of(&[1.0, 2.0, 3.0, 4.0], [1, 2, 2]);
-    assert_eq!(run(Block::Repeat(2), &[x.clone()]), ([1, 2, 4], vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0]));
-    assert_eq!(run(Block::Cat { axis: 2 }, &[x.clone(), of(&[9.0], [1, 1, 1])]), ([1, 2, 3], vec![1.0, 2.0, 9.0, 3.0, 4.0, 9.0]));
-    assert_eq!(run(Block::Sum, &[x.clone()]), ([1, 2, 1], vec![3.0, 7.0]));
-    assert_eq!(run(Block::Div, &[x.clone(), of(&[2.0], [1, 1, 1])]), ([1, 2, 2], vec![0.5, 1.0, 1.5, 2.0]));
-    assert_eq!(run(Block::ReflectLeft(2), &[of(&[1.0, 2.0, 3.0], [1, 1, 3])]), ([1, 1, 5], vec![3.0, 2.0, 1.0, 2.0, 3.0]));
-}
-
 /// The captured-step race of a served model: it holds nothing back (the
 /// ordinary step serves until it has decided), gives way when asked, keeps
 /// what it had timed, and its verdict is there for the next load.

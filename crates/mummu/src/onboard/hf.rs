@@ -6,25 +6,22 @@
 //! not see a difference.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::attn_config::{RopeScaling, check_sliding_window};
 use crate::gguf::{GgmlType, GgufFile, GgufShard, GgufTensorInfo, GgufValue};
 use crate::import::{ImportError, required_file};
-use crate::pytorch::StateDict;
 use crate::safetensors::{SafetensorsError, SafetensorsHeader, checkpoint_shards};
 
 /// Tensors outside the layers, checkpoint name → GGUF name.
-const WHOLE: [(&str, &str); 14] = [
+const WHOLE: [(&str, &str); 13] = [
     ("embed_tokens", "token_embd"),
     ("embeddings.word_embeddings", "token_embd"),
     ("embeddings.LayerNorm", "token_embd_norm"),
     ("embeddings.position_embeddings", "position_embd"),
     ("embed_positions", "position_embd"),
     ("embeddings.token_type_embeddings", "token_types"),
-    ("embedding_hidden_mapping_in", "token_embd_proj"),
     ("conv1", "conv1d.0"),
     ("conv2", "conv1d.1"),
     ("norm", "output_norm"),
@@ -37,7 +34,7 @@ const WHOLE: [(&str, &str); 14] = [
 
 /// Layer tensors, checkpoint name → GGUF name. The same part has had several
 /// names; each line is one.
-const FIELDS: [(&str, &str); 49] = [
+const FIELDS: [(&str, &str); 41] = [
     ("input_layernorm", "attn_norm"),
     ("operator_norm", "attn_norm"),
     ("self_attn_layer_norm", "attn_norm"),
@@ -58,11 +55,6 @@ const FIELDS: [(&str, &str); 49] = [
     ("attention.self.value", "attn_v"),
     ("attention.output.dense", "attn_output"),
     ("attention.output.LayerNorm", "attn_output_norm"),
-    ("attention.query", "attn_q"),
-    ("attention.key", "attn_k"),
-    ("attention.value", "attn_v"),
-    ("attention.dense", "attn_output"),
-    ("attention.LayerNorm", "attn_output_norm"),
     ("encoder_attn_layer_norm", "cross_attn_norm"),
     ("encoder_attn.q_proj", "cross_attn_q"),
     ("encoder_attn.k_proj", "cross_attn_k"),
@@ -75,13 +67,10 @@ const FIELDS: [(&str, &str); 49] = [
     ("feed_forward.w3", "ffn_up"),
     ("feed_forward.w2", "ffn_down"),
     ("intermediate.dense", "ffn_up"),
-    ("ffn", "ffn_up"),
     ("fc1", "ffn_up"),
     ("output.dense", "ffn_down"),
-    ("ffn_output", "ffn_down"),
     ("fc2", "ffn_down"),
     ("output.LayerNorm", "layer_output_norm"),
-    ("full_layer_layer_norm", "layer_output_norm"),
     ("conv.in_proj", "shortconv.in_proj"),
     ("conv.out_proj", "shortconv.out_proj"),
     ("conv.conv", "shortconv.conv"),
@@ -122,15 +111,14 @@ const HALVES: [(&str, &str); 9] = [
 /// A name without the wrappers a model class puts around it.
 fn bare(name: &str) -> &str {
     let name = name.strip_prefix("model.").unwrap_or(name);
-    name.strip_prefix("bert.").or_else(|| name.strip_prefix("albert.")).unwrap_or(name)
+    name.strip_prefix("bert.").unwrap_or(name)
 }
 
 /// The GGUF name of a checkpoint's tensor; `None` when it has none here.
 fn gguf_name(name: &str) -> Option<String> {
     let name = bare(name);
     // BERT's only stack is its encoder; an encoder-decoder's names say which.
-    let one = |n: &&str| ["layer.", "albert_layer_groups.", "embedding_hidden_mapping_in."].iter().any(|p| n.starts_with(p));
-    let (half, name) = if let Some(n) = name.strip_prefix("encoder.").filter(|n| !one(n)) {
+    let (half, name) = if let Some(n) = name.strip_prefix("encoder.").filter(|n| !n.starts_with("layer.")) {
         ("enc.", n)
     } else if let Some(n) = name.strip_prefix("decoder.") {
         ("dec.", n)
@@ -147,8 +135,7 @@ fn gguf_name(name: &str) -> Option<String> {
     if let Some((_, to)) = WHOLE.iter().find(|(n, _)| *n == part) {
         return Some(format!("{half}{to}.{kind}"));
     }
-    let (layer, part) = ["layers.", "layer.", "albert_layer_groups."].iter().find_map(|p| part.strip_prefix(p))?.split_once('.')?;
-    let part = part.strip_prefix("albert_layers.0.").unwrap_or(part);
+    let (layer, part) = part.strip_prefix("layers.").or_else(|| part.strip_prefix("layer."))?.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
     if let Some((expert, proj)) = part.strip_prefix("mlp.experts.").and_then(|p| p.split_once('.')) {
         let expert: usize = expert.parse().ok()?;
@@ -309,26 +296,10 @@ fn shard(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
     Ok(())
 }
 
-/// The tensors of `d` that `of` names, as a header with `metadata`: a part of
-/// a state dict that is a model of its own.
-///
-/// # Errors
-/// A tensor without a GGUF name, or no float.
-pub fn part(path: &Path, d: &StateDict, metadata: Vec<(String, GgufValue)>, of: &str) -> Result<GgufFile, String> {
-    let mut f = GgufFile { path: path.to_path_buf(), version: 3, metadata, tensors: Vec::new(), alignment: 1, data_offset: 0, shards: Vec::new() };
-    let own = StateDict { tensors: d.tensors.iter().filter(|t| t.name.starts_with(of)).cloned().collect(), bytes: Arc::clone(&d.bytes) };
-    held(&mut f, path.to_path_buf(), own).map_err(|e| e.to_string())?;
-    Ok(f)
-}
-
 /// Add the tensors of a `PyTorch` state dict to `f`.
 fn state_dict(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
-    let d = StateDict::open(&path).map_err(|reason| ImportError::Parse { file: path.clone(), reason })?;
-    held(f, path, d)
-}
-
-fn held(f: &mut GgufFile, path: PathBuf, d: StateDict) -> Result<(), ImportError> {
     let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
+    let d = crate::pytorch::StateDict::open(&path).map_err(bad)?;
     let start = f.tensors.len();
     for t in d.tensors.iter().filter(|t| !beside(&t.name)) {
         let dtype = t.dtype.ok_or_else(|| bad(format!("'{}' is not a float type", t.name)))?;

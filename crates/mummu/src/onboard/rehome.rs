@@ -70,9 +70,7 @@ pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
             Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
-            Block::PosEmbed { .. } | Block::PosSlice(_) => false,
-            // Their experts are views of weights a move would leave behind.
-            Block::Linear(_) | Block::Conv { .. } | Block::ConvT(_) | Block::Lstm { .. } | Block::AdaIn(_) | Block::AdaNorm(_) | Block::Stacks(_) => false,
+            Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) => false,
             _ => true,
         };
         if !ok {
@@ -138,13 +136,7 @@ fn weighs(b: &Block) -> bool {
         b,
         Block::Add
             | Block::Mul
-            | Block::Div
-            | Block::Act(_)
-            | Block::Sum
-            | Block::Cat { .. }
-            | Block::Repeat(_)
-            | Block::ReflectLeft(_)
-            | Block::Side(_)
+            | Block::Gelu
             | Block::Tap
             | Block::LogitSpan
             | Block::Narrow { .. }
@@ -183,8 +175,7 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
         Block::Embed(m) => m.visit(v),
         Block::RmsNorm(m) => m.visit(v),
         Block::LayerNorm(m) => m.visit(v),
-        Block::Linear(m) => m.inner().visit(v),
-        Block::Head(Head::Linear(m)) => m.visit(v),
+        Block::Linear(m) | Block::Head(Head::Linear(m)) => m.visit(v),
         Block::Attn { attn, .. } => attn.visit(v),
         Block::Delta { net, .. } => net.visit(v),
         Block::ShortConv { conv, .. } => conv.visit(v),
@@ -518,6 +509,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
         Block::Embed(e) => Block::Embed(e.clone().map(m)),
         Block::RmsNorm(n) => Block::RmsNorm(n.clone().map(m)),
         Block::LayerNorm(n) => Block::LayerNorm(n.clone().map(m)),
+        Block::Linear(l) => Block::Linear(l.clone().map(m)),
         Block::Head(Head::Linear(l)) => Block::Head(Head::Linear(l.clone().map(m))),
         Block::Attn { attn, kind, shape, rope, output_gate, state, had } => Block::Attn {
             attn: attn.clone().map(m),
@@ -573,7 +565,7 @@ fn check(b: &Block) -> Result<(), String> {
     let mut c = Back(true);
     match b {
         Block::Embed(m) => m.visit(&mut c),
-        Block::Head(Head::Linear(m)) => m.visit(&mut c),
+        Block::Linear(m) | Block::Head(Head::Linear(m)) => m.visit(&mut c),
         Block::Attn { attn, .. } => attn.visit(&mut c),
         Block::Delta { net, .. } => net.visit(&mut c),
         Block::ShortConv { conv, .. } => conv.visit(&mut c),

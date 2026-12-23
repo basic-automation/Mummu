@@ -643,6 +643,21 @@ mod tests {
         }
     }
 
+    /// `g` gives `reference`'s logits bit for bit. The host's kernels race
+    /// each other while they run, and a race that settles between two
+    /// forwards changes the last bits of the second: a comparison counts
+    /// only when neither graph's own answer moved around it.
+    fn same_bits(g: &Graph, reference: &Graph, what: &str) {
+        for _ in 0..64 {
+            let (want, got) = (logits(reference), logits(g));
+            if want == logits(reference) && got == logits(g) {
+                assert_eq!(got, want, "{what}");
+                return;
+            }
+        }
+        panic!("{what}: the same forward never gave the same bits twice");
+    }
+
     /// A served pack is its GGUF: the same graph, given the same parts of a
     /// card by the same plan, and with its exact level the same answers. A
     /// lower level is read from the pack, not made from the one before it,
@@ -669,12 +684,12 @@ mod tests {
                 // The level itself: which one a part gets there is timed.
                 place::set_level(&mut pack.graph, level);
                 place::read_all_at(&mut pack.graph, level as u16);
-                let want = logits(&open(&dir, &|_| p).graph);
-                assert_eq!(logits(&pack.graph), want, "{arch}: at {p:?}");
-                assert!(apart(&want, &exact) > 0.0, "{arch}: another level");
+                let want = open(&dir, &|_| p);
+                same_bits(&pack.graph, &want.graph, &format!("{arch}: at {p:?}"));
+                assert!(apart(&logits(&want.graph), &exact) > 0.0, "{arch}: another level");
             }
             place::set_level(&mut pack.graph, 0);
-            assert_eq!(logits(&pack.graph), exact, "{arch}: and back");
+            same_bits(&pack.graph, &open(&dir, &|_| Precision::F32).graph, &format!("{arch}: and back"));
         }
     }
 

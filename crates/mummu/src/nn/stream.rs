@@ -27,6 +27,37 @@ pub fn windows(steps: usize, first: usize, max: usize, margin: usize) -> Vec<Win
     out
 }
 
+/// A rayon pool to run a model's work on (the tuned, pinned one from
+/// [`crate::auto`]), or the caller's when unset. Every model that
+/// implements [`crate::auto::AutoModel::set_pool`] holds one.
+#[derive(Default, Clone)]
+pub struct WorkPool(Option<std::sync::Arc<rayon::ThreadPool>>, std::sync::Arc<crate::flex::switches::Profile>);
+
+impl WorkPool {
+    /// Use `pool` from now on (None: the caller's).
+    pub fn set(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
+        self.0 = pool;
+    }
+
+    /// The model's host-path picks, installed around every [`Self::run`].
+    #[must_use]
+    pub fn host(&self) -> &std::sync::Arc<crate::flex::switches::Profile> {
+        &self.1
+    }
+
+    /// Run `f` on the pool.
+    pub fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        let host = Some(std::sync::Arc::clone(&self.1));
+        match &self.0 {
+            Some(p) => {
+                let stream = crate::home::current_stream();
+                p.install(|| crate::home::on_stream(stream, || crate::flex::switches::scoped(host, f)))
+            }
+            None => crate::flex::switches::scoped(host, f),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

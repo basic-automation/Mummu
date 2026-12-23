@@ -63,7 +63,6 @@ impl Toy {
         let x = Features {
             hidden: HIDDEN,
             vocab: VOCAB,
-            table: HIDDEN,
             stem: Vec::new(),
             norm: NormKind::Rms,
             eps: f64::from(1e-6f32),
@@ -73,7 +72,6 @@ impl Toy {
             rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
             scales: Scales::NONE,
             layers,
-            passes: 1,
             draft: None,
             drafts: 0,
             streams: None,
@@ -222,19 +220,6 @@ impl Toy {
         t.endless()
     }
 
-    /// The same with narrow rows, and one layer run three times.
-    pub fn shared() -> Self {
-        let mut t = Self::sentence();
-        t.arch = "albert";
-        t.x.table = 16;
-        t.x.layers.truncate(1);
-        t.x.passes = 3;
-        for l in &mut t.x.layers {
-            l.ffn = FeedForward::Plain { width: 128, act: Activation::GeluTanh, bias: true };
-        }
-        t
-    }
-
     /// Both halves of an encoder-decoder: frames through a stem of
     /// convolutions, and a causal decoder that attends to what comes out.
     pub fn halves() -> [Self; 2] {
@@ -312,7 +297,7 @@ impl Toy {
         #[allow(clippy::cast_possible_truncation)]
         let mut g = crate::gguf::tests::TestGguf::new()
             .kv_str("general.architecture", self.arch)
-            .kv_u32(&k("block_count"), n(x.layers.len() * x.passes + x.drafts))
+            .kv_u32(&k("block_count"), n(x.layers.len() + x.drafts))
             .kv_u32(&k("embedding_length"), n(x.hidden))
             .kv_u32(&k("attention.head_count"), 2)
             .kv_u32(&k("attention.key_length"), 32)
