@@ -116,6 +116,7 @@ pub trait AttnGpuOps: Backend {
 #[cfg(feature = "cuda")]
 mod cube_impl {
     use super::AttnGpuOps;
+    use crate::nn::launch::{self as pick, Like};
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::Shape;
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
@@ -684,18 +685,9 @@ mod cube_impl {
         }
     }
 
-    /// The launch shape for `key`, timed once over the candidates.
-    fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config)) -> Config {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, Config>>> = std::sync::OnceLock::new();
-        #[cfg(test)]
-        if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return c;
-        }
-        let cache = CACHE.get_or_init(Default::default);
-        if let Some(&c) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-            return c;
-        }
-        let (_, hd, group, t, kv, _, _) = key.clone();
+    /// The launch shapes worth timing for `key`.
+    fn candidates(key: &Key) -> Vec<Config> {
+        let (_, hd, group, t, kv, heads, _) = *key;
         let rows = t * group;
         let mut cands = Vec::new();
         for planes in [2u32, 4, 8] {
@@ -704,7 +696,7 @@ mod cube_impl {
                 if !smem_ok(hd as u32, planes, qr) || (br > 2 * rows && !(planes == 2 && qr == 1)) {
                     continue;
                 }
-                let blocks = rows.div_ceil(br) * key.5;
+                let blocks = rows.div_ceil(br) * heads;
                 // Split the keys when the blocks alone leave the card idle.
                 let mut splits = vec![1u32];
                 if blocks < 256 {
@@ -719,28 +711,49 @@ mod cube_impl {
                 }
             }
         }
-        let mut best = (cands[0], f64::INFINITY);
-        let reps = if t * kv > 1 << 22 { 2 } else { 8 };
-        for c in cands {
-            run(c);
-            let _ = cubecl::future::block_on(client.sync());
-            let t0 = std::time::Instant::now();
-            for _ in 0..reps {
-                run(c);
-            }
-            let _ = cubecl::future::block_on(client.sync());
-            let ms = t0.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
-            if ms < best.1 {
-                best = (c, ms);
-            }
-        }
-        eprintln!(
-            "[mummu] fused attention hd {} group {} t~{} kv~{}: {} planes x {} rows, {} splits at {:.3} ms",
-            key.1, key.2, key.3, key.4, best.0.0, best.0.1, best.0.2, best.1
-        );
-        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, best.0);
-        best.0
+        cands
     }
+
+    /// The launch shape for `key`, raced once per machine ([`pick`]). `run`
+    /// launches on the caller's tensors, `later` on buffers of its own.
+    fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config), later: impl FnOnce() -> (u64, MakeRun)) -> Config {
+        #[cfg(test)]
+        if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return c;
+        }
+        let (device, hd, group, t, kv, heads, causal) = key.clone();
+        let shape = pick::Shape { kernel: "attention-v1", device, dims: [hd, group, t, kv, heads, usize::from(causal), 0, 0] };
+        let race = {
+            let key = key.clone();
+            move |client: &ComputeClient<R>, timer: &pick::Timer<'_>, run: &dyn Fn(Config)| {
+                let reps = if t * kv > 1 << 22 { 1 } else { 3 };
+                let cands = candidates(&key).into_iter().map(|(p, q, s)| [p, q, s]);
+                let best = timer.fastest(cands, reps, &|c| run((c[0], c[1], c[2])), &|| {
+                    let _ = cubecl::future::block_on(client.sync());
+                })?;
+                eprintln!(
+                    "[mummu] fused attention hd {hd} group {group} t~{t} kv~{kv}: {} planes x {} rows, {} splits at {:.3} ms",
+                    best.0[0], best.0[1], best.0[2], best.1
+                );
+                Some(best)
+            }
+        };
+        // Four planes of a row each won most shapes raced so far.
+        let default = || {
+            let c = candidates(&key);
+            let (p, q, s) = if c.contains(&(4, 1, 1)) { (4, 1, 1) } else { c[0] };
+            [p, q, s]
+        };
+        let (c, _) = pick::pick(&shape, default, &|t| race(client, t, run), || {
+            let (bytes, make) = later();
+            let (client, race) = (client.clone(), race.clone());
+            pick::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
+        });
+        (c[0], c[1], c[2])
+    }
+
+    /// Allocates a launch's buffers and returns the launch over them.
+    type MakeRun = Box<dyn Fn() -> Box<dyn Fn(Config)> + Send>;
 
     impl<R: CubeRuntime> AttnGpuOps for CubeBackend<R> {
         fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
@@ -754,7 +767,15 @@ mod cube_impl {
             let dims = (b * nh, t, b * nkv, kv, hd);
             let run = |c: Config| launch(&q, &k, &v, &out, scale, dims, causal, c);
             let key = (format!("{:?}", q.device), hd, nh / nkv, bucket(t), bucket(kv), b * nkv, causal);
-            let cfg = config_for(&client, key, &run);
+            let cfg = config_for(&client, key, &run, || {
+                let like = [&q, &k, &v, &out].map(Like::new);
+                let bytes = like.iter().map(Like::bytes).sum();
+                let make: MakeRun = Box::new(move || {
+                    let [q, k, v, out] = like.each_ref().map(Like::make);
+                    Box::new(move |c| launch(&q, &k, &v, &out, scale, dims, causal, c))
+                });
+                (bytes, make)
+            });
             run(cfg);
             out
         }
