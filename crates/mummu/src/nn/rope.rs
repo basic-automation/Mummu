@@ -2,10 +2,55 @@
 //! manually so the same tables serve every architecture (Qwen theta 1e6 vs
 //! LFM2 theta 1e6 vs others) and every backend.
 
+use std::sync::Arc;
+
 use burn::tensor::{Device, Tensor, TensorData};
 use mummu_num::f32_from_usize;
 
 use super::MAX_CONTEXT_TOKENS;
+
+/// The rotation of one attention: how fast each pair of components turns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rope {
+    /// Rotated width per head (`head_dim` unless partial `RoPE`).
+    pub dim: usize,
+    pub theta: f32,
+    /// What each pair's frequency is divided by (`dim / 2` of them): how a
+    /// context longer than the trained one is reached.
+    pub divide: Option<Arc<[f32]>>,
+    /// Factor on every cosine and sine: attention scores grow by its square.
+    pub gain: f32,
+}
+
+impl Rope {
+    /// Every pair at its own frequency, nothing scaled.
+    #[must_use]
+    pub const fn plain(dim: usize, theta: f32) -> Self {
+        Self { dim, theta, divide: None, gain: 1.0 }
+    }
+
+    /// Whether this is [`Self::plain`].
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.divide.is_none() && self.gain.to_bits() == 1f32.to_bits()
+    }
+
+    /// The frequency of pair `k`.
+    fn frequency(&self, k: usize) -> f32 {
+        let inv = 1.0f32 / self.theta.powf(2.0 * f32_from_usize(k) / f32_from_usize(self.dim));
+        self.divide.as_ref().map_or(inv, |d| inv / d[k])
+    }
+
+    /// Cos/sin tables `[1, 1, t, dim]` for absolute positions
+    /// `past..past+t`.
+    ///
+    /// # Panics
+    /// As [`rope_tables`], or for factors that are not one a pair.
+    #[must_use]
+    pub fn tables(&self, t: usize, past: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
+        tables(self, t, past, device)
+    }
+}
 
 /// `RoPE` cos/sin tables `[1, 1, t, head_dim]` for absolute positions
 /// `past..past+t`.
@@ -25,6 +70,11 @@ pub fn rope_tables(
     theta: f32,
     device: &Device,
 ) -> (Tensor<4>, Tensor<4>) {
+    tables(&Rope::plain(head_dim, theta), t, past, device)
+}
+
+fn tables(rope: &Rope, t: usize, past: usize, device: &Device) -> (Tensor<4>, Tensor<4>) {
+    let head_dim = rope.dim;
     assert!(t >= 1, "rope_tables: need at least one position, got t=0");
     assert!(
         head_dim >= 2 && head_dim.is_multiple_of(2),
@@ -34,16 +84,18 @@ pub fn rope_tables(
         past + t <= MAX_CONTEXT_TOKENS,
         "rope_tables: position {past}+{t} exceeds MAX_CONTEXT_TOKENS ({MAX_CONTEXT_TOKENS})"
     );
-    debug_assert!(theta > 0.0, "rope_tables: theta must be positive");
+    debug_assert!(rope.theta > 0.0, "rope_tables: theta must be positive");
+    assert!(rope.divide.as_ref().is_none_or(|d| d.len() == head_dim / 2), "rope_tables: one factor a pair");
 
     let half = head_dim / 2;
     let mut cos = vec![0f32; t * head_dim];
     let mut sin = vec![0f32; t * head_dim];
+    let freq: Vec<f32> = (0..half).map(|k| rope.frequency(k)).collect();
     for i in 0..t {
         let pos = f32_from_usize(past + i);
         for k in 0..half {
-            let inv = 1.0f32 / theta.powf(2.0 * f32_from_usize(k) / f32_from_usize(head_dim));
-            let (s, c) = (pos * inv).sin_cos();
+            let (s, c) = (pos * freq[k]).sin_cos();
+            let (s, c) = (s * rope.gain, c * rope.gain);
             cos[i * head_dim + k] = c;
             cos[i * head_dim + k + half] = c;
             sin[i * head_dim + k] = s;

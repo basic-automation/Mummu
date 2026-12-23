@@ -5,11 +5,11 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Features, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, SharedExpert, Streams};
+use super::features::{Attention, Features, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
-use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape};
+use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape, Score};
 
 /// A toy's hidden width: two heads of 32.
 pub const HIDDEN: usize = 64;
@@ -41,11 +41,16 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
 
 const DENSE: FeedForward = FeedForward::Dense { width: 128 };
 
+const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
+
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
-    FeedForward::Routed { width: 32, experts: 4, top_k: 2, renormalize: true, shared }
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: SOFTMAX, shared }
 }
 
 const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
+
+/// What [`Toy::scaled`] multiplies attention scores by.
+const SCORES: f32 = 0.125;
 
 /// The n-gram hash of a toy that mixes one in: two heads an order.
 fn hash() -> PleHash {
@@ -58,7 +63,8 @@ impl Toy {
             hidden: HIDDEN,
             vocab: VOCAB,
             eps: f64::from(1e-6f32),
-            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves },
+            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
+            scales: Scales::NONE,
             layers,
             draft: None,
             drafts: 0,
@@ -96,7 +102,7 @@ impl Toy {
 
     /// Routed experts, q/k norms over the projection.
     pub fn routed() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, renormalize: false, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { renormalize: false, ..SOFTMAX }, shared: None };
         Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
     }
 
@@ -162,6 +168,26 @@ impl Toy {
         t
     }
 
+    /// A dense layer, then experts scored each on its own, with a bias on the
+    /// choice; the rotation's divisors in the file.
+    pub fn biased() -> Self {
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { score: Score::Sigmoid, renormalize: true, biased: true }, shared: None };
+        let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
+        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, ffn)]);
+        t.x.rope.stored = true;
+        t
+    }
+
+    /// Constants on the table, the parts, the attention scores and the
+    /// logits.
+    pub fn scaled() -> Self {
+        let mut t = Self::new("somebody", vec![layer(Mixer::Attention(attention(None)), DENSE); 2]);
+        t.x.scales = Scales { table: 12.0, part: 0.25, logits: 8.0 };
+        t.x.rope.gain = (SCORES * 32f32.sqrt()).sqrt();
+        t.x.output = Output::Tied;
+        t
+    }
+
     /// A draft layer shaped like the last one.
     fn drafting(mut self) -> Self {
         let last = *self.x.layers.last().expect("a layer");
@@ -172,7 +198,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 9] = [
+        let all: [(&str, fn() -> Self); 11] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -182,6 +208,8 @@ impl Toy {
             ("delta_routed_draft", Self::delta_routed_draft),
             ("streams", Self::streams),
             ("mixture", Self::mixture),
+            ("biased", Self::biased),
+            ("scaled", Self::scaled),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -254,6 +282,13 @@ impl Toy {
         if let Some((width, experts, top_k)) = x.layers.iter().find_map(|l| if let FeedForward::Routed { width, experts, top_k, .. } = l.ffn { Some((width, experts, top_k)) } else { None }) {
             g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
             g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
+        }
+        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { route: Route { score: Score::Sigmoid, .. }, .. })) {
+            g = g.kv_u32(&k("expert_gating_func"), 2);
+        }
+        if x.scales != Scales::NONE {
+            g = g.kv_f32(&k("embedding_scale"), x.scales.table).kv_f32(&k("residual_scale"), x.scales.part).kv_f32(&k("logit_scale"), x.scales.logits);
+            g = g.kv_f32(&k("attention.scale"), SCORES);
         }
         if x.drafts > 0 {
             g = g.kv_u32(&k("nextn_predict_layers"), n(x.drafts));

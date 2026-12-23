@@ -56,8 +56,20 @@ the values: native blocks mapped from the file, floats read.
 - A safetensors directory is the same thing: `onboard::hf` gives its tensors
   their GGUF names and its `config.json` the GGUF keys.
 - Storage tricks are undone here: matrices stacked into one tensor
-  (`attn_qkv_gate`) are read as their parts, experts in tensors of their own
-  become rows.
+  (`attn_qkv_gate`, an attention's three in `attn_qkv`, a gate on top of its
+  `ffn_up`) are read as their parts, experts in tensors of their own become
+  rows, and `Q4_0` and `Q5_0` blocks are written again as the `Q8_0` ones that
+  hold the same values.
+- Constants a family trains with are data on the same blocks: rotary scaling
+  is divisors and a gain on the one table (`nn::Rope`), a factor on attention
+  scores is that gain too, and factors on the parts, the token rows and the
+  logits become one factor on the rows, one on the last norm and the norms'
+  epsilon.
+- An image tower in the same file is left alone; text does not run through it.
+
+`cargo run --release -p mummu --example gguf-info -- --check <files>` says for
+each file whether it loads, as what, or what it is refused for; `load-logits`
+prints numbers to hold against llama.cpp's on the same file.
 
 A new kind of layer is a new variant of `features::Mixer` or `FeedForward`,
 its tensors in `Features::tensors`, its module in `build`, and a toy in

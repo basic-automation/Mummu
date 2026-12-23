@@ -63,8 +63,12 @@ pub fn read(key: &str) -> Option<String> {
     std::fs::read_to_string(path(key)).ok()
 }
 
-/// Store `value` under `key` (best effort).
+/// Store `value` under `key` (best effort). Not from a background tune that
+/// was cancelled: what it concludes from then on was not measured.
 pub fn write(key: &str, value: &str) {
+    if crate::init::stopped() {
+        return;
+    }
     let p = path(key);
     let Some(d) = p.parent() else { return };
     if std::fs::create_dir_all(d).is_err() {

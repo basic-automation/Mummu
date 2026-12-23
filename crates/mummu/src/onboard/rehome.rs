@@ -141,6 +141,7 @@ fn weighs(b: &Block) -> bool {
             | Block::LogitSpan
             | Block::Narrow { .. }
             | Block::HcExpand { .. }
+            | Block::Scale(_)
             | Block::HcCombine { .. }
             | Block::Rotate { .. }
             | Block::Transpose
@@ -514,7 +515,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             attn: attn.clone().map(m),
             kind: *kind,
             shape: *shape,
-            rope: *rope,
+            rope: rope.clone(),
             output_gate: *output_gate,
             state: *state,
             had: had.clone(),
@@ -540,7 +541,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             router: r.router.clone().map(m),
             n_experts: r.n_experts,
             top_k: r.top_k,
-            route: r.route,
+            route: crate::nn::Gate { bias: r.route.bias.clone().map(|p| m.map_float(p)), ..r.route },
             pool: Arc::clone(&r.pool),
             layer: r.layer,
             shared_gate: r.shared_gate.clone().map(|p| m.map_float(p)),
