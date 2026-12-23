@@ -706,8 +706,9 @@ mod tests {
             let mut pack = Stored::open_pack(&dir, &id("pack"), &card).unwrap();
             place::set_level(&mut pack.graph, 0);
             let near = |g: &Graph, what: &str| {
-                let d = apart(&run(g), &want);
-                assert!(d < 1e-2, "{arch}, {what}: {d}");
+                // A card's matmul may round to 10 bits: near by the largest logit.
+                let (d, peak) = (apart(&run(g), &want), want.iter().fold(0f32, |m, v| m.max(v.abs())));
+                assert!(d < 2e-3 * peak, "{arch}, {what}: {d} (peak {peak})");
             };
             let all = place::held(&gguf.graph).unwrap();
             assert!(all > 0, "{arch}");
