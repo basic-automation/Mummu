@@ -1100,17 +1100,19 @@ fn lock(g: &Graph) -> std::sync::MutexGuard<'_, Option<State>> {
     g.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Bring every trunk part home and forget the placement: `g` is about to go
-/// (or to be placed by someone else).
-pub fn withdraw(g: &mut Graph) {
-    let Some(mut st) = lock(g).take() else { return };
-    let st = &mut st;
+/// Bring every trunk part home and forget the placement: `g` is about to go.
+/// Drop what this returns after `g`'s weights: that is when the pages they
+/// held go back to the driver.
+#[must_use = "dropping it hands the card's pages back: after the weights"]
+pub fn withdraw(g: &mut Graph) -> Option<State> {
+    let mut st = lock(g).take()?;
     // Read from a file, nothing was left behind to come back to.
     for (away, (of, part)) in st.away.iter_mut().zip(&st.parts) {
         if let (Some(a), Some(g)) = (away.take(), graph_of(g, *of)) {
             on_stream(st.stream, || rehome::recall(g, part, a));
         }
     }
+    Some(st)
 }
 
 /// Are some of `g`'s weights on an accelerator by this module's plan?
