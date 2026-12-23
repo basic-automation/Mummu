@@ -42,7 +42,10 @@ fn main() {
                     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
                     rt.block_on(mummu::models::generate_constrained(&g, &prompt, n, &mummu::decode::SamplerOptions::greedy(), &device, |_| std::ops::ControlFlow::Continue(()), None)).expect("gen").ids
                 } else {
-                    mummu::capture::generate_batch_greedy(&g, &[&prompt], n, &device, mode).expect("gen").pop().unwrap()
+                    let greedy = mummu::decode::SamplerOptions::greedy();
+                    let req = mummu::capture::DecodeRequest { prompt_ids: &prompt, max_tokens: n, opts: &greedy, device: &device, mode };
+                    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    rt.block_on(mummu::capture::generate(&g, req, |_| std::ops::ControlFlow::Continue(()), None)).expect("gen").ids
                 };
                 let dt = t.elapsed().as_secs_f64();
                 (ids, t.elapsed().as_secs_f64())

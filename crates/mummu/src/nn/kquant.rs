@@ -170,24 +170,6 @@ impl KQuantWeight {
         })
     }
 
-    /// Rows `r` dequantized exactly as the file defines them, GGUF layout
-    /// `[r.len(), in]`, rows in parallel.
-    #[must_use]
-    pub fn dequantize_rows(&self, r: std::ops::Range<usize>) -> Vec<f32> {
-        use rayon::prelude::*;
-        let rb = self.row_bytes();
-        let mut v = vec![0f32; r.len() * self.inp];
-        v.par_chunks_mut(self.inp)
-            .zip(self.bytes[r.start * rb..r.end * rb].par_chunks(rb))
-            .for_each(|(dst, src)| dst.copy_from_slice(&crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks")));
-        v
-    }
-
-    /// [`Blocks::release_resident`] on this weight's blocks.
-    pub fn release_resident(&self) {
-        self.bytes.release_resident();
-    }
-
     fn row_bytes(&self) -> usize {
         self.inp / self.kind.block() * self.kind.block_bytes()
     }
@@ -2451,6 +2433,11 @@ impl Site {
 pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tensor<3> {
     let Some(s) = site(&e.weight.id) else { return e.forward(ids) };
     let [b, t] = ids.dims();
+    if let Some(g) = &s.gpu {
+        // Device ids gather device blocks: no read-back, so a captured
+        // step can hold it.
+        return g.rows(ids.reshape([b * t])).cast(crate::backend::float_dtype(&s.device)).reshape([b, t, s.w.inp]);
+    }
     let v: Vec<u32> = ids
         .into_data()
         .convert::<i64>()
@@ -2465,7 +2452,13 @@ pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tens
 /// dequantized (transient), else the param's own tensor.
 #[must_use]
 pub fn embed_table(p: &Param<Tensor<2>>) -> Tensor<2> {
-    site(&p.id).map_or_else(|| p.val(), |s| s.float().swap_dims(0, 1))
+    site(&p.id).map_or_else(
+        || p.val(),
+        |s| match &s.gpu {
+            Some(g) => g.dequantize_out_in().cast(crate::backend::float_dtype(&s.device)),
+            None => s.float().swap_dims(0, 1),
+        },
+    )
 }
 
 /// The tied head `rows [n, hidden]` → `[n, vocab]` over a native table
