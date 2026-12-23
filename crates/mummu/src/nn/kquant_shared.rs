@@ -42,7 +42,7 @@ const PARTS: usize = 16;
 /// `y[m, n] = x[m, in] · wᵀ` over the file's blocks and [`BlockActs`]' layout.
 fn shader(kind: Kind) -> String {
     let mut s = String::from(
-        "struct P { row: u32, nb: u32, out: u32, m: u32 }
+        "struct P { row: u32, nb: u32, out: u32, m: u32, first: u32 }
 @group(0) @binding(0) var<storage, read> w: array<u32>;
 @group(0) @binding(1) var<storage, read> xq: array<u32>;
 @group(0) @binding(2) var<storage, read> xs: array<i32>;
@@ -77,7 +77,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
     };
     if kind == Kind::Q6K {
         // 210 bytes a block, so every other one starts inside a word.
-        s += "    let at = row * p.row + b * 210u; let o = at >> 2u; let sh = (at & 2u) * 8u;\n";
+        s += "    let at = (p.first + row) * p.row + b * 210u; let o = at >> 2u; let sh = (at & 2u) * 8u;\n";
         for i in 0..54 {
             let _ = writeln!(s, "    let u{i} = w[o + {i}u];");
         }
@@ -108,7 +108,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
         }
     } else {
         let five = kind == Kind::Q5K;
-        let _ = writeln!(s, "    let o = (row * p.row + b * {}u) >> 2u;", kind.block_bytes());
+        let _ = writeln!(s, "    let o = ((p.first + row) * p.row + b * {}u) >> 2u;", kind.block_bytes());
         s += "    let dd = unpack2x16float(w[o]);
     let s0 = w[o + 1u]; let s1 = w[o + 2u]; let s2 = w[o + 3u];
     let sc0 = s0 & 0x3f3f3f3fu; let sc1 = (s2 & 0x0f0f0f0fu) | ((s0 >> 2u) & 0x30303030u);
@@ -244,23 +244,25 @@ impl Held {
         Some(Self { gpu, weight, kind: w.kind, nb: w.inp / w.kind.block(), row_bytes, rows })
     }
 
-    /// Start its rows over the activations `a` of `m` rows. `None`: another
-    /// product is on the GPU. Never waits for that one: the caller may be a
-    /// task the other's owner is waiting in.
-    pub(super) fn start(&self, a: &BlockActs, m: usize) -> Option<Sent<'_>> {
+    /// Start the last `rows` of its rows (at most all of them) over the
+    /// activations `a` of `m` rows. `None`: another product is on the GPU.
+    /// Never waits for that one: the caller may be a task the other's owner
+    /// is waiting in.
+    pub(super) fn start(&self, a: &BlockActs, m: usize, rows: usize) -> Option<Sent<'_>> {
+        let first = self.rows.checked_sub(rows)?;
         let mut work = self.gpu.work.try_lock().ok()?;
         let (device, queue) = (&self.gpu.device, &self.gpu.queue);
         let (qs, sums, scales) = a.parts();
-        let n = m * self.rows * 4;
-        let mut params = [0u8; 16];
-        for (p, v) in params.chunks_exact_mut(4).zip([self.row_bytes, self.nb, self.rows, m]) {
+        let n = m * rows * 4;
+        let mut params = [0u8; 20];
+        for (p, v) in params.chunks_exact_mut(4).zip([self.row_bytes, self.nb, rows, m, first]) {
             p.copy_from_slice(&u32::try_from(v).ok()?.to_le_bytes());
         }
         let read = [bytes_of(qs), bytes_of(sums), bytes_of(scales), &params[..]];
         for (i, b) in work.buffers.iter_mut().enumerate() {
             let (len, usage) = match i {
                 4 => (n, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::MAP_READ),
-                3 => (16, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
+                3 => (params.len(), wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
                 _ => (read[i].len(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST),
             };
             if b.as_ref().is_none_or(|b| b.size() < len as u64) {
@@ -284,7 +286,7 @@ impl Held {
             let mut pass = e.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&pipe);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(u32::try_from(self.rows.div_ceil(GROUP)).ok()?, u32::try_from(m.div_ceil(ROWS)).ok()?, 1);
+            pass.dispatch_workgroups(u32::try_from(rows.div_ceil(GROUP)).ok()?, u32::try_from(m.div_ceil(ROWS)).ok()?, 1);
         }
         let landed = Arc::new(OnceLock::new());
         let on = queue.submit([e.finish()]);
@@ -292,7 +294,7 @@ impl Held {
         y.slice(..n as u64).map_async(wgpu::MapMode::Read, move |r| {
             let _ = l.set(r.is_ok());
         });
-        Some(Sent { gpu: self.gpu, work, on, landed, m, rows: self.rows })
+        Some(Sent { gpu: self.gpu, work, on, landed, m, rows })
     }
 }
 
@@ -332,12 +334,36 @@ impl Sent<'_> {
 #[derive(Default)]
 pub(super) struct Share(Mutex<Copied>);
 
-/// The rows asked for, and their copy unless there was no room for it.
-type Copied = (usize, Option<Arc<Held>>);
+/// The largest copy asked for so far. Prompts of different lengths want
+/// different shares of the same weight: a smaller one is computed from the end
+/// of the larger copy, so going from one length to another copies nothing.
+#[derive(Default)]
+struct Copied {
+    held: Option<Arc<Held>>,
+    /// The fewest rows there was no room for.
+    refused: Option<usize>,
+}
+
+impl Copied {
+    /// A copy of at least `rows` rows, made by `new` when there is none yet.
+    fn at_least(&mut self, rows: usize, new: impl FnOnce() -> Option<Held>) -> Option<Arc<Held>> {
+        if self.held.as_ref().is_none_or(|h| h.rows < rows) {
+            if self.refused.is_some_and(|r| rows >= r) {
+                return None;
+            }
+            let Some(h) = new() else {
+                self.refused = Some(rows);
+                return None;
+            };
+            self.held = Some(Arc::new(h));
+        }
+        self.held.clone()
+    }
+}
 
 impl std::fmt::Debug for Share {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Share({} rows)", self.0.lock().map_or(0, |h| h.1.as_ref().map_or(0, |h| h.rows)))
+        write!(f, "Share({} rows)", self.0.lock().map_or(0, |c| c.held.as_ref().map_or(0, |h| h.rows)))
     }
 }
 
@@ -374,14 +400,8 @@ impl Share {
         if rows == 0 {
             return None;
         }
-        let held = {
-            let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if held.0 != rows {
-                *held = (rows, Held::new(w, rows).map(Arc::new));
-            }
-            held.1.clone()?
-        };
-        super::panel::gemm(w, x, m, Some(&held))
+        let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).at_least(rows, || Held::new(w, rows))?;
+        super::panel::gemm(w, x, m, Some((&held, rows)))
     }
 }
 
@@ -406,7 +426,7 @@ fn race(w: &KQuantWeight, m: usize, t: &Timer<'_>, pool: Option<&rayon::ThreadPo
         if held.is_none() && rows > 0 {
             return Some(f64::INFINITY);
         }
-        let product = || drop(std::hint::black_box(super::panel::gemm(w, &x, m, held.as_ref())));
+        let product = || drop(std::hint::black_box(super::panel::gemm(w, &x, m, held.as_ref().map(|h| (h, rows)))));
         t.time([c, round, 0], 1, &|| pool.map_or_else(product, |p| p.install(product)), &|| {})
     };
     let alone = time(0, 0)?;
@@ -460,14 +480,39 @@ mod tests {
                 let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
                 for rows in [64, 128, 200] {
                     let held = Held::new(&w, rows).expect("host memory");
-                    let got = super::super::panel::gemm(&w, &x, m, Some(&held)).expect("ran above");
-                    let off = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
-                    assert!(off <= 1e-5 * peak, "{kind:?} [{out} x {inp}] m={m}, {rows} rows: {off} of {peak}");
+                    // All of the copy, and shares of its end.
+                    for share in [64, 128, 200].into_iter().filter(|s| *s <= rows) {
+                        let got = super::super::panel::gemm(&w, &x, m, Some((&held, share))).expect("ran above");
+                        let off = got.iter().zip(&want).fold(0f32, |a, (g, w)| a.max((g - w).abs()));
+                        assert!(off <= 1e-5 * peak, "{kind:?} [{out} x {inp}] m={m}, {share} of {rows} rows: {off} of {peak}");
+                    }
                     let _busy = gpu.work.lock().unwrap_or_else(PoisonError::into_inner);
-                    assert_eq!(super::super::panel::gemm(&w, &x, m, Some(&held)).expect("ran above"), want);
+                    assert_eq!(super::super::panel::gemm(&w, &x, m, Some((&held, rows))).expect("ran above"), want);
                 }
             }
         }
+    }
+
+    /// Prompts of changing lengths share one copy: only a larger share than
+    /// any before is copied, and one there is no room for is asked for once.
+    #[test]
+    fn a_smaller_share_copies_nothing() {
+        if gpu().is_none() {
+            return;
+        }
+        let w = KQuantWeight::new(Kind::Q4K, 256, 512, super::super::tests::blocks(Kind::Q4K, 256, 512)).expect("blocks");
+        let (mut c, mut copies) = (Copied::default(), 0);
+        for (rows, held) in [(128, 128), (64, 128), (128, 128), (192, 192), (64, 192), (192, 192)] {
+            let got = c.at_least(rows, || {
+                copies += 1;
+                Held::new(&w, rows)
+            });
+            assert_eq!(got.expect("host memory").rows, held);
+        }
+        assert_eq!(copies, 2);
+        assert!(c.at_least(256, || None).is_none());
+        assert!(c.at_least(256, || unreachable!("refused before")).is_none());
+        assert_eq!(c.at_least(64, || unreachable!("held")).expect("the old copy stays").rows, 192);
     }
 
     #[test]
