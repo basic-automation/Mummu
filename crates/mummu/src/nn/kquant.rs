@@ -2257,7 +2257,8 @@ impl Site {
         t
     }
 
-    fn set_mode(&self, mode: u8) {
+    #[doc(hidden)]
+    pub fn set_mode(&self, mode: u8) {
         if let Ok(mut alt) = self.alt.lock()
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {

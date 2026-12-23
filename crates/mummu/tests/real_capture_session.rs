@@ -70,8 +70,9 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     // How far the static step is from the ordinary one with nothing cut: other
     // attention kernels, and a router that may tip to another expert.
     let ids = ordinary(&g, &prompt, 40, &dev).0;
-    let whole = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    let whole = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
     eprintln!("the static step uncut: within {whole:.1e}");
+    assert!(whole < 1e-3, "{whole}");
 
     // Too little room for all of them: the step is recorded in parts, with
     // some experts of a layer on the card and the others at home.
@@ -83,24 +84,37 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
         pool.set_resident(l, if l % 5 == 4 { &[] } else { &on }, &dev).expect("room for part of a layer");
     }
     assert!(!g.static_capturable(&dev), "the host has work in the step");
-    // Step by step over the same tokens from the same prefill, the logits
-    // agree to the kernels' own difference in summation order.
-    let ids = ordinary(&g, &prompt, 40, &dev).0;
-    let far = parts_from_ordinary(&g, &prompt, &ids, &dev);
-    eprintln!("recorded in parts: logits within {far:.1e} of the ordinary step's");
-    assert!(far < 1e-2, "{far}");
+    // Step by step over the same tokens from the same prefill. A native block
+    // at home rounds its activations to 8 bits: two inputs apart by a part in
+    // a million round differently here and there, and the layers after that
+    // grow it. So the recording is held to the ordinary step with the experts
+    // at home on exact activations, where nothing grows.
+    let homes = |mode: u8| {
+        for l in 0..pool.num_layers() {
+            for e in 0..64 {
+                pool.home(l, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode));
+            }
+        }
+    };
+    homes(mummu::nn::kquant::F32);
+    let (exact, plain) = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    eprintln!("recorded in parts, exact activations at home: within {exact:.1e}");
+    assert!(exact < 1e-3, "{exact}");
     // Experts change places between steps and the recordings go on.
     let moves = pool.moves();
-    let far = {
-        let on = pool.bank(0).expect("partly resident").experts();
-        let other: Vec<u16> = (0..64u16).filter(|e| !on.contains(e)).take(on.len()).chain(on.iter().copied()).take(on.len()).collect();
-        let mut other = other;
-        other.sort_unstable();
-        assert!(pool.exchange(0, &other).is_some());
-        parts_from_ordinary(&g, &prompt, &ids, &dev)
-    };
-    eprintln!("after an exchange: within {far:.1e}");
-    assert!(far < 1e-2 && pool.moves() == moves, "{far}");
+    let on = pool.bank(0).expect("partly resident").experts();
+    let mut other: Vec<u16> = (0..64u16).filter(|e| !on.contains(e)).chain(on.iter().copied()).take(on.len()).collect();
+    other.sort_unstable();
+    assert!(pool.exchange(0, &other).is_some());
+    let exact = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
+    eprintln!("after an exchange: within {exact:.1e}");
+    assert!(exact < 1e-3 && pool.moves() == moves, "{exact}");
+    // As it is served: no further off than that rounding itself is.
+    homes(mummu::nn::kquant::NATIVE);
+    let (far, native) = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    let rounding = apart(&plain, &native);
+    eprintln!("recorded in parts, native: within {far:.1e}; the rounding at home alone: {rounding:.1e}");
+    assert!(far < rounding, "{far} against {rounding}");
     let first = greedy(&g, &prompt, 24, &dev);
     assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
 }
@@ -108,21 +122,13 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
 /// The largest relative difference of a step's logits, recorded in parts
 /// against ordinary, over `ids` after `prompt`. Both start from one prefill
 /// (which arm a prompt's products run is raced, so two prefills need not
-/// agree to the bit); once with all ordinary steps first, once in turns.
-fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> f32 {
+/// agree to the bit), and the ordinary logits; once with all ordinary steps first, once in turns.
+fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> (f32, Vec<Vec<f32>>) {
     use burn::tensor::{Int, Tensor, TensorData};
     use mummu::capture::StaticDecode as _;
     use mummu::models::CausalLm as _;
     let int = mummu::backend::int_dtype(dev);
     let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
-    let apart = |a: &[Vec<f32>], b: &[Vec<f32>]| -> f32 {
-        assert_eq!(a.len(), b.len());
-        a.iter().zip(b).fold(0f32, |worst, (a, b)| {
-            assert_eq!(a.len(), b.len());
-            let (n, d) = a.iter().zip(b).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
-            if n.is_finite() { worst.max((n / d).sqrt()) } else { f32::INFINITY }
-        })
-    };
     let mut worst = 0f32;
     let mut before: Option<Vec<Vec<f32>>> = None;
     for in_turns in [false, true] {
@@ -147,7 +153,17 @@ fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tenso
         worst = worst.max(far);
         before = Some(want);
     }
-    worst
+    (worst, before.expect("two rounds"))
+}
+
+/// The largest relative difference of two runs' logits at a step.
+fn apart(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0f32, |worst, (a, b)| {
+        assert_eq!(a.len(), b.len());
+        let (n, d) = a.iter().zip(b).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
+        if n.is_finite() { worst.max((n / d).sqrt()) } else { f32::INFINITY }
+    })
 }
 
 /// `n` greedy tokens by the ordinary step, and how sure it was of each.
