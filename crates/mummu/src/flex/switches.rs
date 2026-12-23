@@ -31,7 +31,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::auto::Knob;
 
@@ -50,6 +50,15 @@ pub const VNNI_LIMIT_STEPS: [f32; 5] = [0.0, 0.12, 0.25, 0.5, f32::INFINITY];
 /// model, or code outside any model, runs).
 pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 
+/// Prompt micro-batches auto races on a host graph
+/// ([`crate::auto::tune_graph`]): the rows of one walk over the layers.
+/// Fewer rows keep a layer's activations in cache between its ops, more
+/// rows spread each weight tile's unpacking over more products.
+pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
+
+/// The prompt micro-batch before auto has raced one.
+pub const MICRO_BATCH_DEFAULT: usize = 512;
+
 /// One model's host-path picks. Every model (graph or pool-holding model)
 /// owns its own, auto's knobs write only that one, and the model installs
 /// it ([`scoped`]) around its own work: two models in one process never
@@ -61,6 +70,8 @@ pub struct Profile {
     no_twin: AtomicBool,
     sdot: AtomicBool,
     int_prefill: AtomicBool,
+    micro_batch: AtomicUsize,
+    team: AtomicBool,
     half_prefill: AtomicBool,
 }
 
@@ -72,6 +83,8 @@ impl Default for Profile {
             no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
+            micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
+            team: AtomicBool::new(false),
             half_prefill: AtomicBool::new(false),
         }
     }
@@ -82,6 +95,24 @@ impl Profile {
     #[must_use]
     pub fn vnni_limit(&self) -> f32 {
         f32::from_bits(self.limit.load(Ordering::Relaxed))
+    }
+    /// Prompt rows one host forward walks the graph with at a time.
+    #[must_use]
+    pub fn micro_batch(&self) -> usize {
+        self.micro_batch.load(Ordering::Relaxed).max(1)
+    }
+    /// Set the prompt micro-batch (auto's pick).
+    pub fn set_micro_batch(&self, n: usize) {
+        self.micro_batch.store(n, Ordering::Relaxed);
+    }
+    /// Do decode steps run as one [`crate::flex::team`] region?
+    #[must_use]
+    pub fn team(&self) -> bool {
+        self.team.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::team`] (auto's pick).
+    pub fn set_team(&self, on: bool) {
+        self.team.store(on, Ordering::Relaxed);
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {
@@ -158,8 +189,9 @@ pub fn half_prefill_on() -> bool {
     read(|p| p.half_prefill.load(Ordering::Relaxed), false)
 }
 
-/// Set while auto judges a [`Knob::raced_inside`] setting.
-static JUDGING: AtomicBool = AtomicBool::new(false);
+/// Runs of [`judged`] in progress (a count: tunes of two models may overlap,
+/// and one ending must not end the other's).
+static JUDGING: AtomicU32 = AtomicU32::new(0);
 
 /// Run `f` with every accepted accelerator half-precision arm forced on:
 /// the arms are raced where they run, so at the judge's short sample the
@@ -168,20 +200,21 @@ static JUDGING: AtomicBool = AtomicBool::new(false);
 /// Process-wide: another model reading it only runs an arm its own switch
 /// already allows.
 pub fn judged<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
+    struct Leave;
+    impl Drop for Leave {
         fn drop(&mut self) {
-            JUDGING.store(self.0, Ordering::Relaxed);
+            JUDGING.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let _restore = Restore(JUDGING.swap(true, Ordering::Relaxed));
+    JUDGING.fetch_add(1, Ordering::Relaxed);
+    let _leave = Leave;
     f()
 }
 
 /// Must an allowed half-precision arm run without a race (see [`judged`])?
 #[must_use]
 pub fn half_prefill_forced() -> bool {
-    JUDGING.load(Ordering::Relaxed) && half_prefill_on()
+    JUDGING.load(Ordering::Relaxed) > 0 && half_prefill_on()
 }
 
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?
@@ -294,7 +327,7 @@ mod tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let s = scoped(Some(Arc::clone(&self.profile)), self.read);
-            std::thread::sleep(std::time::Duration::from_millis((self.time)(s)));
+            crate::auto::clock::spend(std::time::Duration::from_millis((self.time)(s)));
             let mut rows = vec![0f32; 100];
             for i in 0..50 {
                 rows[i * 2 + usize::from((self.bad)(s) && i < 10)] = 1.0;

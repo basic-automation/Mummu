@@ -16,6 +16,7 @@
 //! and later loads read it. New models get every rule here by implementing
 //! the trait; a rule added here reaches every model that implements it.
 
+use crate::flex::switches::judged;
 use std::sync::Arc;
 
 /// A layer that can run in int8 after calibration.
@@ -507,8 +508,10 @@ thread_local! {
 /// lossy decision is judged on several drawn texts until its sigma resolves
 /// the budget ([`AutoModel::more_rows`]), batched rows included on the host
 /// (they were silently missing on a tuned pool), and a
-/// non-finite row is infinitely wrong (it scored as no loss).
-pub const KNOBS_KEY: &str = "knobs-v20";
+/// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
+/// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
+/// main's host prefill arms.
+pub const KNOBS_KEY: &str = "knobs-v21";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -518,12 +521,12 @@ pub(crate) fn trace_on() -> bool {
 /// allocate on the device, a kernel the device lacks) is an `Err`, so the
 /// search rejects that arm and falls back instead of aborting the process.
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
-    let t = std::time::Instant::now();
+    let t = clock::now();
     let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run_sample())).map_err(|p| {
         let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()));
         format!("sample panicked: {}", msg.unwrap_or_default())
     })??;
-    Ok((t.elapsed().as_secs_f64(), o))
+    Ok((clock::now().duration_since(t).as_secs_f64(), o))
 }
 
 /// `out` judged against `base`: its normalised distance (≤ 1 acceptable)
@@ -557,7 +560,7 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
             if texts.len() >= JUDGE_MIN_CHUNKS && l.1 <= RESOLVED_SIGMA {
                 break;
             }
-            let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.more_rows(part, chunk)))
+            let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| judged(|| m.more_rows(part, chunk))))
                 .map_err(|_| "judging more rows panicked".to_string())??;
             let Some(more) = more else { break };
             if more.is_empty() {
@@ -597,9 +600,9 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) 
         if !inside {
             return Ok(timed(m)?.0);
         }
-        let t = std::time::Instant::now();
+        let t = clock::now();
         m.run_affected()?;
-        Ok(t.elapsed().as_secs_f64())
+        Ok(clock::now().duration_since(t).as_secs_f64())
     };
     if inside {
         for s in [a, b] {
@@ -690,10 +693,9 @@ pub fn search_knob_ordered<M: AutoModel>(
         // A setting whose sample fails (cannot allocate, panics) is not a
         // candidate: back to the incumbent, try the next.
         let hopeless = HOPELESS_SLOWDOWN * INCUMBENT_S.with(std::cell::Cell::get);
-        // A setting raced where it runs is judged with its lossy arm forced
-        // on: the sample's short shapes might otherwise never run it.
-        let first = if inside { crate::flex::switches::judged(|| timed(m)) } else { timed(m) };
-        let sampled = first.and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
+        // The judged run has every accepted lossy arm forced on ([`judged`]);
+        // a slow one is timed again as it would really run.
+        let sampled = judged(|| timed(m)).and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
         let out = match sampled {
             Ok((t, _)) if !inside && t > hopeless => {
                 if trace {
@@ -723,8 +725,7 @@ pub fn search_knob_ordered<M: AutoModel>(
         // Quality of this setting and of the incumbent (relative PPL loss
         // beyond one paired sigma; `None` for non-log-prob outputs).
         let loss = if order == JudgeOrder::JudgeFirst || inside {
-            let judged = if inside { crate::flex::switches::judged(|| judge(m, &out, base)) } else { judge(m, &out, base) };
-            match judged {
+            match judge(m, &out, base) {
                 Ok((d, _)) if unacceptable(m, s, d) => break,
                 Ok((_, loss)) => loss,
                 Err(e) => {
@@ -773,7 +774,6 @@ pub fn search_knob_ordered<M: AutoModel>(
                 continue;
             }
         };
-        INCUMBENT_S.with(|c| c.set(tc.min(t)));
         // The trade (user rule, 2026-12-19): % speed vs % quality.
         let gain = tc / t - 1.0;
         let take = match dq {
@@ -815,14 +815,17 @@ pub fn search_knob_ordered<M: AutoModel>(
                 pending.push((s, out));
                 // Judge the skipped milder settings first, then this one:
                 // the first unacceptable one ends the family.
-                if let Some(bad) = pending.iter().position(|(ps, po)| unacceptable(m, *ps, po.distance(base))) {
-                    let _ = bad;
+                if pending.iter().any(|(ps, po)| unacceptable(m, *ps, po.distance(base))) {
                     break;
                 }
                 pending.clear();
             }
             cur = s;
             cur_loss = loss.unwrap_or(cur_loss);
+            // The affected work's time is not the sample's.
+            if !inside {
+                INCUMBENT_S.with(|c| c.set(t));
+            }
         } else if s == 1 && t >= tc {
             break; // the mildest step buys nothing: skip the family
         } else if order == JudgeOrder::RaceFirst {
@@ -941,7 +944,8 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // itself must pass. While it does not, the latest non-zero pick goes
     // back to exact.
     while picks.iter().any(|&s| s > 0) {
-        let d = crate::flex::switches::judged(|| m.run_sample().and_then(|out| judge(m, &out, &base)))?.0;
+        let out = judged(|| m.run_sample())?;
+        let d = judge(m, &out, &base)?.0;
         if d <= 1.0 {
             break;
         }
@@ -1382,6 +1386,11 @@ pub fn tune_graph(
         tune_graph_threads(graph, &format!("{id}-split"), &prompt, device)?;
     }
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
+    if crate::backend::is_flex(device) {
+        // On the knobs as picked: the prefill arms decide what a row costs.
+        tune_micro_batch(graph, id, &prompt, device)?;
+        tune_team(graph, id, &prompt, device)?;
+    }
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
     // And whether verification runs the output layer lazily.
@@ -1499,6 +1508,142 @@ fn tune_graph_threads(
                 .map_err(|e| format!("{e:?}"))
         })?;
     graph.set_pool(&graph.prefill_pool, pool_of_with(&ranked, n, !normal)?);
+    Ok(())
+}
+
+/// Race one parallel region per decode step ([`crate::flex::team`]) against
+/// separate rayon calls: the calls on the raced decode pool, the region at
+/// every thread count that race had (a region's cost per kernel does not
+/// grow with its width, so the best width can differ). Same kernels, same
+/// results, so time alone decides, by [`KNOB_SPEED_MARGIN`]. Cached like the
+/// thread counts.
+fn tune_team(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::models::CausalLm as _;
+    /// Decode steps per timed run.
+    const STEPS: usize = 16;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("decode-team-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let busy = machine_busy(all);
+    let ranked = crate::backend::cpus_ranked();
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= all)
+            && (it.next().is_none() || busy)
+        {
+            if n > 0 {
+                graph.set_pool(&graph.pool, pool_of(&ranked, n)?);
+            }
+            graph.host.set_team(n > 0);
+            return Ok(());
+        }
+    }
+    let raced = graph.pool.read().ok().and_then(|p| p.clone());
+    let run = || -> Result<f64, String> {
+        let mut c = graph.new_cache();
+        let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+        host(graph.forward(prompt, 0, &mut c, device))?;
+        let t = std::time::Instant::now();
+        for i in 0..STEPS {
+            host(graph.forward(&prompt[i % prompt.len()..][..1], prompt.len() + i, &mut c, device))?;
+        }
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // (threads, pool); 0 threads: rayon calls on the raced pool.
+    let mut arms: Vec<(usize, Option<Arc<rayon::ThreadPool>>)> = vec![(0, raced.clone())];
+    for n in std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(|n| *n < all).chain([all]) {
+        arms.push((n, Some(Arc::new(pool_of(&ranked, n)?))));
+    }
+    let set = |(n, pool): &(usize, Option<Arc<rayon::ThreadPool>>)| {
+        if let Ok(mut g) = graph.pool.write() {
+            g.clone_from(pool);
+        }
+        graph.host.set_team(*n > 0);
+    };
+    let mut times = vec![f64::MAX; arms.len()];
+    for _ in 0..3 {
+        for (arm, t) in arms.iter().zip(&mut times) {
+            set(arm);
+            *t = t.min(run()?);
+        }
+    }
+    let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    let i = if times[i] < times[0] * (1.0 - KNOB_SPEED_MARGIN) { i } else { 0 };
+    set(&arms[i]);
+    if trace_on() {
+        eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
+    }
+    crate::persist::write(&key, &format!("{}{}", arms[i].0, if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// Race the host prompt micro-batch
+/// ([`crate::flex::switches::MICRO_BATCH_STEPS`]) on a prompt of the widest
+/// step: best of two rounds, a candidate more than [`RACE_CLEAR_GAP`]
+/// behind after the first is out. Lossless (the same rows in smaller
+/// walks), so time alone decides. Cached per weights × machine; redone on a
+/// quiet load when taken on a busy one, and left alone in the idle-priority
+/// background, like the thread counts.
+fn tune_micro_batch(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::flex::switches::MICRO_BATCH_STEPS as STEPS;
+    use crate::models::CausalLm as _;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("micro-batch-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let busy = machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|n| STEPS.contains(n))
+            && (it.next().is_none() || busy)
+        {
+            graph.host.set_micro_batch(n);
+            return Ok(());
+        }
+    }
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(STEPS[STEPS.len() - 1]).collect();
+    let run = |ids: &[u32]| -> Result<f64, String> {
+        let t = std::time::Instant::now();
+        let mut c = graph.new_cache();
+        graph.forward(ids, 0, &mut c, device).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // Warm: the kernel races each batch size runs on first use.
+    for n in STEPS {
+        graph.host.set_micro_batch(n);
+        run(&long)?;
+    }
+    let mut times = [f64::MAX; STEPS.len()];
+    for round in 0..2 {
+        let best = times.iter().copied().fold(f64::MAX, f64::min);
+        for (n, t) in STEPS.iter().zip(&mut times) {
+            if round > 0 && *t > best * (1.0 + RACE_CLEAR_GAP) {
+                continue;
+            }
+            graph.host.set_micro_batch(*n);
+            *t = t.min(run(&long)?);
+        }
+    }
+    let i = (0..STEPS.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    graph.host.set_micro_batch(STEPS[i]);
+    if trace_on() {
+        eprintln!("auto: graph prompt micro-batch {:?} -> {}", STEPS.iter().zip(&times).collect::<Vec<_>>(), STEPS[i]);
+    }
+    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
     Ok(())
 }
 
@@ -2142,6 +2287,30 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
     Ok(best.1)
 }
 
+/// The clock sample races read. Tests of the race logic spend made-up time on
+/// it instead of sleeping: a sleep on a busy machine takes as long as it likes,
+/// and three such tests failed at random (2026-12-22).
+pub(crate) mod clock {
+    use std::time::Instant;
+
+    #[cfg(test)]
+    thread_local!(static FAKE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+
+    pub fn now() -> Instant {
+        #[cfg(test)]
+        if let Some(t) = FAKE.with(std::cell::Cell::get) {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// Let `d` pass on this thread's clock, which only moves by this from now on.
+    #[cfg(test)]
+    pub fn spend(d: std::time::Duration) {
+        FAKE.with(|c| c.set(Some(c.get().unwrap_or_else(Instant::now) + d)));
+    }
+}
+
 #[cfg(test)]
 mod knob_tests {
     use super::*;
@@ -2160,7 +2329,7 @@ mod knob_tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let ms = if self.flat { 12 } else { 20 - 4 * self.s as u64 };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            clock::spend(std::time::Duration::from_millis(ms));
             let n = 50;
             let mut rows = vec![0f32; n * 2];
             for i in 0..n {
@@ -2201,7 +2370,7 @@ mod knob_tests {
             "trade".into()
         }
         fn run_sample(&self) -> Result<Output, String> {
-            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            clock::spend(std::time::Duration::from_micros(self.ms[self.s]));
             let gap = if self.s == 1 { 0.5 } else { 1.0 };
             let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
             Ok(Output::Logits { rows, vocab: 2 })
@@ -2391,6 +2560,93 @@ mod knob_tests {
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
     }
 
+    /// Knob 0 is `gpu-prefill-half` on a machine whose per-shape races never
+    /// pick the half arm at the judge's lengths: only a forced run shows its
+    /// `loss`. Knob 1 is lossless and faster.
+    struct HalfArm {
+        profile: Arc<crate::flex::switches::Profile>,
+        half: (Knob, Box<dyn Fn(usize)>),
+        s: [usize; 2],
+        loss: f64,
+    }
+
+    impl HalfArm {
+        fn forced(&self) -> bool {
+            crate::flex::switches::scoped(Some(Arc::clone(&self.profile)), crate::flex::switches::half_prefill_forced)
+        }
+        fn new(loss: f64) -> Self {
+            QUALITY_USED.with(|c| c.set(0.0));
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            let profile = Arc::new(crate::flex::switches::Profile::default());
+            let half = crate::flex::switches::half_prefill_knob(&profile);
+            Self { profile, half, s: [0; 2], loss }
+        }
+    }
+
+    impl AutoModel for HalfArm {
+        fn weights_id(&self) -> String {
+            "half-arm".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            clock::spend(std::time::Duration::from_millis(if self.s[1] == 1 { 8 } else { 20 }));
+            // A trace of a difference: the drawn texts decide.
+            Ok(Output::Logits { rows: vec![0.0, 0.0, 0.0, if self.forced() { 0.01 } else { 0.0 }], vocab: 2 })
+        }
+        fn run_affected(&self) -> Result<(), String> {
+            clock::spend(std::time::Duration::from_millis(if self.s[0] == 1 { 8 } else { 20 }));
+            Ok(())
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![self.half.0.clone(), Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            self.s[k] = s;
+            if k == 0 {
+                (self.half.1)(s);
+            }
+        }
+        fn more_rows(&self, _: usize, _: usize) -> Result<Option<Vec<f64>>, String> {
+            Ok(Some(vec![if self.forced() { self.loss } else { 0.0 }; 127]))
+        }
+    }
+
+    #[test]
+    fn drawn_texts_are_judged_with_the_half_arm_forced() {
+        // Over the budget on the drawn texts only: rejected.
+        let mut m = HalfArm::new(0.08);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        // Inside it: taken, and a later lossless knob keeps the loss charged.
+        let mut m = HalfArm::new(0.01);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+        assert!((QUALITY_USED.with(std::cell::Cell::get) - 0.01).abs() < 1e-3);
+        assert_eq!(search_knob(&mut m, 1, 2, &base).unwrap(), 1);
+        assert!((QUALITY_USED.with(std::cell::Cell::get) - 0.01).abs() < 1e-3);
+        // The combined judgement sees it as well; an exact setting never
+        // runs the arm, forced or not (the reference chunks are drawn so).
+        let out = judged(|| m.run_sample()).unwrap();
+        assert!(judge(&m, &out, &base).unwrap().0 > 0.0);
+        m.set_knob(0, 0);
+        assert!(!judged(|| m.forced()));
+    }
+
+    /// The affected work's time (a long prompt) is not the sample's: it must
+    /// not become the bar a later setting is called hopeless against.
+    #[test]
+    fn an_inside_race_leaves_the_sample_time_alone() {
+        let mut m = HalfArm::new(0.01);
+        let base = m.run_sample().unwrap();
+        INCUMBENT_S.with(|c| c.set(0.02));
+        search_knob(&mut m, 0, 2, &base).unwrap();
+        assert!((INCUMBENT_S.with(std::cell::Cell::get) - 0.02).abs() < 1e-12);
+        INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+    }
+
     /// A setting raced where it runs (its sample is slower, the work it
     /// speeds up is faster): judged on the sample, traded on that work.
     struct Inside(Trade);
@@ -2402,7 +2658,7 @@ mod knob_tests {
             self.0.run_sample()
         }
         fn run_affected(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
+            clock::spend(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
             Ok(())
         }
         fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {

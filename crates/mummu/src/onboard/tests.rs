@@ -41,6 +41,11 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
 
 /// The deleted hand-written qwen2/qwen3 forward, kept as the parity
 /// reference: embed, N x {norm, attn, +, norm, `SwiGLU`, +}, norm, head.
+///
+/// It checks the graph's wiring, not the kernels: attention goes through
+/// `forward_causal`, so on the host both sides run the kernel auto's race
+/// picked (bit-equality needs the same one). The tiled kernel itself is
+/// checked against an f64 reference in `nn/attn_host.rs`.
 struct Reference<'a> {
     embed: &'a burn::nn::Embedding,
     layers: Vec<(&'a burn::nn::RmsNorm, &'a crate::nn::GqaAttention, &'a burn::nn::RmsNorm, &'a crate::nn::SwiGluMlp)>,
@@ -93,7 +98,7 @@ impl CausalLm for Reference<'_> {
         let (cos, sin) = crate::nn::rope_tables(t, past, self.shape.head_dim, self.theta, device);
         let mask = (t > 1).then(|| crate::nn::causal_mask(t, past, device));
         for ((n1, attn, n2, mlp), kv) in self.layers.iter().zip(cache.iter_mut()) {
-            let h = attn.forward(n1.forward(x.clone()), self.shape, &cos, &sin, mask.as_ref(), kv);
+            let h = attn.forward_causal(n1.forward(x.clone()), self.shape, &cos, &sin, mask.as_ref(), kv);
             x = x.add(h);
             let h2 = n2.forward(x.clone());
             x = x.add(mlp.forward(h2));
