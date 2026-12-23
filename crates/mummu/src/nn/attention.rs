@@ -213,9 +213,9 @@ fn qk_norm_forward(norm: &RmsNorm, x: Tensor<4>) -> Tensor<4> {
         n * hd
     );
     if gamma == n * hd && n > 1 {
-        norm.forward(x.reshape([b, t, n * hd])).reshape([b, t, n, hd])
+        super::kquant_gpu::rms_norm(norm, x.reshape([b, t, n * hd])).reshape([b, t, n, hd])
     } else {
-        norm.forward(x)
+        super::kquant_gpu::rms_norm(norm, x)
     }
 }
 
@@ -384,7 +384,7 @@ impl GqaAttention {
         shape: HeadShape,
         had: Option<&LayerHadamard>,
     ) -> Projected {
-        let [b, t, _h] = x.dims();
+        let [b, t, h] = x.dims();
         let HeadShape {
             num_heads: nh,
             num_kv_heads: nkv,
@@ -400,6 +400,16 @@ impl GqaAttention {
         );
         let xr = had.and_then(|h| h.input_pair(&x));
         let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
+        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f));
+        let together = (one_input && b * t == 1)
+            .then(|| super::linear::linear3([&self.q_proj, &self.k_proj, &self.v_proj], &x.clone().reshape([1, h])))
+            .flatten();
+        let [q_done, k_done, v_done] = together.map_or([None, None, None], |ys| {
+            ys.map(|y| {
+                let out = y.dims()[1];
+                Some(y.reshape([1, 1, out]))
+            })
+        });
         let (xq, xk, xv) = (
             pick(folds.has(Fold::Q), xr.as_ref(), &x),
             pick(folds.has(Fold::K), xr.as_ref(), &x),
@@ -410,7 +420,7 @@ impl GqaAttention {
 
         // q/k RMSNorm (when present) applies post-projection, before
         // transpose + RoPE — the LFM2 ordering, validated against Ollama.
-        let q_all = super::linear(&self.q_proj, xq);
+        let q_all = q_done.unwrap_or_else(|| super::linear(&self.q_proj, xq));
         let q_width = q_all.dims()[2];
         let (query, gate) = if q_width == 2 * nh * hd {
             // Gated: per head the layout is [q (hd) | gate (hd)], so a
@@ -431,13 +441,14 @@ impl GqaAttention {
             None => query,
         }
         .swap_dims(1, 2);
-        let keys = super::linear(&self.k_proj, xk).reshape([b, t, nkv, hd]);
+        let keys = k_done.unwrap_or_else(|| super::linear(&self.k_proj, xk)).reshape([b, t, nkv, hd]);
         let keys = match &self.k_norm {
             Some(norm) => qk_norm_forward(norm, keys),
             None => keys,
         }
         .swap_dims(1, 2);
-        let values = super::linear(&self.v_proj, xv)
+        let values = v_done
+            .unwrap_or_else(|| super::linear(&self.v_proj, xv))
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
         Projected {
@@ -572,6 +583,17 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
         } = self.project(x, shape, had);
+        // One kernel for RoPE, the KV write and the attention where the
+        // accelerator runs it: the same f32 arithmetic as below.
+        let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
+        if step.causal
+            && all_f32
+            && let Some(cache) = kv.take_if(|(k, _)| super::step_gpu::attention_supported(&k.device(), hd, nh / nkv, k.dtype()))
+        {
+            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len);
+            *kv = Some(cache);
+            return self.output(ctx.reshape([b, t, nh, hd]), gate, had);
+        }
         let query = rope_heads(query, &step.cos, &step.sin);
         let k_new = rope_heads(k_new, &step.cos, &step.sin);
 

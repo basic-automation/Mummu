@@ -100,6 +100,19 @@ impl ShortConv {
         assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
         let kk = kernel_len;
         let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
+        if bcx.dtype() == burn::tensor::DType::F32
+            && self.conv.weight.val().dtype() == burn::tensor::DType::F32
+            && super::step_gpu::conv_supported(&window.device(), window.dtype())
+        {
+            // The same sum in one kernel, the window rolled in place.
+            let mut y = None;
+            window.inplace(|w| {
+                let (out, rolled) = super::step_gpu::conv_step(bcx.reshape([k, 3 * d]), w, self.conv.weight.val());
+                y = Some(out);
+                rolled
+            });
+            return super::linear(&self.out_proj, y.expect("the step ran").reshape([k, 1, d]));
+        }
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
