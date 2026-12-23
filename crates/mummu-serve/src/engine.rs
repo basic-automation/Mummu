@@ -356,7 +356,8 @@ pub fn evict_for_placement(why: &str) -> bool {
                 .retain(|(_, d, _)| *d != key);
             mummu::progress::evicted();
             for b in [backend_choice(), BackendChoice::Cpu] {
-                mummu::backend::return_memory(&device_of(b));
+                // The pages are in the pool of the stream the model ran on.
+                mummu::home::HOME.run(|| mummu::backend::return_memory(&device_of(b)));
             }
             eprintln!(
                 "[mummu-serve] placement: unloaded {} — {why}; the next request loads it there",
