@@ -310,6 +310,26 @@ simd! {
     }
 }
 
+simd! {
+    /// [`conv_silu`] of one row whose earlier rows still lie in memory:
+    /// `rows` and `taps` oldest first, the row itself last. The same sums in
+    /// the same order, across channels instead of along a ring.
+    fn conv_silu_row(rows: &[&[f32]], taps: &[&[f32]], out: &mut [f32]) {
+        let last = rows.len() - 1;
+        for ((out, x), w) in out.iter_mut().zip(rows[last]).zip(taps[last]) {
+            *out = x * w;
+        }
+        for (row, taps) in rows[..last].iter().zip(taps) {
+            for ((out, x), w) in out.iter_mut().zip(*row).zip(*taps) {
+                *out += x * w;
+            }
+        }
+        for x in out {
+            *x *= elementwise::sigmoid(*x);
+        }
+    }
+}
+
 /// `sum a[i] * b[i]` in 16 running sums, so it vectorises.
 #[inline(always)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -396,23 +416,6 @@ simd! {
     }
 }
 
-/// The conv ring as it stands before row `row` of `mixed`, whose first row
-/// follows `ring`'s newest column.
-fn ring_before(mid: &GdnMiddle, ring: &[f32], mixed: &[f32], row: usize) -> Vec<f32> {
-    let back = mid.kk - 1;
-    let mut out = vec![0f32; ring.len()];
-    for i in 0..back {
-        // Column `i` of the ring is token `row + i - back`.
-        if let Some(r) = (row + i).checked_sub(back) {
-            let from = &mixed[r * mid.conv_dim..][..mid.conv_dim];
-            out.chunks_exact_mut(back).zip(from).for_each(|(o, &x)| o[i] = x);
-        } else {
-            out.chunks_exact_mut(back).zip(ring.chunks_exact(back)).for_each(|(o, r)| o[i] = r[i + row]);
-        }
-    }
-    out
-}
-
 /// The fused middle of a GDN layer over one or more consecutive tokens of
 /// one sequence (decode, a verify window, a whole prompt). See the module
 /// doc for the pass structure. Arguments, with `t` tokens:
@@ -447,36 +450,41 @@ pub fn gdn_step(
     let t = assert_shapes(mid, input, ring, state, gated);
     let (hk, hv, ds, cd) = (mid.hk, mid.hv, mid.ds, mid.conv_dim);
 
-    // Conv, SiLU and the q/k norms, row by row; the attention scale folds
-    // into q. Several rows are split into runs, one per thread, each from
-    // the ring as it stands at its first row.
-    let rows = |mixed: &[f32], ring: &mut [f32], out: &mut [f32]| {
-        for (mixed, out) in mixed.chunks_exact(cd).zip(out.chunks_exact_mut(cd)) {
-            conv_silu(mixed, &mid.conv_w, ring, out);
-            let (q, k) = out[..2 * mid.key_dim].split_at_mut(mid.key_dim);
-            for (xs, scale) in [(q, mid.scale), (k, 1.0)] {
-                for x in xs.chunks_exact_mut(ds) {
-                    let by = scale / mid.l2.norm(dot(x, x), mid.l2_eps);
-                    x.iter_mut().for_each(|x| *x *= by);
-                }
+    // Conv, SiLU and the q/k norms; the attention scale folds into q.
+    let norms = |out: &mut [f32]| {
+        let (q, k) = out[..2 * mid.key_dim].split_at_mut(mid.key_dim);
+        for (xs, scale) in [(q, mid.scale), (k, 1.0)] {
+            for x in xs.chunks_exact_mut(ds) {
+                let by = scale / mid.l2.norm(dot(x, x), mid.l2_eps);
+                x.iter_mut().for_each(|x| *x *= by);
             }
         }
     };
     let mut conv_out = vec![0f32; t * cd];
-    let runs = rayon::current_num_threads().min(t);
-    if runs < 2 {
-        rows(input.mixed, ring, &mut conv_out);
-    } else {
-        let (out_at, old) = (conv_out.as_mut_ptr() as usize, &*ring);
+    if t == 1 {
+        conv_silu(input.mixed, &mid.conv_w, ring, &mut conv_out);
+        norms(&mut conv_out);
+    } else if t > 1 {
+        // The taps and the ring turned into rows, oldest first.
+        let (kk, back) = (mid.kk, mid.kk - 1);
+        let turned = |from: &[f32], n: usize| -> Vec<f32> { (0..n).flat_map(|i| from[i..].iter().step_by(n).copied()).collect() };
+        let (taps, old) = (turned(&mid.conv_w, kk), turned(ring, back));
+        let taps: Vec<&[f32]> = taps.chunks_exact(cd).collect();
+        let rows: Vec<&[f32]> = old.chunks_exact(cd).chain(input.mixed.chunks_exact(cd)).collect();
+        let runs = rayon::current_num_threads().min(t);
+        let out_at = conv_out.as_mut_ptr() as usize;
         super::team::each(runs, |i| {
-            let (from, to) = (i * t / runs, (i + 1) * t / runs);
-            // SAFETY: the runs' rows are disjoint parts of `conv_out`,
-            // which outlives the call.
-            let out = unsafe { std::slice::from_raw_parts_mut((out_at as *mut f32).add(from * cd), (to - from) * cd) };
-            rows(&input.mixed[from * cd..to * cd], &mut ring_before(mid, old, input.mixed, from), out);
+            for r in i * t / runs..(i + 1) * t / runs {
+                // SAFETY: each row of `conv_out` belongs to one run, and
+                // `conv_out` outlives the call.
+                let out = unsafe { std::slice::from_raw_parts_mut((out_at as *mut f32).add(r * cd), cd) };
+                conv_silu_row(&rows[r..r + kk], &taps, out);
+                norms(out);
+            }
         });
-        let last = ring_before(mid, ring, input.mixed, t);
-        ring.copy_from_slice(&last);
+        for (i, row) in rows[t..].iter().enumerate() {
+            ring.iter_mut().skip(i).step_by(back).zip(*row).for_each(|(o, &x)| *o = x);
+        }
     }
 
     let (state_at, gated_at) = (state.as_mut_ptr() as usize, gated.as_mut_ptr() as usize);
