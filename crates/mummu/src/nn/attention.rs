@@ -835,7 +835,7 @@ fn path_wins(
         // Scores and probabilities, and as much again to compute them.
         let scores = (b * nh * t * k_all.dims()[2] * 4).min(SCORE_BUDGET_BYTES);
         let call = call.clone();
-        Later { bytes: 3 * scores as u64, race: Box::new(move |t| race(&call, t)) }
+        Later { bytes: 3 * scores as u64, long: true, race: Box::new(move |t| race(&call, t)) }
     });
     c[0] == 1
 }

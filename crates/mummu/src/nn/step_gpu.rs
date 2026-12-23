@@ -732,7 +732,7 @@ mod cube_impl {
         let (c, _) = launch::pick(&shape, default, &|t| race(client, t, run), || {
             let (bytes, make) = later();
             let client = client.clone();
-            launch::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+            launch::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
         });
         c.into()
     }

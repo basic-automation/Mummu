@@ -88,6 +88,9 @@ impl Loaded {
 /// on the resident model asks this at every token and gives way.
 static WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// When somebody last stopped wanting it.
+static LAST_WANTED: Mutex<Option<Instant>> = Mutex::new(None);
+
 /// Held by whatever wants the slot, from the moment it does.
 pub(crate) struct Wanted(());
 
@@ -111,10 +114,16 @@ impl Wanted {
     pub(crate) fn any() -> bool {
         WANTED.load(SeqCst) > 0
     }
+
+    /// Nobody wants it, or has in the last `d`.
+    pub(crate) fn nobody_for(d: Duration) -> bool {
+        !Self::any() && LAST_WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none_or(|t| t.elapsed() >= d)
+    }
 }
 
 impl Drop for Wanted {
     fn drop(&mut self) {
+        *LAST_WANTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         WANTED.fetch_sub(1, SeqCst);
     }
 }

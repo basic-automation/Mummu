@@ -747,7 +747,7 @@ mod cube_impl {
         let (c, _) = pick::pick(&shape, default, &|t| race(client, t, run), || {
             let (bytes, make) = later();
             let (client, race) = (client.clone(), race.clone());
-            pick::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+            pick::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
         });
         (c[0], c[1], c[2])
     }

@@ -45,6 +45,10 @@ pub type Race = Box<dyn Fn(&Timer<'_>) -> Option<(Config, f64)> + Send>;
 pub struct Later {
     pub race: Race,
     pub bytes: u64,
+    /// It may hold the device for seconds between two looks at who wants it:
+    /// one of its variants is an operation whose own kernels are compiled and
+    /// tuned the first time it runs.
+    pub long: bool,
 }
 
 struct Noted {
@@ -136,7 +140,7 @@ pub struct Settled {
     /// A pick now differs from the default that was launched: what was
     /// recorded over it is behind.
     pub changed: bool,
-    /// Every shape that has room is raced.
+    /// Every shape that may be raced now is.
     pub done: bool,
 }
 
@@ -202,7 +206,7 @@ impl Launches {
         (default, false)
     }
 
-    fn settle(&self, room: u64, stop: Stop) -> Settled {
+    fn settle(&self, room: u64, quiet: bool, stop: Stop) -> Settled {
         struct Off<'a>(&'a Launches);
         impl Drop for Off<'_> {
             fn drop(&mut self) {
@@ -214,14 +218,14 @@ impl Launches {
         let (mut raced, mut kept, mut done) = (0, Vec::new(), true);
         loop {
             if stop() {
-                done = self.state().noted.is_empty();
+                done &= self.state().noted.is_empty();
                 break;
             }
             let Some(n) = self.state().noted.pop_front() else { break };
             if self.known(&n.shape).is_some() {
                 continue;
             }
-            if n.later.bytes > room {
+            if n.later.bytes > room || n.later.long && !quiet {
                 kept.push(n);
                 continue;
             }
@@ -286,12 +290,14 @@ pub fn known(shape: &Shape) -> Option<Config> {
     process().known(shape)
 }
 
-/// Race the shapes noted so far, those whose buffers fit in `room` bytes.
+/// Race the shapes noted so far, those whose buffers fit in `room` bytes; the
+/// ones that cannot give way for seconds ([`Later::long`]) only when it is
+/// `quiet`: nobody has wanted the device for a while.
 /// `stop` is asked between two variants; the race it ends goes on from there
 /// the next time. Call it where the model's own work runs
 /// ([`crate::home`]), with nothing else running.
-pub fn settle(room: u64, stop: fn() -> bool) -> Settled {
-    process().settle(room, stop)
+pub fn settle(room: u64, quiet: bool, stop: fn() -> bool) -> Settled {
+    process().settle(room, quiet, stop)
 }
 
 /// Shapes are waiting for [`settle`].
@@ -362,7 +368,7 @@ mod tests {
     }
 
     fn ask(l: &Launches, s: &Shape, timed: &Arc<AtomicUsize>) -> (Config, bool) {
-        l.pick(s, || [3, 0, 0], &race(Arc::clone(timed)), || Later { race: Box::new(race(Arc::clone(timed))), bytes: 10 })
+        l.pick(s, || [3, 0, 0], &race(Arc::clone(timed)), || Later { race: Box::new(race(Arc::clone(timed))), bytes: 10, long: false })
     }
 
     #[test]
@@ -384,11 +390,21 @@ mod tests {
         }
         assert_eq!((timed.load(Ordering::Relaxed), l.state().noted.len()), (0, 1), "noted once, not raced");
         // No room for its buffers: it waits, and holds up nothing.
-        assert_eq!(l.settle(9, || false), Settled { raced: 0, changed: false, done: true });
-        assert_eq!(l.settle(10, || false), Settled { raced: 1, changed: true, done: true });
+        assert_eq!(l.settle(9, true, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 1, changed: true, done: true });
         assert_eq!(ask(&l, &s, &timed), ([2, 0, 0], true));
-        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 0, changed: false, done: true });
         assert_eq!(timed.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
+    fn a_race_that_cannot_give_way_waits_for_a_quiet_moment() {
+        let (l, s, timed) = (Launches::default(), shape("toy-long"), Arc::default());
+        l.later.store(true, Ordering::Relaxed);
+        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(race(Arc::clone(&timed))), bytes: 0, long: true });
+        assert_eq!(l.settle(10, false, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(timed.load(Ordering::Relaxed), 0);
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 1, changed: true, done: true });
     }
 
     thread_local! {
@@ -406,10 +422,10 @@ mod tests {
         ask(&l, &s, &timed);
         // Asked once before the race and once before each variant.
         LEFT.set(4);
-        assert_eq!(l.settle(10, stop), Settled { raced: 0, changed: false, done: false });
+        assert_eq!(l.settle(10, true, stop), Settled { raced: 0, changed: false, done: false });
         assert_eq!(timed.load(Ordering::Relaxed), 8, "two of three variants");
         assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false), "still the default");
-        assert_eq!(l.settle(10, || false), Settled { raced: 1, changed: true, done: true });
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 1, changed: true, done: true });
         assert_eq!(timed.load(Ordering::Relaxed), 12, "the third, and no variant twice");
     }
 
@@ -418,12 +434,12 @@ mod tests {
         let (l, s, timed) = (Launches::default(), shape("toy-forget"), Arc::default());
         l.later.store(true, Ordering::Relaxed);
         // What it was to time is gone: dropped, and nothing waits for it.
-        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(|_| None), bytes: 0 });
-        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(|_| None), bytes: 0, long: false });
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 0, changed: false, done: true });
         assert!(l.state().noted.is_empty());
         ask(&l, &s, &timed);
         l.forget();
-        assert_eq!(l.settle(10, || false), Settled { raced: 0, changed: false, done: true });
+        assert_eq!(l.settle(10, true, || false), Settled { raced: 0, changed: false, done: true });
         assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false));
         assert_eq!(l.state().noted.len(), 1, "noted again");
     }

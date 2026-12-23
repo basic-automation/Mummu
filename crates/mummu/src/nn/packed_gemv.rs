@@ -936,7 +936,7 @@ mod cube_impl {
         let (c, _) = nn_launch::pick(&shape, || config(default), &|t| race(client, t, &|c| drop(launch(c))), || {
             let (bytes, make) = later();
             let (client, race) = (client.clone(), race.clone());
-            nn_launch::Later { bytes, race: Box::new(move |t| race(&client, t, &*make())) }
+            nn_launch::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
         });
         c[0] as usize
     }
