@@ -392,10 +392,15 @@ impl Graph {
     }
 
     /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
-    pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
+    pub(crate) fn use_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: &Arc<rayon::ThreadPool>) {
         if let Ok(mut g) = slot.write() {
-            *g = Some(Arc::new(pool));
+            *g = Some(Arc::clone(pool));
         }
+    }
+
+    /// [`Self::use_pool`] of a pool nobody else has.
+    pub(crate) fn set_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: rayon::ThreadPool) {
+        self.use_pool(slot, &Arc::new(pool));
     }
 
     fn run_from(

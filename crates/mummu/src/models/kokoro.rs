@@ -19,7 +19,8 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::audio::source::{Rng, harmonics};
 use crate::onboard::speech::{Facts, Speaker};
-use crate::onboard::{Block, Graph, knobs};
+use crate::onboard::knobs::{self, Sampled, Tuner};
+use crate::onboard::{Block, Graph};
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -135,14 +136,14 @@ pub const SAMPLE_TEXT: [&str; 6] = [
     "Your package.",
 ];
 
-impl crate::auto::AutoModel for Kokoro {
+impl Sampled<3> for Kokoro {
     fn weights_id(&self) -> String {
         format!("kokoro-{}", self.id)
     }
 
     /// Five short assistant-style sentences and one two-word one (short
     /// utterances are where pauses weigh most) with one `af_heart` style row.
-    fn run_sample(&self) -> Result<crate::auto::Output, String> {
+    fn sample(&self) -> Result<crate::auto::Output, String> {
         let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -169,84 +170,23 @@ impl crate::auto::AutoModel for Kokoro {
         Ok(crate::auto::Output::Clips { clips, texts, rate: SAMPLE_RATE })
     }
 
-    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn crate::auto::QuantSite)> {
-        knobs::sites(self.graphs_mut())
+    fn graphs(&self) -> [&Graph; 3] {
+        [&self.net.durations, &self.net.prosody, &self.net.vocoder]
     }
 
-    fn set_pool(&mut self, pool: Option<std::sync::Arc<rayon::ThreadPool>>) {
-        // One slot, shared by the three.
-        if let Ok(mut p) = self.net.vocoder.pool.write() {
-            *p = pool;
-        }
+    fn graphs_mut(&mut self) -> [&mut Graph; 3] {
+        [&mut self.net.durations, &mut self.net.prosody, &mut self.net.vocoder]
     }
 
-    /// What the graphs' blocks offer, then the shared pool knobs over every
-    /// layer's pool ([`crate::auto::joint_pool_knobs`]), judged by the speech
-    /// judge like every other.
-    fn knobs(&self) -> Vec<crate::auto::Knob> {
-        let graph = knobs::settings(&self.graphs()).into_iter().map(|s| crate::auto::Knob {
-            name: s.name.into(),
-            settings: s.count + usize::from(s.name == BRANCHES),
-            raced_inside: false,
-        });
-        graph.chain(self.pool_knobs().into_iter().map(|(k, _)| k)).collect()
+    fn beyond(&self, name: &str) -> Option<&'static str> {
+        (name == BRANCHES).then_some("one stack less, the others fine-tuned to match (mummu-models kokoro-v1) + cleanup chain")
     }
 
-    fn set_knob(&mut self, knob: usize, setting: usize) {
-        let own = knobs::settings(&self.graphs()).get(knob).map(|s| (s.name, s.count));
-        match own {
-            Some((BRANCHES, count)) => {
-                // Not available (offline): exact.
-                let setting = if self.set_vocoder_variant(setting == count).is_err() { 0 } else { setting };
-                if setting < count {
-                    (knobs::settings(&self.graphs())[knob].set)(setting);
-                }
-            }
-            Some(_) => (knobs::settings(&self.graphs())[knob].set)(setting),
-            None => {
-                let own = knobs::settings(&self.graphs()).len();
-                if let Some((_, f)) = self.pool_knobs().get(knob - own) {
-                    f(setting);
-                }
-            }
-        }
-    }
-
-    fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
-        if knobs::settings(&self.graphs()).get(knob).is_some_and(|s| s.name == BRANCHES && setting == s.count) {
-            self.fetch_pruned().map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    fn describe_knob(&self, knob: usize, setting: usize) -> String {
-        let graphs = self.graphs();
-        let own = knobs::settings(&graphs);
-        match own.get(knob) {
-            Some(s) if setting == s.count => "one stack less, the others fine-tuned to match (mummu-models kokoro-v1) + cleanup chain".into(),
-            Some(s) => (s.describe)(setting),
-            None => self.pool_knobs().get(knob - own.len()).map_or_else(String::new, |(k, _)| format!("{} {setting}", k.name)),
-        }
-    }
-
-    fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {
-        let state = match cached.and_then(|c| serde_json::from_str::<knobs::Calib>(c).ok()) {
-            Some(s) => s,
-            None => {
-                self.set_vocoder_variant(false).map_err(|e| e.to_string())?;
-                knobs::begin_calibration(&mut self.graphs_mut());
-                let r = self.run_sample();
-                let s = knobs::end_calibration(&mut self.graphs_mut());
-                r?;
-                s
-            }
-        };
-        knobs::install(&mut self.graphs_mut(), &state);
-        Ok(serde_json::to_string(&state).ok())
+    fn set_beyond(&mut self, name: &str, on: bool) -> Result<(), String> {
+        if name == BRANCHES { self.set_vocoder_variant(on).map_err(|e| e.to_string()) } else { Ok(()) }
     }
 }
-
-/// The knob this model has a setting more of: its last is the fine-tuned
+/// The knob this model has a setting more of. That one is the fine-tuned
 /// variant, the kernel-11 stack left out with the rest fine-tuned to match
 /// ([`PRUNED_ASSET`]), through the cleanup chain. An ordinary setting: auto
 /// judges it on the sample and races it like the others. It scores ~6 %
@@ -285,26 +225,8 @@ impl Kokoro {
             tuned: crate::auto::Tuned::Done,
         };
         let cpu = crate::backend::is_flex(device);
-        m.tuned = crate::auto::tune(&mut m, cpu).map_err(KokoroError::Input)?;
+        m.tuned = crate::auto::tune(&mut Tuner::<_, 3>(&mut m), cpu).map_err(KokoroError::Input)?;
         Ok(m)
-    }
-
-    const fn graphs(&self) -> [&Graph; 3] {
-        [&self.net.durations, &self.net.prosody, &self.net.vocoder]
-    }
-
-    const fn graphs_mut(&mut self) -> [&mut Graph; 3] {
-        [&mut self.net.durations, &mut self.net.prosody, &mut self.net.vocoder]
-    }
-
-    /// The shared pool knobs over every layer's pool.
-    fn pool_knobs(&self) -> Vec<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
-        let mut v = crate::auto::joint_pool_knobs(&knobs::pools(&self.graphs()));
-        // `smmla` vs `sdot` for the int8 convs, where the chip has both.
-        if crate::backend::is_flex(&self.device) && crate::flex::switches::conv_kernel_choice() {
-            v.push(crate::flex::switches::conv_kernel_knob(&self.net.vocoder.host));
-        }
-        v
     }
 
     /// When this model was loaded while [`crate::init`] was still tuning
@@ -316,12 +238,11 @@ impl Kokoro {
     /// # Errors
     /// Applying the cached tune fails.
     pub fn poll_tune(&mut self) -> Res<bool> {
-        use crate::auto::AutoModel;
         if self.tuned == crate::auto::Tuned::Done || !crate::auto::tune_ready(&self.weights_id()) {
             return Ok(false);
         }
         let cpu = crate::backend::is_flex(&self.device);
-        self.tuned = crate::auto::tune(self, cpu).map_err(KokoroError::Input)?;
+        self.tuned = crate::auto::tune(&mut Tuner::<_, 3>(self), cpu).map_err(KokoroError::Input)?;
         Ok(self.tuned == crate::auto::Tuned::Done)
     }
 

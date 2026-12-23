@@ -1,6 +1,7 @@
 //! What [`crate::auto`] can turn on graphs of audio blocks, offered by the
 //! blocks they hold: any graph with residual conv stacks, LSTMs or convs that
-//! run in int8 has these, whatever model it is.
+//! run in int8 has these, whatever model it is. A model made of such graphs
+//! says how it runs on a sample ([`Sampled`]) and is tuned ([`Tuner`]).
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -8,7 +9,7 @@ use std::sync::atomic::Ordering;
 use super::ir::{Block, Graph};
 use super::layers::MoeLayer;
 use super::styled::{GATE_QUANTILES, ResStack, StackCalib, Stacks, TEAL_SPARSITY};
-use crate::auto::QuantSite;
+use crate::auto::{AutoModel, Knob, Output, QuantSite};
 use crate::nn::ExpertPool;
 use crate::nn::conv_moe::{ConvMoeSpec, Teal};
 use crate::nn::lstm::{BiLstm, KEEP, LstmCalib, RANK};
@@ -62,6 +63,14 @@ pub fn settings<'a>(graphs: &[&'a Graph]) -> Vec<Setting<'a>> {
             set: level(|l| &l.teal),
             describe: Box::new(|s| format!("input-group sparsity {:.0} %", TEAL_SPARSITY[s] * 100.0)),
         });
+    }
+    // `smmla` or `sdot` for the int8 convs, where the chip has both.
+    let sites = |g: &&Graph| g.nodes.iter().any(|n| matches!(n.block, Block::Stacks(_) | Block::Conv { site: Some(_), .. }));
+    if crate::flex::switches::conv_kernel_choice() {
+        for g in graphs.iter().copied().filter(sites).take(1) {
+            let (k, set) = crate::flex::switches::conv_kernel_knob(&g.host);
+            out.push(Setting { name: "host-conv-kernel", count: k.settings, set, describe: Box::new(|s| if s == 0 { "smmla".into() } else { "sdot".into() }) });
+        }
     }
     let lstms: Vec<&'a MoeLayer<BiLstm>> = lstms(graphs).collect();
     if !lstms.is_empty() {
@@ -193,6 +202,140 @@ pub fn install(graphs: &mut [&mut Graph], c: &Calib) {
     }
     for (l, stats) in lstms_mut(graphs).zip(&c.lstm) {
         l.stats.clone_from(stats);
+    }
+}
+
+/// A model of `N` graphs, sharing one pool slot and one set of host picks,
+/// that knows how to run on a sample.
+pub trait Sampled<const N: usize> {
+    /// See [`AutoModel::weights_id`].
+    fn weights_id(&self) -> String;
+    /// See [`AutoModel::run_sample`].
+    ///
+    /// # Errors
+    /// The model fails.
+    fn sample(&self) -> Result<Output, String>;
+    fn graphs(&self) -> [&Graph; N];
+    fn graphs_mut(&mut self) -> [&mut Graph; N];
+    /// What the model can do past the last setting of knob `name` that its
+    /// blocks do not know of (weights made for it), in words. Default:
+    /// nothing.
+    fn beyond(&self, _name: &str) -> Option<&'static str> {
+        None
+    }
+    /// Turn that on or off. Before a knob with one is set.
+    ///
+    /// # Errors
+    /// It is not to be had here; the knob stays exact.
+    fn set_beyond(&mut self, _name: &str, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// `0` as [`crate::auto::tune`] turns it: the settings of its graphs' blocks,
+/// then the shared pool knobs over every layer's pool.
+pub struct Tuner<'a, M, const N: usize>(pub &'a mut M);
+
+/// One knob of a [`Tuner`].
+enum Which<'a> {
+    Own(Setting<'a>),
+    Pools(Knob, Box<dyn Fn(usize)>),
+}
+
+impl<M: Sampled<N>, const N: usize> Tuner<'_, M, N> {
+    fn all(&self) -> Vec<Which<'_>> {
+        let graphs = self.0.graphs();
+        let own = settings(&graphs).into_iter().map(Which::Own);
+        own.chain(crate::auto::joint_pool_knobs(&pools(&graphs)).into_iter().map(|(k, f)| Which::Pools(k, f))).collect()
+    }
+
+    /// The name of knob `i`, when it has a setting the model adds, and which.
+    fn beyond(&self, i: usize) -> Option<(&'static str, usize)> {
+        match self.all().get(i)? {
+            Which::Own(s) => self.0.beyond(s.name).map(|_| (s.name, s.count)),
+            Which::Pools(..) => None,
+        }
+    }
+}
+
+impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
+    fn weights_id(&self) -> String {
+        self.0.weights_id()
+    }
+
+    fn run_sample(&self) -> Result<Output, String> {
+        self.0.sample()
+    }
+
+    fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+        sites(self.0.graphs_mut())
+    }
+
+    fn set_pool(&mut self, pool: Option<Arc<rayon::ThreadPool>>) {
+        for g in self.0.graphs() {
+            if let Ok(mut p) = g.pool.write() {
+                p.clone_from(&pool);
+            }
+        }
+    }
+
+    fn knobs(&self) -> Vec<Knob> {
+        let knob = |k: Which<'_>| match k {
+            Which::Own(s) => Knob { name: s.name.into(), settings: s.count + usize::from(self.0.beyond(s.name).is_some()), raced_inside: false },
+            Which::Pools(k, _) => k,
+        };
+        self.all().into_iter().map(knob).collect()
+    }
+
+    fn set_knob(&mut self, knob: usize, setting: usize) {
+        let mut setting = setting;
+        if let Some((name, last)) = self.beyond(knob) {
+            match self.0.set_beyond(name, setting == last) {
+                Ok(()) if setting == last => return,
+                Ok(()) => {}
+                Err(_) => setting = 0,
+            }
+        }
+        match self.all().get(knob) {
+            Some(Which::Own(s)) => (s.set)(setting),
+            Some(Which::Pools(_, f)) => f(setting),
+            None => {}
+        }
+    }
+
+    fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
+        match self.beyond(knob) {
+            Some((name, last)) if setting == last => self.0.set_beyond(name, true),
+            _ => Ok(()),
+        }
+    }
+
+    fn describe_knob(&self, knob: usize, setting: usize) -> String {
+        match self.all().get(knob) {
+            Some(Which::Own(s)) if setting < s.count => (s.describe)(setting),
+            Some(Which::Own(s)) => self.0.beyond(s.name).unwrap_or_default().into(),
+            Some(Which::Pools(k, _)) => format!("{} {setting}", k.name),
+            None => String::new(),
+        }
+    }
+
+    fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {
+        let calib = match cached.and_then(|c| serde_json::from_str::<Calib>(c).ok()) {
+            Some(c) => c,
+            None => {
+                let names: Vec<&str> = settings(&self.0.graphs()).iter().map(|s| s.name).collect();
+                for name in names {
+                    self.0.set_beyond(name, false)?;
+                }
+                begin_calibration(&mut self.0.graphs_mut());
+                let ran = self.0.sample();
+                let c = end_calibration(&mut self.0.graphs_mut());
+                ran?;
+                c
+            }
+        };
+        install(&mut self.0.graphs_mut(), &calib);
+        Ok(serde_json::to_string(&calib).ok())
     }
 }
 
