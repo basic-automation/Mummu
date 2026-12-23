@@ -157,8 +157,9 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   express at all.
 - **Unsupported attention shapes are refused, not approximated** — every loader parses the
   `rope_scaling` / `rope_parameters` object (both spellings, plus the pre-4.38 `type` key) and the
-  `sliding_window` fields, from `config.json` *and* the GGUF header, and fails the load naming the
-  mode when it is not plain rotary + full causal attention. A YaRN-scaled or windowed checkpoint
+  `sliding_window` fields, from `config.json` *and* the GGUF header, computes
+  linear, llama3 and YaRN scaling as factors on the one rotary table, and fails the load naming the
+  mode for anything else (dynamic, longrope) and for windowed attention. Such a checkpoint
   would otherwise load clean and degrade only far out in the context, where short prompts never
   look. Presence is not enablement: Qwen2.5 ships an inert `sliding_window: 32768` behind
   `use_sliding_window: false` and keeps loading, as does a window spanning the whole trained context.

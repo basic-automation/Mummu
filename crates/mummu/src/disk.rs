@@ -573,7 +573,7 @@ pub fn wants_pack(f: &GgufFile) -> bool {
         && trunk().any(|t| {
             let &[inp, out] = t.dims.as_slice() else { return false };
             let dims = [inp, out].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
-            kquant::Kind::of(t.dtype).is_none() && crate::quant::QuantPolicy::Q8.eligible(&dims)
+            crate::gguf::kernel_kind(t.dtype).is_none() && crate::quant::QuantPolicy::Q8.eligible(&dims)
         })
 }
 

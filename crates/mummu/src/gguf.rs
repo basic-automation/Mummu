@@ -757,6 +757,19 @@ impl GgufFile {
         Ok(crate::nn::kquant::Blocks::Mapped(map, start..end))
     }
 
+    /// The blocks of `name` as native kernels multiply them, `None` for a
+    /// type that has none ([`kernel_kind`]): mapped as the file has them, or
+    /// written again with the same values.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::tensor_mapped`].
+    pub fn tensor_blocks(&self, name: &str) -> Result<Option<crate::nn::kquant::Blocks>, GgufError> {
+        let Some(dtype) = self.tensor(name).map(|t| t.dtype).filter(|&t| kernel_kind(t).is_some()) else { return Ok(None) };
+        let blocks = self.tensor_mapped(name)?;
+        Ok(Some(if crate::nn::kquant::Kind::of(dtype).is_some() { blocks } else { widened(dtype, &blocks).into() }))
+    }
+
     /// [`Self::read_tensor_raw`], dequantized to f32 (row-major, the
     /// reversed GGUF dims).
     ///
@@ -1279,6 +1292,39 @@ fn dequant_q8_0(block: &[u8], out: &mut Vec<f32>) {
             .iter()
             .map(|&q| d * f32::from(i8::from_ne_bytes([q]))),
     );
+}
+
+/// The native kernels' kind a type runs as: its own, or `Q8_0` for the older
+/// types that are a scale on smaller whole numbers, whose every value it
+/// holds exactly.
+#[must_use]
+pub const fn kernel_kind(t: GgmlType) -> Option<crate::nn::kquant::Kind> {
+    match t {
+        GgmlType::Q40 | GgmlType::Q50 => Some(crate::nn::kquant::Kind::Q80),
+        t => crate::nn::kquant::Kind::of(t),
+    }
+}
+
+/// `Q4_0` or `Q5_0` blocks as `Q8_0` ones: the same scale over the same whole
+/// numbers.
+fn widened(t: GgmlType, blocks: &[u8]) -> Vec<u8> {
+    use rayon::prelude::*;
+    const ONE: [u8; 2] = 0x3C00u16.to_le_bytes();
+    let size = usize::try_from(t.bytes_per_block()).expect("a block is small");
+    let mut out = vec![0u8; blocks.len() / size * 34];
+    out.par_chunks_mut(34 * 256).zip(blocks.par_chunks(size * 256)).for_each(|(out, blocks)| {
+        let (mut unit, mut whole) = (vec![0u8; size], Vec::with_capacity(32));
+        for (out, block) in out.chunks_exact_mut(34).zip(blocks.chunks_exact(size)) {
+            unit.copy_from_slice(block);
+            unit[..2].copy_from_slice(&ONE);
+            whole.clear();
+            if t == GgmlType::Q40 { dequant_q4_0(&unit, &mut whole) } else { dequant_q5_0(&unit, &mut whole) }
+            out[..2].copy_from_slice(&block[..2]);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            out[2..].iter_mut().zip(&whole).for_each(|(o, v)| *o = *v as i8 as u8);
+        }
+    });
+    out
 }
 
 /// `Q4_0`: f16 scale + 16 bytes of 4-bit quants; `x = d·(q − 8)` — all 16 low
@@ -2300,6 +2346,18 @@ pub(crate) mod tests {
         assert_eq!(out[0], 3.0); // q·d + m = 1·2 + 1
         assert_eq!(out[16], 7.0); // 3·2 + 1
         assert_eq!(out[1], 1.0);
+    }
+
+    /// The older whole-number types run as `Q8_0` without a rounding.
+    #[test]
+    fn q4_0_and_q5_0_widen_to_the_same_values() {
+        for (t, size) in [(GgmlType::Q40, 18usize), (GgmlType::Q50, 22)] {
+            let mut blocks: Vec<u8> = (0..size * 600).map(|i| (i * 37 + i / 7) as u8).collect();
+            for (i, b) in blocks.chunks_exact_mut(size).enumerate() {
+                b[..2].copy_from_slice(&f16_bytes(0.01 * (i as f32 + 1.0) - 2.0));
+            }
+            assert_eq!(dequantize(GgmlType::Q80, &widened(t, &blocks)).unwrap(), dequantize(t, &blocks).unwrap(), "{t:?}");
+        }
     }
 
     #[test]

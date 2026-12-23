@@ -40,8 +40,9 @@ const TOKEN_TYPE_UNUSED: i64 = 5;
 /// How a model family's byte-level BPE pipeline is configured — the part a
 /// GGUF names by `tokenizer.ggml.pre` id instead of carrying explicitly.
 struct PreSpec {
-    /// The pre-tokenizer split regex (from the family's `tokenizer.json`).
-    regex: &'static str,
+    /// The pre-tokenizer split regexes (from the family's `tokenizer.json`),
+    /// each over the pieces the one before it left.
+    regex: &'static [&'static str],
     /// Whether the pipeline NFC-normalizes first.
     nfc: bool,
     /// Whether a pre-token that is itself a vocabulary entry is taken whole,
@@ -56,8 +57,8 @@ struct PreSpec {
 fn pre_spec(pre: &str) -> Option<PreSpec> {
     match pre {
         // Qwen2/2.5 (matches the checkpoint's tokenizer.json byte for byte).
-        "qwen2" => Some(PreSpec {
-            regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        "qwen2" | "deepseek-r1-qwen" => Some(PreSpec {
+            regex: &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
             nfc: true,
             whole_words: false,
         }),
@@ -67,23 +68,40 @@ fn pre_spec(pre: &str) -> Option<PreSpec> {
         // Qwen4 keeps the pattern but takes whole vocabulary words first
         // (llama.cpp: PRE_TYPE_QWEN35 with `ignore_merges`).
         "qwen35" | "qwen4" => Some(PreSpec {
-            regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            regex: &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
             nfc: true,
             whole_words: pre == "qwen4",
         }),
-        // LFM2/LFM2.5: digits split in groups of ≤3, no normalizer.
-        "lfm2" => Some(PreSpec {
-            regex: r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        // LFM2/LFM2.5, Llama 3 and the cl100k vocabularies (Phi-4): digits
+        // split in groups of ≤3, no normalizer. Llama 3 takes whole
+        // vocabulary words first.
+        "lfm2" | "llama3" | "llama-v3" | "llama-bpe" | "dbrx" => Some(PreSpec {
+            regex: &[r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
             nfc: false,
-            whole_words: false,
+            whole_words: pre.starts_with("llama"),
         }),
         // OLMo/OLMoE (GPT-NeoX lineage): the stock GPT-2 regex, contractions
         // case-SENSITIVE — the family's tokenizer.json is ByteLevel with
         // `use_regex: true` (exactly this pattern) behind an NFC normalizer.
         "olmo" => Some(PreSpec {
-            regex: r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+",
+            regex: &[r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"],
             nfc: true,
             whole_words: false,
+        }),
+        // The same regex behind a split into single digits (StarCoder's
+        // vocabulary, which Granite uses, and EXAONE's).
+        "refact" | "starcoder" | "exaone" => Some(PreSpec {
+            regex: &[r"\p{N}", r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"],
+            nfc: false,
+            whole_words: false,
+        }),
+        // Mistral's: words break where lower case turns to upper.
+        "tekken" => Some(PreSpec {
+            regex: &[
+                r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            ],
+            nfc: false,
+            whole_words: true,
         }),
         _ => None,
     }
@@ -249,16 +267,16 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
         tok.with_normalizer(Some(NFC))
             .map_err(|e| format!("NFC normalizer: {e}"))?;
     }
-    let split = Split::new(
-        SplitPattern::Regex(spec.regex.to_string()),
-        SplitDelimiterBehavior::Isolated,
-        false,
-    )
-    .map_err(|e| format!("pre-tokenizer regex: {e}"))?;
+    let mut stages = Vec::with_capacity(spec.regex.len() + 1);
+    for regex in spec.regex {
+        let split = Split::new(SplitPattern::Regex((*regex).to_string()), SplitDelimiterBehavior::Isolated, false);
+        stages.push(split.map_err(|e| format!("pre-tokenizer regex: {e}"))?.into());
+    }
     // ByteLevel exactly as the HF checkpoints configure it: no prefix space,
     // no offset trimming, regex handled by the Split stage above.
     let byte_level = ByteLevel::new(false, false, false);
-    tok.with_pre_tokenizer(Some(Sequence::new(vec![split.into(), byte_level.into()])));
+    stages.push(byte_level.into());
+    tok.with_pre_tokenizer(Some(Sequence::new(stages)));
     tok.with_decoder(Some(byte_level));
 
     // `tokenizer.ggml.add_bos_token` → a BOS-prepending template processor
@@ -270,7 +288,8 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             GgufValue::Bool(b) => Some(b),
             _ => None,
         })
-        .unwrap_or(false);
+        // Files from before the key was written.
+        .unwrap_or(pre.starts_with("llama") || pre == "tekken");
     if add_bos {
         let bos_id = f
             .get("tokenizer.ggml.bos_token_id")
@@ -968,7 +987,7 @@ mod tests {
         assert!(tokenizer_from_gguf(&f).unwrap_err().contains("gpt2"));
 
         let mut f = toy_gguf();
-        f.metadata[1].1 = GgufValue::Str("llama-bpe".into());
+        f.metadata[1].1 = GgufValue::Str("nobodys-bpe".into());
         assert!(
             tokenizer_from_gguf(&f)
                 .unwrap_err()

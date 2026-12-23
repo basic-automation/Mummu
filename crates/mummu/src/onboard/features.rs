@@ -9,6 +9,7 @@
 //! metadata key nothing here understands. [`super::build`] turns the result
 //! into a graph.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use super::ir::Rot;
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::hadamard::{Fold, HadamardRuntime, HadamardSpec, LayerFolds};
 use crate::nn::ple::{PLE_TABLE_TENSOR, PleHash};
-use crate::nn::{GatedDeltaNetConfig, GdnL2, HeadShape};
+use crate::nn::{GatedDeltaNetConfig, GdnL2, HeadShape, Rope, Score};
 
 /// Where an attention's q/k norms sit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,12 +72,21 @@ pub struct SharedExpert {
     pub gated: bool,
 }
 
+/// How a routed layer chooses its experts ([`crate::nn::Gate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub score: Score,
+    pub renormalize: bool,
+    /// The file has a bias on the scores for the choice alone.
+    pub biased: bool,
+}
+
 /// A layer's feed-forward part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedForward {
     /// `SwiGLU`; becomes expert rows when built.
     Dense { width: usize },
-    Routed { width: usize, experts: usize, top_k: usize, renormalize: bool, shared: Option<SharedExpert> },
+    Routed { width: usize, experts: usize, top_k: usize, route: Route, shared: Option<SharedExpert> },
 }
 
 /// An n-gram embedding mixed into the residual ahead of a layer.
@@ -107,12 +117,34 @@ pub struct Streams {
 }
 
 /// Rotary positions.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rotary {
     pub theta: f32,
     /// Rotated width of a head.
     pub dim: usize,
     pub pairs: RopePairs,
+    /// What each pair's frequency is divided by, when the header says how.
+    pub divide: Option<Arc<[f32]>>,
+    /// The divisors are a tensor of the file (`rope_freqs.weight`).
+    pub stored: bool,
+    /// Factor on every cosine and sine: `yarn`'s, and the root of what a
+    /// header scales attention scores by.
+    pub gain: f32,
+}
+
+/// Constants some families train with, on the plain residual.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scales {
+    /// On the token rows.
+    pub table: f32,
+    /// On what each part adds to the residual.
+    pub part: f32,
+    /// What the logits are divided by.
+    pub logits: f32,
+}
+
+impl Scales {
+    pub const NONE: Self = Self { table: 1.0, part: 1.0, logits: 1.0 };
 }
 
 /// Weights stored in a rotated basis ([`crate::nn::hadamard`]).
@@ -145,6 +177,7 @@ pub struct Features {
     pub vocab: usize,
     pub eps: f64,
     pub rope: Rotary,
+    pub scales: Scales,
     pub layers: Vec<Layer>,
     /// The draft layer behind the trunk, block `layers.len()`.
     pub draft: Option<Layer>,
@@ -187,17 +220,37 @@ pub struct Want {
 }
 
 /// Matrices some converters stack into one tensor: its field, and the two
-/// that share it, in row order.
-const STACKED: [(&str, [&str; 2]); 4] = [
-    ("hc_attn_down_inject.weight", ["hc_attn_down.weight", "hc_attn_inject.weight"]),
-    ("hc_ffn_down_inject.weight", ["hc_ffn_down.weight", "hc_ffn_inject.weight"]),
-    ("attn_qkv_gate.weight", ["attn_qkv.weight", "attn_gate.weight"]),
-    ("ssm_beta_alpha.weight", ["ssm_beta.weight", "ssm_alpha.weight"]),
+/// that share it, in row order (the order [`Features::tensors`] lists them
+/// in). The last two have a name some layers use for one matrix alone
+/// ([`Names::stacks`]).
+const STACKED: [(&str, &[&str]); 6] = [
+    ("hc_attn_down_inject.weight", &["hc_attn_down.weight", "hc_attn_inject.weight"]),
+    ("hc_ffn_down_inject.weight", &["hc_ffn_down.weight", "hc_ffn_inject.weight"]),
+    ("attn_qkv_gate.weight", &["attn_qkv.weight", "attn_gate.weight"]),
+    ("ssm_beta_alpha.weight", &["ssm_beta.weight", "ssm_alpha.weight"]),
+    ("attn_qkv.weight", &["attn_q.weight", "attn_k.weight", "attn_v.weight"]),
+    ("ffn_up.weight", &["ffn_gate.weight", "ffn_up.weight"]),
 ];
+
+/// Names of layer tensors some converters write, and the ones used here.
+const RENAMED: [(&str, &str); 1] = [("ssm_dt", "ssm_dt.bias")];
+
+/// A draft layer kept beside the trunk: its tensors, and theirs in a layer
+/// behind it.
+const DRAFT: [(&str, &str); 4] = [
+    ("mtp.fc.weight", "nextn.eh_proj.weight"),
+    ("mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight"),
+    ("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight"),
+    ("mtp.norm.weight", "nextn.shared_head_norm.weight"),
+];
+
+/// Tensors of an image tower some files carry beside the language model,
+/// which text does not run through.
+const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 41] = [
+const UNDERSTOOD: [&str; 55] = [
     "vocab_size",
     "context_length",
     "embedding_length",
@@ -239,19 +292,32 @@ const UNDERSTOOD: [&str; 41] = [
     "ssm.state_size",
     "ssm.group_count",
     "ssm.time_step_rank",
+    // Where images go in the text, and how the tower that reads them is cut.
+    "image_token_id",
+    "image_token_index",
+    "vision_start_token_id",
+    "vision_end_token_id",
+    "spatial_merge_size",
+    "mrope_sections",
+    "rope.mrope_section",
+    "rope.mrope_interleaved",
+    // Read where they are used.
+    "rope.scaling_beta",
+    "expert_gating_func",
+    "attention.scale",
+    "embedding_scale",
+    "residual_scale",
+    "logit_scale",
 ];
 
 /// Metadata that is fine at the value that leaves the plain model.
-const NEUTRAL: [(&str, f64); 10] = [
-    ("expert_gating_func", 1.0),
+const NEUTRAL: [(&str, f64); 6] = [
     ("expert_weights_scale", 1.0),
     ("expert_group_count", 1.0),
     ("expert_group_used_count", 1.0),
     ("attention.causal", 1.0),
-    ("attention.scale", 1.0),
-    ("embedding_scale", 1.0),
-    ("residual_scale", 1.0),
-    ("logit_scale", 1.0),
+    // Value heads in the order the blocks read them.
+    ("ssm.v_head_reordered", 1.0),
     ("use_parallel_residual", 0.0),
 ];
 
@@ -296,7 +362,7 @@ impl Meta<'_> {
         for (k, v) in &self.f.metadata {
             let Some(key) = k.strip_prefix(self.arch).and_then(|k| k.strip_prefix('.')) else { continue };
             // Their own readers refuse what they do not know.
-            if UNDERSTOOD.contains(&key) || key.starts_with("ple.") || key.starts_with("rope.scaling.") {
+            if UNDERSTOOD.contains(&key) || ["ple.", "rope.scaling.", "vision.", "mm."].iter().any(|p| key.starts_with(p)) {
                 continue;
             }
             match NEUTRAL.iter().find(|(n, _)| *n == key) {
@@ -311,19 +377,19 @@ impl Meta<'_> {
             return Err(format!("rope.dimension_sections {sections:?} do not make up the {dim} rotated dimensions of plain text"));
         }
         let whose = format!("{} header", self.arch);
-        if let Some(s) = crate::attn_config::RopeScaling::from_gguf(self.f, self.arch) {
-            s.check(&whose)?;
-        }
         // The key is written only for architectures that window.
         let window = crate::attn_config::sliding_window_from_gguf(self.f, self.arch);
         crate::attn_config::check_sliding_window(window, true, self.size("context_length"), &whose)
     }
 }
 
-/// The names in a header, a stacked tensor's parts under their own.
+/// The names in a header as the blocks know them, a stacked tensor's parts
+/// under their own.
 struct Names<'a> {
     f: &'a GgufFile,
-    index: HashMap<&'a str, usize>,
+    /// One a tensor of the file.
+    names: Vec<Cow<'a, str>>,
+    index: HashMap<Cow<'a, str>, usize>,
 }
 
 /// `blk.7.attn_q.weight` → `(7, "attn_q.weight")`.
@@ -333,8 +399,25 @@ fn field(name: &str) -> Option<(usize, &str)> {
 }
 
 impl<'a> Names<'a> {
-    fn new(f: &'a GgufFile) -> Self {
-        Self { f, index: f.tensors.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect() }
+    /// `blocks`: the header's count, where a draft layer kept beside the
+    /// trunk goes.
+    fn new(f: &'a GgufFile, blocks: usize) -> Self {
+        let name = |n: &'a str| -> Cow<'a, str> {
+            if let Some((_, to)) = DRAFT.iter().find(|(from, _)| *from == n) {
+                return format!("blk.{blocks}.{to}").into();
+            }
+            if let Some((l, field)) = n.strip_prefix("mtp.layers.").and_then(|n| n.split_once('.'))
+                && let Ok(l) = l.parse::<usize>()
+            {
+                return format!("blk.{}.{field}", blocks + l).into();
+            }
+            match field(n).and_then(|(l, field)| Some((l, RENAMED.iter().find(|(from, _)| *from == field)?.1))) {
+                Some((l, to)) => format!("blk.{l}.{to}").into(),
+                None => n.into(),
+            }
+        };
+        let names: Vec<_> = f.tensors.iter().map(|t| name(&t.name)).collect();
+        Self { f, index: names.iter().cloned().enumerate().map(|(i, n)| (n, i)).collect(), names }
     }
 
     /// The shape of a tensor, ones dropped (a depthwise kernel's middle).
@@ -355,8 +438,22 @@ impl<'a> Names<'a> {
     fn stack(&self, l: usize, field: &str) -> Option<(usize, usize)> {
         STACKED.iter().find_map(|(whole, parts)| {
             let part = parts.iter().position(|p| *p == field)?;
-            Some((*self.index.get(format!("blk.{l}.{whole}").as_str())?, part))
+            let i = *self.index.get(format!("blk.{l}.{whole}").as_str())?;
+            self.stacks(l, whole).then_some((i, part))
         })
+    }
+
+    /// Whether `whole` of block `l`, which is there, is the stack: a
+    /// `DeltaNet` has one projection named like an attention's three, and a
+    /// feed-forward part's `up` holds its gate only when it is alone and
+    /// twice as high as `down` is wide.
+    fn stacks(&self, l: usize, whole: &str) -> bool {
+        let there = |field: &str| self.index.contains_key(format!("blk.{l}.{field}").as_str());
+        match whole {
+            "attn_qkv.weight" => !there("ssm_a"),
+            "ffn_up.weight" => !there("ffn_gate.weight") && self.dim(l, whole, 1).is_some_and(|h| self.dim(l, "ffn_down.weight", 0).is_some_and(|w| h == 2 * w)),
+            _ => true,
+        }
     }
 
     /// A layer's experts: their count and width, from a stacked bank or from
@@ -394,7 +491,8 @@ impl Features {
         }
         let m = Meta { f, arch };
         m.check()?;
-        let names = Names::new(f);
+        let blocks = m.need("block_count")?;
+        let names = Names::new(f, blocks);
         let table = names.dims("token_embd.weight").filter(|d| d.len() == 2).ok_or("no token table 'token_embd.weight'")?;
         let [hidden, vocab] = [table[0], table[1]].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
         if m.size("embedding_length").is_some_and(|h| h != hidden) {
@@ -405,8 +503,10 @@ impl Features {
         {
             return Err(format!("the tokenizer's {n} tokens do not fit the table's {vocab} rows"));
         }
-        let (blocks, drafts) = (m.need("block_count")?, m.size("nextn_predict_layers").unwrap_or(0));
-        let trunk = blocks.checked_sub(drafts).filter(|&n| n > 0).ok_or_else(|| format!("{drafts} draft layers leave no trunk of {blocks} blocks"))?;
+        let counted = m.size("nextn_predict_layers").unwrap_or(0);
+        let trunk = blocks.checked_sub(counted).filter(|&n| n > 0).ok_or_else(|| format!("{counted} draft layers leave no trunk of {blocks} blocks"))?;
+        // Some files keep them beside the trunk and do not count them.
+        let drafts = if counted == 0 { (0..).take_while(|d| names.has(blocks + d, "attn_norm.weight")).count() } else { counted };
         let eps = m.get("attention.layer_norm_rms_epsilon").and_then(GgufValue::as_f32).ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_rms_epsilon'"))?;
         let heads = m.per_layer("attention.head_count", 0).filter(|&h| h > 0).ok_or("the header has no attention.head_count")?;
         let head_dim = m.size("attention.key_length").unwrap_or(hidden / heads);
@@ -417,13 +517,46 @@ impl Features {
             Some("halves") => RopePairs::Halves,
             _ => facts.rope_pairs,
         };
-        let rope = Rotary {
+        let mut rope = Rotary {
             theta: m.get("rope.freq_base").and_then(GgufValue::as_f32).unwrap_or(10_000.0),
             dim: m.size("rope.dimension_count").unwrap_or(head_dim),
             pairs,
+            divide: None,
+            stored: names.index.contains_key("rope_freqs.weight"),
+            gain: 1.0,
         };
         if rope.dim < 2 || rope.dim > head_dim || !rope.dim.is_multiple_of(2) || !(rope.theta.is_finite() && rope.theta > 0.0) {
             return Err(format!("{} rotated dimensions at base {} in heads of {head_dim}", rope.dim, rope.theta));
+        }
+        let whose = format!("{arch} header");
+        let scaling = crate::attn_config::RopeScaling::from_gguf(f, arch).unwrap_or_default();
+        if let Some((divide, gain)) = scaling.factors(rope.dim, rope.theta, &whose)? {
+            if rope.stored {
+                return Err("the header scales the rotary frequencies and 'rope_freqs.weight' does too".into());
+            }
+            (rope.divide, rope.gain) = (Some(divide.into()), gain);
+        }
+        let mut max_positions = m.size("context_length");
+        // Past the trained context such a model also scales its queries by
+        // position, which no block does: it is run up to there.
+        if m.get("rope.scaling_beta").and_then(GgufValue::as_f32).is_some_and(|b| b != 0.0) {
+            max_positions = scaling.original_max_position_embeddings.or(max_positions);
+        }
+        let scale = |k: &str| -> Result<f32, String> {
+            // Zero is how a converter writes "none".
+            let v = m.get(k).and_then(GgufValue::as_f32).filter(|&v| v != 0.0).unwrap_or(1.0);
+            if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("the header's {k} is {v}")) }
+        };
+        let scales = Scales { table: scale("embedding_scale")?, part: scale("residual_scale")?, logits: scale("logit_scale")? };
+        if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
+            // Scores of `s q.k` instead of `q.k / sqrt(d)`: a factor on both
+            // rotated vectors, when all of each is rotated.
+            #[allow(clippy::cast_precision_loss)]
+            let by = scale("attention.scale")? * (head_dim as f32).sqrt();
+            if rope.dim != head_dim {
+                return Err("attention.scale with heads rotated in part is not implemented".into());
+            }
+            rope.gain *= by.sqrt();
         }
         let look = Look { m: &m, names: &names, hidden, heads, head_dim, renormalize: facts.renormalize };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
@@ -437,6 +570,7 @@ impl Features {
             vocab,
             eps: f64::from(eps),
             rope,
+            scales,
             layers,
             draft,
             drafts,
@@ -446,8 +580,14 @@ impl Features {
             out_norm,
             folded: None,
             eos: stops(f, &m),
-            max_positions: m.size("context_length"),
+            max_positions,
         };
+        if out.scales != Scales::NONE && (out.streams.is_some() || out.draft.is_some()) {
+            return Err(format!("{:?} beside residual streams or a draft layer is not implemented", out.scales));
+        }
+        if !out.rope().is_plain() && out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(Attention { indexer: Some(_), .. }))) {
+            return Err("scaled rotary frequencies under a sparse indexer are not implemented".into());
+        }
         out.folded = out.folds(f)?;
         out.places(f)?;
         // The draft graph's forward transforms no input: with weights of its
@@ -456,6 +596,12 @@ impl Features {
             out.draft = None;
         }
         Ok(out)
+    }
+
+    /// The rotation of every attention, as the header has it.
+    #[must_use]
+    pub fn rope(&self) -> Rope {
+        Rope { dim: self.rope.dim, theta: self.rope.theta, divide: self.rope.divide.clone(), gain: self.rope.gain }
     }
 
     /// The same model up to its final norm.
@@ -488,6 +634,9 @@ impl Features {
                 want(format!("{prefix}_inject.weight"), Kind::Matrix, &[wide, s.count]);
             }
         };
+        if self.rope.stored {
+            want("rope_freqs.weight".into(), Kind::Vector, &[self.rope.dim / 2]);
+        }
         match self.streams {
             Some(_) => mixer(&mut want, "output_hc", false),
             None => want(self.out_norm.into(), Kind::Vector, &[e]),
@@ -547,8 +696,11 @@ impl Features {
             };
             match layer.ffn {
                 FeedForward::Dense { width } => ffn(&mut t, "", width),
-                FeedForward::Routed { width, experts, shared, .. } => {
+                FeedForward::Routed { width, experts, shared, route, .. } => {
                     t("ffn_gate_inp.weight", Matrix, &[e, experts]);
+                    if route.biased {
+                        t("exp_probs_b.bias", Vector, &[experts]);
+                    }
                     t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                     t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
                     t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
@@ -601,13 +753,14 @@ impl Features {
     /// # Errors
     /// A tensor that is missing, of another shape, or not the model's.
     pub fn places(&self, f: &GgufFile) -> Result<Places, String> {
-        let names = Names::new(f);
+        let names = Names::new(f, self.layers.len() + if self.counts_drafts(f) { self.drafts } else { 0 });
         let mut out = Places::new();
         let mut taken: HashSet<usize> = HashSet::new();
-        // Rows of each stacked tensor its parts account for.
+        // Rows of each stacked tensor its parts so far account for.
         let mut stacked: BTreeMap<usize, u64> = BTreeMap::new();
         for w in self.tensors() {
-            if let Some(&i) = names.index.get(w.name.as_str()) {
+            let part = field(&w.name).and_then(|(l, field)| names.stack(l, field));
+            if let Some(&i) = names.index.get(w.name.as_str()).filter(|_| part.is_none()) {
                 let have = squeezed(&f.tensors[i].dims);
                 let elements = |d: &[u64]| d.iter().product::<u64>();
                 // A vector's only fact is its length (`[hidden, 1]`, a kernel).
@@ -623,15 +776,15 @@ impl Features {
                 out.insert(w.name, (i, None));
                 continue;
             }
-            let part = field(&w.name).and_then(|(l, field)| names.stack(l, field));
-            if let Some((i, part)) = part {
+            if let Some((i, _)) = part {
                 let (have, rows) = (&f.tensors[i].dims, w.dims[1]);
-                if have.len() != 2 || have[0] != w.dims[0] || have[1] < rows {
+                let end = stacked.entry(i).or_default();
+                let start = *end;
+                *end += rows;
+                if have.len() != 2 || have[0] != w.dims[0] || have[1] < *end {
                     return Err(format!("'{}' is {have:?}, its part '{}' is {:?}", f.tensors[i].name, w.name, w.dims));
                 }
-                *stacked.entry(i).or_default() += rows;
                 taken.insert(i);
-                let start = if part == 0 { 0 } else { have[1] - rows };
                 let at = |v: u64| usize::try_from(v).map_err(|e| e.to_string());
                 out.insert(w.name, (i, Some(at(start)?..at(start + rows)?)));
                 continue;
@@ -657,17 +810,23 @@ impl Features {
         }
         // Draft layers past the first repeat its fields and are not run.
         let trunk = self.layers.len();
-        let spare: HashSet<&str> = taken.iter().filter_map(|&i| field(&f.tensors[i].name)).filter(|(l, _)| *l == trunk).map(|(_, f)| f).collect();
-        let unknown = f.tensors.iter().enumerate().find(|(i, t)| {
+        let spare: HashSet<&str> = taken.iter().filter_map(|&i| field(&names.names[i])).filter(|(l, _)| *l == trunk).map(|(_, f)| f).collect();
+        let unknown = names.names.iter().enumerate().find(|(i, name)| {
             !taken.contains(i)
-                && !field(&t.name).is_some_and(|(l, field)| l > trunk && l < trunk + self.drafts && spare.contains(field))
-                    && !(self.output == Output::Hidden && t.name == "output.weight")
-                && !(self.draft.is_none() && field(&t.name).is_some_and(|(l, _)| l >= trunk && l < trunk + self.drafts))
+                && !IMAGE.iter().any(|p| name.starts_with(p))
+                && !field(name).is_some_and(|(l, field)| l > trunk && l < trunk + self.drafts && spare.contains(field))
+                    && !(self.output == Output::Hidden && *name == "output.weight")
+                && !(self.draft.is_none() && field(name).is_some_and(|(l, _)| l >= trunk && l < trunk + self.drafts))
         });
         match unknown {
-            Some((_, t)) => Err(format!("no block takes the tensor '{}' {:?}", t.name, t.dims)),
+            Some((i, _)) => Err(format!("no block takes the tensor '{}' {:?}", f.tensors[i].name, f.tensors[i].dims)),
             None => Ok(out),
         }
+    }
+
+    /// Whether `f`'s block count has the draft layers in it.
+    fn counts_drafts(&self, f: &GgufFile) -> bool {
+        f.architecture().and_then(|a| f.get(&format!("{a}.nextn_predict_layers"))).and_then(uint).is_some_and(|n| n > 0)
     }
 
     /// The rotated-basis contract of the header, resolved onto this model.
@@ -764,15 +923,24 @@ impl Look<'_> {
             _ => return Err(format!("blk.{l} has more than one token mixer ({})", self.fields(l))),
         };
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
-            (true, None) => FeedForward::Dense { width: self.names.dim(l, "ffn_gate.weight", 1).unwrap_or(0) },
+            (true, None) => FeedForward::Dense { width: self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0) },
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || experts < 2 || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
                 let shared = self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") });
-                let renormalize = self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.renormalize);
-                FeedForward::Routed { width, experts, top_k, renormalize, shared }
+                let route = Route {
+                    // llama.cpp's numbers.
+                    score: match self.m.size("expert_gating_func") {
+                        None | Some(0 | 1) => Score::Softmax,
+                        Some(2) => Score::Sigmoid,
+                        Some(other) => return Err(format!("expert_gating_func {other} is not implemented (softmax, sigmoid)")),
+                    },
+                    renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.renormalize),
+                    biased: has("exp_probs_b.bias"),
+                };
+                FeedForward::Routed { width, experts, top_k, route, shared }
             }
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };
@@ -782,13 +950,15 @@ impl Look<'_> {
     }
 
     fn fields(&self, l: usize) -> String {
-        let all: Vec<&str> = self.names.f.tensors.iter().filter_map(|t| field(&t.name)).filter(|(i, _)| *i == l).map(|(_, f)| f).collect();
+        let all: Vec<&str> = self.names.names.iter().filter_map(|n| field(n)).filter(|(i, _)| *i == l).map(|(_, f)| f).collect();
         if all.is_empty() { "no tensors at all".into() } else { all.join(", ") }
     }
 
     fn attention(&self, l: usize) -> Result<Attention, String> {
         let (n, d) = (self.heads, self.head_dim);
-        let kv = self.m.per_layer("attention.head_count_kv", l).filter(|&k| k > 0).unwrap_or(n);
+        // A list has no entry for a draft layer beside the trunk.
+        let seen = || self.names.dim(l, "attn_k.weight", 1).filter(|k| d > 0 && k.is_multiple_of(d)).map(|k| k / d);
+        let kv = self.m.per_layer("attention.head_count_kv", l).filter(|&k| k > 0).or_else(seen).unwrap_or(n);
         if d < 2 || !d.is_multiple_of(2) || !n.is_multiple_of(kv) {
             return Err(format!("blk.{l}: {n} heads of {d} over {kv} key/value heads"));
         }

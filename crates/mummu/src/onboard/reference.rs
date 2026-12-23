@@ -7,7 +7,7 @@
 use burn::nn::Linear;
 use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 
-use super::ir::{Block, Gate, Graph, Head};
+use super::ir::{Block, Graph, Head};
 use super::run::{GraphCache, NodeState, PleState};
 use crate::models::CausalLm;
 use crate::nn::{ExpertWeights, PositionTables, causal_mask, rope_tables};
@@ -67,8 +67,8 @@ impl CausalLm for Reference<'_> {
                     if *inverse { c.inverse(x(0)) } else { c.forward(x(0)) }
                 }
                 Block::Attn { attn, shape, rope, state, had, .. } => {
-                    let rope = rope.expect("rotary attention");
-                    let (cos, sin) = rope_tables(t, past, rope.dim, rope.theta, device);
+                    let rope = rope.as_ref().expect("rotary attention");
+                    let (cos, sin) = rope.tables(t, past, device);
                     let sparse = kept.take();
                     let causal = sparse.is_none();
                     let mask = sparse.or_else(|| (t > 1).then(|| causal_mask(t, past, device)));
@@ -90,8 +90,7 @@ impl CausalLm for Reference<'_> {
                 }
                 Block::Routed(r) => {
                     let h = flat(x(0));
-                    let Gate::Softmax { norm_topk_prob } = r.route;
-                    let routing = crate::nn::softmax_route(&r.router, h.clone(), r.n_experts, r.top_k, norm_topk_prob);
+                    let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
                     let width = h.dims()[1];
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
                     let mut sum = vec![0f32; all.len()];
@@ -114,6 +113,7 @@ impl CausalLm for Reference<'_> {
                     row(y)
                 }
                 Block::Add => x(0).add(x(1)),
+                Block::Scale(by) => x(0).mul_scalar(*by),
                 Block::HcExpand { streams } => Tensor::cat(vec![x(0); *streams], 2),
                 Block::HcMix(hc) => match hc.mix(x(0)) {
                     (mixed, Some(inject)) => Tensor::cat(vec![mixed, inject], 2),

@@ -54,7 +54,7 @@ pub mod refarith;
 #[cfg(test)]
 pub mod routing;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Routing, SeqLayout, route_logits, softmax_route, SeqState,
+    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, Routing, Score, SeqLayout, route_by, route_logits, softmax_route, SeqState,
     route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     trace_layer, trace_us,
@@ -62,7 +62,7 @@ pub use moe::{
 pub use packed_gemv::{
     Q4GemmOps, Q4GemvOps, Q4HeadOps, Q4RangeOps, packed_gemv_enabled, project_ranges, project_ranges_param, try_q4s_gemv, try_q4s_head,
 };
-pub use rope::{apply_rope, rope_tables, rotate_half};
+pub use rope::{Rope, apply_rope, rope_tables, rotate_half};
 
 /// An `RMSNorm` over `dim` at epsilon `eps` — the one constructor every
 /// model's norms come from.

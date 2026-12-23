@@ -60,7 +60,7 @@ fn stored(t: &Toy) -> Vec<(String, Vec<u64>, Vec<f32>)> {
 /// What `Features` says, but for the rotation (which does not compare).
 fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
-        (x.hidden, x.vocab, x.eps, x.rope, x.layers.clone(), x.draft, x.drafts),
+        (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
     )
 }
@@ -148,19 +148,130 @@ fn what_no_block_takes_is_refused_by_name() {
 fn settings_no_block_honours_are_refused() {
     let t = Toy::plain();
     let k = |s: &str| format!("{}.{s}", t.arch);
-    for (key, v) in [("logit_scale", 0.25), ("residual_scale", 0.5), ("embedding_scale", 12.0)] {
-        let e = refused(t.header().kv_f32(&k(key), v), stored(&t));
-        assert!(e.contains(key), "{e}");
-        // At the value that leaves the plain model it says nothing.
-        load(&write(t.header().kv_f32(&k(key), 1.0), stored(&t), false));
-    }
-    let e = refused(t.header().kv_str(&k("rope.scaling.type"), "yarn"), stored(&t));
-    assert!(e.contains("yarn"), "{e}");
+    let e = refused(t.header().kv_f32(&k("expert_weights_scale"), 0.5), stored(&t));
+    assert!(e.contains("expert_weights_scale"), "{e}");
+    // At the value that leaves the plain model it says nothing.
+    load(&write(t.header().kv_f32(&k("expert_weights_scale"), 1.0), stored(&t), false));
+    let e = refused(t.header().kv_str(&k("rope.scaling.type"), "longrope"), stored(&t));
+    assert!(e.contains("longrope"), "{e}");
+    let streams = Toy::streams();
+    let e = refused(streams.header().kv_f32(&format!("{}.residual_scale", streams.arch), 0.5), stored(&streams));
+    assert!(e.contains("residual streams"), "{e}");
     let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
     assert!(e.contains("128"), "{e}");
     load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
     let e = refused(Toy { arch: "gemma2", ..t.clone() }.header(), stored(&t));
     assert!(e.contains("gemma2"), "{e}");
+}
+
+/// The constants a header puts on the table, the parts and the logits,
+/// against the same constants multiplied into the weights where that says the
+/// same: a table twice as large, and a head half as large.
+#[test]
+fn scales_are_the_constants_they_say() {
+    let _path = steady();
+    let t = Toy::plain();
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let times = |field: &str, by: f32| {
+        let mut all = stored(&t);
+        all.iter_mut().filter(|(n, ..)| n.ends_with(field)).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= by));
+        logits(&load(&write(t.header(), all, false)))
+    };
+    let says = |key: &str, v: f32| logits(&load(&write(t.header().kv_f32(&k(key), v), stored(&t), false)));
+    near("table", &times("token_embd.weight", 2.0), &says("embedding_scale", 2.0));
+    let mut all = stored(&t);
+    all.iter_mut().filter(|(n, ..)| n == "output.weight").for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.25));
+    near("logits", &logits(&load(&write(t.header(), all, false))), &says("logit_scale", 4.0));
+    // A part's output is linear in the last matrix of each.
+    let mut all = stored(&t);
+    let last = |n: &str| n.ends_with("attn_output.weight") || n.ends_with("ffn_down.weight");
+    all.iter_mut().filter(|(n, ..)| last(n)).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.5));
+    near("parts", &logits(&load(&write(t.header(), all, false))), &says("residual_scale", 0.5));
+    // Scores are linear in the queries: 1/sqrt(32) is what they had.
+    let mut all = stored(&t);
+    all.iter_mut().filter(|(n, ..)| n.contains("attn_q.")).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.5));
+    near("scores", &logits(&load(&write(t.header(), all, false))), &says("attention.scale", 0.5 / 32f32.sqrt()));
+}
+
+/// Divisors the header asks for are those a file may hold as a tensor.
+#[test]
+fn scaled_frequencies_are_the_divisors_they_stand_for() {
+    let _path = steady();
+    let t = Toy::tied();
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let mut all = stored(&t);
+    all.push(("rope_freqs.weight".into(), vec![16], vec![3.0; 16]));
+    let stored_ones = logits(&load(&write(t.header(), all.clone(), false)));
+    let header = || t.header().kv_str(&k("rope.scaling.type"), "linear").kv_f32(&k("rope.scaling.factor"), 3.0);
+    near("linear", &stored_ones, &logits(&load(&write(header(), stored(&t), false))));
+    let plain = logits(&load(&t.file(false)));
+    assert!(plain.iter().zip(&stored_ones).any(|(a, b)| (a - b).abs() > 1e-3), "the divisors matter");
+    // Both at once is one too many.
+    let e = refused(header(), all);
+    assert!(e.contains("rope_freqs.weight"), "{e}");
+}
+
+/// The three projections of an attention in one matrix, and a gate stacked on
+/// its `up`, load as the parts they are.
+#[test]
+fn an_attention_in_one_matrix_loads_as_three() {
+    let _path = steady();
+    let mut t = Toy::plain();
+    t.x.layers.iter_mut().for_each(|l| if let Mixer::Attention(a) = &mut l.mixer { a.bias = false });
+    for blocks in [false, true] {
+        let mut all = stored(&t);
+        for l in 0..t.x.layers.len() {
+            for (whole, parts) in [("attn_qkv", &["attn_q", "attn_k", "attn_v"][..]), ("ffn_up", &["ffn_gate", "ffn_up"])] {
+                let mut take = |f: &str| {
+                    let i = all.iter().position(|(n, ..)| *n == format!("blk.{l}.{f}.weight")).unwrap();
+                    all.remove(i)
+                };
+                let parts: Vec<_> = parts.iter().map(|p| take(p)).collect();
+                let dims = vec![parts[0].1[0], parts.iter().map(|p| p.1[1]).sum()];
+                all.push((format!("blk.{l}.{whole}.weight"), dims, parts.into_iter().flat_map(|p| p.2).collect()));
+            }
+        }
+        near("one matrix", &logits(&load(&t.file(blocks))), &logits(&load(&write(t.header(), all, blocks))));
+    }
+}
+
+/// A file with an image tower and a draft layer of its own naming loads as
+/// the text model and the draft layer it holds.
+#[test]
+fn an_image_tower_is_left_and_a_draft_layer_beside_the_trunk_is_found() {
+    let _path = steady();
+    let t = Toy::delta_draft();
+    let trunk = t.x.layers.len();
+    let plain = Toy::delta();
+    let mut all = stored(&t);
+    for (name, ..) in &mut all {
+        let draft = format!("blk.{trunk}.");
+        if let Some(field) = name.strip_prefix(&draft) {
+            *name = match field {
+                "nextn.eh_proj.weight" => "mtp.fc.weight".into(),
+                "nextn.enorm.weight" => "mtp.pre_fc_norm_embedding.weight".into(),
+                "nextn.hnorm.weight" => "mtp.pre_fc_norm_hidden.weight".into(),
+                "nextn.shared_head_norm.weight" => "mtp.norm.weight".into(),
+                f => format!("mtp.layers.0.{f}"),
+            };
+        }
+        if let Some(l) = name.strip_suffix(".ssm_dt.bias") {
+            *name = format!("{l}.ssm_dt");
+        }
+    }
+    all.push(("v.blk.0.attn_q.weight".into(), vec![4, 4], vec![0.0; 16]));
+    all.push(("mm.norm.weight".into(), vec![4], vec![0.0; 4]));
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let header = || plain.header().kv_u32(&k("image_token_id"), 5).kv_u32(&k("vision.block_count"), 1);
+    let path = write(header(), all.clone(), false);
+    let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap();
+    assert_eq!(told(&x), told(&t.x));
+    let (want, got) = (t.graph(&host()), load(&path));
+    near("trunk", &logits(&want), &logits(&got));
+    assert!(got.mtp.is_some());
+    all.push(("mtp.layers.0.attn_mystery.weight".into(), vec![4, 4], vec![0.0; 16]));
+    let e = refused(header(), all);
+    assert!(e.contains("mtp.layers.0.attn_mystery.weight"), "{e}");
 }
 
 /// Matrices a converter stacked into one tensor load as the parts they are,
@@ -407,8 +518,8 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
     let t = Toy::tied();
     let why = |more: &str| onboard_dir(&checkpoint(&t, &config(&t, more)), &host()).err().expect("refused").to_string();
     for (more, says) in [
-        (r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#, "linear"),
-        (r#", "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0}"#, "yarn"),
+        (r#", "rope_scaling": {"type": "dynamic", "factor": 2.0}"#, "dynamic"),
+        (r#", "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0}"#, "yarn"),
         (r#", "rope_parameters": {"rope_type": "default", "rope_theta": 5000.0}"#, "twice"),
         (r#", "sliding_window": 128"#, "128"),
         (r#", "sliding_window": 128, "use_sliding_window": true"#, "128"),
@@ -418,6 +529,11 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
         let e = why(more);
         assert!(e.contains(says), "{more}: {e}");
     }
+    // Scaled frequencies are the header's.
+    let dir = checkpoint(&t, &config(&t, r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#));
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let same = t.header().kv_str(&k("rope.scaling.type"), "linear").kv_f32(&k("rope.scaling.factor"), 2.0);
+    near("linear", &logits(&load(&write(same, stored(&t), false))), &logits(&onboard_dir(&dir, &host()).unwrap()));
 }
 
 /// Feature tests read these off the graph or the header, not off a name.
@@ -460,6 +576,8 @@ fn family_names_appear_in_the_table_only() {
             // Tests may name a model; they stand last in a file.
             let end = ["mod ", "pub(crate) mod ", "pub mod "].iter().filter_map(|m| text.find(&format!("#[cfg(test)]\n{m}"))).min();
             let code = &text[..end.unwrap_or(text.len())];
+            // `llama3` is also what a header calls one way of scaling frequencies.
+            let code = code.replace("\"llama3\"", "");
             for (i, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                 let named = ["\"qwen", "\"lfm", "\"olmoe", "\"llama", "\"gemma", "\"mistral", "qwen4exp."].iter().find(|n| line.contains(**n));
                 assert!(named.is_none(), "{name}:{}: {line}", i + 1);
