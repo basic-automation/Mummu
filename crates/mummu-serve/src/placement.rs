@@ -2435,7 +2435,7 @@ pub(super) fn before_request(
         // The library's placement: weights go home until this context, and
         // the tower if it is still to come, fit beside the rest.
         let tower = if needs_tower && !super::tower_resident() { super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst) } else { 0 };
-        if m.backend != BackendChoice::Cpu && mummu::onboard::place::before_request(m.lm.graph_mut(), ctx, tower) {
+        if m.backend != BackendChoice::Cpu && mummu::home::HOME.run(|| mummu::onboard::place::before_request(m.lm.graph_mut(), ctx, tower)) {
             weights_moved();
         }
         return None;
@@ -2453,7 +2453,7 @@ pub(super) fn before_request(
             // not fit even at the narrowest chunk makes the repair below move
             // layers to the host.
             live.fit_prefill_chunk(ctx, needs_tower);
-            if let Err(e) = replan_and_apply(live, lm, ctx, needs_tower, false) {
+            if let Err(e) = mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, needs_tower, false)) {
                 eprintln!("[mummu-serve] placement: could not re-place before the request: {e}");
             }
             (live.backend != BackendChoice::Cpu).then(|| pool(live.backend).1)
@@ -2671,7 +2671,7 @@ fn tick() {
             } else if on_card {
                 // Idle: follow the card's room and the measured use.
                 let (lm, backend) = (&mut m.lm, m.backend);
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::onboard::place::idle(lm.graph_mut()))) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::home::HOME.run(|| mummu::onboard::place::idle(lm.graph_mut())))) {
                     Ok(true) => weights_moved(),
                     Ok(false) => {}
                     Err(p) => failure = Some((key.display().to_string(), backend, crate::recovery::payload_text(&*p))),
@@ -2690,7 +2690,7 @@ fn tick() {
             .map(|live| {
                 live.reprobe(open);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    replan_and_apply(live, lm, ctx, false, true)
+                    mummu::home::HOME.run(|| replan_and_apply(live, lm, ctx, false, true))
                 }));
                 (live.model.clone(), live.backend, outcome)
             });

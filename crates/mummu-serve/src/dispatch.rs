@@ -45,7 +45,11 @@ impl AnyLm {
         on_token: impl OnToken,
         constraint: Option<&mut dyn mummu::constrain::Constraint>,
     ) -> Result<Generated, String> {
-        decode_captured(self.graph(), prompt_ids, max_tokens, opts, device, reuse, on_token, constraint).await
+        // On the stream the weights were loaded on, whichever thread this
+        // request got (`mummu::home`).
+        mummu::home::HOME
+            .poll_on(async { decode_captured(self.graph(), prompt_ids, max_tokens, opts, device, reuse, on_token, constraint).await })
+            .await
     }
 }
 

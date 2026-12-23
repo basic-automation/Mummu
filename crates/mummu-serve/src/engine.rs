@@ -3213,7 +3213,7 @@ fn load_for_slot(
     let device = device_of(plan.backend);
     let mark = recovery::mark();
     let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        load_any(spec, models_root, &device, plan.backend)
+        mummu::home::HOME.run(|| load_any(spec, models_root, &device, plan.backend))
     }));
     #[cfg(feature = "fault-injection")]
     crate::fault::during_load();

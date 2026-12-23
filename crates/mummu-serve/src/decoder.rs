@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use mummu::batch::{Admission, Batcher, Event, SeqId};
 use mummu::cache::SlotGuard;
+use mummu::home::HOME;
 use mummu::capture::{StaticDecode, StepMode};
 use mummu::constrain::Constraint;
 use mummu::decode::{Cancel, Finish, SamplerOptions};
@@ -313,6 +314,8 @@ struct Thread {
 }
 
 impl Thread {
+    // Every touch of the device on the model's stream. The registry lock is
+    // only ever taken inside HOME, never the other way round.
     fn run(mut self, rx: &mpsc::Receiver<Msg>) {
         loop {
             if self.held.is_none() {
@@ -323,7 +326,7 @@ impl Thread {
                     .and_then(|c| c.idle_since)
                     .map_or(KEEP_IDLE, |t| KEEP_IDLE.saturating_sub(t.elapsed()));
                 match rx.recv_timeout(wait.max(Duration::from_millis(10))) {
-                    Ok(msg) => self.handle(msg),
+                    Ok(msg) => HOME.run(|| self.handle(msg)),
                     Err(RecvTimeoutError::Timeout) => {
                         if self
                             .cached
@@ -331,7 +334,7 @@ impl Thread {
                             .and_then(|c| c.idle_since)
                             .is_some_and(|t| t.elapsed() >= KEEP_IDLE)
                         {
-                            self.drop_cache("idle");
+                            HOME.run(|| self.drop_cache("idle"));
                         }
                     }
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -339,7 +342,7 @@ impl Thread {
                 continue;
             }
             while let Ok(msg) = rx.try_recv() {
-                self.handle(msg);
+                HOME.run(|| self.handle(msg));
             }
             if self
                 .held
@@ -348,8 +351,8 @@ impl Thread {
             {
                 drain();
             }
-            self.step();
-            self.maybe_end(rx);
+            HOME.run(|| self.step());
+            HOME.run(|| self.maybe_end(rx));
         }
     }
 

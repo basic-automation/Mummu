@@ -68,8 +68,19 @@ fn reuse_equals_fresh(path: &str) {
     let short_reused = greedy(&g, &short, 48, &dev);
     assert_eq!(short_reused, short_fresh, "a reused session decodes what a fresh one does");
 
+    // Requests that fit the recorded graph replay it as it is: nothing is
+    // recorded or grown in between, so it sees the new request only if the
+    // state was written into the buffers it recorded.
+    let others: Vec<Vec<u32>> = (1..4).map(|k| (0..12 + k).map(|i| 3000 * k + i * 11).collect()).collect();
+    let reused: Vec<Vec<u32>> = others.iter().map(|p| greedy(&g, p, 24, &dev)).collect();
+
     // Moving the model invalidates its parked session: a fresh one.
     let g2 = Box::new(*g);
     let long_fresh = greedy(&g2, &long, 32, &dev);
     assert_eq!(long_reused, long_fresh, "reuse after another prompt decodes what a fresh session does");
+    let mut g = g2;
+    for (p, reused) in others.iter().zip(&reused) {
+        g = Box::new(*g);
+        assert_eq!(*reused, greedy(&g, p, 24, &dev), "a replayed graph reads the new request's state");
+    }
 }

@@ -27,6 +27,7 @@ use burn::tensor::{Device, Tensor, TensorData};
 use super::ir::{Block, Graph, RoutedFfn};
 use super::rehome::{self, Away, Copies, Part};
 use crate::nn::ExpertPool;
+use crate::home::{current_stream, on_stream};
 use crate::nn::placement::{self as plan, Arm, Devices, Held, Link, Plan, Problem, RACED, Rates, Row, Usage};
 
 /// Context the idle reserve covers; a longer request makes its own room.
@@ -57,6 +58,11 @@ pub struct State {
     device: Device,
     /// Empty when the loader put the trunk on the device itself.
     parts: Vec<(Of, Part)>,
+    /// The device stream every copy is made and dropped on: the served
+    /// model's ([`crate::home`]). A copy another stream made would fence a
+    /// recorded decode step, and memory freed on another stream stays with a
+    /// pool nothing uploads from.
+    stream: u64,
     away: Vec<Option<Away>>,
     copies: Copies,
     links: Vec<Link>,
@@ -98,8 +104,10 @@ pub struct State {
 /// its copies held go back to the driver, not to a pool nothing uses.
 impl Drop for State {
     fn drop(&mut self) {
-        self.away.clear();
-        hand_back(&self.device);
+        on_stream(self.stream, || {
+            self.away.clear();
+            crate::backend::return_memory(&self.device);
+        });
     }
 }
 
@@ -198,27 +206,15 @@ impl State {
 /// The card's total and free bytes, by the driver. Pages this process's
 /// allocator holds empty are not free: they are the wrong size for a row or
 /// a head's logits, and counting them left 331 MiB of a 2.2 GiB reserve
-/// (Qwen4-35B). What is to be counted is handed back first ([`hand_back`]).
+/// (Qwen4-35B). What is to be counted is handed back first ([`crate::backend::return_memory`]).
 fn card() -> Option<(u64, u64)> {
     crate::vram::memory().map(|m| (m.total, m.free))
 }
 
-/// Return the empty pages of this thread's pool and of the worker's.
-fn hand_back(device: &Device) {
-    crate::backend::return_memory(device);
-    worker().install(|| crate::backend::return_memory(device));
-}
-
-/// The one thread device copies are made and dropped on: an allocator pool
-/// belongs to the thread that used it, so memory freed elsewhere would stay
-/// with a pool nothing uploads from.
-fn worker() -> &'static rayon::ThreadPool {
-    static W: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
-    W.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(1).thread_name(|_| "mummu-place".into()).build().expect("the placement thread"))
-}
-
 /// The run device as [`Devices`].
 struct Card<'a> {
+    /// [`State::stream`].
+    stream: u64,
     g: &'a mut Graph,
     pool: Option<Arc<ExpertPool>>,
     device: Device,
@@ -239,7 +235,7 @@ impl<'a> Card<'a> {
     fn new(g: &'a mut Graph, st: &'a mut State, rows: &'a [Row], room: u64) -> Self {
         let (keep, bytes) = (st.keep_free().unwrap_or(u64::MAX), st.held_bytes());
         let pool = pool_of(g);
-        Self { g, pool, device: st.device.clone(), parts: &st.parts, away: &mut st.away, copies: &mut st.copies, rows, room, keep, bytes, sent: (0, 0.0) }
+        Self { stream: st.stream, g, pool, device: st.device.clone(), parts: &st.parts, away: &mut st.away, copies: &mut st.copies, rows, room, keep, bytes, sent: (0, 0.0) }
     }
 }
 
@@ -268,10 +264,10 @@ impl Devices for Card<'_> {
         if let Some((of, part)) = self.parts.get(item) {
             let g = graph_of(self.g, *of).ok_or("the drafting graph is in use")?;
             let copies = &mut *self.copies;
-            self.away[item] = Some(worker().install(|| rehome::send(g, part, device, copies))?);
+            self.away[item] = Some(on_stream(self.stream, || rehome::send(g, part, device, copies))?);
         } else {
             let (pool, row) = (self.pool.as_deref().ok_or("no pool")?, item - self.parts.len());
-            worker().install(|| pool.set_resident(row, experts, device))?;
+            on_stream(self.stream, || pool.set_resident(row, experts, device))?;
         }
         let b = self.rows[item].unit_bytes * experts.len() as u64;
         self.bytes += b;
@@ -283,7 +279,7 @@ impl Devices for Card<'_> {
     fn release(&mut self, item: usize) {
         if let Some((of, part)) = self.parts.get(item) {
             if let (Some(away), Some(g)) = (self.away[item].take(), graph_of(self.g, *of)) {
-                worker().install(|| rehome::recall(g, part, away));
+                on_stream(self.stream, || rehome::recall(g, part, away));
                 self.bytes = self.bytes.saturating_sub(self.rows[item].bytes());
             }
             return;
@@ -292,12 +288,12 @@ impl Devices for Card<'_> {
         let Some(pool) = self.pool.as_deref() else { return };
         let held = pool.bank(row).map_or(0, |b| b.len()) as u64;
         let device = &self.device;
-        let _ = worker().install(|| pool.set_resident(row, &[], device));
+        let _ = on_stream(self.stream, || pool.set_resident(row, &[], device));
         self.bytes = self.bytes.saturating_sub(held * self.rows[item].unit_bytes);
     }
 
     fn settle(&mut self) {
-        hand_back(&self.device);
+        on_stream(self.stream, || crate::backend::return_memory(&self.device));
     }
 }
 
@@ -646,7 +642,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
     }
     // A trunk its loader put there has to have landed to be counted.
     let _ = Device::sync(device);
-    hand_back(device);
+    crate::backend::return_memory(device);
     let mut classes = Vec::new();
     let mut rows = describe_parts(g, &parts, device, &mut classes);
     let pool_rows = pool.as_ref().map_or_else(Vec::new, |p| describe_rows(g, p, &mut classes));
@@ -655,6 +651,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
     let t = parts.len();
     let mut st = State {
         links: parts.iter().enumerate().map(|(i, (_, p))| Link { part: i, row: p.row.map(|r| r + t) }).collect(),
+        stream: current_stream(),
         away: (0..t).map(|_| None).collect(),
         copies: Copies::default(),
         parts,
@@ -762,7 +759,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) {
         }
     }
     st.held = held;
-    hand_back(&st.device);
+    on_stream(st.stream, || crate::backend::return_memory(&st.device));
     if crate::trace::on("place") {
         eprintln!("[place] free {} -> {} MiB for {} MiB held", before >> 20, card().map_or(0, |c| c.1) >> 20, st.held_bytes() >> 20);
     }
@@ -957,10 +954,10 @@ pub(super) fn make_room(g: &Graph, ctx: usize) {
     let held: Held = st.held.iter().enumerate().map(|(i, h)| h.clone().filter(|_| i >= t)).collect();
     let out = plan::shed(&rows, &st.rates, &held, 0, st.held_bytes() - room);
     for l in out {
-        let _ = worker().install(|| pool.set_resident(l - t, &[], &st.device));
+        let _ = on_stream(st.stream, || pool.set_resident(l - t, &[], &st.device));
         st.held[l] = None;
     }
-    hand_back(&st.device);
+    on_stream(st.stream, || crate::backend::return_memory(&st.device));
     st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
     eprintln!("[mummu] placement: a {ctx}-token context needs the room, experts went home");
     st.say();

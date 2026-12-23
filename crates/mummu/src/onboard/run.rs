@@ -399,10 +399,13 @@ impl Graph {
             let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
             // The worker is another thread: the every-row scope of
             // `forward_rows` (a thread-local) goes with the forward.
+            // So does the caller's device stream (a split graph has host
+            // threads and runs on an accelerator).
             let all = crate::models::AllRows::active();
+            let stream = crate::home::current_stream();
             return p.install(|| {
                 let _rows = crate::models::AllRows::carry(all);
-                let run = || self.run_scoped(ids, embeds, past, cache, device, until);
+                let run = || crate::home::on_stream(stream, || self.run_scoped(ids, embeds, past, cache, device, until));
                 if team { crate::flex::team::scoped(run) } else { run() }
             });
         }
