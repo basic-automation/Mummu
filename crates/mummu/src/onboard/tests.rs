@@ -34,8 +34,13 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
         assert!(max < 1e-4, "max |Δlogit| {max} at past {past}");
     }
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let ga = rt.block_on(old.greedy_generate(&prompt, 24, &device)).unwrap();
-    let gb = rt.block_on(new.greedy_generate(&prompt, 24, &device)).unwrap();
+    // The driver both use, at exact acceptance: a lossy pick some tune cached
+    // for a toy of this shape keeps near-tie drafts on one side only.
+    let greedy = crate::decode::SamplerOptions::greedy();
+    let go = |_| std::ops::ControlFlow::Continue(());
+    let auto = crate::spec::Mode::Auto;
+    let ga = rt.block_on(crate::decode::speculative_loop_with(old, &prompt, 24, &greedy, &device, go, auto, Some(0))).unwrap().ids;
+    let gb = rt.block_on(crate::decode::speculative_loop_with(new, &prompt, 24, &greedy, &device, go, auto, Some(0))).unwrap().ids;
     assert_eq!(ga, gb, "greedy sequences differ");
 }
 
