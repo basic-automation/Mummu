@@ -76,6 +76,52 @@ async fn qwen35_q8_agrees_with_f32_and_stays_correct() {
     );
 }
 
+/// A prompt on the CPU through the fused host delta-net and through the
+/// tensor form it replaced there: the same next-token distribution, then a
+/// few decode steps from each state, on real weights. Prints both times.
+#[test]
+#[ignore = "needs multi-GB local weights (MUMMU_QWEN35_GGUF)"]
+fn a_host_prompt_agrees_with_the_tensor_delta_net() {
+    let path = gguf_path().expect("set MUMMU_QWEN35_GGUF to a qwen35 GGUF file");
+    let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
+    let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");
+    drop(f);
+    let text = mummu::auto::LM_SAMPLE_TEXT.repeat(4);
+    let ids = tok.encode(text.as_str(), false).expect("encodes").get_ids().to_vec();
+    let ids = &ids[..ids.len().min(515)];
+    let (prompt, next) = ids.split_at(ids.len() - 3);
+    let device = mummu::backend::cpu_device();
+    let quant = mummu::quant::QuantPolicy::Q8;
+    let m = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options { quant }).expect("load").graph;
+    // Log-probabilities after the prompt and after each token of `next`.
+    let run = |tensor: bool| {
+        mummu::flex::gdn::force_disable(tensor);
+        let mut cache = m.new_cache();
+        let mut at = 0;
+        let rows: Vec<Vec<f64>> = std::iter::once(prompt)
+            .chain(next.chunks(1))
+            .map(|ids| {
+                let start = std::time::Instant::now();
+                let row = m.forward(ids, at, &mut cache, &device).into_data().try_to_vec::<f32>().expect("f32 logits");
+                eprintln!("[real_qwen35/host] tensor {tensor}: {} tokens in {:.0} ms", ids.len(), start.elapsed().as_secs_f64() * 1e3);
+                at += ids.len();
+                let peak = row.iter().copied().fold(f32::MIN, f32::max);
+                let sum = row.iter().map(|v| f64::from(v - peak).exp()).sum::<f64>().ln();
+                row.iter().map(|v| f64::from(v - peak) - sum).collect()
+            })
+            .collect();
+        mummu::flex::gdn::force_disable(false);
+        rows
+    };
+    run(false); // warm
+    let (fused, tensor) = (run(false), run(true));
+    for (i, (a, b)) in fused.iter().zip(&tensor).enumerate() {
+        let kl: f64 = b.iter().zip(a).map(|(b, a)| b.exp() * (b - a)).sum();
+        eprintln!("[real_qwen35/host] row {i}: KL {kl:.2e}");
+        assert!(kl.abs() < 1e-3, "row {i}: the host paths disagree, KL {kl}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "needs multi-GB local weights (MUMMU_QWEN35_GGUF)"]
 async fn qwen35_greedy_decodes_coherent_text_on_default_device() {
