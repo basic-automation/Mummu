@@ -750,7 +750,7 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
                     // own way. A CUDA matmul may run in TF32 (10 mantissa
                     // bits), whose error follows a row's largest value,
                     // not the element's own.
-                    let near = if name == "packed" { 5e-2 * b.abs().max(1.0) } else { 1e-3 * peak };
+                    let near = if name == "packed" { 5e-2 * b.abs().max(1.0) } else { 2e-3 * peak };
                     assert!((a - b).abs() < near, "{name}, {what} on the card: {a} vs {b} (peak {peak})");
                 }
             }

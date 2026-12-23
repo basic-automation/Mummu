@@ -1,6 +1,6 @@
 //! Teacher-forced logits of `auto::LM_SAMPLE_TEXT`, one decode step per
 //! token, dumped as raw f32 `[tokens, vocab]`: `load-logits <gguf> <out.bin>
-//! [float]`. Compares two builds' loads (KL / NLL / argmax against the
+//! [float|blocks] [cuda]`. Compares two builds' loads (KL / NLL / argmax against the
 //! same dump of a reference); `float` dequantizes every weight to f32. Also
 //! prints the text's perplexity and a greedy continuation, to hold against
 //! llama.cpp's on the same file. `<gguf>` may be a checkpoint directory.
@@ -10,7 +10,11 @@ fn logits(t: burn::tensor::Tensor<2>) -> Vec<f32> {
 }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let dev = mummu::backend::cpu_device();
+    let dev = match a.get(4).map(String::as_str) {
+        #[cfg(feature = "cuda")]
+        Some("cuda") => mummu::backend::cuda_device(),
+        _ => mummu::backend::cpu_device(),
+    };
     let path = std::path::Path::new(&a[1]);
     let load = || {
         if path.is_dir() {
