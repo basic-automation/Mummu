@@ -11,7 +11,7 @@
 //! and the weight goes into the matmul as stored.
 
 use burn::nn::Linear;
-use burn::tensor::{DType, Device, Tensor};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use mummu_num::f32_from_usize;
 
 /// `[b, t, in]` → `[b, t, out]`.
@@ -45,16 +45,50 @@ pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
 }
 
 /// Three projections of the same decode row `x [1, in]` in one kernel, when
-/// all three are accelerator k-quant sites at native precision (an
-/// attention's q/k/v); `None` otherwise, and the caller runs them apart.
+/// all three are k-quant sites at native precision (an attention's q/k/v);
+/// `None` otherwise, and the caller runs them apart.
 pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>) -> Option<[Tensor<2>; 3]> {
     if x.dims()[0] != 1 || super::refarith::enabled() {
         return None;
     }
     let [a, b, c] = lins.map(|l| super::kquant::site(&l.weight.id));
     let (a, b, c) = (a?, b?, c?);
+    if crate::backend::is_flex(a.device()) {
+        let (device, dtype) = (x.device(), x.dtype());
+        let ys = super::kquant::products_row(&[&a, &b, &c], &host_row(x)?)?;
+        let mut ys = ys.into_iter().zip(lins).map(|(y, l)| {
+            let y = Tensor::from_data(TensorData::new(y, [1, l.weight.dims()[1]]), (&device, dtype));
+            match &l.bias {
+                Some(b) => y + b.val().unsqueeze_dim(0),
+                None => y,
+            }
+        });
+        return Some([ys.next()?, ys.next()?, ys.next()?]);
+    }
     let ws = [a.gpu_native()?, b.gpu_native()?, c.gpu_native()?];
     super::kquant_gpu::GpuWeight::gemv3(ws, lins.map(|l| l.bias.as_ref().map(|b| b.val())), x.clone())
+}
+
+/// The values of `x` where it is one f32 row on the host.
+fn host_row(x: &Tensor<2>) -> Option<Vec<f32>> {
+    (x.dims()[0] == 1 && x.dtype() == DType::F32 && crate::backend::is_flex(&x.device())).then(|| x.clone().into_data().try_into_vec::<f32>().ok()).flatten()
+}
+
+/// `x · gate/up/down` as one `SwiGLU` layer: for a decode row over native
+/// host blocks one call ([`super::kquant::experts_step`]), else
+/// [`swiglu_param`] and [`project_param`].
+pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3]) -> Tensor<2> {
+    if !super::refarith::enabled()
+        && x.dims()[0] == 1
+        && crate::backend::is_flex(&x.device())
+        && let (Some(g), Some(u), Some(d)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id), super::kquant::site(&down.id))
+        && let Some(row) = host_row(&x)
+        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row)
+    {
+        let n = y.len();
+        return Tensor::from_data(TensorData::new(y, [1, n]), (&x.device(), DType::F32));
+    }
+    project_param(swiglu_param(x, gate, up), down)
 }
 
 /// The bias-free core of [`linear2`]: `x [rows, in] · weight [in, out]`.
