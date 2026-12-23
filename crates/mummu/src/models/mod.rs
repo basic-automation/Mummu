@@ -298,6 +298,11 @@ impl AllRows {
     }
 }
 
+/// Is an [`AllRows`] scope open on this thread?
+pub(crate) fn all_rows() -> bool {
+    ALL_ROWS.with(std::cell::Cell::get)
+}
+
 impl Drop for AllRows {
     fn drop(&mut self) {
         let prev = self.0;

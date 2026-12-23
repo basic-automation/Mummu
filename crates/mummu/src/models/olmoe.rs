@@ -643,7 +643,7 @@ impl LoadedOlmoe {
             let h = layer.input_layernorm.forward(x.clone());
             let h = layer
                 .self_attn
-                .forward(h, shape, &cos, &sin, mask.as_ref(), kv);
+                .forward_causal(h, shape, &cos, &sin, mask.as_ref(), kv);
             x = x.add(h);
             let h2 = layer.post_attention_layernorm.forward(x.clone());
             x = x.add(layer.mlp.forward_next(

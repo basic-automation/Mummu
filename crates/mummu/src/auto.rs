@@ -436,9 +436,9 @@ pub(crate) fn trace_on() -> bool {
 }
 
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
-    let t = std::time::Instant::now();
+    let t = clock::now();
     let o = m.run_sample()?;
-    Ok((t.elapsed().as_secs_f64(), o))
+    Ok((clock::now().duration_since(t).as_secs_f64(), o))
 }
 
 /// A race is decided after one pair when the two times differ by at least
@@ -460,9 +460,9 @@ fn race<M: AutoModel>(m: &mut M, knob: usize, a: usize, b: usize, inside: bool) 
         if !inside {
             return Ok(timed(m)?.0);
         }
-        let t = std::time::Instant::now();
+        let t = clock::now();
         m.run_affected()?;
-        Ok(t.elapsed().as_secs_f64())
+        Ok(clock::now().duration_since(t).as_secs_f64())
     };
     if inside {
         for s in [a, b] {
@@ -975,6 +975,11 @@ pub fn tune_graph(
         tune_graph_threads(graph, id, &prompt, device)?;
     }
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
+    if crate::backend::is_flex(device) {
+        // On the knobs as picked: the prefill arms decide what a row costs.
+        tune_micro_batch(graph, id, &prompt, device)?;
+        tune_team(graph, id, &prompt, device)?;
+    }
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, &prompt, device)?;
     // And whether verification runs the output layer lazily.
@@ -1058,6 +1063,142 @@ fn tune_graph_threads(
                 .map_err(|e| format!("{e:?}"))
         })?;
     graph.set_pool(&graph.prefill_pool, pool_of_with(&ranked, n, !normal)?);
+    Ok(())
+}
+
+/// Race one parallel region per decode step ([`crate::flex::team`]) against
+/// separate rayon calls: the calls on the raced decode pool, the region at
+/// every thread count that race had (a region's cost per kernel does not
+/// grow with its width, so the best width can differ). Same kernels, same
+/// results, so time alone decides, by [`KNOB_SPEED_MARGIN`]. Cached like the
+/// thread counts.
+fn tune_team(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::models::CausalLm as _;
+    /// Decode steps per timed run.
+    const STEPS: usize = 16;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("decode-team-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let busy = machine_busy(all);
+    let ranked = crate::backend::cpus_ranked();
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= all)
+            && (it.next().is_none() || busy)
+        {
+            if n > 0 {
+                graph.set_pool(&graph.pool, pool_of(&ranked, n)?);
+            }
+            graph.host.set_team(n > 0);
+            return Ok(());
+        }
+    }
+    let raced = graph.pool.read().ok().and_then(|p| p.clone());
+    let run = || -> Result<f64, String> {
+        let mut c = graph.new_cache();
+        let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+        host(graph.forward(prompt, 0, &mut c, device))?;
+        let t = std::time::Instant::now();
+        for i in 0..STEPS {
+            host(graph.forward(&prompt[i % prompt.len()..][..1], prompt.len() + i, &mut c, device))?;
+        }
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // (threads, pool); 0 threads: rayon calls on the raced pool.
+    let mut arms: Vec<(usize, Option<Arc<rayon::ThreadPool>>)> = vec![(0, raced.clone())];
+    for n in std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(|n| *n < all).chain([all]) {
+        arms.push((n, Some(Arc::new(pool_of(&ranked, n)?))));
+    }
+    let set = |(n, pool): &(usize, Option<Arc<rayon::ThreadPool>>)| {
+        if let Ok(mut g) = graph.pool.write() {
+            g.clone_from(pool);
+        }
+        graph.host.set_team(*n > 0);
+    };
+    let mut times = vec![f64::MAX; arms.len()];
+    for _ in 0..3 {
+        for (arm, t) in arms.iter().zip(&mut times) {
+            set(arm);
+            *t = t.min(run()?);
+        }
+    }
+    let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    let i = if times[i] < times[0] * (1.0 - KNOB_SPEED_MARGIN) { i } else { 0 };
+    set(&arms[i]);
+    if trace_on() {
+        eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
+    }
+    crate::persist::write(&key, &format!("{}{}", arms[i].0, if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// Race the host prompt micro-batch
+/// ([`crate::flex::switches::MICRO_BATCH_STEPS`]) on a prompt of the widest
+/// step: best of two rounds, a candidate more than [`RACE_CLEAR_GAP`]
+/// behind after the first is out. Lossless (the same rows in smaller
+/// walks), so time alone decides. Cached per weights × machine; redone on a
+/// quiet load when taken on a busy one, and left alone in the idle-priority
+/// background, like the thread counts.
+fn tune_micro_batch(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    use crate::flex::switches::MICRO_BATCH_STEPS as STEPS;
+    use crate::models::CausalLm as _;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("micro-batch-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let busy = machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|n| STEPS.contains(n))
+            && (it.next().is_none() || busy)
+        {
+            graph.host.set_micro_batch(n);
+            return Ok(());
+        }
+    }
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(STEPS[STEPS.len() - 1]).collect();
+    let run = |ids: &[u32]| -> Result<f64, String> {
+        let t = std::time::Instant::now();
+        let mut c = graph.new_cache();
+        graph.forward(ids, 0, &mut c, device).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
+        Ok(t.elapsed().as_secs_f64())
+    };
+    // Warm: the kernel races each batch size runs on first use.
+    for n in STEPS {
+        graph.host.set_micro_batch(n);
+        run(&long)?;
+    }
+    let mut times = [f64::MAX; STEPS.len()];
+    for round in 0..2 {
+        let best = times.iter().copied().fold(f64::MAX, f64::min);
+        for (n, t) in STEPS.iter().zip(&mut times) {
+            if round > 0 && *t > best * (1.0 + RACE_CLEAR_GAP) {
+                continue;
+            }
+            graph.host.set_micro_batch(*n);
+            *t = t.min(run(&long)?);
+        }
+    }
+    let i = (0..STEPS.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    graph.host.set_micro_batch(STEPS[i]);
+    if trace_on() {
+        eprintln!("auto: graph prompt micro-batch {:?} -> {}", STEPS.iter().zip(&times).collect::<Vec<_>>(), STEPS[i]);
+    }
+    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
     Ok(())
 }
 
@@ -1784,6 +1925,30 @@ fn tune_threads<M: AutoModel>(m: &mut M, ranked: &[usize], all: usize) -> Result
     Ok(best.1)
 }
 
+/// The clock sample races read. Tests of the race logic spend made-up time on
+/// it instead of sleeping: a sleep on a busy machine takes as long as it likes,
+/// and three such tests failed at random (2026-12-22).
+pub(crate) mod clock {
+    use std::time::Instant;
+
+    #[cfg(test)]
+    thread_local!(static FAKE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) });
+
+    pub fn now() -> Instant {
+        #[cfg(test)]
+        if let Some(t) = FAKE.with(std::cell::Cell::get) {
+            return t;
+        }
+        Instant::now()
+    }
+
+    /// Let `d` pass on this thread's clock, which only moves by this from now on.
+    #[cfg(test)]
+    pub fn spend(d: std::time::Duration) {
+        FAKE.with(|c| c.set(Some(c.get().unwrap_or_else(Instant::now) + d)));
+    }
+}
+
 #[cfg(test)]
 mod knob_tests {
     use super::*;
@@ -1802,7 +1967,7 @@ mod knob_tests {
         }
         fn run_sample(&self) -> Result<Output, String> {
             let ms = if self.flat { 12 } else { 20 - 4 * self.s as u64 };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
+            clock::spend(std::time::Duration::from_millis(ms));
             let n = 50;
             let mut rows = vec![0f32; n * 2];
             for i in 0..n {
@@ -1843,7 +2008,7 @@ mod knob_tests {
             "trade".into()
         }
         fn run_sample(&self) -> Result<Output, String> {
-            std::thread::sleep(std::time::Duration::from_micros(self.ms[self.s]));
+            clock::spend(std::time::Duration::from_micros(self.ms[self.s]));
             let gap = if self.s == 1 { 0.5 } else { 1.0 };
             let rows = (0..50).flat_map(|_| [gap, 0.0]).collect();
             Ok(Output::Logits { rows, vocab: 2 })
@@ -1903,7 +2068,7 @@ mod knob_tests {
             self.0.run_sample()
         }
         fn run_affected(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
+            clock::spend(std::time::Duration::from_millis(if self.0.s == 1 { 4 } else { 20 }));
             Ok(())
         }
         fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {

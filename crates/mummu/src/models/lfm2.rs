@@ -699,7 +699,7 @@ impl LoadedLfm2 {
                         num_kv_heads: cfg.num_key_value_heads,
                         head_dim: cfg.head_dim(),
                     };
-                    attn.forward(h, shape, &cos, &sin, mask.as_ref(), kv_state.as_mut())
+                    attn.forward_causal(h, shape, &cos, &sin, mask.as_ref(), kv_state.as_mut())
                 }
                 // Layer kind and cache kind disagree — a caller bug.
                 _ => unreachable!("LFM2 forward: layer/cache kind mismatch"),

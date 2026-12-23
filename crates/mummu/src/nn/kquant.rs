@@ -285,12 +285,7 @@ impl KQuantWeight {
     #[must_use]
     pub fn matmul_gemm(&self, x: &[f32], m: usize) -> Option<Vec<f32>> {
         assert_eq!(x.len(), m * self.inp, "activation shape");
-        if !panel::covers(self.kind) {
-            return None;
-        }
-        let mut y = vec![0f32; m * self.out];
-        let a = Acts::quantize(self.kind, x, m, self.inp);
-        panel::gemm(self, &a, &mut y).then_some(y)
+        panel::gemm(self, x, m)
     }
 
     /// Does [`Self::matmul_gemm`] run here?
@@ -344,6 +339,7 @@ pub(crate) struct Acts {
     bsums: Vec<i32>,
 }
 
+#[inline(always)]
 fn nearest_int(v: f32) -> i32 {
     // ggml's `nearest_int`: round half to even via the 1.5·2^23 trick.
     v.round_ties_even() as i32
@@ -433,6 +429,14 @@ impl Acts {
     }
 
     fn fill(kind: Kind, x: &[f32], qs: &mut [i8], d: &mut [f32], bsums: &mut [i32]) {
+        quantize_acts(kind, x, qs, d, bsums);
+    }
+}
+
+crate::flex::elementwise::simd! {
+    /// ggml's activation quantization (`quantize_row_q8_0_ref` /
+    /// `quantize_row_q8_K_ref`), block by block.
+    fn quantize_acts(kind: Kind, x: &[f32], qs: &mut [i8], d: &mut [f32], bsums: &mut [i32]) {
         let bl = kind.block();
         for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
             if kind == Kind::Q80 {
@@ -446,16 +450,18 @@ impl Acts {
                 d[b] = f32::from(half::f16::from_f32(dd));
             } else {
                 // quantize_row_q8_K_ref.
-                let (mut amax, mut max) = (0f32, 0f32);
-                for &v in xb {
-                    if v.abs() > amax {
-                        amax = v.abs();
-                        max = v;
+                let mut lanes = [0f32; 16];
+                for c in xb.chunks_exact(16) {
+                    for (l, v) in lanes.iter_mut().zip(c) {
+                        *l = if v.abs() > *l { v.abs() } else { *l };
                     }
                 }
+                let amax = lanes.iter().fold(0f32, |a, &v| if v > a { v } else { a });
                 if amax == 0.0 {
                     continue;
                 }
+                // The first value of that magnitude, with its sign.
+                let max = xb.iter().copied().find(|v| v.abs() == amax).unwrap_or(amax);
                 let iscale = -127.0 / max;
                 for (q, v) in qb.iter_mut().zip(xb) {
                     *q = nearest_int(iscale * v).min(127) as i8;
@@ -1350,9 +1356,8 @@ fn bytemuck_i8(b: &[u8]) -> &[i8] {
 
 mod simd {
     use super::{Acts, KQuantWeight, rows_generic};
-    use rayon::prelude::*;
 
-    /// Output rows per task.
+    /// Fewest output rows per task.
     const CHUNK: usize = 16;
 
     fn run(
@@ -1363,9 +1368,12 @@ mod simd {
     ) {
         let (m, out) = (a.m, w.out);
         let yp = y.as_mut_ptr() as usize;
-        (0..out.div_ceil(CHUNK)).into_par_iter().for_each(|c| {
-            let o0 = c * CHUNK;
-            let n = CHUNK.min(out - o0);
+        // Eight tasks a thread: long enough for the hardware prefetcher to
+        // settle on each stream, short enough to even out a late thread.
+        let chunk = out.div_ceil(8 * rayon::current_num_threads()).next_multiple_of(CHUNK);
+        crate::flex::team::each(out.div_ceil(chunk), |c| {
+            let o0 = c * chunk;
+            let n = chunk.min(out - o0);
             f(w, a, o0, n, &mut |r, o, v| {
                 debug_assert!(r < m);
                 // SAFETY: tasks own disjoint output columns; `y` outlives
@@ -1617,7 +1625,8 @@ fn route_verdict(key: &str) -> Option<u8> {
     if let Some(r) = routes().read().ok().and_then(|m| m.get(key).copied()) {
         return Some(r);
     }
-    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| matches!(r, 1 | 2) || (*r == 4 && key.ends_with("-h")))?;
+    let known = |r: u8| matches!(r, 1..=3) || (r == 4 && key.ends_with("-h"));
+    let r = crate::persist::read(key)?.trim().parse::<u8>().ok().filter(|r| known(*r))?;
     if let Ok(mut m) = routes().write() {
         m.insert(key.to_string(), r);
     }
@@ -1690,6 +1699,7 @@ impl Site {
                     self.route[slot].store(r, Ordering::Relaxed);
                     return match r {
                         2 => self.dequantized(x),
+                        3 => self.panels(x),
                         4 => self.half(x),
                         _ => self.integer(x),
                     };
@@ -1829,6 +1839,7 @@ impl Site {
     }
 
     fn integer(&self, x: Tensor<2>) -> Tensor<2> {
+        let _s = crate::prof::scope("kq.int");
         if let Some(g) = &self.gpu {
             return g.gemv(x);
         }
@@ -1849,6 +1860,7 @@ impl Site {
     /// The panel GEMM ([`KQuantWeight::matmul_gemm`]); the integer arm
     /// where it does not run.
     fn panels(&self, x: Tensor<2>) -> Tensor<2> {
+        let _s = crate::prof::scope("kq.panels");
         if self.gpu.is_some() || !self.w.has_gemm() {
             return self.integer(x);
         }
@@ -1876,6 +1888,7 @@ impl Site {
     }
 
     fn dequantized(&self, x: Tensor<2>) -> Tensor<2> {
+        let _s = crate::prof::scope("kq.deq");
         if let Some(g) = &self.gpu {
             return g.dequantized(x);
         }
