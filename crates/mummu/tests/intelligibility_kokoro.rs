@@ -20,6 +20,7 @@
 
 use std::path::PathBuf;
 
+use mummu::onboard::knobs::Tuner;
 use mummu::auto::AutoModel;
 use mummu::eval::{SpeechScore, asr, speech_rise, speech_score, speech_set};
 use mummu::models::kokoro::{Kokoro, SAMPLE_RATE, read_voice};
@@ -130,9 +131,9 @@ fn speech_gate_is_sensitive() {
     // (family, label, clips); each family listed mildest first.
     let mut rows: Vec<(&str, String, Vec<Vec<f32>>)> = vec![("good", "vocoder noise seed 7".into(), synth(&model, Some(7)))];
     // int8: calibrate on Kokoro's own sample, then the same maxima scaled.
-    model.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
-    model.run_sample().expect("calibration sample");
-    let amax: Vec<Option<Vec<f32>>> = model
+    Tuner::<_, 3>(&mut model).quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
+    Tuner::<_, 3>(&mut model).run_sample().expect("calibration sample");
+    let amax: Vec<Option<Vec<f32>>> = Tuner::<_, 3>(&mut model)
         .quant_sites()
         .into_iter()
         .map(|(_, s)| {
@@ -144,7 +145,7 @@ fn speech_gate_is_sensitive() {
     // Bad calibration: each channel's maximum off by a random factor
     // e^(σ·z). (A uniform scale would cancel in SmoothQuant's migration.)
     for sigma in [0.5f32, 1.0, 2.0, 4.0] {
-        for (i, ((_, s), a)) in model.quant_sites().into_iter().zip(&amax).enumerate() {
+        for (i, ((_, s), a)) in Tuner::<_, 3>(&mut model).quant_sites().into_iter().zip(&amax).enumerate() {
             let bad = a.as_ref().map(|a| {
                 let z = normals(a.len(), 1000 + i as u64);
                 a.iter().zip(z).map(|(v, z)| v * (sigma * z).exp()).collect()
@@ -243,9 +244,9 @@ fn vocoder_variant_after_int8() {
     // int8 everywhere it applies, calibrated on Kokoro's own sample — the
     // setting auto picks on a CPU — whatever this machine's cache says.
     model.set_vocoder_variant(false).expect("default vocoder");
-    model.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
-    model.run_sample().expect("calibration sample");
-    let quantised = model
+    Tuner::<_, 3>(&mut model).quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
+    Tuner::<_, 3>(&mut model).run_sample().expect("calibration sample");
+    let quantised = Tuner::<_, 3>(&mut model)
         .quant_sites()
         .into_iter()
         .map(|(_, s)| s.quantise(None).map(|()| s.calibration().is_some()))

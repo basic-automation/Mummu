@@ -3,4 +3,5 @@
 //! speech recogniser's input ([`mel`]).
 
 pub mod post;
+pub mod source;
 pub mod mel;

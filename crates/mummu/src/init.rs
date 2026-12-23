@@ -80,12 +80,8 @@ impl InitModel {
 
     /// The persisted entries a finished tune leaves.
     fn tuned(&self, id: &str) -> bool {
-        let fp = crate::persist::cpu_fingerprint();
         match self {
-            Self::Kokoro(_) => {
-                let key = format!("{id}-{fp}");
-                ["calib", "threads", crate::auto::KNOBS_KEY].iter().all(|k| crate::persist::read(&format!("{k}-{key}")).is_some())
-            }
+            Self::Kokoro(_) => crate::auto::tune_cached(id),
             Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")),
         }
     }
