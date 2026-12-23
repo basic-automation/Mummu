@@ -415,17 +415,20 @@ mod cube_impl {
     /// `[pw | px << 8, tw, tx]`.
     type Config = pick::Config;
 
-    /// The workgroup shapes worth timing for `m` rows of `x`.
+    /// The workgroup shapes worth timing for `m` rows of `x`, the likeliest
+    /// first. Every one is a kernel to compile, so only the axes that decide:
+    /// how many weight rows a plane unpacks at once, how many rows of `x` one
+    /// unpacking serves (as many as there are, to what the accumulators
+    /// leave of the registers), and how many planes share a staged `x`.
     fn candidates(m: usize, glu: bool) -> Vec<Config> {
+        let most = (m.div_ceil(8).next_power_of_two() as u32).min(16);
         let mut c = Vec::new();
-        for (pw, px) in [(8u32, 1u32), (4, 2), (4, 1)] {
-            for tw in [1u32, 2] {
-                for tx in [1u32, 2, 4, 8, 16] {
-                    let xrows = (px * 8 * tx) as usize;
-                    let regs = 4 * tw * tx * if glu { 2 } else { 1 };
-                    if xrows * ROW_PITCH * 8 <= 40 << 10 && regs <= 128 && (xrows < 2 * m || tx == 1) && (xrows >= 64 || xrows >= m) {
-                        c.push([pw | px << 8, tw, tx]);
-                    }
+        for tx in [most.min(8), most] {
+            for (pw, tw) in [(4u32, 2u32), (8, 1)] {
+                let regs = 4 * tw * tx * if glu { 2 } else { 1 };
+                let shape = [pw | 1 << 8, tw, tx];
+                if regs <= 128 && !c.contains(&shape) {
+                    c.push(shape);
                 }
             }
         }
@@ -475,7 +478,13 @@ mod cube_impl {
             Some(best)
         };
         let run = |c: Config| launch(x, w, w2, &out, codes, c);
-        let (c, _) = pick::pick(&shape, || *candidates(bucket, glu).last().expect("a shape fits"), &|t| race(&client, t, &run), || {
+        #[cfg(test)]
+        if let Some(i) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            let all = candidates(bucket, glu);
+            run(all[i % all.len()]);
+            return out;
+        }
+        let (c, _) = pick::pick(&shape, || candidates(bucket, glu)[0], &|t| race(&client, t, &run), || {
             let (lx, lw, lw2, lo) = (Like::new(x), Like::new(w), w2.map(Like::new), Like::new(&out));
             let bytes = lx.bytes() + lw.bytes() + lo.bytes() + lw2.as_ref().map_or(0, Like::bytes);
             let make: MakeRun = Box::new(move || {
@@ -557,6 +566,10 @@ mod fusion_impl {
     }
 }
 
+/// Tests pin the launch shape: its place in the raced list.
+#[cfg(all(test, feature = "cuda"))]
+static FORCE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::super::kquant::Kind;
@@ -586,14 +599,18 @@ mod tests {
             let g = GpuWeight::upload(&w, &device);
             for m in [2usize, 37, 130] {
                 let xs = activations(m, inp);
-                let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g));
-                assert_eq!(y.len(), m * out);
-                for r in 0..m {
-                    for o in 0..out {
-                        let terms = (0..inp).map(|k| xs[r * inp + k] * exact[o * inp + k]);
-                        let (want, mag): (f32, f32) = (terms.clone().sum(), terms.map(f32::abs).sum());
-                        let got = y[r * out + o];
-                        assert!((want - got).abs() <= 4e-3 * mag.max(1e-3), "{kind:?} {inp} m{m} [{r},{o}] {want} vs {got} (mag {mag})");
+                for launch in 0..4 {
+                    *FORCE.lock().unwrap() = Some(launch);
+                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g));
+                    *FORCE.lock().unwrap() = None;
+                    assert_eq!(y.len(), m * out);
+                    for r in 0..m {
+                        for o in 0..out {
+                            let terms = (0..inp).map(|k| xs[r * inp + k] * exact[o * inp + k]);
+                            let (want, mag): (f32, f32) = (terms.clone().sum(), terms.map(f32::abs).sum());
+                            let got = y[r * out + o];
+                            assert!((want - got).abs() <= 4e-3 * mag.max(1e-3), "{kind:?} {inp} m{m} launch {launch} [{r},{o}] {want} vs {got} (mag {mag})");
+                        }
                     }
                 }
             }
@@ -613,10 +630,14 @@ mod tests {
             let x = Tensor::<2>::from_data(TensorData::new(activations(m, inp), [m, inp]), &device) * 0.1;
             let act = burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone());
             let want = host(d.half(act));
-            let got = host(swiglu(x, &g, &u, &d).expect("the shapes chain"));
             let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
-            let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-            assert!(worst <= 4e-3 * peak, "{worst} of {peak}");
+            for launch in 0..4 {
+                *FORCE.lock().unwrap() = Some(launch);
+                let got = host(swiglu(x.clone(), &g, &u, &d).expect("the shapes chain"));
+                *FORCE.lock().unwrap() = None;
+                let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                assert!(worst <= 4e-3 * peak, "launch {launch}: {worst} of {peak}");
+            }
         }
     }
 }

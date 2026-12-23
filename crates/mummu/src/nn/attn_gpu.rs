@@ -1148,6 +1148,11 @@ mod cube_impl {
                 Some(best)
             };
             let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, dims, causal, c);
+            #[cfg(test)]
+            if let Some(i) = *super::FORCE_MMA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                run(MMA_LAUNCHES[i % MMA_LAUNCHES.len()]);
+                return out;
+            }
             let (c, _) = pick::pick(&shape, || MMA_LAUNCHES[0], &|timer| race(&client, timer, &run), || {
                 let like = [&q, &k, &v, &out].map(Like::new);
                 let bytes = like.iter().map(Like::bytes).sum();
@@ -1225,6 +1230,9 @@ mod fusion_impl {
 /// Tests pin the launch shape (planes, rows per plane, splits).
 #[cfg(test)]
 static FORCE: std::sync::Mutex<Option<(u32, u32, u32)>> = std::sync::Mutex::new(None);
+/// Tests pin the tensor-core launch: its place in the raced list.
+#[cfg(all(test, feature = "cuda"))]
+static FORCE_MMA: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
@@ -1299,7 +1307,7 @@ mod tests {
 
     /// The tensor-core kernel: the exact reference to f16 operand rounding,
     /// prefill from zero and over a cached past, GQA and MHA, partial blocks
-    /// and partial key tiles.
+    /// and partial key tiles, on every launch the race can pick.
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_mma_attention_matches_exact_to_f16() {
@@ -1329,9 +1337,13 @@ mod tests {
             let qt = Tensor::<4>::from_data(TensorData::new(qv, [1, nh, t, hd]), &device);
             let kt = Tensor::<4>::from_data(TensorData::new(kvv, [1, nkv, kv, hd]), &device);
             let vt = Tensor::<4>::from_data(TensorData::new(vv, [1, nkv, kv, hd]), &device);
-            let got: Vec<f32> = attention_mma(qt, kt, vt, scale, causal).into_data().convert::<f32>().try_into_vec().unwrap();
-            let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs()).fold(0f32, f32::max);
-            assert!(worst <= 1e-2, "case nh{nh} nkv{nkv} t{t} kv{kv} hd{hd} causal {causal}: worst |d| {worst:e}");
+            for launch in 0..5 {
+                *FORCE_MMA.lock().unwrap() = Some(launch);
+                let got: Vec<f32> = attention_mma(qt.clone(), kt.clone(), vt.clone(), scale, causal).into_data().convert::<f32>().try_into_vec().unwrap();
+                *FORCE_MMA.lock().unwrap() = None;
+                let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs()).fold(0f32, f32::max);
+                assert!(worst <= 1e-2, "launch {launch} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd} causal {causal}: worst |d| {worst:e}");
+            }
         }
     }
 
