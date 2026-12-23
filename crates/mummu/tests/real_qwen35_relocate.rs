@@ -1,5 +1,5 @@
 //! Moving layers of a resident model is exactly a load of the target
-//! placement: `qwen35::relocate_layers` re-reads each moved layer from the
+//! placement: `Stored::relocate` re-reads each moved layer from the
 //! pack onto its new device at its new precision, and the logits must then
 //! match a model loaded that way from scratch — both after moving layers
 //! onto the second device at a different precision, and after moving them
@@ -21,8 +21,8 @@
 use std::path::PathBuf;
 
 use burn::tensor::Tensor;
+use mummu::disk::{self, Layout, Remote, Stored};
 use mummu::models::CausalLm;
-use mummu::models::qwen35;
 use mummu::pack::{Pack, Precision, Role, TensorEntry};
 
 fn gguf_path() -> Option<PathBuf> {
@@ -55,8 +55,7 @@ fn relocating_layers_equals_loading_the_target_placement() {
         panic!("set MUMMU_QWEN35_GGUF to a qwen35 GGUF file");
     };
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
-    let cfg = qwen35::Qwen35Config::from_gguf(&f).expect("config");
-    let trunk = cfg.num_layers;
+    let trunk = disk::trunk_layers(&f).expect("trunk depth");
     drop(f);
 
     // Shared with `real_qwen35_pack`: import once, reuse after.
@@ -67,7 +66,7 @@ fn relocating_layers_equals_loading_the_target_placement() {
             &path,
             &pack_dir,
             &Precision::ALL,
-            &|info| qwen35::pack_actions(info, trunk),
+            &|info| disk::import_action(info, trunk),
             |_, _, _| {},
         )
         .expect("pack import");
@@ -98,36 +97,36 @@ fn relocating_layers_equals_loading_the_target_placement() {
     let dev_b = |l: usize| if l < 4 { second.clone() } else { host.clone() };
 
     let prompt: Vec<u32> = vec![9707, 11, 1246, 525, 498, 30];
-    let logits_of = |m: &qwen35::LoadedQwen35| -> Tensor<2> {
-        let mut cache = m.new_cache();
-        m.forward(&prompt, 0, &mut cache, &host).to_device(&host)
+    let logits_of = |m: &Stored| -> Tensor<2> {
+        let mut cache = m.graph.new_cache();
+        m.graph.forward(&prompt, 0, &mut cache, &host).to_device(&host)
     };
     let diff = |a: &Tensor<2>, b: &Tensor<2>| -> f32 {
         a.clone().sub(b.clone()).abs().max().into_scalar()
     };
 
+    let open = |layer: &dyn Fn(usize) -> burn::tensor::Device, choose: &dyn Fn(&TensorEntry) -> Precision| {
+        let layout = Layout { layer: Box::new(layer), embed: host.clone(), head: host.clone(), choose };
+        Stored::open_pack(&pack_dir, &layout, Remote::None).expect("pack load")
+    };
     let fresh_a = {
-        let m = qwen35::load_from_pack_layered(&pack_dir, &dev_a, &host, &host, &prec_a)
-            .expect("load A");
+        let m = open(&dev_a, &prec_a);
         logits_of(&m)
     };
     let fresh_b = {
-        let m = qwen35::load_from_pack_layered(&pack_dir, &dev_b, &host, &host, &prec_b)
-            .expect("load B");
+        let m = open(&dev_b, &prec_b);
         logits_of(&m)
     };
     // The two placements really differ (Q4 vs Q8 on four layers), so the
     // equality checks below cannot pass by accident.
     assert!(diff(&fresh_a, &fresh_b) > 0.0, "A and B must differ");
 
-    let mut m = qwen35::load_from_pack_layered(&pack_dir, &dev_a, &host, &host, &prec_a)
-        .expect("load A for moving");
-    let read =
-        qwen35::relocate_layers(&mut m, &pack_dir, &moved, &second, &prec_b).expect("move A -> B");
+    let mut m = open(&dev_a, &prec_a);
+    let read: u64 = moved.iter().map(|&l| m.relocate(l, &second, &prec_b).expect("move A -> B")).sum();
     assert!(read > 0);
     for l in 0..trunk {
         let want = if l < 4 { &second } else { &host };
-        assert_eq!(&qwen35::layer_device(&m, l).unwrap(), want, "layer {l}");
+        assert_eq!(&m.layer_device(l).unwrap(), want, "layer {l}");
     }
     let d = diff(&logits_of(&m), &fresh_b);
     eprintln!("[relocate] A->B vs fresh B: max |Δlogit| = {d:.3e}");
@@ -136,11 +135,13 @@ fn relocating_layers_equals_loading_the_target_placement() {
         "moved model must equal a fresh load of B (Δ={d})"
     );
 
-    qwen35::relocate_layers(&mut m, &pack_dir, &moved, &host, &prec_a).expect("move B -> A");
+    for &l in &moved {
+        m.relocate(l, &host, &prec_a).expect("move B -> A");
+    }
     let d = diff(&logits_of(&m), &fresh_a);
     eprintln!("[relocate] B->A vs fresh A: max |Δlogit| = {d:.3e}");
     assert!(d <= 1e-4, "moved back must equal a fresh load of A (Δ={d})");
 
     // A layer index past the trunk is refused, not silently ignored.
-    assert!(qwen35::relocate_layers(&mut m, &pack_dir, &[trunk], &host, &prec_a).is_err());
+    assert!(m.relocate(trunk, &host, &prec_a).is_err());
 }

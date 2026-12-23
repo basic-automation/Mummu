@@ -17,13 +17,13 @@
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
 use mummu::models::CausalLm;
-use mummu::models::qwen35;
+use mummu::disk::{Layout, Remote, Stored};
 use mummu::pack::Precision;
 
 /// The pack at the `PROBE_LEVEL` level, on the host — or, with
 /// `PROBE_CUDA` (cuda builds), every layer and the head on the card with the
 /// embedding on the host.
-fn load(dir: &std::path::Path, host: &burn::tensor::Device) -> qwen35::LoadedQwen35 {
+fn load(dir: &std::path::Path, host: &burn::tensor::Device) -> Stored {
     let level = match std::env::var("PROBE_LEVEL").as_deref() {
         Ok("q8") => Precision::Q8,
         Ok("q2") => Precision::Q2,
@@ -35,10 +35,10 @@ fn load(dir: &std::path::Path, host: &burn::tensor::Device) -> qwen35::LoadedQwe
     if std::env::var("PROBE_CUDA").is_ok() {
         let card = mummu::backend::cuda_device();
         eprintln!("layers + head on {card:?}, embedding on the host");
-        return qwen35::load_from_pack_layered(dir, &|_| card.clone(), host, &card, &choose)
-            .expect("loads");
+        let layout = Layout { embed: host.clone(), ..Layout::on(&card, &choose) };
+        return Stored::open_pack(dir, &layout, Remote::None).expect("loads");
     }
-    qwen35::load_from_pack(dir, host, &choose).expect("loads")
+    Stored::open_pack(dir, &Layout::on(host, &choose), Remote::None).expect("loads")
 }
 
 /// `PROBE_REPEAT=n`: the prompt n times over — a long prefill for the
@@ -101,15 +101,7 @@ async fn main() {
     eprintln!("prompt ids ({}): {ids:?}", ids.len());
     let device = mummu::backend::cpu_device();
     let loaded = load(&dir, &device);
-    eprintln!(
-        "hadamard: {:?}",
-        loaded.config.hadamard.as_ref().map(|h| (
-            h.head,
-            h.embed_inverse,
-            h.layers[0],
-            h.layers[3]
-        ))
-    );
+    eprintln!("hadamard: {:?}", mummu::nn::hadamard::HadamardSpec::from_gguf(&header).expect("spec"));
 
     let stats = |name: &str, v: &[f32]| {
         let sum: f64 = v.iter().map(|&x| f64::from(x)).sum();
@@ -122,8 +114,16 @@ async fn main() {
         );
     };
     // The stored table row and the row after the inverse, for the first id.
-    let e = loaded.model.embed_tokens.weight.val();
-    let hidden = loaded.config.hidden_size;
+    let e = loaded
+        .graph
+        .nodes
+        .iter()
+        .find_map(|n| match &n.block {
+            mummu::onboard::Block::Embed(e) => Some(e.weight.val()),
+            _ => None,
+        })
+        .expect("a token table");
+    let hidden = loaded.graph.hidden;
     let row = e
         .narrow(0, ids[0] as usize, 1)
         .into_data()
@@ -131,8 +131,7 @@ async fn main() {
         .try_to_vec::<f32>()
         .unwrap();
     stats(&format!("stored row {}", ids[0]), &row);
-    let emb = loaded
-        .embed(&ids, &device)
+    let emb = mummu::disk::token_rows(&loaded.graph, &ids, &device)
         .into_data()
         .convert::<f32>()
         .try_to_vec::<f32>()
@@ -143,8 +142,9 @@ async fn main() {
         prefill_in_chunks(&loaded, &ids, chunk.parse().expect("chunk length"), &device);
         return;
     }
-    let mut cache = loaded.new_cache();
+    let mut cache = loaded.graph.new_cache();
     let logits = loaded
+        .graph
         .forward(&ids, 0, &mut cache, &device)
         .into_data()
         .convert::<f32>()
@@ -170,7 +170,7 @@ async fn main() {
 /// report the card's pool after each (with `MUMMU_TRACE=pool` the model
 /// also reports per-layer peaks inside each span).
 fn prefill_in_chunks(
-    loaded: &qwen35::LoadedQwen35,
+    loaded: &Stored,
     ids: &[u32],
     chunk: usize,
     device: &burn::tensor::Device,
@@ -197,14 +197,14 @@ fn prefill_in_chunks(
         pool()
     );
     for pass in 0..std::env::var("PROBE_TWICE").map_or(1, |_| 2) {
-        let mut cache = loaded.new_cache();
+        let mut cache = loaded.graph.new_cache();
         if pass == 1 {
             mummu::prof::reset();
         }
         let pass_started = std::time::Instant::now();
         for (i, span) in ids.chunks(chunk).enumerate() {
             let started = std::time::Instant::now();
-            let logits = loaded.forward(span, i * chunk, &mut cache, device);
+            let logits = loaded.graph.forward(span, i * chunk, &mut cache, device);
             let _ = logits.into_data();
             eprintln!(
                 "span {i} ({} ids) in {:.1}s; pool after: {:?}",

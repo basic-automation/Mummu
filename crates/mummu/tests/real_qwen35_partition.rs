@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use burn::tensor::{Device, Tensor};
 use mummu::models::CausalLm;
-use mummu::models::qwen35::{self, LoadedQwen35};
-use mummu::nn::{DeviceExpert, ExpertExec, ExpertPool};
+use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::nn::{DeviceExpert, ExpertExec};
 use mummu::pack::{Pack, Precision};
 use mummu::partition::{FfnNames, partition_pack};
 use mummu::tier::Tier;
@@ -79,19 +79,19 @@ fn copy_dir(src: &Path, dst: &Path) {
 }
 
 /// Remote half: one executor per cluster on the CPU at `precision`.
-fn remote_pool(
+fn remote_clusters(
     pack: &Pack,
     layers: usize,
     local: usize,
     precision: Precision,
     device: &Device,
-) -> Arc<ExpertPool> {
+) -> Vec<Vec<Arc<dyn ExpertExec>>> {
     let part = pack.manifest.ffn_partition.as_ref().unwrap();
-    let rows: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers)
+    (0..layers)
         .map(|l| {
             (local..part.layers[l].len())
                 .map(|c| {
-                    let w = qwen35::load_ffn_clusters(pack, l, &[c], precision, device)
+                    let w = disk::clusters(pack, l, &[c], precision, device)
                         .expect("cluster");
                     Arc::new(DeviceExpert {
                         weights: w,
@@ -106,8 +106,7 @@ fn remote_pool(
                 })
                 .collect()
         })
-        .collect();
-    Arc::new(ExpertPool::new(rows))
+        .collect()
 }
 
 /// A partitioned copy of the `pack-gate` import at `dst`, made once.
@@ -152,22 +151,26 @@ fn tiered_model(
     local: usize,
     remote: Precision,
     device: &Device,
-) -> LoadedQwen35 {
-    let choose_local = |_l: usize| (0..local).collect::<Vec<_>>();
-    qwen35::load_from_pack_partitioned(dst, device, &|_| Precision::F32, &choose_local)
-        .unwrap()
-        .with_ffn_pool(remote_pool(pack, num_layers, local, remote, device))
+) -> Stored {
+    let far = remote_clusters(pack, num_layers, local, remote, device);
+    Stored::open_pack(
+        dst,
+        &Layout::on(device, &|_| Precision::F32),
+        Remote::Clusters { local: &|_| (0..local).collect(), far },
+    )
+    .expect("partitioned load")
 }
 
 /// Greedy-decode the prompt through `model` and require the answer to
 /// mention 4.
 async fn assert_answers_four(
-    model: &LoadedQwen35,
+    model: &Stored,
     prompt: &[u32],
     tok: &tokenizers::Tokenizer,
     device: &Device,
 ) {
     let ids = model
+        .graph
         .generate(
             prompt,
             64,
@@ -196,7 +199,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     };
     let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");
-    let cfg = qwen35::Qwen35Config::from_gguf(&f).expect("config");
+    let layers = disk::trunk_layers(&f).expect("trunk depth");
     drop(f);
     let rendered = mummu::chat::ChatMl::qwen3().render(&[mummu::chat::Turn::user(
         "What is 2+2? Answer in one short sentence.",
@@ -214,7 +217,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
         "run real_qwen35_pack first (creates pack-gate)"
     );
     let dst = path.parent().unwrap().join("pack-gate-part");
-    partition_copy_once(&src, &dst, cfg.num_layers);
+    partition_copy_once(&src, &dst, layers);
     let pack = Pack::open(&dst).unwrap();
     let part = pack.manifest.ffn_partition.as_ref().unwrap();
     let clusters = part.layers[0].len();
@@ -224,21 +227,21 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
         part.layers[0][0].len
     );
 
-    let logits_of = |m: &LoadedQwen35| {
-        let mut cache = m.new_cache();
-        m.forward(&prompt, 0, &mut cache, &device)
+    let logits_of = |m: &Stored| {
+        let mut cache = m.graph.new_cache();
+        m.graph.forward(&prompt, 0, &mut cache, &device)
     };
 
     // Reference: the unpartitioned pack, dense f32.
     let reference = {
-        let m = qwen35::load_from_pack(&src, &device, &|_| Precision::F32).unwrap();
+        let m = Stored::open_pack(&src, &Layout::on(&device, &|_| Precision::F32), Remote::None).unwrap();
         logits_of(&m)
     };
     let ref_top = argmax(&reference);
 
     // 1. Dense load of the partitioned pack: same model.
     let dense_part = {
-        let m = qwen35::load_from_pack(&dst, &device, &|_| Precision::F32).unwrap();
+        let m = Stored::open_pack(&dst, &Layout::on(&device, &|_| Precision::F32), Remote::None).unwrap();
         logits_of(&m)
     };
     let d = max_abs(&reference, &dense_part);
@@ -247,7 +250,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
 
     // 2. Half local / half remote at f32 through the pool: exact.
     let local = clusters / 2;
-    let m = tiered_model(&dst, &pack, cfg.num_layers, local, Precision::F32, &device);
+    let m = tiered_model(&dst, &pack, layers, local, Precision::F32, &device);
     let tiered = logits_of(&m);
     gate("tiered-f32", &tiered);
     let d = max_abs(&reference, &tiered);
@@ -262,7 +265,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     drop(m);
 
     // 3. Remote half at int8: placement-exact, quantization-noisy.
-    let m = tiered_model(&dst, &pack, cfg.num_layers, local, Precision::Q8, &device);
+    let m = tiered_model(&dst, &pack, layers, local, Precision::Q8, &device);
     let mixed = logits_of(&m);
     gate("tiered-q8", &mixed);
     let d = max_abs(&reference, &mixed);
@@ -280,7 +283,7 @@ async fn qwen35_partitioned_ffn_is_exact_when_every_cluster_runs() {
     // 4. A lossy keep-fraction of the same pool (what a skip tau became):
     // report the trade honestly (no hard bound).
     // The graph's pool: the remote clusters are its far tier.
-    mummu::onboard::moe::pool(m.onboarded()).expect("pooled").set_keep_fraction(0.98);
+    mummu::onboard::moe::pool(&m.graph).expect("pooled").set_keep_fraction(0.98);
     let skipped = logits_of(&m);
     let d = max_abs(&reference, &skipped);
     eprintln!(

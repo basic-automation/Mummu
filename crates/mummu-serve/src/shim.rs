@@ -1681,16 +1681,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Vision is the `mmproj-*.gguf` beside the weights, and only for the
-    /// family whose tower mummu runs — a Qwen2.5 directory holding one does
-    /// not make it see.
+    /// A GGUF of nothing but metadata: one string, the rest `u32`s.
+    fn header_gguf(arch: &str, keys: &[(&str, u32)]) -> Vec<u8> {
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend(0u64.to_le_bytes());
+        b.extend((keys.len() as u64 + 1).to_le_bytes());
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend((s.len() as u64).to_le_bytes());
+            b.extend(s.as_bytes());
+        };
+        text(&mut b, "general.architecture");
+        b.extend(8u32.to_le_bytes());
+        text(&mut b, arch);
+        for (key, v) in keys {
+            text(&mut b, key);
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        b.resize(b.len().next_multiple_of(32), 0);
+        b
+    }
+
+    /// Vision is an `mmproj-*.gguf` beside the weights that projects into
+    /// that model's width: a stray tower made for another model does not
+    /// make a text model see.
     #[test]
-    fn an_mmproj_beside_a_qwen35_is_vision_and_beside_anything_else_is_not() {
+    fn an_mmproj_is_vision_only_beside_a_model_of_its_width() {
         let root = scratch_root("vision");
-        for name in ["qwen3.5-2b", "qwen2.5-1.5b-instruct"] {
-            let dir = root.join(name);
-            std::fs::create_dir_all(&dir).expect("model dir");
-            std::fs::write(dir.join("mmproj-F16.gguf"), b"").expect("mmproj");
+        for (name, arch, hidden) in [("qwen3.5-2b", "qwen35", 2048), ("qwen2.5-1.5b-instruct-q4km", "qwen2", 1536)] {
+            let spec = catalog_spec(name);
+            let weights = spec.gguf_path(&root).expect("a GGUF entry");
+            std::fs::create_dir_all(weights.parent().expect("model dir")).expect("model dir");
+            let keys = ["block_count", "embedding_length", "attention.head_count"].map(|k| format!("{arch}.{k}"));
+            std::fs::write(&weights, header_gguf(arch, &[(&keys[0], 1), (&keys[1], hidden), (&keys[2], 8)])).expect("weights");
+            let tower = header_gguf("clip", &[("clip.vision.projection_dim", 2048)]);
+            std::fs::write(weights.with_file_name("mmproj-F16.gguf"), tower).expect("mmproj");
         }
         assert_eq!(
             capabilities(&catalog_spec("qwen3.5-2b"), &root),
@@ -1698,7 +1724,7 @@ mod tests {
             "ollama's own list for qwen3.5, in its order"
         );
         assert_eq!(
-            capabilities(&catalog_spec("qwen2.5-1.5b-instruct"), &root),
+            capabilities(&catalog_spec("qwen2.5-1.5b-instruct-q4km"), &root),
             ["completion", "tools"]
         );
         // The same Qwen3.5 without its tower is text-only.
