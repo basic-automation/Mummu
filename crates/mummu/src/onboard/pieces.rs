@@ -683,7 +683,7 @@ pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>]) -> Option<f64> {
             }),
         );
         // SAFETY: the closure owns what it reads; one stream, one thread.
-        return all.is_hardware().then(|| median(Box::new(|| drop(unsafe { all.replay() }.clone().into_data()))));
+        return all.is_hardware().then(|| median(Box::new(|| landed(unsafe { all.replay() }))));
     }
     let table = bank.and_then(|b| b.table().cloned());
     let mut steps: Vec<(Recording<Sent>, Split)> = Vec::new();
@@ -717,8 +717,14 @@ pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>]) -> Option<f64> {
             // the ones before it and `split`'s buffers: all alive here.
             split.middle(&r, unsafe { step.replay() }, &device);
         }
-        drop(unsafe { end.replay() }.clone().into_data());
+        landed(unsafe { end.replay() });
     })))
+}
+
+/// Wait for `y`: its values are looked at, a read alone may be put off.
+fn landed(y: &Tensor<2>) {
+    let v = y.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("a row's output reads back");
+    std::hint::black_box(v);
 }
 
 /// The experts of `bank` that `route` names, summed.

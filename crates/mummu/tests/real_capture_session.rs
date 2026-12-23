@@ -120,6 +120,37 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
 }
 
+/// Between requests experts leave the card, come back and change places, as
+/// the use and the room change; the step recorded in parts is made anew each
+/// time and still decodes what the ordinary step does.
+#[test]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
+fn a_routed_step_in_parts_outlives_moves_between_requests() {
+    use mummu::onboard::{ir::Block, place};
+    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let dev = mummu::backend::cuda_device();
+    let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
+    for (i, room) in [3u64 << 30, 5 << 29, 3 << 30, 2 << 30, 7 << 29, 5 << 29].into_iter().enumerate() {
+        place::limit(&mut g, room);
+        let _ = place::after_request(&mut g);
+        eprintln!("round {i}: {}", place::describe_placement(&g).unwrap_or_default());
+        assert!(!g.static_capturable(&dev), "the host has work in the step");
+        // Exact at home: see the test above.
+        for n in &g.nodes {
+            if let Block::Routed(r) = &n.block {
+                (0..r.n_experts).for_each(|e| r.pool.home(r.layer, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mummu::nn::kquant::F32)));
+            }
+        }
+        let prompt: Vec<u32> = (0..12).map(|k| 1000 + u32::try_from(i).unwrap() * 100 + k * 7).collect();
+        let ids = ordinary(&g, &prompt, 40, &dev).0;
+        let far = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
+        assert!(far < 1e-3, "round {i}: {far}");
+        g.static_on.store(true, Ordering::Relaxed);
+        let first = greedy(&g, &prompt, 40, &dev);
+        assert_eq!(first.len(), 40);
+    }
+}
+
 /// The largest relative difference of a step's logits, recorded in parts
 /// against ordinary, over `ids` after `prompt`. Both start from one prefill
 /// (which arm a prompt's products run is raced, so two prefills need not
