@@ -1564,6 +1564,83 @@ mod simd {
         }
         run(jobs, pick());
     }
+
+    /// Output rows `[o0, o0 + n)` of every row of `a`, each handed to `p`
+    /// as (row of `a`, output row, value): one task's work.
+    pub(super) fn span(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
+        if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
+            rows_generic(w, a, o0, n, p);
+        } else {
+            pick()(w, a, o0, n, p);
+        }
+    }
+
+    /// Output rows per task when `rows` of them, `times` over, are one job
+    /// of the current pool.
+    pub(super) fn share(rows: usize, times: usize) -> usize {
+        (rows * times).div_ceil(4 * rayon::current_num_threads()).next_multiple_of(CHUNK)
+    }
+}
+
+/// One token through a layer's routed experts on the host:
+/// `Σ weights[i] · swiglu(x; sites[i])`, `sites` as (gate, up, down).
+///
+/// Two parallel jobs however many experts there are: every expert's gate and
+/// up rows with the activation, then every down row summed over the experts.
+/// Run one to a thread, a layer with a single expert at home waits as long
+/// as one with eight (Qwen4-35B: 0.99 ms with none of eight to compute
+/// against 1.28 with all of them). The kernels, the activation and the order
+/// of the sum are the per-expert path's, so the bits are too.
+///
+/// `None`: a site does not run its file blocks on the host, or the shapes
+/// differ.
+#[must_use]
+pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32]) -> Option<Vec<f32>> {
+    let (hidden, mid, out) = (x.len(), sites.first()?[0].w.out, sites[0][2].w.out);
+    let native = |s: &Site| s.gpu.is_none() && s.is_native();
+    if !sites.iter().all(|[g, u, d]| native(g) && native(u) && native(d) && g.shape() == (mid, hidden) && u.shape() == (mid, hidden) && d.shape() == (out, mid)) {
+        return None;
+    }
+    let _s = crate::prof::scope("kq.experts");
+    // `x` once per activation format, whoever reads it.
+    let q80 = |k: Kind| k == Kind::Q80;
+    let quantized = |q: bool| sites.iter().flat_map(|s| &s[..2]).find(|s| q80(s.w.kind) == q).map(|s| Acts::quantize(s.w.kind, x, 1, hidden));
+    let (q8, q8k) = (quantized(true), quantized(false));
+    let acts = |k: Kind| if q80(k) { q8.as_ref() } else { q8k.as_ref() }.expect("quantized above");
+    let per = simd::share(mid, sites.len());
+    let spans = mid.div_ceil(per);
+    let mut act = vec![0f32; sites.len() * mid];
+    let ap = act.as_mut_ptr() as usize;
+    crate::flex::team::each(sites.len() * spans, |t| {
+        let (e, o0) = (t / spans, t % spans * per);
+        let n = per.min(mid - o0);
+        let [gate, up, _] = &sites[e];
+        // SAFETY: each task owns rows `[o0, o0 + n)` of expert `e`'s
+        // activation, and `act` outlives the job.
+        let g = unsafe { std::slice::from_raw_parts_mut((ap as *mut f32).add(e * mid + o0), n) };
+        let mut u = vec![0f32; n];
+        simd::span(&gate.w, acts(gate.w.kind), o0, n, &mut |_, o, v| g[o - o0] = v);
+        simd::span(&up.w, acts(up.w.kind), o0, n, &mut |_, o, v| u[o - o0] = v);
+        crate::flex::elementwise::silu_mul_row(g, &u);
+    });
+    let mids: Vec<Acts> = sites.iter().zip(act.chunks_exact(mid)).map(|(s, a)| Acts::quantize(s[2].w.kind, a, 1, mid)).collect();
+    let per = simd::share(out, 1);
+    let mut y = vec![0f32; out];
+    let yp = y.as_mut_ptr() as usize;
+    crate::flex::team::each(out.div_ceil(per), |t| {
+        let o0 = t * per;
+        let n = per.min(out - o0);
+        // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
+        let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
+        for ((s, a), &w) in sites.iter().zip(&mids).zip(weights) {
+            simd::span(&s[2].w, a, o0, n, &mut |_, o, v| {
+                // Two roundings, as the scatter of the per-expert path.
+                let scaled = w * v;
+                y[o - o0] += scaled;
+            });
+        }
+    });
+    Some(y)
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,19 +1787,29 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
     let bank = super::kquant_gpu::GpuBank::upload(&ws, device)?;
     let ph = placeholder(ws[0], device);
-    let ps = homes
-        .iter()
-        .zip(bank.members())
-        .map(|(h, g)| {
-            // The upload read the blocks; the device serves them now.
-            h.w.release_resident();
-            let id = ParamId::new();
-            insert(id, h.w.clone(), Some(g), device, &h.group, h.mode.load(Ordering::Relaxed));
-            guard.0.push(id);
-            Param::initialized(id, ph.clone())
-        })
-        .collect();
+    let ps = homes.iter().zip(bank.members()).map(|(h, g)| reader(h, g, &ph, device, guard)).collect();
     Ok((bank, ps))
+}
+
+/// A param that reads `home`'s blocks from its copy `there`.
+fn reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
+    // The upload read the blocks; the device serves them now.
+    home.w.release_resident();
+    let id = ParamId::new();
+    insert(id, home.w.clone(), Some(there), device, &home.group, home.mode.load(Ordering::Relaxed));
+    guard.0.push(id);
+    Param::initialized(id, ph.clone())
+}
+
+/// Put `home` in slot `slot` of `bank` ([`resident`]), over what is there:
+/// the param that reads it, and what to wait for ([`super::kquant_gpu::GpuBank::replace`]).
+///
+/// # Errors
+/// `home` is not of the bank's kind and shape.
+pub(crate) fn resident_at(home: &Site, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
+    let done = bank.replace(slot, &home.w, device)?;
+    let there = bank.member(slot);
+    Ok((reader(home, there, &placeholder(&home.w, device), device, guard), done))
 }
 
 /// Sites that live as long as this guard: a resident expert's, or a whole
@@ -2304,7 +2391,8 @@ impl Site {
         t
     }
 
-    fn set_mode(&self, mode: u8) {
+    #[doc(hidden)]
+    pub fn set_mode(&self, mode: u8) {
         if let Ok(mut alt) = self.alt.lock()
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {
@@ -2491,6 +2579,82 @@ pub(crate) mod tests {
         drop(guard);
         assert!(site(&ps[1].id).is_none(), "freed with its guard");
         assert!(site(&ps[0].id).is_some(), "the others stay");
+    }
+
+    /// `n` experts of `mid x hidden` gate and up and `hidden x mid` down, in
+    /// the kinds given, as sites.
+    fn experts(kinds: [Kind; 3], n: usize, hidden: usize, mid: usize) -> Vec<[Arc<Site>; 3]> {
+        let bank = |k: Kind, out: usize, inp: usize| -> Vec<Arc<Site>> {
+            let w = KQuantWeight::new(k, n * out, inp, blocks(k, n * out, inp)).unwrap();
+            bank_params(&w, n, "experts-test").iter().map(|p| site(&p.id).unwrap()).collect()
+        };
+        let (g, u, d) = (bank(kinds[0], mid, hidden), bank(kinds[1], mid, hidden), bank(kinds[2], hidden, mid));
+        g.into_iter().zip(u).zip(d).map(|((g, u), d)| [g, u, d]).collect()
+    }
+
+    /// The layer's experts one after another, as the pool ran them.
+    fn one_by_one(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32]) -> Vec<f32> {
+        let host = crate::backend::cpu_device();
+        let mut y = vec![0f32; x.len()];
+        for (s, &w) in sites.iter().zip(weights) {
+            let t = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v.clone(), [1, v.len()]), &host);
+            let act = crate::flex::elementwise::silu_mul(t(s[0].w.matmul(x, 1)), t(s[1].w.matmul(x, 1)));
+            let act = act.into_data().try_into_vec::<f32>().unwrap();
+            for (y, v) in y.iter_mut().zip(s[2].w.matmul(&act, 1)) {
+                let scaled = w * v;
+                *y += scaled;
+            }
+        }
+        y
+    }
+
+    /// All of a layer's experts in two jobs give the bits they give one by
+    /// one, whatever their number and block kinds; a site at another
+    /// precision is left to the other path.
+    #[test]
+    fn experts_in_one_step_are_the_experts_one_by_one() {
+        let (hidden, mid) = (512, 256);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        for kinds in [[Kind::Q5K, Kind::Q5K, Kind::Q6K], [Kind::Q4K, Kind::Q80, Kind::Q80], [Kind::Q6K; 3]] {
+            for n in [1usize, 3, 8] {
+                let s = experts(kinds, n, hidden, mid);
+                let w: Vec<f32> = (0..n).map(|i| 1.0 / (i + 2) as f32).collect();
+                let want = one_by_one(&s, &w, &x);
+                assert_eq!(experts_step(&s, &w, &x).expect("native on the host"), want, "{kinds:?}, {n} experts");
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x)));
+                assert_eq!(teamed.unwrap(), want, "on a team");
+                s[0][1].set_mode(F32);
+                assert!(experts_step(&s, &w, &x).is_none());
+            }
+        }
+    }
+
+    /// Rough, in process: one step of `n` cold-ish experts (a different set
+    /// each time) one to a thread against all in one step.
+    #[test]
+    #[ignore = "benchmark"]
+    fn experts_step_hot() {
+        use rayon::prelude::*;
+        let (hidden, mid, all) = (2048, 512, 512);
+        let sites = experts([Kind::Q5K, Kind::Q5K, Kind::Q6K], all, hidden, mid);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        for n in [1usize, 2, 4, 8] {
+            let mut best = [Vec::new(), Vec::new()];
+            for r in 0..200usize {
+                let set: Vec<_> = (0..n).map(|i| sites[(r * 131 + i * 61) % all].clone()).collect();
+                let w = vec![0.125f32; n];
+                let t = std::time::Instant::now();
+                if r % 2 == 0 {
+                    std::hint::black_box(experts_step(&set, &w, &x));
+                } else {
+                    std::hint::black_box(set.par_iter().map(|s| one_by_one(std::slice::from_ref(s), &w[..1], &x)).collect::<Vec<_>>());
+                }
+                best[r % 2].push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            best.iter_mut().for_each(|b| b.sort_by(f64::total_cmp));
+            println!("{n} experts: one step {:.3} ms, one to a thread {:.3} ms (medians)", best[0][50], best[1][50]);
+        }
     }
 
     /// Random but valid blocks of `kind` (finite f16 scales).
