@@ -143,26 +143,6 @@ fn lossy_keep_routes_over_views() {
     assert!(computed <= offered && offered > 0, "the router saw rows ({computed}/{offered})");
 }
 
-fn embedding_distance(a: &[f32], b: &[f32]) -> f64 {
-    let o = |r: &[f32]| crate::auto::Output::Embeddings { rows: r.to_vec(), dim: r.len() };
-    o(a).distance(&o(b))
-}
-
-/// `MiniLM` through the graph + shared pooling equals its own mean-pool
-/// forward (cosine ≥ 0.99 is auto's Embeddings bar; distance ≤ 1).
-#[test]
-fn minilm_graph_embedding_matches_the_model_forward() {
-    let device = crate::backend::cpu_device();
-    let m = crate::models::minilm::toy_for_tests(&device);
-    let g = super::ingest::minilm(&m);
-    let ids = [3u32, 7, 12, 4, 9];
-    let old = m.embed_ids(&ids, &[1.0; 5], &device).unwrap();
-    let new = host(super::pool::embed(&g, &ids, crate::embed::Pooling::Mean, true, &device));
-    let d = embedding_distance(&new, &old);
-    assert!(d <= 1.0, "distance {d}");
-    assert!(cosine(&new, &old) > 0.9999, "cosine {}", cosine(&new, &old));
-}
-
 /// Static-vs-dynamic parity for any graph: prefill `prompt` into `cache`
 /// (already holding whatever the graph needs, e.g. a cross-attention
 /// memory), seed slot 0 of a 2-slot static state (slot 1 too, stepping both

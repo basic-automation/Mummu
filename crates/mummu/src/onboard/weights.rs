@@ -97,7 +97,7 @@ impl<'a> FileWeights<'a> {
     /// `f` is not the file `x` describes.
     pub fn new(f: &'a GgufFile, x: &Features, device: &'a Device, repack: QuantPolicy) -> Result<Self, String> {
         let mut paired = HashMap::new();
-        if x.rope.pairs == RopePairs::Adjacent {
+        if x.positions.is_none() && x.rope.pairs == RopePairs::Adjacent {
             for (l, layer) in x.blocks() {
                 if let Mixer::Attention(a) = layer.mixer {
                     for (n, heads) in [("q", a.shape.num_heads), ("k", a.shape.num_kv_heads)] {
@@ -318,7 +318,7 @@ impl Made {
                     (-1.0, 0.5)
                 } else if name == "rope_freqs.weight" {
                     (2.5, 1.5)
-                } else if name.contains("norm") {
+                } else if name.contains("norm") && !name.ends_with("bias") {
                     (1.0, 0.2)
                 } else {
                     (0.0, 0.4)

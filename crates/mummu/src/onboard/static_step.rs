@@ -26,6 +26,7 @@ use burn::tensor::{Device, Int, Tensor};
 use super::ir::{AttnKind, Block, Graph, Modality, StateKind};
 use super::run::{Exec, NodeState, Until};
 use crate::capture::{StaticDecode, StaticState};
+use crate::ledger::{CAPTURED_STEP, Ledger};
 use crate::nn::gdn::{DeltaHost, DeltaStatic};
 use crate::nn::static_kv::{StaticKv, StaticKvConfig, StepInputs};
 
@@ -58,7 +59,7 @@ pub struct GraphStatic {
     index: Vec<Idx>,
     shape: (usize, usize),
     /// The step recorded in parts, where the host has work in it.
-    pub(super) kept: super::parts::Kept,
+    pub(super) kept: super::pieces::Kept,
 }
 
 /// The per-step inputs of every KV store (built once per step).
@@ -290,7 +291,7 @@ impl Graph {
     pub fn static_capturable(&self, device: &Device) -> bool {
         self.static_form_ok(device)
             && self.nodes.iter().all(|n| self.recordable(n, device))
-            && self.state.iter().all(|k| super::parts::state_records(*k))
+            && self.state.iter().all(|k| super::pieces::state_records(*k))
     }
 
     /// Whether node `n`'s static form touches nothing but tensors on
@@ -298,10 +299,10 @@ impl Graph {
     pub(super) fn recordable(&self, n: &super::ir::Node, device: &Device) -> bool {
         node_device(n, device) == device
             && !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. } | Block::Attn { kind: AttnKind::Cross { .. }, .. })
-            && n.block.state().is_none_or(|(_, k)| super::parts::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
+            && n.block.state().is_none_or(|(_, k)| super::pieces::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::parts::shared_on(r, device),
+                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
                 Block::PosSlice(_) | Block::Expand { .. } => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,
@@ -433,7 +434,7 @@ impl Graph {
                 }
             }
         }
-        GraphStatic { kv, delta, host, conv, per_slot, per_slot_kind, index, shape: (slots, max_ctx), kept: super::parts::Kept::default() }
+        GraphStatic { kv, delta, host, conv, per_slot, per_slot_kind, index, shape: (slots, max_ctx), kept: super::pieces::Kept::default() }
     }
 
     /// One static decode step for the state's first `k` slots (see
@@ -447,7 +448,7 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
-        if let Some(y) = super::parts::step(self, tokens, positions, st, len) {
+        if let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
             return y;
         }
         let steps = StaticSteps {
@@ -527,7 +528,7 @@ impl StaticDecode for Graph {
         self.static_on.load(Ordering::Relaxed) && Graph::static_capturable(self, device)
     }
     fn static_in_parts(&self, device: &Device) -> bool {
-        self.static_on.load(Ordering::Relaxed) && super::parts::applies(self, device)
+        self.static_on.load(Ordering::Relaxed) && super::pieces::applies(self, device)
     }
     fn static_bounded_head(&self) -> bool {
         Graph::static_bounded_head(self)
@@ -581,7 +582,7 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
     // All of them on the device: recorded whole once the route is settled.
     if rows.peek().is_some() && rows.all(|r| r.pool.bank(r.layer).is_some_and(|b| b.whole())) {
         "routed-"
-    } else if super::parts::applies(g, device) {
+    } else if super::pieces::applies(g, device) {
         "parts-"
     } else {
         ""
@@ -632,8 +633,9 @@ const MAX_PAIRS: usize = 15;
 /// It times steady greedy decode both ways on several continuations of a
 /// prompt (marginal per-token cost between `steps` and `8 * steps` tokens,
 /// warmed, 5..15 alternating pairs, each over its own text, until one arm
-/// wins consistently; see [`Race`]), and keeps static only when auto's
-/// quality judge passes it and it wins the race.
+/// wins consistently; see [`Race`]), and keeps static only when it wins the
+/// race and what it loses fits in what the model's other choices leave of
+/// the quality budget by then ([`crate::ledger`]).
 ///
 /// On a busy machine that takes minutes, so a server does not run it before
 /// a model's first answer: the ordinary step serves until [`Self::advance`],
@@ -641,6 +643,7 @@ const MAX_PAIRS: usize = 15;
 #[derive(Debug)]
 pub struct Tuning {
     key: String,
+    ledger: Ledger,
     prompt: Vec<u32>,
     steps: usize,
     device: Device,
@@ -675,8 +678,8 @@ impl Tuning {
     #[allow(clippy::result_large_err)]
     pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
         let key = verdict_key(id, cut_of(g, device));
-        if let Some(v) = crate::persist::read(&key) {
-            let on = v.trim() == "1";
+        let ledger = Ledger::of(id, device);
+        if let Some(on) = saved(&key, &ledger) {
             g.static_on.store(on, Ordering::Relaxed);
             return Ok(StaticVerdict { on, tok_s: None, cached: true });
         }
@@ -690,6 +693,7 @@ impl Tuning {
         eprintln!("[mummu] static decode step: racing ordinary vs captured");
         Err(Self {
             key,
+            ledger,
             prompt: prompt.to_vec(),
             steps,
             device: device.clone(),
@@ -744,7 +748,7 @@ impl Tuning {
         let t = std::time::Instant::now();
         let ids = if mode == crate::capture::StepMode::Dynamic {
             cubecl::future::block_on(crate::models::generate_constrained(g, prompt, n, &greedy, device, on_token, None))?.ids
-        } else if !Graph::static_capturable(g, device) && !super::parts::applies(g, device) {
+        } else if !Graph::static_capturable(g, device) && !super::pieces::applies(g, device) {
             // Only the batcher steps such a graph statically.
             crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?.pop().unwrap_or_default()
         } else {
@@ -848,16 +852,16 @@ impl Tuning {
         let r = Race::judge(&self.d, &self.c, NOISE_FLOOR);
         let (text, dyn_ids, st_ids) = &self.last;
         // Quality: the static step's teacher-forced logits over the ordinary
-        // arm's own text, judged against the ordinary step's by auto's text
-        // judge (KL + top-1 agreement) — as good or better, not bit-identical:
-        // the static kernels sum in another order and may tip a near-tie.
-        let distance = static_distance(g, text, dyn_ids, &self.device, stop)?;
-        let on = distance <= 1.0 && r.captured_wins();
+        // arm's own text against the ordinary step's, as perplexity lost. Not
+        // bit-identical: the static kernels sum in another order and may tip
+        // a near-tie.
+        let lost = static_loss(g, text, dyn_ids, &self.device, stop)?;
+        let left = self.ledger.left(CAPTURED_STEP);
+        let on = self.decide(&r, lost);
         g.static_on.store(on, Ordering::Relaxed);
-        crate::persist::write(&self.key, if on { "1" } else { "0" });
         let rate = |t: f64| 1.0 / t;
         eprintln!(
-            "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} texts (captured x{:.2}, won {}, noise {:.1}%, {}), judge distance {distance:.3} (<= 1 passes), same greedy tokens {}",
+            "[mummu] static decode step {}: ordinary {:.1} tok/s, captured {:.1} tok/s over {} texts (captured x{:.2}, won {}, noise {:.1}%, {}), loses {:.3}% +/- {:.3}% of {:.3}% left, same greedy tokens {}",
             if on { "on" } else { "off" },
             rate(r.d_med),
             rate(r.c_med),
@@ -866,10 +870,38 @@ impl Tuning {
             r.c_won,
             r.noise * 100.0,
             if r.resolved { "resolved" } else { "tie" },
+            lost.0 * 100.0,
+            lost.1 * 100.0,
+            left * 100.0,
             st_ids == dyn_ids
         );
         Ok(Some(StaticVerdict { on, tok_s: Some((rate(r.d_med), rate(r.c_med))), cached: false }))
     }
+
+    /// Is the captured step kept after race `r`, `lost` its measured
+    /// `(loss, sigma)`? What it may lose is what the model's other choices
+    /// leave now, not what they left when the race began. Saves the verdict
+    /// with its loss and enters it.
+    fn decide(&self, r: &Race, lost: (f64, f64)) -> bool {
+        let loss = crate::auto::charged(lost);
+        // Inside one sigma of a resolved sample: as good.
+        let tie = lost.1 <= crate::auto::RESOLVED_SIGMA && lost.0 <= lost.1;
+        let on = self.ledger.fits(CAPTURED_STEP, loss) && r.captured_wins() && (tie || loss <= 0.0 || crate::auto::take_faster(r.ratio - 1.0, Some(loss), 0.0));
+        crate::persist::write(&self.key, &if on { format!("1 {loss}") } else { "0".to_string() });
+        self.ledger.debit(CAPTURED_STEP, if on { loss } else { 0.0 });
+        on
+    }
+}
+
+/// The verdict saved under `key`, entered in `ledger`. `None`: none yet, or
+/// a captured step whose loss was not recorded or does not fit beside the
+/// model's other choices any more: it is raced again, off meanwhile.
+fn saved(key: &str, ledger: &Ledger) -> Option<bool> {
+    let v = crate::persist::read(key);
+    let v = v.as_deref().map(str::trim);
+    let loss = v.and_then(|v| v.strip_prefix("1 ")).and_then(|l| l.parse::<f64>().ok()).filter(|&l| ledger.fits(CAPTURED_STEP, l));
+    ledger.debit(CAPTURED_STEP, loss.unwrap_or(0.0));
+    if v == Some("0") { Some(false) } else { loss.map(|_| true) }
 }
 
 /// The static-step speed race over alternating pairs of per-token times.
@@ -920,12 +952,12 @@ impl Race {
     }
 }
 
-/// Normalised distance ([`crate::auto::Output::distance`], <= 1 passes) of
-/// the static step's teacher-forced next-token logits from the ordinary
+/// Perplexity lost and its sigma ([`crate::auto::logits_ppl_loss`]) by the
+/// static step's teacher-forced next-token logits from the ordinary
 /// step's, over `prompt` followed by `text` (the ordinary arm's greedy
 /// tokens). Both prefill the prompt on the ordinary path; then each feeds
 /// the same tokens one step at a time.
-fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device, stop: &dyn Fn() -> bool) -> Result<f64, Halt> {
+fn static_loss(g: &Graph, prompt: &[u32], text: &[u32], device: &Device, stop: &dyn Fn() -> bool) -> Result<(f64, f64), Halt> {
     use crate::capture::StaticDecode as _;
     use crate::models::CausalLm as _;
     let rows = |t: Tensor<2>| -> Result<Vec<f32>, String> {
@@ -951,13 +983,76 @@ fn static_distance(g: &Graph, prompt: &[u32], text: &[u32], device: &Device, sto
         let len = crate::nn::static_kv::bucket(past, max_ctx);
         stat.extend(rows(g.forward_static(&tokens, &positions, &mut st, len))?);
     }
-    let out = |rows: Vec<f32>| crate::auto::Output::Logits { rows, vocab };
-    Ok(out(stat).distance(&out(dynamic)))
+    Ok(crate::auto::logits_ppl_loss(&stat, &dynamic, vocab))
 }
 
 #[cfg(test)]
 mod race_tests {
-    use super::Race;
+    use super::*;
+    use crate::ledger::KNOBS;
+
+    fn race(name: &str) -> Tuning {
+        let device = crate::backend::cpu_device();
+        Tuning {
+            key: verdict_key(name),
+            ledger: Ledger::of(name, &device),
+            prompt: Vec::new(),
+            steps: 1,
+            device,
+            warmed: true,
+            seed: 0,
+            d: Vec::new(),
+            c: Vec::new(),
+            last: Default::default(),
+        }
+    }
+
+    /// The race runs long after the others, in idle time: it is judged
+    /// against what they have left when it ends.
+    #[test]
+    fn a_late_race_sees_what_is_left_of_the_budget() {
+        let (t, faster) = (race("static-late"), Race::judge(&[2.0; 5], &[1.0; 5], 0.01));
+        assert!(t.decide(&faster, (0.02, 0.0)), "alone it fits");
+        // The others take their share while a second race is under way.
+        t.ledger.debit(KNOBS, 0.02);
+        assert!(!t.decide(&faster, (0.02, 0.0)));
+        assert!(t.decide(&faster, (0.005, 0.0)));
+        assert_eq!(t.ledger.entries()[CAPTURED_STEP], 0.005);
+        // A tie wins on speed, and its loss is entered all the same.
+        assert!(t.decide(&faster, (0.004, 0.006)));
+        assert_eq!(t.ledger.entries()[CAPTURED_STEP], 0.004);
+        // Refused: it is not in use and loses nothing.
+        assert!(!t.decide(&Race::judge(&[1.0; 5], &[2.0; 5], 0.01), (0.0, 0.0)));
+        assert!(!t.ledger.entries().contains_key(CAPTURED_STEP));
+    }
+
+    #[test]
+    fn a_captured_step_trades_its_loss_against_its_gain() {
+        let t = race("static-trade");
+        let by = |pct: f64| Race::judge(&[1.0 + pct / 100.0; 5], &[1.0; 5], 0.01);
+        assert!(!t.decide(&by(1.5), (0.02, 0.0)), "1.5% faster, 2% worse");
+        assert!(t.decide(&by(2.5), (0.02, 0.0)));
+        assert!(t.decide(&by(0.5), (0.0, 0.0)), "a tie goes to the faster arm");
+    }
+
+    #[test]
+    fn a_saved_verdict_is_used_only_while_it_fits() {
+        let t = race("static-saved");
+        assert_eq!(saved(&t.key, &t.ledger), None);
+        t.decide(&Race::judge(&[2.0; 5], &[1.0; 5], 0.01), (0.02, 0.0));
+        // Another process: only what is on disk.
+        let t = race("static-saved");
+        assert_eq!(saved(&t.key, &t.ledger), Some(true));
+        t.ledger.debit(KNOBS, 0.02);
+        assert_eq!(saved(&t.key, &t.ledger), None);
+        assert!(!t.ledger.entries().contains_key(CAPTURED_STEP));
+        // From before losses were saved: on is measured again, off stands.
+        t.ledger.debit(KNOBS, 0.0);
+        crate::persist::write(&t.key, "1");
+        assert_eq!(saved(&t.key, &t.ledger), None);
+        crate::persist::write(&t.key, "0");
+        assert_eq!(saved(&t.key, &t.ledger), Some(false));
+    }
 
     #[test]
     fn resolved_win_and_tie_go_to_faster_median() {

@@ -22,7 +22,7 @@ pub enum Architecture {
     Qwen3,
     /// LFM2 / LFM2.5 hybrid conv+attention.
     Lfm2,
-    /// `models::minilm` — all-MiniLM BERT sentence embedder.
+    /// All-MiniLM: a BERT sentence embedder.
     MiniLm,
     /// `OLMoE` sparse mixture-of-experts decoder (the zoo's
     /// first `MoE`).

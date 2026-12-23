@@ -1,5 +1,5 @@
 //! Real-weights `PyTorch` state-dict import proof: fetch `MiniLM`'s original
-//! `pytorch_model.bin` from the Hub, load it through `PytorchStore`, and
+//! `pytorch_model.bin` from the Hub, load it through the loader every format shares, and
 //! prove the embedding matches the safetensors-loaded model on the SAME
 //! sentence — identical weights through two formats must agree. Ignored by
 //! default (network, ~90 MB per format); run with
@@ -12,7 +12,6 @@
 
 
 use mummu::hub;
-use mummu::models::minilm;
 use tokenizers::Tokenizer;
 
 const REPO: &str = "sentence-transformers/all-MiniLM-L6-v2";
@@ -20,10 +19,10 @@ const SENTENCE: &str = "Two formats, one set of weights.";
 
 fn embed_from(dir: &std::path::Path) -> Vec<f32> {
     let device = mummu::backend::cpu_device();
-    let loaded = minilm::load_from_dir(dir, &device).expect("checked load");
+    let loaded = mummu::onboard::onboard_trunk(dir, &device).expect("checked load");
     let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer loads");
     let enc = tok.encode(SENTENCE, true).expect("encodes");
-    mummu::onboard::pool::embed(&mummu::onboard::ingest::minilm(&loaded), enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
+    mummu::onboard::pool::embed(&loaded, enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()
@@ -40,7 +39,7 @@ fn pytorch_bin_load_matches_safetensors_load() {
     hub::fetch_model(REPO, "main", &st_dir, |_| {}).expect("safetensors fetch");
 
     // Candidate: a dir holding ONLY the PyTorch state dict (+ config &
-    // tokenizer), so weights_file() must take the .bin path.
+    // tokenizer), so the loader must take the .bin path.
     let pt_dir = dest.join("minilm-pt");
     for f in ["config.json", "tokenizer.json", "pytorch_model.bin"] {
         hub::fetch_file(&hub::hub_file_url(REPO, "main", f), &pt_dir.join(f), |_| {})

@@ -8,6 +8,35 @@ use burn::tensor::{Device, Tensor, activation};
 
 use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
 
+/// What stands between the matrices of a feed-forward part without a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// Exact (erf) `GELU`.
+    Gelu,
+    /// `GELU` through its tanh approximation.
+    GeluTanh,
+}
+
+impl Activation {
+    /// By the name a `config.json` gives it.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        match name {
+            "gelu" => Some(Self::Gelu),
+            "gelu_new" | "gelu_pytorch_tanh" => Some(Self::GeluTanh),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn apply<const D: usize>(self, x: Tensor<D>) -> Tensor<D> {
+        match self {
+            Self::Gelu => activation::gelu(x),
+            Self::GeluTanh => activation::gelu_approximate(x),
+        }
+    }
+}
+
 /// `SwiGLU` MLP, no biases (both proven architectures ship it bias-free).
 #[derive(Module, Debug)]
 pub struct SwiGluMlp {

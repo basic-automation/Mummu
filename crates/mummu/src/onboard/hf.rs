@@ -1,8 +1,9 @@
 //! A Hugging Face checkpoint directory read as a GGUF header: `config.json`
-//! becomes the metadata, every safetensors tensor an entry under its GGUF
-//! name at its own place in its own shard. Both formats store a matrix
-//! output row by output row, so nothing is converted or copied, and the one
-//! detector and loader do not see a difference.
+//! becomes the metadata, every tensor an entry under its GGUF name at its own
+//! place in its own shard. All formats store a matrix output row by output
+//! row, so nothing is converted, and safetensors not even copied (a `PyTorch`
+//! state dict is read in, [`crate::pytorch`]); the one detector and loader do
+//! not see a difference.
 
 use std::path::{Path, PathBuf};
 
@@ -13,13 +14,33 @@ use crate::gguf::{GgmlType, GgufFile, GgufShard, GgufTensorInfo, GgufValue};
 use crate::import::{ImportError, required_file};
 use crate::safetensors::{SafetensorsError, SafetensorsHeader, checkpoint_shards};
 
+/// Tensors outside the layers, checkpoint name → GGUF name.
+const WHOLE: [(&str, &str); 13] = [
+    ("embed_tokens", "token_embd"),
+    ("embeddings.word_embeddings", "token_embd"),
+    ("embeddings.LayerNorm", "token_embd_norm"),
+    ("embeddings.position_embeddings", "position_embd"),
+    ("embed_positions", "position_embd"),
+    ("embeddings.token_type_embeddings", "token_types"),
+    ("conv1", "conv1d.0"),
+    ("conv2", "conv1d.1"),
+    ("norm", "output_norm"),
+    ("embedding_norm", "output_norm"),
+    ("layer_norm", "output_norm"),
+    ("lm_head", "output"),
+    // Beside an encoder-decoder, the decoder's.
+    ("proj_out", "dec.output"),
+];
+
 /// Layer tensors, checkpoint name → GGUF name. The same part has had several
 /// names; each line is one.
-const FIELDS: [(&str, &str); 24] = [
+const FIELDS: [(&str, &str); 41] = [
     ("input_layernorm", "attn_norm"),
     ("operator_norm", "attn_norm"),
+    ("self_attn_layer_norm", "attn_norm"),
     ("post_attention_layernorm", "ffn_norm"),
     ("ffn_norm", "ffn_norm"),
+    ("final_layer_norm", "ffn_norm"),
     ("self_attn.q_proj", "attn_q"),
     ("self_attn.k_proj", "attn_k"),
     ("self_attn.v_proj", "attn_v"),
@@ -29,18 +50,37 @@ const FIELDS: [(&str, &str); 24] = [
     ("self_attn.k_norm", "attn_k_norm"),
     ("self_attn.q_layernorm", "attn_q_norm"),
     ("self_attn.k_layernorm", "attn_k_norm"),
+    ("attention.self.query", "attn_q"),
+    ("attention.self.key", "attn_k"),
+    ("attention.self.value", "attn_v"),
+    ("attention.output.dense", "attn_output"),
+    ("attention.output.LayerNorm", "attn_output_norm"),
+    ("encoder_attn_layer_norm", "cross_attn_norm"),
+    ("encoder_attn.q_proj", "cross_attn_q"),
+    ("encoder_attn.k_proj", "cross_attn_k"),
+    ("encoder_attn.v_proj", "cross_attn_v"),
+    ("encoder_attn.out_proj", "cross_attn_output"),
     ("mlp.gate_proj", "ffn_gate"),
     ("mlp.up_proj", "ffn_up"),
     ("mlp.down_proj", "ffn_down"),
     ("feed_forward.w1", "ffn_gate"),
     ("feed_forward.w3", "ffn_up"),
     ("feed_forward.w2", "ffn_down"),
+    ("intermediate.dense", "ffn_up"),
+    ("fc1", "ffn_up"),
+    ("output.dense", "ffn_down"),
+    ("fc2", "ffn_down"),
+    ("output.LayerNorm", "layer_output_norm"),
     ("conv.in_proj", "shortconv.in_proj"),
     ("conv.out_proj", "shortconv.out_proj"),
     ("conv.conv", "shortconv.conv"),
     ("mlp.gate", "ffn_gate_inp"),
     ("mlp.shared_expert_gate", "ffn_gate_inp_shexp"),
 ];
+
+/// What some checkpoints keep beside the model and no forward here reads: a
+/// buffer of counted positions, and the heads of the pre-training tasks.
+const BESIDE: [&str; 3] = ["embeddings.position_ids", "pooler.", "cls."];
 
 /// `config.json` numbers, key → metadata key.
 const SIZES: [(&str, &str); 9] = [
@@ -55,26 +95,56 @@ const SIZES: [(&str, &str); 9] = [
     ("conv_L_cache", "shortconv.l_cache"),
 ];
 
+/// The same of an encoder-decoder, whose halves differ.
+const HALVES: [(&str, &str); 9] = [
+    ("d_model", "embedding_length"),
+    ("encoder_layers", "encoder.block_count"),
+    ("encoder_attention_heads", "encoder.attention.head_count"),
+    ("encoder_ffn_dim", "encoder.feed_forward_length"),
+    ("max_source_positions", "encoder.context_length"),
+    ("decoder_layers", "decoder.block_count"),
+    ("decoder_attention_heads", "decoder.attention.head_count"),
+    ("decoder_ffn_dim", "decoder.feed_forward_length"),
+    ("max_target_positions", "decoder.context_length"),
+];
+
+/// A name without the wrappers a model class puts around it.
+fn bare(name: &str) -> &str {
+    let name = name.strip_prefix("model.").unwrap_or(name);
+    name.strip_prefix("bert.").unwrap_or(name)
+}
+
 /// The GGUF name of a checkpoint's tensor; `None` when it has none here.
 fn gguf_name(name: &str) -> Option<String> {
-    let name = name.strip_prefix("model.").unwrap_or(name);
-    match name {
-        "embed_tokens.weight" => return Some("token_embd.weight".into()),
-        "norm.weight" | "embedding_norm.weight" => return Some("output_norm.weight".into()),
-        "lm_head.weight" => return Some("output.weight".into()),
-        _ => {}
+    let name = bare(name);
+    // BERT's only stack is its encoder; an encoder-decoder's names say which.
+    let (half, name) = if let Some(n) = name.strip_prefix("encoder.").filter(|n| !n.starts_with("layer.")) {
+        ("enc.", n)
+    } else if let Some(n) = name.strip_prefix("decoder.") {
+        ("dec.", n)
+    } else {
+        ("", name.strip_prefix("encoder.").unwrap_or(name))
+    };
+    let (part, kind) = name.rsplit_once('.')?;
+    // What a norm's scale and bias were called before 2018.
+    let kind = match kind {
+        "gamma" => "weight",
+        "beta" => "bias",
+        k => k,
+    };
+    if let Some((_, to)) = WHOLE.iter().find(|(n, _)| *n == part) {
+        return Some(format!("{half}{to}.{kind}"));
     }
-    let (layer, field) = name.strip_prefix("layers.")?.split_once('.')?;
+    let (layer, part) = part.strip_prefix("layers.").or_else(|| part.strip_prefix("layer."))?.split_once('.')?;
     let layer: usize = layer.parse().ok()?;
-    let (part, kind) = field.rsplit_once('.')?;
     if let Some((expert, proj)) = part.strip_prefix("mlp.experts.").and_then(|p| p.split_once('.')) {
         let expert: usize = expert.parse().ok()?;
-        return Some(format!("blk.{layer}.ffn_{}_exps.{expert}.{kind}", proj.strip_suffix("_proj")?));
+        return Some(format!("{half}blk.{layer}.ffn_{}_exps.{expert}.{kind}", proj.strip_suffix("_proj")?));
     }
     if let Some(proj) = part.strip_prefix("mlp.shared_expert.") {
-        return Some(format!("blk.{layer}.ffn_{}_shexp.{kind}", proj.strip_suffix("_proj")?));
+        return Some(format!("{half}blk.{layer}.ffn_{}_shexp.{kind}", proj.strip_suffix("_proj")?));
     }
-    FIELDS.iter().find(|(n, _)| *n == part).map(|(_, g)| format!("blk.{layer}.{g}.{kind}"))
+    FIELDS.iter().find(|(n, _)| *n == part).map(|(_, g)| format!("{half}blk.{layer}.{g}.{kind}"))
 }
 
 /// The metadata `config.json` stands for, under `arch`.
@@ -83,15 +153,19 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
     let mut out = vec![("general.architecture".to_string(), GgufValue::Str(arch.into()))];
     let mut put = |k: &str, v: GgufValue| out.push((format!("{arch}.{k}"), v));
     let size = |k: &str| c.get(k).and_then(Value::as_u64).filter(|&v| v > 0);
-    for (from, to) in SIZES {
+    let halves = c.get("is_encoder_decoder").and_then(Value::as_bool) == Some(true);
+    for (from, to) in if halves { &HALVES[..] } else { &SIZES } {
         if let Some(v) = size(from) {
             put(to, GgufValue::U64(v));
         }
     }
     #[allow(clippy::cast_possible_truncation)]
     let float = |v: &Value| v.as_f64().map(|v| v as f32);
-    let eps = ["rms_norm_eps", "norm_eps"].iter().find_map(|k| c.get(*k).and_then(float)).ok_or_else(|| format!("{whose}: no rms_norm_eps"))?;
-    put("attention.layer_norm_rms_epsilon", GgufValue::F32(eps));
+    for (keys, to) in [(&["rms_norm_eps", "norm_eps"][..], "attention.layer_norm_rms_epsilon"), (&["layer_norm_eps"], "attention.layer_norm_epsilon")] {
+        if let Some(eps) = keys.iter().find_map(|k| c.get(*k).and_then(float)) {
+            put(to, GgufValue::F32(eps));
+        }
+    }
 
     // The base stands at the top level, beside the scaling, or in both.
     let nested = |k: &str| c.get(k).filter(|v| v.is_object());
@@ -127,15 +201,17 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
             }
         }
     }
-    put("rope.freq_base", GgufValue::F32(base.ok_or_else(|| format!("{whose}: no rope_theta"))?));
+    if let Some(b) = base {
+        put("rope.freq_base", GgufValue::F32(b));
+    }
     // Checkpoints rotate halves; only a conversion reorders the rows.
     put("rope.pairs", GgufValue::Str("halves".into()));
 
     let window = size("sliding_window").and_then(|v| usize::try_from(v).ok());
     let on = c.get("use_sliding_window").and_then(Value::as_bool).unwrap_or(window.is_some());
     check_sliding_window(window, on, size("max_position_embeddings").and_then(|v| usize::try_from(v).ok()), &whose)?;
-    if let Some(act) = c.get("hidden_act").and_then(Value::as_str).filter(|a| *a != "silu") {
-        return Err(format!("{whose}: hidden_act {act:?} is not implemented (silu)"));
+    if let Some(act) = ["hidden_act", "activation_function"].iter().find_map(|k| c.get(*k).and_then(Value::as_str)) {
+        put("feed_forward.activation", GgufValue::Str(act.into()));
     }
     if let Some(v) = c.get("norm_topk_prob").and_then(Value::as_bool) {
         put("expert_weights_norm", GgufValue::Bool(v));
@@ -180,13 +256,20 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
         crate::tokenizer::validate_tokenizer_ids(dir)?;
     }
 
-    let shards = checkpoint_shards(dir).map_err(|e| match e {
-        SafetensorsError::NoCheckpoint(_) => ImportError::MissingFile(dir.join("model.safetensors")),
-        other => parse(dir, other.to_string()),
-    })?;
+    // Safetensors, else the state dict older checkpoints shipped.
+    let dict = dir.join("pytorch_model.bin");
+    let shards = match checkpoint_shards(dir) {
+        Ok(s) => s,
+        Err(SafetensorsError::NoCheckpoint(_)) if dict.is_file() => vec![dict],
+        Err(SafetensorsError::NoCheckpoint(_)) => return Err(ImportError::MissingFile(dir.join("model.safetensors"))),
+        Err(other) => return Err(parse(dir, other.to_string())),
+    };
     let mut f = GgufFile { path: shards[0].clone(), version: 3, metadata, tensors: Vec::new(), alignment: 1, data_offset: 0, shards: Vec::new() };
     for path in shards {
-        shard(&mut f, path)?;
+        if path.extension().is_some_and(|e| e == "safetensors") { shard(&mut f, path)? } else { state_dict(&mut f, path)? }
+    }
+    if f.get(&format!("{arch}.rope.freq_base")).is_none() && !f.tensors.iter().any(|t| t.name.ends_with("position_embd.weight")) {
+        return Err(parse(&path, "no rope_theta, and no table of positions".into()));
     }
     let tied = config.get("tie_word_embeddings").and_then(Value::as_bool);
     if tied == Some(false) && f.tensor("output.weight").is_none() {
@@ -200,19 +283,43 @@ fn shard(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
     let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
     let h = SafetensorsHeader::open(&path).map_err(|e| bad(e.to_string()))?;
     let start = f.tensors.len();
-    for (name, t) in &h.tensors {
+    for (name, t) in h.tensors.iter().filter(|(n, _)| !beside(n)) {
         let dtype = match t.dtype.as_str() {
             "F32" => GgmlType::F32,
             "F16" => GgmlType::F16,
             "BF16" => GgmlType::BF16,
             other => return Err(bad(format!("'{name}' is {other}, not a float type"))),
         };
-        let gguf = gguf_name(name).ok_or_else(|| bad(format!("no block takes the tensor '{name}' {:?}", t.shape)))?;
-        if f.tensors.iter().any(|t| t.name == gguf) {
-            return Err(bad(format!("'{name}' is there twice")));
-        }
-        f.tensors.push(GgufTensorInfo { name: gguf, dims: t.shape.iter().rev().copied().collect(), dtype, offset: t.offsets.0 });
+        entry(f, name, &t.shape, dtype, t.offsets.0).map_err(bad)?;
     }
-    f.shards.push(GgufShard { path, data_offset: h.data_offset, tensors: start..f.tensors.len() });
+    f.shards.push(GgufShard { path, data_offset: h.data_offset, tensors: start..f.tensors.len(), held: None });
+    Ok(())
+}
+
+/// Add the tensors of a `PyTorch` state dict to `f`.
+fn state_dict(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
+    let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
+    let d = crate::pytorch::StateDict::open(&path).map_err(bad)?;
+    let start = f.tensors.len();
+    for t in d.tensors.iter().filter(|t| !beside(&t.name)) {
+        let dtype = t.dtype.ok_or_else(|| bad(format!("'{}' is not a float type", t.name)))?;
+        let shape: Vec<u64> = t.shape.iter().map(|&d| d as u64).collect();
+        entry(f, &t.name, &shape, dtype, t.at as u64).map_err(bad)?;
+    }
+    f.shards.push(GgufShard { path, data_offset: 0, tensors: start..f.tensors.len(), held: Some(d.bytes) });
+    Ok(())
+}
+
+fn beside(name: &str) -> bool {
+    BESIDE.iter().any(|b| bare(name).starts_with(b))
+}
+
+/// One tensor of the table.
+fn entry(f: &mut GgufFile, name: &str, shape: &[u64], dtype: GgmlType, offset: u64) -> Result<(), String> {
+    let gguf = gguf_name(name).ok_or_else(|| format!("no block takes the tensor '{name}' {shape:?}"))?;
+    if f.tensors.iter().any(|t| t.name == gguf) {
+        return Err(format!("'{name}' is there twice"));
+    }
+    f.tensors.push(GgufTensorInfo { name: gguf, dims: shape.iter().rev().copied().collect(), dtype, offset });
     Ok(())
 }

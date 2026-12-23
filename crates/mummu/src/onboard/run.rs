@@ -720,7 +720,6 @@ impl Graph {
                         }
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
-                    (AttnKind::Full, _) => attn.forward_unrotated(arg(0), *shape, None, &mut None, None),
                     (AttnKind::Cross { memory }, Exec::Dynamic { cache, .. }) => {
                         let NodeState::Memory(Some(m)) = &cache.states[*memory] else {
                             panic!("cross-attention before set_memory")

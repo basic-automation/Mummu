@@ -338,23 +338,25 @@ pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: &[SwiGluMlp]) -
     pool
 }
 
-/// A dense `fc2(gelu(fc1(x)))` FFN (biased; Whisper/BERT-style) as one pool
-/// unit: the whole layer, run as it was — the keep-all baseline for an FFN
-/// whose expert form (a GELU [`ExpertExec`] family) is not split yet.
-pub struct GeluMlp {
-    pub fc1: burn::nn::Linear,
-    pub fc2: burn::nn::Linear,
+/// A dense `down(act(up(x)))` FFN as one pool unit: the whole layer, run as
+/// it was, the keep-all baseline for an FFN whose expert form is not split
+/// yet.
+#[derive(Clone)]
+pub struct PlainMlp {
+    pub up: burn::nn::Linear,
+    pub down: burn::nn::Linear,
+    pub act: crate::nn::Activation,
 }
 
-impl GeluMlp {
+impl PlainMlp {
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let [n, h] = x.dims();
-        let y = crate::nn::linear(&self.fc2, burn::tensor::activation::gelu(crate::nn::linear(&self.fc1, x.reshape([1, n, h]))));
+        let y = crate::nn::linear(&self.down, self.act.apply(crate::nn::linear(&self.up, x.reshape([1, n, h]))));
         y.reshape([n, h])
     }
 }
 
-impl ExpertExec for GeluMlp {
+impl ExpertExec for PlainMlp {
     fn tier(&self) -> crate::tier::Tier {
         crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 }
     }
@@ -364,7 +366,7 @@ impl ExpertExec for GeluMlp {
     }
 
     fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
-        let device = self.fc1.weight.val().device();
+        let device = self.up.weight.val().device();
         let xt = Tensor::<2>::from_data(TensorData::new(x.to_vec(), [rows, hidden]), (&device, crate::backend::float_dtype(&device)));
         self.forward(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("FFN output reads back")
     }
@@ -378,10 +380,10 @@ impl ExpertExec for GeluMlp {
     }
 }
 
-/// Dense GELU FFNs (`(fc1, fc2)` per layer) as rows of one shared pool,
-/// one whole-layer unit each.
+/// Dense FFNs without a gate as rows of one shared pool, one whole-layer
+/// unit each.
 #[must_use]
-pub fn convert_gelu(mlps: Vec<GeluMlp>) -> Vec<PartFfn> {
+pub fn convert_plain(mlps: Vec<PlainMlp>) -> Vec<PartFfn> {
     let n = mlps.len();
     let pool = Arc::new(ExpertPool::new(mlps.into_iter().map(|m| vec![Arc::new(m) as Arc<dyn ExpertExec>]).collect()));
     (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
