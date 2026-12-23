@@ -21,7 +21,8 @@ use std::time::Instant;
 
 use burn::tensor::{Device, Tensor};
 use mummu::models::CausalLm;
-use mummu::models::qwen35::{self, LoadedQwen35};
+use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::onboard::Graph;
 use mummu::nn::{DeviceExpert, ExpertExec, ExpertPool};
 use mummu::pack::{Pack, Precision, SkipPoint};
 use mummu::tier::Tier;
@@ -81,7 +82,8 @@ fn encode_prompts(tok: &tokenizers::Tokenizer) -> Vec<Vec<u32>> {
 /// The dense, exact reference: every prompt's first-forward log-probs from
 /// the unpartitioned f32 model.
 fn dense_reference(dir: &Path, device: &Device, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
-    let dense = qwen35::load_from_pack(dir, device, &|_| Precision::F32).expect("dense load");
+    let dense = Stored::open_pack(dir, &Layout::on(device, &|_| Precision::F32), Remote::None).expect("dense load");
+    let dense = &dense.graph;
     prompts
         .iter()
         .map(|p| {
@@ -91,14 +93,14 @@ fn dense_reference(dir: &Path, device: &Device, prompts: &[Vec<u32>]) -> Vec<Vec
         .collect()
 }
 
-/// The measurement model's expert pool: cluster 0 of every layer stays
+/// The measurement model's remote clusters: cluster 0 of every layer stays
 /// local, every other cluster runs remotely at f32.
-fn measurement_pool(pack: &Pack, layers: usize, epl: usize, device: &Device) -> Arc<ExpertPool> {
-    let rows: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers)
+fn remote_clusters(pack: &Pack, layers: usize, epl: usize, device: &Device) -> Vec<Vec<Arc<dyn ExpertExec>>> {
+    (0..layers)
         .map(|l| {
             (1..epl)
                 .map(|c| {
-                    let w = qwen35::load_ffn_clusters(pack, l, &[c], Precision::F32, device)
+                    let w = disk::clusters(pack, l, &[c], Precision::F32, device)
                         .expect("cluster");
                     Arc::new(DeviceExpert {
                         weights: w,
@@ -113,17 +115,16 @@ fn measurement_pool(pack: &Pack, layers: usize, epl: usize, device: &Device) -> 
                 })
                 .collect()
         })
-        .collect();
-    Arc::new(ExpertPool::new(rows))
+        .collect()
 }
 
 /// Per-layer hotness rows from the pool's activation energy (flat: per
-/// layer, clusters 1..epl), each normalized to sum to one. Cluster 0 ran
+/// layer, the near unit then clusters 1..epl), each normalized to sum to one. Cluster 0 ran
 /// locally (unmeasured) and is given the mean share.
 fn hotness_rows(energy: &[f64], layers: usize, epl: usize) -> Vec<Vec<f32>> {
     let mut hotness: Vec<Vec<f32>> = Vec::with_capacity(layers);
     for l in 0..layers {
-        let remote = &energy[l * (epl - 1)..(l + 1) * (epl - 1)];
+        let remote = &energy[l * epl + 1..(l + 1) * epl];
         let mean = remote.iter().sum::<f64>() / f64_from_usize(remote.len().max(1));
         let mut row: Vec<f64> = std::iter::once(mean)
             .chain(remote.iter().copied())
@@ -140,7 +141,7 @@ fn hotness_rows(energy: &[f64], layers: usize, epl: usize) -> Vec<Vec<f32>> {
 /// One skip-table point at the model's current `tau`: every prompt against
 /// its dense reference, plus the share of offered clusters the pool kept.
 fn skip_point(
-    model: &LoadedQwen35,
+    model: &Graph,
     pool: &ExpertPool,
     prompts: &[Vec<u32>],
     refs: &[Vec<f32>],
@@ -193,7 +194,6 @@ fn main() {
     };
     let header = pack.header().expect("header");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&header).expect("tokenizer");
-    let cfg = qwen35::Qwen35Config::from_gguf(&header).expect("config");
     drop(header);
     let layers = part.layers.len();
     let epl = part.layers[0].len();
@@ -210,11 +210,15 @@ fn main() {
     );
 
     // Measurement model: cluster 0 local, every other cluster remote at f32.
-    let pool = measurement_pool(&pack, layers, epl, &device);
-    let model =
-        qwen35::load_from_pack_partitioned(&dir, &device, &|_| Precision::F32, &|_| vec![0])
-            .expect("partitioned load")
-            .with_ffn_pool(pool.clone());
+    let far = remote_clusters(&pack, layers, epl, &device);
+    let model = Stored::open_pack(
+        &dir,
+        &Layout::on(&device, &|_| Precision::F32),
+        Remote::Clusters { local: &|_| vec![0], far },
+    )
+    .expect("partitioned load");
+    let model = &model.graph;
+    let pool = mummu::onboard::moe::pool(model).expect("pooled");
     eprintln!(
         "[calibrate] measurement model loaded ({:.0}s)",
         started.elapsed().as_secs_f32()
@@ -237,7 +241,7 @@ fn main() {
     for &tau in &taus {
         // A skip point is a lossy keep-fraction of the same pool.
         pool.set_keep_fraction((1.0 - tau).clamp(0.0, 1.0));
-        let point = skip_point(&model, &pool, &prompts, &refs, &device, tau);
+        let point = skip_point(model, &pool, &prompts, &refs, &device, tau);
         eprintln!(
             "[calibrate] tau={tau}: max |Δlogprob| {:.3}, argmax agreement {:.0}%, clusters kept {:.1}%",
             point.max_delta_logprob,
@@ -259,5 +263,4 @@ fn main() {
         dir.join("manifest.json").display(),
         started.elapsed().as_secs_f32()
     );
-    let _ = cfg;
 }

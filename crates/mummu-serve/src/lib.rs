@@ -45,7 +45,6 @@
 /// would be the one part of the release nothing checks.
 #[cfg(test)]
 mod build_sha;
-mod dispatch;
 mod engine;
 /// Makes the generation path fail the way the 2026-09-18 incident did, on a
 /// machine with no GPU. Compiled only with the `fault-injection` feature —

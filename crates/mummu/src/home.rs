@@ -18,6 +18,7 @@
 
 use std::cell::Cell;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use cubecl_environment::stream::StreamId;
@@ -30,6 +31,24 @@ pub struct Home {
 
 /// The served model's stream.
 pub static HOME: Home = Home::new();
+
+/// Set once a served model has gone onto an accelerator.
+static CARD_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// A served model is on the accelerator from here on: nothing beside it may
+/// use the card on its own account. cubecl folds every thread's stream onto a
+/// few device streams by its number, so a launch of any other thread can land
+/// inside a recording whatever it reads: a background tune trying its experts
+/// on the card invalidated the served model's (2026-12-22).
+pub fn take_card() {
+    CARD_TAKEN.store(true, Ordering::Relaxed);
+}
+
+/// Has a served model taken the accelerator ([`take_card`])?
+#[must_use]
+pub fn card_is_taken() -> bool {
+    CARD_TAKEN.load(Ordering::Relaxed)
+}
 
 thread_local! {
     /// The home this thread is inside of (its address), for nesting.
@@ -86,7 +105,7 @@ pub(crate) fn current_stream() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn every_thread_shares_the_homes_stream_and_gets_its_own_back() {
