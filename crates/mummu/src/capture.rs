@@ -75,6 +75,13 @@ pub trait StaticDecode: CausalLm {
         self.static_supported(device)
     }
 
+    /// Whether [`Self::forward_static`] records its own pieces between what
+    /// the host does, where the whole step cannot be recorded: worth taking
+    /// for one sequence too, as [`StepMode::Static`].
+    fn static_in_parts(&self, _device: &Device) -> bool {
+        false
+    }
+
     /// Whether a one-sequence step reads its logits through the bounded
     /// host head (`crate::flex::head`), which must be told the k the pick
     /// consults ([`crate::flex::head::RequestTopK`], a process-wide scope).
@@ -494,7 +501,7 @@ pub struct DecodeRequest<'a> {
 pub fn applies<M: StaticDecode>(model: &M, req: &DecodeRequest<'_>) -> bool {
     req.mode != StepMode::Dynamic
         && ceiling(model, req.prompt_ids.len().saturating_add(req.max_tokens)).is_some()
-        && model.static_capturable(req.device)
+        && (model.static_capturable(req.device) || model.static_in_parts(req.device))
 }
 
 /// Generate one sequence with the decode steps on the static path,
@@ -544,7 +551,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         max_tokens,
         opts,
         device,
-        mode,
+        mut mode,
     } = req;
     let prompt_len = prompt_ids.len();
     let ceiling = ceiling(model, prompt_len.saturating_add(max_tokens));
@@ -593,6 +600,14 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         }
         if let Some(cache) = dynamic.take() {
             model.seed_static(&mut lock(kv), 0, &cache);
+            // A long prompt may have sent routed experts home: their step
+            // reads back, which nothing can record, and a graph recorded
+            // before reads weights that are gone. (Or it never could be: the
+            // step records its own pieces.)
+            if !model.static_capturable(device) {
+                drop_graphs(graphs, device);
+                mode = StepMode::Static;
+            }
         }
         debug_assert_eq!(ids.len(), 1, "decode steps are one token");
         ensure_room(kv, graphs, max_ctx, past, ceiling, device);
@@ -606,7 +621,12 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
         let len = bucket(past, *max_ctx);
         if mode == StepMode::Static {
             refresh();
-            return Some(model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len).into());
+            let logits = model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len);
+            let argmax = greedy.then(|| {
+                let id = logits.clone().argmax(1).into_data().convert::<i64>();
+                u32::try_from(id.iter::<i64>().next().expect("one row")).unwrap_or(u32::MAX)
+            });
+            return Some(crate::decode::StepOut { logits, argmax });
         }
         // The buffers hold this very input when the pick was the argmax the
         // last replay fed forward and its position is still in the bucket.

@@ -5,7 +5,8 @@
 //!
 //! Needs a CUDA card and one GGUF per kind of per-request state: qwen2.5
 //! (`MUMMU_QWEN2_GGUF`, attention), LFM2 (`MUMMU_LFM2_GGUF`, short-conv
-//! windows) and qwen3.5 (`MUMMU_QWEN35_GGUF`, `DeltaNet`).
+//! windows) and qwen3.5 (`MUMMU_QWEN35_GGUF`, `DeltaNet`). `OLMoE`
+//! (`MUMMU_OLMOE_GGUF`) adds a step that routes to experts.
 
 #![cfg(feature = "cuda")]
 
@@ -43,6 +44,50 @@ fn a_reused_session_decodes_what_a_fresh_one_does_for_every_state_kind() {
         }
     }
     assert!(bad.is_empty(), "a reused session answered from the previous request's state: {bad:?}");
+}
+
+/// A step that routes to experts records too, once all of them are on the
+/// card: it decodes what the ordinary step decodes, reused or fresh.
+#[test]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
+fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
+    use mummu::models::CausalLm as _;
+    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let dev = mummu::backend::cuda_device();
+    let g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
+    for n in &g.nodes {
+        if let mummu::onboard::ir::Block::Routed(r) = &n.block {
+            r.pool.set_device_routed(true);
+        }
+    }
+    assert!(g.static_capturable(&dev), "every expert on the card, routed there");
+    let prompt: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
+    // The ordinary step's tokens, and how sure it was of each.
+    let mut cache = g.new_cache();
+    let (mut want, mut margin) = (Vec::new(), Vec::new());
+    let mut row = g.forward(&prompt, 0, &mut cache, &dev);
+    for i in 0..48 {
+        let v = row.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+        let mut best = [(f32::MIN, 0u32); 2];
+        for (id, &x) in (0u32..).zip(&v) {
+            if x > best[0].0 {
+                best = [(x, id), best[0]];
+            } else if x > best[1].0 {
+                best[1] = (x, id);
+            }
+        }
+        want.push(best[0].1);
+        margin.push(best[0].0 - best[1].0);
+        row = g.forward(&[best[0].1], prompt.len() + i, &mut cache, &dev);
+    }
+    g.static_on.store(true, Ordering::Relaxed);
+    let got = greedy(&g, &prompt, 48, &dev);
+    // Another summation order may tip a tie, nothing else.
+    if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
+        assert!(margin[i] < 0.05, "token {i}: {} instead of {}, by a margin of {}", got[i], want[i], margin[i]);
+    }
+    assert!(!got.is_empty());
+    assert_eq!(greedy(&g, &prompt, 48, &dev), got, "a reused recording");
 }
 
 fn reuse_equals_fresh(path: &str) {

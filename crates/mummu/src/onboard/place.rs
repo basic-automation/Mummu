@@ -365,7 +365,7 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
         let t = std::time::Instant::now();
         let mut y = xs[0].clone().zeros_like();
         for x in &xs {
-            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)));
+            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), false);
         }
         let _ = y.into_data();
         t.elapsed().as_secs_f64() / STEPS as f64
@@ -543,7 +543,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
 }
 
 fn rates_key(id: &str) -> String {
-    format!("place-rates-v2-{id}-{}-{}-{}g", crate::persist::cpu_fingerprint(), crate::backend::gpu_race().name, card().map_or(0, |c| c.0) >> 30)
+    format!("place-rates-v3-{id}-{}-{}-{}g", crate::persist::cpu_fingerprint(), crate::backend::gpu_race().name, card().map_or(0, |c| c.0) >> 30)
 }
 
 fn read<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
@@ -623,6 +623,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
     if !trunk_at_home && pool.is_none() {
         return Ok(());
     }
+    crate::backend::tight_memory(device);
     // The reserve is what requests take with the whole model there.
     let mut parts: Vec<(Of, Part)> = Vec::new();
     if trunk_at_home {
@@ -804,12 +805,12 @@ fn reserve(g: &Graph, ctx: usize, device: &Device, seen: u64) -> u64 {
 /// from the driver a page at a time, a small tensor's as well: a request of
 /// any size may open one more of each.
 fn pages(device: &Device) -> u64 {
-    device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size).sum())
+    crate::backend::transient_memory(device).map_or(0, |m| m.1)
 }
 
 /// What a model's requests were seen to take is saved under.
 fn seen_key(id: &str) -> String {
-    format!("request-memory-v1-{id}-{}", crate::backend::gpu_race().name)
+    format!("request-memory-v2-{id}-{}", crate::backend::gpu_race().name)
 }
 
 /// A prompt of `ctx` tokens just ran: what the allocator holds for it beside
@@ -821,7 +822,10 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     }
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return };
-    let held: u64 = st.device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size * p.pages).sum());
+    let held = crate::backend::transient_memory(&st.device).map_or(0, |m| m.0);
+    if crate::trace::on("place") {
+        eprintln!("[place] {ctx} tokens: allocator {} MiB beside the weights, reserve {} MiB, {:?}", held >> 20, st.reserve >> 20, st.device.memory_pool_usage());
+    }
     if held > st.seen {
         st.seen = held;
         st.reserve = st.reserve.max(held);
@@ -1131,6 +1135,7 @@ mod memory_tests {
     fn the_reserve_covers_the_allocators_pages() {
         let host = crate::backend::cpu_device();
         let Some(gpu) = crate::auto::accelerator(&host) else { return };
+        crate::backend::tight_memory(&gpu);
         let Some(pools) = gpu.memory_pool_report() else { return };
         let g = crate::onboard::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &host));
         let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);

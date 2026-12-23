@@ -125,6 +125,7 @@ impl ExpertPool {
     /// The upload did not land: the row then runs from home.
     pub fn set_resident(&self, layer: usize, experts: &[u16], device: &Device) -> Result<(), String> {
         let cell = self.banks.get(layer).ok_or_else(|| format!("no pool row {layer}"))?;
+        self.moves.fetch_add(1, Ordering::Release);
         *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if experts.is_empty() {
             return Ok(());

@@ -465,7 +465,17 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             }
             _ => None,
         };
-        if self.mode != StepMode::Captured {
+        // A long prompt may have sent routed experts home since: their step
+        // reads back, which nothing can record, and a graph recorded before
+        // reads weights that are gone.
+        let captured = self.mode == StepMode::Captured && {
+            let still = model.static_capturable(&self.device);
+            if !still {
+                self.drop_graphs();
+            }
+            still
+        };
+        if !captured {
             return model.forward_static(&lock(&tokens), &lock(&positions), &mut lock(&state), len);
         }
         // Graphs held: one per tier, for tier 1 — a request alone, the common

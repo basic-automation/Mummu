@@ -550,6 +550,12 @@ impl Graph {
         }
     }
 
+    /// [`Self::walk_span`] of a decode step's part: the logits, when `span`
+    /// has the head.
+    pub(super) fn walk_part(&self, cx: &mut Exec<'_>, device: &Device, slots: &mut Slots, span: std::ops::Range<usize>) -> Option<Tensor<2>> {
+        self.walk_span(cx, device, &Until::Logits, slots, span, &mut Diag::default()).and_then(Result::ok)
+    }
+
     /// Nodes `span` over `slots`: `Some` when a head returned (or the
     /// hidden state stopped at one), `None` at the end of the span.
     #[allow(clippy::too_many_lines)]
@@ -934,7 +940,7 @@ impl Graph {
                     }
                     x
                 }
-                Block::Routed(r) => routed(r, arg(0)),
+                Block::Routed(r) => routed(r, arg(0), matches!(cx, Exec::Static { .. })),
                 Block::MtpInput(m) => {
                     let x = arg(0);
                     let [b, t, _] = x.dims();
@@ -1311,7 +1317,8 @@ impl CausalLm for Graph {
 }
 
 /// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus the gated shared expert (the pool row's whole weights).
-pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
+/// `step`: `b` sequences' next tokens, one each, not a prompt.
+pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
@@ -1320,17 +1327,27 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
+        if let Some(y) = r.pool.run_routed_split(r.layer, &r.router, &xt, k, norm_topk_prob) {
+            return y;
+        }
         let routing = {
             let _s = crate::prof::scope("moe.route");
             crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob)
         };
         r.pool.run_layer(r.layer, xt, &routing)
     };
-    let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
+    let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, step, &per_expert).reshape([b, t, e]);
+    with_shared(r, xt, routed.reshape([b * t, e])).reshape([b, t, e])
+}
+
+/// `routed` (the experts' sum over `xt [rows, E]`) plus the gated shared
+/// expert, when the layer has one.
+pub(super) fn with_shared(r: &super::ir::RoutedFfn, xt: Tensor<2>, routed: Tensor<2>) -> Tensor<2> {
     let Some(gate) = &r.shared_gate else { return routed };
+    let e = xt.dims()[1];
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
-    routed.add(shared.mul(sgate).reshape([b, t, e]))
+    routed.add(shared.mul(sgate))
 }
 
 /// [`CausalLm::forward`] of `g` over a plain per-layer KV cache (a decoder

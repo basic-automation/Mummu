@@ -58,6 +58,7 @@ pub const BUCKET: usize = 256;
 
 /// Per-step tensors every layer shares, derived on the device from the
 /// positions buffer (see [`StaticKv::step_inputs`]).
+#[derive(Clone)]
 pub struct StepInputs {
     /// `RoPE` rows at each slot's position, `[slots, 1, 1, rope_dim]`.
     pub cos: Tensor<4>,
