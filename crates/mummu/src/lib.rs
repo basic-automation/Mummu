@@ -61,7 +61,6 @@ pub mod disk;
 pub mod home;
 pub mod hub;
 pub mod import;
-pub mod ledger;
 pub mod manage;
 pub mod onboard;
 /// Synchronous-dataflow model of the decode step: priced DAG, the maximum

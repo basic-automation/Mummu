@@ -1394,31 +1394,6 @@ mod tests {
 /// to f32 precision for the same reason. Scores + mask + softmax run in f32,
 /// the probabilities (all in [0, 1]) return to the `ambient` dtype for the
 /// value matmul. Every cast is a no-op on f32 backends.
-/// Bidirectional attention over already-projected `q`, `k`, `v`
-/// (`[b, t, heads·hd]`, `[b, t, kv_heads·hd]`): the core of
-/// [`GqaAttention::forward_bidirectional`] for models whose projections run
-/// elsewhere (on the expert path). Returns the context `[b, t, heads·hd]`,
-/// before the output projection.
-#[must_use]
-pub fn attend_bidirectional(
-    q: Tensor<3>,
-    k: Tensor<3>,
-    v: Tensor<3>,
-    shape: HeadShape,
-    mask: Option<&Tensor<4>>,
-) -> Tensor<3> {
-    let [b, t, _] = q.dims();
-    let HeadShape { num_heads: nh, num_kv_heads: nkv, head_dim: hd } = shape;
-    let query = q.reshape([b, t, nh, hd]).swap_dims(1, 2);
-    let keys = k.reshape([b, t, nkv, hd]).swap_dims(1, 2);
-    let values = v.reshape([b, t, nkv, hd]).swap_dims(1, 2);
-    let ambient = query.dtype();
-    let group = nh / nkv;
-    attend(query, repeat_kv(keys, group), repeat_kv(values, group), mask, ambient)
-        .swap_dims(1, 2)
-        .reshape([b, t, nh * hd])
-}
-
 fn attend(
     query: Tensor<4>,
     keys: Tensor<4>,

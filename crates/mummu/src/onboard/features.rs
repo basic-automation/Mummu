@@ -87,7 +87,7 @@ pub struct Route {
 }
 
 /// A layer's feed-forward part.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
     /// `SwiGLU`; becomes expert rows when built.
     Dense { width: usize },
@@ -216,6 +216,9 @@ pub struct Features {
     pub hidden: usize,
     /// 0 when it reads frames instead of tokens.
     pub vocab: usize,
+    /// Width of the token and position rows: `hidden`, or a narrower one that
+    /// is projected to it.
+    pub table: usize,
     /// The convolutions frames enter through, each followed by a `GELU`.
     pub stem: Vec<StemConv>,
     pub norm: NormKind,
@@ -229,6 +232,8 @@ pub struct Features {
     pub rope: Rotary,
     pub scales: Scales,
     pub layers: Vec<Layer>,
+    /// How often each layer runs in a row, over the same weights.
+    pub passes: usize,
     /// The draft layer behind the trunk, block `layers.len()`.
     pub draft: Option<Layer>,
     /// Draft layers in the file (the first is used).
@@ -573,12 +578,14 @@ impl Features {
         let names = Names::new(f, blocks);
         let stem = names.stem(m.sizes("stem.strides").unwrap_or_else(|| facts.stem_strides.to_vec()))?;
         let table = names.dims("token_embd.weight").filter(|d| d.len() == 2);
-        let [hidden, vocab] = match (&table, stem.last()) {
+        let [width, vocab] = match (&table, stem.last()) {
             (Some(t), None) => [t[0], t[1]].map(|d| usize::try_from(d).unwrap_or(usize::MAX)),
             (None, Some(last)) => [last.out, 0],
             (None, None) => return Err("no token table 'token_embd.weight'".into()),
             (Some(_), Some(_)) => return Err("a token table and a stem for frames: one input is implemented".into()),
         };
+        // Narrower rows come with the matrix that widens them.
+        let hidden = names.dims("token_embd_proj.weight").and_then(|d| usize::try_from(*d.get(1)?).ok()).unwrap_or(width);
         if m.size("embedding_length").is_some_and(|h| h != hidden) {
             return Err(format!("the token table's rows are {hidden} wide, the header's embedding_length is not"));
         }
@@ -659,6 +666,11 @@ impl Features {
             }
             rope.gain *= by.sqrt();
         }
+        let there = if facts.shares_layers { (0..trunk).take_while(|l| names.names.iter().any(|n| field(n).is_some_and(|(i, _)| i == *l))).count().max(1) } else { trunk };
+        if !trunk.is_multiple_of(there) || (there < trunk && drafts > 0) {
+            return Err(format!("{trunk} layers over the weights of {there}"));
+        }
+        let (passes, trunk) = (trunk / there, there);
         let look = Look { m: &m, names: &names, hidden, heads, head_dim, facts };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
@@ -678,6 +690,7 @@ impl Features {
         let mut out = Self {
             hidden,
             vocab,
+            table: width,
             stem,
             norm,
             eps,
@@ -687,6 +700,7 @@ impl Features {
             rope,
             scales,
             layers,
+            passes,
             draft,
             drafts,
             streams,
@@ -739,26 +753,32 @@ impl Features {
         let mut out = Vec::new();
         let mut want = |name: String, kind: Kind, dims: &[usize]| out.push(Want { name, kind, dims: dims.iter().map(|&d| d as u64).collect() });
         let (e, wide) = (self.hidden, self.hidden * self.streams.map_or(1, |s| s.count));
+        let row = self.table;
         if self.vocab > 0 {
-            want("token_embd.weight".into(), Kind::Table, &[e, self.vocab]);
+            want("token_embd.weight".into(), Kind::Table, &[row, self.vocab]);
         }
         for (i, c) in self.stem.iter().enumerate() {
             want(format!("conv1d.{i}.weight"), Kind::Vector, &[c.kernel, c.inp, c.out]);
             want(format!("conv1d.{i}.bias"), Kind::Vector, &[c.out]);
         }
-        let norm = |want: &mut dyn FnMut(String, Kind, &[usize]), name: &str| {
+        if row != e {
+            want("token_embd_proj.weight".into(), Kind::Matrix, &[row, e]);
+            want("token_embd_proj.bias".into(), Kind::Vector, &[e]);
+        }
+        let norm_of = |want: &mut dyn FnMut(String, Kind, &[usize]), name: &str, e: usize| {
             want(name.into(), Kind::Vector, &[e]);
             if self.norm == NormKind::Layer {
                 want(bias_of(name), Kind::Vector, &[e]);
             }
         };
+        let norm = |want: &mut dyn FnMut(String, Kind, &[usize]), name: &str| norm_of(want, name, e);
         if let Some(p) = self.positions {
-            want("position_embd.weight".into(), Kind::Vector, &[e, p.rows]);
+            want("position_embd.weight".into(), Kind::Vector, &[row, p.rows]);
             if let Some(n) = p.types {
-                want("token_types.weight".into(), Kind::Vector, &[e, n]);
+                want("token_types.weight".into(), Kind::Vector, &[row, n]);
             }
             if p.normed {
-                norm(&mut want, "token_embd_norm.weight");
+                norm_of(&mut want, "token_embd_norm.weight", row);
             }
         }
         if self.output == Output::Head {

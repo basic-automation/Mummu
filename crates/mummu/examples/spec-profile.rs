@@ -419,7 +419,7 @@ fn end_to_end<M: CausalLm>(
                 (ids.len() as f64 / best[c]) / (plain.len() as f64 / best[c0]),
                 acc * 100.0,
                 r / ids.len().max(1) as f64,
-                (r / ids.len().max(1) as f64).exp_m1() / mummu::auto::QUALITY_BUDGET,
+                r / ids.len().max(1) as f64 / mummu::auto::LOGITS_KL_LIMIT,
                 *ids == plain
             );
         }
