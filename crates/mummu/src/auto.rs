@@ -511,7 +511,7 @@ thread_local! {
 /// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
 /// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
 /// main's host prefill arms.
-pub const KNOBS_KEY: &str = "knobs-v21";
+pub const KNOBS_KEY: &str = "knobs-v22";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")

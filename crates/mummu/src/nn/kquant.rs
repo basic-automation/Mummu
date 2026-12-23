@@ -190,19 +190,6 @@ impl KQuantWeight {
         Self { kind: self.kind, out: r.len(), inp: self.inp, bytes: self.bytes.slice(r.start * rb..r.end * rb) }
     }
 
-    /// Rows `r` dequantized exactly as the file defines them, GGUF layout
-    /// `[r.len(), in]`, rows in parallel.
-    #[must_use]
-    pub fn dequantize_rows(&self, r: std::ops::Range<usize>) -> Vec<f32> {
-        use rayon::prelude::*;
-        let rb = self.row_bytes();
-        let mut v = vec![0f32; r.len() * self.inp];
-        v.par_chunks_mut(self.inp)
-            .zip(self.bytes[r.start * rb..r.end * rb].par_chunks(rb))
-            .for_each(|(dst, src)| dst.copy_from_slice(&crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks")));
-        v
-    }
-
     /// [`Blocks::release_resident`] on this weight's blocks.
     pub fn release_resident(&self) {
         self.bytes.release_resident();
@@ -1616,46 +1603,21 @@ pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> T
     ph
 }
 
-/// A token table `[out, in]` as floats on `device`, dequantized from the
-/// file's blocks a slice of rows at a time and uploaded as it goes: the host
-/// never holds more than one slice of f32.
-#[must_use]
-pub fn table_on(w: &KQuantWeight, device: &Device) -> Tensor<2> {
-    const SLICE_BYTES: usize = 32 << 20;
-    let rows = (SLICE_BYTES / (4 * w.inp)).max(1);
-    let dtype = crate::backend::float_dtype(device);
-    let parts: Vec<Tensor<2>> = (0..w.out)
-        .step_by(rows)
-        .map(|r0| {
-            let r1 = (r0 + rows).min(w.out);
-            Tensor::<2>::from_data(TensorData::new(w.dequantize_rows(r0..r1), [r1 - r0, w.inp]), (device, dtype))
-        })
-        .collect();
-    w.release_resident();
-    Tensor::cat(parts, 0)
-}
-
 /// The token table `w` as the value (`shape`, `[vocab, width]`) of param
 /// `id`, for a graph loaded on `device`: every loader's one rule for where a
-/// table goes. As floats on an accelerator that has measured room for it (and
-/// for the joined copy while it is built), else as the file's blocks on the
-/// host, where a gather dequantizes only the rows it reads and a tied head
-/// runs over the same blocks. A graph loaded on the host has it there;
-/// [`crate::onboard::place`] then moves it by what it is measured to save.
+/// table goes. The file's blocks on `device`, or on the host when an
+/// accelerator has no measured room for them; a gather dequantizes only the
+/// rows it reads and a tied head runs over the same blocks. A graph loaded on
+/// the host has it there; [`crate::onboard::place`] then moves it like any
+/// other weight.
 #[must_use]
 pub fn token_table<const D: usize>(id: ParamId, w: KQuantWeight, device: &Device, group: &str, shape: impl Into<burn::tensor::Shape>) -> Tensor<D> {
-    let shape = shape.into();
-    if !crate::backend::is_flex(device) {
-        let bytes = (w.out * w.inp * crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device))) as u64;
-        if crate::vram::available_on(device).is_some_and(|free| 2 * bytes <= free) {
-            return table_on(&w, device).reshape(shape);
-        }
-    }
-    let host = crate::backend::cpu_device();
+    let room = || crate::vram::available_on(device).is_some_and(|free| super::kquant_gpu::device_bytes(&w) <= free);
+    let home = if crate::backend::is_flex(device) || room() { device.clone() } else { crate::backend::cpu_device() };
     // Its own group: the precision knob over the projections never makes a
     // float copy of the vocabulary.
-    let _ = register(id, w, &host, &format!("{group}#embed"));
-    blank::<D>(&host).expand(shape)
+    let _ = register(id, w, &home, &format!("{group}#embed"));
+    blank::<D>(&home).expand(shape.into())
 }
 
 /// The value of a param whose weight is a site: its shape, no bytes.
@@ -1780,11 +1742,7 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
 /// the verdict persists ([`crate::persist`]) so the next process on this
 /// machine does not race again at its first prompt of a new size.
 fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
-    static MACHINE: OnceLock<String> = OnceLock::new();
-    let machine = MACHINE.get_or_init(|| {
-        let gpus: Vec<String> = crate::backend::inventory().gpus.iter().map(|g| g.name.clone()).collect();
-        format!("{}-{}", crate::persist::cpu_fingerprint(), gpus.join("+"))
-    });
+    let machine = crate::persist::machine_fingerprint();
     format!("kq-route-v1-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
 }
 
@@ -1852,12 +1810,6 @@ impl Site {
     #[must_use]
     pub fn device_bytes(&self) -> u64 {
         super::kquant_gpu::device_bytes(&self.w)
-    }
-
-    /// A token table's rows `[out, in]` as floats on `device`.
-    #[must_use]
-    pub fn table_on(&self, device: &Device) -> Tensor<2> {
-        table_on(&self.w, device)
     }
 
     /// The device the site computes on.
@@ -2751,6 +2703,11 @@ impl Site {
 pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tensor<3> {
     let Some(s) = site(&e.weight.id) else { return e.forward(ids) };
     let [b, t] = ids.dims();
+    if let Some(g) = &s.gpu {
+        // Device ids gather device blocks: no read-back, so a captured
+        // step can hold it.
+        return g.rows(ids.reshape([b * t])).cast(crate::backend::float_dtype(&s.device)).reshape([b, t, s.w.inp]);
+    }
     let v: Vec<u32> = ids
         .into_data()
         .convert::<i64>()
@@ -2765,7 +2722,13 @@ pub fn embed(e: &burn::nn::Embedding, ids: Tensor<2, burn::tensor::Int>) -> Tens
 /// dequantized (transient), else the param's own tensor.
 #[must_use]
 pub fn embed_table(p: &Param<Tensor<2>>) -> Tensor<2> {
-    site(&p.id).map_or_else(|| p.val(), |s| s.float().swap_dims(0, 1))
+    site(&p.id).map_or_else(
+        || p.val(),
+        |s| match &s.gpu {
+            Some(g) => g.dequantize_out_in().cast(crate::backend::float_dtype(&s.device)),
+            None => s.float().swap_dims(0, 1),
+        },
+    )
 }
 
 /// The tied head `rows [n, hidden]` → `[n, vocab]` over a native table

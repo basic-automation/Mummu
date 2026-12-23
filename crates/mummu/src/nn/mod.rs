@@ -49,6 +49,7 @@ pub mod packed_gemv;
 pub mod kquant;
 pub mod kquant_gpu;
 pub mod attn_gpu;
+pub mod step_gpu;
 pub mod refarith;
 #[cfg(test)]
 pub mod routing;

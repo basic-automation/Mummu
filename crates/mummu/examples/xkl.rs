@@ -22,10 +22,14 @@
 //!
 //! Mummu runs a prefill of the first `ctx/2 + 1` tokens then single-token
 //! decode steps (the real decode path). Reports Mummu PPL, llama.cpp PPL on
-//! the same rows, the paired PPL ratio mummu/llama with its paired standard
-//! error (per token and per chunk cluster; `resolved` when <= 1%, a third
-//! of the 3% quality budget), mean KL(llama || mummu), and top-1 agreement — the numbers
-//! llama-perplexity `--kl-divergence` prints. Output: one `XKL_JSON {...}` line.
+//! the same rows, mean KL(llama || mummu), and top-1 agreement — the numbers
+//! llama-perplexity `--kl-divergence` prints, plus the paired PPL ratio
+//! against llama.cpp on identical rows with its paired standard error
+//! (per token and per chunk cluster; `resolved` when <= 1%, a third of the
+//! 3% quality budget). On an
+//! accelerator with a static step it also scores that step (what the
+//! captured decode replays) on the same rows, paired against llama.cpp and
+//! the ordinary step. Output: one `XKL_JSON {...}` line.
 
 use std::io::Read;
 
@@ -86,70 +90,123 @@ fn main() {
         serde_json::json!({"mummu_ids": ids.len(), "llama_ids_used": tokens.len(), "llama_leading_bos": theirs.len() != tokens.len(), "first_divergence": diverge})
     });
 
-    let (mut nll, mut nll_base, mut kld, mut same, mut cnt) = (0f64, 0f64, 0f64, 0usize, 0usize);
-    let mut kld_max = 0f64;
-    // Paired per-token NLL differences (mummu - llama), by chunk.
-    let mut diffs: Vec<Vec<f64>> = Vec::new();
+    // One arm's per-row scores, and llama.cpp's NLL on the same rows.
+    #[derive(Default)]
+    struct Arm {
+        nll: Vec<f64>,
+        kld: Vec<f64>,
+        top1: usize,
+    }
+    let mut base_nll: Vec<f64> = Vec::new();
+    // Returns llama.cpp's NLL of the row.
+    let score = |arm: &mut Arm, l: &[f32], c: usize, k: usize, target: usize| -> f64 {
+        assert!(l.len() >= n_vocab, "mummu vocab {} < llama vocab {n_vocab}", l.len());
+        let l = &l[..n_vocab];
+        let (imax, &mx) = l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
+        let lse = (mx as f64) + l.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
+        arm.nll.push(lse - l[target] as f64);
+        // llama.cpp quantised base log-probs for this row.
+        let o = lp0 + 2 * nv * ((c * per_chunk) + k);
+        let scale = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        let minlp = f32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap());
+        let q = |i: usize| u16::from_le_bytes(raw[o + 8 + 2 * i..o + 10 + 2 * i].try_into().unwrap());
+        let base = |i: usize| (scale * f32::from(q(i)) + minlp) as f64;
+        let (mut s, mut ib, mut bmax) = (0f64, 0usize, f64::NEG_INFINITY);
+        for i in 0..n_vocab {
+            let pb = base(i);
+            if pb > bmax {
+                bmax = pb;
+                ib = i;
+            }
+            if pb > -16.0 {
+                s += pb.exp() * (pb - (l[i] as f64 - lse));
+            }
+        }
+        arm.kld.push(s);
+        arm.top1 += usize::from(ib == imax);
+        -base(target)
+    };
+    // On an accelerator whose graph has a static step, the static step (the
+    // math the captured decode replays) runs on the same rows too, so the
+    // production decode path is scored, paired, against both llama.cpp and
+    // the ordinary step.
+    let int = mummu::backend::int_dtype(&dev);
+    let with_static = !mummu::backend::is_flex(&dev) && {
+        g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        g.static_ok(&dev)
+    };
+    let (mut dynamic, mut stat) = (Arm::default(), Arm::default());
     let t = std::time::Instant::now();
     for c in from..to {
-        let before = (nll, nll_base, kld, same, cnt);
+        let (at, same) = (dynamic.nll.len(), dynamic.top1);
         let mut toks = tokens[c * ctx..(c + 1) * ctx].to_vec();
         if let Some(b) = bos {
             toks[0] = b;
         }
-        diffs.push(Vec::with_capacity(per_chunk));
         let mut cache = g.new_cache();
-        let mut l = logits(g.forward(&toks[..=first], 0, &mut cache, &dev));
+        let first_row = logits(g.forward(&toks[..=first], 0, &mut cache, &dev));
+        let max_ctx = ctx.div_ceil(mummu::nn::static_kv::BUCKET) * mummu::nn::static_kv::BUCKET;
+        let mut st = with_static.then(|| {
+            use mummu::capture::StaticDecode as _;
+            let mut st = g.static_state(1, max_ctx, &dev);
+            g.seed_static(&mut st, 0, &cache);
+            st
+        });
+        let mut l = first_row.clone();
+        let mut ls = first_row;
         for k in 0..per_chunk {
             let pos = first + k;
             if k > 0 {
                 l = logits(g.forward(&toks[pos..=pos], pos, &mut cache, &dev));
+                if let Some(st) = st.as_mut() {
+                    use mummu::capture::StaticDecode as _;
+                    let tk = burn::tensor::Tensor::<2, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(vec![toks[pos] as i32], [1, 1]), (&dev, int));
+                    let ps = burn::tensor::Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(vec![pos as i32], [1]), (&dev, int));
+                    ls = logits(g.forward_static(&tk, &ps, st, mummu::nn::static_kv::bucket(pos, max_ctx)));
+                }
             }
-            assert!(l.len() >= n_vocab, "mummu vocab {} < llama vocab {n_vocab}", l.len());
-            let l = &l[..n_vocab];
             let target = toks[pos + 1] as usize;
-            // Mummu log-softmax.
-            let (imax, &mx) = l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
-            let lse = (mx as f64) + l.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
-            let nm = lse - l[target] as f64;
-            nll += nm;
-            // llama.cpp quantised base log-probs for this row.
-            let o = lp0 + 2 * nv * ((c * per_chunk) + k);
-            let scale = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
-            let minlp = f32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap());
-            let q = |i: usize| u16::from_le_bytes(raw[o + 8 + 2 * i..o + 10 + 2 * i].try_into().unwrap());
-            let base = |i: usize| (scale * f32::from(q(i)) + minlp) as f64;
-            nll_base -= base(target);
-            diffs.last_mut().unwrap().push(nm + base(target));
-            let (mut s, mut ib, mut bmax) = (0f64, 0usize, f64::NEG_INFINITY);
-            for i in 0..n_vocab {
-                let pb = base(i);
-                if pb > bmax {
-                    bmax = pb;
-                    ib = i;
-                }
-                if pb > -16.0 {
-                    s += pb.exp() * (pb - (l[i] as f64 - lse));
-                }
+            base_nll.push(score(&mut dynamic, &l, c, k, target));
+            if with_static {
+                let _ = score(&mut stat, &ls, c, k, target);
             }
-            kld += s;
-            kld_max = kld_max.max(s);
-            same += usize::from(ib == imax);
-            cnt += 1;
         }
-        let d = diffs.last().expect("pushed above");
+        let (nll, base, kld) = (&dynamic.nll[at..], &base_nll[at..], &dynamic.kld[at..]);
         println!(
             "XKL_CHUNK {}",
             serde_json::json!({
-                "chunk": c, "n": cnt - before.4, "nll": nll - before.0, "nll_llama": nll_base - before.1,
-                "kld": kld - before.2, "same": same - before.3, "d2": d.iter().map(|x| x * x).sum::<f64>(),
+                "chunk": c, "n": nll.len(), "nll": nll.iter().sum::<f64>(), "nll_llama": base.iter().sum::<f64>(),
+                "kld": kld.iter().sum::<f64>(), "same": dynamic.top1 - same, "d2": nll.iter().zip(base).map(|(a, b)| (a - b).powi(2)).sum::<f64>(),
             })
         );
     }
+    // Paired comparison of two per-row NLL series on identical rows: the
+    // PPL ratio exp(mean(a - b)) and its standard error (delta method).
+    let paired = |a: &[f64], b: &[f64]| {
+        let n = a.len().max(1) as f64;
+        let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
+        let m = d.iter().sum::<f64>() / n;
+        let var = d.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / (n - 1.0).max(1.0);
+        let ratio = m.exp();
+        serde_json::json!({"ppl_ratio": ratio, "ratio_se": ratio * (var / n).sqrt(), "pct": (ratio - 1.0) * 100.0, "pct_se": ratio * (var / n).sqrt() * 100.0})
+    };
+    let ppl = |v: &[f64]| (v.iter().sum::<f64>() / v.len().max(1) as f64).exp();
+    let report = |arm: &Arm| {
+        let n = arm.nll.len().max(1) as f64;
+        serde_json::json!({
+            "ppl": ppl(&arm.nll),
+            "kld_mean": arm.kld.iter().sum::<f64>() / n,
+            "kld_max": arm.kld.iter().copied().fold(0f64, f64::max),
+            "top1_same": arm.top1 as f64 / n,
+            "vs_llama": paired(&arm.nll, &base_nll),
+        })
+    };
+    let cnt = dynamic.nll.len();
     let n = cnt.max(1) as f64;
     // Paired SE of mean log PPL ratio. Tokens inside one chunk share context
     // and are correlated, so the SE is the larger of the per-token SE and
     // the chunk-cluster SE (chunk means, needs >= 2 chunks).
+    let diffs: Vec<Vec<f64>> = dynamic.nll.chunks(per_chunk.max(1)).zip(base_nll.chunks(per_chunk.max(1))).map(|(a, b)| a.iter().zip(b).map(|(x, y)| x - y).collect()).collect();
     let all: Vec<f64> = diffs.iter().flatten().copied().collect();
     let md = all.iter().sum::<f64>() / n;
     let se_tok = (all.iter().map(|d| (d - md).powi(2)).sum::<f64>() / (n - 1.0).max(1.0) / n).sqrt();
@@ -166,11 +223,18 @@ fn main() {
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
         "device": which, "tuned": tuned, "ctx": ctx, "chunks": to - from, "scored": cnt,
-        "ppl_mummu": (nll / n).exp(), "ppl_llama": (nll_base / n).exp(),
+        "ppl_mummu": ppl(&dynamic.nll), "ppl_llama": ppl(&base_nll),
         "ppl_ratio": ratio, "ppl_ratio_se": ratio * se,
         "ppl_ratio_se_token": ratio * se_tok, "ppl_ratio_se_chunk": ratio * se_chunk,
         "budget_left": 0.03 - (ratio - 1.0), "resolved": ratio * se <= 0.01,
-        "kld_mean": kld / n, "kld_max": kld_max, "top1_same": same as f64 / n,
+        "kld_mean": dynamic.kld.iter().sum::<f64>() / n, "kld_max": dynamic.kld.iter().copied().fold(0f64, f64::max),
+        "top1_same": dynamic.top1 as f64 / n,
+        "ordinary": report(&dynamic),
+        "static": with_static.then(|| {
+            let mut r = report(&stat);
+            r["vs_ordinary"] = paired(&stat.nll, &dynamic.nll);
+            r
+        }),
         "seconds": t.elapsed().as_secs_f64(), "tokenizer": tokenizer,
     });
     println!("XKL_JSON {j}");

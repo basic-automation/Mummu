@@ -147,9 +147,8 @@ fn weighs(b: &Block) -> bool {
 /// Bytes a part's weights take on `device`.
 #[must_use]
 pub fn bytes(g: &Graph, part: &Part, device: &Device) -> u64 {
-    let mut s = Size { bytes: 0, float: crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64, table: false };
+    let mut s = Size { bytes: 0, float: crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64 };
     for i in part.nodes.clone().chain(part.table) {
-        s.table = matches!(g.nodes[i].block, Block::Embed(_));
         visit(&g.nodes[i].block, &mut s);
     }
     s.bytes
@@ -194,15 +193,13 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
 struct Size {
     bytes: u64,
     float: u64,
-    /// Under a token table: a device holds it as floats, whatever the file has.
-    table: bool,
 }
 
 impl ModuleVisitor for Size {
     fn visit_float<const D: usize>(&mut self, p: &Param<Tensor<D>>) {
         let n: u64 = p.val().dims().iter().map(|&d| d as u64).product();
         self.bytes += match (kquant::site(&p.id), p.val().dtype()) {
-            (Some(s), _) if !self.table => s.device_bytes(),
+            (Some(s), _) => s.device_bytes(),
             (None, DType::QFloat(q)) => (n * q.value.size_bits() as u64).div_ceil(8) + n / 8,
             _ => n * self.float,
         };
@@ -214,7 +211,6 @@ struct Send<'a> {
     to: &'a Device,
     sites: SiteGuard,
     copies: &'a mut Copies,
-    table: bool,
     failed: Option<String>,
 }
 
@@ -227,10 +223,6 @@ impl ModuleMapper for Send<'_> {
             let (t, to) = (p.val(), self.to);
             return Param::initialized(ParamId::new(), crate::backend::persistent(to, move || float_on(t, to)));
         };
-        if self.table {
-            let t = crate::backend::persistent(self.to, || site.table_on(self.to));
-            return Param::initialized(ParamId::new(), t.reshape(p.val().shape()));
-        }
         let shape = p.val().shape();
         // A weight two parts share is there once.
         if let Some(id) = self.copies.get(&p.id).filter(|id| kquant::site(id).is_some()) {
@@ -278,7 +270,7 @@ fn float_on<const D: usize>(t: Tensor<D>, to: &Device) -> Tensor<D> {
 /// Something did not land on the device.
 pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Result<Away, String> {
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut m = Send { to, sites: SiteGuard::default(), copies, table: false, failed: None };
+        let mut m = Send { to, sites: SiteGuard::default(), copies, failed: None };
         let mut new: Vec<(usize, Block)> = Vec::new();
         let mut rows: Vec<(usize, ExpertWeights)> = Vec::new();
         for i in part.nodes.clone().chain(part.table) {
@@ -358,12 +350,7 @@ fn pool_at(g: &Graph, part: &Part) -> Option<Arc<crate::nn::ExpertPool>> {
 /// The node's own weights on the mapper's device; `None`: it has none.
 fn moved(b: &Block, m: &mut Send<'_>) -> Option<Block> {
     Some(match b {
-        Block::Embed(e) => {
-            m.table = true;
-            let e = e.clone().map(m);
-            m.table = false;
-            Block::Embed(e)
-        }
+        Block::Embed(e) => Block::Embed(e.clone().map(m)),
         Block::RmsNorm(n) => Block::RmsNorm(n.clone().map(m)),
         Block::LayerNorm(n) => Block::LayerNorm(n.clone().map(m)),
         Block::Linear(l) => Block::Linear(l.clone().map(m)),

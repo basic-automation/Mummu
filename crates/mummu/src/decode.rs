@@ -575,6 +575,20 @@ pub async fn generate_loop(
     generate_loop_from(step, prompt_ids, 0, max_tokens, opts, is_eos, on_token, constraint).await
 }
 
+/// What a decode step hands [`generate_loop_from`]: the last position's
+/// `[1, vocab]` logits and, when the step already read it back, their
+/// argmax (a greedy pick then costs no launch or readback of its own).
+pub struct StepOut {
+    pub logits: Tensor<2>,
+    pub argmax: Option<u32>,
+}
+
+impl From<Tensor<2>> for StepOut {
+    fn from(logits: Tensor<2>) -> Self {
+        Self { logits, argmax: None }
+    }
+}
+
 /// [`generate_loop`] over a cache that already holds the prompt's first
 /// `start` positions (a resumed prefill, [`crate::reuse`]): the prefill
 /// runs `prompt_ids[start..]` only. `start < prompt_ids.len()`.
@@ -585,8 +599,8 @@ pub async fn generate_loop(
 /// # Panics
 /// As [`generate_loop`], and when `start` is not before the prompt's end.
 #[allow(clippy::too_many_arguments)]
-pub async fn generate_loop_from(
-    mut step: impl FnMut(&[u32], usize, bool) -> Option<Tensor<2>>,
+pub async fn generate_loop_from<S: Into<StepOut>>(
+    mut step: impl FnMut(&[u32], usize, bool) -> Option<S>,
     prompt_ids: &[u32],
     start: usize,
     max_tokens: usize,
@@ -601,7 +615,7 @@ pub async fn generate_loop_from(
     assert!(max_tokens >= 1, "generate_loop: max_tokens must be >= 1");
 
     let mut picker = Picker::new(opts);
-    let mut logits = {
+    let StepOut { mut logits, mut argmax } = {
         let _s = crate::prof::scope("prefill");
         // Chunked prefill: feeding the prompt in slices bounds the widest
         // live activation at [chunk, intermediate] instead of
@@ -633,7 +647,7 @@ pub async fn generate_loop_from(
             }
             done = end;
         }
-        last.expect("non-empty prompt")
+        last.expect("non-empty prompt").into()
     };
     let mut out: Vec<u32> = Vec::with_capacity(max_tokens);
     // The position the picked token is fed at.
@@ -648,7 +662,7 @@ pub async fn generate_loop_from(
         // scopes that enqueued it.
         let readback_started = std::time::Instant::now();
         let next = picker
-            .pick(logits, None, constraint.as_deref(), past, &is_eos)
+            .pick(logits, argmax, constraint.as_deref(), past, &is_eos)
             .await?;
         crate::prof::record("logits_readback+sample", readback_started.elapsed());
         // A GPU argmax over NaN logits can return an out-of-range sentinel
@@ -688,9 +702,9 @@ pub async fn generate_loop_from(
         // blocking compute between awaits, and without this a single
         // generation would monopolize its worker for the whole request.
         tokio::task::yield_now().await;
-        logits = {
+        StepOut { logits, argmax } = {
             let _s = crate::prof::scope("step");
-            step(&[next], past, true).expect("step must return logits when need_logits is true")
+            step(&[next], past, true).expect("step must return logits when need_logits is true").into()
         };
         past += 1;
     };
