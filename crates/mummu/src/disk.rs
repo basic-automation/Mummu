@@ -229,7 +229,7 @@ impl Drop for Stored {
             }
         }
         // What placement put on a card goes first: the home weights come back.
-        crate::onboard::place::withdraw(&mut self.graph);
+        let placed = crate::onboard::place::withdraw(&mut self.graph);
         let mut ids = Ids(Vec::new());
         for n in self.graph.nodes.iter().chain(self.graph.mtp.iter().flat_map(|m| &m.nodes)) {
             crate::onboard::rehome::visit(&n.block, &mut ids);
@@ -244,7 +244,13 @@ impl Drop for Stored {
                 }
             }
         }
+        crate::nn::precision::unregister(&ids.0);
         kquant::unregister(ids.0);
+        // Then every weight, before the card's pages are handed back.
+        self.graph.decode_session.clear();
+        self.graph.nodes.clear();
+        self.graph.mtp = None;
+        drop(placed);
     }
 }
 
