@@ -465,8 +465,8 @@ pub fn load_policy(f: &GgufFile) -> crate::quant::QuantPolicy {
 /// Runs on the freshly built (lazy) model BEFORE the store load: a taken
 /// param is replaced by a zero-stride placeholder without ever being
 /// initialized, and the returned map (module path → GGUF tensor name) is
-/// what [`load_gguf`] leaves out of the dequant. A no-op off the host or
-/// inside [`with_float_load`].
+/// what [`load_gguf`] leaves out of the dequant. A no-op where there are no
+/// native kernels, or inside [`with_float_load`].
 pub(crate) fn nativize<M: Module>(
     model: M,
     f: &GgufFile,
@@ -518,10 +518,6 @@ pub(crate) fn nativize<M: Module>(
             // `enter_module` names a field with its CONTAINER's type, so a
             // Linear's `weight` arrives as ("weight", "Struct:Linear").
             let under_linear = self.linear.last().copied().unwrap_or(false);
-            // A token table: gathers dequantize only the rows they read, and
-            // a tied head runs the native kernels over the same blocks, on
-            // the host and on an accelerator alike. No f32 copy of the
-            // vocabulary is ever resident.
             let in_embedding = self.embedding.last().copied().unwrap_or(false);
             if D != 2 || !(under_linear || in_embedding) || self.path.last().map(String::as_str) != Some("weight") {
                 return param;
@@ -540,13 +536,14 @@ pub(crate) fn nativize<M: Module>(
             let Some(w) = crate::nn::kquant::KQuantWeight::new(kind, out, inp, bytes) else { return param };
             let id = param.id;
             drop(param);
-            // A table is its own group: the precision knob over the
-            // linears never materializes a float vocabulary.
-            let group = if in_embedding { format!("{}#embed", self.group) } else { self.group.to_string() };
-            let _ = crate::nn::kquant::register(id, w, self.device, &group);
             self.taken.insert(key, t.name.clone());
-            let ph = burn::tensor::Tensor::<D>::zeros([1; D], (self.device, crate::backend::float_dtype(self.device))).expand(shape);
-            burn::module::Param::initialized(id, ph)
+            let value = if in_embedding {
+                kquant::token_table::<D>(id, w, self.device, self.group, shape)
+            } else {
+                let _ = kquant::register(id, w, self.device, self.group);
+                kquant::blank::<D>(self.device).expand(shape)
+            };
+            burn::module::Param::initialized(id, value)
         }
     }
     let mut nat = Nat { path: Vec::new(), linear: Vec::new(), embedding: Vec::new(), table, taken: std::collections::HashMap::new(), f, group, device };

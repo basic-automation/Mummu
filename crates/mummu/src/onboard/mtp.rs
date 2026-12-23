@@ -74,7 +74,7 @@ impl<'a> MtpDrafter<'a> {
         let ids = Tensor::<1, Int>::from_data(TensorData::new(ids, [n]), (&device, crate::backend::int_dtype(&device))).reshape([1, n]);
         let e = crate::nn::kquant::embed(&self.embed, ids);
         let d = h.dims()[1];
-        Tensor::cat(vec![e, h.to_device(&device).reshape([1, n, d])], 2)
+        Tensor::cat(vec![crate::backend::move_to(e, &h.device()), h.reshape([1, n, d])], 2)
     }
 
     /// The argmax of `logits` `[1, n]` (mapped through `ids` for a
@@ -175,7 +175,9 @@ impl Drafter for MtpDrafter<'_> {
         let rest = buf.dims()[0] - n;
         let h = buf.clone().narrow(0, 0, n);
         self.buf = (rest > 0).then(|| buf.narrow(0, n, rest));
-        let device = self.embed.weight.val().device();
+        // The trunk's device, where its rows are: the token table may be
+        // held on the host.
+        let device = h.device();
         let trim = self.trim();
         let (ids, wt) = match &trim {
             Some((i, w)) => (Some(i.as_slice()), Some(w)),

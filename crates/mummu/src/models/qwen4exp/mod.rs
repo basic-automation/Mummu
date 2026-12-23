@@ -36,14 +36,13 @@
 
 // Forward-pass building blocks, one file each so they can be built and
 // oracle-tested independently; `model` assembles them into the causal LM.
-pub mod experts;
 /// Re-exported from [`crate::nn::hyper`] (generic).
 pub use crate::nn::hyper as hc;
 pub mod model;
 /// Re-exported from [`crate::nn::ple`] (generic).
 pub use crate::nn::ple;
 
-pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expCache, Qwen4expLayer, load_from_gguf};
+pub use model::{LoadedQwen4exp, Qwen4exp, Qwen4expLayer, load_from_gguf};
 
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, GqaAttentionConfig, HeadShape};
@@ -209,6 +208,8 @@ fn text_rope_dim(f: &GgufFile) -> Result<usize, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4expConfig {
     pub vocab_size: usize,
+    /// Trained context (`context_length`; `None`: the header does not say).
+    pub context_length: Option<usize>,
     pub hidden_size: usize,
     pub num_layers: usize,
     pub num_attention_heads: usize,
@@ -477,6 +478,7 @@ impl Qwen4expConfig {
 
         let cfg = Self {
             vocab_size,
+            context_length: usize_at("qwen4exp.context_length").ok(),
             hidden_size: usize_at("qwen4exp.embedding_length")?,
             num_layers,
             num_attention_heads: usize_at("qwen4exp.attention.head_count")?,
@@ -603,6 +605,7 @@ mod tests {
     pub fn shipped() -> Qwen4expConfig {
         Qwen4expConfig {
             vocab_size: 248_320,
+            context_length: Some(1_048_576),
             hidden_size: 2560,
             num_layers: 48,
             num_attention_heads: 24,

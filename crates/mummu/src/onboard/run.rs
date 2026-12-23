@@ -2,6 +2,7 @@
 //! per-node decode state ([`GraphCache`]), and is the [`CausalLm`] every
 //! onboarded model decodes through.
 
+use mummu_schedule::choices::{MemModel, activation_peak_per_token_bytes};
 use std::sync::Arc;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
@@ -22,12 +23,13 @@ pub enum NodeState {
     Index(crate::nn::qsa::QsaState),
 }
 
-/// A PLE node's state: the conv history (made on first use) and the last
-/// `ngram - 1` token ids the hash reads.
+/// A PLE node's state: the conv history (made on first use), the last
+/// `ngram - 1` token ids the hash reads, and how many tokens it has seen.
 #[derive(Clone, Default)]
 pub struct PleState {
     pub conv: Option<crate::nn::ple::PleConvState>,
     pub history: Vec<u32>,
+    pub seen: usize,
 }
 
 impl NodeState {
@@ -178,6 +180,9 @@ fn per_slot(x: Tensor<3>, mut f: impl FnMut(usize, Tensor<3>) -> Tensor<3>) -> T
     Tensor::cat((0..k).map(|s| f(s, x.clone().narrow(0, s, 1))).collect(), 0)
 }
 
+/// A walk's values, by slot.
+pub(super) type Slots = Vec<Option<Tensor<3>>>;
+
 /// What a run stops at.
 pub(super) enum Until {
     /// Through the head: logits.
@@ -218,7 +223,139 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        self.run_from(ids, None, past, cache, device, until)
+        let mut chunk = self.prefill_chunk(ids.len(), past, device);
+        if ids.len() == 1 || crate::backend::is_flex(device) || !super::place::placed(self) {
+            return self.run_pieces(ids, past, cache, device, until, chunk);
+        }
+        // A prompt on a card shared with this model's own weights: when an
+        // allocation fails, weights go home and it runs again from the state
+        // it started with, in smaller pieces.
+        let before = cache.snapshot();
+        loop {
+            let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
+                Ok(out) => {
+                    super::place::note_request(self, past + ids.len());
+                    return out;
+                }
+                Err(e) => e,
+            };
+            *cache = before.snapshot();
+            let sent = super::place::make_room_after_failure(self);
+            let smaller = self.advances_in_pieces() && chunk > 64;
+            assert!(sent || smaller, "{e}");
+            if smaller {
+                chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
+            }
+            eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights: {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
+        }
+    }
+
+    /// Can the state advance a piece of a prompt at a time?
+    fn advances_in_pieces(&self) -> bool {
+        !self.state.is_empty() && self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index))
+    }
+
+    /// [`Self::run`] in pieces of at most `chunk` tokens.
+    fn run_pieces(
+        &self,
+        ids: &[u32],
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+        chunk: usize,
+    ) -> Result<Tensor<2>, Tensor<3>> {
+        if chunk >= ids.len() {
+            return self.run_from(ids, None, past, cache, device, until);
+        }
+        // A long prefill whose one-shot transients would not fit the
+        // accelerator's free memory runs through the cache a piece at a
+        // time (attention `chunk x (past + chunk)`; the same math as one
+        // shot). Rows the head or hidden output kept per piece are joined;
+        // a last-row-only output keeps the final piece's.
+        let mut outs = Vec::new();
+        // The tap holds the whole prompt's rows, as in one shot.
+        let mut taps = Vec::new();
+        let mut at = past;
+        for piece in ids.chunks(chunk) {
+            outs.push((piece.len(), self.run_from(piece, None, at, cache, device, until)));
+            taps.extend(cache.tap.take());
+            at += piece.len();
+        }
+        cache.tap = (!taps.is_empty()).then(|| Tensor::cat(taps, 1));
+        let every = outs.iter().all(|(n, r)| match r {
+            Ok(t) => t.dims()[0] == *n,
+            Err(t) => t.dims()[1] == *n,
+        });
+        if !every {
+            return outs.pop().expect("at least one piece").1;
+        }
+        let (oks, errs): (Vec<_>, Vec<_>) = outs.into_iter().map(|(_, r)| r).partition(Result::is_ok);
+        // Every piece stops at the same node (same `until`): a mix would
+        // drop rows.
+        assert!(oks.is_empty() || errs.is_empty(), "prefill pieces stopped at different nodes");
+        if errs.is_empty() {
+            Ok(Tensor::cat(oks.into_iter().map(|r| r.ok().expect("ok")).collect(), 0))
+        } else {
+            Err(Tensor::cat(errs.into_iter().map(|r| r.err().expect("err")).collect(), 1))
+        }
+    }
+
+    /// The device memory a prompt piece of `c` tokens after `past` needs
+    /// while it runs: every attention node's scores, softmax and mask over
+    /// `c x (past + c)`, the head's logits (when `every_row` is asked for, else
+    /// one row, which is nothing), the widest FFN's live
+    /// activations ([`activation_peak_per_token_bytes`]), a routed mixture's
+    /// router logits and gathered rows, and the K/V rows the piece adds.
+    /// What [`Self::prefill_chunk`] sizes pieces by and placement reserves.
+    pub(super) fn piece_memory(&self, past: usize, every_row: bool) -> MemModel {
+        let (mut heads, mut kv, mut ffn, mut routed) = (0usize, 0usize, 0u64, 0u64);
+        for n in &self.nodes {
+            match &n.block {
+                Block::Attn { shape, .. } => {
+                    heads = heads.max(shape.num_heads);
+                    kv += 2 * shape.num_kv_heads * shape.head_dim;
+                }
+                Block::Ffn(p) => {
+                    let width = p.pool.whole_weights(p.layer).map_or(0, |w| w.gate.val().dims()[1]);
+                    ffn = ffn.max(activation_peak_per_token_bytes(width));
+                }
+                Block::Routed(r) => {
+                    let width = r.pool.home(r.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
+                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
+                    routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
+                }
+                _ => {}
+            }
+        }
+        let scores = (4 * (3 * heads + 1)) as f64;
+        let per_token = (4 * (usize::from(every_row) * self.vocab + kv)) as f64 + ffn.max(routed) as f64;
+        MemModel { a0: 0.0, a1: scores * past as f64 + per_token, a2: scores }
+    }
+
+    /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
+    /// transients (every attention node's scores, softmax and mask over
+    /// `t x (past + t)`, and the logits when every row is asked for) would
+    /// exceed half the memory available there ([`crate::vram::available_on`]),
+    /// then the largest power of two that fits
+    /// (at least 64, and 64 when the driver does not say). Host runs and graphs whose state cannot advance a
+    /// piece at a time run in one shot.
+    fn prefill_chunk(&self, t: usize, past: usize, device: &Device) -> usize {
+        if t <= 64 || crate::backend::is_flex(device) || !self.advances_in_pieces() {
+            return t;
+        }
+        super::place::make_room(self, past + t);
+        let model = self.piece_memory(past, crate::models::AllRows::active());
+        let bytes = |c: usize| model.peak_bytes(c) as u64;
+        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
+        if bytes(t) <= free {
+            return t;
+        }
+        let mut c = t.next_power_of_two() / 2;
+        while c > 64 && bytes(c) > free {
+            c /= 2;
+        }
+        c.max(64)
     }
 
     /// [`Self::run`] for a caller that reads only the last row (logits) or
@@ -235,7 +372,7 @@ impl Graph {
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
         let n = self.host.micro_batch();
-        if ids.len() <= n || !crate::backend::is_flex(device) || crate::models::all_rows() {
+        if ids.len() <= n || !crate::backend::is_flex(device) || crate::models::AllRows::active() {
             return self.run(ids, past, cache, device, until);
         }
         let last = (ids.len() - 1) / n * n;
@@ -285,10 +422,14 @@ impl Graph {
             // A decode step as one parallel region, where auto raced it
             // faster and the machine is as quiet as it was then.
             let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
-            // The worker is another thread: the caller's device stream goes
-            // with the forward.
+            // The worker is another thread: the every-row scope of
+            // `forward_rows` (a thread-local) goes with the forward.
+            // So does the caller's device stream (a split graph has host
+            // threads and runs on an accelerator).
+            let all = crate::models::AllRows::active();
             let stream = crate::home::current_stream();
             return p.install(|| {
+                let _rows = crate::models::AllRows::carry(all);
                 let run = || crate::home::on_stream(stream, || self.run_scoped(ids, embeds, past, cache, device, until));
                 if team { crate::flex::team::scoped(run) } else { run() }
             });
@@ -354,6 +495,59 @@ impl Graph {
             t.report();
         }
         out.unwrap_or_else(|| Err(slots[diag.last].take().expect("graph wrote its last slot")))
+    }
+
+    /// One token through `spans` in order, `reps` times on fresh state: the
+    /// seconds each span took per run (each waited for), and the slots as
+    /// they were before each span in the last run. Nodes run where they are.
+    pub(super) fn time_spans(&self, spans: &[std::ops::Range<usize>], device: &Device, reps: usize) -> (Vec<Vec<f64>>, Vec<Slots>) {
+        let mut took = vec![Vec::with_capacity(reps); spans.len()];
+        let mut before = Vec::new();
+        for _ in 0..reps {
+            before.clear();
+            let mut cache = self.fresh_cache();
+            let mut slots: Slots = vec![None; self.num_slots];
+            for (s, span) in spans.iter().enumerate() {
+                before.push(slots.clone());
+                let t = std::time::Instant::now();
+                self.one_token(span.clone(), &mut slots, &mut cache, device);
+                took[s].push(t.elapsed().as_secs_f64());
+            }
+        }
+        (took, before)
+    }
+
+    /// Seconds `span` takes for one token entering with `slots`, over
+    /// `steps` runs in a row, waited for once at the end.
+    pub(super) fn time_span(&self, span: &std::ops::Range<usize>, slots: &Slots, device: &Device, steps: usize) -> f64 {
+        let t = std::time::Instant::now();
+        for i in 0..steps {
+            let (mut slots, mut cache) = (slots.clone(), self.fresh_cache());
+            let last = self.one_token_from(span.clone(), &mut slots, &mut cache, device);
+            if i + 1 == steps {
+                drop(last);
+            }
+        }
+        let _ = Device::sync(device);
+        t.elapsed().as_secs_f64() / steps.max(1) as f64
+    }
+
+    /// [`Self::one_token_from`], its result waited for.
+    fn one_token(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) {
+        if let Some(y) = self.one_token_from(span, slots, cache, device) {
+            let _ = Device::sync(&y);
+        }
+    }
+
+    /// Nodes `span` for a one-token prompt; the device its output is on.
+    fn one_token_from(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) -> Option<Device> {
+        let last = self.nodes.get(span.end.checked_sub(1)?)?.output;
+        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None };
+        match self.walk_span(&mut cx, device, &Until::Logits, slots, span, &mut Diag::default()) {
+            Some(Ok(y)) => Some(y.device()),
+            Some(Err(y)) => Some(y.device()),
+            None => slots[last].as_ref().map(Tensor::device),
+        }
     }
 
     /// Nodes `span` over `slots`: `Some` when a head returned (or the
@@ -567,7 +761,6 @@ impl Graph {
                         }
                         p.pool.far_pending(p.layer, &xt)
                     };
-                    p.pool.lookahead_dense(p.layer, &xt, nd);
                     match pending {
                     None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
                     Some(pending) => {
@@ -625,14 +818,6 @@ impl Graph {
                     }
                     }
                 }
-                Block::Moe { ffn, top_k, norm_topk_prob, pool } => {
-                    // The next MoE's router, for the pool's lookahead prefetch.
-                    let next = self.nodes[ni + 1..].iter().find_map(|m| match &m.block {
-                        Block::Moe { ffn, .. } => Some(ffn),
-                        _ => None,
-                    });
-                    ffn.forward_next(arg(0), *top_k, *norm_topk_prob, pool.as_ref().map(|(p, l)| (&**p, *l)), next)
-                }
                 Block::Features => match cx {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
                     Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
@@ -682,8 +867,11 @@ impl Graph {
                     x.narrow(1, start, n)
                 }
                 Block::Ple(p) => match cx {
-                    Exec::Dynamic { ids, cache, .. } => {
+                    Exec::Dynamic { ids, cache, past, .. } => {
                         let NodeState::Ple(st) = &mut cache.states[p.state] else { unreachable!("checked by finalize") };
+                        // Positional state: a `past` it has not seen would
+                        // hash the wrong n-grams.
+                        assert_eq!(*past, st.seen, "PLE forward at {past} but the cache holds {} tokens", st.seen);
                         let emb = p
                             .input
                             .table
@@ -693,6 +881,7 @@ impl Graph {
                         let y = p.block.forward(arg(0), emb, conv);
                         if p.advance {
                             p.input.hash.advance_history(&mut st.history, ids);
+                            st.seen += ids.len();
                         }
                         y
                     }
@@ -706,6 +895,7 @@ impl Graph {
                             let y = p.block.forward(xs, emb, conv);
                             if p.advance {
                                 p.input.hash.advance_history(&mut ps.history, &id);
+                                ps.seen += 1;
                             }
                             y
                         })
@@ -914,7 +1104,7 @@ impl Graph {
     /// weight `[hidden, n]` (Q4 on the host, like [`Self::draft_head`]).
     /// Never blocks: the first call starts every size of
     /// [`crate::spec::TRIM_SIZES`] building on a background thread (the
-    /// full head is read once for all of them) and returns `None` until
+    /// head is read once per size) and returns `None` until
     /// that size is ready. `None` for a tied head.
     pub fn trim_head(&self, n: usize, tag: &str) -> Option<(Arc<Vec<u32>>, Tensor<2>)> {
         let mut map = self.trim_heads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -925,15 +1115,30 @@ impl Graph {
         if !sizes.contains(&n) {
             return None;
         }
-        // The head as `[hidden, vocab]` floats, read on the builder thread.
-        let src: Box<dyn FnOnce() -> Tensor<2> + Send> = match self.head()? {
-            Head::Linear(l) => match crate::nn::kquant::site(&l.weight.id) {
-                Some(site) => Box::new(move || site.float()),
-                None => {
-                    let w = l.weight.val();
-                    Box::new(move || if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w })
+        // The chosen columns of the head as `[hidden, n]` floats, read on the
+        // builder thread. A native head's come row by row from its blocks:
+        // no f32 copy of the vocabulary, on the host or the accelerator.
+        type Pick = Box<dyn Fn(&[u32]) -> Tensor<2> + Send>;
+        let pick: Pick = match self.head()? {
+            Head::Linear(l) => {
+                let device = l.weight.val().device();
+                match crate::nn::kquant::site(&l.weight.id) {
+                    Some(site) => Box::new(move |ids| {
+                        let v = site.rows(ids);
+                        let hidden = v.len() / ids.len().max(1);
+                        Tensor::<2>::from_data(TensorData::new(v, [ids.len(), hidden]), (&device, crate::backend::float_dtype(&device))).swap_dims(0, 1)
+                    }),
+                    None => {
+                        let w = l.weight.val();
+                        Box::new(move |ids| {
+                            let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
+                            let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [ids.len()]), (&device, crate::backend::int_dtype(&device)));
+                            let w = w.clone();
+                            if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) { w.dequantize() } else { w }.select(1, idx)
+                        })
+                    }
                 }
-            },
+            }
             Head::Tied => return None,
         };
         for &s in &sizes {
@@ -942,14 +1147,10 @@ impl Graph {
         drop(map);
         let (vocab, tag, slots) = (self.vocab, tag.to_string(), Arc::clone(&self.trim_heads));
         let spawned = std::thread::Builder::new().name("mummu-trim-head".into()).spawn(move || {
-            let full = src();
-            let device = full.device();
             for s in sizes {
                 let ids = crate::spec::vocab_rank(&tag, vocab, s);
-                let idx: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).expect("token id fits i32")).collect();
-                let idx = Tensor::<1, Int>::from_data(TensorData::new(idx, [s]), (&device, crate::backend::int_dtype(&device)));
-                let w = full.clone().select(1, idx);
-                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&device) && crate::nn::packed_gemv_enabled() {
+                let w = pick(&ids);
+                let w = if w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled() {
                     crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w)
                 } else {
                     w
@@ -1109,32 +1310,23 @@ impl CausalLm for Graph {
     }
 }
 
-/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts on
-/// the host plus the gated shared expert (the pool row's whole weights).
-fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
+/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus the gated shared expert (the pool row's whole weights).
+pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     let [b, t, e] = x.dims();
-    let device = x.device();
-    let host = |x: Tensor<2>| -> Vec<f32> { x.into_data().convert::<f32>().try_into_vec::<f32>().expect("activation readback") };
     let xt = x.reshape([b * t, e]);
-    let logits = host(xt.clone().matmul(r.router.weight.val()));
     let k = r.pool.top_k(r.top_k);
-    let xs = host(xt.clone());
-    if r.pool.prefetching()
-        && let Some(next) = &r.next_router
-    {
-        // Lookahead: the next router on this mixed state predicts its experts.
-        let scores: Vec<f32> = burn::tensor::activation::softmax(xt.clone().matmul(next.weight.val()), 1)
-            .sum_dim(0)
-            .into_data()
-            .convert::<f32>()
-            .try_into_vec::<f32>()
-            .unwrap_or_default();
-        r.pool.predict_and_stage(r.layer + 1, &scores, k, r.pool.prefetch_budget(), &device);
-    }
-    let members = (r.route)(&logits, b * t, r.n_experts, k).unwrap_or_else(|err| panic!("layer {} routed experts: {err}", r.layer));
-    r.pool.score_ran(r.layer, &|x| members.get(x).is_some_and(|m| !m.is_empty()));
-    let routed = r.pool.run_routed_host(r.layer, &xs, b * t, e, &members);
-    let routed = Tensor::<3>::from_data(TensorData::new(routed, [b, t, e]), (&device, crate::backend::float_dtype(&device)));
+    let super::ir::Gate::Softmax { norm_topk_prob } = r.route;
+    // Router on the run device through the shared linear path; the members
+    // run in the pool row, each where placement put it. A row wholly on the
+    // run device routes there too, when that measures faster.
+    let per_expert = |xt: Tensor<2>| {
+        let routing = {
+            let _s = crate::prof::scope("moe.route");
+            crate::nn::softmax_route(&r.router, xt.clone(), r.n_experts, k, norm_topk_prob)
+        };
+        r.pool.run_layer(r.layer, xt, &routing)
+    };
+    let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
     let Some(gate) = &r.shared_gate else { return routed };
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
@@ -1247,4 +1439,68 @@ pub fn forward_embeds_mapped<C>(
         *c = back(s);
     }
     out
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{Graph, Until};
+    use burn::tensor::Tensor;
+
+    fn host(t: Tensor<2>) -> Vec<f32> {
+        t.into_data().convert::<f32>().try_to_vec::<f32>().expect("readback")
+    }
+
+    /// Prefill `ids` in one shot and in `chunk`-token pieces, then one decode
+    /// step each: max |Δ| over the prefill's last logits and the step's.
+    fn chunked_vs_one_shot(g: &Graph, ids: &[u32], chunk: usize, device: &burn::tensor::Device) -> (f32, bool) {
+        let (mut a, mut b) = (g.fresh_cache(), g.fresh_cache());
+        let one = g.run_pieces(ids, 0, &mut a, device, &Until::Logits, ids.len()).ok().expect("logits");
+        let many = g.run_pieces(ids, 0, &mut b, device, &Until::Logits, chunk).ok().expect("logits");
+        let next = [7u32];
+        let one2 = g.run_pieces(&next, ids.len(), &mut a, device, &Until::Logits, 1).ok().expect("logits");
+        let many2 = g.run_pieces(&next, ids.len(), &mut b, device, &Until::Logits, 1).ok().expect("logits");
+        let (mut d, mut same) = (0f32, true);
+        for (x, y) in [(one, many), (one2, many2)] {
+            let (x, y) = (host(x), host(y));
+            assert_eq!(x.len(), y.len(), "same logit rows");
+            let am = |v: &[f32]| v.iter().enumerate().max_by(|p, q| p.1.total_cmp(q.1)).map(|(i, _)| i);
+            same &= am(&x) == am(&y);
+            d = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(d, f32::max);
+        }
+        (d, same)
+    }
+
+    fn ids(n: usize) -> Vec<u32> {
+        (0..n).map(|i| u32::try_from((i * 7 + 3) % 30).unwrap()).collect()
+    }
+
+    /// Chunked prefill is the one-shot math: a dense (converted) graph and a
+    /// routed MoE graph, on the host.
+    #[test]
+    fn chunked_prefill_matches_one_shot() {
+        let device = crate::backend::cpu_device();
+        let q = super::super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+        let (d, same) = chunked_vs_one_shot(&q, &ids(23), 4, &device);
+        assert!(d < 1e-4 && same, "qwen2 toy: max|Δ| {d}, argmax same {same}");
+        let o = crate::models::olmoe::toy_for_tests(&device);
+        let og = super::super::ingest::olmoe(&o);
+        let (d, same) = chunked_vs_one_shot(&og, &ids(23), 4, &device);
+        assert!(d < 1e-4 && same, "olmoe toy: max|Δ| {d}, argmax same {same}");
+    }
+
+    /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token
+    /// prefill in 128-token pieces vs one shot.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs CUDA and MUMMU_GGUF_PATH"]
+    fn real_chunked_prefill_matches_one_shot_cuda() {
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+        let device = crate::backend::cuda_device();
+        let g = crate::onboard::onboard_gguf(&path, &device, crate::onboard::Options::default()).expect("onboard").graph;
+        let ids: Vec<u32> = (0..600u32).map(|i| (i * 7919 + 11) % 20000 + 100).collect();
+        let (d, same) = chunked_vs_one_shot(&g, &ids, 128, &device);
+        eprintln!("{}: chunked vs one-shot max|Δ| {d:.3e}, argmax same {same}", path.display());
+        assert!(same, "argmax differs (max|Δ| {d})");
+        assert!(d < 5e-2, "max|Δ| {d}");
+    }
 }

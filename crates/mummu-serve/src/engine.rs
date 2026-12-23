@@ -18,7 +18,7 @@ use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
 use mummu::registry::{Architecture, ModelSpec, WeightFormat};
-use mummu_num::{f64_from_u64, f64_from_usize, trunc_u64};
+use mummu_num::{f64_from_u64, f64_from_usize};
 use tokenizers::Tokenizer;
 
 use crate::recovery::{self, ChatError, DeviceKey};
@@ -349,7 +349,8 @@ pub fn evict_for_placement(why: &str) -> bool {
                 .retain(|(_, d, _)| *d != key);
             mummu::progress::evicted();
             for b in [backend_choice(), BackendChoice::Cpu] {
-                mummu::backend::return_memory(&device_of(b));
+                // The pages are in the pool of the stream the model ran on.
+                mummu::home::HOME.run(|| mummu::backend::return_memory(&device_of(b)));
             }
             eprintln!(
                 "[mummu-serve] placement: unloaded {} — {why}; the next request loads it there",
@@ -501,24 +502,12 @@ pub fn register_devices() {
     }
 }
 
-/// The devices a load has put weights on, noted before each is used, so a
-/// load that fails half way still says what it touched.
-struct Touched(Mutex<Vec<BackendChoice>>);
-
-impl Touched {
-    fn new(main: BackendChoice) -> Self {
-        Self(Mutex::new(vec![main]))
-    }
-
-    fn note(&self, backend: BackendChoice) {
-        let mut seen = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !seen.contains(&backend) {
-            seen.push(backend);
-        }
-    }
-
-    fn list(&self) -> Vec<BackendChoice> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+/// Every device a model served on `backend` may occupy: that backend, and the
+/// host, where every weight has its home.
+fn devices_of(backend: BackendChoice) -> Vec<BackendChoice> {
+    match backend {
+        BackendChoice::Cpu => vec![backend],
+        _ => vec![backend, BackendChoice::Cpu],
     }
 }
 
@@ -546,9 +535,7 @@ fn load_any(
     spec: &ModelSpec,
     models_root: &Path,
     device: &Device,
-    policy: mummu::quant::QuantPolicy,
     backend: BackendChoice,
-    touched: &Touched,
 ) -> Result<(Stored, Tokenizer), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
@@ -568,11 +555,14 @@ fn load_any(
             let path = dir.join(file);
             let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
             let tokenizer = mummu::tokenizer::tokenizer_from_gguf(&f)?;
-            let lm = if disk::wants_pack(&f) {
-                drop(f);
-                load_pack(&ensure_pack(&dir, &path, spec)?, &path, device, policy, backend, touched)?
+            let packed = disk::wants_pack(&f);
+            drop(f);
+            let lm = if packed {
+                place_layers(&ensure_pack(&dir, &path, spec)?, backend)?
             } else {
-                load_blocks(&path, f, device, backend)?
+                // The library decides what of it an accelerator holds once
+                // the whole graph is known (`mummu::onboard::place`).
+                Stored::open_gguf(&path, device)?
             };
             (lm, tokenizer, path)
         }
@@ -617,59 +607,6 @@ fn first_safetensors(dir: &Path) -> Result<std::path::PathBuf, String> {
         .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
         .min()
         .ok_or_else(|| format!("{} holds no .safetensors file", dir.display()))
-}
-
-/// A GGUF whose own blocks run as stored: wholly on this backend when it
-/// fits there, else its layers split between the card and the host.
-fn load_blocks(path: &Path, f: GgufFile, device: &Device, backend: BackendChoice) -> Result<Stored, String> {
-    if backend == BackendChoice::Cpu || !mummu::nn::kquant::supported(device) {
-        return Stored::open_gguf(path, device);
-    }
-    let live = placement::plan_load(placement::Weights::file(path, f)?, backend)?;
-    if live.all_on_card() {
-        let lm = Stored::open_gguf(path, device)?;
-        placement::adopt(live);
-        return Ok(lm);
-    }
-    // The host's copy is the mapped file: the layers the card takes are
-    // uploaded from it, and the others cost nothing.
-    let host = mummu::backend::cpu_device();
-    let mut lm = Stored::open_gguf(path, &host)?;
-    let keep = |e: &mummu::pack::TensorEntry| e.precisions.keys().max().copied().unwrap_or(mummu::pack::Precision::F32);
-    for l in live.card_layers() {
-        lm.relocate(l, device, &keep)?;
-    }
-    if live.head_on_card {
-        lm.relocate_head(device, &keep)?;
-    }
-    eprintln!("[mummu-serve] split model resident: {} of {} layers on {}", live.card_layers().len(), lm.layers(), label_of(backend));
-    placement::adopt(live);
-    Ok(lm)
-}
-
-/// A pack, by what it holds: experts tiered across every device present, a
-/// selective dense FFN's clusters likewise, or whole layers placed live.
-fn load_pack(
-    pack_dir: &Path,
-    source: &Path,
-    device: &Device,
-    policy: mummu::quant::QuantPolicy,
-    backend: BackendChoice,
-    touched: &Touched,
-) -> Result<Stored, String> {
-    let pack = mummu::pack::Pack::open(pack_dir)?;
-    if disk::expert_shape(&pack).is_some() {
-        return place_experts(pack_dir, pack, device, backend, touched);
-    }
-    // Every cluster of a dense FFN runs on every token, so splitting a layer
-    // across devices buys nothing and costs a crossing, unless auto found
-    // the FFN selective (`cluster_granular`). A Hadamard-folded pack has no
-    // partition ([`ensure_partition`]) and always takes whole layers.
-    if pack.manifest.ffn_partition.is_some() && cluster_granular(source) {
-        return place_clusters(pack_dir, &pack, device, backend, policy, touched);
-    }
-    drop(pack);
-    place_layers(pack_dir, backend)
 }
 
 /// Lifts every call out of a whole answer, with the prose around them.
@@ -1119,218 +1056,13 @@ fn gib(bytes: u64) -> f64 {
     f64_from_u64(bytes) / f64::from(1u32 << 30)
 }
 
-// ===========================================================================
-// P9 stage 3(b): tiered MoE experts. On the pack path an MoE model's experts
-// are not all loaded onto the main backend at one precision: they are placed
-// across every device present (CPU and the wgpu/CUDA GPU) at the precision
-// each runs best — by `mummu::tier::plan_tiers`, within each device's budget
-// after the trunk — and re-tiered after every request from routing hits
-// (hot-swap, bounded moves per pass) by the pool's placement controller
-// (`mummu::nn::placement`). Always on; no flag.
-// ===========================================================================
-
 /// Set when a device allocation failed during a generation — the controller's
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The devices experts may live on, with their precision ladders and the
-/// budget left after the trunk (which lives on `main`). CPU runs int8/int4;
-/// the GPU runs f32 first, then int8 (CUDA also int4; wgpu's int4 kernel is
-/// broken in burn 0.21 and is never planned).
-fn tier_devices(
-    main: BackendChoice,
-    trunk_bytes: u64,
-    pack: &mummu::pack::Pack,
-) -> Vec<(BackendChoice, mummu::tier::TierDevice)> {
-    use mummu::tier::{DeviceClass, Precision, TierDevice};
-    let budget = |b: BackendChoice| {
-        let raw = backend_budget(b).saturating_sub(if b == main { trunk_bytes } else { 0 });
-        // Accelerator budgets must leave room for what is not a weight —
-        // activations, KV state, dequantize temporaries, and cubecl's own
-        // pool chunking. Without this the tier planner happily filled a card
-        // to its last byte and generation died with `out of device memory`
-        // mid-token. The host is not reserved against: it has 96 GiB and its
-        // allocator does not fail this way.
-        match b {
-            BackendChoice::Cpu => raw,
-            _ => raw.saturating_sub(placement::nonweight_estimate()),
-        }
-    };
-    // `speed` is MEASURED throughput, not an ordinal rank: the planner
-    // divides work in proportion to these numbers, so an invented ordering
-    // becomes an invented split (ranking an iGPU 2 against a level CPU's 1
-    // once handed it 457 clusters against 64 and made it the makespan).
-    // Each device is timed on the pack's own decode-shape projection
-    // (`device_speed`, warm, amortized, best of three), so a host whose
-    // GPU is the slow one ranks it last without anyone saying so.
-    let decode_speed = |backend: BackendChoice| -> u32 { device_speed(backend, pack) };
-    let mut out = vec![(
-        BackendChoice::Cpu,
-        TierDevice {
-            name: "cpu".into(),
-            class: DeviceClass::Cpu,
-            // F32 FIRST, and it is not a memory-for-speed nicety: on
-            // burn-flex a quantized matmul is 18x slower than a float one.
-            // The same 89 M-param weight measured 268 ms at Q4 and 244 ms at
-            // Q8 against 13.3 ms at F16 / 13.8 ms dequantized to f32 — 0.2
-            // GB/s against 4.2 (`examples/device-throughput.rs`, 2026-08-23).
-            // Quantization exists to fit a device short of memory; the host
-            // has 96 GiB and is short of speed. The ladder previously started
-            // at Q8, so a host that took a large share of the clusters was
-            // pushed into its slowest mode precisely when it had the most
-            // work to do.
-            ladder: vec![Precision::F32, Precision::Q8, Precision::Q4],
-            budget_bytes: budget(BackendChoice::Cpu),
-            speed: decode_speed(BackendChoice::Cpu),
-            preload_units: 0, // set by `charge_trunk_to_its_device`
-        },
-    )];
-    if main == BackendChoice::Cpu && placement::gpu_yielded() {
-        return out;
-    }
-    #[cfg(feature = "cuda")]
-    if main == BackendChoice::Cuda || backend_choice() == BackendChoice::Cuda {
-        out.push((
-            BackendChoice::Cuda,
-            TierDevice {
-                name: "cuda".into(),
-                class: DeviceClass::DiscreteGpu,
-                // Q4/Q8 on the GPU are safe because pooled experts dequantize
-                // their weight on-device before the matmul (see
-                // `nn::compute_weight`) — burn 0.21's CUDA q_matmul panics on
-                // the mixed f32-input × quantized-weight path, so we never
-                // take it; storage stays compact, so the GPU holds ~4× more
-                // clusters at Q4 than at F32, which is what makes a 27B fit.
-                ladder: vec![Precision::F32, Precision::Q8, Precision::Q4],
-                budget_bytes: budget(BackendChoice::Cuda),
-                speed: decode_speed(BackendChoice::Cuda),
-                preload_units: 0,
-            },
-        ));
-        return out;
-    }
-    if main == BackendChoice::Wgpu || mummu::backend::use_gpu() {
-        out.push((
-            BackendChoice::Wgpu,
-            TierDevice {
-                name: "wgpu".into(),
-                class: DeviceClass::DiscreteGpu,
-                // Q4 is on this ladder as of 2026-08-23. It was withheld from
-                // wgpu because the kernel was believed to return garbage; that
-                // was a probe artifact (see `mixed_precision` / the pack
-                // probe), and along the production path Q4 measures 0.062
-                // relative error at 2.9 ms — the same speed as Q8 for half the
-                // bytes. On a device whose scarce resource is memory, half the
-                // bytes is twice the clusters, and every cluster runs on every
-                // token.
-                ladder: vec![Precision::F32, Precision::Q8, Precision::Q4],
-                budget_bytes: budget(BackendChoice::Wgpu),
-                speed: decode_speed(BackendChoice::Wgpu),
-                preload_units: 0,
-            },
-        ));
-        // The integrated GPU, if this machine has one that is not already the
-        // main device. Left out until now, so on a box like this one it sat
-        // idle while the CPU carried every spilled cluster.
-        if mummu::backend::has_integrated_gpu() && main != BackendChoice::IntegratedGpu {
-            out.push((
-                BackendChoice::IntegratedGpu,
-                TierDevice {
-                    name: "igpu".into(),
-                    class: DeviceClass::IntegratedGpu,
-                    // F32 ONLY — the integrated GPU never touches a
-                    // quantized weight. Both packed-compute options broke on
-                    // it in production (2026-08-24): native q_matmul panics
-                    // on m=1 x some group widths (cubecl quant/view.rs:223),
-                    // and per-call dequantize churns transients through a
-                    // pool that allocates 1 GiB chunks. Its memory is system
-                    // RAM, so f32 residency costs the cheap resource, and
-                    // f32 is precisely what its 14.15 ms/cluster throughput
-                    // rating was measured on (`device-throughput.rs`).
-                    ladder: vec![Precision::F32],
-                    budget_bytes: budget(BackendChoice::IntegratedGpu),
-                    speed: decode_speed(BackendChoice::IntegratedGpu),
-                    preload_units: 0,
-                },
-            ));
-        }
-    }
-    out
-}
-
-/// A device's measured decode throughput for the planner: projections per
-/// second (×1000 per ms) of the pack's probe projection on `backend`, at the
-/// first stored level of `[F16, Q8, Q4]` (the f32 rung widens F16). Timed
-/// once per (device, projection shape) per process; a device that cannot
-/// run the probe rates 1, so the planner only spills onto it last.
-fn device_speed(backend: BackendChoice, pack: &mummu::pack::Pack) -> u32 {
-    use mummu::pack::Precision;
-    static SPEEDS: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
-    let shape = probe_entry(pack).map(|e| format!("{:?}", e.shape)).unwrap_or_default();
-    let key = format!("{}/{shape}", label_of(backend));
-    if let Some(&(_, s)) = SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
-        return s;
-    }
-    let device = device_of(backend);
-    let ms = [Precision::F16, Precision::Q8, Precision::Q4].into_iter().find_map(|p| probe_projection_ms(pack, &device, p));
-    let speed = ms.filter(|m| m.is_finite() && *m > 0.0).map_or(1, |m| (1000.0 / m).round().clamp(1.0, f64::from(u32::MAX)) as u32);
-    eprintln!("[mummu-serve] tier speed {}: {speed} ({})", label_of(backend), ms.map_or_else(|| "no probe".into(), |m| format!("{m:.3} ms/projection")));
-    SPEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, speed));
-    speed
-}
-
-/// Use the cluster-granular tier path for the dense model at `path`? The
-/// library planner's call ([`mummu::nn::placement::cluster_tiers`]): only
-/// when auto has tuned its FFN keep-fraction below 1 on this machine — a
-/// selective FFN — since a dense one touches every cluster each token.
-fn cluster_granular(path: &Path) -> bool {
-    let id = mummu::auto::file_id(path);
-    let selective = mummu::auto::cached_pick(&format!("graph-{id}"), "ffn-keep").is_some_and(|s| s > 0);
-    mummu::nn::placement::cluster_tiers(selective)
-}
-
-/// Trunk bytes of a pack on `level`: every non-expert, non-FFN-cluster
-/// tensor (2-D linears at the level, the rest f32) × the planner's slack +
-/// 1 GiB workspace. What must fit the main backend when the units tier out.
-fn pack_trunk_bytes(pack: &mummu::pack::Pack, level: mummu::pack::Precision) -> u64 {
-    use mummu::pack::{Precision, Role};
-    let ffn: std::collections::HashSet<&str> =
-        pack.manifest
-            .ffn_partition
-            .as_ref()
-            .map_or_else(std::collections::HashSet::new, |p| {
-                p.names
-                    .iter()
-                    .flat_map(|n| n.iter().map(String::as_str))
-                    .collect()
-            });
-    let mut bytes = 0u64;
-    for t in &pack.manifest.tensors {
-        if matches!(t.role, Role::Expert { .. }) || ffn.contains(t.name.as_str()) {
-            continue;
-        }
-        // The embedding does not ride with the trunk: it is a gather, never
-        // quantized, and on the 27B it is 5.09 GB — a quarter of the model —
-        // read once per token while a layer's weights are read 65 times.
-        // `place_clusters` pins it to the host, so it must not be
-        // charged against the device budget here either.
-        if matches!(t.role, Role::Embedding) {
-            continue;
-        }
-        let numel = t.shape.iter().product::<usize>() as u64;
-        bytes += match (&t.role, t.precisions.get(&level)) {
-            (Role::Linear, Some(b)) if matches!(level, Precision::Q4 | Precision::Q8) => {
-                b.values_len + b.scales_len
-            }
-            _ => numel * 4,
-        };
-    }
-    bytes * 135 / 100 + (1 << 30)
-}
-
-/// Load a pack with **whole layers** placed by the joint solver: which
-/// device each layer is on and at what precision each of its parts is
-/// stored, from measured device rates and the card's live capacity
+/// Load a pack with **whole layers** placed by the shared
+/// planner (`mummu::schedule::choices::place_chain`): which device each layer is on and at what precision each of its
+/// parts is stored, from measured device rates and the card's live capacity
 /// (`placement`; the equations are in `mummu::mix::joint` and
 /// `placement`'s module docs). The placement is then kept live — re-planned
 /// before every request and at idle — so what is decided here is only where
@@ -1420,455 +1152,6 @@ fn warm_host_twins(model: &mut Stored) {
     }
 }
 
-/// Plan and load a partitioned pack: trunk + local FFN clusters on
-/// this backend at `policy`'s level, the remaining clusters tiered across
-/// the other devices (CPU int8/int4, GPU f32/int8). Exact unless a skip
-/// tau is configured.
-fn place_clusters(
-    pack_dir: &Path,
-    pack: &mummu::pack::Pack,
-    device: &Device,
-    main: BackendChoice,
-    policy: mummu::quant::QuantPolicy,
-    touched: &Touched,
-) -> Result<Stored, String> {
-    let part = pack
-        .manifest
-        .ffn_partition
-        .clone()
-        .ok_or("pack is not partitioned")?;
-    let layers = part.layers.len();
-    let epl = part.layers.first().map_or(0, Vec::len);
-    if epl == 0 || part.layers.iter().any(|l| l.len() != epl) {
-        return Err("partition rows must be uniform and non-empty".into());
-    }
-    let level = precision_for(policy);
-    let mut costs = Vec::with_capacity(layers * epl);
-    for l in 0..layers {
-        costs.extend(mummu::partition::cluster_costs(pack, l)?);
-    }
-    let trunk = pack_trunk_bytes(pack, level);
-    // Host room for the worst case on the CPU (every cluster at int8).
-    let cpu_worst: u64 = costs
-        .iter()
-        .map(|c| {
-            c.bytes
-                .get(&mummu::pack::Precision::Q8)
-                .copied()
-                .unwrap_or(0)
-        })
-        .sum();
-    ensure_host_room(
-        cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30),
-        main,
-    );
-    let mut devices = tier_devices(main, trunk, pack);
-    cap_ladders_at_source(&mut devices, pack);
-    charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
-    let main_idx = devices
-        .iter()
-        .position(|(b, _)| *b == main)
-        .ok_or("main backend missing from the tier devices")?;
-    // The local slab is one tensor per projection: a single level there.
-    // On a host main it plans at Q4: flex holds the slab as i8 (3.6x less
-    // RAM than the F16 blob widened to f32) and the packed flex GEMV reads
-    // it directly at decode; F16 only when auto's slab race says so
-    // (`host_slab_level`).
-    let slab_level = if main == BackendChoice::Cpu {
-        // Widened to f32 on flex: twice the pack's F16 bytes. A pack
-        // without F16 everywhere cannot hold an F16 slab at all.
-        let f16_resident = costs
-            .iter()
-            .try_fold(0u64, |a, c| Some(a.saturating_add(2 * *c.bytes.get(&mummu::pack::Precision::F16)?)))
-            .unwrap_or(u64::MAX);
-        host_slab_level(pack, pack_dir, device, f16_resident, devices[main_idx].1.budget_bytes)
-    } else {
-        level
-    };
-    devices[main_idx].1.ladder = vec![slab_level];
-    let plan = plan_partitioned_tiers(&devices, &costs, &part, main_idx, slab_level)?;
-    let local: Vec<Vec<usize>> = (0..layers)
-        .map(|l| {
-            (0..epl)
-                .filter(|&c| plan.tiers[l * epl + c].device == main_idx)
-                .collect()
-        })
-        .collect();
-    let started = Instant::now();
-    // Trunk on the planned device, embedding on the host (see
-    // `pack_trunk_bytes` — it is a gather, and 5 GB of VRAM spent on it is
-    // 5 GB not spent on weights that run 65 times a token).
-    let choose = |e: &mummu::pack::TensorEntry| {
-        // FFN-partition tensors follow the slab rung; the trunk keeps the
-        // fit level (its quality budget is not the slab's).
-        if e.name.contains(".ffn_") { slab_level } else { level }
-    };
-    // The remote clusters first, layer by layer, then the trunk and the
-    // local ones: each pass counts its own unit (`progress::Unit`).
-    mummu::progress::begin(
-        mummu::progress::Phase::Loading,
-        layers as u64,
-        mummu::progress::Unit::Layers,
-    );
-    let far = load_remote_ffn_rows(pack, &plan, &costs, &devices, main_idx, layers, epl, touched)?;
-    let layout = disk::Layout { embed: mummu::backend::cpu_device(), ..disk::Layout::on(device, &choose) };
-    let model = Stored::open_pack(pack_dir, &layout, disk::Remote::Clusters { local: &|l| local[l].clone(), far })?;
-    // The cubecl device-server threads exist now (the load used every
-    // device); lift them above the gemm pools or every remote drain waits
-    // out scheduler quanta instead of GPU time.
-    mummu::backend::boost_device_server_threads();
-    let mut used = vec![0u64; devices.len()];
-    for pool in model.pools() {
-        for (u, more) in used.iter_mut().zip(pool.used_bytes(devices.len())) {
-            *u += more;
-        }
-    }
-    eprintln!(
-        "[mummu-serve] partitioned FFN resident in {:.0}s — remote {}",
-        started.elapsed().as_secs_f32(),
-        devices
-            .iter()
-            .zip(&used)
-            .filter(|((b, _), _)| *b != main)
-            .map(|((_, d), u)| format!("{} {:.2} GiB", d.name, gib(*u)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    // The keep-fraction is auto's (`auto::tune_graph`, judged like every
-    // lossy knob); nothing here sets it.
-    // The placement is static: every cluster runs each token in exact mode,
-    // and the calibrated hotness already steered the plan.
-    Ok(model)
-}
-
-/// The FFN-cluster plan for a partitioned pack: `plan_tiers` over the
-/// calibrated hotness, with
-/// every layer forced to keep at least one local cluster — its mlp must
-/// exist — and the histogram logged.
-fn plan_partitioned_tiers(
-    devices: &[(BackendChoice, mummu::tier::TierDevice)],
-    costs: &[mummu::tier::ExpertCost],
-    part: &mummu::pack::FfnPartition,
-    main_idx: usize,
-    slab_level: mummu::pack::Precision,
-) -> Result<mummu::tier::TierPlan, String> {
-    let layers = part.layers.len();
-    let epl = part.layers.first().map_or(0, Vec::len);
-    let planner_devices: Vec<mummu::tier::TierDevice> =
-        devices.iter().map(|(_, d)| d.clone()).collect();
-    let hotness: Vec<f64> =
-        if part.hotness.len() == layers && part.hotness.iter().all(|h| h.len() == epl) {
-            part.hotness
-                .iter()
-                .flatten()
-                .map(|&h| f64::from(h))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let mut plan = mummu::tier::plan_tiers(&planner_devices, costs, &hotness)?;
-    // Every layer keeps at least one local cluster (its mlp must exist).
-    let mut forced = 0usize;
-    for l in 0..layers {
-        if !(0..epl).any(|c| plan.tiers[l * epl + c].device == main_idx) {
-            let c = (0..epl)
-                .max_by(|&a, &b| {
-                    let ha = hotness.get(l * epl + a).copied().unwrap_or(0.0);
-                    let hb = hotness.get(l * epl + b).copied().unwrap_or(0.0);
-                    ha.partial_cmp(&hb).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(0);
-            plan.tiers[l * epl + c] = mummu::tier::Tier {
-                device: main_idx,
-                precision: slab_level,
-            };
-            forced += 1;
-        }
-    }
-    if forced > 0 {
-        eprintln!(
-            "[mummu-serve] tiers: forced one local FFN cluster on {forced} layers (budget was full)"
-        );
-    }
-    for ((d, p), n) in plan.histogram() {
-        eprintln!(
-            "[mummu-serve] tiers: {n} FFN clusters on {} @ {p:?} ({:.1} GiB budget there{})",
-            devices[d].1.name,
-            gib(devices[d].1.budget_bytes),
-            if d == main_idx { ", local slab" } else { "" }
-        );
-    }
-    Ok(plan)
-}
-
-/// The remote FFN clusters, layer by layer: every cluster the plan put on a
-/// device other than `main_idx`, grouped by (device, PRECISION) into one
-/// executor per group — bounded on accelerators, see the loop.
-#[allow(clippy::too_many_arguments)]
-fn load_remote_ffn_rows(
-    pack: &mummu::pack::Pack,
-    plan: &mummu::tier::TierPlan,
-    costs: &[mummu::tier::ExpertCost],
-    devices: &[(BackendChoice, mummu::tier::TierDevice)],
-    main_idx: usize,
-    layers: usize,
-    epl: usize,
-    touched: &Touched,
-) -> Result<Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>>, String> {
-    // Remote clusters grouped by (device, PRECISION): one executor per group,
-    // covering every cluster the plan put there at that rung.
-    // `load_ffn_clusters` concatenates their ranges, so a group is one matmul
-    // — not one per cluster. Measured on the 27B: 62 of 64 layers come out as
-    // a single group, 2 as two, so 2048 clusters become 66 matmuls.
-    //
-    // Keying on the device ALONE was a latent bug. It was safe only while the
-    // FFN plan gave each device one ladder level, and that stopped being true
-    // when promotion gained a second phase that upgrades individual clusters
-    // with leftover bytes: a real plan now reads `wgpu @ Q4: 1677` and
-    // `wgpu @ Q8: 107`. The old grouping took the FIRST cluster's tier and
-    // loaded the whole group at it, so 107 clusters were silently materialized
-    // at a precision the planner never chose, while the byte total added up
-    // costs for rungs that were never loaded.
-    let mut rows: Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>> = Vec::with_capacity(layers);
-    for l in 0..layers {
-        let mut by_slot: std::collections::BTreeMap<
-            (usize, mummu::pack::Precision),
-            (mummu::tier::Tier, Vec<usize>, u64),
-        > = std::collections::BTreeMap::new();
-        for c in 0..epl {
-            let tier = plan.tiers[l * epl + c];
-            if tier.device == main_idx {
-                continue; // the local slab is in the model's own mlp
-            }
-            let bytes = costs[l * epl + c]
-                .bytes
-                .get(&tier.precision)
-                .copied()
-                .unwrap_or(0);
-            let g = by_slot
-                .entry((tier.device, tier.precision))
-                .or_insert((tier, Vec::new(), 0));
-            g.1.push(c);
-            g.2 += bytes;
-        }
-        let mut row: Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>> = Vec::new();
-        for ((dev, _), (tier, clusters, bytes)) in by_slot {
-            // Bounded executor groups on accelerators. One executor per
-            // (layer, device, precision) was optimal for dispatch count, but
-            // a ~19-cluster packed group dequantizes to a ~210 MB f32
-            // transient per multiply, and cubecl's pool allocates ~1 GiB
-            // chunks to hold those — measured to OOM the discrete card
-            // around the 8th token once other apps held 5 GiB of it. Eight
-            // clusters cap the transient near 90 MB, and uniform widths let
-            // the pool and autotune converge on a handful of shapes instead
-            // of one per layer. The extra dispatches are noise: splitting
-            // 32-wide into per-cluster matmuls measured 2.4x, so ~3 groups
-            // instead of 1 costs a few percent. The host keeps whole groups
-            // — flex has no pool chunking and its matmul is f32 already.
-            // The cap applies ONLY to groups that will dequantize per call
-            // (the 8-bit family on accelerators — see `nn::compute_weight`):
-            // it exists to bound the f32 transient that dequantize
-            // materializes, and Q8 groups are the only ones that make one.
-            // Native-computed Q4 groups stay WHOLE, deliberately: capping
-            // them at 8 clusters (width 4352) drove burn's wgpu q_matmul
-            // into the `num_quants 8` variant of the vector-size panic,
-            // while the organic 17-27-cluster widths ran dozens of tokens
-            // across four separate loads without one. The width rule lives
-            // inside cubecl's kernel selection and is not knowable from
-            // here, so the planner sticks to the empirically proven regime
-            // instead of inventing new widths.
-            let cap = match (devices[dev].0, tier.precision) {
-                (BackendChoice::Cpu, _) => usize::MAX,
-                (_, mummu::pack::Precision::Q8) => WGPU_GROUP_MAX_CLUSTERS,
-                _ => usize::MAX,
-            };
-            let per_cluster = bytes / clusters.len().max(1) as u64;
-            for chunk in clusters.chunks(cap) {
-                let chunk_bytes = per_cluster * chunk.len() as u64;
-                // One executor for the whole group (its ranges joined), so
-                // the exact dense path runs one matmul per group.
-                touched.note(devices[dev].0);
-                let device = device_of(devices[dev].0);
-                let weights = disk::clusters(pack, l, chunk, tier.precision, &device)?;
-                row.push(std::sync::Arc::new(mummu::nn::DeviceExpert::new(weights, device, tier, chunk_bytes)));
-            }
-        }
-        rows.push(row);
-        mummu::progress::advance(rows.len() as u64, pack.bytes_read());
-    }
-    Ok(rows)
-}
-
-/// Load a pack that stores experts: each one on the device and at the level
-/// the tier planner gives it, the trunk on `main`. The pool's placement
-/// controller re-tiers them after each request.
-fn place_experts(
-    pack_dir: &Path,
-    pack: mummu::pack::Pack,
-    device: &Device,
-    main: BackendChoice,
-    touched: &Touched,
-) -> Result<Stored, String> {
-    use mummu::pack::{Precision, Role};
-    let costs = disk::expert_costs(&pack);
-    let (layers, epl) = disk::expert_shape(&pack).ok_or("the pack stores no experts")?;
-    // Trunk estimate on the main backend: every non-expert tensor at f32,
-    // the fit planner's 1.35 slack, plus 1 GiB of workspace.
-    let trunk: u64 = pack
-        .manifest
-        .tensors
-        .iter()
-        .filter(|t| !matches!(t.role, Role::Expert { .. }))
-        .map(|t| t.shape.iter().product::<usize>() as u64 * 4)
-        .sum::<u64>()
-        * 135
-        / 100
-        + (1 << 30);
-    // Host room for the worst-case CPU tier (every expert at int8) plus the
-    // trunk if it lands on the CPU, plus staging slack — evicting another
-    // model's CPU residency if that is what it takes.
-    let cpu_worst: u64 = costs
-        .iter()
-        .map(|c| {
-            c.bytes
-                .get(&mummu::pack::Precision::Q8)
-                .copied()
-                .unwrap_or(0)
-        })
-        .sum();
-    let host_need = cpu_worst + if main == BackendChoice::Cpu { trunk } else { 0 } + (6u64 << 30);
-    ensure_host_room(host_need, main);
-    let mut devices = tier_devices(main, trunk, &pack);
-    cap_ladders_at_source(&mut devices, &pack);
-    charge_trunk_to_its_device(&mut devices, main, trunk, &costs);
-    let devices = devices;
-    // From the hotness earlier processes persisted for this pack.
-    let hotness = mummu::nn::placement::saved_hotness(&hotness_id(pack_dir), costs.len()).unwrap_or_default();
-    let planner_devices: Vec<mummu::tier::TierDevice> =
-        devices.iter().map(|(_, d)| d.clone()).collect();
-    let plan = mummu::tier::plan_tiers(&planner_devices, &costs, &hotness)?;
-    for ((d, p), n) in plan.histogram() {
-        eprintln!(
-            "[mummu-serve] tiers: {n} experts on {} @ {p:?} ({:.1} GiB budget there)",
-            devices[d].1.name,
-            gib(devices[d].1.budget_bytes)
-        );
-    }
-    let started = Instant::now();
-    let experts = std::sync::Arc::new(disk::Experts::new(pack)?);
-    // Counting the experts is the only thing that makes this phase
-    // determinate; the trunk after it counts its tensors.
-    mummu::progress::begin(
-        mummu::progress::Phase::Loading,
-        costs.len() as u64,
-        mummu::progress::Unit::Experts,
-    );
-    let mut rows: Vec<Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>>> = Vec::with_capacity(layers);
-    for layer in 0..layers {
-        let mut row: Vec<std::sync::Arc<dyn mummu::nn::ExpertExec>> = Vec::with_capacity(epl);
-        for index in 0..epl {
-            let tier = plan.tiers[layer * epl + index];
-            let backend = devices[tier.device].0;
-            touched.note(backend);
-            row.push(std::sync::Arc::new(experts.load(layer, index, tier, &device_of(backend))?));
-            mummu::progress::advance((layer * epl + index + 1) as u64, experts.pack().bytes_read());
-        }
-        rows.push(row);
-    }
-    let pool = std::sync::Arc::new(mummu::nn::ExpertPool::new(rows));
-    // The controller reloads a moved expert from the pack at its new tier.
-    {
-        let backends: Vec<BackendChoice> = devices.iter().map(|(b, _)| *b).collect();
-        let retier = mummu::nn::placement::Retier {
-            devices: planner_devices,
-            costs,
-            hotness,
-            plan,
-            id: Some(hotness_id(pack_dir)),
-        };
-        pool.attach_placement(mummu::nn::placement::Placement::reloading(
-            retier,
-            Box::new(move |layer, index, tier| {
-                let x = experts.load(layer, index, tier, &device_of(backends[tier.device]))?;
-                Ok(std::sync::Arc::new(x) as std::sync::Arc<dyn mummu::nn::ExpertExec>)
-            }),
-        ));
-    }
-    let used = pool.used_bytes(devices.len());
-    eprintln!(
-        "[mummu-serve] {} experts resident in {:.0}s — {}",
-        layers * epl,
-        started.elapsed().as_secs_f32(),
-        devices
-            .iter()
-            .zip(&used)
-            .map(|((_, d), u)| format!("{} {:.2} GiB", d.name, gib(*u)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    // Attention and head at Q8 where the pack stores it (a quantized
-    // source's); the router and the float roles stay f32.
-    let choose = |e: &mummu::pack::TensorEntry| {
-        if e.role == Role::Linear { Precision::Q8 } else { Precision::F32 }
-    };
-    Stored::open_pack(pack_dir, &disk::Layout::on(device, &choose), disk::Remote::Experts(pool))
-}
-
-/// The persistence id of a pack's routing hotness.
-fn hotness_id(pack_dir: &Path) -> String {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::hash::Hash::hash(&pack_dir, &mut h);
-    format!("pack-{:016x}", std::hash::Hasher::finish(&h))
-}
-
-/// Tell the scheduler what the trunk already costs the device that holds it.
-///
-/// The trunk runs on every token, exactly like every FFN cluster, but it is
-/// placed by the fit planner rather than by scheduler A — so without this the
-/// device carrying it looks completely idle and is handed a full share of
-/// clusters on top. Measured: the host, already running a trunk that
-/// saturates it, was given 191 further clusters as its "fair share".
-///
-/// Expressed in cluster equivalents so it is the same unit the scheduler
-/// divides in: how many clusters' worth of work the trunk represents.
-fn charge_trunk_to_its_device(
-    devices: &mut [(BackendChoice, mummu::tier::TierDevice)],
-    main: BackendChoice,
-    trunk_bytes: u64,
-    costs: &[mummu::tier::ExpertCost],
-) {
-    let cluster_bytes = {
-        let mut total = 0u64;
-        let mut n = 0u64;
-        for c in costs {
-            if let Some(&b) = c.bytes.values().max() {
-                total += b;
-                n += 1;
-            }
-        }
-        total.checked_div(n).unwrap_or(0)
-    };
-    if cluster_bytes == 0 {
-        return;
-    }
-    let units = usize::try_from(trunk_bytes / cluster_bytes).unwrap_or(usize::MAX);
-    for (backend, dev) in devices.iter_mut() {
-        if *backend == main {
-            dev.preload_units = units;
-            eprintln!(
-                "[mummu-serve] trunk charged to {}: {units} cluster-equivalents of work per token",
-                dev.name
-            );
-        }
-    }
-}
-
-/// Most clusters one accelerator-resident executor may fuse into a single
-/// matmul. Bounds the f32 transient a packed group dequantizes into (~90 MB
-/// at this width) — see the grouping loop for the measured failure this
-/// prevents.
-const WGPU_GROUP_MAX_CLUSTERS: usize = 8;
-
 /// The checkpoint's own bits per parameter, from the pack manifest.
 fn source_bits_per_param(pack: &mummu::pack::Pack) -> f64 {
     let params: u64 = pack
@@ -1882,110 +1165,6 @@ fn source_bits_per_param(pack: &mummu::pack::Pack) -> f64 {
     } else {
         f64_from_u64(pack.manifest.source_bytes) * 8.0 / f64_from_u64(params)
     }
-}
-
-/// Drop rungs finer than the source from every device's ladder.
-///
-/// Precision above the source is bytes without information, and on a device
-/// whose scarce resource is memory those bytes are *capacity* — every one
-/// spent is an expert that could have been resident. Concretely: with F32 on
-/// the ladder, the discrete GPU spent most of its 9 GiB on 219 F32 clusters
-/// and could hold only 610 in total, while the 8.9x slower integrated GPU
-/// carried 1374. This 27B ships at 4.55 bits/param, so its f32 is an upcast
-/// of 4-bit data and f16 reproduces it exactly (measured 0.0000 relative
-/// error) — those 219 clusters were paying quadruple for nothing.
-fn cap_ladders_at_source(
-    devices: &mut [(BackendChoice, mummu::tier::TierDevice)],
-    pack: &mummu::pack::Pack,
-) {
-    use mummu::pack::Precision;
-    let bits = source_bits_per_param(pack);
-    let cap = mummu::quant::QuantPolicy::ceiling_for_source(bits);
-    let cap_bits = cap.bits();
-    let rung_bits = |p: Precision| match p {
-        Precision::F32 => 32,
-        Precision::F16 => 16,
-        Precision::Q8 => 8,
-        Precision::Q4 => 4,
-        Precision::Q2 => 2,
-    };
-    let mut trimmed = Vec::new();
-    for (_, dev) in devices.iter_mut() {
-        let before = dev.ladder.len();
-        let original = dev.ladder.clone();
-        dev.ladder.retain(|&p| rung_bits(p) <= cap_bits);
-        // Never leave a device with no rung at all: if the cap removed
-        // everything, keep the coarsest the device OFFERED — its ladder is a
-        // kernel-safety statement, not just a fidelity preference. The first
-        // version pushed a hardcoded Q4 here, which silently re-armed
-        // quantized kernels on the integrated GPU right after its ladder was
-        // narrowed to F32 precisely to keep quantized weights off it.
-        if dev.ladder.is_empty()
-            && let Some(&coarsest) = original.last()
-        {
-            dev.ladder.push(coarsest);
-        }
-        if dev.ladder.len() != before {
-            trimmed.push(dev.name.clone());
-        }
-    }
-    if !trimmed.is_empty() {
-        eprintln!(
-            "[mummu-serve] source is {bits:.2} bits/param — ladders capped at {cap:?} on {}",
-            trimmed.join(", ")
-        );
-    }
-}
-
-/// The host slab's level, auto's pick: Q4 is 1.125 B/elem resident on flex
-/// against the widened F16 slab's 4, and the packed GEMV reads it without a
-/// dequant. Q4 is the shipped slab (accepted by the tier plan), so F16 is
-/// picked only when its resident bytes (`f16_resident`) fit the host
-/// `budget` and its real decode-shape projection races faster than Q4's by
-/// [`mummu::auto::KNOB_SPEED_MARGIN`]; a tie keeps Q4 and its smaller RSS.
-/// The verdict is
-/// persisted per pack × machine like every other auto pick.
-fn host_slab_level(
-    pack: &mummu::pack::Pack,
-    pack_dir: &std::path::Path,
-    device: &burn::tensor::Device,
-    f16_resident: u64,
-    budget: u64,
-) -> mummu::pack::Precision {
-    use mummu::pack::Precision;
-    if f16_resident > budget {
-        return Precision::Q4;
-    }
-    let key = format!(
-        "host-slab-{}-{}",
-        pack_dir.display().to_string().replace(['/', '\\', ' '], "_"),
-        mummu::persist::cpu_fingerprint()
-    );
-    if let Some(v) = mummu::persist::read(&key) {
-        return if v == "f16" { Precision::F16 } else { Precision::Q4 };
-    }
-    // Interleaved, best of two each.
-    let (mut q4, mut f16) = (f64::INFINITY, f64::INFINITY);
-    for _ in 0..2 {
-        q4 = q4.min(probe_projection_ms(pack, device, Precision::Q4).unwrap_or(f64::INFINITY));
-        f16 = f16.min(probe_projection_ms(pack, device, Precision::F16).unwrap_or(f64::INFINITY));
-    }
-    let pick = slab_pick(f16_resident, budget, q4, f16);
-    mummu::persist::write(&key, if pick == Precision::F16 { "f16" } else { "q4" });
-    eprintln!("[mummu-serve] host slab race: q4 {q4:.3} ms, f16 {f16:.3} ms -> {pick:?}");
-    pick
-}
-
-/// [`host_slab_level`]'s verdict from its measurements.
-fn slab_pick(f16_resident: u64, budget: u64, q4_ms: f64, f16_ms: f64) -> mummu::pack::Precision {
-    use mummu::pack::Precision;
-    if f16_resident > budget || !f16_ms.is_finite() {
-        return Precision::Q4;
-    }
-    // Q4 is the shipped slab (already judged acceptable by the tier plan)
-    // and ~3.6x smaller resident: F16 must earn its memory by racing
-    // faster by the margin. A tie keeps Q4, so RSS never grows for nothing.
-    if f16_ms < q4_ms * (1.0 - mummu::auto::KNOB_SPEED_MARGIN) { Precision::F16 } else { Precision::Q4 }
 }
 
 /// The projection the speed probes time: a layer-0 expert's when the pack
@@ -2038,20 +1217,6 @@ fn probe_projection_ms(
     let k = w.dims()[0];
     let x = Tensor::<2>::zeros([1, k], device);
     time_product(device, &|| mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone())))
-}
-
-/// [`probe_projection_ms`] for a GGUF whose blocks run as stored: `entry`'s
-/// own, through the kernels its decode uses.
-fn probe_blocks_ms(f: &GgufFile, entry: &mummu::pack::TensorEntry, device: &Device) -> Option<f64> {
-    use mummu::nn::kquant;
-    let info = f.tensor(&entry.name)?;
-    let &[inp, out] = entry.shape.as_slice() else { return None };
-    let w = kquant::KQuantWeight::new(kquant::Kind::of(info.dtype)?, out, inp, f.tensor_mapped(&entry.name).ok()?)?;
-    let p = kquant::param(w, device, "speed-probe");
-    let x = burn::tensor::Tensor::<2>::zeros([1, inp], device);
-    let ms = time_product(device, &|| mummu::nn::project_param(x.clone(), &p));
-    kquant::unregister([p.id]);
-    ms
 }
 
 /// Milliseconds one call of `gemv` takes on `device`, amortized over a batch.
@@ -2378,27 +1543,6 @@ fn residency_suspect_line(planned: u64, observed: u64, label: &str) -> String {
     )
 }
 
-/// The pack precision a fit policy denotes.
-const fn precision_for(policy: mummu::quant::QuantPolicy) -> mummu::pack::Precision {
-    use mummu::pack::Precision;
-    use mummu::quant::QuantPolicy;
-    match policy {
-        // No pack stores 2-bit: Q2 is reached by requantizing a tensor that
-        // is already resident, never by reading one. Loading "at Q2" means
-        // loading the smallest thing on disk and demoting from there.
-        QuantPolicy::Q2 | QuantPolicy::Q4 => Precision::Q4,
-        QuantPolicy::Q8 => Precision::Q8,
-        // Float placements (`Off`) read the HALF-WIDTH blob, like `F16`:
-        // `read_floats` widens it to the same f32 tensor in RAM, and the disk
-        // read halves — the pack lives on an HDD RAID that pegs at 100% for
-        // the whole 8-10 minute load, and the trunk alone is 37 GB at f32
-        // against 18.5 at f16. Numerically: f16 rounding is ~1e-3 relative
-        // against the f32 blob, an order below the Q8 rung's measured 5.8e-3
-        // — and both blobs are upcasts of the same 4.57 bits/param source.
-        QuantPolicy::F16 | QuantPolicy::Off => Precision::F16,
-    }
-}
-
 /// The `.mummu` pack beside a GGUF (`<model dir>/pack`, under Mummu's
 /// managed models dir), importing it on first use. Mummu manages it: every
 /// level is stored (q2 only for a ternary source) so the placement planner
@@ -2600,61 +1744,6 @@ pub struct FitPlan {
     pub from_resident: bool,
 }
 
-/// Resident-bytes estimate for a GGUF under `policy`, from the header's
-/// exact tensor inventory: quantize-eligible 2-D weights (everything but
-/// the embedding) at the policy's storage cost, the rest at f32. The 1.35
-/// factor covers allocator/runtime overhead (measured on the 27B: 33.7 GB
-/// actual vs 25 GB raw at Q4).
-fn estimate_resident_bytes(f: &GgufFile, policy: mummu::quant::QuantPolicy) -> u64 {
-    use mummu::quant::QuantPolicy;
-    let mut bytes = 0u64;
-    for t in &f.tensors {
-        let n = t.element_count();
-        // A dimension past `usize` could not be loaded anyway; saturate.
-        let dims_rev: Vec<usize> = t
-            .dims
-            .iter()
-            .rev()
-            .map(|&d| usize::try_from(d).unwrap_or(usize::MAX))
-            .collect();
-        // 3-D expert banks quantize per member; other 2-D weights (minus the
-        // embedding) quantize whole. The loaders quantize TRANSPOSED views,
-        // so eligibility checks [in, out].
-        let quantizable = if t.name.ends_with("_exps.weight") && dims_rev.len() == 3 {
-            policy.eligible(&[dims_rev[2], dims_rev[1]])
-        } else {
-            t.name != "token_embd.weight"
-                && dims_rev.len() == 2
-                && policy.eligible(&[dims_rev[1], dims_rev[0]])
-        };
-        bytes += if quantizable {
-            match policy {
-                QuantPolicy::Off => n * 4,
-                QuantPolicy::F16 => n * 2,
-                // i8 + f32 scale per 32 on flex; packed layouts are smaller.
-                QuantPolicy::Q8 => n + n / 8,
-                // measured flex packing: ~0.75 B/element incl. scales
-                QuantPolicy::Q4 => (n * 3) / 4,
-                // 2 bits + an f32 scale per 32 values, which is a third of it.
-                QuantPolicy::Q2 => n / 4 + n / 8,
-            }
-        } else {
-            n * 4
-        };
-    }
-    // The streaming loaders hold ONE tensor at f32 while converting it —
-    // the import's true peak is the resident model plus that largest tensor
-    // (the 27B's 5 GiB embedding), and a plan that fits only the resident
-    // bytes dies during load.
-    let largest_f32 = f
-        .tensors
-        .iter()
-        .map(|t| t.element_count() * 4)
-        .max()
-        .unwrap_or(0);
-    trunc_u64(f64_from_u64(bytes) * 1.35) + largest_f32
-}
-
 /// Make sure `need` bytes of host RAM are free before a load that lands on
 /// the host: when `MemAvailable` is short and the CPU slot holds some other
 /// model, evict it (the alternative is the VM's OOM killer taking the whole
@@ -2792,11 +1881,6 @@ fn ensure_host_room(need: u64, keep: BackendChoice) {
     }
 }
 
-/// System RAM the integrated GPU may claim, when nothing says otherwise.
-/// Bounded because it shares that RAM with the CPU tier and with everything
-/// else on the machine; `MUMMU_IGPU_BUDGET_GB` overrides.
-const INTEGRATED_GPU_BUDGET: u64 = 8 << 30;
-
 /// Bytes the current request's vision tower will take on the accelerator,
 /// held process-wide because the fit planner is several layers below the
 /// place that knows which model is being served.
@@ -2824,77 +1908,6 @@ pub fn accelerator_room(backend: BackendChoice) -> u64 {
 /// [`mummu::cache::ModelSlot::lock`]).
 pub async fn hold_slot() -> mummu::cache::SlotLock<'static, Loaded> {
     SLOT.lock().await
-}
-
-fn backend_budget(backend: BackendChoice) -> u64 {
-    // The tower is loaded onto the accelerator AFTER the planner has placed
-    // layers to fill this budget, so it has to come out of it here — the one
-    // place every consumer passes through. Without it a 9 GiB budget put
-    // 7.78 GiB of model on a 16 GiB card, the tower went on top, and the
-    // first image request panicked the backend out of device memory
-    // (measured 2026-09-20); in this server that drops the model and
-    // reloads, so it takes text chat down with it.
-    let reserve = match backend {
-        BackendChoice::Cpu => 0,
-        _ => VISION_RESERVE.load(SeqCst),
-    };
-    backend_budget_gross(backend).saturating_sub(reserve)
-}
-
-fn backend_budget_gross(backend: BackendChoice) -> u64 {
-    let inv = mummu::backend::inventory();
-    match backend {
-        // RAM that is actually free right now (a shared VM's total lies):
-        // 85% of MemAvailable on Linux, 3/4 of total elsewhere — whichever
-        // is smaller when both are known.
-        // The integrated GPU has no memory of its own: it allocates from
-        // system RAM, the same pool the CPU tier budgets against. Give it a
-        // bounded slice rather than the ~101 GiB DXGI cheerfully reports for
-        // it, and subtract that slice from the CPU below so the two tiers do
-        // not both spend the same bytes.
-        BackendChoice::IntegratedGpu => std::env::var("MUMMU_IGPU_BUDGET_GB")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .map_or(INTEGRATED_GPU_BUDGET, |gb| gb << 30),
-        BackendChoice::Cpu => {
-            let total = inv.cpu.total_ram_bytes.map(|b| b / 4 * 3);
-            let available = mem_available_bytes().map(|b| b / 100 * HOST_BUDGET_PERCENT);
-            let ram = match (total, available) {
-                (Some(t), Some(a)) => t.min(a),
-                (Some(t), None) => t,
-                (None, Some(a)) => a,
-                (None, None) => 16 << 30,
-            };
-            // Whatever the integrated GPU may take is already spoken for.
-            if mummu::backend::has_integrated_gpu() {
-                ram.saturating_sub(backend_budget(BackendChoice::IntegratedGpu))
-            } else {
-                ram
-            }
-        }
-        BackendChoice::Wgpu => measured_card_budget(BackendChoice::Wgpu),
-        #[cfg(feature = "cuda")]
-        BackendChoice::Cuda => measured_card_budget(BackendChoice::Cuda),
-    }
-}
-
-/// A card's budget is measured, never configured: what this process may
-/// occupy under the guard on everyone else's usage, less what it already
-/// holds (`placement::free_for_new`, whose module docs carry the equations).
-///
-/// A configured number was right on one day on one box — 9 GiB less a vision
-/// reserve held for text traffic put 27 of 64 layers on a card with room for
-/// more — and an OOM on any day a co-tenant grew.
-fn measured_card_budget(backend: BackendChoice) -> u64 {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    SAID.call_once(|| {
-        if std::env::var_os("MUMMU_GPU_BUDGET_GB").is_some() {
-            eprintln!(
-                "[mummu-serve] MUMMU_GPU_BUDGET_GB is ignored: the card's budget is measured live (see placement)"
-            );
-        }
-    });
-    placement::free_for_new(backend)
 }
 
 /// Pick where and how `spec` runs: start from the global backend choice and
@@ -2932,21 +1945,6 @@ fn plan_fit(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     plan_fresh(spec, models_root)
 }
 
-/// The pack under `dir` when tiering is on and its units tier out across
-/// devices: `MoE` experts, partitioned FFN clusters, or a Hadamard-folded
-/// pack, which is never partitioned but places whole layers exactly like a
-/// partitioned dense pack does.
-fn tiered_pack_at(dir: &Path) -> Option<mummu::pack::Pack> {
-    mummu::pack::Pack::open(&dir.join("pack")).ok().filter(|p| {
-        p.manifest.ffn_partition.is_some()
-            || p.manifest
-                .tensors
-                .iter()
-                .any(|t| matches!(t.role, mummu::pack::Role::Expert { .. }))
-            || mummu::partition::pack_is_hadamard_folded(p).unwrap_or(false)
-    })
-}
-
 /// [`plan_fit`] without the "already resident" shortcut: a plan a load can
 /// actually run under.
 fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
@@ -2972,6 +1970,7 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     let WeightFormat::Gguf { file } = &spec.format else {
         return Ok(plan(whole, QuantPolicy::Off));
     };
+
     // A load for this same checkpoint is already in flight: its plan is the
     // answer, and the request will queue on the slot mutex either way.
     // Answering from the flag instead of the disk matters — the loader is
@@ -2991,123 +1990,13 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
         }
     }
 
+    // What does not fit the card stays on the host, part by part, so there
+    // is nothing here to check: the loader's placement decides from what the
+    // card has free when the whole graph is known.
     let path = dir.join(file);
-    // Units that tier out across devices (MoE experts, partitioned FFN
-    // clusters) leave only the trunk to fit the preferred backend.
-    let tiered_pack = tiered_pack_at(&dir);
-    // The GGUF header is opened only where it is consumed: it is 11 MB of
-    // metadata on the 27B, and a load from a pack never reads it — a
-    // per-request read of it during a load's disk storm is minutes of dead
-    // time for nothing.
-    let mut gguf: Option<GgufFile> = None;
-    if tiered_pack.is_none() {
-        let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
-        // Blocks that run as stored: the load itself fits them, splitting
-        // the layers when the card is short ([`load_blocks`]).
-        if !disk::wants_pack(&f) {
-            return Ok(plan(whole, QuantPolicy::Off));
-        }
-        gguf = Some(f);
-    }
-
-    // Experts spread by the tier planner leave a card another process is
-    // computing on, with their trunk ([`tier_devices`] then plans the host).
-    if whole != preferred && tiered_pack.as_ref().is_some_and(|p| disk::expert_shape(p).is_some()) {
-        return Ok(plan(whole, base_policy));
-    }
-
-    let ladder = |from: QuantPolicy| -> Vec<QuantPolicy> {
-        match from {
-            // Whole-model fallbacks only. Q2 is not on this ladder: it is a
-            // per-tensor pressure response (`mummu::mix`), not a precision
-            // any model should be planned into wholesale.
-            QuantPolicy::Off => vec![QuantPolicy::Off, QuantPolicy::Q8, QuantPolicy::Q4],
-            QuantPolicy::F16 => vec![QuantPolicy::F16, QuantPolicy::Q8, QuantPolicy::Q4],
-            QuantPolicy::Q8 => vec![QuantPolicy::Q8, QuantPolicy::Q4],
-            QuantPolicy::Q4 | QuantPolicy::Q2 => vec![QuantPolicy::Q4],
-        }
-    };
-    let mut candidates: Vec<(BackendChoice, QuantPolicy)> = Vec::new();
-    // When the FFN is going to be TIERED, accelerator memory is worth more as
-    // cluster capacity than as trunk capacity, so the trunk is tried on the
-    // host first. Measured twice on the 27B, both times the same way round:
-    // trunk on the GPU 24.7 s/tok against 4.8 for trunk on the host, and
-    // again on 2026-08-23, 6.2 s/tok against 4.32. The mechanism is visible
-    // in the placement — a trunk on the card took 7.8 of its 9 GiB and left
-    // room for 302 of 2048 clusters, where a trunk on the host left the whole
-    // budget for 996 of them. Every cluster runs on every token, so the card
-    // holding more of them beats the card holding the trunk.
-    //
-    // Without tiering this does not apply: the whole model goes to one device
-    // and the fastest one that fits is simply the right answer.
-    let tiering = tiered_pack.is_some();
-    // Layer-granular placement spills BY CONSTRUCTION: `layer_prefix_that_fits`
-    // decides how much of the model the card takes and the host carries the
-    // rest, so "does the whole trunk fit?" is the wrong question to gate it
-    // on — asking it sends the model to the host entire. Hand that path the
-    // fastest device and let it place. (No `note_resident` here: the placed
-    // byte count is not known until `place_layers` has fitted the
-    // layers, same as the already-resident early return in `plan_fit`.)
-    let clustered = cluster_granular(&path);
-    if tiering && !clustered && preferred != BackendChoice::Cpu {
-        return Ok(plan(preferred, base_policy));
-    }
-    if tiering && clustered && preferred != BackendChoice::Cpu {
-        for policy in ladder(base_policy) {
-            candidates.push((BackendChoice::Cpu, policy));
-        }
-    }
-    for policy in ladder(base_policy) {
-        candidates.push((preferred, policy));
-    }
-    if !tiering && preferred != BackendChoice::Cpu {
-        for policy in ladder(base_policy) {
-            candidates.push((BackendChoice::Cpu, policy));
-        }
-    }
-    for (backend, policy) in candidates {
-        // (The "wgpu Q4 kernel is broken" exclusion that used to live here
-        // was withdrawn 2026-08-23. It rested on a probe that quantized
-        // synthetic tensors on the device; along the path production takes —
-        // packed bytes from the pack onto the device, then multiplied — Q4 on
-        // wgpu is correct and bit-identical across repeated rounds at this
-        // model's dimensions. See `examples/pack-precision-probe.rs`.)
-        let need = if let Some(pack) = &tiered_pack {
-            pack_trunk_bytes(pack, precision_for(policy))
-        } else {
-            if gguf.is_none() {
-                gguf = Some(GgufFile::open(&path).map_err(|e| e.to_string())?);
-            }
-            estimate_resident_bytes(gguf.as_ref().expect("just opened"), policy)
-        };
-        // Loading evicts the slot's current occupant first — its bytes come
-        // back to the budget.
-        let evictable = resident_in(backend).map_or(0, |(_, n)| n);
-        let budget = backend_budget(backend) + evictable;
-        eprintln!(
-            "[mummu-serve] fit check {}: {backend:?} @ {policy:?} needs ~{} GiB, budget {} GiB (incl. {} GiB evictable)",
-            spec.name,
-            need >> 30,
-            budget >> 30,
-            evictable >> 30
-        );
-        if need <= budget {
-            note_resident(backend, dir, need);
-            return Ok(plan(backend, policy));
-        }
-    }
-    let est = gguf
-        .or_else(|| GgufFile::open(&path).ok())
-        .map(|f| estimate_resident_bytes(&f, QuantPolicy::Q4) >> 30);
-    Err(est.map_or_else(
-        || format!("{} does not fit any backend even at Q4", spec.name),
-        |gib| {
-            format!(
-                "{} does not fit any backend even at Q4 (needs ~{gib} GiB quantized)",
-                spec.name
-            )
-        },
-    ))
+    let bytes = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+    note_resident(whole, dir, bytes);
+    Ok(plan(whole, base_policy))
 }
 
 async fn drive(
@@ -3690,6 +2579,7 @@ async fn generate_batched(
     let text = decode_answer(&info.tokenizer, &ids, keep).map_err(|e| format!("decode: {e}"))?;
     let text = conclude(thinking, text, req.max_tokens, finish, on_delta)?;
     let elapsed_ms = crate::millis(started.elapsed());
+    let _ = elapsed_ms;
     let generation_done = Instant::now();
     let first = first_token_at.unwrap_or(generation_done);
     let timings = crate::trace::Timings {
@@ -3918,7 +2808,7 @@ async fn generate_on(
     // Not a sample of anything, nor a re-tier, on a model a device failed
     // under: `serve_held` evicts it.
     if !m.condemned() {
-        after_generation(m);
+        after_generation();
     }
     let generation_done = Instant::now();
     let first = first_token_at.unwrap_or(generation_done);
@@ -4009,9 +2899,8 @@ fn encode_images(
     })
 }
 
-/// What every completed generation owes: the in-situ bandwidth ledger, and
-/// one pass of every expert pool's placement controller.
-fn after_generation(m: &Loaded) {
+/// What every completed generation owes: the in-situ bandwidth ledger.
+fn after_generation() {
     // The in-situ bandwidth ledger (SPEC P1.1): per-shape
     // beta_hat = bytes/dt on the production GEMV/GEMM path — the
     // instrument for the live ~2-3x inflation over the quiet
@@ -4021,13 +2910,8 @@ fn after_generation(m: &Loaded) {
         eprint!("{}", mummu::flex::insitu::report());
         mummu::flex::insitu::reset();
     }
-    // Every pool the model runs on gets its controller pass (a no-op for a
-    // pool auto left without a placement).
-    for pool in m.lm.pools() {
-        if let Err(e) = mummu::home::HOME.run(|| pool.placement_step()) {
-            eprintln!("[mummu-serve] placement step skipped: {e}");
-        }
-    }
+    // Idle work follows from here: the placement watch moves weights once
+    // the model is free (`placement::tick`).
 }
 
 /// The answer, once the model has stopped: the stream is sent what its
@@ -4141,9 +3025,8 @@ fn load_for_slot(
     let _loading = LoadInFlight::set(flag_key, plan.backend, plan.policy);
     let device = device_of(plan.backend);
     let mark = recovery::mark();
-    let touched = Touched::new(plan.backend);
     let loaded = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        mummu::home::HOME.run(|| load_any(spec, models_root, &device, plan.policy, plan.backend, &touched))
+        mummu::home::HOME.run(|| load_any(spec, models_root, &device, plan.backend))
     }));
     #[cfg(feature = "fault-injection")]
     crate::fault::during_load();
@@ -4152,7 +3035,7 @@ fn load_for_slot(
     // Ok with weights pointing at memory that was never initialized (see
     // `recovery`'s header). So every device the load touched is synced, and
     // the epoch compared, before the result counts.
-    let touched = touched.list();
+    let touched = devices_of(plan.backend);
     let keys: Vec<DeviceKey> = touched.iter().map(|&b| device_key(b)).collect();
     let failed_load = |devices: &[DeviceKey], cause: &str| {
         eprintln!(
@@ -5289,57 +4172,5 @@ mod conclude_tests {
         let (streamed, buffered) = answer(&deltas, true, Finish::Length);
         assert_eq!(streamed, deltas.concat());
         assert_eq!(buffered, Ok(deltas.concat()));
-    }
-}
-
-#[cfg(test)]
-mod slab_tests {
-    use super::slab_pick;
-    use mummu::pack::Precision;
-
-    #[test]
-    fn slab_race_picks_each_side() {
-        // F16 fits but only ties: Q4 (the shipped, smaller slab) is kept.
-        assert_eq!(slab_pick(10, 100, 1.0, 1.0), Precision::Q4);
-        // Q4 unmeasurable, F16 measured: F16.
-        assert_eq!(slab_pick(10, 100, f64::INFINITY, 1.0), Precision::F16);
-        // F16 fits and is faster: F16.
-        assert_eq!(slab_pick(10, 100, 1.0, 0.5), Precision::F16);
-        // Q4 measurably faster: Q4.
-        assert_eq!(slab_pick(10, 100, 0.5, 1.0), Precision::Q4);
-        // F16 does not fit the budget: Q4 whatever the times.
-        assert_eq!(slab_pick(200, 100, 2.0, 0.5), Precision::Q4);
-        // F16 not in the pack (no probe): Q4.
-        assert_eq!(slab_pick(10, 100, 1.0, f64::INFINITY), Precision::Q4);
-    }
-}
-
-#[cfg(test)]
-mod probe_entry_tests {
-    use super::*;
-    use mummu::pack::{Role, TensorEntry};
-
-    fn entry(name: &str, role: Role, shape: [usize; 2]) -> TensorEntry {
-        TensorEntry { name: name.into(), role, shape: shape.to_vec(), precisions: std::collections::BTreeMap::default() }
-    }
-
-    /// Every pack family has a projection to probe: a dense one its FFN's, a
-    /// routed one an expert's (its fused bank names match no dense name).
-    #[test]
-    fn dense_and_routed_packs_both_have_a_probe() {
-        let attn = entry("blk.0.attn_q.weight", Role::Linear, [2048, 2048]);
-        let head = entry("output.weight", Role::Linear, [2048, 50304]);
-        let dense = [
-            head.clone(),
-            attn.clone(),
-            entry("blk.0.ffn_gate.weight", Role::Linear, [2048, 8192]),
-            entry("blk.0.ffn_down.weight", Role::Linear, [8192, 2048]),
-        ];
-        assert_eq!(probe_entry_of(&dense).unwrap().name, "blk.0.ffn_gate.weight");
-        let expert = |proj: &str, shape| {
-            entry(&format!("blk.0.ffn_{proj}_exps.weight/e0"), Role::Expert { layer: 0, index: 0, proj: proj.into() }, shape)
-        };
-        let routed = [head, attn, expert("down", [1024, 2048]), expert("gate", [2048, 1024])];
-        assert!(matches!(probe_entry_of(&routed).unwrap().role, Role::Expert { .. }));
     }
 }

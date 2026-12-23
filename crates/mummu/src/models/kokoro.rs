@@ -1412,7 +1412,7 @@ impl LevelKnob<'_> {
 impl Kokoro {
     /// The shared pool knobs over every layer's pool.
     fn pool_knobs(&self) -> Vec<(crate::auto::Knob, Box<dyn Fn(usize)>)> {
-        let mut v = crate::auto::joint_pool_knobs(&self.pools, &self.device, &format!("kokoro-{}", self.id));
+        let mut v = crate::auto::joint_pool_knobs(&self.pools);
         // `smmla` vs `sdot` for the int8 convs, where the chip has both.
         if crate::backend::is_flex(&self.device) && crate::flex::switches::conv_kernel_choice() {
             v.push(crate::flex::switches::conv_kernel_knob(self.pool.host()));

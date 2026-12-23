@@ -49,7 +49,10 @@ impl WorkPool {
     pub fn run<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         let host = Some(std::sync::Arc::clone(&self.1));
         match &self.0 {
-            Some(p) => p.install(|| crate::flex::switches::scoped(host, f)),
+            Some(p) => {
+                let stream = crate::home::current_stream();
+                p.install(|| crate::home::on_stream(stream, || crate::flex::switches::scoped(host, f)))
+            }
             None => crate::flex::switches::scoped(host, f),
         }
     }

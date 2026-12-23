@@ -34,8 +34,13 @@ fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
         assert!(max < 1e-4, "max |Δlogit| {max} at past {past}");
     }
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-    let ga = rt.block_on(old.greedy_generate(&prompt, 24, &device)).unwrap();
-    let gb = rt.block_on(new.greedy_generate(&prompt, 24, &device)).unwrap();
+    // The driver both use, at exact acceptance: a lossy pick some tune cached
+    // for a toy of this shape keeps near-tie drafts on one side only.
+    let greedy = crate::decode::SamplerOptions::greedy();
+    let go = |_| std::ops::ControlFlow::Continue(());
+    let auto = crate::spec::Mode::Auto;
+    let ga = rt.block_on(crate::decode::speculative_loop_with(old, &prompt, 24, &greedy, &device, go, auto, Some(0))).unwrap().ids;
+    let gb = rt.block_on(crate::decode::speculative_loop_with(new, &prompt, 24, &greedy, &device, go, auto, Some(0))).unwrap().ids;
     assert_eq!(ga, gb, "greedy sequences differ");
 }
 
@@ -135,6 +140,32 @@ fn qwen3_graph_matches_the_hand_written_forward() {
 fn graph_speculative_decode_rolls_back_exactly() {
     let device = crate::backend::cpu_device();
     let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    crate::decode::spec_check::rollback_exact(&g);
+    let (drafted, _) = crate::decode::spec_check::greedy_identical(&g, 40);
+    assert!(drafted > 0, "prompt lookup must have drafted");
+}
+
+/// A tuned host graph runs its forward on a pool worker: `forward_rows`
+/// must still give every row there (the judge's batched rows and host
+/// speculation read them), on the decode pool and the prefill pool.
+#[test]
+fn a_pooled_graph_still_gives_every_row() {
+    let device = crate::backend::cpu_device();
+    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let n = crate::spec::MAX_WINDOW + 4;
+    let ids: Vec<u32> = (0..n as u32).map(|i| 1 + i % 20).collect();
+    let pool = || rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    // As many threads as the graph's pools will have: auto races the host
+    // attention kernels per thread count, and equal bits need the same one.
+    let plain = pool().install(|| host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)));
+    g.set_pool(&g.pool, pool());
+    g.set_pool(&g.prefill_pool, pool());
+    for w in [3, n] {
+        let rows = g.forward_rows(&ids[..w], 0, &mut g.new_cache(), &device);
+        assert_eq!(rows.dims()[0], w);
+    }
+    assert_eq!(host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)), plain);
+    assert_eq!(g.forward(&ids, 0, &mut g.new_cache(), &device).dims()[0], 1);
     crate::decode::spec_check::rollback_exact(&g);
     let (drafted, _) = crate::decode::spec_check::greedy_identical(&g, 40);
     assert!(drafted > 0, "prompt lookup must have drafted");

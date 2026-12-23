@@ -16,6 +16,7 @@
 //! and later loads read it. New models get every rule here by implementing
 //! the trait; a rule added here reaches every model that implements it.
 
+use crate::flex::switches::judged;
 use std::sync::Arc;
 
 /// A layer that can run in int8 after calibration.
@@ -103,10 +104,8 @@ impl Output {
                 // divergence from the reference, per token. A flipped
                 // near-tie top-1 costs what it costs in probability, not the
                 // whole budget (one flip in 50 rows used to score 1.0).
-                // The 3% PPL budget ([`QUALITY_BUDGET`]); a loss inside
-                // one paired sigma is a tie (noise check, not tolerance).
-                let (loss, sigma) = logits_ppl_loss(a, b, *vocab);
-                if loss <= sigma { 0.0 } else { loss / QUALITY_BUDGET }
+                // The 3% PPL budget ([`QUALITY_BUDGET`], see [`charged`]).
+                charged(logits_ppl_loss(a, b, *vocab)) / QUALITY_BUDGET
             }
             (Self::Embeddings { rows: a, dim }, Self::Embeddings { rows: b, .. }) => {
                 let n = a.len() / dim;
@@ -161,14 +160,33 @@ pub const QUALITY_BUDGET: f64 = 0.03;
 /// given up for quality is at most 3% of the fastest arm.
 pub const SPEED_BUDGET: f64 = 0.03;
 
-/// Teacher-forced relative perplexity loss of `cand` vs `base` and its
-/// paired sigma. Under the reference's own next-token distribution the
-/// expected rise in mean NLL per token is exactly KL(base ‖ cand), so the
-/// expected PPL ratio is `exp(mean KL)`; sigma is the paired standard
-/// error of that mean over rows (same tokens on both sides).
+/// The paired sigma at which a sample resolves the quality budget (user
+/// rule: the paired standard error of the PPL ratio at most one third of
+/// the budget). Inside one sigma of a resolved sample is a tie (goes to
+/// the faster arm); an unresolved sample cannot call a tie, so a loss it
+/// measures is charged at its one-sigma upper bound. Without this a short
+/// tuning sample (sigma of several percent) "tied" a 4.5% loss (OLMoE's
+/// `moe-top-k` 8 -> 7 on the host, 2026-12-20).
+pub const RESOLVED_SIGMA: f64 = QUALITY_BUDGET / 3.0;
+
+/// The quality loss a measured `(loss, sigma)` is charged: nothing inside
+/// one sigma of a resolved sample (a tie: sigma is a noise check, not a
+/// tolerance), the loss itself on a resolved sample, its one-sigma upper
+/// bound on one that does not resolve the budget ([`RESOLVED_SIGMA`]).
 #[must_use]
-pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
-    let rows = logits_kl_rows(cand, base, vocab);
+pub fn charged((loss, sigma): (f64, f64)) -> f64 {
+    if sigma > RESOLVED_SIGMA {
+        loss + sigma
+    } else if loss <= sigma {
+        0.0
+    } else {
+        loss
+    }
+}
+
+/// `(relative PPL loss, paired sigma)` of per-row KLs: see
+/// [`logits_ppl_loss`]. A row that is infinitely wrong makes the loss so.
+fn ppl_loss_of(rows: &[f64]) -> (f64, f64) {
     if rows.iter().any(|k| !k.is_finite()) {
         return (f64::INFINITY, 0.0);
     }
@@ -178,7 +196,34 @@ pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
     (mean.exp() - 1.0, mean.exp() * (var / n).sqrt())
 }
 
-/// Per-row KL(base ‖ cand) in nats.
+/// [`ppl_loss_of`] over several texts: rows of one text share its context
+/// and are correlated, so sigma is the larger of the per-row standard error
+/// and the one between texts (as `examples/xkl` measures it).
+fn ppl_loss_clustered(texts: &[Vec<f64>]) -> (f64, f64) {
+    let rows = texts.concat();
+    let (loss, by_row) = ppl_loss_of(&rows);
+    let c = texts.len() as f64;
+    if !loss.is_finite() || texts.len() < 2 {
+        return (loss, by_row);
+    }
+    let mean = rows.iter().sum::<f64>() / rows.len() as f64;
+    let ss = texts.iter().map(|t| t.iter().map(|k| k - mean).sum::<f64>().powi(2)).sum::<f64>();
+    let by_text = mean.exp() * (ss * c / (c - 1.0)).sqrt() / rows.len() as f64;
+    (loss, by_row.max(by_text))
+}
+
+/// Teacher-forced relative perplexity loss of `cand` vs `base` and its
+/// paired sigma. Under the reference's own next-token distribution the
+/// expected rise in mean NLL per token is exactly KL(base ‖ cand), so the
+/// expected PPL ratio is `exp(mean KL)`; sigma is the paired standard
+/// error of that mean over rows (same tokens on both sides).
+#[must_use]
+pub fn logits_ppl_loss(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64) {
+    ppl_loss_of(&logits_kl_rows(cand, base, vocab))
+}
+
+/// Per-row KL(base ‖ cand) in nats; infinite for a non-finite candidate
+/// row where the reference is finite (`NaN.max(0.0)` would score it 0).
 fn logits_kl_rows(cand: &[f32], base: &[f32], vocab: usize) -> Vec<f64> {
     let n = (base.len() / vocab.max(1)).min(cand.len() / vocab.max(1));
     let log_softmax = |r: &[f32]| -> Vec<f64> {
@@ -226,6 +271,11 @@ pub fn logits_divergence(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64)
     let (mut kl, mut agree) = (0.0f64, 0usize);
     for i in 0..n {
         let (a, b) = (&cand[i * vocab..(i + 1) * vocab], &base[i * vocab..(i + 1) * vocab]);
+        // A non-finite candidate row where the reference is finite is
+        // infinitely wrong: `NaN.max(0.0)` below would score it 0.
+        if a.iter().any(|v| !v.is_finite()) && b.iter().all(|v| v.is_finite()) {
+            return (f64::INFINITY, 0.0);
+        }
         let (la, lb) = (log_softmax(a), log_softmax(b));
         kl += lb.iter().zip(&la).map(|(p, q)| p.exp() * (p - q)).sum::<f64>().max(0.0);
         agree += usize::from(am(a) == am(b));
@@ -376,6 +426,24 @@ pub trait AutoModel {
     fn prepare_knobs(&mut self, _cached: Option<&str>) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Take the reference for [`Self::more_rows`]: called once per tune,
+    /// before any knob leaves exact (default: nothing to take).
+    ///
+    /// # Errors
+    /// The model fails.
+    fn prepare_judge(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// More judged rows, for a sample too short to resolve the quality
+    /// budget: per-row KL(reference ‖ current settings) of part `part` of
+    /// the sample ([`Output::Parts`]) on extra chunk `chunk`. `None`: the
+    /// model has no more (default).
+    ///
+    /// # Errors
+    /// The model fails.
+    fn more_rows(&self, _part: usize, _chunk: usize) -> Result<Option<Vec<f64>>, String> {
+        Ok(None)
+    }
 }
 
 /// One optimisation a model exposes: settings `0..settings`, `0` exact (or
@@ -401,6 +469,11 @@ pub struct Knob {
 /// "measurably faster".
 pub const KNOB_SPEED_MARGIN: f64 = 0.03;
 
+/// A setting whose sample takes this many times the incumbent's, twice in
+/// a row (the first run may build its weights or kernels), cannot win any
+/// race: it is dropped before its quality is judged, the dear part.
+pub const HOPELESS_SLOWDOWN: f64 = 2.0;
+
 /// The speed trade's noise floor: an end-to-end gain below this share is
 /// not a gain (a best-of-two interleaved race repeats within ~0.5%).
 /// Finer than [`KNOB_SPEED_MARGIN`], which guards lossless picks: with a 3%
@@ -413,6 +486,8 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// The incumbent's sample time this tune (seconds; infinite: unknown).
+    static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
 }
 
 /// Prefix of the persisted knob picks (bump when their meaning changes).
@@ -428,17 +503,82 @@ thread_local! {
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
 /// v16: the trade carries the accumulated loss across knobs (v15 charged
-/// each knob with the earlier picks' loss).
-pub const KNOBS_KEY: &str = "knobs-v16";
+/// each knob with the earlier picks' loss). v17: an unresolved sample
+/// (sigma above [`RESOLVED_SIGMA`]) no longer calls a loss a tie. v18: every
+/// lossy decision is judged on several drawn texts until its sigma resolves
+/// the budget ([`AutoModel::more_rows`]), batched rows included on the host
+/// (they were silently missing on a tuned pool), and a
+/// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
+/// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
+/// main's host prefill arms.
+pub const KNOBS_KEY: &str = "knobs-v22";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
 }
 
+/// One sample run and its wall time. A panicking sample (an arm that cannot
+/// allocate on the device, a kernel the device lacks) is an `Err`, so the
+/// search rejects that arm and falls back instead of aborting the process.
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
     let t = clock::now();
-    let o = m.run_sample()?;
+    let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run_sample())).map_err(|p| {
+        let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()));
+        format!("sample panicked: {}", msg.unwrap_or_default())
+    })??;
     Ok((clock::now().duration_since(t).as_secs_f64(), o))
+}
+
+/// `out` judged against `base`: its normalised distance (≤ 1 acceptable)
+/// and, for log-prob outputs, its `(relative PPL loss, paired sigma)`. A
+/// log-prob part that shows any loss is measured on more texts
+/// ([`AutoModel::more_rows`]): at least [`JUDGE_MIN_CHUNKS`], then until
+/// sigma resolves the budget ([`RESOLVED_SIGMA`]) or the loss is over it by
+/// more than a sigma, at most [`JUDGE_CHUNKS`].
+fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Option<(f64, f64)>), String> {
+    let pairs: Vec<(&Output, &Output)> = match (out, base) {
+        (Output::Parts(a), Output::Parts(b)) if a.len() == b.len() => a.iter().zip(b).collect(),
+        _ => vec![(out, base)],
+    };
+    let mut worst: Option<(f64, f64)> = None;
+    let clearly_over = |l: (f64, f64)| l.0 - l.1 > QUALITY_BUDGET;
+    for (part, (a, b)) in pairs.into_iter().enumerate() {
+        let (Output::Logits { rows: a, vocab }, Output::Logits { rows: b, .. }) = (a, b) else {
+            return Ok((out.distance(base), out.ppl_loss(base)));
+        };
+        // The sample is one easy text (the model's greedy answer to one
+        // prompt): it screens (no loss at all, or clearly over the budget),
+        // the drawn texts decide, when the model has them.
+        let screen = logits_kl_rows(a, b, *vocab);
+        let mut l = ppl_loss_of(&screen);
+        let mut rows = screen.len();
+        let mut texts: Vec<Vec<f64>> = Vec::new();
+        for chunk in 0..JUDGE_CHUNKS {
+            if screen.iter().all(|k| *k == 0.0) || clearly_over(l) && (texts.is_empty() || texts.len() >= JUDGE_MIN_CHUNKS) {
+                break;
+            }
+            if texts.len() >= JUDGE_MIN_CHUNKS && l.1 <= RESOLVED_SIGMA {
+                break;
+            }
+            let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| judged(|| m.more_rows(part, chunk))))
+                .map_err(|_| "judging more rows panicked".to_string())??;
+            let Some(more) = more else { break };
+            if more.is_empty() {
+                break;
+            }
+            texts.push(more);
+            l = ppl_loss_clustered(&texts);
+            rows = texts.iter().map(Vec::len).sum();
+        }
+        if trace_on() && (l.0 > 0.0 || l.1 > 0.0) {
+            eprintln!("mummu::auto: part {part}: loss {:.3}% +/- {:.3}% on {} rows of {} drawn texts", l.0 * 100.0, l.1 * 100.0, rows, texts.len());
+        }
+        if worst.is_none_or(|w| charged(l) > charged(w)) {
+            worst = Some(l);
+        }
+    }
+    let l = worst.unwrap_or((0.0, 0.0));
+    Ok((charged(l) / QUALITY_BUDGET, Some(l)))
 }
 
 /// A race is decided after one pair when the two times differ by at least
@@ -550,28 +690,70 @@ pub fn search_knob_ordered<M: AutoModel>(
             continue;
         }
         m.set_knob(knob, s);
-        // A setting raced where it runs is judged with its lossy arm forced
-        // on: the sample's short shapes might otherwise never run it.
-        let (_, out) = if inside { crate::flex::switches::judged(|| timed(m))? } else { timed(m)? };
-        let unacceptable = |m: &M, s: usize, out: &Output| {
-            let d = out.distance(base);
+        // A setting whose sample fails (cannot allocate, panics) is not a
+        // candidate: back to the incumbent, try the next.
+        let hopeless = HOPELESS_SLOWDOWN * INCUMBENT_S.with(std::cell::Cell::get);
+        // The judged run has every accepted lossy arm forced on ([`judged`]);
+        // a slow one is timed again as it would really run.
+        let sampled = judged(|| timed(m)).and_then(|(t, out)| Ok((if !inside && t > hopeless { t.min(timed(m)?.0) } else { t }, out)));
+        let out = match sampled {
+            Ok((t, _)) if !inside && t > hopeless => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: {:.1} ms, hopeless", m.describe_knob(knob, s), t * 1e3);
+                }
+                if s == 1 {
+                    break; // the mildest step buys nothing: skip the family
+                }
+                continue;
+            }
+            Ok((_, out)) => out,
+            Err(e) => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: failed ({e})", m.describe_knob(knob, s));
+                }
+                m.set_knob(knob, cur);
+                continue;
+            }
+        };
+        // Judge now, or (race-first) only once the setting won its race.
+        let unacceptable = |m: &M, s: usize, d: f64| {
             if d > 1.0 && trace {
                 eprintln!("mummu::auto: knob {knob} {}: distance {d:.3} (not acceptable)", m.describe_knob(knob, s));
             }
             d > 1.0
         };
-        if (order == JudgeOrder::JudgeFirst || inside) && unacceptable(m, s, &out) {
-            break;
-        }
         // Quality of this setting and of the incumbent (relative PPL loss
         // beyond one paired sigma; `None` for non-log-prob outputs).
-        let loss = out.ppl_loss(base);
+        let loss = if order == JudgeOrder::JudgeFirst || inside {
+            match judge(m, &out, base) {
+                Ok((d, _)) if unacceptable(m, s, d) => break,
+                Ok((_, loss)) => loss,
+                Err(e) => {
+                    if trace {
+                        eprintln!("mummu::auto: knob {knob} {}: failed ({e})", m.describe_knob(knob, s));
+                    }
+                    m.set_knob(knob, cur);
+                    continue;
+                }
+            }
+        } else {
+            out.ppl_loss(base)
+        };
         let dq = match loss {
             Some((l, sg)) => {
                 let (lc, sc) = cur_loss;
                 let d = l - lc;
-                // Inside one paired sigma: a tie (goes to the faster arm).
-                if d.abs() <= sg.max(sc) { Some(0.0) } else { Some(d) }
+                let sigma = sg.max(sc);
+                // Inside one paired sigma of a resolved sample: a tie (goes
+                // to the faster arm). Unresolved: a loss is charged at its
+                // one-sigma upper bound ([`RESOLVED_SIGMA`]).
+                if d.abs() <= sigma && sigma <= RESOLVED_SIGMA {
+                    Some(0.0)
+                } else if d > 0.0 && sigma > RESOLVED_SIGMA {
+                    Some(d + sigma)
+                } else {
+                    Some(d)
+                }
             }
             None => None,
         };
@@ -582,7 +764,16 @@ pub fn search_knob_ordered<M: AutoModel>(
             cur_loss = loss.unwrap_or(cur_loss);
             continue;
         }
-        let (tc, t) = race(m, knob, cur, s, inside)?;
+        let (tc, t) = match race(m, knob, cur, s, inside) {
+            Ok(r) => r,
+            Err(e) => {
+                if trace {
+                    eprintln!("mummu::auto: knob {knob} {}: race failed ({e})", m.describe_knob(knob, s));
+                }
+                m.set_knob(knob, cur);
+                continue;
+            }
+        };
         // The trade (user rule, 2026-12-19): % speed vs % quality.
         let gain = tc / t - 1.0;
         let take = match dq {
@@ -624,14 +815,17 @@ pub fn search_knob_ordered<M: AutoModel>(
                 pending.push((s, out));
                 // Judge the skipped milder settings first, then this one:
                 // the first unacceptable one ends the family.
-                if let Some(bad) = pending.iter().position(|(ps, po)| unacceptable(m, *ps, po)) {
-                    let _ = bad;
+                if pending.iter().any(|(ps, po)| unacceptable(m, *ps, po.distance(base))) {
                     break;
                 }
                 pending.clear();
             }
             cur = s;
             cur_loss = loss.unwrap_or(cur_loss);
+            // The affected work's time is not the sample's.
+            if !inside {
+                INCUMBENT_S.with(|c| c.set(t));
+            }
         } else if s == 1 && t >= tc {
             break; // the mildest step buys nothing: skip the family
         } else if order == JudgeOrder::RaceFirst {
@@ -723,12 +917,14 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         }
         (None, None) => m.run_sample()?,
     };
+    m.prepare_judge()?;
     let busy = machine_busy(all);
     // One sample run's and one judgement's cost decide the check order
     // (the self-judgement also warms the judge's memo of the reference).
     let t = std::time::Instant::now();
     let _ = m.run_sample()?;
     let run_s = t.elapsed().as_secs_f64();
+    INCUMBENT_S.with(|c| c.set(run_s));
     let t = std::time::Instant::now();
     let _ = base.distance(&base);
     let order = JudgeOrder::for_costs(run_s, t.elapsed().as_secs_f64());
@@ -748,7 +944,8 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // itself must pass. While it does not, the latest non-zero pick goes
     // back to exact.
     while picks.iter().any(|&s| s > 0) {
-        let d = crate::flex::switches::judged(|| m.run_sample())?.distance(&base);
+        let out = judged(|| m.run_sample())?;
+        let d = judge(m, &out, &base)?.0;
         if d <= 1.0 {
             break;
         }
@@ -797,12 +994,175 @@ pub struct LmSample {
     pub prompt: Vec<u32>,
     pub steps: usize,
     seq: std::sync::OnceLock<Vec<u32>>,
+    /// Extra judge chunks taken so far, with the reference's rows.
+    more: std::sync::Mutex<Vec<JudgeChunk>>,
+}
+
+/// Tokens per extra judge chunk, and how many a judgement may use: 1016
+/// rows, enough to resolve a loss near the 3% budget to 1%.
+const JUDGE_CHUNK: usize = 128;
+const JUDGE_CHUNKS: usize = 8;
+
+/// Independent texts any lossy decision needs, however tight its per-row
+/// sigma: one text's rows agree with each other, not with other texts.
+/// OLMoE's `moe-top-k` 7 read 1.1% +/- 0.3% on one greedy answer and cost
+/// 4.5% on wikitext.
+const JUDGE_MIN_CHUNKS: usize = 3;
+
+/// Tokens of a reference row kept individually ([`RefRow`]).
+const REF_TOP: usize = 1024;
+
+/// One reference row: its [`REF_TOP`] likeliest tokens' log-probs and the
+/// mass of the rest as one outcome. KL over this partition never exceeds
+/// the full KL and differs only by the divergence inside a tail that holds
+/// (typically) well under 1% of the mass; a whole row would be 0.6 MB.
+struct RefRow {
+    top: Vec<(u32, f32)>,
+    tail: f64,
+}
+
+impl RefRow {
+    fn new(row: &[f32]) -> Self {
+        let mut idx: Vec<u32> = (0..u32::try_from(row.len()).unwrap_or(0)).collect();
+        let k = REF_TOP.min(idx.len());
+        if k < idx.len() {
+            idx.select_nth_unstable_by(k, |a, b| row[*b as usize].total_cmp(&row[*a as usize]));
+            idx.truncate(k);
+        }
+        let z = lse(row);
+        let top: Vec<(u32, f32)> = idx.into_iter().map(|i| (i, (f64::from(row[i as usize]) - z) as f32)).collect();
+        let tail = (1.0 - top.iter().map(|(_, l)| f64::from(*l).exp()).sum::<f64>()).max(0.0);
+        Self { top, tail }
+    }
+
+    /// KL(self ‖ `row`) in nats over the partition; infinite for a
+    /// non-finite row.
+    fn kl(&self, row: &[f32]) -> f64 {
+        if row.iter().any(|v| !v.is_finite()) {
+            return f64::INFINITY;
+        }
+        let z = lse(row);
+        let (mut kl, mut q_top) = (0.0f64, 0.0f64);
+        for (i, lp) in &self.top {
+            let lq = f64::from(row[*i as usize]) - z;
+            kl += f64::from(*lp).exp() * (f64::from(*lp) - lq);
+            q_top += lq.exp();
+        }
+        if self.tail > 1e-6 {
+            kl += self.tail * (self.tail / (1.0 - q_top).max(1e-9)).ln();
+        }
+        kl.max(0.0)
+    }
+}
+
+/// `ln Σ exp(row)`.
+fn lse(row: &[f32]) -> f64 {
+    let m = f64::from(row.iter().fold(f32::MIN, |a, &b| a.max(b)));
+    row.iter().map(|&v| (f64::from(v) - m).exp()).sum::<f64>().ln() + m
+}
+
+/// An extra judge chunk: text drawn from the reference model itself, with
+/// its rows on both paths a causal LM runs.
+struct JudgeChunk {
+    tokens: Vec<u32>,
+    /// One-token decode rows after tokens `1..`.
+    decode: Vec<RefRow>,
+    /// Batched rows after every token (empty: no all-rows head).
+    batched: Vec<RefRow>,
+}
+
+fn host_rows(t: burn::tensor::Tensor<2>) -> Result<Vec<f32>, String> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))
+}
+
+/// Token drawn from `row`'s softmax at temperature 1.
+fn draw(row: &[f32], seed: &mut u64) -> u32 {
+    *seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+    let u = (*seed >> 11) as f64 / (1u64 << 53) as f64;
+    let z = lse(row);
+    let mut acc = 0.0;
+    for (i, v) in row.iter().enumerate() {
+        acc += (f64::from(*v) - z).exp();
+        if acc >= u {
+            return u32::try_from(i).unwrap_or(0);
+        }
+    }
+    0
 }
 
 impl LmSample {
     #[must_use]
     pub const fn new(prompt: Vec<u32>, steps: usize) -> Self {
-        Self { prompt, steps, seq: std::sync::OnceLock::new() }
+        Self { prompt, steps, seq: std::sync::OnceLock::new(), more: std::sync::Mutex::new(Vec::new()) }
+    }
+
+    /// Extra judge chunk `chunk` on `m`, which must be running exact: it
+    /// starts from the prompt's first token and continues with tokens drawn
+    /// (fixed seed) from the model's own distribution, the one under which
+    /// expected PPL loss is KL ([`logits_ppl_loss`]). Self-generated text
+    /// needs no corpus or tokenizer (as data-free quantization calibrates).
+    fn draw_chunk<M: crate::models::CausalLm>(
+        &self,
+        m: &M,
+        chunk: usize,
+        device: &burn::tensor::Device,
+    ) -> Result<JudgeChunk, String> {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(chunk as u64 + 1);
+        let mut tokens = vec![*self.prompt.first().ok_or("empty sample prompt")?];
+        let mut cache = m.new_cache();
+        let mut decode = Vec::with_capacity(JUDGE_CHUNK - 1);
+        let mut row = host_rows(m.forward(&tokens, 0, &mut cache, device))?;
+        let vocab = row.len();
+        while tokens.len() < JUDGE_CHUNK {
+            let t = draw(&row, &mut seed);
+            row = host_rows(m.forward(&[t], tokens.len(), &mut cache, device))?;
+            tokens.push(t);
+            decode.push(RefRow::new(&row));
+        }
+        let all = host_rows(m.forward_rows(&tokens, 0, &mut m.new_cache(), device))?;
+        let batched = if all.len() == tokens.len() * vocab { all.chunks(vocab).map(RefRow::new).collect() } else { Vec::new() };
+        Ok(JudgeChunk { tokens, decode, batched })
+    }
+
+    /// Per-row KL of `m` as it is set now against the reference's rows of
+    /// extra chunk `chunk`: decode rows (`part` 0) or batched (1). `exact`
+    /// runs a closure with every knob exact, to draw a missing chunk.
+    fn more_rows<M: crate::models::CausalLm>(
+        &self,
+        m: &M,
+        part: usize,
+        chunk: usize,
+        device: &burn::tensor::Device,
+        exact: &dyn Fn(&mut dyn FnMut()),
+    ) -> Result<Vec<f64>, String> {
+        let mut more = self.more.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if more.len() <= chunk {
+            // Going exact and back can be dear (a precision knob rebuilds
+            // every weight): once, for all the chunks a judgement may use.
+            let mut drawn = Err(String::new());
+            // Caught here so `exact` always puts the knobs back.
+            exact(&mut || {
+                let rest = more.len()..JUDGE_CHUNKS;
+                drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rest.map(|c| self.draw_chunk(m, c, device)).collect::<Result<Vec<_>, _>>()
+                }))
+                .unwrap_or_else(|_| Err("drawing a judge chunk panicked".into()));
+            });
+            more.extend(drawn?);
+        }
+        let c = &more[chunk];
+        if part == 1 {
+            let all = host_rows(m.forward_rows(&c.tokens, 0, &mut m.new_cache(), device))?;
+            let vocab = all.len() / c.tokens.len();
+            return Ok(c.batched.iter().zip(all.chunks(vocab.max(1))).map(|(r, row)| r.kl(row)).collect());
+        }
+        let mut cache = m.new_cache();
+        m.forward(&c.tokens[..1], 0, &mut cache, device);
+        c.decode
+            .iter()
+            .enumerate()
+            .map(|(i, r)| Ok(r.kl(&host_rows(m.forward(&c.tokens[i + 1..i + 2], i + 1, &mut cache, device))?)))
+            .collect()
     }
 
     /// Run the sample on `m`.
@@ -813,9 +1173,7 @@ impl LmSample {
         if self.prompt.is_empty() {
             return Err("empty sample prompt".into());
         }
-        let host = |t: burn::tensor::Tensor<2>| -> Result<Vec<f32>, String> {
-            t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))
-        };
+        let host = host_rows;
         let argmax = |r: &[f32]| -> u32 {
             let i = r.iter().enumerate().fold((0, f32::MIN), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
             u32::try_from(i).unwrap_or(0)
@@ -867,6 +1225,25 @@ struct LmKnobs<'a, M: crate::models::CausalLm> {
     sample: LmSample,
     device: burn::tensor::Device,
     knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+    /// Is `setting` of a knob worth trying (`None`: always)?
+    may: Option<Box<dyn Fn(usize) -> Result<(), String> + 'a>>,
+    /// Where each knob is set now (to go exact and back).
+    set: std::cell::RefCell<Vec<usize>>,
+}
+
+impl<'a, M: crate::models::CausalLm> LmKnobs<'a, M> {
+    /// `model` with `knobs` over it, judged on the standard sample from
+    /// `prompt`.
+    fn new(
+        model: &'a M,
+        id: String,
+        prompt: Vec<u32>,
+        device: burn::tensor::Device,
+        knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
+    ) -> Self {
+        let set = std::cell::RefCell::new(vec![0; knobs.len()]);
+        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, may: None, set }
+    }
 }
 
 impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
@@ -894,7 +1271,29 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
     fn set_knob(&mut self, knob: usize, setting: usize) {
         if let Some((_, f)) = self.knobs.get(knob) {
             f(setting);
+            self.set.borrow_mut()[knob] = setting;
         }
+    }
+    fn load_knob(&mut self, _knob: usize, setting: usize) -> Result<(), String> {
+        self.may.as_ref().filter(|_| setting > 0).map_or(Ok(()), |f| f(setting))
+    }
+    fn prepare_judge(&self) -> Result<(), String> {
+        let mut more = self.sample.more.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while more.len() < JUDGE_MIN_CHUNKS {
+            let c = self.sample.draw_chunk(self.model, more.len(), &self.device)?;
+            more.push(c);
+        }
+        Ok(())
+    }
+    fn more_rows(&self, part: usize, chunk: usize) -> Result<Option<Vec<f64>>, String> {
+        let exact = |work: &mut dyn FnMut()| {
+            let set = self.set.borrow().clone();
+            let on = || set.iter().zip(&self.knobs).filter(|(s, _)| **s > 0);
+            on().for_each(|(_, (_, f))| f(0));
+            work();
+            on().for_each(|(s, (_, f))| f(*s));
+        };
+        self.sample.more_rows(self.model, part, chunk, &self.device, &exact).map(Some)
     }
 }
 
@@ -949,6 +1348,12 @@ pub fn knobs_cached(id: &str) -> bool {
     crate::persist::read(&format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint())).is_some()
 }
 
+/// What a graph's knobs are cached under. Host and card kernels both run in
+/// a graph split over them, so its picks are its own.
+fn graph_key(id: &str, split: bool) -> String {
+    if split { format!("graph-{id}-split") } else { format!("graph-{id}") }
+}
+
 /// Units per layer a converted dense FFN is clustered into before its
 /// keep-fraction is tuned (whole quant blocks; keep-all is unchanged).
 pub const GRAPH_CLUSTERS: usize = 32;
@@ -971,8 +1376,14 @@ pub fn tune_graph(
     prompt: Vec<u32>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    // Where the weights run comes first: every later race times the model as
+    // it will be served.
+    tune_placement(graph, id, &prompt, device)?;
+    // Host threads matter to whatever has work on the host.
     if crate::backend::is_flex(device) {
         tune_graph_threads(graph, id, &prompt, device)?;
+    } else if crate::onboard::place::split(graph) {
+        tune_graph_threads(graph, &format!("{id}-split"), &prompt, device)?;
     }
     let picks = tune_graph_knobs(graph, id, prompt.clone(), device)?;
     if crate::backend::is_flex(device) {
@@ -1009,10 +1420,11 @@ pub fn tune_served(
     device: &burn::tensor::Device,
     queue: impl FnOnce(),
 ) -> Result<(), String> {
-    if knobs_cached(&format!("graph-{id}")) {
+    let split = crate::onboard::place::split(graph);
+    if knobs_cached(&graph_key(id, split)) {
         return tune_graph(graph, id, prompt, device).map(|_| ());
     }
-    if !background_pending(id) {
+    if !split && !background_pending(id) {
         queue();
     }
     if !crate::backend::is_flex(device) {
@@ -1331,6 +1743,70 @@ fn race_threads(
     Ok((best.1, normal))
 }
 
+/// Race the placements worth it ([`crate::onboard::place::set_arm`]) end to
+/// end, on `graph` itself: a copy of a model that does not fit the card
+/// could not be timed beside it. Nothing to do when everything fits.
+///
+/// The use the hottest experts are chosen by is measured on drawn texts, not
+/// on the sample the arms are timed on, and nothing moves while they are.
+/// The pick saved here is the one the next load starts from.
+fn tune_placement(graph: &mut crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Result<(), String> {
+    use crate::onboard::place;
+    let settings = place::arms(graph);
+    if settings == 0 {
+        return Ok(());
+    }
+    let id = place::race_id(id);
+    if !knobs_cached(&id) {
+        let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
+        for chunk in 0..PLACEMENT_CHUNKS {
+            sample.draw_chunk(&*graph, JUDGE_CHUNKS + chunk, device)?;
+        }
+    }
+    place::hold(graph, true);
+    // Setting an arm moves the graph's own weights, between runs of it.
+    let cell = Moving(std::sync::RwLock::new(&mut *graph));
+    let knob = Knob { name: place::KNOB.into(), settings, raced_inside: false };
+    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| place::set_arm(&mut cell.write(), s)))]);
+    m.may = Some(Box::new(|s| place::worth(&cell.read(), s)));
+    let r = tune_knobs(&mut m);
+    drop(m);
+    drop(cell);
+    place::hold(graph, false);
+    r.map(|_| ())
+}
+
+/// A graph whose weights a knob moves while a sample runner holds it.
+struct Moving<'a>(std::sync::RwLock<&'a mut crate::onboard::Graph>);
+
+impl<'a> Moving<'a> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, &'a mut crate::onboard::Graph> {
+        self.0.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, &'a mut crate::onboard::Graph> {
+        self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl crate::models::CausalLm for Moving<'_> {
+    type Cache = crate::onboard::GraphCache;
+    fn new_cache(&self) -> Self::Cache {
+        self.read().new_cache()
+    }
+    fn forward(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) -> burn::tensor::Tensor<2> {
+        self.read().forward(ids, past, cache, device)
+    }
+    fn forward_advance(&self, ids: &[u32], past: usize, cache: &mut Self::Cache, device: &burn::tensor::Device) {
+        self.read().forward_advance(ids, past, cache, device);
+    }
+    fn is_eos(&self, id: u32) -> bool {
+        self.read().is_eos(id)
+    }
+}
+
+/// Drawn texts (of [`JUDGE_CHUNK`] tokens) expert use is first measured on.
+const PLACEMENT_CHUNKS: usize = 4;
+
 fn tune_graph_knobs(
     graph: &mut crate::onboard::Graph,
     id: &str,
@@ -1339,7 +1815,6 @@ fn tune_graph_knobs(
 ) -> Result<Vec<usize>, String> {
     // A routed MoE's own pool (OLMoE, qwen35moe, …): the same knobs with its top-k.
     let routed = graph.nodes.iter().find_map(|n| match &n.block {
-        crate::onboard::ir::Block::Moe { top_k, pool: Some((p, _)), .. } => Some((Arc::clone(p), *top_k)),
         crate::onboard::ir::Block::Routed(r) => Some((Arc::clone(&r.pool), r.top_k)),
         _ => None,
     });
@@ -1353,12 +1828,15 @@ fn tune_graph_knobs(
     // plain i8, …) race with them, judged like any knob.
     let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::Delta { .. }));
     let host = Arc::clone(&graph.host);
+    // Experts at home on the host run its kernels, whatever the trunk's device.
+    let split = crate::onboard::place::split(graph);
+    let host_side = if split { crate::backend::cpu_device() } else { device.clone() };
     let precision = || {
         crate::nn::kquant::precision_knob(id)
             .into_iter()
             .chain(crate::nn::precision::precision_knob(&float_group))
             .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
-            .chain(crate::flex::switches::host_knobs(&host, device, has_gdn))
+            .chain(crate::flex::switches::host_knobs(&host, &host_side, has_gdn))
     };
     // Routed experts with their top-k, else the converted dense FFNs (clustered
     // first, so a keep-fraction has units to drop), else no pool at all.
@@ -1381,135 +1859,29 @@ fn tune_graph_knobs(
     };
     let mut knobs: Vec<_> = precision().collect();
     if let Some((pool, top_k)) = &pool {
-        knobs.extend(pool_knobs(pool, *top_k, device, &float_group));
+        knobs.extend(pool_knobs(pool, *top_k, device));
     }
-    tune_knobs(&mut LmKnobs {
-        model: &*graph,
-        id: float_group,
-        sample: LmSample::new(prompt, LM_SAMPLE_STEPS),
-        device: device.clone(),
-        knobs,
-    })
+    tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs))
 }
 
-/// Router-lookahead prefetch over `pool` (lossless; on only when faster):
-/// every pool offers it when its units stage.
+/// Where a routed pool on an accelerator routes the layers whose experts are
+/// all there: on the host, expert by expert (setting 0), or on the device in
+/// one grouped launch.
 #[must_use]
-pub fn prefetch_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
-        Knob { name: "lookahead-prefetch".into(), settings: 2, raced_inside: false },
-        Box::new(move |s| pool.set_prefetch(s == 1)),
+        Knob { name: "moe-device-route".into(), settings: 2, raced_inside: false },
+        Box::new(move |s| pool.set_device_routed(s == 1)),
     )
-}
-
-/// The miss split over `pool` (lossless): a share of each routed layer's
-/// non-resident experts runs on `device` while the host computes the rest,
-/// the share tuned per layer by the AIMD controller.
-#[must_use]
-pub fn miss_split_knob(pool: Arc<crate::nn::ExpertPool>, device: burn::tensor::Device) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "moe-miss-split".into(), settings: 2, raced_inside: false },
-        Box::new(move |s| pool.set_miss_split((s == 1).then(|| device.clone()))),
-    )
-}
-
-/// Bytes the fast placement tier on `device` may hold, decided from what
-/// the machine has free: a quarter of `MemAvailable` for host RAM, half the
-/// free VRAM for a GPU (when the driver says; else nothing).
-#[must_use]
-pub fn placement_budget(device: &burn::tensor::Device) -> u64 {
-    if crate::backend::is_flex(device) {
-        mem_available_bytes().map_or(0, |b| b / 4)
-    } else {
-        crate::vram::memory().map_or(0, |m| m.free / 2)
-    }
-}
-
-/// Expert placement for any pool (lossless): on, the one planner
-/// ([`crate::nn::placement`]) places the hottest units (persisted hotness
-/// under `id`, else what has run so far) in a fast tier on `device` within
-/// `budget_bytes`, the rest stay home and run on the slow cores; the plan
-/// then follows the traffic after every request
-/// ([`crate::nn::ExpertPool::placement_step`]). Off: every unit home.
-#[must_use]
-pub fn placement_knob(
-    pool: Arc<crate::nn::ExpertPool>,
-    device: burn::tensor::Device,
-    id: String,
-    budget_bytes: u64,
-) -> (Knob, Box<dyn Fn(usize)>) {
-    let (k, f) = placement_knob_on(pool, vec![(device, budget_bytes)], id);
-    (k, Box::new(move |s| f(s)))
-}
-
-/// [`placement_knob`] with one setting per fast tier: setting `i + 1`
-/// places the hottest units on `tiers[i]`'s device within its budget
-/// (e.g. host RAM, then the GPU of a model running on the host).
-#[must_use]
-pub fn placement_knob_on(
-    pool: Arc<crate::nn::ExpertPool>,
-    tiers: Vec<(burn::tensor::Device, u64)>,
-    id: String,
-) -> (Knob, Arc<dyn Fn(usize)>) {
-    // A pool loaded with a placement of its own (tiers reloaded from a pack)
-    // keeps it at setting 0: that is what the fast tier has to beat.
-    let loaded = std::sync::Mutex::new(None);
-    (
-        Knob { name: "hot-placement".into(), settings: tiers.len() + 1, raced_inside: false },
-        Arc::new(move |s| {
-            let mut loaded = loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(p) = pool.take_loaded_placement() {
-                *loaded = Some(p);
-            }
-            pool.detach_placement();
-            pool.set_cold_pool(None);
-            let Some((device, budget_bytes)) = s.checked_sub(1).and_then(|i| tiers.get(i)).cloned() else {
-                if let Some(p) = loaded.take() {
-                    pool.attach_placement(p);
-                }
-                return;
-            };
-            // Seed the hotness from what ran so far (merged into what is
-            // persisted), so the first plan already reflects the traffic.
-            let _ = hotness_for(&pool, &id);
-            let host_tier = crate::backend::is_flex(&device);
-            let devices = crate::nn::placement::fast_and_home(device, budget_bytes.max(1));
-            match crate::nn::placement::Placement::staged(&pool, devices, Some(id.clone())) {
-                Ok(p) => {
-                    pool.attach_placement(p);
-                    // Host-tier hot units hold the fast cores, so the cold
-                    // ones go to the slow cores; with the hot ones on a GPU
-                    // every core is free for the cold ones.
-                    if host_tier {
-                        pool.set_cold_pool(crate::backend::slow_cores_pool());
-                    }
-                }
-                Err(e) => {
-                    if trace_on() {
-                        eprintln!("mummu::auto: placement unavailable: {e}");
-                    }
-                }
-            }
-        }),
-    )
-}
-
-/// The routing hotness to place by: fresh hits (merged into what is
-/// persisted under `id`) when there are any, else the persisted vector.
-fn hotness_for(pool: &crate::nn::ExpertPool, id: &str) -> Vec<u64> {
-    let merged = pool.persist_hotness(id);
-    if merged.iter().any(|h| *h > 0) { merged } else { pool.saved_hotness(id).unwrap_or(merged) }
 }
 
 /// Every auto knob a shared expert pool gets — the same set for every
 /// model, offered by what the pool can do:
 ///
-/// - routed pools (`top_k` = the model's k): the top-k cap (lossy);
+/// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
+///   accelerator, where the routing runs;
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
-/// - pools whose units stage (every expert kind that can be copied or read
-///   ahead) and live on one device: lookahead prefetch, the miss split onto `device` and expert
-///   placement (lossless, on only when measured faster).
 ///
 /// Every lossy setting is judged by the model's own sample through the
 /// standard judge ([`Output::acceptable`]); nothing bypasses it.
@@ -1518,11 +1890,15 @@ pub fn pool_knobs(
     pool: &Arc<crate::nn::ExpertPool>,
     top_k: Option<usize>,
     device: &burn::tensor::Device,
-    id: &str,
 ) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
     let mut knobs = Vec::new();
     match top_k {
-        Some(k) => knobs.push(moe_top_k_knob(Arc::clone(pool), k)),
+        Some(k) => {
+            if !crate::backend::is_flex(device) {
+                knobs.push(moe_route_knob(Arc::clone(pool)));
+            }
+            knobs.push(moe_top_k_knob(Arc::clone(pool), k));
+        }
         None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => {
             knobs.push(ffn_router_knob(Arc::clone(pool)));
             if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1 && pool.get(l, 0).view_ranges().is_some()) {
@@ -1531,51 +1907,7 @@ pub fn pool_knobs(
         }
         None => {}
     }
-    if pool.stageable() && !spans_devices(pool) {
-        knobs.push(prefetch_knob(Arc::clone(pool)));
-        // A model running on the host still has the machine's GPU: the
-        // miss split and a placement tier may use it (judged by speed like
-        // every other setting) — a row pool only: a sequence pool's units
-        // are views its grouped executor runs on the host, bit for bit,
-        // which a GPU copy is not.
-        let accel = accelerator(device).filter(|_| !pool.sequence_form());
-        knobs.push(miss_split_knob(Arc::clone(pool), accel.clone().unwrap_or_else(|| device.clone())));
-        // Placement: a host-side fast tier for units whose home is a bank,
-        // the accelerator for host-resident ones.
-        let fast = if crate::backend::is_flex(device) { crate::backend::cpu_device() } else { device.clone() };
-        let budget = placement_budget(&fast);
-        match accel {
-            // Two knobs (each tier raced on its own against what is set),
-            // one placement: the GPU tier wins when both are on.
-            Some(gpu) => {
-                let gpu_budget = placement_budget(&gpu);
-                let tiers = vec![(fast, budget), (gpu, gpu_budget)];
-                let on = Arc::new(std::sync::Mutex::new([false; 2]));
-                let (_, place) = placement_knob_on(Arc::clone(pool), tiers, id.to_string());
-                for (i, name) in ["hot-placement", "gpu-placement"].into_iter().enumerate() {
-                    let (on, set) = (Arc::clone(&on), Arc::clone(&place));
-                    let set: Box<dyn Fn(usize)> = Box::new(move |s| {
-                        let mut g = on.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                        g[i] = s == 1;
-                        set(if g[1] { 2 } else { usize::from(g[0]) });
-                    });
-                    knobs.push((Knob { name: name.into(), settings: 2, raced_inside: false }, set));
-                }
-            }
-            None => knobs.push(placement_knob(Arc::clone(pool), fast, id.to_string(), budget)),
-        }
-    }
     knobs
-}
-
-/// Are `pool`'s units already tiered over several devices? Then its loader
-/// placed them (and re-tiers them, [`crate::nn::ExpertPool::placement_step`]):
-/// staging copies on top would move units between two GPU runtimes, which
-/// has no direct copy.
-fn spans_devices(pool: &crate::nn::ExpertPool) -> bool {
-    let mut devices = (0..pool.num_layers()).flat_map(|l| (0..pool.row_len(l)).map(move |e| pool.home(l, e).tier().device));
-    let first = devices.next();
-    devices.any(|d| Some(d) != first)
 }
 
 /// The GPU a model running on the host may also use (`None`: the run
@@ -1589,16 +1921,14 @@ pub fn accelerator(device: &burn::tensor::Device) -> Option<burn::tensor::Device
 /// [`pool_knobs`] for a model whose layers each have their own pool (a
 /// model onboarded layer by layer, e.g. Kokoro): the same knob set, each
 /// knob setting every pool that offers it at once (one knob per name, not
-/// one per layer). `id` keys each pool's persisted state (`{id}-p{i}`).
+/// one per layer).
 #[must_use]
 pub fn joint_pool_knobs(
     pools: &[Arc<crate::nn::ExpertPool>],
-    device: &burn::tensor::Device,
-    id: &str,
 ) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
     let mut joint: Vec<(Knob, Vec<(usize, Box<dyn Fn(usize)>)>)> = Vec::new();
-    for (i, pool) in pools.iter().enumerate() {
-        for (k, f) in pool_knobs(pool, None, device, &format!("{id}-p{i}")) {
+    for pool in pools {
+        for (k, f) in pool_knobs(pool, None, &crate::backend::cpu_device()) {
             match joint.iter_mut().find(|(j, _)| j.name == k.name) {
                 Some((j, fs)) => {
                     j.settings = j.settings.max(k.settings);
@@ -2025,6 +2355,147 @@ mod knob_tests {
         }
     }
 
+    /// Setting 1 is faster but its sample panics (an arm that cannot
+    /// allocate); setting 2 is faster still and works.
+    struct Oom {
+        s: usize,
+    }
+
+    impl AutoModel for Oom {
+        fn weights_id(&self) -> String {
+            "oom".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            assert!(self.s != 1, "out of device memory");
+            std::thread::sleep(std::time::Duration::from_millis(if self.s == 0 { 20 } else { 2 }));
+            Ok(Output::Logits { rows: vec![1.0, 0.0, 0.0, 1.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 3, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+    }
+
+    #[test]
+    fn an_arm_that_panics_is_rejected_not_fatal() {
+        let mut m = Oom { s: 0 };
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 3, &base).unwrap(), 2);
+    }
+
+    #[test]
+    fn unresolved_sample_charges_the_upper_bound() {
+        // Eight rows, one of them far off: a mean loss under the budget, but
+        // a paired sigma above a third of it. No tie; judged at loss + sigma.
+        let base = Output::Logits { rows: vec![0.0; 16], vocab: 2 };
+        let mut rows = vec![0.0; 16];
+        rows[15] = 1.0;
+        let cand = Output::Logits { rows, vocab: 2 };
+        let (l, sg) = cand.ppl_loss(&base).unwrap();
+        assert!(l < QUALITY_BUDGET && sg > RESOLVED_SIGMA, "loss {l} sigma {sg}");
+        assert!((cand.distance(&base) - (l + sg) / QUALITY_BUDGET).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_non_finite_row_is_infinitely_wrong() {
+        let base = Output::Logits { rows: vec![0.0; 8], vocab: 2 };
+        let mut rows = vec![0.0; 8];
+        rows[3] = f32::NAN;
+        let cand = Output::Logits { rows, vocab: 2 };
+        assert!(!cand.acceptable(&base));
+        assert_eq!(cand.ppl_loss(&base).unwrap().0, f64::INFINITY);
+        assert_eq!(RefRow::new(&[0.0, 1.0]).kl(&[f32::NAN, 0.0]), f64::INFINITY);
+    }
+
+    #[test]
+    fn ref_row_kl_matches_the_full_row() {
+        // Fewer tokens than kept: exact. More: a lower bound close to it.
+        for vocab in [500usize, 8000] {
+            let row = |a: f32| (0..vocab).map(|i| -0.02 * i as f32 + (i as f32 * a).sin()).collect::<Vec<f32>>();
+            let (p, q) = (row(0.7), row(0.71));
+            let full = logits_kl_rows(&q, &p, vocab)[0];
+            let kl = RefRow::new(&p).kl(&q);
+            assert!(kl <= full + 1e-6 && kl > 0.99 * full, "vocab {vocab}: {kl} vs {full}");
+        }
+    }
+
+    #[test]
+    fn a_hopelessly_slow_setting_is_not_judged() {
+        // The incumbent samples in 20 ms; setting 1 takes 10 ms, far under
+        // twice that, and is judged. Against a 1 ms incumbent it is not.
+        for (incumbent, judged) in [(0.02, true), (0.001, false)] {
+            QUALITY_USED.with(|c| c.set(0.0));
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            let mut m = Short { s: 0, loss: 0.005, chunks: std::cell::Cell::new(0) };
+            let base = m.run_sample().unwrap();
+            INCUMBENT_S.with(|c| c.set(incumbent));
+            let pick = search_knob(&mut m, 0, 2, &base).unwrap();
+            INCUMBENT_S.with(|c| c.set(f64::INFINITY));
+            assert_eq!((pick, m.chunks.get() > 0), (usize::from(judged), judged));
+        }
+    }
+
+    #[test]
+    fn sigma_counts_texts_not_only_rows() {
+        // Two texts that agree inside and differ from each other.
+        let t = [vec![0.0; 100], vec![0.04; 100]];
+        let (l, s) = ppl_loss_clustered(&t);
+        assert!((l - (0.02f64.exp() - 1.0)).abs() < 1e-12);
+        assert!((s - 0.02 * 0.02f64.exp()).abs() < 1e-9, "{s}");
+        assert!(ppl_loss_of(&t.concat()).1 < 0.1 * s);
+    }
+
+    /// Setting 1 is faster and truly loses `loss`; the short sample (two
+    /// rows, one far off) cannot tell, the extra rows can.
+    struct Short {
+        s: usize,
+        loss: f64,
+        chunks: std::cell::Cell<usize>,
+    }
+
+    impl AutoModel for Short {
+        fn weights_id(&self) -> String {
+            "short".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            std::thread::sleep(std::time::Duration::from_millis(if self.s == 0 { 20 } else { 10 }));
+            let x = if self.s == 0 { 0.0 } else { 0.4 };
+            Ok(Output::Logits { rows: vec![0.0, 0.0, 0.0, x], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, _: usize, s: usize) {
+            self.s = s;
+        }
+        fn more_rows(&self, _: usize, _: usize) -> Result<Option<Vec<f64>>, String> {
+            self.chunks.set(self.chunks.get() + 1);
+            Ok(Some(vec![self.loss; 127]))
+        }
+    }
+
+    #[test]
+    fn an_unresolved_sample_is_enlarged_until_it_resolves() {
+        for (loss, pick) in [(0.005, 1), (0.08, 0)] {
+            QUALITY_USED.with(|c| c.set(0.0));
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            let mut m = Short { s: 0, loss, chunks: std::cell::Cell::new(0) };
+            let base = m.run_sample().unwrap();
+            assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), pick, "loss {loss}");
+            assert!((JUDGE_MIN_CHUNKS..=JUDGE_CHUNKS).contains(&m.chunks.get()));
+        }
+    }
+
     #[test]
     fn ppl_loss_is_exp_kl_and_ties_inside_sigma() {
         let base = Trade { s: 0, ms: [0, 0] }.run_sample().unwrap();
@@ -2055,6 +2526,93 @@ mod knob_tests {
         let mut m = Trade { s: 0, ms: [20_000, 8_000] };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+    }
+
+    /// Knob 0 is `gpu-prefill-half` on a machine whose per-shape races never
+    /// pick the half arm at the judge's lengths: only a forced run shows its
+    /// `loss`. Knob 1 is lossless and faster.
+    struct HalfArm {
+        profile: Arc<crate::flex::switches::Profile>,
+        half: (Knob, Box<dyn Fn(usize)>),
+        s: [usize; 2],
+        loss: f64,
+    }
+
+    impl HalfArm {
+        fn forced(&self) -> bool {
+            crate::flex::switches::scoped(Some(Arc::clone(&self.profile)), crate::flex::switches::half_prefill_forced)
+        }
+        fn new(loss: f64) -> Self {
+            QUALITY_USED.with(|c| c.set(0.0));
+            SPEED_GIVEN_UP.with(|c| c.set(0.0));
+            let profile = Arc::new(crate::flex::switches::Profile::default());
+            let half = crate::flex::switches::half_prefill_knob(&profile);
+            Self { profile, half, s: [0; 2], loss }
+        }
+    }
+
+    impl AutoModel for HalfArm {
+        fn weights_id(&self) -> String {
+            "half-arm".into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            clock::spend(std::time::Duration::from_millis(if self.s[1] == 1 { 8 } else { 20 }));
+            // A trace of a difference: the drawn texts decide.
+            Ok(Output::Logits { rows: vec![0.0, 0.0, 0.0, if self.forced() { 0.01 } else { 0.0 }], vocab: 2 })
+        }
+        fn run_affected(&self) -> Result<(), String> {
+            clock::spend(std::time::Duration::from_millis(if self.s[0] == 1 { 8 } else { 20 }));
+            Ok(())
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            vec![self.half.0.clone(), Knob { name: "k".into(), settings: 2, raced_inside: false }]
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            self.s[k] = s;
+            if k == 0 {
+                (self.half.1)(s);
+            }
+        }
+        fn more_rows(&self, _: usize, _: usize) -> Result<Option<Vec<f64>>, String> {
+            Ok(Some(vec![if self.forced() { self.loss } else { 0.0 }; 127]))
+        }
+    }
+
+    #[test]
+    fn drawn_texts_are_judged_with_the_half_arm_forced() {
+        // Over the budget on the drawn texts only: rejected.
+        let mut m = HalfArm::new(0.08);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 0);
+        // Inside it: taken, and a later lossless knob keeps the loss charged.
+        let mut m = HalfArm::new(0.01);
+        let base = m.run_sample().unwrap();
+        assert_eq!(search_knob(&mut m, 0, 2, &base).unwrap(), 1);
+        assert!((QUALITY_USED.with(std::cell::Cell::get) - 0.01).abs() < 1e-3);
+        assert_eq!(search_knob(&mut m, 1, 2, &base).unwrap(), 1);
+        assert!((QUALITY_USED.with(std::cell::Cell::get) - 0.01).abs() < 1e-3);
+        // The combined judgement sees it as well; an exact setting never
+        // runs the arm, forced or not (the reference chunks are drawn so).
+        let out = judged(|| m.run_sample()).unwrap();
+        assert!(judge(&m, &out, &base).unwrap().0 > 0.0);
+        m.set_knob(0, 0);
+        assert!(!judged(|| m.forced()));
+    }
+
+    /// The affected work's time (a long prompt) is not the sample's: it must
+    /// not become the bar a later setting is called hopeless against.
+    #[test]
+    fn an_inside_race_leaves_the_sample_time_alone() {
+        let mut m = HalfArm::new(0.01);
+        let base = m.run_sample().unwrap();
+        INCUMBENT_S.with(|c| c.set(0.02));
+        search_knob(&mut m, 0, 2, &base).unwrap();
+        assert!((INCUMBENT_S.with(std::cell::Cell::get) - 0.02).abs() < 1e-12);
+        INCUMBENT_S.with(|c| c.set(f64::INFINITY));
     }
 
     /// A setting raced where it runs (its sample is slower, the work it
@@ -2151,10 +2709,10 @@ mod knob_tests {
         assert!(!names.contains(&"host-fused-gdn".to_string()));
     }
 
-    /// A pool its loader already tiered over several devices gets no staging
-    /// knob; the same units on one device do.
+    /// Where experts live is the placement's to decide: no pool knob moves
+    /// them, whether the pool's units are on one device or on several.
     #[test]
-    fn a_pool_tiered_over_devices_is_not_staged_again() {
+    fn no_pool_knob_moves_experts() {
         use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
         let dev = crate::backend::cpu_device();
         let pool = |second: usize| {
@@ -2166,8 +2724,8 @@ mod knob_tests {
             };
             Arc::new(ExpertPool::new(vec![vec![unit(0), unit(second)]]))
         };
-        let names = |p: &Arc<ExpertPool>| pool_knobs(p, Some(2), &dev, "span").into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
-        assert!(names(&pool(0)).iter().any(|n| n == "hot-placement"));
+        let names = |p: &Arc<ExpertPool>| pool_knobs(p, Some(2), &dev).into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
+        assert_eq!(names(&pool(0)), ["moe-top-k-2"]);
         assert_eq!(names(&pool(1)), ["moe-top-k-2"]);
     }
 

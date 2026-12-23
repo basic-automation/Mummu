@@ -16,7 +16,7 @@ use std::sync::atomic::AtomicBool;
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 
 use crate::nn::{
-    ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, MoeFfn, ShortConv,
+    ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
 };
 
 /// A value slot index.
@@ -117,29 +117,32 @@ pub enum Dir {
     Bi,
 }
 
-/// Expert routing of a [`RoutedFfn`]: router logits `[n, n_experts]`
-/// (host, row-major), `n`, `n_experts`, `k` → per expert its `(row, weight)`
-/// list (the pool's `run_routed_host` members).
-pub type RouteFn = fn(&[f32], usize, usize, usize) -> Result<Vec<Vec<(usize, f32)>>, String>;
+/// How a [`RoutedFfn`] turns router logits into expert members.
+#[derive(Clone, Copy)]
+pub enum Gate {
+    /// Softmax → top-k (optionally renormalized), on the router's device
+    /// through the shared linear path; members run through
+    /// [`ExpertPool::run_layer`], each where it lives.
+    Softmax { norm_topk_prob: bool },
+}
 
-/// A routed mixture whose experts — routed AND shared — are one row of the
-/// shared [`ExpertPool`]: the routed ones run on the host over the router's
-/// top-k, the shared one is the row's whole weights (keep-all, fused),
+/// A routed mixture — every native `MoE` — whose experts, routed AND
+/// shared, are one row of the shared [`ExpertPool`] (the same pool converted
+/// dense FFNs live in): the routed ones run over the router's top-k, the
+/// shared one (when present) is the row's whole weights (keep-all, fused),
 /// scaled per token by `sigmoid(x · shared_gate)`.
 pub struct RoutedFfn {
-    /// `hidden → n_experts`, a plain f32 matmul (never activation-quantized).
+    /// `hidden → n_experts`.
     pub router: Linear,
     pub n_experts: usize,
     /// The model's own top-k (the pool's knob may cap it).
     pub top_k: usize,
-    pub route: RouteFn,
+    pub route: Gate,
     pub pool: Arc<ExpertPool>,
     pub layer: usize,
     /// The shared expert's per-token gate vector `[hidden]`; the shared
     /// expert itself is `pool`'s whole weights of `layer`.
     pub shared_gate: Option<burn::module::Param<burn::tensor::Tensor<1>>>,
-    /// The next routed layer's router: the pool's lookahead prefetch.
-    pub next_router: Option<Linear>,
 }
 
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
@@ -204,13 +207,6 @@ pub enum Block {
     /// A converted FFN: its row of the shared expert pool (the only FFN
     /// path — see [`super::moe`]).
     Ffn(PartFfn),
-    /// A native mixture of experts.
-    Moe {
-        ffn: MoeFfn,
-        top_k: usize,
-        norm_topk_prob: bool,
-        pool: Option<(Arc<ExpertPool>, usize)>,
-    },
     Add,
     Mul,
     /// Exact (erf) `GELU`.
@@ -301,7 +297,6 @@ impl Block {
             Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
             Self::Ffn(_) => "ffn",
-            Self::Moe { .. } => "moe",
             Self::Add => "add",
             Self::Mul => "mul",
             Self::Head(_) => "head",
@@ -457,6 +452,8 @@ pub struct Graph {
     /// decode step is bandwidth-bound, so their best thread counts differ.
     /// [`Self::pool`] until auto has raced it.
     pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    /// Which of its weights a device holds, and why ([`super::place`]).
+    pub placed: std::sync::Mutex<Option<super::place::State>>,
 }
 
 impl Graph {
@@ -506,6 +503,7 @@ impl Graph {
             decode_session: crate::capture::SessionSlot::default(),
             host: Arc::default(),
             prefill_pool: Arc::default(),
+            placed: std::sync::Mutex::new(None),
         }
     }
 

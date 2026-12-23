@@ -74,6 +74,8 @@ use crate::nn::{causal_mask, rope_tables};
 #[derive(Debug, Clone)]
 pub struct Qwen35Config {
     pub vocab_size: usize,
+    /// Trained context (`context_length`; `None`: the source does not say).
+    pub context_length: Option<usize>,
     pub hidden_size: usize,
     /// Trunk layers only — `block_count - nextn_predict_layers`.
     pub num_layers: usize,
@@ -249,6 +251,7 @@ impl Qwen35Config {
 
         let mut cfg = Self {
             vocab_size,
+            context_length: meta_usize("qwen35.context_length").ok(),
             hidden_size: meta_usize("qwen35.embedding_length")?,
             num_layers: block_count - nextn,
             num_attention_heads: meta_usize("qwen35.attention.head_count")?,
@@ -556,7 +559,7 @@ fn build_routed(cfg: &Qwen35Config, device: &Device, untied_head: bool, routed: 
 /// parameter paths. Blocks from `trunk_layers` on are the `NextN`/MTP
 /// blocks, mapped to `model.mtp.{i}.*` (dense or routed); a routed file
 /// (`routed`) leaves its expert banks to the pool
-/// ([`routed_experts`]).
+/// ([`crate::onboard::bank`]).
 fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bool) -> Option<GgufMap> {
     match info.name.as_str() {
         "token_embd.weight" => {
@@ -758,7 +761,7 @@ pub fn load_from_gguf_quantized(
         None => None,
         Some((n_experts, top_k)) => {
             let shared: Vec<SwiGluMlp> = model.layers.iter().chain(model.mtp.iter().map(|m| &m.layer)).map(|l| l.mlp.clone()).collect();
-            let rows = routed_experts(&f, trunk + mtp, n_experts, device).map_err(parse)?;
+            let rows = crate::onboard::bank::expert_rows(&f, trunk + mtp, n_experts, config.hidden_size, QuantPolicy::Off).map_err(parse)?;
             let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(rows, &shared));
             Some(Qwen35Experts { n_experts, top_k, pool })
         }
@@ -793,73 +796,6 @@ fn mtp_layers(f: &GgufFile) -> usize {
         .and_then(GgufValue::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0)
-}
-
-/// Every routed expert of blocks `0..layers` as pool units
-/// (`[layer][expert]`), each projection the file's own blocks: a native
-/// k-quant site ([`crate::nn::kquant`], tuned under the file's weights id
-/// by the `weights-precision` knob) where the host runs them, else
-/// dequantized f32 ([`crate::import::with_float_load`], other devices).
-fn routed_experts(
-    f: &GgufFile,
-    layers: usize,
-    n_experts: usize,
-    device: &Device,
-) -> Result<Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>>, String> {
-    use crate::nn::kquant::{self, KQuantWeight, Kind};
-    use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
-    let group = crate::auto::file_id(&f.path);
-    let native = kquant::supported(device) && !crate::import::float_load();
-    let mut rows: Vec<Vec<std::sync::Arc<dyn ExpertExec>>> = Vec::with_capacity(layers);
-    for layer in 0..layers {
-        // Per projection: one param per expert.
-        let mut banks: Vec<Vec<(Param<Tensor<2>>, u64)>> = Vec::with_capacity(3);
-        for part in ["gate", "up", "down"] {
-            let name = format!("blk.{layer}.ffn_{part}_exps.weight");
-            let info = f.tensor(&name).ok_or_else(|| format!("GGUF has no {name}"))?;
-            let &[inp, out, e] = info.dims.as_slice() else {
-                return Err(format!("{name}: dims {:?}, want 3", info.dims));
-            };
-            let (inp, out, e) = (usize::try_from(inp).map_err(|e| e.to_string())?, usize::try_from(out).map_err(|e| e.to_string())?, usize::try_from(e).map_err(|e| e.to_string())?);
-            if e != n_experts {
-                return Err(format!("{name}: {e} experts, the header says {n_experts}"));
-            }
-            let kind = Kind::of(info.dtype).filter(|_| native);
-            let mut ws = Vec::with_capacity(e);
-            if let Some(kind) = kind {
-                let raw = f.read_tensor_raw(&name).map_err(|e| e.to_string())?;
-                let per = raw.len() / e;
-                for x in 0..e {
-                    let w = KQuantWeight::new(kind, out, inp, raw[x * per..(x + 1) * per].to_vec())
-                        .ok_or_else(|| format!("{name}: expert {x} is not whole {kind:?} blocks"))?;
-                    ws.push((kquant::param(w, device, &group), per as u64));
-                }
-            } else {
-                let values = f.read_tensor_f32(&name).map_err(|e| e.to_string())?;
-                let per = out * inp;
-                for x in 0..e {
-                    let w = device_tensor::<2>(values[x * per..(x + 1) * per].to_vec(), [out, inp], device).transpose();
-                    ws.push((Param::from_tensor(w), (per * 4) as u64));
-                }
-            }
-            banks.push(ws);
-        }
-        let mut down = banks.pop().expect("down").into_iter();
-        let mut up = banks.pop().expect("up").into_iter();
-        let gate = banks.pop().expect("gate");
-        let row = gate
-            .into_iter()
-            .map(|(g, gb)| {
-                let (u, ub) = up.next().expect("one up per expert");
-                let (d, db) = down.next().expect("one down per expert");
-                let precision = kquant::precision_of(&g);
-                let tier = crate::tier::Tier { device: 0, precision };
-                std::sync::Arc::new(DeviceExpert::new(ExpertWeights { gate: g, up: u, down: d }, device.clone(), tier, gb + ub + db)) as std::sync::Arc<dyn ExpertExec>
-            })
-            .collect();
-        rows.push(row);
-    }
-    Ok(rows)
 }
 
 /// How many trunk tensors a checkpoint must supply (the completeness gate's
@@ -1336,7 +1272,7 @@ impl LoadedQwen35 {
                 let _s = crate::prof::scope("norm2");
                 layer.post_attn_norm.forward(x.clone())
             };
-            let pending = self.enqueue_remote_ffn(li, &h2, device);
+            let pending = self.enqueue_remote_ffn(li, &h2);
             let (gate, mut ffn) = layer.mlp.forward_parts(&h2, lh.as_ref());
             if let Some(resolve) = pending {
                 if let Some(remote) = resolve() {
@@ -1344,7 +1280,7 @@ impl LoadedQwen35 {
                     ffn = ffn.add(remote.reshape(dims));
                 }
             } else if let Some(pool) = &self.ffn_pool {
-                ffn = self.remote_ffn_sequential(pool, li, h2, gate, ffn, device);
+                ffn = self.remote_ffn_sequential(pool, li, h2, gate, ffn);
             }
             {
                 let _s = crate::prof::scope("glue.resid2");
@@ -1403,7 +1339,6 @@ impl LoadedQwen35 {
         &self,
         li: usize,
         h2: &Tensor<3>,
-        device: &Device,
     ) -> Option<impl FnOnce() -> Option<Tensor<2>> + use<>> {
         let pool = self
             .ffn_pool
@@ -1413,9 +1348,6 @@ impl LoadedQwen35 {
         let _s = crate::prof::scope("ffn.enqueue");
         let xt = h2.clone().reshape([b * tt, hd]);
         let pending = pool.run_dense_pending(li, &xt);
-        // Lookahead (auto knob): the next layer's clusters ranked by their
-        // gate energy on this hidden state, staged while this layer drains.
-        pool.lookahead_dense(li, &xt, device);
         let pending = pending?;
         Some(move || pending.resolve())
     }
@@ -1435,7 +1367,6 @@ impl LoadedQwen35 {
         h2: Tensor<3>,
         gate: Tensor<3>,
         ffn: Tensor<3>,
-        device: &Device,
     ) -> Tensor<3> {
         let [b, tt, hd] = ffn.dims();
         // The shared router (`ExpertPool::set_keep_fraction`, tuned by
@@ -1455,7 +1386,6 @@ impl LoadedQwen35 {
         let remote = {
             let _s = crate::prof::scope("ffn.remote");
             let xt = h2.reshape([b * tt, hd]);
-            pool.lookahead_dense(li, &xt, device);
             pool.run_dense(li, xt, skip)
         };
         if let Some(remote) = remote {
@@ -1551,6 +1481,7 @@ fn tables_on(
 pub fn toy_for_tests(device: &Device) -> LoadedQwen35 {
     let config = Qwen35Config {
         vocab_size: 64,
+        context_length: None,
         hidden_size: 16,
         num_layers: 3,
         num_attention_heads: 2,
@@ -1702,6 +1633,8 @@ mod tests {
     /// bit-identical to the private forward: prefill and decode.
     #[test]
     fn graph_forward_matches_private_forward() {
+        // The fused-GDN switch must not flip between the two paths.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
@@ -2744,6 +2677,79 @@ mod tests {
             *layer = layer.clone().to_device(&card);
         }
         Some((m, card))
+    }
+
+    /// The graph's parts cover every weight but the gathered table, in order,
+    /// once; wherever each of them runs, the logits are the host's, and
+    /// bringing them home gives the host's bits back.
+    #[test]
+    fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
+        // Equal bits at home need one host DeltaNet path throughout.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        use crate::onboard::{Block, Graph, rehome};
+        let host = crate::backend::cpu_device();
+        // The host's packed weights too: the card packs its own.
+        let packed = || {
+            struct Pack;
+            impl burn::module::ModuleMapper for Pack {
+                fn map_float<const D: usize>(&mut self, p: burn::module::Param<Tensor<D>>) -> burn::module::Param<Tensor<D>> {
+                    use crate::quant::QuantPolicy::Q8;
+                    if D == 2 && Q8.eligible(&p.val().dims()) { p.map(|t| crate::quant::quantize_weight(Q8, t)) } else { p }
+                }
+            }
+            let mut m = toy_model();
+            m.model.layers = m.model.layers.into_iter().map(|l| burn::module::Module::map(l, &mut Pack)).collect();
+            m
+        };
+        for (name, m) in [("dense", toy_model()), ("routed", toy_routed()), ("packed", packed())] {
+            let mut g = crate::onboard::ingest::qwen35(&m);
+            rehome::movable(&g).expect("every block of it moves");
+            let parts = rehome::parts(&g);
+            assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");
+            assert_eq!(parts.last().unwrap().nodes.end, g.nodes.len());
+            let ahead = &g.nodes[..parts[0].nodes.start];
+            assert!(ahead.iter().all(|n| matches!(n.block, Block::Embed(_))), "{name}: only the gather stays out");
+            assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| matches!(n.block, Block::Routed(_))).count());
+            let run = |g: &Graph, on: &Device| -> Vec<Vec<f32>> {
+                let mut c = g.new_cache();
+                [(vec![3u32, 14, 15, 9], 0usize), (vec![7], 4), (vec![1], 5)]
+                    .into_iter()
+                    .map(|(ids, past)| g.forward(&ids, past, &mut c, on).into_data().convert::<f32>().try_into_vec::<f32>().unwrap())
+                    .collect()
+            };
+            let want = run(&g, &host);
+            if !crate::backend::inventory().has_gpu() {
+                return;
+            }
+            let card = crate::backend::gpu_device();
+            for (what, on) in [("all", 0usize), ("every other", 1), ("the last half", 2)] {
+                let mut copies = rehome::Copies::default();
+                let mut away = Vec::new();
+                for (i, p) in parts.iter().enumerate() {
+                    if on == 0 || on == 1 && i % 2 == 0 || on == 2 && i >= parts.len() / 2 {
+                        assert!(rehome::bytes(&g, p, &card) > 0);
+                        away.push((i, rehome::send(&mut g, p, &card, &mut copies).expect("it fits")));
+                    } else {
+                        rehome::run_on(&mut g, p, &host);
+                    }
+                }
+                for (got, want) in run(&g, &card).iter().zip(&want) {
+                    let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    for (a, b) in got.iter().zip(want) {
+                        // Integer kernels round their inputs, each device its
+                        // own way. A CUDA matmul may run in TF32 (10 mantissa
+                        // bits), whose error follows a row's largest value,
+                        // not the element's own.
+                        let near = if name == "packed" { 5e-2 * b.abs().max(1.0) } else { 1e-3 * peak };
+                        assert!((a - b).abs() < near, "{name}, {what} on the card: {a} vs {b} (peak {peak})");
+                    }
+                }
+                for (i, a) in away {
+                    rehome::recall(&mut g, &parts[i], a);
+                }
+                assert_eq!(run(&g, &host), want, "{name}: home again");
+            }
+        }
     }
 
     /// A model wholly on the host with the fused `DeltaNet` step on keeps

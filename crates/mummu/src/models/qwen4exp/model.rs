@@ -14,12 +14,13 @@
 //! MOE(m) = routed_top10(m) + shared(m) · sigmoid(ffn_gate_inp_shexp · m)
 //! ```
 //!
-//! **Placement (milestone 1).** Everything that is not an expert bank or the
-//! PLE table is dequantized to f32 on the flex device (~20 GB). The 144
-//! expert banks (~77 GB quantized) stay on disk and are served per call by
-//! [`RoutedExperts`]; the 28.8 GB PLE table likewise by [`PleTable`]. The
-//! loader streams one trunk tensor at a time, so peak memory is the finished
-//! trunk plus one f32 tensor.
+//! **Weights.** Every quantized projection and the token table keep the
+//! file's own blocks ([`crate::nn::kquant`]): windows of the mapped file on
+//! the host, the same blocks on an accelerator. The expert banks are rows of
+//! the shared pool ([`crate::onboard::bank`]), each layer at home on the
+//! accelerator while it has room and on the host otherwise. The PLE table is
+//! read a row at a time ([`PleTable`]). Only norms, vectors and the file's
+//! float tensors are f32.
 //!
 //! **Sparse attention.** Each attention layer runs behind the shared QSA
 //! indexer block ([`crate::nn::qsa`]) on the graph. Within
@@ -37,21 +38,18 @@ use burn::tensor::{Device, Tensor};
 use burn::tensor::{Int, TensorData, activation};
 
 use super::Qwen4expConfig;
-use super::experts::{self, RoutedExperts};
 use crate::nn::hyper::HyperConnection;
-use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleConvState, PleHash, PleInput, PleTable, PleWeights};
+use crate::nn::kquant::{self, KQuantWeight};
+use crate::nn::ple::{PLE_TABLE_TENSOR, PleBlock, PleHash, PleInput, PleTable, PleWeights};
 #[cfg(test)]
 use crate::onboard::teacher;
 use crate::gguf::GgufFile;
 use crate::import::ImportError;
 use crate::models::CausalLm;
 use crate::import::{device_tensor, linear_weight};
-use crate::nn::{
-    DeltaState, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HybridCache,
-};
-use crate::nn::SwiGluMlp;
+use crate::nn::{GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, SwiGluMlp};
 #[cfg(test)]
-use crate::nn::{PositionTables, causal_mask, linear2, rope_tables};
+use crate::nn::{DeltaState, HybridCache, PositionTables, causal_mask, linear2, ple::PleConvState, rope_tables};
 use crate::quant::QuantPolicy;
 
 // ---- Trace (parity debugging) ------------------------------------------------
@@ -224,9 +222,8 @@ fn trunk_specs(cfg: &Qwen4expConfig) -> Vec<TrunkSpec> {
 /// What the loader does with a GGUF tensor that is not a trunk tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonTrunk {
-    /// Served on demand from the shards: the routed expert banks
-    /// ([`RoutedExperts`]) and the PLE table ([`PleTable`]). Never loaded —
-    /// together they are ~106 GB of the 111 GB file.
+    /// Not part of the trunk: the routed expert banks (pool rows,
+    /// [`crate::onboard::bank`]) and the PLE table ([`PleTable`]).
     Served,
 }
 
@@ -291,7 +288,9 @@ fn non_trunk(name: &str, cfg: &Qwen4expConfig) -> Option<NonTrunk> {
 /// A trunk tensor on the device in its final form.
 enum Loaded {
     T1(Tensor<1>),
-    T2(Tensor<2>),
+    /// A projection or the token table: the param, not its tensor, because
+    /// a natively held weight is found by the param's id.
+    T2(Param<Tensor<2>>),
     T3(Tensor<3>),
 }
 
@@ -321,14 +320,11 @@ fn ingest(spec: &TrunkSpec, values: Vec<f32>, device: &Device) -> Result<Loaded,
     }
     Ok(match (spec.kind, dims.as_slice()) {
         (Kind::Embedding, &[e, vocab]) => {
-            Loaded::T2(device_tensor::<2>(values, [vocab, e], device))
+            Loaded::T2(Param::from_tensor(device_tensor::<2>(values, [vocab, e], device)))
         }
-        (Kind::Linear, &[inp, out]) => Loaded::T2(linear_weight(
-            values,
-            &[out, inp],
-            QuantPolicy::Off,
-            device,
-        )?),
+        (Kind::Linear, &[inp, out]) => {
+            Loaded::T2(Param::from_tensor(linear_weight(values, &[out, inp], QuantPolicy::Off, device)?))
+        }
         (Kind::Vector, &[len]) => Loaded::T1(device_tensor::<1>(values, [len], device)),
         (Kind::DeltaConv, &[k, ch]) => Loaded::T3(device_tensor::<3>(values, [ch, 1, k], device)),
         (Kind::FlatKernel, &[k, ch]) => Loaded::T1(device_tensor::<1>(values, [k * ch], device)),
@@ -339,6 +335,21 @@ fn ingest(spec: &TrunkSpec, values: Vec<f32>, device: &Device) -> Result<Loaded,
             ));
         }
     })
+}
+
+/// The native form of `spec` over the file's blocks `w`: a projection's
+/// site on `device`, the token table where every loader puts it
+/// ([`kquant::token_table`]). `None`: keep the f32 path.
+fn native(spec: &TrunkSpec, w: KQuantWeight, device: &Device, group: &str) -> Option<Loaded> {
+    match spec.kind {
+        Kind::Linear if kquant::supported(device) => Some(Loaded::T2(kquant::param(w, device, group))),
+        Kind::Embedding => {
+            let id = burn::module::ParamId::new();
+            let shape = [w.out, w.inp];
+            Some(Loaded::T2(Param::initialized(id, kquant::token_table(id, w, device, group, shape))))
+        }
+        _ => None,
+    }
 }
 
 /// Trunk tensors by GGUF name, consumed as the model is assembled.
@@ -356,7 +367,7 @@ impl TrunkWeights {
             _ => Err(format!("{name} is not 1-D")),
         }
     }
-    fn t2(&mut self, name: &str) -> Result<Tensor<2>, String> {
+    fn t2(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         match self.take(name)? {
             Loaded::T2(t) => Ok(t),
             _ => Err(format!("{name} is not 2-D")),
@@ -370,7 +381,7 @@ impl TrunkWeights {
     }
     fn linear(&mut self, name: &str) -> Result<Linear, String> {
         Ok(Linear {
-            weight: Param::from_tensor(self.t2(name)?),
+            weight: self.t2(name)?,
             bias: None,
         })
     }
@@ -382,8 +393,7 @@ impl TrunkWeights {
 ///
 /// The two hyper-connection mixers, exactly one token mixer (gated attention
 /// or Gated `DeltaNet`), the PLE block on the PLE layer, and the `MoE`'s
-/// trunk half (router + shared expert; the routed experts live in
-/// [`RoutedExperts`]).
+/// trunk half (router + shared expert; the routed experts are pool rows).
 #[derive(Debug)]
 pub struct Qwen4expLayer {
     pub hc_attn: HyperConnection,
@@ -437,17 +447,13 @@ pub struct LoadedQwen4exp {
     pub config: Qwen4expConfig,
     /// [`Qwen4expConfig::gdn`], built once (sigmoid `DeltaNet` gate).
     pub gdn: GatedDeltaNetConfig,
-    pub experts: std::sync::Arc<RoutedExperts>,
-    /// The shared MoE path over `experts` (router top-k cap, hot/cold
-    /// placement, one execution path with every other MoE).
+    /// Every routed expert and each layer's shared one, a row per block.
     pub pool: std::sync::Arc<crate::nn::ExpertPool>,
     /// `None` only for a header without PLE.
     pub ple: Option<std::sync::Arc<PleInput>>,
     /// The onboarded graph (built on first use; shares these weights) —
     /// the path every forward runs.
     pub graph: std::sync::OnceLock<crate::onboard::Graph>,
-    /// The MTP block's graph (built on first use; `None` without MTP).
-    pub mtp_graph: std::sync::OnceLock<Option<crate::onboard::Graph>>,
 }
 
 impl std::fmt::Debug for LoadedQwen4exp {
@@ -463,46 +469,20 @@ impl LoadedQwen4exp {
     }
 }
 
-/// Per-generation state: one KV cache or `DeltaNet` state per layer, the PLE
-/// conv history (9 columns of `H·E`), the last `ngram-1` token ids the PLE
-/// hash reads, and how many tokens have been consumed.
-pub struct Qwen4expCache {
-    pub layers: Vec<HybridCache>,
-    pub ple_conv: Option<PleConvState>,
-    pub ple_history: Vec<u32>,
-    /// One QSA indexer state per indexed attention layer, in layer order.
-    pub index: Vec<crate::nn::qsa::QsaState>,
-    /// The last forward's trunk residual rows `[rows, H·E]` (only with MTP
-    /// blocks: the MTP drafter's `h`).
-    pub hidden: Option<Tensor<2>>,
-    pub position: usize,
+/// The reference forward's state: one KV cache or `DeltaNet` state per
+/// layer, the PLE conv history, the last `ngram-1` token ids the PLE hash
+/// reads, and how many tokens have been consumed.
+#[cfg(test)]
+pub(crate) struct ReferenceCache {
+    layers: Vec<HybridCache>,
+    ple_conv: Option<PleConvState>,
+    ple_history: Vec<u32>,
+    position: usize,
 }
 
-/// The on-demand stores must describe the same model as `cfg`: the expert
-/// banks' geometry, and the PLE hash/table only where the config has a PLE
-/// layer.
-fn check_stores(
-    cfg: &Qwen4expConfig,
-    experts: &RoutedExperts,
-    ple: Option<&PleInput>,
-) -> Result<(), String> {
-    let e = cfg.hidden_size;
-    if experts.n_layers() != cfg.num_layers + cfg.mtp_layers
-        || experts.n_experts() != cfg.expert_count
-        || experts.hidden_size() != e
-        || experts.ffn_size() != cfg.expert_ffn_size
-    {
-        return Err(format!(
-            "expert store is {} layers x {} experts ({} -> {}), config wants {} x {} ({e} -> {})",
-            experts.n_layers(),
-            experts.n_experts(),
-            experts.hidden_size(),
-            experts.ffn_size(),
-            cfg.num_layers + cfg.mtp_layers,
-            cfg.expert_count,
-            cfg.expert_ffn_size
-        ));
-    }
+/// The PLE hash and table exist only where the config has a PLE layer, and
+/// describe the same model.
+fn check_ple(cfg: &Qwen4expConfig, ple: Option<&PleInput>) -> Result<(), String> {
     match (ple, cfg.ple_layers.is_empty()) {
         (Some(p), false) => {
             if p.hash.n_heads() * p.table.row_width() != cfg.ple_embed_width()
@@ -611,8 +591,8 @@ fn ple_block(
     let blk = |field: &str| format!("blk.{layer}.{field}");
     Ok(Some(PleBlock::from_weights(
         PleWeights {
-            key: weights.t2(&blk("ple_key.weight"))?,
-            value: weights.t2(&blk("ple_value.weight"))?,
+            key: weights.linear(&blk("ple_key.weight"))?,
+            value: weights.linear(&blk("ple_value.weight"))?,
             norm_key: weights.t1(&blk("ple_norm_key.weight"))?,
             norm_query: weights.t1(&blk("ple_norm_query.weight"))?,
             norm_conv: weights.t1(&blk("ple_norm_conv.weight"))?,
@@ -632,7 +612,7 @@ fn ple_block(
 fn assemble(
     cfg: &Qwen4expConfig,
     mut weights: TrunkWeights,
-    experts: RoutedExperts,
+    experts: Vec<Vec<std::sync::Arc<dyn crate::nn::ExpertExec>>>,
     ple: Option<PleInput>,
     device: &Device,
 ) -> Result<LoadedQwen4exp, String> {
@@ -646,10 +626,10 @@ fn assemble(
         |w: &mut TrunkWeights, prefix: &str, inject: bool| -> Result<HyperConnection, String> {
             Ok(HyperConnection::from_weights(
                 w.t1(&format!("{prefix}_norm.weight"))?,
-                w.t2(&format!("{prefix}_down.weight"))?,
-                w.t2(&format!("{prefix}_up.weight"))?,
+                w.linear(&format!("{prefix}_down.weight"))?,
+                w.linear(&format!("{prefix}_up.weight"))?,
                 if inject {
-                    Some(w.t2(&format!("{prefix}_inject.weight"))?)
+                    Some(w.linear(&format!("{prefix}_inject.weight"))?)
                 } else {
                     None
                 },
@@ -658,7 +638,10 @@ fn assemble(
                 eps,
             ))
         };
-    check_stores(cfg, &experts, ple.as_ref())?;
+    check_ple(cfg, ple.as_ref())?;
+    if experts.len() != cfg.num_layers + cfg.mtp_layers {
+        return Err(format!("{} rows of experts for {} blocks", experts.len(), cfg.num_layers + cfg.mtp_layers));
+    }
 
     let mut layers = Vec::with_capacity(cfg.num_layers + cfg.mtp_layers);
     let mut mtp_parts = Vec::with_capacity(cfg.mtp_layers);
@@ -705,7 +688,7 @@ fn assemble(
         .collect();
     let model = Qwen4exp {
         embed_tokens: Embedding {
-            weight: Param::from_tensor(weights.t2("token_embd.weight")?),
+            weight: weights.t2("token_embd.weight")?,
         },
         layers,
         mtp,
@@ -719,27 +702,26 @@ fn assemble(
             "trunk tensors loaded but never assembled: {left:?}"
         ));
     }
-    let experts = std::sync::Arc::new(experts);
-    let pool = std::sync::Arc::new(experts::expert_pool(&experts, &shared));
+    let pool = std::sync::Arc::new(crate::onboard::moe::with_shared(experts, &shared));
     Ok(LoadedQwen4exp {
         model,
         config: cfg.clone(),
         gdn: cfg.gdn(),
-        experts,
         pool,
         ple: ple.map(std::sync::Arc::new),
         graph: std::sync::OnceLock::new(),
-        mtp_graph: std::sync::OnceLock::new(),
     })
 }
 
 /// Load a qwen4exp split GGUF from its FIRST shard onto `device`.
 ///
-/// Streams the trunk: each of the 1031 trunk tensors is dequantized to f32
-/// ([`GgufFile::read_tensor_f32`]), shape-checked against [`trunk_specs`],
-/// moved to the device and assembled, so peak memory is the f32 trunk
-/// (~20 GB) plus one tensor. The 144 expert banks and the PLE table are
-/// opened as on-demand stores; MTP blocks are left to the drafter.
+/// Quantized projections and the token table are taken as the file's blocks
+/// ([`native`]); every other trunk tensor is dequantized to f32, checked
+/// against [`trunk_specs`] and moved to the device one at a time. The
+/// expert banks become pool rows ([`crate::onboard::bank`]) once the trunk
+/// is resident, so they fill only what it left; the PLE table is opened as
+/// an on-demand store. Tuning is the graph's ([`crate::auto::tune_graph`]),
+/// not the loader's.
 /// Completeness is enforced both ways: an unknown file tensor is an error,
 /// and every required trunk tensor must arrive exactly once.
 ///
@@ -764,6 +746,17 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         .map(|s| (s.name.clone(), s))
         .collect();
 
+    let group = crate::auto::file_id(first_shard);
+    let float = crate::import::float_load();
+    // The blocks of a 2-D k-quant tensor, when they may stay blocks.
+    let blocks = |info: &crate::gguf::GgufTensorInfo| -> Result<Option<KQuantWeight>, String> {
+        let (Some(kind), &[inp, out]) = (kquant::Kind::of(info.dtype), info.dims.as_slice()) else { return Ok(None) };
+        if float {
+            return Ok(None);
+        }
+        let dim = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
+        Ok(KQuantWeight::new(kind, dim(out)?, dim(inp)?, f.tensor_mapped(&info.name).map_err(|e| e.to_string())?))
+    };
     let mut loaded: HashMap<String, Loaded> = HashMap::with_capacity(specs.len());
     let (mut served, mut fused) = (0usize, 0usize);
     for info in &f.tensors {
@@ -780,10 +773,10 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
                 let dims = spec_dims(spec).map_err(parse)?;
                 crate::nn::refarith::register_linear(dims[0], dims[1], info.dtype);
             }
-            let values = f
-                .read_tensor_f32(&info.name)
-                .map_err(|e| parse(e.to_string()))?;
-            let t = ingest(spec, values, device).map_err(parse)?;
+            let t = match blocks(info).map_err(parse)?.and_then(|w| native(spec, w, device, &group)) {
+                Some(t) => t,
+                None => ingest(spec, f.read_tensor_f32(&info.name).map_err(|e| parse(e.to_string()))?, device).map_err(parse)?,
+            };
             if loaded.insert(info.name.clone(), t).is_some() {
                 return Err(parse(format!("{} appears twice", info.name)));
             }
@@ -798,9 +791,13 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
                     info.name, info.dims
                 )));
             }
-            let values = f
-                .read_tensor_f32(&info.name)
-                .map_err(|e| parse(e.to_string()))?;
+            // The parts are row ranges, and rows are whole blocks: each part
+            // of a k-quant one is a window of the same bytes.
+            let whole = blocks(info).map_err(parse)?.filter(|_| kquant::supported(device));
+            let values = match &whole {
+                Some(_) => Vec::new(),
+                None => f.read_tensor_f32(&info.name).map_err(|e| parse(e.to_string()))?,
+            };
             let mut at = 0;
             for (part, n) in parts {
                 let spec = specs
@@ -812,8 +809,11 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
                 if info.dtype != crate::gguf::GgmlType::F32 {
                     crate::nn::refarith::register_linear(inp, n, info.dtype);
                 }
-                let t = ingest(spec, values[at..at + inp * n].to_vec(), device).map_err(parse)?;
-                at += inp * n;
+                let t = match whole.as_ref().and_then(|w| native(spec, w.split_rows(at..at + n), device, &group)) {
+                    Some(t) => t,
+                    None => ingest(spec, values[at * inp..(at + n) * inp].to_vec(), device).map_err(parse)?,
+                };
+                at += n;
                 if loaded.insert(part.clone(), t).is_some() {
                     return Err(parse(format!("{part} appears twice")));
                 }
@@ -851,7 +851,7 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
         "every file tensor is accounted for"
     );
 
-    let experts = RoutedExperts::open(&f, config.num_layers + config.mtp_layers, 0)
+    let experts = crate::onboard::bank::expert_rows(&f, config.num_layers + config.mtp_layers, config.expert_count, config.hidden_size, QuantPolicy::Off)
         .map_err(parse)?;
     let ple = if config.ple_layers.is_empty() {
         None
@@ -863,9 +863,6 @@ pub fn load_from_gguf(first_shard: &Path, device: &Device) -> Result<LoadedQwen4
     assemble(&config, TrunkWeights(loaded), experts, ple, device).map_err(parse)
 }
 
-/// A pool over the CPUs slower than the fastest class (`None` when every
-/// CPU is equally fast or frequencies are unreadable).
-
 /// The hand-written forward the graph replaced — the parity reference
 /// (and the home of the teacher-forced / trace diagnostics).
 #[cfg(test)]
@@ -874,7 +871,6 @@ impl LoadedQwen4exp {
     /// (host, from the banks) plus the sigmoid-gated shared expert.
     fn moe(&self, li: usize, layer: &Qwen4expLayer, mixed: Tensor<3>) -> Tensor<3> {
         let [b, t, e] = mixed.dims();
-        let device = mixed.device();
         let host = |x: Tensor<3>| -> Vec<f32> {
             x.into_data()
                 .convert::<f32>()
@@ -889,13 +885,13 @@ impl LoadedQwen4exp {
             .matmul(layer.router.weight.val())
             .reshape([b, t, self.config.expert_count]);
         let logits = teacher::teach(&format!("ffn_moe_logits-{li}"), 0, logits);
-        let logits = host(logits);
         if trace_enabled() {
+            let logits = host(logits.clone());
             // The last token's routing, as llama.cpp's ffn_moe_topk /
             // ffn_moe_weights_norm print it (slot order, best first).
             let n_exp = self.config.expert_count;
             let last = &logits[(b * t - 1) * n_exp..];
-            if let Ok(routing) = experts::route(last, 1, n_exp, self.config.expert_used_count) {
+            if let Ok(routing) = crate::nn::routing::route(last, 1, n_exp, self.config.expert_used_count) {
                 let weights: Vec<String> =
                     routing.weights.iter().map(|v| format!("{v:.4}")).collect();
                 eprintln!(
@@ -909,35 +905,8 @@ impl LoadedQwen4exp {
         // then the shared pool runs the experts wherever placement put them.
         let n_exp = self.config.expert_count;
         let k = self.pool.top_k(self.config.expert_used_count);
-        let xs = host(mixed.clone());
-        if self.pool.prefetching()
-            && let Some(next) = self.model.layers.get(li + 1)
-        {
-            // Lookahead (auto knob): the next layer's router on this
-            // layer's mixed state predicts its experts; read them ahead.
-            let nl = mixed
-                .clone()
-                .reshape([b * t, e])
-                .matmul(next.router.weight.val());
-            let scores: Vec<f32> = activation::softmax(nl, 1)
-                .sum_dim(0)
-                .into_data()
-                .convert::<f32>()
-                .try_into_vec::<f32>()
-                .unwrap_or_default();
-            self.pool.predict_and_stage(li + 1, &scores, k, self.pool.prefetch_budget(), &device);
-        }
-        let routed = experts::route(&logits, b * t, n_exp, k)
-            .and_then(|r| experts::members(&r, n_exp))
-            .map(|m| {
-                self.pool.score_ran(li, &|x| m.get(x).is_some_and(|r| !r.is_empty()));
-                self.pool.run_routed_host(li, &xs, b * t, e, &m)
-            })
-            .unwrap_or_else(|err| panic!("qwen4exp layer {li} routed experts: {err}"));
-        let routed = Tensor::<3>::from_data(
-            TensorData::new(routed, [b, t, e]),
-            (&device, crate::backend::float_dtype(&device)),
-        );
+        let routing = crate::nn::route_logits(logits.reshape([b * t, n_exp]), n_exp, k, true);
+        let routed = self.pool.run_layer(li, mixed.clone().reshape([b * t, e]), &routing).reshape([b, t, e]);
         let shared = layer.shared.forward(mixed.clone());
         let sgate = activation::sigmoid(
             mixed
@@ -957,76 +926,6 @@ impl LoadedQwen4exp {
         routed.add(shared)
     }
 
-}
-
-impl LoadedQwen4exp {
-    /// The argument contract of one forward call, checked before any work.
-    fn check_forward_args(&self, t: usize, past: usize, cache: &Qwen4expCache) {
-        let cfg = &self.config;
-        assert!(t >= 1, "qwen4exp forward: need at least one token");
-        assert_eq!(
-            cache.layers.len(),
-            cfg.num_layers,
-            "qwen4exp forward: cache has the wrong layer count"
-        );
-        // The PLE hash and conv history are positional state: a `past` that
-        // disagrees with what the cache consumed would hash wrong n-grams.
-        assert_eq!(
-            past, cache.position,
-            "qwen4exp forward: past {past} but the cache holds {} tokens",
-            cache.position
-        );
-    }
-
-    /// One forward through the graph over `cache` (its per-layer states,
-    /// PLE history and position moved in and back out).
-    fn forward_graph(&self, ids: &[u32], past: usize, cache: &mut Qwen4expCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
-        use crate::onboard::{NodeState, PleState};
-        self.check_forward_args(ids.len(), past, cache);
-        let g = self.onboarded();
-        let mut states: Vec<NodeState> = cache
-            .layers
-            .drain(..)
-            .map(|l| match l {
-                HybridCache::Attn(kv) => NodeState::Kv(kv),
-                HybridCache::Delta(d) => NodeState::Delta(d),
-            })
-            .collect();
-        if self.ple.is_some() {
-            states.push(NodeState::Ple(PleState { conv: cache.ple_conv.take(), history: std::mem::take(&mut cache.ple_history) }));
-        }
-        let n_index = self.model.layers.iter().filter(|l| l.indexer.is_some()).count();
-        if cache.index.len() < n_index {
-            cache.index.resize_with(n_index, Default::default);
-        }
-        states.extend(cache.index.drain(..).map(NodeState::Index));
-        debug_assert_eq!(states.len(), g.state.len(), "qwen4exp cache matches the graph's state");
-        let mut gc = crate::onboard::GraphCache { states, tap: None };
-        let out = if need_logits {
-            Some(g.forward(ids, past, &mut gc, device))
-        } else {
-            g.forward_advance(ids, past, &mut gc, device);
-            None
-        };
-        cache.hidden = gc.tap.take().map(|t| {
-            let [_, n, d] = t.dims();
-            t.reshape([n, d])
-        });
-        for s in gc.states {
-            match s {
-                NodeState::Kv(kv) => cache.layers.push(HybridCache::Attn(kv)),
-                NodeState::Delta(d) => cache.layers.push(HybridCache::Delta(d)),
-                NodeState::Ple(p) => {
-                    cache.ple_conv = p.conv;
-                    cache.ple_history = p.history;
-                }
-                NodeState::Index(ix) => cache.index.push(ix),
-                NodeState::Conv(_) | NodeState::Memory(_) => unreachable!("qwen4exp has no short-conv or memory state"),
-            }
-        }
-        cache.position += ids.len();
-        out
-    }
 }
 
 #[cfg(test)]
@@ -1067,7 +966,7 @@ impl LoadedQwen4exp {
         block: &PleBlock,
         res: Tensor<3>,
         ids: &[u32],
-        cache: &mut Qwen4expCache,
+        cache: &mut ReferenceCache,
         device: &Device,
     ) -> Tensor<3> {
         let ple = self
@@ -1208,18 +1107,29 @@ impl LoadedQwen4exp {
         logits
     }
 
+    pub(crate) fn reference_cache(&self) -> ReferenceCache {
+        ReferenceCache {
+            layers: (0..self.config.num_layers)
+                .map(|l| if self.config.is_attention(l) { HybridCache::Attn(None) } else { HybridCache::Delta(DeltaState::empty()) })
+                .collect(),
+            ple_conv: self.model.layers.iter().find_map(|l| l.ple.as_ref()).map(|b| b.new_state(1)),
+            ple_history: Vec::new(),
+            position: 0,
+        }
+    }
+
     /// The reference forward (see the impl's docs).
     pub(crate) fn forward_reference(
         &self,
         ids: &[u32],
         past: usize,
-        cache: &mut Qwen4expCache,
+        cache: &mut ReferenceCache,
         device: &Device,
         need_logits: bool,
     ) -> Option<Tensor<2>> {
         let cfg = &self.config;
         let t = ids.len();
-        self.check_forward_args(t, past, cache);
+        assert_eq!(past, cache.position, "reference forward: past and cache disagree");
         if let Some(limit) = cfg.dense_attention_limit() {
             // This reference is dense: exact only while QSA keeps every cell.
             assert!(past + t <= limit, "qwen4exp reference: {past}+{t} tokens exceed the dense bound {limit}");
@@ -1253,73 +1163,37 @@ impl LoadedQwen4exp {
     }
 }
 
+/// The graph's own surface: this type adds no path of its own.
 impl CausalLm for LoadedQwen4exp {
-    type Cache = Qwen4expCache;
+    type Cache = crate::onboard::GraphCache;
 
-    fn new_cache(&self) -> Qwen4expCache {
-        Qwen4expCache {
-            layers: (0..self.config.num_layers)
-                .map(|l| {
-                    if self.config.is_attention(l) {
-                        HybridCache::Attn(None)
-                    } else {
-                        HybridCache::Delta(DeltaState::empty())
-                    }
-                })
-                .collect(),
-            ple_conv: self
-                .model
-                .layers
-                .iter()
-                .find_map(|l| l.ple.as_ref())
-                .map(|b| b.new_state(1)),
-            ple_history: Vec::new(),
-            index: Vec::new(),
-            hidden: None,
-            position: 0,
-        }
+    fn new_cache(&self) -> Self::Cache {
+        self.onboarded().new_cache()
     }
 
-    fn forward(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Qwen4expCache,
-        device: &Device,
-    ) -> Tensor<2> {
-        self.forward_graph(new_ids, past, cache, device, true)
-            .expect("forward_graph returns logits when asked")
+    fn forward(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) -> Tensor<2> {
+        self.onboarded().forward(new_ids, past, cache, device)
     }
 
-    fn forward_advance(
-        &self,
-        new_ids: &[u32],
-        past: usize,
-        cache: &mut Qwen4expCache,
-        device: &Device,
-    ) {
-        let _ = self.forward_graph(new_ids, past, cache, device, false);
+    fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
+        self.onboarded().forward_advance(new_ids, past, cache, device);
     }
 
-    /// The tokenizer EOS (248046, `<|im_end|>`) and the PLE reset token
-    /// (248044, `<|endoftext|>`): either ends a generation.
     fn is_eos(&self, id: u32) -> bool {
-        id == self.config.eos_token_id || id == self.config.ple_eos_token_id
+        self.onboarded().is_eos(id)
     }
 
-    fn last_hidden(&self, cache: &Qwen4expCache) -> Option<Tensor<2>> {
-        cache.hidden.clone()
+    fn last_hidden(&self, cache: &Self::Cache) -> Option<Tensor<2>> {
+        self.onboarded().last_hidden(cache)
     }
 
     fn mtp_drafter(&self) -> Option<Box<dyn crate::spec::Drafter + Send + '_>> {
-        let g = self.mtp_graph.get_or_init(|| crate::onboard::ingest::qwen4exp_mtp(self)).as_ref()?;
-        Some(Box::new(crate::onboard::mtp::MtpDrafter::new(g, self.model.embed_tokens.clone(), format!("qwen4exp{}x{}", g.hidden, g.vocab))))
+        self.onboarded().mtp_drafter()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::experts::{ExpertBank, LayerExperts};
     use super::*;
 
     /// Real checkpoint (`MUMMU_QWEN4EXP_DIR`, first `*-00001-of-*.gguf`
@@ -1335,7 +1209,7 @@ mod tests {
             .expect("a first shard");
         let device = crate::backend::cpu_device();
         let m = load_from_gguf(&first, &device).expect("load");
-        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let (mut a, mut b) = (m.reference_cache(), m.new_cache());
         let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6722, 315, 9625, 30, 248046, 198, 248045, 74455, 198];
         crate::onboard::tests::real_parity(
             "qwen4exp real",
@@ -1417,7 +1291,7 @@ mod tests {
         let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let m = toy_model();
         let device = crate::backend::cpu_device();
-        let (mut a, mut b) = (m.new_cache(), m.new_cache());
+        let (mut a, mut b) = (m.reference_cache(), m.new_cache());
         let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().unwrap();
         let ra = v(m.forward_reference(&IDS[..5], 0, &mut a, &device, true).unwrap());
         let rb = v(m.forward(&IDS[..5], 0, &mut b, &device));
@@ -1446,6 +1320,7 @@ mod tests {
         eprintln!("qwen4exp toy: drafted {drafted}, kept {kept}");
     }
     use crate::gguf::GgmlType;
+    use crate::nn::{DeviceExpert, ExpertExec, ExpertWeights};
     use mummu_num::{f32_from_u64, f32_from_usize};
 
     /// Deterministic xorshift in `[-1, 1)`.
@@ -1475,6 +1350,7 @@ mod tests {
     fn toy_config() -> Qwen4expConfig {
         Qwen4expConfig {
             vocab_size: 40,
+            context_length: None,
             hidden_size: 16,
             num_layers: 4,
             num_attention_heads: 2,
@@ -1555,18 +1431,21 @@ mod tests {
         }
 
         let (e, f, ne) = (cfg.hidden_size, cfg.expert_ffn_size, cfg.expert_count);
-        let bank = |rng: &mut Rng, inp: usize, out: usize| {
-            let v = rng.vec(inp * out * ne, 1.5 / f32_from_usize(inp).sqrt());
-            ExpertBank::from_bytes(GgmlType::F32, [inp, out, ne], f32_bytes(&v)).expect("bank")
+        let mut weight = |inp: usize, out: usize| {
+            let v = rng.vec(inp * out, 1.5 / f32_from_usize(inp).sqrt());
+            Param::from_tensor(linear_weight(v, &[out, inp], QuantPolicy::Off, &device).expect("weight"))
         };
-        let layers = (0..cfg.num_layers)
-            .map(|_| LayerExperts {
-                gate: bank(&mut rng, e, f),
-                up: bank(&mut rng, e, f),
-                down: bank(&mut rng, f, e),
+        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+        let experts = (0..cfg.num_layers)
+            .map(|_| {
+                (0..ne)
+                    .map(|_| {
+                        let w = ExpertWeights { gate: weight(e, f), up: weight(e, f), down: weight(f, e) };
+                        std::sync::Arc::new(DeviceExpert::new(w, device.clone(), tier, (12 * e * f) as u64)) as std::sync::Arc<dyn ExpertExec>
+                    })
+                    .collect()
             })
             .collect();
-        let experts = RoutedExperts::from_layers(layers, 0).expect("expert store");
 
         let hash = PleHash::new(
             cfg.ple_ngram_size,

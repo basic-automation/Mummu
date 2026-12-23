@@ -189,8 +189,9 @@ pub fn half_prefill_on() -> bool {
     read(|p| p.half_prefill.load(Ordering::Relaxed), false)
 }
 
-/// Set while auto judges a [`Knob::raced_inside`] setting.
-static JUDGING: AtomicBool = AtomicBool::new(false);
+/// Runs of [`judged`] in progress (a count: tunes of two models may overlap,
+/// and one ending must not end the other's).
+static JUDGING: AtomicU32 = AtomicU32::new(0);
 
 /// Run `f` with every accepted accelerator half-precision arm forced on:
 /// the arms are raced where they run, so at the judge's short sample the
@@ -199,20 +200,21 @@ static JUDGING: AtomicBool = AtomicBool::new(false);
 /// Process-wide: another model reading it only runs an arm its own switch
 /// already allows.
 pub fn judged<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
+    struct Leave;
+    impl Drop for Leave {
         fn drop(&mut self) {
-            JUDGING.store(self.0, Ordering::Relaxed);
+            JUDGING.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let _restore = Restore(JUDGING.swap(true, Ordering::Relaxed));
+    JUDGING.fetch_add(1, Ordering::Relaxed);
+    let _leave = Leave;
     f()
 }
 
 /// Must an allowed half-precision arm run without a race (see [`judged`])?
 #[must_use]
 pub fn half_prefill_forced() -> bool {
-    JUDGING.load(Ordering::Relaxed) && half_prefill_on()
+    JUDGING.load(Ordering::Relaxed) > 0 && half_prefill_on()
 }
 
 /// Does the running model's conv prefer `sdot` over `smmla` (auto's pick)?

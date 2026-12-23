@@ -22,7 +22,6 @@
 //! speculative acceptance rule, so the output distribution is unchanged.
 
 use crate::models::lfm2::HybridKv;
-use crate::models::qwen4exp::Qwen4expCache;
 use crate::models::qwen35::{DeltaState, Qwen35Kv};
 use crate::nn::LayerKv;
 
@@ -155,26 +154,6 @@ impl SpecCache for Vec<Qwen35Kv> {
     }
     fn snapshot(&self) -> Self {
         snapshot_qwen35(self)
-    }
-}
-
-impl SpecCache for Qwen4expCache {
-    fn can_truncate(&self) -> bool {
-        // The PLE conv window and hash history are recurrent.
-        false
-    }
-    fn truncate_to(&mut self, _len: usize) {
-        unreachable!("Qwen4expCache rewinds by snapshot");
-    }
-    fn snapshot(&self) -> Self {
-        Self {
-            layers: snapshot_qwen35(&self.layers),
-            ple_conv: self.ple_conv.clone(),
-            ple_history: self.ple_history.clone(),
-            index: self.index.clone(),
-            hidden: self.hidden.clone(),
-            position: self.position,
-        }
     }
 }
 

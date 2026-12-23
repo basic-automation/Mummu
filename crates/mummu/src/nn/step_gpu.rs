@@ -96,13 +96,14 @@ pub fn conv_step(bcx: Tensor<2>, window: Tensor<3>, taps: Tensor<3>) -> (Tensor<
 }
 
 /// `(a + b, rms_norm(a + b))` in one kernel; `None` where the kernel does
-/// not run (the caller adds, then norms).
+/// not run (the caller adds, then norms): off CUDA, or where the sum is on
+/// one side of a split model and the norm on the other.
 #[must_use]
 pub fn add_norm(m: &burn::nn::RmsNorm, a: &Tensor<3>, b: &Tensor<3>) -> Option<(Tensor<3>, Tensor<3>)> {
     let dims = a.dims();
     let [k, t, d] = dims;
     let gamma = m.gamma.val();
-    if !on(&a.device()) || dims != b.dims() || gamma.dims() != [d] || [a.dtype(), b.dtype(), gamma.dtype()] != [DType::F32; 3] {
+    if !on(&a.device()) || a.device() != b.device() || a.device() != gamma.device() || dims != b.dims() || gamma.dims() != [d] || [a.dtype(), b.dtype(), gamma.dtype()] != [DType::F32; 3] {
         return None;
     }
     let flat = |x: &Tensor<3>| x.clone().reshape([k * t, d]).into_dispatch();

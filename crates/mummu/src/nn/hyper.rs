@@ -31,6 +31,7 @@ use mummu_num::f32_from_usize;
 /// A bias-free `Linear` around a ready `[in, out]` weight (possibly packed).
 /// Building the struct directly skips `LinearConfig::init`'s random fill,
 /// which the loader would immediately overwrite.
+#[cfg(test)]
 pub(crate) fn linear_from(weight: Tensor<2>) -> Linear {
     Linear {
         weight: Param::from_tensor(weight),
@@ -134,9 +135,10 @@ pub struct HyperConnection {
 }
 
 impl HyperConnection {
-    /// Assemble from ready weights. Linear weights are burn `[in, out]`
-    /// (the GGUF row-major `[out, in]` transposed, as `linear_weight` does
-    /// for qwen35) and may be packed.
+    /// Assemble from ready weights. The projections arrive as `Linear`s, not
+    /// bare tensors: a natively held weight ([`crate::nn::kquant`]) is found
+    /// by its param's id and its tensor is only a zero placeholder, so
+    /// re-wrapping the tensor would silently multiply by zeros.
     ///
     /// # Panics
     ///
@@ -145,26 +147,26 @@ impl HyperConnection {
     #[must_use]
     pub fn from_weights(
         norm: Tensor<1>,
-        down: Tensor<2>,
-        up: Tensor<2>,
-        inject: Option<Tensor<2>>,
+        down: Linear,
+        up: Linear,
+        inject: Option<Linear>,
         hidden: usize,
         streams: usize,
         eps: f64,
     ) -> Self {
         let width = hidden * streams;
         assert_eq!(norm.dims(), [width], "hc norm is [H*E]");
-        let [d_in, rank] = down.dims();
+        let [d_in, rank] = down.weight.val().dims();
         assert_eq!(d_in, width, "hc down reads the whole residual");
-        assert_eq!(up.dims(), [rank, width], "hc up maps R back to H*E");
+        assert_eq!(up.weight.val().dims(), [rank, width], "hc up maps R back to H*E");
         if let Some(w) = &inject {
-            assert_eq!(w.dims(), [width, streams], "hc inject is H*E -> H");
+            assert_eq!(w.weight.val().dims(), [width, streams], "hc inject is H*E -> H");
         }
         Self {
             norm: Param::from_tensor(norm),
-            down: linear_from(down),
-            up: linear_from(up),
-            inject: inject.map(linear_from),
+            down,
+            up,
+            inject,
             hidden,
             streams,
             eps,
@@ -366,9 +368,9 @@ mod tests {
 
         let hc = HyperConnection::from_weights(
             t1(&norm, &device),
-            weight(&down, r, h * e, &device),
-            weight(&up, h * e, r, &device),
-            Some(weight(&inj, h, h * e, &device)),
+            linear_from(weight(&down, r, h * e, &device)),
+            linear_from(weight(&up, h * e, r, &device)),
+            Some(linear_from(weight(&inj, h, h * e, &device))),
             e,
             h,
             f64::from(eps),
@@ -406,6 +408,49 @@ mod tests {
         }
     }
 
+    /// A mixer over native k-quant sites computes what its dequantized
+    /// weights compute: the sites are found by param id, so a mixer that
+    /// re-wrapped the (zero placeholder) tensors would return zeros.
+    #[test]
+    fn a_mixer_on_native_sites_equals_its_dequantized_weights() {
+        use crate::nn::kquant::{self, KQuantWeight, Kind};
+        let device = crate::backend::cpu_device();
+        let (e, h, r) = (64, 4, 32);
+        let mut seed = 11;
+        let norm = vec![1.0; h * e];
+        let res = rand_vec(&mut seed, h * e, 1.0);
+        // (native, dequantized) halves of one fused `down | inject` matrix
+        // and an `up`, as the loader splits them.
+        let fused = KQuantWeight::new(Kind::Q80, r + h, h * e, kquant::tests::blocks(Kind::Q80, r + h, h * e)).unwrap();
+        let up = KQuantWeight::new(Kind::Q80, h * e, r, kquant::tests::blocks(Kind::Q80, h * e, r)).unwrap();
+        let parts = [fused.split_rows(0..r), up, fused.split_rows(r..r + h)];
+        let build = |native: bool| {
+            let mut l = parts.iter().map(|w| Linear {
+                weight: if native {
+                    kquant::param(w.clone(), &device, "hc-test")
+                } else {
+                    Param::from_tensor(Tensor::from_data(TensorData::new(w.dequantize_in_out(), [w.inp, w.out]), &device))
+                },
+                bias: None,
+            });
+            let (down, up, inject) = (l.next().unwrap(), l.next().unwrap(), l.next());
+            HyperConnection::from_weights(t1(&norm, &device), down, up, inject, e, h, 1e-6)
+        };
+        let run = |hc: &HyperConnection| {
+            let (m, i) = hc.mix(t3(&res, [1, 1, h * e], &device));
+            (host(m), host(i.expect("inject")))
+        };
+        let ((mn, i_n), (mf, i_f)) = (run(&build(true)), run(&build(false)));
+        assert!(mf.iter().any(|v| v.abs() > 1e-3) && i_f.iter().any(|v| v.abs() > 1e-3), "a real signal");
+        let scale = |v: &[f32]| v.iter().fold(1.0f32, |a, x| a.max(x.abs()));
+        for (a, b) in mn.iter().zip(&mf) {
+            assert!((a - b).abs() < 0.03 * scale(&mf), "mixed {a} vs {b}");
+        }
+        for (a, b) in i_n.iter().zip(&i_f) {
+            assert!((a - b).abs() < 0.03 * scale(&i_f), "inject {a} vs {b}");
+        }
+    }
+
     /// The output mixer has no inject projection and must say so rather than
     /// return a zero tensor a caller could mistake for real logits.
     #[test]
@@ -415,8 +460,8 @@ mod tests {
         let mut seed = 7;
         let hc = HyperConnection::from_weights(
             t1(&vec![1.0; h * e], &device),
-            weight(&rand_vec(&mut seed, r * h * e, 1.0), r, h * e, &device),
-            weight(&rand_vec(&mut seed, h * e * r, 1.0), h * e, r, &device),
+            linear_from(weight(&rand_vec(&mut seed, r * h * e, 1.0), r, h * e, &device)),
+            linear_from(weight(&rand_vec(&mut seed, h * e * r, 1.0), h * e, r, &device)),
             None,
             e,
             h,
@@ -485,9 +530,9 @@ mod tests {
             };
             HyperConnection::from_weights(
                 t1(&norm, &device),
-                w(&down, r, h * e),
-                w(&up, h * e, r),
-                Some(weight(&inj, h, h * e, &device)),
+                linear_from(w(&down, r, h * e)),
+                linear_from(w(&up, h * e, r)),
+                Some(linear_from(weight(&inj, h, h * e, &device))),
                 e,
                 h,
                 1e-6,

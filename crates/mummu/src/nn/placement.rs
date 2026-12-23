@@ -1,428 +1,908 @@
-//! **One placement planner for every expert pool.**
+//! **One placement plan for every model**: which weights a device holds.
 //!
-//! Every unit of an [`ExpertPool`] (a routed expert, a converted dense
-//! cluster, a conv / LSTM expert, a file-backed bank) is assigned a tier —
-//! a device (GPU VRAM, host RAM, its disk-backed home) at a precision — from
-//! measured hotness and the memory each device has free
-//! ([`crate::tier::plan_tiers`]). The plan is applied in one of two ways:
+//! Every weight's home is the host (the mapped file, or a copy that can
+//! rebuild it); device memory only caches it. So any unit can run on the
+//! host at any time, and taking one off a device needs neither an upload
+//! nor an allocation.
 //!
-//! - **staging** (every pool): a unit placed on a device other than its home
-//!   is copied there ([`ExpertPool::stage_unit`], kept until re-planned) and
-//!   the copy serves it; a unit placed home is evicted back. This is what
-//!   hot/cold placement, host-staged clusters and multi-device expert tiers
-//!   all are.
-//! - **reloading** (pools loaded from a pack): a `loader` builds the unit at
-//!   its new tier and the pool hot-swaps it.
+//! A pool row ([`Row`]: the experts of one layer) can be on a device whole,
+//! in part or not at all. Which, is one multiple-choice problem per device
+//! ([`mummu_schedule::choices`]): a row is an item, its hottest experts at a
+//! few sizes are its options, their bytes and measured seconds the price.
 //!
-//! After each request the pool's routing hits are folded into a smoothed
-//! hotness (persisted, so the next load starts from it), the planner
-//! re-plans, and a bounded batch of moves is applied once the predicted gain
-//! clears [`ExpertPool::worth_retier`]'s hysteresis — the runtime
-//! controller, the same for every pool ([`ExpertPool::placement_step`]).
+//! This module is pure: [`Problem`] turns sizes, measured costs, measured
+//! use and measured room into candidate [`Plan`]s, [`shed`] gives memory
+//! back, and [`apply`] drives a [`Devices`] in the only safe order (releases
+//! first, then one checked upload at a time). The real devices are
+//! [`crate::onboard::place`]'s; the tests use fakes.
 //!
-//! Whether placement is on, and on which devices, is [`crate::auto`]'s
-//! decision ([`crate::auto::placement_knob`]); nothing here reads a flag.
+//! The weights that are not experts (attention, norms, converted dense
+//! layers, the head) are placed by the same solve: each part of the trunk
+//! ([`crate::onboard::rehome::Part`]) is a [`Row`] of one unit, and
+//! [`Link`]s say in what order the parts run and which pool row each
+//! routes to. A row's experts can be on the device only where its router is.
+//!
+//! No layer order, layer count or memory share is fixed here: when
+//! everything fits the plan is [`Arm::All`] with nothing measured, otherwise
+//! `auto` races the candidates.
 
-use std::sync::Arc;
-
-use burn::tensor::Device;
-
-use super::{ExpertExec, ExpertPool};
-use crate::tier::{DeviceClass, ExpertCost, Precision, Tier, TierDevice, TierPlan};
-
-/// EMA weight of one request's hits in the smoothed hotness.
-pub const HOTNESS_ALPHA: f64 = 0.3;
-
-/// Moves applied per pass; the rest wait for the following passes.
-pub const MAX_MOVES: usize = 16;
-
-/// The planner state a live pool is re-tiered against.
-#[derive(Debug, Clone)]
-pub struct Retier {
-    pub devices: Vec<TierDevice>,
-    pub costs: Vec<ExpertCost>,
-    /// Smoothed hotness, one per unit (flat, layer-major).
-    pub hotness: Vec<f64>,
-    /// The plan the pool currently holds.
-    pub plan: TierPlan,
-    /// Persistence id for the raw hits (`None`: not persisted).
-    pub id: Option<String>,
+/// One pool row as the planner sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    /// Device bytes of one expert.
+    pub unit_bytes: u64,
+    pub units: usize,
+    /// Experts run per token.
+    pub k: usize,
+    /// Rows of one class (same shape and block kinds) share one [`Rates`].
+    pub class: usize,
+    /// Times a token the row runs: 1, or less for a row only drafting uses.
+    pub calls: f64,
+    /// Measured runs per token of each expert; `None`: never counted, which
+    /// is *unknown*, not cold.
+    pub uses: Option<Vec<f64>>,
 }
 
-/// One pass's moves: `(flat unit, new tier)`, plus how many the bound left
-/// pending.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Moves {
-    pub moves: Vec<(usize, Tier)>,
-    pub pending: usize,
-}
-
-/// Persisted hotness for `id` as planner input (normalized to sum 1), when
-/// it has `n` entries.
-#[must_use]
-pub fn saved_hotness(id: &str, n: usize) -> Option<Vec<f64>> {
-    let v: Vec<u64> = crate::persist::read(&format!("hotness-{id}"))
-        .and_then(|j| serde_json::from_str(&j).ok())
-        .filter(|v: &Vec<u64>| v.len() == n)?;
-    let total: u64 = v.iter().sum();
-    (total > 0).then(|| v.iter().map(|&h| h as f64 / total as f64).collect())
-}
-
-/// Predicted per-token cost of `tier` for a unit of `hotness`: its bytes at
-/// that level over the device's speed rank.
-fn cost(devices: &[TierDevice], c: &ExpertCost, hotness: f64, tier: Tier) -> f64 {
-    let bytes = c.bytes.get(&tier.precision).copied().unwrap_or(0) as f64;
-    let speed = devices.get(tier.device).map_or(1, |d| d.speed.max(1));
-    hotness * bytes / f64::from(speed)
-}
-
-impl Retier {
-    /// Fold `hits` in, re-plan, and return the moves worth making (`None`:
-    /// nothing moves, or the gain does not clear the hysteresis). The moves
-    /// are recorded on `self.plan`.
-    ///
-    /// # Errors
-    /// The planner fails (no devices, a unit fits nowhere).
-    pub fn plan_moves(&mut self, hits: &[u64]) -> Result<Option<Moves>, String> {
-        if let Some(id) = &self.id {
-            let _ = ExpertPool::persist_hits(id, hits);
-        }
-        crate::tier::smooth_hotness(&mut self.hotness, hits, HOTNESS_ALPHA);
-        let next = crate::tier::plan_tiers(&self.devices, &self.costs, &self.hotness)?;
-        let mut moves = self.plan.diff(&next);
-        if moves.is_empty() {
-            return Ok(None);
-        }
-        let h = |i: usize| self.hotness.get(i).copied().unwrap_or(0.0);
-        let (now, after) = moves.iter().fold((0.0, 0.0), |(a, b), &(i, t)| {
-            let c = &self.costs[i];
-            (a + cost(&self.devices, c, h(i), self.plan.tiers[i]), b + cost(&self.devices, c, h(i), t))
-        });
-        if !ExpertPool::worth_retier(now, after) {
-            return Ok(None);
-        }
-        let pending = moves.len().saturating_sub(MAX_MOVES);
-        moves.truncate(MAX_MOVES);
-        for &(i, t) in &moves {
-            self.plan.tiers[i] = t;
-        }
-        Ok(Some(Moves { moves, pending }))
-    }
-}
-
-/// Builds a unit `(layer, index)` at a tier (pack-backed pools).
-pub type Loader = Box<dyn FnMut(usize, usize, Tier) -> Result<Arc<dyn ExpertExec>, String> + Send>;
-
-/// One tier the planner may use.
-#[derive(Debug, Clone)]
-pub struct PlaceDevice {
-    pub tier: TierDevice,
-    /// Where a unit placed here is staged; `None`: the unit's home (where
-    /// its executor already lives — RAM, or its disk-backed bank).
-    pub device: Option<Device>,
-}
-
-/// A pool's placement: the planner state, the device of each tier, and
-/// how a move is applied.
-pub struct Placement {
-    pub retier: Retier,
-    devices: Vec<Option<Device>>,
-    loader: Option<Loader>,
-}
-
-impl std::fmt::Debug for Placement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Placement").field("retier", &self.retier).field("reloads", &self.loader.is_some()).finish()
-    }
-}
-
-/// `(layer, index)` of every unit, flat layer-major (rows may be ragged).
-fn units(pool: &ExpertPool) -> Vec<(usize, usize)> {
-    (0..pool.num_layers()).flat_map(|l| (0..pool.row_len(l)).map(move |e| (l, e))).collect()
-}
-
-/// The label precision staged plans use: a staged copy keeps its unit's
-/// own stored precision, so the planner sees one rung per device.
-const STAGE_RUNG: Precision = Precision::F32;
-
-impl Placement {
-    /// Plan `pool` over `devices` by staging (every pool): costs are each
-    /// unit's staged bytes, hotness the persisted hits under `id` (uniform
-    /// when none). The plan is applied at once.
-    ///
-    /// # Errors
-    /// The planner fails (no devices, a unit fits nowhere).
-    pub fn staged(pool: &ExpertPool, devices: Vec<PlaceDevice>, id: Option<String>) -> Result<Self, String> {
-        let us = units(pool);
-        let costs: Vec<ExpertCost> = us
-            .iter()
-            .map(|&(l, e)| ExpertCost { bytes: [(STAGE_RUNG, pool.home(l, e).stage_bytes().max(1))].into() })
-            .collect();
-        let tiers: Vec<TierDevice> = devices
-            .iter()
-            .map(|d| TierDevice { ladder: vec![STAGE_RUNG], ..d.tier.clone() })
-            .collect();
-        let hotness = id.as_deref().and_then(|i| saved_hotness(i, us.len())).unwrap_or_default();
-        let plan = crate::tier::plan_tiers(&tiers, &costs, &hotness)?;
-        let mut p = Self {
-            retier: Retier { devices: tiers, costs, hotness, plan, id },
-            devices: devices.into_iter().map(|d| d.device).collect(),
-            loader: None,
-        };
-        let all: Vec<(usize, Tier)> = p.retier.plan.tiers.iter().copied().enumerate().collect();
-        p.apply(pool, &all)?;
-        Ok(p)
-    }
-
-    /// A pack-backed pool's placement: `retier` is the plan it was loaded
-    /// with, `loader` rebuilds a unit at a new tier.
+impl Row {
     #[must_use]
-    pub fn reloading(retier: Retier, loader: Loader) -> Self {
-        let n = retier.devices.len();
-        Self { retier, devices: vec![None; n], loader: Some(loader) }
+    pub const fn bytes(&self) -> u64 {
+        self.unit_bytes * self.units as u64
     }
 
-    /// Apply `moves` to `pool`. Returns how many moved.
+    /// Expected runs of `e` per token: measured, else every expert alike.
+    #[must_use]
+    pub fn p(&self, e: usize) -> f64 {
+        match &self.uses {
+            Some(u) => u.get(e).copied().unwrap_or(0.0),
+            None => self.k as f64 / self.units.max(1) as f64,
+        }
+    }
+}
+
+/// Seconds a row of one class costs per token.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Rates {
+    /// Every expert resident (nothing crosses).
+    pub full_s: f64,
+    /// None resident: the host's work and both crossings.
+    pub host_s: f64,
+    /// A partly resident row: `a + b·hits + c·misses`.
+    pub mixed: [f64; 3],
+}
+
+impl Rates {
+    /// Nothing timed yet.
+    pub const UNKNOWN: Self = Self { full_s: f64::MAX, host_s: 0.0, mixed: [f64::MAX, 0.0, 0.0] };
+
+    /// Was everything timed that a plan for a row of `units` can use? What
+    /// was not (no room at the time, a failed upload) is never planned, so
+    /// it has to be timed again once there is room.
+    #[must_use]
+    pub fn complete(&self, units: usize) -> bool {
+        self.host_s > 0.0 && self.full_s < f64::MAX && (units <= 1 || self.mixed[0] < f64::MAX)
+    }
+
+    /// Seconds of `row` with `hits` of its experts' runs on the device.
+    #[must_use]
+    pub fn partial_s(&self, row: &Row, hits: f64) -> f64 {
+        let k = row.k as f64;
+        let [a, b, c] = self.mixed;
+        a + b * hits + c * (k - hits).max(0.0)
+    }
+
+    /// `[a, b, c]` through three timed points `(hits, seconds)` of a row
+    /// running `k` experts (least squares, every slope at least 0).
+    #[must_use]
+    pub fn fit(points: &[(f64, f64)], k: f64) -> [f64; 3] {
+        // seconds = (a + c·k) + (b - c)·hits: a line in hits. `a` and `c`
+        // are not separable at one k; what plans need is the line, so the
+        // fixed part is `a` and the slope is split as b = 0 or c = 0.
+        let n = points.len().max(1) as f64;
+        let (mx, my) = (points.iter().map(|p| p.0).sum::<f64>() / n, points.iter().map(|p| p.1).sum::<f64>() / n);
+        let sxx: f64 = points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum();
+        let sxy: f64 = points.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        let slope = if sxx > 0.0 { sxy / sxx } else { 0.0 };
+        let at0 = (my - slope * mx).max(0.0);
+        if slope <= 0.0 {
+            // Each hit saves `-slope`: that is what a miss costs.
+            let c = -slope;
+            [(at0 - c * k).max(0.0), 0.0, c]
+        } else {
+            [at0, slope, 0.0]
+        }
+    }
+}
+
+/// How much of a model's rows is on the devices, by kind: what auto races
+/// and saves. The expert lists follow from it, the measured use and the
+/// room there is, so a saved arm still fits when either has changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Arm {
+    /// Everything fits: everything is there, nothing measured or raced.
+    All,
+    /// The cheapest plan by the measured costs: a row whole, in part or not
+    /// at all, whichever pays best.
+    Mixed,
+    /// Rows whole or not at all.
+    Whole,
+    /// Rows in part or not at all.
+    Hot,
+    /// The whole trunk, then the rows that pay most: a part timed alone does
+    /// not show what the parts around it save, so this is worth a race.
+    Trunk,
+    /// No row on a device.
+    Host,
+}
+
+/// The arms auto times, in a fixed order (their place is what it saves).
+/// The first allows every option, so it is the best by prediction.
+pub const RACED: [Arm; 5] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Trunk, Arm::Host];
+
+/// Where every row goes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    pub arm: Arm,
+    /// Per row: the device and the experts resident there, ascending.
+    pub rows: Held,
+    /// Predicted seconds per token of the rows (0 when nothing was
+    /// measured, i.e. [`Arm::All`]).
+    pub predicted_s: f64,
+}
+
+impl Plan {
+    /// Rows wholly resident.
+    #[must_use]
+    pub fn whole(&self, rows: &[Row]) -> usize {
+        self.rows.iter().zip(rows).filter(|(h, r)| h.as_ref().is_some_and(|(_, e)| e.len() == r.units)).count()
+    }
+
+    /// Experts resident in rows that are not whole.
+    #[must_use]
+    pub fn slots(&self, rows: &[Row]) -> usize {
+        self.rows.iter().zip(rows).filter_map(|(h, r)| h.as_ref().map(|(_, e)| e.len()).filter(|n| *n < r.units)).sum()
+    }
+}
+
+/// Row bytes `held` keeps on device `d`.
+#[must_use]
+pub fn held_bytes(held: &[Option<(usize, Vec<u16>)>], rows: &[Row], d: usize) -> u64 {
+    held.iter().zip(rows).filter_map(|(h, r)| h.as_ref().filter(|(at, _)| *at == d).map(|(_, e)| e.len() as u64 * r.unit_bytes)).sum()
+}
+
+/// Share of the rows' runs that `held` serves from a device.
+#[must_use]
+pub fn hit_rate(held: &[Option<(usize, Vec<u16>)>], rows: &[Row]) -> f64 {
+    let (mut hit, mut all) = (0.0, 0.0);
+    for (h, r) in held.iter().zip(rows) {
+        all += (0..r.units).map(|e| r.p(e)).sum::<f64>();
+        hit += h.as_ref().map_or(0.0, |(_, on)| on.iter().map(|&e| r.p(usize::from(e))).sum::<f64>());
+    }
+    if all > 0.0 { hit / all } else { 0.0 }
+}
+
+/// Seconds per token of `rows` held as `held`.
+#[must_use]
+pub fn predict(rows: &[Row], rates: &[Rates], held: &[Option<(usize, Vec<u16>)>]) -> f64 {
+    rows.iter().zip(held).map(|(r, h)| row_s(r, &rates[r.class], h.as_ref().map_or(&[], |(_, e)| e))).sum()
+}
+
+fn row_s(row: &Row, rates: &Rates, on: &[u16]) -> f64 {
+    row.calls
+        * if on.is_empty() {
+        rates.host_s
+    } else if on.len() == row.units {
+        rates.full_s
+    } else {
+        // The fit may say a part beats the whole; the whole does the same
+        // launch without the host's half.
+        rates.partial_s(row, on.iter().map(|&e| row.p(usize::from(e))).sum()).max(rates.full_s.min(rates.host_s))
+    }
+}
+
+/// One step of the trunk, in the order the steps run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Link {
+    /// The trunk part, an index into [`Problem::rows`] (one unit). Its
+    /// [`Rates::host_s`] is the whole step on the host, its pool row's
+    /// experts included; its [`Rates::full_s`] is the part alone.
+    pub part: usize,
+    /// The pool row the step routes to, an index into [`Problem::rows`].
+    pub row: Option<usize>,
+}
+
+/// Everything a plan is made from.
+#[derive(Debug, Clone, Copy)]
+pub struct Problem<'a> {
+    pub rows: &'a [Row],
+    /// The trunk's steps; empty: the trunk is on the device already and
+    /// only rows are placed.
+    pub links: &'a [Link],
+    /// Seconds one value takes between the host and the device.
+    pub cross_s: f64,
+    /// Bytes each device may give to rows, everything else already out.
+    pub rooms: &'a [u64],
+}
+
+/// Sizes a partly resident row is offered at: every `1 / PART_STEPS` of it.
+const PART_STEPS: usize = 16;
+
+/// The budget's grain in the solve: fine enough that rounding costs less
+/// than an expert, coarse enough that 40 rows solve in milliseconds.
+fn grain(room: u64) -> u64 {
+    (room / 8192).max(1 << 20)
+}
+
+impl Problem<'_> {
+    /// Does everything fit? Then the only plan is [`Arm::All`].
+    #[must_use]
+    pub fn all(&self) -> Option<Plan> {
+        let mut left = self.rooms.to_vec();
+        let mut rows = Vec::with_capacity(self.rows.len());
+        for r in self.rows {
+            let d = left.iter().position(|&b| b >= r.bytes())?;
+            left[d] -= r.bytes();
+            rows.push(Some((d, every(r))));
+        }
+        Some(Plan { arm: Arm::All, rows, predicted_s: 0.0 })
+    }
+
+    /// What `arm` lets row `r` be: nothing resident first, then its hottest
+    /// experts, then all. Options that cost no less than staying home are
+    /// left out.
+    fn options(r: &Row, rates: &Rates, arm: Arm) -> Vec<Vec<u16>> {
+        let mut out = vec![Vec::new()];
+        if matches!(arm, Arm::Mixed | Arm::Hot | Arm::Trunk) {
+            let mut hot = every(r);
+            hot.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
+            let mut sizes: Vec<usize> = (1..PART_STEPS).map(|i| r.units * i / PART_STEPS).filter(|&n| n > 0 && n < r.units).collect();
+            sizes.dedup();
+            out.extend(sizes.into_iter().map(|n| {
+                let mut on = hot[..n].to_vec();
+                on.sort_unstable();
+                on
+            }));
+        }
+        if matches!(arm, Arm::Mixed | Arm::Whole | Arm::Trunk | Arm::All) {
+            out.push(every(r));
+        }
+        out.retain(|on| on.is_empty() || row_s(r, rates, on) < row_s(r, rates, &[]));
+        out
+    }
+
+    /// The plan of `arm` for the room there is now:
+    /// [`mummu_schedule::choices::place_choices`] over one item per row, a
+    /// device at a time (the rows one device leaves home are offered to the
+    /// next).
+    ///
+    /// The solver adds costs as if devices took turns; here the host and
+    /// the device overlap, but only inside a row, and a row's cost was
+    /// timed that way ([`Rates::mixed`]).
+    #[must_use]
+    pub fn solve(&self, arm: Arm, rates: &[Rates]) -> Plan {
+        use mummu_schedule::choices::{Choice, Item, place_choices};
+        if let (Arm::All, Some(p)) = (arm, self.all()) {
+            return p;
+        }
+        if !self.links.is_empty() {
+            return self.solve_links(arm, rates);
+        }
+        let mut held: Held = vec![None; self.rows.len()];
+        for (d, &room) in self.rooms.iter().enumerate() {
+            let open: Vec<usize> = (0..self.rows.len()).filter(|&l| held[l].is_none()).collect();
+            let options: Vec<Vec<Vec<u16>>> = open.iter().map(|&l| Self::options(&self.rows[l], &rates[self.rows[l].class], arm)).collect();
+            let items: Vec<Item> = open
+                .iter()
+                .zip(&options)
+                .map(|(&l, os)| {
+                    let r = &self.rows[l];
+                    let choice = |on: &Vec<u16>| Choice { bytes: on.len() as u64 * r.unit_bytes, cost_ms: row_s(r, &rates[r.class], on) * 1e3 };
+                    Item { name: format!("row {l}"), options: os.iter().map(choice).collect() }
+                })
+                .collect();
+            for ((&l, mut os), o) in open.iter().zip(options).zip(place_choices(&items, room, grain(room)).chosen) {
+                let on = os.swap_remove(o);
+                held[l] = (!on.is_empty()).then_some((d, on));
+            }
+        }
+        let predicted_s = predict(self.rows, rates, &held);
+        Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s }
+    }
+
+    /// [`Self::solve`] when the trunk is placed too: one item per step of
+    /// [`mummu_schedule::choices::place_chain`], on the host as a whole, or
+    /// its part on the device with any of its row's options.
+    fn solve_links(&self, arm: Arm, rates: &[Rates]) -> Plan {
+        use mummu_schedule::choices::{ChainItem, Choice, Sided, granule, place_chain};
+        let room = self.rooms.first().copied().unwrap_or(0);
+        let rate = |r: usize| (&self.rows[r], &rates[self.rows[r].class]);
+        // Only when there is room for all of it: else it is Mixed's to say
+        // what spills.
+        let trunk: u64 = self.links.iter().map(|l| self.rows[l.part].bytes()).sum();
+        let stay = arm != Arm::Trunk || trunk > room || self.links.iter().any(|l| rate(l.part).1.full_s >= f64::MAX);
+        let options: Vec<Vec<(bool, Vec<u16>, u64, f64)>> = self
+            .links
+            .iter()
+            .map(|l| {
+                let (part, pr) = rate(l.part);
+                let mut out = Vec::new();
+                if arm != Arm::Host && pr.full_s < f64::MAX {
+                    let here = part.calls * pr.full_s;
+                    match l.row {
+                        None => out.push((true, Vec::new(), part.bytes(), here)),
+                        Some(r) => {
+                            let (row, rr) = rate(r);
+                            out.extend(Self::options(row, rr, arm).into_iter().map(|on| {
+                                let (b, s) = (on.len() as u64 * row.unit_bytes, row_s(row, rr, &on));
+                                (true, on, part.bytes() + b, here + s)
+                            }));
+                        }
+                    }
+                }
+                if stay {
+                    out.push((false, Vec::new(), 0, part.calls * pr.host_s));
+                }
+                out
+            })
+            .collect();
+        let items: Vec<ChainItem> = self
+            .links
+            .iter()
+            .zip(&options)
+            .map(|(l, os)| ChainItem {
+                name: format!("part {}", l.part),
+                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0 }).collect(),
+            })
+            // Token ids come from the host and the sampler reads the logits
+            // there: both ends of the chain are on it.
+            .collect();
+        let end = |name: &str| ChainItem { name: name.into(), options: vec![Sided { choice: Choice { bytes: 0, cost_ms: 0.0 }, on_card: false }] };
+        let chain: Vec<ChainItem> = std::iter::once(end("ids")).chain(items).chain(std::iter::once(end("logits"))).collect();
+        let g = granule(options.iter().flatten().map(|o| o.2), room, 8192);
+        let plan = place_chain(&chain, self.cross_s * 1e3, room, g);
+        let mut held: Held = vec![None; self.rows.len()];
+        for ((l, mut os), o) in self.links.iter().zip(options).zip(&plan.chosen[1..]) {
+            let (on_card, on, ..) = os.swap_remove(*o);
+            held[l.part] = on_card.then(|| (0, vec![0]));
+            if let Some(r) = l.row.filter(|_| !on.is_empty()) {
+                held[r] = Some((0, on));
+            }
+        }
+        Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s: plan.cost_ms / 1e3 }
+    }
+
+    /// Seconds per token with `held` on the devices.
+    #[must_use]
+    pub fn predict(&self, rates: &[Rates], held: &[Option<(usize, Vec<u16>)>]) -> f64 {
+        if self.links.is_empty() {
+            return predict(self.rows, rates, held);
+        }
+        let (mut s, mut side) = (0.0, false);
+        for l in self.links {
+            let (part, on) = (&self.rows[l.part], held[l.part].is_some());
+            let r = &rates[part.class];
+            s += part.calls * if on { r.full_s } else { r.host_s };
+            if let Some(i) = l.row.filter(|_| on) {
+                s += row_s(&self.rows[i], &rates[self.rows[i].class], held[i].as_ref().map_or(&[], |(_, e)| e));
+            }
+            s += if on == side { 0.0 } else { self.cross_s };
+            side = on;
+        }
+        s + if side { self.cross_s } else { 0.0 }
+    }
+
+    /// The items to give up so that device `d` gets `need` bytes back
+    /// ([`shed`]): a part that leaves takes its row's experts along.
+    #[must_use]
+    pub fn shed(&self, rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
+        let mut out = shed(self.rows, rates, held, d, need);
+        for l in self.links {
+            if let Some(r) = l.row.filter(|r| out.contains(&l.part) && held[*r].is_some() && !out.contains(r)) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The plans worth timing, the best predicted first ([`RACED`]'s order):
+    /// without those that put the same experts in the same places as an
+    /// earlier one, and without the host's when it is predicted slower than
+    /// [`HOST_MARGIN`] times the best.
+    #[must_use]
+    pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
+        let mut out: Vec<Plan> = Vec::new();
+        for arm in RACED {
+            let p = self.solve(arm, rates);
+            let far = arm == Arm::Host && out.first().is_some_and(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
+            if !far && out.iter().all(|q| q.rows != p.rows) {
+                out.push(p);
+            }
+        }
+        out
+    }
+}
+
+/// The plan for `rows` in `rooms`: everything when it fits, and then
+/// `rates` is never asked; else `arm` at those costs.
+pub fn decide(rows: &[Row], rooms: &[u64], arm: Arm, rates: impl FnOnce() -> Vec<Rates>) -> Plan {
+    let p = Problem { rows, links: &[], cross_s: 0.0, rooms };
+    p.all().unwrap_or_else(|| p.solve(arm, &rates()))
+}
+
+/// Tokens the measured use is expected to hold for: what an upload has to be
+/// repaid in.
+pub const HORIZON: f64 = HALF_LIFE;
+
+/// A move must repay its uploads this many times over: counts are samples,
+/// and a tie must not move back and forth.
+pub const MOVE_MARGIN: f64 = 2.0;
+
+/// Does going from `held` to `want` repay its uploads at `upload_bps` bytes
+/// per second?
+#[must_use]
+pub fn repays(p: &Problem<'_>, rates: &[Rates], held: &[Option<(usize, Vec<u16>)>], want: &[Option<(usize, Vec<u16>)>], upload_bps: f64) -> bool {
+    let rows = p.rows;
+    let saves = p.predict(rates, held) - p.predict(rates, want);
+    let sent: u64 = want.iter().zip(held).zip(rows).filter(|((w, h), _)| w != h).map(|((w, _), r)| w.as_ref().map_or(0, |(_, e)| e.len() as u64 * r.unit_bytes)).sum();
+    upload_bps > 0.0 && saves * HORIZON > MOVE_MARGIN * sent as f64 / upload_bps
+}
+
+/// The host-only plan is raced when predicted within this factor of the
+/// best: farther off, timing it cannot change the pick.
+pub const HOST_MARGIN: f64 = 1.5;
+
+fn every(r: &Row) -> Vec<u16> {
+    (0..r.units).map(|e| u16::try_from(e).unwrap_or(u16::MAX)).collect()
+}
+
+/// The devices a plan is applied to.
+pub trait Devices {
+    /// Bytes device `d` can take right now beyond what it holds, its
+    /// reserve already out. `None`: nothing will say, so nothing is put.
+    fn room(&mut self, d: usize) -> Option<u64>;
+    /// Upload `experts` of `row` to `d` and confirm they landed.
     ///
     /// # Errors
-    /// The loader fails (the moves before it stay applied).
-    pub fn apply(&mut self, pool: &ExpertPool, moves: &[(usize, Tier)]) -> Result<usize, String> {
-        let us = units(pool);
-        for (n, &(flat, tier)) in moves.iter().enumerate() {
-            let Some(&(l, e)) = us.get(flat) else { continue };
-            if let Some(load) = self.loader.as_mut() {
-                let next = load(l, e, tier).map_err(|err| format!("after {n} moves: {err}"))?;
-                drop(pool.swap(l, e, next));
+    /// They did not: the row must then hold nothing on `d`.
+    fn put(&mut self, d: usize, row: usize, experts: &[u16]) -> Result<(), String>;
+    /// Drop every expert of `row` from the devices.
+    fn release(&mut self, row: usize);
+    /// Every release is done: hand the memory back before anything arrives.
+    fn settle(&mut self) {}
+}
+
+/// What is on the devices: per row its device and residents.
+pub type Held = Vec<Option<(usize, Vec<u16>)>>;
+
+/// Bring `held` to `want`. Everything leaving goes first; then each row is
+/// uploaded only if the room read just before it says it fits. The first
+/// row that does not fit, or whose upload is not confirmed, stops the
+/// arrivals: it and the rest stay home, which always runs. Returns the
+/// reason when it stopped early.
+///
+/// # Errors
+/// Never fails as a whole; the `Err` names what stopped the arrivals.
+pub fn apply(devs: &mut dyn Devices, rows: &[Row], held: &mut Held, want: &[Option<(usize, Vec<u16>)>]) -> Result<(), String> {
+    held.resize(rows.len(), None);
+    let mut left = false;
+    for l in 0..rows.len() {
+        if held[l].is_some() && held[l] != want[l] {
+            devs.release(l);
+            held[l] = None;
+            left = true;
+        }
+    }
+    if left {
+        devs.settle();
+    }
+    for (l, w) in want.iter().enumerate() {
+        let Some((d, on)) = w else { continue };
+        if held[l].is_some() || on.is_empty() {
+            continue;
+        }
+        let need = on.len() as u64 * rows[l].unit_bytes;
+        let room = devs.room(*d).unwrap_or(0);
+        if need > room {
+            return Err(format!("row {l} needs {need} bytes, device {d} has room for {room}"));
+        }
+        devs.put(*d, l, on).map_err(|e| format!("row {l}: {e}"))?;
+        held[l] = Some((*d, on.clone()));
+    }
+    Ok(())
+}
+
+/// The rows to give up so that device `d` gets `need` bytes back: the least
+/// seconds lost per byte first.
+#[must_use]
+pub fn shed(rows: &[Row], rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
+    let mut on: Vec<(f64, usize, u64)> = rows
+        .iter()
+        .zip(held)
+        .enumerate()
+        .filter_map(|(l, (r, h))| {
+            let (at, e) = h.as_ref()?;
+            let bytes = e.len() as u64 * r.unit_bytes;
+            // Without rates (everything fitted) every byte is worth the same.
+            let c = rates.get(r.class);
+            (*at == d).then(|| (c.map_or(0.0, |c| (row_s(r, c, &[]) - row_s(r, c, e)) / bytes.max(1) as f64), l, bytes))
+        })
+        .collect();
+    on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut freed = 0;
+    on.into_iter()
+        .take_while(|x| {
+            let more = freed < need;
+            freed += x.2;
+            more
+        })
+        .map(|x| x.1)
+        .collect()
+}
+
+/// Measured use of every row's experts, fading so that it follows the
+/// traffic: counts weigh half after [`HALF_LIFE`] tokens.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Usage {
+    /// Per row, faded runs of each expert.
+    pub runs: Vec<Vec<f64>>,
+    /// Per row, faded tokens those runs were counted over.
+    pub tokens: Vec<f64>,
+}
+
+/// Tokens after which a count weighs half.
+pub const HALF_LIFE: f64 = 4096.0;
+
+impl Usage {
+    /// Fold in the counts since the last call: `runs[row][expert]` over
+    /// `tokens[row]` counted tokens. A row without tokens is untouched.
+    pub fn fold(&mut self, runs: &[Vec<u64>], tokens: &[u64]) {
+        self.runs.resize_with(runs.len(), Vec::new);
+        self.tokens.resize(runs.len(), 0.0);
+        for (l, (new, &t)) in runs.iter().zip(tokens).enumerate() {
+            if t == 0 {
                 continue;
             }
-            match self.devices.get(tier.device).cloned().flatten() {
-                Some(dev) => {
-                    pool.stage_unit(l, e, &dev, true);
-                    pool.set_hot(l, e, true);
-                }
-                None => {
-                    pool.set_hot(l, e, false);
-                    pool.evict_unit(l, e);
-                }
+            let t = t as f64;
+            let fade = 0.5f64.powf(t / HALF_LIFE);
+            self.runs[l].resize(new.len(), 0.0);
+            for (a, &n) in self.runs[l].iter_mut().zip(new) {
+                *a = *a * fade + n as f64;
             }
-        }
-        Ok(moves.len())
-    }
-
-    /// One controller pass over `hits`: re-plan and apply what is worth it.
-    ///
-    /// # Errors
-    /// The planner or the loader fails.
-    pub fn step(&mut self, pool: &ExpertPool, hits: &[u64]) -> Result<Option<Moves>, String> {
-        let Some(m) = self.retier.plan_moves(hits)? else { return Ok(None) };
-        self.apply(pool, &m.moves)?;
-        Ok(Some(m))
-    }
-}
-
-/// Tier a dense FFN's clusters across devices one by one (rather than
-/// placing whole layers)? Only when the FFN is **selective** — its pool runs
-/// a tuned keep-fraction below 1 (or is routed): a dense layer touches every
-/// cluster each token, so splitting it adds a device crossing and saves
-/// nothing (measured 24.7 s/token clustered against 4.8 whole-layer on the
-/// 27B). The serve-side placement asks this instead of a flag.
-#[must_use]
-pub const fn cluster_tiers(selective: bool) -> bool {
-    selective
-}
-
-/// The two-tier staged plan every pool can use: `fast` (a device copies go
-/// to, within `budget_bytes`) over the units' homes.
-#[must_use]
-pub fn fast_and_home(fast: Device, budget_bytes: u64) -> Vec<PlaceDevice> {
-    let class = if crate::backend::is_flex(&fast) { DeviceClass::Cpu } else { DeviceClass::DiscreteGpu };
-    vec![
-        PlaceDevice {
-            tier: TierDevice {
-                name: "fast".into(),
-                class,
-                ladder: vec![STAGE_RUNG],
-                preload_units: 0,
-                budget_bytes,
-                speed: 2,
-            },
-            device: Some(fast),
-        },
-        PlaceDevice {
-            tier: TierDevice {
-                name: "home".into(),
-                class: DeviceClass::Cpu,
-                ladder: vec![STAGE_RUNG],
-                preload_units: 0,
-                budget_bytes: u64::MAX,
-                speed: 1,
-            },
-            device: None,
-        },
-    ]
-}
-
-impl ExpertPool {
-    /// Attach `p` as this pool's placement (replacing and undoing any
-    /// previous one).
-    pub fn attach_placement(&self, p: Placement) {
-        self.detach_placement();
-        *self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
-    }
-
-    /// Drop the placement: every staged unit goes home.
-    pub fn detach_placement(&self) {
-        let had = self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        if had.is_some_and(|p| p.loader.is_none()) {
-            for (l, e) in units(self) {
-                self.set_hot(l, e, false);
-                self.evict_unit(l, e);
-            }
+            self.tokens[l] = self.tokens[l] * fade + t;
         }
     }
 
-    /// Take off the placement this pool was loaded with (its moves reload
-    /// units); `None`, and nothing changed, for a staged one or none.
-    pub fn take_loaded_placement(&self) -> Option<Placement> {
-        let mut g = self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.as_ref().is_some_and(|p| p.loader.is_some()) { g.take() } else { None }
-    }
-
-    /// Is a placement attached?
+    /// Runs per token of `row`'s experts; `None`: never counted.
     #[must_use]
-    pub fn placed(&self) -> bool {
-        self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+    pub fn per_token(&self, row: usize) -> Option<Vec<f64>> {
+        let t = self.tokens.get(row).copied().filter(|t| *t > 0.0)?;
+        Some(self.runs[row].iter().map(|r| r / t).collect())
     }
 
-    /// The runtime controller: call after each request. Folds the routing
-    /// hits since the last call into the placement's hotness and applies the
-    /// moves worth making. No-op without a placement.
-    ///
-    /// # Errors
-    /// The planner or the loader fails.
-    pub fn placement_step(&self) -> Result<Option<Moves>, String> {
-        let mut g = self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(p) = g.as_mut() else { return Ok(None) };
-        let hits = self.take_hits();
-        p.step(self, &hits)
-    }
-
-    /// The current plan's tiers (`None`: no placement).
+    /// Does it describe rows of these sizes?
     #[must_use]
-    pub fn placement_plan(&self) -> Option<TierPlan> {
-        self.placement.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|p| p.retier.plan.clone())
+    pub fn fits(&self, units: &[usize]) -> bool {
+        self.runs.len() == units.len() && self.runs.iter().zip(units).all(|(r, n)| r.is_empty() || r.len() == *n)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
-    fn dev(speed: u32, budget: u64) -> TierDevice {
-        TierDevice {
-            name: format!("d{speed}"),
-            class: DeviceClass::Cpu,
-            ladder: vec![Precision::Q8],
-            preload_units: 0,
-            budget_bytes: budget,
-            speed,
+    const MIB: u64 = 1 << 20;
+
+    fn rates() -> Rates {
+        // A resident row 1 ms, a host row 4 ms; a mixed row pays 1.2 ms
+        // for being mixed, then 0.05 a hit and 0.7 a miss.
+        Rates { full_s: 1.0e-3, host_s: 4.0e-3, mixed: [1.2e-3, 0.05e-3, 0.7e-3] }
+    }
+
+    fn row(units: usize, k: usize) -> Row {
+        Row { unit_bytes: MIB, units, k, class: 0, calls: 1.0, uses: None }
+    }
+
+    /// A row whose first `hot` experts take `share` of its runs, rotated
+    /// by `at`.
+    fn skewed(units: usize, k: usize, hot: usize, share: f64, at: usize) -> Row {
+        let mut u = vec![0.0; units];
+        for e in 0..units {
+            let n = if e < hot { share / hot as f64 } else { (1.0 - share) / (units - hot) as f64 };
+            u[(e + at) % units] = n * k as f64;
         }
+        Row { uses: Some(u), ..row(units, k) }
     }
 
-    fn setup() -> Retier {
-        let devices = vec![dev(10, 100), dev(1, 1_000)];
-        let costs: Vec<ExpertCost> =
-            (0..4).map(|_| ExpertCost { bytes: BTreeMap::from([(Precision::Q8, 100)]) }).collect();
-        let hotness = vec![1.0, 0.0, 0.0, 0.0];
-        let plan = crate::tier::plan_tiers(&devices, &costs, &hotness).unwrap();
-        Retier { devices, costs, hotness, plan, id: None }
+    /// Fake cards: bytes held per device, checked at every step.
+    struct Fake {
+        rooms: Vec<u64>,
+        rows: Vec<Row>,
+        on: Held,
+        puts: usize,
+        /// This row's upload fails without a word; the check finds it.
+        silent: Option<usize>,
     }
 
-    #[test]
-    fn a_big_shift_moves_and_a_small_one_does_not() {
-        let mut r = setup();
-        assert_eq!(r.plan.tiers[0].device, 0, "the hot unit starts fast");
-        assert!(r.plan_moves(&[10, 1, 1, 1]).unwrap().is_none());
-        let mut moved = None;
-        for _ in 0..8 {
-            if let Some(m) = r.plan_moves(&[0, 0, 0, 100]).unwrap() {
-                moved = Some(m);
-                break;
+    impl Fake {
+        fn new(rooms: &[u64], rows: &[Row]) -> Self {
+            Self { rooms: rooms.to_vec(), rows: rows.to_vec(), on: vec![None; rows.len()], puts: 0, silent: None }
+        }
+        fn check(&self) {
+            for (d, &room) in self.rooms.iter().enumerate() {
+                let have = held_bytes(&self.on, &self.rows, d);
+                assert!(have <= room, "device {d}: {have} of {room}");
             }
         }
-        let m = moved.expect("a decisive shift re-tiers");
-        assert!(m.moves.iter().any(|&(i, t)| i == 3 && t.device == 0), "{m:?}");
-        assert_eq!(r.plan.tiers[3].device, 0);
     }
 
-    struct Fake(Tier);
-    impl ExpertExec for Fake {
-        fn tier(&self) -> Tier {
-            self.0
+    impl Devices for Fake {
+        fn room(&mut self, d: usize) -> Option<u64> {
+            Some(self.rooms[d].saturating_sub(held_bytes(&self.on, &self.rows, d)))
         }
-        fn resident_bytes(&self) -> u64 {
-            0
+        fn put(&mut self, d: usize, row: usize, experts: &[u16]) -> Result<(), String> {
+            assert!(self.on[row].is_none(), "row {row}: a second copy");
+            if self.silent == Some(row) {
+                return Err("read back nothing".into());
+            }
+            self.on[row] = Some((d, experts.to_vec()));
+            self.puts += 1;
+            self.check();
+            Ok(())
         }
-        fn run(&self, _x: &[f32], _r: usize, _h: usize) -> Vec<f32> {
-            Vec::new()
+        fn release(&mut self, row: usize) {
+            self.on[row] = None;
         }
     }
 
     #[test]
-    fn reloading_moves_swap_slots() {
-        let t0 = Tier { device: 1, precision: Precision::Q8 };
-        let t1 = Tier { device: 0, precision: Precision::Q8 };
-        let pool = ExpertPool::new(vec![
-            (0..2).map(|_| Arc::new(Fake(t0)) as Arc<dyn ExpertExec>).collect(),
-            (0..2).map(|_| Arc::new(Fake(t0)) as Arc<dyn ExpertExec>).collect(),
-        ]);
-        let mut p = Placement::reloading(setup(), Box::new(|_, _, t| Ok(Arc::new(Fake(t)) as Arc<dyn ExpertExec>)));
-        let n = p.apply(&pool, &[(3, t1)]).unwrap();
-        assert_eq!(n, 1);
-        assert_eq!(pool.get(1, 1).tier(), t1);
-        assert_eq!(pool.get(0, 0).tier(), t0);
-    }
-
-    fn weights(seed: f32, device: &Device) -> super::super::ExpertWeights {
-        use burn::module::Param;
-        use burn::tensor::{Tensor, TensorData};
-        let t = |r: usize, c: usize, k: f32| {
-            let v: Vec<f32> = (0..r * c).map(|i| ((i as f32 + k) * 0.37).sin() * 0.5).collect();
-            Param::from_tensor(Tensor::<2>::from_data(TensorData::new(v, [r, c]), (device, crate::backend::float_dtype(device))))
+    fn everything_fits_is_all_without_a_probe() {
+        let rows = vec![row(8, 2); 4];
+        let mut probes = 0;
+        let mut plan = |room: u64| {
+            decide(&rows, &[room], Arm::Mixed, || {
+                probes += 1;
+                vec![rates()]
+            })
         };
-        super::super::ExpertWeights { gate: t(4, 6, seed), up: t(4, 6, seed + 1.0), down: t(6, 4, seed + 2.0) }
+        let all = plan(32 * MIB);
+        assert_eq!((all.arm, all.whole(&rows)), (Arm::All, 4));
+        let less = plan(32 * MIB - 1);
+        assert_eq!((less.arm, less.whole(&rows)), (Arm::Mixed, 3), "one byte short");
+        assert_eq!(probes, 1, "measured only when something has to stay home");
+        let (mut f, mut held) = (Fake::new(&[32 * MIB], &rows), Vec::new());
+        apply(&mut f, &rows, &mut held, &all.rows).unwrap();
+        apply(&mut f, &rows, &mut held, &all.rows).unwrap();
+        assert_eq!(f.puts, 4, "what is there already is not sent again");
     }
 
     #[test]
-    fn staged_placement_never_changes_the_result() {
-        let device = crate::backend::cpu_device();
-        let tier = Tier { device: 0, precision: Precision::F32 };
-        let pool = ExpertPool::new(vec![
-            (0..3)
-                .map(|e| Arc::new(super::super::DeviceExpert::new(weights(e as f32, &device), device.clone(), tier, 100)) as Arc<dyn ExpertExec>)
-                .collect(),
-        ]);
-        assert!(pool.stageable());
-        let x: Vec<f32> = (0..8).map(|i| i as f32 * 0.1 - 0.3).collect();
-        let want: Vec<Vec<f32>> = (0..3).map(|e| pool.get(0, e).run(&x, 2, 4)).collect();
-        // Room for one unit in the fast tier.
-        let p = Placement::staged(&pool, fast_and_home(device.clone(), 150), None).unwrap();
-        pool.attach_placement(p);
-        let placed = (0..3).filter(|&e| pool.is_hot(0, e)).count();
-        assert_eq!(placed, 1, "one unit fits the fast tier");
-        assert_eq!(pool.staged_bytes(), 100);
-        for e in 0..3 {
-            assert_eq!(pool.get(0, e).run(&x, 2, 4), want[e], "unit {e} placed or not");
+    fn uniform_use_takes_whole_rows_and_skewed_use_splits() {
+        let room = [32 * MIB]; // 2 of 4 rows
+        let even = vec![row(16, 4); 4];
+        let p = Problem { rows: &even, links: &[], cross_s: 0.0, rooms: &room };
+        let best = &p.candidates(&[rates()])[0];
+        assert_eq!((best.whole(&even), best.slots(&even)), (2, 0), "{best:?}");
+        // 8 of 16 experts do 98% of the runs of every row.
+        let hot = vec![skewed(16, 4, 8, 0.98, 3); 4];
+        let p = Problem { rows: &hot, links: &[], cross_s: 0.0, rooms: &room };
+        let c = p.candidates(&[rates()]);
+        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (0, 32), "{:?}", c[0]);
+        assert!(c.iter().any(|x| x.whole(&hot) == 2), "whole rows are raced too");
+        let e = &c[0].rows[0].as_ref().unwrap().1;
+        assert_eq!(e, &(3..11).collect::<Vec<u16>>(), "the used ones");
+    }
+
+    #[test]
+    fn a_plan_never_loses_to_the_host_by_its_own_numbers() {
+        // Being mixed costs more than the few hits save.
+        let r = Rates { mixed: [3.98e-3, 0.0, 0.1e-3], ..rates() };
+        let rows = vec![skewed(16, 4, 4, 0.9, 0); 4];
+        let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[8 * MIB] };
+        let s = p.solve(Arm::Hot, &[r]);
+        assert_eq!(s.slots(&rows), 0, "a row that does not pay holds nothing: {s:?}");
+        assert!(p.candidates(&[r]).iter().all(|c| c.predicted_s <= 4.0 * r.host_s + 1e-12));
+    }
+
+    #[test]
+    fn a_longer_context_holds_fewer_experts() {
+        let rows = vec![skewed(16, 4, 8, 0.9, 0); 4];
+        let held = |room: u64| held_bytes(&Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[room * MIB] }.solve(Arm::Mixed, &[rates()]).rows, &rows, 0);
+        assert!(held(20) < held(40));
+    }
+
+    #[test]
+    fn a_row_only_drafting_runs_waits_for_the_others() {
+        let mut rows = vec![row(16, 4); 3];
+        rows[0].calls = 0.0;
+        let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[32 * MIB] }.solve(Arm::Mixed, &[rates()]);
+        assert!(p.rows[0].is_none() && p.whole(&rows) == 2, "{p:?}");
+    }
+
+    #[test]
+    fn hot_experts_move_in_and_cold_ones_out() {
+        let mut usage = Usage::default();
+        let units = 16;
+        let counts = |hot: std::ops::Range<usize>| -> Vec<Vec<u64>> { vec![(0..units).map(|e| if hot.contains(&e) { 100 } else { 1 }).collect(); 2] };
+        let to_rows = |u: &Usage| -> Vec<Row> { (0..2).map(|l| Row { uses: u.per_token(l), ..row(units, 4) }).collect() };
+        // Nothing measured: cost alone, slots pool into whole rows.
+        let rows = to_rows(&usage);
+        assert!(rows[0].uses.is_none());
+        let room = [16 * MIB];
+        let first = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }.candidates(&[rates()])[0].clone();
+        assert_eq!(first.whole(&rows), 1);
+        // Counts arrive: the hottest half of both rows beats one whole row.
+        usage.fold(&counts(0..8), &[200, 200]);
+        let rows = to_rows(&usage);
+        let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room };
+        let then = p.candidates(&[rates()])[0].clone();
+        assert!(then.predicted_s < predict(&rows, &[rates()], &first.rows), "use improves the plan");
+        assert_eq!(then.slots(&rows), 16);
+        let (mut f, mut held) = (Fake::new(&room, &rows), Vec::new());
+        apply(&mut f, &rows, &mut held, &then.rows).unwrap();
+        // The traffic flips: residency follows within a few half-lives.
+        let bps = 10.0 * (1u64 << 30) as f64;
+        let mut step = |usage: &mut Usage, hot: std::ops::Range<usize>, extra: u64| {
+            let mut c = counts(hot);
+            c[0][2] += extra;
+            usage.fold(&c, &[200, 200]);
+            let rows = to_rows(usage);
+            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }.solve(Arm::Mixed, &[rates()]);
+            let go = repays(&Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }, &[rates()], &held, &p.rows, bps);
+            if go {
+                apply(&mut f, &rows, &mut held, &p.rows).unwrap();
+            }
+            (go, held.clone())
+        };
+        let last = (1..=80).filter(|_| step(&mut usage, 8..16, 0).0).count();
+        assert!(last > 0);
+        let (_, now) = step(&mut usage, 8..16, 0);
+        assert!(now.iter().all(|h| h.as_ref().unwrap().1 == (8..16).collect::<Vec<u16>>()), "{now:?}");
+        // A small change moves nothing.
+        assert!(!step(&mut usage, 8..16, 3).0);
+    }
+
+    #[test]
+    fn a_row_never_counted_is_unknown_not_cold() {
+        let mut u = Usage::default();
+        u.fold(&[vec![0; 4], vec![1; 4]], &[0, 2]);
+        assert!(u.per_token(0).is_none() && u.per_token(1).is_some());
+        assert!((row(16, 4).p(3) - 0.25).abs() < 1e-12, "every expert alike");
+    }
+
+    /// Any subset that fits, priced by the same costs, is no better than
+    /// what the solver returned; 40 rows solve in milliseconds.
+    #[test]
+    fn forty_rows_solve_fast_and_fill_the_room() {
+        let unit = 8 * MIB;
+        let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
+        let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3] };
+        let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[10 << 30] };
+        let t = std::time::Instant::now();
+        let plan = p.solve(Arm::Mixed, &[r]);
+        let took = t.elapsed();
+        let used = held_bytes(&plan.rows, &rows, 0);
+        assert!(used <= 10 << 30 && used > (10 << 30) - (64 / 16) * unit * 2, "{used}");
+        for arm in [Arm::Whole, Arm::Hot, Arm::Host] {
+            assert!(plan.predicted_s <= p.solve(arm, &[r]).predicted_s + 1e-9, "{arm:?}");
         }
-        // Traffic on another unit: the controller follows it.
-        for _ in 0..8 {
-            pool.hits_add(0, 2, 100);
-            let _ = pool.placement_step().unwrap();
+        eprintln!("40 rows solved in {took:?}");
+        assert!(cfg!(debug_assertions) || took.as_millis() < 100, "{took:?}");
+    }
+
+    #[test]
+    fn bytes_never_exceed_the_room_whatever_changes() {
+        let rows: Vec<Row> = (0..6).map(|l| Row { unit_bytes: MIB * (1 + l as u64 % 2), ..skewed(16, 4, 4, 0.8, l) }).collect();
+        let (mut f, mut held) = (Fake::new(&[60 * MIB, 20 * MIB], &rows), Vec::new());
+        let mut s = 7u64;
+        for i in 0..200 {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let rooms: Vec<u64> = vec![((s >> 33) % 120) * MIB, ((s >> 40) % 40) * MIB];
+            // Memory left the card: give rows up before anything else.
+            for d in 0..2 {
+                let have = held_bytes(&held, &rows, d);
+                for l in shed(&rows, &[rates()], &held, d, have.saturating_sub(rooms[d])) {
+                    f.release(l);
+                    held[l] = None;
+                }
+            }
+            f.rooms.clone_from(&rooms);
+            f.check();
+            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &rooms };
+            let c = p.candidates(&[rates()]);
+            let plan = &c[(s >> 50) as usize % c.len()];
+            apply(&mut f, &rows, &mut held, &plan.rows).unwrap_or_else(|e| panic!("step {i}: {e}"));
+            assert_eq!(held, f.on, "step {i}: no stale copy on either card");
         }
-        assert!(pool.is_hot(0, 2), "the hot unit moved to the fast tier");
-        assert_eq!(pool.get(0, 2).run(&x, 2, 4), want[2]);
-        pool.detach_placement();
-        assert_eq!(pool.staged_bytes(), 0, "detaching sends every unit home");
+        assert!(f.puts > 100);
+    }
+
+    #[test]
+    fn an_upload_that_fails_silently_is_never_published() {
+        let rows = vec![row(8, 2); 4];
+        let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[24 * MIB] };
+        let plan = p.solve(Arm::Whole, &[rates()]);
+        assert_eq!(plan.whole(&rows), 3);
+        let (mut f, mut held) = (Fake::new(&[24 * MIB], &rows), Vec::new());
+        f.silent = Some(2);
+        let e = apply(&mut f, &rows, &mut held, &plan.rows).unwrap_err();
+        assert!(e.contains("row 2"), "{e}");
+        assert_eq!(held.iter().filter(|h| h.is_some()).count(), 1, "the one before stays, it and what follows run at home");
+    }
+
+    #[test]
+    fn the_mixed_line_goes_through_its_points() {
+        let r = Rates { mixed: Rates::fit(&[(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)], 8.0), ..rates() };
+        let row = row(16, 8);
+        for (h, s) in [(0.0, 4.0), (4.0, 2.6), (8.0, 1.2)] {
+            assert!((r.partial_s(&row, h) - s).abs() < 1e-9, "{h}: {}", r.partial_s(&row, h));
+        }
+    }
+
+    /// Four steps of a trunk: parts 0..4 of one unit, the last two routing
+    /// to pool rows 4 and 5.
+    fn trunk(part_mib: u64) -> (Vec<Row>, Vec<Link>, Vec<Rates>) {
+        let part = Row { unit_bytes: part_mib * MIB, units: 1, k: 1, class: 1, calls: 1.0, uses: None };
+        let mut rows = vec![part; 4];
+        rows[2].class = 2;
+        rows[3].class = 2;
+        rows.extend(vec![row(16, 4); 2]);
+        let links = (0..4).map(|p| Link { part: p, row: (p >= 2).then_some(p + 2) }).collect();
+        let dense = Rates { full_s: 0.5e-3, host_s: 3.0e-3, ..Rates::UNKNOWN };
+        let routed = Rates { full_s: 0.2e-3, host_s: 5.0e-3, ..Rates::UNKNOWN };
+        (rows, links, vec![rates(), dense, routed])
+    }
+
+    /// The trunk spills like rows do: whole when it fits, in one run when it
+    /// does not, and experts only where their router is.
+    #[test]
+    fn a_trunk_that_does_not_fit_spills_in_one_run() {
+        let (rows, links, rates) = trunk(10);
+        let solve = |mib: u64, cross_s: f64| {
+            let room = [mib * MIB];
+            Problem { rows: &rows, links: &links, cross_s, rooms: &room }.solve(Arm::Mixed, &rates)
+        };
+        let full = solve(72, 0.1e-3);
+        assert!(full.rows.iter().all(Option::is_some), "{full:?}");
+        for mib in 0..72 {
+            let p = solve(mib, 0.1e-3);
+            assert!(held_bytes(&p.rows, &rows, 0) <= mib * MIB);
+            assert!(links.iter().all(|l| l.row.is_none_or(|r| p.rows[r].is_none() || p.rows[l.part].is_some())), "{mib}: {p:?}");
+            let on: Vec<bool> = links.iter().map(|l| p.rows[l.part].is_some()).collect();
+            assert!(on.windows(2).filter(|w| w[0] != w[1]).count() <= 2, "{mib}: {on:?}");
+            let q = Problem { rows: &rows, links: &links, cross_s: 0.1e-3, rooms: &[mib * MIB] };
+            assert!((q.predict(&rates, &p.rows) - p.predicted_s).abs() < 1e-9, "{mib}");
+        }
+        assert!(solve(9, 0.1e-3).rows.iter().all(Option::is_none));
+        // The arm that keeps the trunk together does so whatever parts cost.
+        let room = [45 * MIB];
+        let slow = vec![rates[0], Rates { full_s: 9e-3, ..rates[1] }, rates[2]];
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &room };
+        assert!(p.solve(Arm::Trunk, &slow).rows[..4].iter().all(Option::is_some));
+        assert!(p.solve(Arm::Mixed, &slow).rows[..2].iter().all(Option::is_none));
+        // Crossing costs more than the card saves: everything stays home.
+        assert!(solve(20, 1.0).rows.iter().all(Option::is_none));
+        // Nothing of the trunk was timed on the device: nothing goes.
+        let blind = vec![rates[0], Rates { host_s: 1.0, ..Rates::UNKNOWN }, Rates { host_s: 1.0, ..Rates::UNKNOWN }];
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[72 * MIB] }.solve(Arm::Mixed, &blind);
+        assert!(p.rows.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_part_that_leaves_takes_its_experts() {
+        let (rows, links, rates) = trunk(10);
+        let room = [72 * MIB];
+        let p = Problem { rows: &rows, links: &links, cross_s: 0.1e-3, rooms: &room };
+        let held = p.solve(Arm::Mixed, &rates).rows;
+        for need in 1..72 {
+            let out = p.shed(&rates, &held, 0, need * MIB);
+            assert!(links.iter().all(|l| l.row.is_none_or(|r| !out.contains(&l.part) || out.contains(&r))), "{need}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_timed_is_asked_for_again() {
+        assert!(rates().complete(16));
+        assert!(!Rates { full_s: f64::MAX, ..rates() }.complete(16));
+        assert!(!Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(16));
+        assert!(Rates { mixed: Rates::UNKNOWN.mixed, ..rates() }.complete(1));
     }
 }

@@ -595,7 +595,7 @@ impl Thread {
         if let Some(held) = self.held.take()
             && !held.guard.condemned()
         {
-            super::after_generation(&held.guard);
+            super::after_generation();
         }
         if let Some(c) = &mut self.cached {
             c.idle_since = Some(Instant::now());

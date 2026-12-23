@@ -16,13 +16,16 @@
 //! 5. [`layers`] — every conv, transposed conv, LSTM and projection
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
+pub mod bank;
 pub mod diag;
 pub mod ingest;
 pub mod ir;
 pub mod layers;
 pub mod moe;
 pub mod mtp;
+pub mod place;
 pub mod pool;
+pub mod rehome;
 pub mod static_step;
 pub mod teacher;
 pub mod run;
@@ -57,7 +60,8 @@ impl Default for Options {
 
 /// Load a GGUF through its family loader and ingest it — every dense FFN
 /// converted to experts on the way ([`moe`]). Families onboarded so far:
-/// qwen2, qwen3, lfm2, olmoe, qwen35, qwen35moe.
+/// qwen2, qwen3, lfm2, olmoe, qwen35, qwen35moe, qwen4exp (a split set by
+/// its first shard).
 ///
 /// # Errors
 /// An unsupported architecture or a load failure.
@@ -65,7 +69,21 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
     crate::backend::configure_runtime();
     let f = crate::gguf::GgufFile::open(path).map_err(|e| e.to_string())?;
     let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).ok();
-    let graph = match f.architecture() {
+    // Loading maps the file; what goes to an accelerator is decided once the
+    // whole graph is known ([`place`]).
+    let host = crate::backend::cpu_device();
+    let later = !crate::backend::is_flex(device) && crate::nn::kquant::supported(device);
+    let mut graph = load(&f, path, if later { &host } else { device }, opts)?;
+    if later && let Err(e) = place::place(&mut graph, &crate::auto::file_id(path), device) {
+        eprintln!("[mummu] placement: {e}; the whole model is loaded on the accelerator");
+        graph = load(&f, path, device, opts)?;
+    }
+    Ok(Onboarded { graph, tokenizer })
+}
+
+/// The file through its family's loader onto `device`, as a graph.
+fn load(f: &crate::gguf::GgufFile, path: &Path, device: &Device, opts: Options) -> Result<Graph, String> {
+    Ok(match f.architecture() {
         Some("qwen2") => {
             let mut m = crate::models::qwen2::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             m.quantize_linears(opts.quant);
@@ -81,19 +99,19 @@ pub fn onboard_gguf(path: &Path, device: &Device, opts: Options) -> Result<Onboa
             ingest::lfm2(&m)
         }
         Some("olmoe") => {
-            // Per-expert experts at the load policy (a quantized source keeps
-            // them packed), so the routed MoE reads the packed blocks.
-            let policy = crate::import::load_policy(&f);
-            let m = crate::models::olmoe::load_from_gguf_quantized(path, device, policy).map_err(|e| e.to_string())?.pooled();
+            let m = crate::models::olmoe::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::olmoe(&m)
         }
         Some("qwen35" | "qwen35moe") => {
             let m = crate::models::qwen35::load_from_gguf(path, device).map_err(|e| e.to_string())?;
             ingest::qwen35(&m)
         }
+        Some("qwen4exp") => {
+            let m = crate::models::qwen4exp::load_from_gguf(path, device).map_err(|e| e.to_string())?;
+            ingest::qwen4exp(&m)
+        }
         other => return Err(format!("onboard: architecture {other:?} not onboarded yet")),
-    };
-    Ok(Onboarded { graph, tokenizer })
+    })
 }
 
 #[cfg(test)]
