@@ -38,6 +38,11 @@ mod decoder;
 /// One chat-servable model: its graph (whatever the architecture) plus its
 /// tokenizer.
 pub struct Loaded {
+    /// Decode states kept between requests, resumed by any later prompt
+    /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
+    /// next turn prefills only what is new. Dies with this load, and before
+    /// its weights: those hand the card's memory back as they go.
+    reuse: mummu::reuse::Store,
     pub lm: Stored,
     /// Shared with the decode thread's sessions (see `decoder`), which hand
     /// it to every request that joins them.
@@ -61,10 +66,6 @@ pub struct Loaded {
     /// On the host only because another process was using the card's compute:
     /// the placement watch unloads it once the card is free.
     exiled: bool,
-    /// Decode states kept between requests, resumed by any later prompt
-    /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
-    /// next turn prefills only what is new. Dies with this load.
-    reuse: mummu::reuse::Store,
 }
 
 impl Loaded {
