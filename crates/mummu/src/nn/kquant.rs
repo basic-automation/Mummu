@@ -352,10 +352,39 @@ pub(crate) struct Acts {
     bsums: Vec<i32>,
 }
 
+/// Adding 1.5 * 2^23 rounds to the nearest integer, ties to even, and leaves
+/// it in the low mantissa bits (ggml's `nearest_int`). `v.round() as i8` says
+/// the same, but its saturation and NaN checks cost 2 to 3 times the loop.
+const ROUND: f32 = 12_582_912.0;
+
+/// `v` to the nearest integer, ties to even; `|v|` at most 127 and a
+/// rounding error.
 #[inline(always)]
-fn nearest_int(v: f32) -> i32 {
-    // ggml's `nearest_int`: round half to even via the 1.5·2^23 trick.
-    v.round_ties_even() as i32
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn nearest_even(v: f32) -> i8 {
+    (v + ROUND).to_bits() as i8
+}
+
+/// [`nearest_even`] with ties away from zero, as C's `roundf`.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::float_cmp)]
+fn nearest_away(v: f32) -> i8 {
+    let shifted = v + ROUND;
+    let rest = v - (shifted - ROUND); // exact
+    let up = i32::from(rest == 0.5 && v > 0.0) - i32::from(rest == -0.5 && v < 0.0);
+    (shifted.to_bits() as i32 + up) as i8
+}
+
+/// The largest magnitude in `x`, whose length is a multiple of 16.
+#[inline(always)]
+fn amax(x: &[f32]) -> f32 {
+    let mut lanes = [0f32; 16];
+    for c in x.as_chunks::<16>().0 {
+        for (l, v) in lanes.iter_mut().zip(c) {
+            *l = if v.abs() > *l { v.abs() } else { *l };
+        }
+    }
+    lanes.iter().fold(0f32, |a, &v| if v > a { v } else { a })
 }
 
 impl Acts {
@@ -454,22 +483,15 @@ crate::flex::elementwise::simd! {
         for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
             if kind == Kind::Q80 {
                 // quantize_row_q8_0_ref: d = amax/127 stored as f16.
-                let amax = xb.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let dd = amax / 127.0;
+                let dd = amax(xb) / 127.0;
                 let id = if dd == 0.0 { 0.0 } else { 1.0 / dd };
                 for (q, v) in qb.iter_mut().zip(xb) {
-                    *q = (v * id).round() as i8;
+                    *q = nearest_away(v * id);
                 }
                 d[b] = f32::from(half::f16::from_f32(dd));
             } else {
                 // quantize_row_q8_K_ref.
-                let mut lanes = [0f32; 16];
-                for c in xb.chunks_exact(16) {
-                    for (l, v) in lanes.iter_mut().zip(c) {
-                        *l = if v.abs() > *l { v.abs() } else { *l };
-                    }
-                }
-                let amax = lanes.iter().fold(0f32, |a, &v| if v > a { v } else { a });
+                let amax = amax(xb);
                 if amax == 0.0 {
                     continue;
                 }
@@ -477,7 +499,7 @@ crate::flex::elementwise::simd! {
                 let max = xb.iter().copied().find(|v| v.abs() == amax).unwrap_or(amax);
                 let iscale = -127.0 / max;
                 for (q, v) in qb.iter_mut().zip(xb) {
-                    *q = nearest_int(iscale * v).min(127) as i8;
+                    *q = nearest_even(iscale * v);
                 }
                 for (j, s) in bsums[b * 16..b * 16 + 16].iter_mut().enumerate() {
                     *s = qb[j * 16..j * 16 + 16].iter().map(|&q| i32::from(q)).sum();
@@ -2406,6 +2428,24 @@ pub(crate) mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
+    }
+
+    /// The quantizer's rounding tricks give the bytes of the library's
+    /// roundings: at every tie, beside it, and across the whole range.
+    #[test]
+    fn rounding_tricks_have_the_library_roundings_bytes() {
+        let ties = (-254i16..=254).flat_map(|i| {
+            let tie = (f32::from(i) / 2.0).to_bits();
+            [tie.wrapping_sub(1), tie, tie.wrapping_add(1)]
+        });
+        for v in ties.chain((0..0x42fe_0000).step_by(997)).map(f32::from_bits) {
+            for v in [v, -v] {
+                if v.abs() <= 127.0 {
+                    assert_eq!(nearest_away(v), v.round() as i8, "{v}");
+                    assert_eq!(nearest_even(v), v.round_ties_even() as i8, "{v}");
+                }
+            }
+        }
     }
 
     /// A bank's members are windows of the stacked tensor, a staged copy
