@@ -214,8 +214,7 @@ pub fn catalog() -> Vec<ModelSpec> {
     entries
 }
 
-/// The safetensors tiers the zoo opened with: Qwen2.5, LFM2.5 and the
-/// `MiniLM` sentence embedder.
+/// The safetensors tiers the zoo opened with: Qwen2.5 and LFM2.5.
 fn dense_safetensors_entries() -> Vec<ModelSpec> {
     vec![
         ModelSpec {
@@ -249,14 +248,6 @@ fn dense_safetensors_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Lfm2,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 500_000_000,
-        },
-        ModelSpec {
-            name: "all-minilm-l6-v2".into(),
-            repo: "sentence-transformers/all-MiniLM-L6-v2".into(),
-            revision: "main".into(),
-            architecture: Architecture::MiniLm,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 91_000_000,
         },
     ]
 }
@@ -440,6 +431,8 @@ fn qwen35_entries() -> Vec<ModelSpec> {
 /// - **`Qwen3-Reranker-0.6B`** — the fast tier, for a host with no
 ///   accelerator to spare: a reranker scores every candidate with a full
 ///   forward, so its cost is per document, not per query.
+/// - **`all-minilm-l6-v2`** — the small, older embedder. Last, because the
+///   server takes the first of a task that fits.
 ///
 /// Revisions are pinned: an embedder's vectors are only comparable with
 /// vectors from the same weights, so a silent upstream update would quietly
@@ -469,6 +462,14 @@ fn retrieval_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3Rerank,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 1_210_000_000,
+        },
+        ModelSpec {
+            name: "all-minilm-l6-v2".into(),
+            repo: "sentence-transformers/all-MiniLM-L6-v2".into(),
+            revision: "main".into(),
+            architecture: Architecture::MiniLm,
+            format: WeightFormat::Safetensors,
+            disk_bytes_estimate: 91_000_000,
         },
     ]
 }
