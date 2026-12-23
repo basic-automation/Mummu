@@ -50,6 +50,39 @@ fn main() {
         gemm += g32;
     }
     println!("sum f32 GEMM per layer {gemm:.3} ms");
+    // The same products over native blocks: the half arm (decode, then
+    // multiply) and the tiled one (decode inside the multiply).
+    #[cfg(feature = "cuda")]
+    {
+        use mummu::nn::kquant::{KQuantWeight, Kind};
+        use mummu::nn::{kquant_gpu::GpuWeight, tile_gpu};
+        let weight = |kind: Kind, out: usize, inp: usize| {
+            let mut s = 7u64;
+            let mut bytes = vec![0u8; out * inp / kind.block() * kind.block_bytes()];
+            for b in bytes.chunks_mut(kind.block_bytes()) {
+                for v in b.iter_mut() {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    *v = (s >> 33) as u8;
+                }
+                // f16 0.002 in the block's scale fields.
+                let at = if matches!(kind, Kind::Q6K) { 208 } else { 0 };
+                b[at..at + 2].copy_from_slice(&0x1419u16.to_le_bytes());
+                if matches!(kind, Kind::Q4K | Kind::Q5K) {
+                    b[2..4].copy_from_slice(&0x1419u16.to_le_bytes());
+                }
+            }
+            GpuWeight::upload(&KQuantWeight::new(kind, out, inp, bytes).expect("whole blocks"), &dev)
+        };
+        for kind in [Kind::Q4K, Kind::Q6K] {
+            let (g, u, d, o) = (weight(kind, f, h), weight(kind, f, h), weight(kind, h, f), weight(kind, h, h));
+            for (name, w, x) in [("o", &o, &x), ("gate", &g, &x), ("down", &d, &xf)] {
+                time(&format!("{kind:?} {name} half"), &|| w.half(x.clone()));
+                time(&format!("{kind:?} {name} tiled"), &|| tile_gpu::matmul(x.clone(), w));
+            }
+            time(&format!("{kind:?} swiglu half"), &|| d.half(burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone())));
+            time(&format!("{kind:?} swiglu tiled"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d).expect("chains"));
+        }
+    }
     let q = Tensor::<4>::random([1, nh, t, hd], Distribution::Default, &dev);
     let k = Tensor::<4>::random([1, nkv, t, hd], Distribution::Default, &dev);
     let v = Tensor::<4>::random([1, nkv, t, hd], Distribution::Default, &dev);

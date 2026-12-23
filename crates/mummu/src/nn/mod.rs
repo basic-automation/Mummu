@@ -50,6 +50,7 @@ pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
 pub mod attn_gpu;
+pub mod tile_gpu;
 pub mod step_gpu;
 pub mod refarith;
 #[cfg(test)]

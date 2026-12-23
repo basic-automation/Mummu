@@ -52,7 +52,7 @@ const fn code(kind: Kind) -> u32 {
 }
 
 /// u32 words per device block.
-const fn block_words(code: u32) -> usize {
+pub(super) const fn block_words(code: u32) -> usize {
     match code {
         0 => 38,
         1 => 46,
@@ -62,7 +62,7 @@ const fn block_words(code: u32) -> usize {
 }
 
 /// Values per block.
-const fn block_values(code: u32) -> usize {
+pub(super) const fn block_values(code: u32) -> usize {
     if code == 3 { 32 } else { 256 }
 }
 
@@ -176,6 +176,12 @@ impl GpuWeight {
     /// The blocks (a cheap handle clone).
     fn w(&self) -> Tensor<2, Int> {
         self.words.clone()
+    }
+
+    /// The blocks, their kind's code, outputs and inputs, for the kernels of
+    /// [`super::tile_gpu`].
+    pub(super) fn parts(&self) -> (Tensor<2, Int>, u32, usize, usize) {
+        (self.words.clone(), self.code, self.out, self.inp)
     }
 
     /// Device bytes held.
@@ -1788,11 +1794,11 @@ mod fusion_impl {
 }
 
 #[cfg(all(test, feature = "cuda"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Random file blocks of `kind` with sane f16 headers.
-    fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
+    pub(in crate::nn) fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
