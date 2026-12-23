@@ -19,7 +19,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 /// Prefill, then three decode steps, through both models: per-step logits
 /// cosine >= 0.999 (and close in absolute terms), then 24 greedy tokens equal.
-fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
+pub(super) fn parity<A: CausalLm, B: CausalLm>(old: &A, new: &B) {
     let device = crate::backend::cpu_device();
     let prompt = [3u32, 14, 15, 9, 26, 5];
     let (mut ca, mut cb) = (old.new_cache(), new.new_cache());

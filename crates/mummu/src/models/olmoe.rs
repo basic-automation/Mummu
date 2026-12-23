@@ -460,19 +460,6 @@ fn olmoe_gguf_name(name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{mapped}"))
 }
 
-/// The model a GGUF header describes, its parameters not yet made: what a
-/// pack's tensors are read into ([`crate::disk`]). The experts stay placeholders: a pool runs them.
-pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedOlmoe, String> {
-    let config = OlmoeConfig::from_gguf(f)?;
-    let model = build(&config, f.tensor("output.weight").is_some(), Experts::PerExpert, device);
-    Ok(LoadedOlmoe { model, config, tokenizer_config: None, pool: None, graph: std::sync::OnceLock::new() })
-}
-
-/// A GGUF tensor's parameter path in [`Olmoe`].
-pub(crate) fn gguf_param(info: &GgufTensorInfo) -> Option<String> {
-    crate::disk::param_path(gguf_tensor_to_hf(info))
-}
-
 /// Load an `OLMoE` model straight from a **GGUF** file, every weight in the
 /// file's own blocks: [`load_from_gguf_quantized`] with nothing re-packed.
 ///

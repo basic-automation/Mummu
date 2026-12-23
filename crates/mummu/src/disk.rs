@@ -11,15 +11,15 @@
 //! Three sources, one result:
 //! - [`Stored::open_gguf`]: the file's own blocks ([`crate::onboard`]);
 //! - [`Stored::open_pack`]: a pack, every tensor at the level and on the
-//!   device a [`Layout`] names, its experts (or part of its dense FFNs) in a
-//!   pool the caller placed;
+//!   device a [`Layout`] names, part of its dense FFNs in a pool the
+//!   caller placed;
 //! - [`Stored::open_dir`]: a safetensors checkpoint.
 //!
 //! What a planner needs before anything is loaded is in [`Facts`], read off
 //! the header's tensor inventory.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,8 +29,10 @@ use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 
 use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::gguf::{GgufFile, GgufTensorInfo, GgufValue};
-use crate::gguf::GgufMap;
+use crate::nn::ple::PleInput;
 use crate::nn::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, kquant};
+use crate::onboard::features::Features;
+use crate::onboard::source::{Rows, Source};
 use crate::onboard::{Block, Graph, Head};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
 use crate::tier::Tier;
@@ -63,8 +65,6 @@ pub enum Remote<'a> {
     /// Nothing: every FFN is whole in its layer.
     #[default]
     None,
-    /// The pack's experts, already placed: `[layer][expert]`.
-    Experts(Arc<ExpertPool>),
     /// Of a partitioned dense FFN, layer `l` keeps the clusters `local(l)`
     /// and `far[l]` runs the others.
     Clusters { local: &'a dyn Fn(usize) -> Vec<usize>, far: Vec<Vec<Arc<dyn ExpertExec>>> },
@@ -99,41 +99,28 @@ impl Stored {
     /// # Errors
     /// An unreadable or unknown `config.json`, or a load failure.
     pub fn open_dir(dir: &Path, device: &Device) -> Result<Self, String> {
-        use crate::models::{lfm2, olmoe, qwen2, qwen3};
-        use crate::onboard::ingest;
         taking(device);
-        let config = std::fs::read(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?;
-        let config: serde_json::Value = serde_json::from_slice(&config).map_err(|e| format!("config.json: {e}"))?;
-        let graph = match config["model_type"].as_str() {
-            Some("qwen2") => ingest::qwen2(&qwen2::load_from_dir(dir, device).map_err(|e| e.to_string())?),
-            Some("qwen3") => ingest::qwen3(&qwen3::load_from_dir(dir, device).map_err(|e| e.to_string())?),
-            Some("lfm2") => ingest::lfm2(&lfm2::load_from_dir(dir, device).map_err(|e| e.to_string())?),
-            Some("olmoe") => ingest::olmoe(&olmoe::load_from_dir(dir, device).map_err(|e| e.to_string())?),
-            other => return Err(format!("no safetensors loader for model type {other:?}")),
-        };
-        Ok(graph.into())
+        Ok(crate::onboard::onboard_dir(dir, device).map_err(|e| e.to_string())?.into())
     }
 
     /// A `.mummu` pack laid out as `layout` says.
     ///
     /// # Errors
-    /// A pack that does not open or read, an architecture without a
-    /// skeleton, a parameter the pack does not supply, or an entry no
-    /// parameter takes.
+    /// A pack that does not open or read, a header no features match
+    /// ([`Features::of`]), or a weight the pack does not supply.
     pub fn open_pack(dir: &Path, layout: &Layout<'_>, remote: Remote<'_>) -> Result<Self, String> {
         let pack = Pack::open(dir)?;
         let header = pack.header()?;
         let local = match &remote {
             Remote::Clusters { local, .. } => Some(*local),
-            _ => None,
+            Remote::None => None,
         };
-        let experts = match &remote {
-            Remote::Experts(pool) => Some(Arc::clone(pool)),
-            _ => None,
-        };
-        let mut fill = Fill::new(&pack, layout, local)?;
-        let mut graph = skeleton(&header, &mut fill, experts)?;
-        let entries = fill.finish()?;
+        let mut x = Features::of(&header)?;
+        // The import leaves draft layers out.
+        x.draft = None;
+        let mut fill = Fill::new(&pack, layout, local, &x)?;
+        let mut graph = crate::onboard::build::build(&x, &mut fill)?;
+        let entries = fill.entries;
         if let Remote::Clusters { far, .. } = remote {
             crate::onboard::moe::attach_far(&mut graph, &far);
         }
@@ -353,44 +340,6 @@ impl Drop for Stored {
     }
 }
 
-/// The empty model a pack's `header` describes, filled by `fill` and made a
-/// graph. One line per architecture: its config, its names, its ingest.
-fn skeleton(header: &GgufFile, fill: &mut Fill<'_>, experts: Option<Arc<ExpertPool>>) -> Result<Graph, String> {
-    use crate::models::{lfm2, olmoe, qwen2, qwen3, qwen35};
-    use crate::onboard::ingest;
-    // Lazy parameters: nothing is allocated for one that is filled.
-    let host = crate::backend::cpu_device();
-    Ok(match header.architecture() {
-        Some("qwen2") => {
-            let mut m = qwen2::skeleton(header, &host)?;
-            m.model = fill.module(m.model, header, &qwen2::gguf_param)?;
-            ingest::qwen2(&m)
-        }
-        Some("qwen3") => {
-            let mut m = qwen3::skeleton(header, &host)?;
-            m.model = fill.module(m.model, header, &qwen3::gguf_param)?;
-            ingest::qwen3(&m)
-        }
-        Some("lfm2") => {
-            let mut m = lfm2::skeleton(header, &host)?;
-            m.model = fill.module(m.model, header, &lfm2::gguf_param)?;
-            ingest::lfm2(&m)
-        }
-        Some("olmoe") => {
-            let mut m = olmoe::skeleton(header, &host)?;
-            m.model = fill.module(m.model, header, &olmoe::gguf_param)?;
-            ingest::olmoe(&m.with_pool(experts.ok_or("this pack's experts need a pool")?))
-        }
-        Some("qwen35") => {
-            let mut m = qwen35::skeleton(header, &host)?;
-            let trunk = m.config.num_layers;
-            m.model = fill.module(m.model, header, &|t| qwen35::gguf_param(t, trunk))?;
-            ingest::qwen35(&m)
-        }
-        other => return Err(format!("no pack loader for architecture {other:?}")),
-    })
-}
-
 /// The rows the trunk reads for `ids`, `[1, t, hidden]` on `device`: the
 /// token table's, restored to the primal basis where it is stored rotated.
 /// What image rows are spliced into ([`crate::vision::splice`]).
@@ -499,23 +448,25 @@ pub fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
-/// A module's parameters read from a pack, by the family's name table.
+/// A pack as a [`Source`]: each tensor at the level and on the device the
+/// layout names.
 struct Fill<'a> {
     pack: &'a Pack,
     layout: &'a Layout<'a>,
     local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
     /// Entries of the partitioned FFNs → `(layer, projection)`.
     partitioned: HashMap<&'a str, (usize, usize)>,
-    /// Parameter path → entry.
-    table: HashMap<String, &'a TensorEntry>,
-    path: Vec<String>,
     entries: HashMap<ParamId, String>,
     done: u64,
-    error: Option<String>,
 }
 
 impl<'a> Fill<'a> {
-    fn new(pack: &'a Pack, layout: &'a Layout<'a>, local: Option<&'a dyn Fn(usize) -> Vec<usize>>) -> Result<Self, String> {
+    fn new(
+        pack: &'a Pack,
+        layout: &'a Layout<'a>,
+        local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
+        x: &Features,
+    ) -> Result<Self, String> {
         let mut partitioned = HashMap::new();
         if local.is_some() {
             // The down-projection's input transform spans the whole FFN
@@ -528,114 +479,75 @@ impl<'a> Fill<'a> {
                 partitioned.extend(names.iter().enumerate().map(|(p, n)| (n.as_str(), (l, p))));
             }
         }
-        Ok(Self {
-            pack,
-            layout,
-            local,
-            partitioned,
-            table: HashMap::new(),
-            path: Vec::new(),
-            entries: HashMap::new(),
-            done: 0,
-            error: None,
-        })
+        let tensors = x.tensors().len();
+        crate::progress::begin(crate::progress::Phase::Loading, tensors as u64, crate::progress::Unit::Tensors);
+        eprintln!("[mummu] load: {tensors} tensors from the pack");
+        Ok(Self { pack, layout, local, partitioned, entries: HashMap::new(), done: 0 })
     }
 
-    /// Fill `module`: `name` maps a GGUF tensor to its parameter's path
-    /// (`weight` for a norm's scale too).
-    fn module<M: Module>(&mut self, module: M, header: &GgufFile, name: &dyn Fn(&GgufTensorInfo) -> Option<String>) -> Result<M, String> {
-        for t in &header.tensors {
-            // Not in the pack: a bank (its members are), a block the import
-            // skipped.
-            let Some(entry) = self.pack.entry(&t.name) else { continue };
-            let path = name(t).ok_or_else(|| format!("unmapped tensor name '{}'", t.name))?;
-            self.table.insert(path, entry);
-        }
-        crate::progress::begin(crate::progress::Phase::Loading, self.table.len() as u64, crate::progress::Unit::Tensors);
-        eprintln!("[mummu] load: {} tensors from the pack", self.table.len());
-        let module = module.map(self);
-        match self.error.take() {
-            Some(e) => Err(e),
-            None => Ok(module),
-        }
+    fn entry(&self, name: &str) -> Result<&'a TensorEntry, String> {
+        self.pack.entry(name).ok_or_else(|| format!("the pack supplies nothing for '{name}'"))
     }
 
-    /// The map of what was filled, when nothing in the pack was left over.
-    fn finish(self) -> Result<HashMap<ParamId, String>, String> {
-        let used: HashSet<&str> = self.entries.values().map(String::as_str).collect();
-        match self.table.values().find(|e| !used.contains(e.name.as_str())) {
-            Some(e) => Err(format!("no parameter takes '{}'", e.name)),
-            None => Ok(self.entries),
-        }
-    }
-
-    fn read<const D: usize>(&self, entry: &TensorEntry, shape: [usize; D]) -> Result<Tensor<D>, String> {
-        let device = match (&entry.role, layer_of(&entry.name)) {
+    fn device(&self, entry: &TensorEntry) -> Device {
+        match (&entry.role, layer_of(&entry.name)) {
             (Role::Embedding, _) => self.layout.embed.clone(),
             (_, Some(l)) => (self.layout.layer)(l),
             _ => self.layout.head.clone(),
-        };
-        taking(&device);
-        let level = stored_level(entry, self.layout.choose).ok_or_else(|| format!("'{}' has no stored level", entry.name))?;
-        if D == 2 && !matches!(entry.role, Role::Vector | Role::Conv) {
-            let slot = self.partitioned.get(entry.name.as_str());
-            let t = if let (Some(local), Some(&(l, p))) = (self.local, slot) {
-                cluster_slice(self.pack, l, p, &local(l), level, &device)?
-            } else {
-                crate::backend::persistent(&device, || self.pack.tensor::<2>(entry, level, &device))?
-            };
-            if slot.is_none() && t.dims().as_slice() != shape.as_slice() {
-                return Err(format!("'{}' is {:?}, the model wants {shape:?}", entry.name, t.dims()));
-            }
-            return same_rank(t).ok_or_else(|| format!("'{}': not a matrix parameter", entry.name));
         }
-        let values = self.pack.read_f32(entry)?;
-        if values.len() != shape.iter().product::<usize>() {
-            return Err(format!("'{}' holds {} values, the model wants {shape:?}", entry.name, values.len()));
-        }
-        let dtype = crate::backend::float_dtype(&device);
-        Ok(crate::backend::persistent(&device, || Tensor::from_data(TensorData::new(values, shape), (&device, dtype))))
+    }
+
+    fn step(&mut self) {
+        self.done += 1;
+        crate::progress::advance(self.done, self.pack.bytes_read());
     }
 }
 
-impl ModuleMapper for Fill<'_> {
-    fn enter_module(&mut self, name: &str, container: &str) {
-        // An enum's variant is not a segment of any checkpoint's path.
-        self.path.push(if container.starts_with("Enum:") { String::new() } else { name.to_string() });
-    }
-
-    fn exit_module(&mut self, _: &str, _: &str) {
-        self.path.pop();
-    }
-
-    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
-        // The pool serves the experts; the trunk's are placeholders.
-        if self.error.is_some() || self.path.iter().any(|p| p == "experts") {
-            return param;
-        }
-        let mut path = self.path.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(".");
-        if let Some(norm) = path.strip_suffix(".gamma") {
-            path = format!("{norm}.weight");
-        }
-        let Some(&entry) = self.table.get(&path) else {
-            self.error = Some(format!("the pack supplies nothing for '{path}'"));
-            return param;
+impl Source for Fill<'_> {
+    fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        let entry = self.entry(name)?;
+        let device = self.device(entry);
+        taking(&device);
+        let level = stored_level(entry, self.layout.choose).ok_or_else(|| format!("'{name}' has no stored level"))?;
+        let t = if let (Some(local), Some(&(l, p))) = (self.local, self.partitioned.get(name)) {
+            cluster_slice(self.pack, l, p, &local(l), level, &device)?
+        } else {
+            crate::backend::persistent(&device, || self.pack.tensor::<2>(entry, level, &device))?
         };
-        let id = param.id;
-        let shape: [usize; D] = param.lazy_shape().dims();
-        drop(param);
-        match self.read(entry, shape) {
-            Ok(t) => {
-                self.entries.insert(id, entry.name.clone());
-                self.done += 1;
-                crate::progress::advance(self.done, self.pack.bytes_read());
-                Param::initialized(id, t)
-            }
-            Err(e) => {
-                self.error = Some(e);
-                Param::initialized(id, Tensor::zeros([1; D], &crate::backend::cpu_device()))
-            }
-        }
+        let p = Param::from_tensor(t);
+        self.entries.insert(p.id, name.to_string());
+        self.step();
+        Ok(p)
+    }
+
+    fn table(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
+        self.matrix(name)
+    }
+
+    fn vector(&mut self, name: &str) -> Result<Tensor<1>, String> {
+        let entry = self.entry(name)?;
+        let device = self.device(entry);
+        taking(&device);
+        let values = self.pack.read_f32(entry)?;
+        let (n, dtype) = (values.len(), crate::backend::float_dtype(&device));
+        self.step();
+        Ok(crate::backend::persistent(&device, || Tensor::from_data(TensorData::new(values, [n]), (&device, dtype))))
+    }
+
+    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+        let experts = Experts::new(Pack::open(&self.pack.dir)?)?;
+        let one = |l: usize, e: usize| -> Result<Arc<dyn ExpertExec>, String> {
+            let gate = experts.entry(l, e)?;
+            let level = stored_level(gate, self.layout.choose).ok_or_else(|| format!("'{}' has no stored level", gate.name))?;
+            let device = (self.layout.layer)(l);
+            taking(&device);
+            Ok(Arc::new(experts.load(l, e, Tier { device: 0, precision: level }, &device)?))
+        };
+        layers.iter().map(|&l| (0..n).map(|e| one(l, e)).collect()).collect()
+    }
+
+    fn ngram(&mut self, _: usize) -> Result<PleInput, String> {
+        Err("a pack holds no n-gram rows".into())
     }
 }
 
@@ -806,6 +718,12 @@ impl Experts {
         &self.pack
     }
 
+    /// The gate entry of expert `(layer, index)`.
+    fn entry(&self, layer: usize, index: usize) -> Result<&TensorEntry, String> {
+        let at = self.at.get(&(layer, index)).ok_or_else(|| format!("the pack has no expert ({layer}, {index})"))?;
+        Ok(&self.pack.manifest.tensors[at[0]])
+    }
+
     /// Expert `(layer, index)` on `device` at `tier`.
     ///
     /// # Errors
@@ -971,160 +889,21 @@ pub fn inventory(f: &GgufFile) -> Vec<TensorEntry> {
         .collect()
 }
 
-/// A family's GGUF name table as [`Fill`] reads it: the tensor's parameter
-/// path, without the store's `model.` prefix.
-pub(crate) fn param_path(map: Option<GgufMap>) -> Option<String> {
-    match map? {
-        GgufMap::Rename(n) | GgufMap::Reshape(n, _) => Some(n.strip_prefix("model.").unwrap_or(&n).to_string()),
-        GgufMap::Skip => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gguf::tests::TestGguf;
     use crate::models::CausalLm as _;
+    use crate::onboard::features::FeedForward;
+    use crate::onboard::toys::{HIDDEN, Toy};
 
-    const H: u64 = 64;
-    const VOCAB: u64 = 96;
-    /// Wide enough that its matrices are worth packing.
-    const FFN: u64 = 1024;
-
-    /// How a toy file stores its matrices.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Store {
-        F32,
-        /// `Q8_0`: blocks the host kernels run as stored.
-        Blocks,
+    /// One toy a kind of layer, and one that mixes them.
+    fn all() -> Vec<Toy> {
+        [Toy::plain(), Toy::conv(), Toy::routed(), Toy::delta(), Toy::delta_draft(), Toy::mixture()].map(Toy::wide).to_vec()
     }
 
-    /// The tensors of a two-layer toy of `arch`, GGUF dimensions.
-    fn tensors(arch: &str) -> Vec<(String, Vec<u64>)> {
-        let mut out: Vec<(String, Vec<u64>)> = vec![("token_embd.weight".into(), vec![H, VOCAB])];
-        out.push((if arch == "lfm2" { "token_embd_norm.weight" } else { "output_norm.weight" }.into(), vec![H]));
-        if arch != "lfm2" {
-            out.push(("output.weight".into(), vec![H, VOCAB]));
-        }
-        for l in 0..2 {
-            let mut t = |n: &str, d: &[u64]| out.push((format!("blk.{l}.{n}"), d.to_vec()));
-            t("attn_norm.weight", &[H]);
-            t(if arch == "qwen35" { "post_attention_norm.weight" } else { "ffn_norm.weight" }, &[H]);
-            let gated = if arch == "qwen35" { 2 } else { 1 };
-            match (arch, l) {
-                ("lfm2", 0) => {
-                    t("shortconv.conv.weight", &[3, H]);
-                    t("shortconv.in_proj.weight", &[H, 3 * H]);
-                    t("shortconv.out_proj.weight", &[H, H]);
-                }
-                ("qwen35", 0) => {
-                    // Two heads of 32: q, k and v of 64 each.
-                    t("attn_qkv.weight", &[H, 192]);
-                    t("attn_gate.weight", &[H, 64]);
-                    t("ssm_beta.weight", &[H, 2]);
-                    t("ssm_alpha.weight", &[H, 2]);
-                    t("ssm_dt.bias", &[2]);
-                    t("ssm_a", &[2]);
-                    t("ssm_conv1d.weight", &[4, 192]);
-                    t("ssm_norm.weight", &[32]);
-                    t("ssm_out.weight", &[64, H]);
-                }
-                _ => {
-                    t("attn_q.weight", &[H, gated * H]);
-                    t("attn_k.weight", &[H, 32]);
-                    t("attn_v.weight", &[H, 32]);
-                    t("attn_output.weight", &[H, H]);
-                    if arch == "qwen2" {
-                        t("attn_q.bias", &[H]);
-                        t("attn_k.bias", &[32]);
-                        t("attn_v.bias", &[32]);
-                    } else {
-                        // OLMoE's norms span the projection, the others a head.
-                        let (q, k) = if arch == "olmoe" { (H, 32) } else { (32, 32) };
-                        t("attn_q_norm.weight", &[q]);
-                        t("attn_k_norm.weight", &[k]);
-                    }
-                }
-            }
-            if arch == "olmoe" {
-                t("ffn_gate_inp.weight", &[H, 4]);
-                t("ffn_gate_exps.weight", &[H, FFN, 4]);
-                t("ffn_up_exps.weight", &[H, FFN, 4]);
-                t("ffn_down_exps.weight", &[FFN, H, 4]);
-            } else {
-                t("ffn_gate.weight", &[H, FFN]);
-                t("ffn_up.weight", &[H, FFN]);
-                t("ffn_down.weight", &[FFN, H]);
-            }
-        }
-        out
-    }
-
-    /// A random-weight toy of `arch` as a GGUF in a directory of its own.
-    fn toy(arch: &str, store: Store) -> PathBuf {
-        let k = |s: &str| format!("{arch}.{s}");
-        let mut g = TestGguf::new()
-            .kv_str("general.architecture", arch)
-            .kv_u32("tokenizer.ggml.eos_token_id", 0)
-            .kv_u32(&k("block_count"), 2)
-            .kv_u32(&k("embedding_length"), H as u32)
-            .kv_u32(&k("feed_forward_length"), FFN as u32)
-            .kv_u32(&k("attention.head_count"), 2)
-            .kv_u32(&k("context_length"), 512)
-            .kv_f32(&k("attention.layer_norm_rms_epsilon"), 1e-6)
-            .kv_f32(&k("rope.freq_base"), 1e4);
-        g = if arch == "lfm2" { g.kv_i32_array(&k("attention.head_count_kv"), &[0, 1]) } else { g.kv_u32(&k("attention.head_count_kv"), 1) };
-        if arch == "olmoe" {
-            g = g.kv_u32(&k("expert_count"), 4).kv_u32(&k("expert_used_count"), 2);
-        }
-        if arch == "lfm2" {
-            g = g.kv_u32(&k("shortconv.l_cache"), 3).kv_u32(&k("vocab_size"), VOCAB as u32);
-        }
-        if arch == "qwen35" {
-            for (key, v) in [
-                ("attention.key_length", 32),
-                ("attention.value_length", 32),
-                ("rope.dimension_count", 16),
-                ("full_attention_interval", 2),
-                ("ssm.conv_kernel", 4),
-                ("ssm.inner_size", 64),
-                ("ssm.state_size", 32),
-                ("ssm.group_count", 2),
-                ("ssm.time_step_rank", 2),
-            ] {
-                g = g.kv_u32(&k(key), v);
-            }
-        }
-        let mut payload: Vec<u8> = Vec::new();
-        let mut seed = 7u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / 8_388_608.0 - 1.0
-        };
-        for (name, dims) in tensors(arch) {
-            payload.resize(payload.len().next_multiple_of(32), 0);
-            let n: u64 = dims.iter().product();
-            let blocks = store == Store::Blocks && dims.len() == 2 && dims[0] % 32 == 0 && dims[1] % 32 == 0;
-            g = g.tensor(&name, &dims, if blocks { 8 } else { 0 }, payload.len() as u64);
-            if blocks {
-                for _ in 0..n / 32 {
-                    payload.extend_from_slice(&half::f16::from_f32(0.004).to_bits().to_le_bytes());
-                    payload.extend((0..32).map(|_| (next() * 127.0) as i8 as u8));
-                }
-            } else {
-                for _ in 0..n {
-                    // Vectors near one: a norm's scale.
-                    let v = if dims.len() == 1 { 1.0 + 0.1 * next() } else { 0.2 * next() };
-                    payload.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!("mummu-disk-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("toy.gguf");
-        std::fs::write(&path, g.build_with_payload(&payload)).unwrap();
-        path
+    /// Has it a layer that routes?
+    fn routes(t: &Toy) -> bool {
+        t.x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { .. }))
     }
 
     fn logits(g: &Graph) -> Vec<f32> {
@@ -1149,34 +928,22 @@ mod tests {
     }
 
     fn open(dir: &Path, choose: &dyn Fn(&TensorEntry) -> Precision) -> Stored {
-        let host = crate::backend::cpu_device();
-        let pack = Pack::open(dir).unwrap();
-        let remote = match expert_shape(&pack) {
-            None => Remote::None,
-            Some((layers, per)) => {
-                let x = Experts::new(pack).unwrap();
-                let tier = Tier { device: 0, precision: Precision::F32 };
-                let row = |l| (0..per).map(|e| Arc::new(x.load(l, e, tier, &host).unwrap()) as Arc<dyn ExpertExec>).collect();
-                Remote::Experts(Arc::new(ExpertPool::new((0..layers).map(row).collect())))
-            }
-        };
-        Stored::open_pack(dir, &Layout::on(&host, choose), remote).expect("pack opens")
+        Stored::open_pack(dir, &Layout::on(&crate::backend::cpu_device(), choose), Remote::None).expect("pack opens")
     }
-
-    const ARCHS: [&str; 4] = ["qwen2", "lfm2", "olmoe", "qwen35"];
 
     /// Every architecture's pack is its GGUF: the one loader fills each
     /// parameter with its own tensor.
     #[test]
     fn a_pack_opens_as_the_model_its_gguf_holds() {
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for arch in ARCHS {
-            let path = toy(arch, Store::F32);
+        for t in all() {
+            let arch = t.arch;
+            let path = t.file(false);
             // Expert banks run from the file, whatever their format.
-            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), arch != "olmoe", "{arch}: float matrices");
+            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), !routes(&t), "{arch}: float matrices");
             let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
             let got = open(&import(&path), &|_| Precision::F32);
-            assert_eq!(got.layers(), 2, "{arch}");
+            assert_eq!(got.layers(), t.x.layers.len(), "{arch}");
             let d = apart(&want, &logits(&got.graph));
             assert!(d < 1e-3, "{arch}: {d}");
         }
@@ -1190,18 +957,19 @@ mod tests {
         let host = crate::backend::cpu_device();
         let full = |_: &TensorEntry| Precision::F32;
         let second_at_q8 = |e: &TensorEntry| if layer_of(&e.name) == Some(1) { Precision::Q8 } else { Precision::F32 };
-        for arch in ARCHS {
-            let dir = import(&toy(arch, Store::F32));
+        for t in all() {
+            let arch = t.arch;
+            let dir = import(&t.file(false));
             let (a, b) = (logits(&open(&dir, &full).graph), logits(&open(&dir, &second_at_q8).graph));
             // A routed toy has nothing large enough to pack outside its pool.
-            assert!(arch == "olmoe" || apart(&a, &b) > 0.0, "{arch}: the placements differ");
+            assert!(routes(&t) || apart(&a, &b) > 0.0, "{arch}: the placements differ");
             let mut m = open(&dir, &full);
             let read = m.relocate(1, &host, &second_at_q8).unwrap();
-            assert!(read > 0 || arch == "olmoe", "{arch}: its weights were re-read");
+            assert!(read > 0 || routes(&t), "{arch}: its weights were re-read");
             assert_eq!(logits(&m.graph), b, "{arch}: moved");
             m.relocate(1, &host, &full).unwrap();
             assert_eq!(logits(&m.graph), a, "{arch}: moved back");
-            assert!(m.relocate(2, &host, &full).is_err(), "{arch}: past the trunk");
+            assert!(m.relocate(t.x.layers.len(), &host, &full).is_err(), "{arch}: past the trunk");
         }
     }
 
@@ -1211,14 +979,15 @@ mod tests {
     fn native_blocks_move_and_leave_with_their_model() {
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let host = crate::backend::cpu_device();
-        for arch in ["qwen2", "lfm2", "qwen35"] {
-            let path = toy(arch, Store::Blocks);
+        for t in all().into_iter().filter(|t| !routes(t)) {
+            let arch = t.arch;
+            let path = t.file(true);
             assert!(!wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: blocks run as stored");
             let mut m = Stored::open_gguf(&path, &host).unwrap();
             let id = m.graph.nodes.iter().find_map(|n| if let Block::Attn { attn, .. } = &n.block { Some(attn.o_proj.weight.id) } else { None }).unwrap();
             assert!(kquant::site(&id).is_some(), "{arch}: native");
             let before = logits(&m.graph);
-            for l in 0..2 {
+            for l in 0..t.x.layers.len() {
                 m.relocate(l, &host, &|_| Precision::Q4).unwrap();
             }
             m.relocate_head(&host, &|_| Precision::Q4).unwrap();
@@ -1241,9 +1010,10 @@ mod tests {
     fn image_rows_stand_in_for_their_tokens_on_any_graph() {
         let host = crate::backend::cpu_device();
         let prompt = [5u32, 17, 40, 3, 22, 9];
-        for arch in ARCHS {
-            let m = Stored::open_gguf(&toy(arch, Store::F32), &host).unwrap();
-            let rows = |ids: &[u32]| vec![crate::vision::Placed { at: 2, rows: token_rows(&m.graph, ids, &host).reshape([2, H as usize]) }];
+        for t in all() {
+            let arch = t.arch;
+            let m = Stored::open_gguf(&t.file(false), &host).unwrap();
+            let rows = |ids: &[u32]| vec![crate::vision::Placed { at: 2, rows: token_rows(&m.graph, ids, &host).reshape([2, HIDDEN]) }];
             assert_eq!(answer(&m, &prompt, &rows(&[40, 3]), None), answer(&m, &prompt, &[], None), "{arch}");
             let other = answer(&m, &[5, 17, 61, 80, 22, 9], &[], None);
             assert_eq!(answer(&m, &prompt, &rows(&[61, 80]), None), other, "{arch}");
@@ -1256,8 +1026,9 @@ mod tests {
     fn different_requests_in_a_row_answer_as_a_fresh_model() {
         let host = crate::backend::cpu_device();
         let prompts: [&[u32]; 6] = [&[5, 17, 40], &[9, 3, 22, 61, 7], &[5, 17, 40, 8, 80], &[33], &[5, 17, 40, 8, 80, 2, 4], &[9, 3, 22, 61, 7]];
-        for arch in ARCHS {
-            let path = toy(arch, Store::Blocks);
+        for t in all() {
+            let arch = t.arch;
+            let path = t.file(true);
             let load = || Stored::open_gguf(&path, &host).unwrap();
             let m = load();
             let store = crate::reuse::Store::new(&host);
@@ -1271,15 +1042,15 @@ mod tests {
     /// What a planner prices a model by follows from its tensors.
     #[test]
     fn facts_come_from_the_tensors() {
-        let of = |arch| Facts::of(&GgufFile::open(&toy(arch, Store::F32)).unwrap()).unwrap();
+        let of = |t: Toy| Facts::of(&GgufFile::open(&t.wide().file(false)).unwrap()).unwrap();
         let kv = LayerState { per_token: 64, fixed: 0 };
-        let q = of("qwen2");
+        let q = of(Toy::plain());
         assert_eq!((q.hidden, q.heads, q.ffn, q.widest), (64, 2, 1024, 64 * 1024));
         assert_eq!(q.layers, [kv, kv]);
-        assert_eq!(of("lfm2").layers, [LayerState { per_token: 0, fixed: 2 * 64 }, kv]);
-        // The conv's three taps, and two heads of 32².
-        assert_eq!(of("qwen35").layers, [LayerState { per_token: 0, fixed: 3 * 192 + 2 * 32 * 32 }, kv]);
-        assert_eq!(of("olmoe").ffn, 1024);
+        assert_eq!(of(Toy::conv()).layers, [LayerState { per_token: 0, fixed: 2 * 64 }, kv]);
+        // The conv's three taps, and four heads of 32².
+        assert_eq!(of(Toy::delta()).layers, [LayerState { per_token: 0, fixed: 3 * 256 + 4 * 32 * 32 }, kv]);
+        assert_eq!(of(Toy::routed()).ffn, 1024);
     }
 
     /// Whatever the model, serving it queues the full tune once, and the
@@ -1289,8 +1060,9 @@ mod tests {
         let host = crate::backend::cpu_device();
         crate::persist::set_dir(std::env::temp_dir().join(format!("mummu-disk-tune-{}", std::process::id())));
         let prompt = vec![3u32, 14, 15, 9, 26, 5];
-        for arch in ARCHS {
-            let path = toy(arch, Store::F32);
+        for t in all() {
+            let arch = t.arch;
+            let path = t.file(false);
             let id = format!("disk-toy-{arch}-{}", std::process::id());
             let load = || Stored::open_gguf(&path, &host).unwrap();
             let mut m = load();

@@ -599,19 +599,6 @@ fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bo
     Some(GgufMap::Rename(format!("model.layers.{layer}.{mapped}")))
 }
 
-/// The model a GGUF header describes, its parameters not yet made: what a
-/// pack's tensors are read into ([`crate::disk`]).
-pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedQwen35, String> {
-    let config = Qwen35Config::from_gguf(f)?;
-    let model = build(&config, device, f.tensor("output.weight").is_some());
-    Ok(LoadedQwen35 { model, config, tokenizer_config: None, ffn_pool: None, experts: None, graph: std::sync::OnceLock::new() })
-}
-
-/// A trunk GGUF tensor's parameter path in [`Qwen35`].
-pub(crate) fn gguf_param(info: &GgufTensorInfo, trunk_layers: usize) -> Option<String> {
-    crate::disk::param_path(gguf_tensor_map_routed(info, trunk_layers, false))
-}
-
 /// GGUF per-layer field → this port's parameter path (minus the layer
 /// prefix). Shared by the GGUF map and the pack loader (and qwen4exp, whose
 /// GDN and attention tensors carry the same names and shapes).

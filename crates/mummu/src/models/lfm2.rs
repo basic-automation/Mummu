@@ -531,19 +531,6 @@ fn module_path(n: String) -> String {
         .replace("feed_forward.w3.", "feed_forward.up_proj.")
 }
 
-/// The model a GGUF header describes, its parameters not yet made: what a
-/// pack's tensors are read into ([`crate::disk`]).
-pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedLfm2, String> {
-    let config = Lfm2Config::from_gguf(f)?;
-    let model = build(&config, device);
-    Ok(LoadedLfm2 { model, config, tokenizer_config: None, graph: std::sync::OnceLock::new() })
-}
-
-/// A GGUF tensor's parameter path in [`Lfm2`].
-pub(crate) fn gguf_param(info: &GgufTensorInfo) -> Option<String> {
-    crate::disk::param_path(gguf_tensor_to_hf(info)).map(module_path)
-}
-
 /// Load an LFM2/LFM2.5 model straight from a **GGUF** file.
 ///
 /// Hyperparameters come from the `lfm2.*` metadata (layer kinds from the

@@ -1,0 +1,326 @@
+//! Small models of made-up weights, one for each combination of features the
+//! loader knows, for tests across the crate: built directly ([`Toy::graph`])
+//! or written as a GGUF and loaded like any other ([`Toy::file`]).
+
+use burn::tensor::Device;
+
+use super::arch::RopePairs;
+use super::features::{Attention, Features, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, SharedExpert, Streams};
+use super::ir::Graph;
+use super::source::Made;
+use crate::nn::ple::PleHash;
+use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape};
+
+/// A toy's hidden width: two heads of 32.
+pub const HIDDEN: usize = 64;
+pub const VOCAB: usize = 96;
+
+/// A toy model. [`Self::name`] is its features' (set by [`Self::all`]).
+#[derive(Clone)]
+pub struct Toy {
+    pub name: &'static str,
+    /// Its `general.architecture` when written as a file.
+    pub arch: &'static str,
+    pub x: Features,
+}
+
+const fn attention(qk_norm: Option<QkNorm>) -> Attention {
+    Attention {
+        shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 },
+        bias: false,
+        out_bias: false,
+        qk_norm,
+        output_gate: false,
+        indexer: None,
+    }
+}
+
+const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
+    Layer { mixer, ffn, ffn_norm: "ffn_norm.weight", ngram: None }
+}
+
+const DENSE: FeedForward = FeedForward::Dense { width: 128 };
+
+const fn routed(shared: Option<SharedExpert>) -> FeedForward {
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, renormalize: true, shared }
+}
+
+const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
+
+/// The n-gram hash of a toy that mixes one in: two heads an order.
+fn hash() -> PleHash {
+    PleHash::new(3, 1, vec![7, 11, 13], vec![31, 37], vec![0, 31], 1).expect("a small hash")
+}
+
+impl Toy {
+    fn new(arch: &'static str, layers: Vec<Layer>) -> Self {
+        let x = Features {
+            hidden: HIDDEN,
+            vocab: VOCAB,
+            eps: f64::from(1e-6f32),
+            rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves },
+            layers,
+            draft: None,
+            drafts: 0,
+            streams: None,
+            delta: None,
+            output: Output::Head,
+            out_norm: "output_norm.weight",
+            folded: None,
+            eos: vec![0],
+            max_positions: Some(512),
+        };
+        Self { name: "", arch, x }
+    }
+
+    /// Attention with biases, dense layers.
+    pub fn plain() -> Self {
+        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, ..attention(None) }), DENSE); 2])
+    }
+
+    /// Attention with per-head q/k norms, the table as the head.
+    pub fn tied() -> Self {
+        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), DENSE); 2]);
+        t.x.output = Output::Tied;
+        t
+    }
+
+    /// A short convolution, then attention.
+    pub fn conv() -> Self {
+        let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
+        let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, DENSE)]);
+        t.x.output = Output::Tied;
+        t.x.out_norm = "token_embd_norm.weight";
+        t
+    }
+
+    /// Routed experts, q/k norms over the projection.
+    pub fn routed() -> Self {
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, renormalize: false, shared: None };
+        Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
+    }
+
+    fn hybrid(arch: &'static str, ffn: FeedForward, gate: GdnGate) -> Self {
+        let attn = Mixer::Attention(Attention { output_gate: true, ..attention(Some(QkNorm::Head)) });
+        let kinds = [Mixer::DeltaNet, attn];
+        let mut t = Self::new(arch, kinds.map(|m| Layer { ffn_norm: "post_attention_norm.weight", ..layer(m, ffn) }).to_vec());
+        t.x.rope.dim = 16;
+        t.x.delta = Some(GatedDeltaNetConfig {
+            hidden_size: HIDDEN,
+            conv_kernel: 4,
+            d_inner: 128,
+            d_state: 32,
+            n_k_heads: 2,
+            n_v_heads: 4,
+            eps: t.x.eps,
+            gate,
+            l2: GdnL2::AddEps,
+        });
+        t
+    }
+
+    /// `DeltaNet`, then gated attention with partial rotation.
+    pub fn delta() -> Self {
+        let mut t = Self::hybrid("qwen35", DENSE, GdnGate::Silu);
+        t.x.output = Output::Tied;
+        t
+    }
+
+    /// The same with a draft layer.
+    pub fn delta_draft() -> Self {
+        Self::delta().drafting()
+    }
+
+    /// Routed layers with a gated shared expert, and a draft layer.
+    pub fn delta_routed_draft() -> Self {
+        Self::hybrid("qwen35moe", routed(SHARED), GdnGate::Silu).drafting()
+    }
+
+    /// Everything at once: residual streams, an n-gram embedding, a sparse
+    /// indexer, routed layers and a draft layer.
+    pub fn streams() -> Self {
+        let mut t = Self::hybrid("qwen4exp", routed(SHARED), GdnGate::Sigmoid);
+        t.x.streams = Some(Streams { count: 2, rank: 16 });
+        t.x.out_norm = "output_norm.weight";
+        for l in &mut t.x.layers {
+            if let Mixer::Attention(a) = &mut l.mixer {
+                a.indexer = Some(Indexer { heads: 2, dim: 16, top_k: 6, ratio: 2 });
+            }
+        }
+        t.x.layers.insert(1, Layer { ngram: Some(Ngram { width: 32, kernel: 4, dilation: 3 }), ..t.x.layers[0] });
+        t.x.eos.push(1);
+        t.drafting()
+    }
+
+    /// Layers no one family mixes: short conv, `DeltaNet` and attention, dense
+    /// and routed, a shared expert without a gate.
+    pub fn mixture() -> Self {
+        let mut t = Self::hybrid("nobody", DENSE, GdnGate::Silu);
+        let shared = Some(SharedExpert { width: 32, gated: false });
+        t.x.layers.insert(0, layer(Mixer::ShortConv { kernel: 3 }, routed(shared)));
+        t.x.layers.push(layer(Mixer::Attention(attention(None)), routed(shared)));
+        t
+    }
+
+    /// A draft layer shaped like the last one.
+    fn drafting(mut self) -> Self {
+        let last = *self.x.layers.last().expect("a layer");
+        self.x.draft = Some(last);
+        self.x.drafts = 1;
+        self
+    }
+
+    /// One of each.
+    pub fn all() -> Vec<Self> {
+        let all: [(&str, fn() -> Self); 9] = [
+            ("plain", Self::plain),
+            ("tied", Self::tied),
+            ("conv", Self::conv),
+            ("routed", Self::routed),
+            ("delta", Self::delta),
+            ("delta_draft", Self::delta_draft),
+            ("delta_routed_draft", Self::delta_routed_draft),
+            ("streams", Self::streams),
+            ("mixture", Self::mixture),
+        ];
+        all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
+    }
+
+    pub fn source(&self, device: &Device) -> Made {
+        Made::new(&self.x, device, self.x.layers.iter().any(|l| l.ngram.is_some()).then(hash))
+    }
+
+    /// The model on `device`.
+    pub fn graph(&self, device: &Device) -> Graph {
+        super::build::build(&self.x, &mut self.source(device)).expect("a toy builds")
+    }
+
+    /// With feed-forward parts wide enough that their matrices are worth
+    /// packing.
+    pub fn wide(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            match &mut l.ffn {
+                FeedForward::Dense { width } | FeedForward::Routed { width, .. } => *width = 1024,
+            }
+        }
+        self
+    }
+
+    /// Without a token that ends an answer.
+    pub fn endless(mut self) -> Self {
+        self.x.eos.clear();
+        self
+    }
+
+    #[cfg(test)]
+    pub fn header(&self) -> crate::gguf::tests::TestGguf {
+        let x = &self.x;
+        let k = |s: &str| format!("{}.{s}", self.arch);
+        let n = |v: usize| u32::try_from(v).expect("a toy's size");
+        let kv = |l: &Layer| if let Mixer::Attention(a) = l.mixer { i32::try_from(a.shape.num_kv_heads).expect("small") } else { 0 };
+        let kv: Vec<i32> = x.blocks().map(|(_, l)| kv(l)).collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let mut g = crate::gguf::tests::TestGguf::new()
+            .kv_str("general.architecture", self.arch)
+            .kv_u32(&k("block_count"), n(x.layers.len() + x.drafts))
+            .kv_u32(&k("embedding_length"), n(x.hidden))
+            .kv_u32(&k("attention.head_count"), 2)
+            .kv_u32(&k("attention.key_length"), 32)
+            .kv_u32(&k("attention.value_length"), 32)
+            .kv_u32(&k("context_length"), 512)
+            .kv_f32(&k("attention.layer_norm_rms_epsilon"), x.eps as f32)
+            .kv_f32(&k("rope.freq_base"), x.rope.theta)
+            .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
+        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width } = l.ffn { Some(width) } else { None }) {
+            g = g.kv_u32(&k("feed_forward_length"), n(width));
+        }
+        if let Some(&e) = x.eos.first() {
+            g = g.kv_u32("tokenizer.ggml.eos_token_id", e);
+        }
+        g = if x.layers.iter().any(|l| matches!(l.mixer, Mixer::ShortConv { .. })) {
+            g.kv_i32_array(&k("attention.head_count_kv"), &kv).kv_u32(&k("shortconv.l_cache"), 3)
+        } else {
+            g.kv_u32(&k("attention.head_count_kv"), 1)
+        };
+        if let Some(d) = x.delta {
+            for (key, v) in
+                [("conv_kernel", d.conv_kernel), ("inner_size", d.d_inner), ("state_size", d.d_state), ("group_count", d.n_k_heads), ("time_step_rank", d.n_v_heads)]
+            {
+                g = g.kv_u32(&k(&format!("ssm.{key}")), n(v));
+            }
+            let every = x.layers.iter().position(|l| matches!(l.mixer, Mixer::Attention(_))).map_or(1, |i| i + 1);
+            g = g.kv_u32(&k("full_attention_interval"), n(every));
+        }
+        if let Some((width, experts, top_k)) = x.layers.iter().find_map(|l| if let FeedForward::Routed { width, experts, top_k, .. } = l.ffn { Some((width, experts, top_k)) } else { None }) {
+            g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
+            g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
+        }
+        if x.drafts > 0 {
+            g = g.kv_u32(&k("nextn_predict_layers"), n(x.drafts));
+        }
+        if let Some(s) = x.streams {
+            g = g.kv_u32(&k("hyper_connection.count"), n(s.count)).kv_u32(&k("hyper_connection.low_rank"), n(s.rank));
+            g = g.kv_i32_array(&k("rope.dimension_sections"), &[3, 3, 2, 0]);
+        }
+        let ratio = |l: &Layer| if let Mixer::Attention(Attention { indexer: Some(i), .. }) = l.mixer { Some(i) } else { None };
+        if let Some(i) = x.layers.iter().find_map(ratio) {
+            g = g.kv_u32(&k("attention.indexer.head_count"), n(i.heads)).kv_u32(&k("attention.indexer.key_length"), n(i.dim)).kv_u32(&k("attention.indexer.top_k"), n(i.top_k));
+            let all: Vec<i32> = x.blocks().map(|(_, l)| ratio(l).map_or(0, |i| i32::try_from(i.ratio).expect("small"))).collect();
+            g = g.kv_i32_array(&k("attention.compress_ratios"), &all);
+        }
+        if let Some(l) = x.layers.iter().position(|l| l.ngram.is_some()) {
+            let h = hash();
+            let ints = |v: &[u64]| -> Vec<i32> { v.iter().map(|&v| i32::try_from(v).expect("small")).collect() };
+            g = g
+                .kv_i32_array(&k("ple.layers"), &[i32::try_from(l).expect("small")])
+                .kv_u32(&k("ple.ngram_size"), n(h.ngram_size))
+                .kv_u32(&k("ple.heads_per_ngram"), n(h.heads_per_ngram))
+                .kv_u32(&k("ple.conv_kernel"), 4)
+                .kv_u32(&k("embedding_length_per_layer_input"), 16)
+                .kv_u32(&k("ple.eos_token_id"), h.eos)
+                .kv_i32_array(&k("ple.layer_multipliers"), &ints(&h.multipliers))
+                .kv_i32_array(&k("ple.head_offsets"), &ints(&h.head_offsets))
+                .kv_i32_array(&k("ple.head_vocab_sizes"), &ints(&h.head_vocab_sizes));
+        }
+        g
+    }
+
+    /// Written as a GGUF in a directory of its own. `blocks`: matrices whose
+    /// sides allow it are stored in `Q8_0` blocks, which run as stored.
+    #[cfg(test)]
+    pub fn file(&self, blocks: bool) -> std::path::PathBuf {
+        let made = self.source(&crate::backend::cpu_device());
+        let tensors = self.x.tensors().into_iter().map(|w| {
+            let (dims, v) = made.stored(&w.name).expect("a toy's tensor");
+            (w.name, dims, v)
+        });
+        write(self.header(), tensors, blocks)
+    }
+}
+
+/// `tensors` behind `header`, in a new directory.
+#[cfg(test)]
+pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterator<Item = (String, Vec<u64>, Vec<f32>)>, blocks: bool) -> std::path::PathBuf {
+    let mut payload: Vec<u8> = Vec::new();
+    for (name, dims, v) in tensors {
+        payload.resize(payload.len().next_multiple_of(32), 0);
+        let blocky = blocks && dims.len() >= 2 && dims.iter().take(2).all(|d| d % 32 == 0) && name != crate::nn::ple::PLE_TABLE_TENSOR;
+        header = header.tensor(&name, &dims, if blocky { 8 } else { 0 }, payload.len() as u64);
+        if !blocky {
+            payload.extend(v.into_iter().flat_map(f32::to_le_bytes));
+            continue;
+        }
+        for b in v.chunks_exact(32) {
+            let scale = half::f16::from_f32(b.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0);
+            payload.extend_from_slice(&scale.to_bits().to_le_bytes());
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            payload.extend(b.iter().map(|v| (v / scale.to_f32()).round().clamp(-127.0, 127.0) as i8 as u8));
+        }
+    }
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("mummu-toy-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).expect("a directory for the toy");
+    let path = dir.join("toy.gguf");
+    std::fs::write(&path, header.build_with_payload(&payload)).expect("the toy is written");
+    path
+}

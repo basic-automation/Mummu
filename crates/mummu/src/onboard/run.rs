@@ -1310,7 +1310,9 @@ impl CausalLm for Graph {
     }
 }
 
-/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus the gated shared expert (the pool row's whole weights).
+/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
+/// the shared expert (the pool row's whole weights, when it has them), scaled
+/// by its gate when there is one.
 pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
@@ -1327,8 +1329,11 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>) -> Tensor<3> {
         r.pool.run_layer(r.layer, xt, &routing)
     };
     let routed = r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm_topk_prob, &per_expert).reshape([b, t, e]);
-    let Some(gate) = &r.shared_gate else { return routed };
+    if r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() {
+        return routed;
+    }
     let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
+    let Some(gate) = &r.shared_gate else { return routed.add(shared.reshape([b, t, e])) };
     let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
     routed.add(shared.mul(sgate).reshape([b, t, e]))
 }
