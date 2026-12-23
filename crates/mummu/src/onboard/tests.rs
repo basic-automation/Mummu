@@ -254,3 +254,44 @@ fn expand_node_repeats_rows_by_counts() {
     let v: Vec<f32> = y.into_data().try_to_vec::<f32>().unwrap();
     assert_eq!(v, vec![1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0]);
 }
+
+/// The captured-step race of a served model: it holds nothing back (the
+/// ordinary step serves until it has decided), gives way when asked, keeps
+/// what it had timed, and its verdict is there for the next load.
+#[test]
+fn the_static_race_runs_in_pieces_and_gives_way() {
+    use super::static_step::{Tuning, forget};
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering::Relaxed;
+    let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = crate::backend::cpu_device();
+    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let id = format!("race-in-pieces-{}", std::process::id());
+    forget(&id);
+    let prompt: Vec<u32> = (1..13).collect();
+    let mut race = Tuning::start(&g, &id, &prompt, 4, &device).expect_err("no verdict yet");
+    assert!(!g.static_on.load(Relaxed), "the ordinary step serves meanwhile");
+    // Somebody wants the model a few tokens into every other piece.
+    let (mut pieces, mut gave_way) = (0, 0);
+    let verdict = loop {
+        pieces += 1;
+        assert!(pieces < 400, "it ends");
+        let left = Cell::new(if pieces % 2 == 1 { 3 } else { usize::MAX });
+        let stop = || {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        };
+        match race.advance(&g, &stop).expect("advance") {
+            Some(v) => break v,
+            None => assert!(!g.static_on.load(Relaxed), "ordinary between pieces"),
+        }
+        gave_way += usize::from(left.get() == 0);
+    };
+    assert!(gave_way >= 1, "a request interrupted it");
+    assert_eq!(g.static_on.load(Relaxed), verdict.on);
+    if verdict.tok_s.is_some() {
+        let again = Tuning::start(&g, &id, &prompt, 4, &device).expect("cached");
+        assert!(again.cached && again.on == verdict.on);
+    }
+    forget(&id);
+}
