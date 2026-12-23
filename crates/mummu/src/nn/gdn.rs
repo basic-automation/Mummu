@@ -236,7 +236,7 @@ impl GatedDeltaNet {
         // one full chunk (t > 64), which left every 2..=64-token prompt on
         // the sequential loop at ~9 launches per token — the exact cliff
         // SPEC P5.2 names. A partial chunk is handled exactly (`chunk.min`
-        // below), so the crossover is a per-backend cost question that
+        // below), so the crossover is a cost question that
         // `chunk_plan` answers; decode (t == 1) stays sequential by
         // construction.
         let inputs = RecurrenceInputs {
