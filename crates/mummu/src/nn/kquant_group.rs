@@ -22,7 +22,7 @@ pub(super) struct Job<'a> {
 
 impl Site {
     /// The blocks, where this site runs them natively on the host.
-    fn host_native(&self) -> Option<&KQuantWeight> {
+    pub(super) fn host_native(&self) -> Option<&KQuantWeight> {
         (self.gpu.is_none() && self.mode.load(Ordering::Relaxed) == NATIVE).then_some(&self.w)
     }
 }
@@ -45,17 +45,17 @@ pub(crate) fn products_row(sites: &[&Site], x: &[f32]) -> Option<Vec<Vec<f32>>> 
 
 /// One row, quantized once for each kind of activation block read from it:
 /// the k-quants share theirs, `Q8_0` has its own.
-struct Shared<'a> {
+pub(super) struct Shared<'a> {
     x: &'a [f32],
     acts: [OnceLock<Acts>; 2],
 }
 
 impl<'a> Shared<'a> {
-    fn new(x: &'a [f32]) -> Self {
+    pub(super) fn new(x: &'a [f32]) -> Self {
         Self { x, acts: Default::default() }
     }
 
-    fn of(&self, w: &KQuantWeight) -> &Acts {
+    pub(super) fn of(&self, w: &KQuantWeight) -> &Acts {
         assert_eq!(w.inp, self.x.len(), "activation shape");
         self.acts[usize::from(w.kind == Kind::Q80)].get_or_init(|| Acts::quantize(w.kind, self.x, 1, w.inp))
     }

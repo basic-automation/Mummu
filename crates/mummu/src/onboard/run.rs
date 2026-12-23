@@ -1164,9 +1164,27 @@ impl Graph {
             .clone()
     }
 
+    /// The whole of `head` as one weight.
+    fn head_param(&self, head: &Head) -> Option<burn::module::Param<Tensor<2>>> {
+        match head {
+            Head::Linear(l) => l.bias.is_none().then(|| l.weight.clone()),
+            Head::Tied => self.embed_param(),
+        }
+    }
+
+    /// Can the output layer run in two passes ([`crate::nn::kquant::coarse`])?
+    pub(crate) fn coarse_head_fits(&self) -> bool {
+        self.head().and_then(|h| self.head_param(h)).is_some_and(|p| crate::nn::kquant::coarse::fits(&p))
+    }
+
     /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
     fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
         let _s = crate::prof::scope("lm_head");
+        if self.host.coarse_head()
+            && let Some(y) = self.head_param(head).and_then(|p| crate::nn::kquant::coarse::head(&p, &rows))
+        {
+            return y;
+        }
         match head {
             // The bounded-exact host head (SPEC P4.3/P4.4) when
             // serve opted in and the weight is packed on flex.

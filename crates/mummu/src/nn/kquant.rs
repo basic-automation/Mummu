@@ -36,6 +36,8 @@ const QK: usize = 256;
 mod panel;
 #[path = "kquant_group.rs"]
 mod group;
+#[path = "kquant_coarse.rs"]
+pub(crate) mod coarse;
 pub(crate) use group::{experts_row, products_row};
 
 /// A block format this module computes on.
@@ -1557,6 +1559,11 @@ mod simd {
     pub(super) static SCALAR: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    /// Output rows `o..o + n` of one product on this thread.
+    pub(super) fn some(w: &KQuantWeight, a: &Acts, o: usize, n: usize, put: &mut dyn FnMut(usize, usize, f32)) {
+        pick()(w, a, o, n, put);
+    }
+
     pub(super) fn rows(jobs: &mut [Job<'_>]) {
         if SCALAR.load(std::sync::atomic::Ordering::Relaxed) {
             run(jobs, |w, a, o, n, f| rows_generic(w, a, o, n, f));
@@ -1597,6 +1604,8 @@ pub struct Site {
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
+    /// The 4-bit copy of an output layer ([`coarse`]), once asked for.
+    coarse: OnceLock<Option<KQuantWeight>>,
 }
 
 fn registry() -> &'static RwLock<HashMap<ParamId, Arc<Site>>> {
@@ -1757,6 +1766,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         route,
         device: device.clone(),
         group: group.to_string(),
+        coarse: OnceLock::new(),
     };
     if let Ok(mut r) = registry().write() {
         r.insert(id, Arc::new(s));
