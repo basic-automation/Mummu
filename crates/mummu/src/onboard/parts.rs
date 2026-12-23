@@ -266,6 +266,16 @@ fn record<T: 'static>(under: &Under, device: &Device, mut f: Box<dyn FnMut() -> 
     r
 }
 
+/// Write a step's input into the buffer the recordings read.
+///
+/// # Panics
+/// Something else holds the buffer: the write would go to a new one and every
+/// replay would read the old step's input.
+fn refresh<const D: usize>(buffer: &mut Tensor<D, Int>, at: [Range<usize>; D], new: &Tensor<D, Int>) {
+    assert!(buffer.can_mut(), "a recording's input buffer is shared, so it cannot be written in place");
+    buffer.inplace(|t| t.slice_assign(at, new.clone()));
+}
+
 fn fixed<const D: usize>(like: &Tensor<D>, device: &Device) -> Arc<Mutex<Tensor<D>>> {
     Arc::new(Mutex::new(Tensor::zeros(like.dims(), (device, like.dtype()))))
 }
@@ -344,8 +354,8 @@ enum Ran {
 
 impl Parts {
     fn run(&mut self, g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, len: usize, device: &Device) -> Ran {
-        lock(&self.tokens).inplace(|t| t.slice_assign([0..1, 0..1], tokens.clone()));
-        lock(&self.positions).inplace(|t| t.slice_assign([0..1], positions.clone()));
+        refresh(&mut lock(&self.tokens), [0..1, 0..1], tokens);
+        refresh(&mut lock(&self.positions), [0..1], positions);
         let under = Arc::clone(&self.under);
         // Stores on other devices are read by plain nodes only.
         let elsewhere = |st: &GraphStatic| -> Vec<Option<StepInputs>> {
@@ -358,7 +368,10 @@ impl Parts {
                 device,
                 Box::new(move || {
                     u.with(|_, st| {
-                        let p = lock(&ps).clone();
+                        // A copy: the inputs keep the positions they were made
+                        // from, and the buffer the recording reads could then
+                        // no longer be written in place.
+                        let p = lock(&ps).clone().add_scalar(0);
                         st.kv_stores_with(|at, kv| (*at == d).then(|| kv.step_inputs(&p, len))).into_iter().flatten().collect::<Vec<_>>()
                     })
                 }),
