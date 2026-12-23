@@ -10,22 +10,31 @@
 //! a partial one is routed on the host, its residents run in one grouped
 //! launch while the host computes the rest, and the two sums are added.
 
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::sync::atomic::Ordering;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 
 use super::kquant::SiteGuard;
 use super::kquant_gpu::GpuBank;
 use super::moe::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
 
-/// Some of a row's experts on one device.
-pub struct RowBank {
-    device: Device,
+/// Who is in a bank.
+struct Members {
     /// Expert → slot.
     slot_of: Vec<Option<u16>>,
     /// Slot → what runs it there.
     slots: Vec<Arc<dyn ExpertExec>>,
+}
+
+/// Some of a row's experts on one device.
+pub struct RowBank {
+    device: Device,
+    /// Changed by [`ExpertPool::exchange`] alone, between steps.
+    members: RwLock<Members>,
+    /// [`Members::slot_of`] on the device, `[1, experts]` u32: the slot plus
+    /// one, 0 for an expert at home. Native banks only.
+    table: Option<Tensor<2, Int>>,
     /// The three projections' stacked blocks, when the experts are native
     /// k-quants: one launch reads any slot.
     banks: Option<[Arc<GpuBank>; 3]>,
@@ -41,24 +50,36 @@ impl RowBank {
     /// `expert`'s slot.
     #[must_use]
     pub fn slot(&self, expert: usize) -> Option<usize> {
-        self.slot_of.get(expert).copied().flatten().map(usize::from)
+        self.members().slot_of.get(expert).copied().flatten().map(usize::from)
+    }
+
+    fn members(&self) -> std::sync::RwLockReadGuard<'_, Members> {
+        self.members.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Every expert's slot, on the device ([`Self::table`]'s field): stays
+    /// this buffer when experts are exchanged.
+    #[must_use]
+    pub const fn table(&self) -> Option<&Tensor<2, Int>> {
+        self.table.as_ref()
     }
 
     /// The resident copy of `expert`.
     #[must_use]
-    pub fn get(&self, expert: usize) -> Option<&Arc<dyn ExpertExec>> {
-        self.slot(expert).map(|s| &self.slots[s])
+    pub fn get(&self, expert: usize) -> Option<Arc<dyn ExpertExec>> {
+        let m = self.members();
+        m.slot_of.get(expert).copied().flatten().map(|s| Arc::clone(&m.slots[usize::from(s)]))
     }
 
     /// Experts held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.members().slots.len()
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.members().slots.is_empty()
     }
 
     /// Device bytes held.
@@ -70,27 +91,34 @@ impl RowBank {
     /// Resident experts, ascending.
     #[must_use]
     pub fn experts(&self) -> Vec<u16> {
-        (0..self.slot_of.len()).filter(|&e| self.slot_of[e].is_some()).filter_map(|e| u16::try_from(e).ok()).collect()
+        self.members().slot_of.iter().enumerate().filter(|(_, s)| s.is_some()).filter_map(|(e, _)| u16::try_from(e).ok()).collect()
     }
 
     /// Slot `e` holds expert `e` for all of them: a device-made route's ids
     /// are slot ids.
     #[must_use]
     pub fn whole(&self) -> bool {
-        self.slot_of.iter().enumerate().all(|(e, s)| s.map(usize::from) == Some(e))
+        self.members().slot_of.iter().enumerate().all(|(e, s)| s.map(usize::from) == Some(e))
     }
 
     /// The stacked blocks, while the experts run at the file's precision.
     #[must_use]
     pub fn native(&self) -> Option<&[Arc<GpuBank>; 3]> {
-        self.banks.as_ref().filter(|_| self.slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
+        self.banks.as_ref().filter(|_| self.members().slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
     }
 }
 
 impl std::fmt::Debug for RowBank {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RowBank({} of {} on {:?})", self.slots.len(), self.slot_of.len(), self.device)
+        write!(f, "RowBank({} of {} on {:?})", self.len(), self.members().slot_of.len(), self.device)
     }
+}
+
+/// [`RowBank::table`] of `slot_of`.
+fn table_of(slot_of: &[Option<u16>], device: &Device) -> Tensor<2, Int> {
+    let v: Vec<u32> = slot_of.iter().map(|s| s.map_or(0, |s| u32::from(s) + 1)).collect();
+    let n = v.len();
+    Tensor::from_data(TensorData::new(v, [1, n]), (device, DType::U32))
 }
 
 /// One routed expert of a layer call: its index and `(rows, weights)`.
@@ -125,6 +153,7 @@ impl ExpertPool {
     /// The upload did not land: the row then runs from home.
     pub fn set_resident(&self, layer: usize, experts: &[u16], device: &Device) -> Result<(), String> {
         let cell = self.banks.get(layer).ok_or_else(|| format!("no pool row {layer}"))?;
+        self.moves.fetch_add(1, Ordering::Release);
         *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         if experts.is_empty() {
             return Ok(());
@@ -132,6 +161,53 @@ impl ExpertPool {
         let bank = self.build_bank(layer, experts, device)?;
         *cell.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(bank));
         Ok(())
+    }
+
+    /// Make `experts` the residents of `layer`, as many as there are now, by
+    /// writing the arriving ones over the leaving ones: nothing is allocated
+    /// and nothing that reads the bank has to be made again. Only between
+    /// steps. The bytes written; `None`: the row holds no native bank of that
+    /// size, or a write failed, and the row holds nothing
+    /// ([`Self::set_resident`] is the way then).
+    pub fn exchange(&self, layer: usize, experts: &[u16]) -> Option<u64> {
+        let bank = self.bank(layer)?;
+        let (banks, table) = (bank.native()?, bank.table()?);
+        let now = bank.experts();
+        let leaving: Vec<u16> = now.iter().copied().filter(|e| !experts.contains(e)).collect();
+        let arriving: Vec<u16> = experts.iter().copied().filter(|e| !now.contains(e)).collect();
+        if experts.len() != now.len() || leaving.len() != arriving.len() || arriving.iter().any(|&e| usize::from(e) >= self.routed_len(layer)) {
+            return None;
+        }
+        let device = bank.device.clone();
+        let mut done = Vec::new();
+        let wrote = (|| -> Result<(), String> {
+            for (&out, &e) in leaving.iter().zip(&arriving) {
+                let slot = bank.slot(usize::from(out)).ok_or("not resident")?;
+                let home = self.home(layer, usize::from(e));
+                let sites = home.kquant_sites().ok_or("not native")?;
+                let mut guard = SiteGuard::default();
+                let mut put = |p: usize| super::kquant::resident_at(&sites[p], &banks[p], slot, &device, &mut guard).map(|(w, d)| {
+                    done.push(d);
+                    w
+                });
+                let (gate, up, down) = (put(0)?, put(1)?, put(2)?);
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down }, device.clone(), home.tier(), home.device_bytes());
+                x.sites = Arc::new(guard);
+                let mut m = bank.members.write().unwrap_or_else(PoisonError::into_inner);
+                m.slot_of[usize::from(out)] = None;
+                m.slot_of[usize::from(e)] = u16::try_from(slot).ok();
+                m.slots[slot] = Arc::new(x);
+            }
+            let new = table_of(&bank.members().slot_of, &device);
+            done.push(super::kquant_gpu::write_rows(table, new, 0));
+            Ok(())
+        })();
+        let landed = wrote.is_ok() && matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tensor::cat(done, 0).into_data())), Ok(d) if d.iter::<f32>().all(|v| v == 1.0));
+        if !landed {
+            let _ = self.set_resident(layer, &[], &device);
+            return None;
+        }
+        Some(arriving.len() as u64 * self.unit_device_bytes(layer))
     }
 
     fn build_bank(&self, layer: usize, experts: &[u16], device: &Device) -> Result<RowBank, String> {
@@ -163,7 +239,8 @@ impl ExpertPool {
                     Arc::new(x) as Arc<dyn ExpertExec>
                 })
                 .collect();
-            return Ok(RowBank { device: device.clone(), slot_of, slots, banks: Some([gb, ub, db]), bytes });
+            let table = crate::backend::persistent(device, || table_of(&slot_of, device));
+            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), banks: Some([gb, ub, db]), bytes });
         }
         let slots = homes
             .iter()
@@ -174,7 +251,7 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Device::sync(device).map_err(|e| format!("the upload did not land: {e:?}"))?;
-        Ok(RowBank { device: device.clone(), slot_of, slots, banks: None, bytes })
+        Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, bytes })
     }
 
     /// Bytes all rows hold on devices.
@@ -225,11 +302,69 @@ impl ExpertPool {
             _ => None,
         };
         let y = y.unwrap_or_else(|| {
-            let execs: Vec<Arc<dyn ExpertExec>> = here.iter().map(|(e, _)| Arc::clone(bank.get(*e).expect("resident"))).collect();
+            let execs: Vec<Arc<dyn ExpertExec>> = here.iter().map(|(e, _)| bank.get(*e).expect("resident")).collect();
             Self::run_layer_resident(&x, &here, &execs)
         });
         // Out of the lazy queue, so the device works while the host does.
         bank.device.flush();
         Some(y)
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::nn::kquant::{Kind, KQuantWeight, bank_params};
+    use crate::nn::moe::Routing;
+
+    /// A row whose residents are exchanged in place answers as it does from
+    /// home, by either path, and a reader of the old table sees the new one.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_exchanged_experts_answer_as_at_home() {
+        let (n, hidden, mid) = (8usize, 512usize, 256usize);
+        let host = crate::backend::cpu_device();
+        let gpu = crate::backend::cuda_device();
+        let bank = |kind: Kind, out: usize, inp: usize| {
+            let w = KQuantWeight::new(kind, n * out, inp, crate::nn::kquant::tests::blocks(kind, n * out, inp)).unwrap();
+            bank_params(&w, n, "exchange-test")
+        };
+        let (g, u, d) = (bank(Kind::Q5K, mid, hidden), bank(Kind::Q5K, mid, hidden), bank(Kind::Q6K, hidden, mid));
+        let tier = crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 };
+        let row: Vec<Arc<dyn ExpertExec>> = g
+            .into_iter()
+            .zip(u)
+            .zip(d)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .collect();
+        let pool = ExpertPool::new(vec![row]);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.clone(), [1, hidden]), (&gpu, DType::F32));
+        let mut routing = Routing { tokens: 1, per_expert: vec![(Vec::new(), Vec::new()); n] };
+        for (e, w) in [(1usize, 0.4f32), (5, 0.35), (6, 0.25)] {
+            routing.per_expert[e] = (vec![0], vec![w]);
+        }
+        let run = || pool.run_layer(0, xt.clone(), &routing).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let want = run();
+        let close = |got: &[f32], what: &str| {
+            let (num, den) = got.iter().zip(&want).fold((0f32, 0f32), |(n, d), (a, b)| (n + (a - b) * (a - b), d + b * b));
+            // The host rounds its activations to 8 bits, the card does not.
+            assert!((num / den).sqrt() < 2e-2, "{what}: {}", (num / den).sqrt());
+        };
+        pool.set_resident(0, &[0, 1, 2], &gpu).unwrap();
+        let moves = pool.moves();
+        let kept = pool.bank(0).unwrap();
+        close(&run(), "one of three resident");
+        for set in [[0u16, 2, 5], [1, 5, 6], [3, 4, 7]] {
+            assert!(pool.exchange(0, &set).is_some(), "{set:?}");
+            assert_eq!(kept.experts(), set, "the same bank");
+            let table = kept.table().unwrap().clone().into_data().convert::<i64>().try_into_vec::<i64>().unwrap();
+            for (e, &at) in table.iter().enumerate() {
+                assert_eq!(kept.slot(e).map_or(0, |s| s as i64 + 1), at, "expert {e}");
+            }
+            close(&run(), "after an exchange");
+        }
+        assert_eq!(pool.moves(), moves, "no recording is lost");
+        assert!(pool.exchange(0, &[1, 2]).is_none(), "another size is a new bank");
     }
 }

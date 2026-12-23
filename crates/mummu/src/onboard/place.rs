@@ -45,7 +45,7 @@ use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, 
 pub const IDLE_CTX: usize = 4096;
 
 /// The prompt piece the reserve covers.
-const PIECE: usize = 512;
+pub(super) const PIECE: usize = 512;
 
 /// Share of the card nothing plans on: other programs' growth and the
 /// allocator's rounding between two readings.
@@ -134,6 +134,8 @@ pub struct State {
     settled: u64,
     /// Bytes per second uploads ran at (0: none measured).
     upload_bps: f64,
+    /// Decode steps since the model was placed ([`follow`]).
+    steps: u64,
     /// Auto is timing arms: nothing may move under it, and every arm is
     /// solved for this one room. Read anew for each, two arms that are the
     /// same plan differ by what the allocator held at that moment, and the
@@ -474,6 +476,20 @@ impl Devices for Card<'_> {
         Ok(())
     }
 
+    fn exchange(&mut self, _d: usize, item: usize, experts: &[u16]) -> bool {
+        let (Some(row), Some(pool)) = (item.checked_sub(self.parts.len()), self.pool.as_deref()) else { return false };
+        let t = Instant::now();
+        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.len()) as u64;
+        let before = held(pool);
+        let sent = on_stream(self.stream, || pool.exchange(row, experts));
+        self.bytes = self.bytes.saturating_sub((before - held(pool).min(before)) * self.rows[item].unit_bytes);
+        if let Some(b) = sent {
+            self.sent.0 += b;
+            self.sent.1 += t.elapsed().as_secs_f64();
+        }
+        sent.is_some()
+    }
+
     fn settle(&mut self) {
         on_stream(self.stream, || crate::backend::return_memory(&self.device));
     }
@@ -556,7 +572,7 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
         let t = std::time::Instant::now();
         let mut y = xs[0].clone().zeros_like();
         for x in &xs {
-            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)));
+            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), false);
         }
         let _ = y.into_data();
         t.elapsed().as_secs_f64() / STEPS as f64
@@ -775,7 +791,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v2-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v3-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -907,6 +923,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
     if !trunk_at_home && pool.is_none() {
         return Ok(());
     }
+    crate::backend::tight_memory(device);
     // The reserve is what requests take with the whole model there.
     let mut parts: Vec<(Of, Part)> = Vec::new();
     if trunk_at_home {
@@ -977,6 +994,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         settled: 0,
         upload_bps: 0.0,
         racing: None,
+        steps: 0,
     };
     st.open_levels();
     if crate::trace::on("place") {
@@ -1136,8 +1154,12 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     let mut held = std::mem::take(&mut st.held);
     let moves = held != plan.rows;
     if moves {
-        // Recorded steps and their state are of the weights as they were.
-        g.decode_session.clear();
+        // Recorded steps and their state are of the weights as they were,
+        // unless experts only change places in their banks.
+        let swap = |h: &Option<(usize, Vec<u16>)>, w: &Option<(usize, Vec<u16>)>, r: &Row| h == w || matches!((h, w), (Some(h), Some(w)) if r.units > 1 && h.0 == w.0 && h.1.len() == w.1.len());
+        if !held.iter().zip(&plan.rows).zip(&rows).all(|((h, w), r)| swap(h, w, r)) {
+            g.decode_session.clear();
+        }
         let mut card = Card::new(g, st, &rows, room);
         card.bytes = plan::held_bytes(&held, &rows, 0);
         card.there = there(&held, card.parts.len());
@@ -1181,12 +1203,12 @@ fn reserve(g: &Graph, ctx: usize, device: &Device, seen: u64) -> u64 {
 /// from the driver a page at a time, a small tensor's as well: a request of
 /// any size may open one more of each.
 fn pages(device: &Device) -> u64 {
-    device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size).sum())
+    crate::backend::transient_memory(device).map_or(0, |m| m.1)
 }
 
 /// What a model's requests were seen to take is saved under.
 fn seen_key(id: &str, device: &Device) -> String {
-    format!("request-memory-v1-{id}-{}", crate::backend::runtime_name(device))
+    format!("request-memory-v2-{id}-{}", crate::backend::runtime_name(device))
 }
 
 /// A prompt of `ctx` tokens just ran: what the allocator holds for it beside
@@ -1198,7 +1220,10 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     }
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return };
-    let held: u64 = st.device.memory_pool_report().map_or(0, |pools| pools.iter().map(|p| p.page_size * p.pages).sum());
+    let held = crate::backend::transient_memory(&st.device).map_or(0, |m| m.0);
+    if crate::trace::on("place") {
+        eprintln!("[place] {ctx} tokens: allocator {} MiB beside the weights, reserve {} MiB, {:?}", held >> 20, st.reserve >> 20, st.device.memory_pool_usage());
+    }
     if held > st.seen {
         st.seen = held;
         st.reserve = st.reserve.max(held);
@@ -1444,6 +1469,37 @@ pub fn after_request(g: &mut Graph) -> bool {
         trunk_held(st) != before
     })
     .unwrap_or(false)
+}
+
+/// Inside a decode, between two steps: let experts in partly resident rows
+/// change places with busier ones at home, where that repays the upload. Row
+/// sizes stay as planned, so nothing is allocated and no recording is lost.
+/// Looks when the counted steps have doubled, later once in a while: early
+/// counts are rough, and the busiest experts show first.
+pub(super) fn follow(g: &Graph) {
+    let Some(pool) = pool_of(g) else { return };
+    let mut slot = lock(g);
+    let Some(st) = slot.as_mut().filter(|s| s.racing.is_none() && !s.rates.is_empty()) else { return };
+    st.steps += 1;
+    let every = plan::HALF_LIFE as u64 / 16;
+    if !(st.steps >= 16 && st.steps.is_power_of_two() || st.steps.is_multiple_of(every)) || st.upload_bps <= 0.0 {
+        return;
+    }
+    fold(Some(&pool), st);
+    let (rows, costs) = (st.items(), st.costs());
+    let t = st.parts.len();
+    for i in t..rows.len() {
+        let Some((d, on)) = st.held[i].clone().filter(|(_, on)| on.len() < rows[i].units) else { continue };
+        let want = plan::busier(&rows[i], &costs[rows[i].class], &on, st.upload_bps);
+        if want == on {
+            continue;
+        }
+        if on_stream(st.stream, || pool.exchange(i - t, &want)).is_some() {
+            st.held[i] = Some((d, want));
+        } else if pool.bank(i - t).is_none() {
+            st.held[i] = None;
+        }
+    }
 }
 
 /// [`after_request`] for a watcher that calls it every few seconds: does
@@ -1731,6 +1787,7 @@ mod tests {
             settled: 0,
             upload_bps: 0.0,
             racing: None,
+            steps: 0,
         }
     }
 
@@ -1785,6 +1842,7 @@ mod memory_tests {
     fn the_reserve_covers_the_allocators_pages() {
         let host = crate::backend::cpu_device();
         let Some(gpu) = crate::auto::accelerator(&host) else { return };
+        crate::backend::tight_memory(&gpu);
         let Some(pools) = gpu.memory_pool_report() else { return };
         let g = crate::onboard::toys::Toy::plain().graph(&host);
         let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);

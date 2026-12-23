@@ -58,6 +58,8 @@ pub struct GraphStatic {
     /// Per graph state index.
     index: Vec<Idx>,
     shape: (usize, usize),
+    /// The step recorded in parts, where the host has work in it.
+    pub(super) kept: super::pieces::Kept,
 }
 
 /// The per-step inputs of every KV store (built once per step).
@@ -77,6 +79,11 @@ impl GraphStatic {
             Idx::Host(h) => Err(&mut self.host[h]),
             _ => unreachable!("a DeltaNet node's state is DeltaNet"),
         }
+    }
+
+    /// `f` over every KV store and its device, in store order.
+    pub(super) fn kv_stores_with<T>(&self, f: impl Fn(&Device, &StaticKv) -> T) -> Vec<T> {
+        self.kv.iter().map(|(d, kv)| f(d, kv)).collect()
     }
 
     /// The rolling window of short-conv state `state`.
@@ -155,6 +162,7 @@ impl StaticState for GraphStatic {
     }
 
     fn resize(&mut self, slots: usize, max_ctx: usize) {
+        self.kept.clear();
         let old = self.shape.0;
         for (_, kv) in &mut self.kv {
             kv.resize(slots, max_ctx);
@@ -282,20 +290,23 @@ impl Graph {
     #[must_use]
     pub fn static_capturable(&self, device: &Device) -> bool {
         self.static_form_ok(device)
-            && self.nodes.iter().all(|n| node_device(n, device) == device)
-            && self.nodes.iter().all(|n| !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. }))
-            && self.state.iter().all(|k| match k {
-                StateKind::Kv => true,
-                StateKind::Delta => !host_delta(device),
-                StateKind::Conv => true,
-                StateKind::Ple | StateKind::Memory | StateKind::Index => false,
-            })
-            && self.nodes.iter().all(|n| match &n.block {
+            && self.nodes.iter().all(|n| self.recordable(n, device))
+            && self.state.iter().all(|k| super::pieces::state_records(*k))
+    }
+
+    /// Whether node `n`'s static form touches nothing but tensors on
+    /// `device`.
+    pub(super) fn recordable(&self, n: &super::ir::Node, device: &Device) -> bool {
+        node_device(n, device) == device
+            && !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. } | Block::Attn { kind: AttnKind::Cross { .. }, .. })
+            && n.block.state().is_none_or(|(_, k)| super::pieces::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
+            && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Routed(_) | Block::PosSlice(_) | Block::Expand { .. } => false,
+                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
+                Block::PosSlice(_) | Block::Expand { .. } => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,
-            })
+            }
     }
 
     /// Whether a one-sequence step reads its logits through the bounded
@@ -423,7 +434,7 @@ impl Graph {
                 }
             }
         }
-        GraphStatic { kv, delta, host, conv, per_slot, per_slot_kind, index, shape: (slots, max_ctx) }
+        GraphStatic { kv, delta, host, conv, per_slot, per_slot_kind, index, shape: (slots, max_ctx), kept: super::pieces::Kept::default() }
     }
 
     /// One static decode step for the state's first `k` slots (see
@@ -437,6 +448,9 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
+        if let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
+            return y;
+        }
         let steps = StaticSteps {
             steps: st
                 .kv
@@ -513,6 +527,9 @@ impl StaticDecode for Graph {
     fn static_capturable(&self, device: &Device) -> bool {
         self.static_on.load(Ordering::Relaxed) && Graph::static_capturable(self, device)
     }
+    fn static_in_parts(&self, device: &Device) -> bool {
+        self.static_on.load(Ordering::Relaxed) && super::pieces::applies(self, device)
+    }
     fn static_bounded_head(&self) -> bool {
         Graph::static_bounded_head(self)
     }
@@ -545,14 +562,50 @@ pub struct StaticVerdict {
     pub cached: bool,
 }
 
-fn verdict_key(id: &str) -> String {
-    format!("onboard-static-v8-{id}-{}", crate::persist::machine_fingerprint())
+/// `cut`: how the step would be recorded ([`cut_of`]). What was raced as
+/// another kind of step says nothing about this one.
+fn verdict_key(id: &str, cut: &str) -> String {
+    format!("onboard-static-v8-{id}-{cut}{}", crate::persist::machine_fingerprint())
 }
 
 /// Drop the cached static-step verdict for `id`, so the next [`tune`]
 /// races again.
 pub fn forget(id: &str) {
-    crate::persist::remove(&verdict_key(id));
+    for cut in ["", "routed-", "parts-"] {
+        crate::persist::remove(&verdict_key(id, cut));
+    }
+}
+
+/// The part of a [`verdict_key`] that says how the step would be recorded.
+fn cut_of(g: &Graph, device: &Device) -> &'static str {
+    let mut rows = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).peekable();
+    // All of them on the device: recorded whole once the route is settled.
+    if rows.peek().is_some() && rows.all(|r| r.pool.bank(r.layer).is_some_and(|b| b.whole())) {
+        "routed-"
+    } else if super::pieces::applies(g, device) {
+        "parts-"
+    } else {
+        ""
+    }
+}
+
+/// Have the race of where `g`'s routed layers route
+/// ([`crate::nn::ExpertPool::run_routed_device`]) over: a step that still
+/// times both arms reads back and cannot be recorded.
+fn settle_routes(g: &Graph, prompt: &[u32], device: &Device) {
+    use crate::models::CausalLm as _;
+    let rows: Vec<_> = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).collect();
+    let open = || rows.iter().any(|r| r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole()));
+    if let Some(&id) = prompt.first().filter(|_| open()) {
+        let mut cache = g.new_cache();
+        let _ = g.forward(prompt, 0, &mut cache, device);
+        for i in 0..64 {
+            if !open() {
+                break;
+            }
+            let _ = g.forward(&[id], prompt.len() + i, &mut cache, device).into_data();
+        }
+    }
 }
 
 /// Decide the static step for `g` now (see [`Tuning`]): the verdict cached
@@ -624,7 +677,7 @@ impl Tuning {
     /// The race still to run.
     #[allow(clippy::result_large_err)]
     pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
-        let key = verdict_key(id);
+        let key = verdict_key(id, cut_of(g, device));
         let ledger = Ledger::of(id, device);
         if let Some(on) = saved(&key, &ledger) {
             g.static_on.store(on, Ordering::Relaxed);
@@ -695,7 +748,7 @@ impl Tuning {
         let t = std::time::Instant::now();
         let ids = if mode == crate::capture::StepMode::Dynamic {
             cubecl::future::block_on(crate::models::generate_constrained(g, prompt, n, &greedy, device, on_token, None))?.ids
-        } else if !Graph::static_capturable(g, device) {
+        } else if !Graph::static_capturable(g, device) && !super::pieces::applies(g, device) {
             // Only the batcher steps such a graph statically.
             crate::capture::generate_batch_greedy(g, &[prompt], n, device, mode)?.pop().unwrap_or_default()
         } else {
@@ -754,6 +807,7 @@ impl Tuning {
         // user's rule: ties go to the faster arm); see `Race::captured_wins`.
         const NOISE_FLOOR: f64 = 0.01;
         if !self.warmed {
+            settle_routes(g, &self.prompt, &self.device);
             // Each arm once first (JIT, autotune, allocator).
             let first = self.text(g, 0, stop)?;
             self.marginal(g, &first, Dynamic, stop)?;
@@ -940,7 +994,7 @@ mod race_tests {
     fn race(name: &str) -> Tuning {
         let device = crate::backend::cpu_device();
         Tuning {
-            key: verdict_key(name),
+            key: verdict_key(name, ""),
             ledger: Ledger::of(name, &device),
             prompt: Vec::new(),
             steps: 1,
