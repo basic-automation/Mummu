@@ -1,5 +1,7 @@
-//! What a language model is made of, read off its header: which mixer and
-//! feed-forward each layer has, and what sits around them.
+//! What a model is made of, read off its header: which mixer and feed-forward
+//! each layer has, and what sits around them. A language model, a sentence
+//! encoder, and either half of an encoder-decoder ([`super::parts`]) are
+//! different values of the same features.
 //!
 //! [`Features::of`] looks at the tensors present, their shapes and the
 //! metadata, never at the architecture's name (what the file leaves out is in
@@ -19,7 +21,7 @@ use super::ir::Rot;
 use crate::gguf::{GgufFile, GgufValue};
 use crate::nn::hadamard::{Fold, HadamardRuntime, HadamardSpec, LayerFolds};
 use crate::nn::ple::{PLE_TABLE_TENSOR, PleHash};
-use crate::nn::{GatedDeltaNetConfig, GdnL2, HeadShape, Rope, Score};
+use crate::nn::{Activation, GatedDeltaNetConfig, GdnL2, HeadShape, Rope, Score};
 
 /// Where an attention's q/k norms sit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,12 +42,15 @@ pub struct Indexer {
     pub ratio: usize,
 }
 
-/// Rotary causal attention.
+/// Attention. Rotary and causal unless the model says otherwise
+/// ([`Features::positions`], [`Features::causal`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attention {
     pub shape: HeadShape,
-    /// Biases on q, k and v.
+    /// Biases on q and v.
     pub bias: bool,
+    /// A bias on k.
+    pub k_bias: bool,
     /// A bias on the output projection.
     pub out_bias: bool,
     pub qk_norm: Option<QkNorm>,
@@ -86,6 +91,8 @@ pub struct Route {
 pub enum FeedForward {
     /// `SwiGLU`; becomes expert rows when built.
     Dense { width: usize },
+    /// Two matrices and an activation between them.
+    Plain { width: usize, act: Activation, bias: bool },
     Routed { width: usize, experts: usize, top_k: usize, route: Route, shared: Option<SharedExpert> },
 }
 
@@ -101,9 +108,13 @@ pub struct Ngram {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layer {
     pub mixer: Mixer,
+    /// Attention over an encoder's output, between the mixer and the
+    /// feed-forward part.
+    pub cross: Option<Attention>,
     pub ffn: FeedForward,
-    /// The GGUF field of the norm ahead of the feed-forward part (none
-    /// between residual streams).
+    /// The GGUF fields of the mixer's norm and of the feed-forward part's
+    /// (none between residual streams).
+    pub attn_norm: &'static str,
     pub ffn_norm: &'static str,
     pub ngram: Option<Ngram>,
 }
@@ -114,6 +125,35 @@ pub struct Streams {
     pub count: usize,
     /// Rank of the mixers.
     pub rank: usize,
+}
+
+/// The norm of every layer and of the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NormKind {
+    /// A scale over the root mean square.
+    Rms,
+    /// Mean removed, scale and bias.
+    Layer,
+}
+
+/// Positions learned as a table and added to the input, in place of the
+/// rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Learned {
+    pub rows: usize,
+    /// Rows of a table of segment kinds; kind 0 is added to every token.
+    pub types: Option<usize>,
+    /// The sum is normed before the first layer.
+    pub normed: bool,
+}
+
+/// One convolution of the stem that turns input frames into rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StemConv {
+    pub kernel: usize,
+    pub inp: usize,
+    pub out: usize,
+    pub stride: usize,
 }
 
 /// Rotary positions.
@@ -170,12 +210,22 @@ pub enum Output {
     Hidden,
 }
 
-/// A language model's features.
+/// A model's features.
 #[derive(Clone)]
 pub struct Features {
     pub hidden: usize,
+    /// 0 when it reads frames instead of tokens.
     pub vocab: usize,
+    /// The convolutions frames enter through, each followed by a `GELU`.
+    pub stem: Vec<StemConv>,
+    pub norm: NormKind,
     pub eps: f64,
+    /// Each part is normed after it joins the residual, not before it runs.
+    pub post: bool,
+    /// A token sees the ones before it only.
+    pub causal: bool,
+    /// Learned positions; [`Self::rope`] is then not used.
+    pub positions: Option<Learned>,
     pub rope: Rotary,
     pub scales: Scales,
     pub layers: Vec<Layer>,
@@ -187,8 +237,9 @@ pub struct Features {
     /// Shape and numerics of every `DeltaNet` layer.
     pub delta: Option<GatedDeltaNetConfig>,
     pub output: Output,
-    /// The final norm's tensor (none between residual streams).
-    pub out_norm: &'static str,
+    /// The final norm's tensor; `None` when each part was normed already
+    /// (and between residual streams).
+    pub out_norm: Option<&'static str>,
     pub folded: Option<Folded>,
     pub eos: Vec<u32>,
     pub max_positions: Option<usize>,
@@ -250,7 +301,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 55] = [
+const UNDERSTOOD: [&str; 59] = [
     "vocab_size",
     "context_length",
     "embedding_length",
@@ -302,6 +353,10 @@ const UNDERSTOOD: [&str; 55] = [
     "rope.mrope_section",
     "rope.mrope_interleaved",
     // Read where they are used.
+    "attention.causal",
+    "attention.layer_norm_epsilon",
+    "feed_forward.activation",
+    "stem.strides",
     "rope.scaling_beta",
     "expert_gating_func",
     "attention.scale",
@@ -311,11 +366,10 @@ const UNDERSTOOD: [&str; 55] = [
 ];
 
 /// Metadata that is fine at the value that leaves the plain model.
-const NEUTRAL: [(&str, f64); 6] = [
+const NEUTRAL: [(&str, f64); 5] = [
     ("expert_weights_scale", 1.0),
     ("expert_group_count", 1.0),
     ("expert_group_used_count", 1.0),
-    ("attention.causal", 1.0),
     // Value heads in the order the blocks read them.
     ("ssm.v_head_reordered", 1.0),
     ("use_parallel_residual", 0.0),
@@ -430,6 +484,21 @@ impl<'a> Names<'a> {
         self.dims(&format!("blk.{l}.{field}"))?.get(d).and_then(|&v| usize::try_from(v).ok())
     }
 
+    /// The convolutions of a stem for frames, at `strides`.
+    fn stem(&self, strides: Vec<usize>) -> Result<Vec<StemConv>, String> {
+        (0..)
+            .map_while(|i| self.dims(&format!("conv1d.{i}.weight")).map(|d| (i, d)))
+            .map(|(i, d)| {
+                let d: Vec<usize> = d.iter().filter_map(|&d| usize::try_from(d).ok()).collect();
+                let &stride = strides.get(i).ok_or_else(|| format!("nothing says the stride of 'conv1d.{i}.weight'"))?;
+                match d[..] {
+                    [kernel, inp, out] if kernel % 2 == 1 && stride > 0 => Ok(StemConv { kernel, inp, out, stride }),
+                    _ => Err(format!("'conv1d.{i}.weight' {d:?} at stride {stride} is no stem convolution")),
+                }
+            })
+            .collect()
+    }
+
     fn has(&self, l: usize, field: &str) -> bool {
         self.index.contains_key(format!("blk.{l}.{field}").as_str()) || self.stack(l, field).is_some()
     }
@@ -467,6 +536,15 @@ impl<'a> Names<'a> {
     }
 }
 
+/// `blk.0.attn_norm.weight` → `blk.0.attn_norm.bias`.
+#[must_use]
+pub fn bias_of(name: &str) -> String {
+    format!("{}.bias", name.trim_end_matches(".weight"))
+}
+
+/// The field of the norm around a layer's attention over an encoder.
+pub const CROSS_NORM: &str = "cross_attn_norm.weight";
+
 fn squeezed(dims: &[u64]) -> Vec<u64> {
     if dims.len() < 3 { dims.to_vec() } else { dims.iter().copied().filter(|&d| d != 1).collect() }
 }
@@ -493,8 +571,14 @@ impl Features {
         m.check()?;
         let blocks = m.need("block_count")?;
         let names = Names::new(f, blocks);
-        let table = names.dims("token_embd.weight").filter(|d| d.len() == 2).ok_or("no token table 'token_embd.weight'")?;
-        let [hidden, vocab] = [table[0], table[1]].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
+        let stem = names.stem(m.sizes("stem.strides").unwrap_or_else(|| facts.stem_strides.to_vec()))?;
+        let table = names.dims("token_embd.weight").filter(|d| d.len() == 2);
+        let [hidden, vocab] = match (&table, stem.last()) {
+            (Some(t), None) => [t[0], t[1]].map(|d| usize::try_from(d).unwrap_or(usize::MAX)),
+            (None, Some(last)) => [last.out, 0],
+            (None, None) => return Err("no token table 'token_embd.weight'".into()),
+            (Some(_), Some(_)) => return Err("a token table and a stem for frames: one input is implemented".into()),
+        };
         if m.size("embedding_length").is_some_and(|h| h != hidden) {
             return Err(format!("the token table's rows are {hidden} wide, the header's embedding_length is not"));
         }
@@ -507,7 +591,24 @@ impl Features {
         let trunk = blocks.checked_sub(counted).filter(|&n| n > 0).ok_or_else(|| format!("{counted} draft layers leave no trunk of {blocks} blocks"))?;
         // Some files keep them beside the trunk and do not count them.
         let drafts = if counted == 0 { (0..).take_while(|d| names.has(blocks + d, "attn_norm.weight")).count() } else { counted };
-        let eps = m.get("attention.layer_norm_rms_epsilon").and_then(GgufValue::as_f32).ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_rms_epsilon'"))?;
+        // Which of a layer's norms are there says where they stand.
+        let post = !names.has(0, "attn_norm.weight") && names.has(0, "attn_output_norm.weight");
+        let rms = m.get("attention.layer_norm_rms_epsilon").and_then(GgufValue::as_f32).map(f64::from);
+        let (norm, eps) = if names.has(0, if post { "attn_output_norm.bias" } else { "attn_norm.bias" }) {
+            let eps = m.get("attention.layer_norm_epsilon").and_then(GgufValue::as_f32).map(f64::from).or(facts.layer_eps);
+            (NormKind::Layer, eps.ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_epsilon'"))?)
+        } else {
+            (NormKind::Rms, rms.ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_rms_epsilon'"))?)
+        };
+        let causal = m.get("attention.causal").and_then(GgufValue::as_bool).unwrap_or(facts.causal && stem.is_empty());
+        let positions = names.dims("position_embd.weight").filter(|d| d.len() == 2).and_then(|d| usize::try_from(d[1]).ok()).map(|rows| Learned {
+            rows,
+            types: names.dims("token_types.weight").map(|d| d.get(1).and_then(|&n| usize::try_from(n).ok()).unwrap_or(1)),
+            normed: names.index.contains_key("token_embd_norm.weight"),
+        });
+        if !causal && positions.is_none() {
+            return Err("attention both ways over rotary positions is not implemented".into());
+        }
         let heads = m.per_layer("attention.head_count", 0).filter(|&h| h > 0).ok_or("the header has no attention.head_count")?;
         let head_dim = m.size("attention.key_length").unwrap_or(hidden / heads);
         if m.size("attention.value_length").is_some_and(|v| v != head_dim) {
@@ -536,7 +637,7 @@ impl Features {
             }
             (rope.divide, rope.gain) = (Some(divide.into()), gain);
         }
-        let mut max_positions = m.size("context_length");
+        let mut max_positions = m.size("context_length").or(positions.map(|p| p.rows));
         // Past the trained context such a model also scales its queries by
         // position, which no block does: it is run up to there.
         if m.get("rope.scaling_beta").and_then(GgufValue::as_f32).is_some_and(|b| b != 0.0) {
@@ -558,17 +659,31 @@ impl Features {
             }
             rope.gain *= by.sqrt();
         }
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, renormalize: facts.renormalize };
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, facts };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
-        let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(f64::from(eps), facts.delta_gate)).transpose()?;
+        let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
-        let out_norm = if names.index.contains_key("token_embd_norm.weight") { "token_embd_norm.weight" } else { "output_norm.weight" };
-        let output = if names.index.contains_key("output.weight") { Output::Head } else { Output::Tied };
+        // Without learned positions to norm, some call the final norm the
+        // table's.
+        let odd = positions.is_none() && names.index.contains_key("token_embd_norm.weight");
+        let out_norm = (!post).then_some(if odd { "token_embd_norm.weight" } else { "output_norm.weight" });
+        let output = if names.index.contains_key("output.weight") {
+            Output::Head
+        } else if causal {
+            Output::Tied
+        } else {
+            Output::Hidden
+        };
         let mut out = Self {
             hidden,
             vocab,
-            eps: f64::from(eps),
+            stem,
+            norm,
+            eps,
+            post,
+            causal,
+            positions,
             rope,
             scales,
             layers,
@@ -584,6 +699,9 @@ impl Features {
         };
         if out.scales != Scales::NONE && (out.streams.is_some() || out.draft.is_some()) {
             return Err(format!("{:?} beside residual streams or a draft layer is not implemented", out.scales));
+        }
+        if post && (out.streams.is_some() || out.draft.is_some() || out.scales != Scales::NONE) {
+            return Err("norms after each part beside residual streams, a draft layer or scaled parts are not implemented".into());
         }
         if !out.rope().is_plain() && out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(Attention { indexer: Some(_), .. }))) {
             return Err("scaled rotary frequencies under a sparse indexer are not implemented".into());
@@ -621,7 +739,28 @@ impl Features {
         let mut out = Vec::new();
         let mut want = |name: String, kind: Kind, dims: &[usize]| out.push(Want { name, kind, dims: dims.iter().map(|&d| d as u64).collect() });
         let (e, wide) = (self.hidden, self.hidden * self.streams.map_or(1, |s| s.count));
-        want("token_embd.weight".into(), Kind::Table, &[e, self.vocab]);
+        if self.vocab > 0 {
+            want("token_embd.weight".into(), Kind::Table, &[e, self.vocab]);
+        }
+        for (i, c) in self.stem.iter().enumerate() {
+            want(format!("conv1d.{i}.weight"), Kind::Vector, &[c.kernel, c.inp, c.out]);
+            want(format!("conv1d.{i}.bias"), Kind::Vector, &[c.out]);
+        }
+        let norm = |want: &mut dyn FnMut(String, Kind, &[usize]), name: &str| {
+            want(name.into(), Kind::Vector, &[e]);
+            if self.norm == NormKind::Layer {
+                want(bias_of(name), Kind::Vector, &[e]);
+            }
+        };
+        if let Some(p) = self.positions {
+            want("position_embd.weight".into(), Kind::Vector, &[e, p.rows]);
+            if let Some(n) = p.types {
+                want("token_types.weight".into(), Kind::Vector, &[e, n]);
+            }
+            if p.normed {
+                norm(&mut want, "token_embd_norm.weight");
+            }
+        }
         if self.output == Output::Head {
             want("output.weight".into(), Kind::Matrix, &[e, self.vocab]);
         }
@@ -639,11 +778,30 @@ impl Features {
         }
         match self.streams {
             Some(_) => mixer(&mut want, "output_hc", false),
-            None => want(self.out_norm.into(), Kind::Vector, &[e]),
+            None => {
+                if let Some(n) = self.out_norm {
+                    norm(&mut want, n);
+                }
+            }
         }
         for (l, layer) in self.blocks() {
+            if self.streams.is_none() {
+                for n in [Some(layer.attn_norm), Some(layer.ffn_norm), layer.cross.map(|_| CROSS_NORM)].into_iter().flatten() {
+                    norm(&mut want, &format!("blk.{l}.{n}"));
+                }
+            }
             let mut t = |field: &str, kind: Kind, dims: &[usize]| want(format!("blk.{l}.{field}"), kind, dims);
             use Kind::{Matrix, Vector};
+            if let Some(HeadShape { num_heads, num_kv_heads, head_dim }) = layer.cross.map(|c| c.shape) {
+                let c = layer.cross.expect("just read");
+                let (q, kv) = (num_heads * head_dim, num_kv_heads * head_dim);
+                for (n, dims, bias) in [("q", [e, q], c.bias), ("k", [e, kv], c.k_bias), ("v", [e, kv], c.bias), ("output", [q, e], c.out_bias)] {
+                    t(&format!("cross_attn_{n}.weight"), Matrix, &dims);
+                    if bias {
+                        t(&format!("cross_attn_{n}.bias"), Vector, &dims[1..]);
+                    }
+                }
+            }
             match layer.mixer {
                 Mixer::Attention(a) => {
                     let HeadShape { num_heads, num_kv_heads, head_dim } = a.shape;
@@ -651,7 +809,7 @@ impl Features {
                     let q_out = if a.output_gate { 2 * q } else { q };
                     for (n, out) in [("q", q_out), ("k", kv), ("v", kv)] {
                         t(&format!("attn_{n}.weight"), Matrix, &[e, out]);
-                        if a.bias {
+                        if if n == "k" { a.k_bias } else { a.bias } {
                             t(&format!("attn_{n}.bias"), Vector, &[out]);
                         }
                     }
@@ -696,6 +854,14 @@ impl Features {
             };
             match layer.ffn {
                 FeedForward::Dense { width } => ffn(&mut t, "", width),
+                FeedForward::Plain { width, bias, .. } => {
+                    for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
+                        t(&format!("ffn_{n}.weight"), Matrix, &dims);
+                        if bias {
+                            t(&format!("ffn_{n}.bias"), Vector, &dims[1..]);
+                        }
+                    }
+                }
                 FeedForward::Routed { width, experts, shared, route, .. } => {
                     t("ffn_gate_inp.weight", Matrix, &[e, experts]);
                     if route.biased {
@@ -719,10 +885,6 @@ impl Features {
                 for n in ["key", "query", "conv"] {
                     t(&format!("ple_norm_{n}.weight"), Vector, &[wide]);
                 }
-            }
-            if self.streams.is_none() {
-                t("attn_norm.weight", Vector, &[e]);
-                t(layer.ffn_norm, Vector, &[e]);
             }
             let draft = l >= self.layers.len();
             if draft {
@@ -763,10 +925,11 @@ impl Features {
             if let Some(&i) = names.index.get(w.name.as_str()).filter(|_| part.is_none()) {
                 let have = squeezed(&f.tensors[i].dims);
                 let elements = |d: &[u64]| d.iter().product::<u64>();
-                // A vector's only fact is its length (`[hidden, 1]`, a kernel).
+                // A vector's only fact is its length (`[hidden, 1]`, a kernel,
+                // a table of one row).
                 let same = match w.kind {
                     Kind::Rows => true,
-                    Kind::Vector if w.dims.len() == 1 => elements(&have) == w.dims[0],
+                    Kind::Vector if w.dims.iter().skip(1).all(|&d| d == 1) => elements(&have) == w.dims[0],
                     _ => have == w.dims,
                 };
                 if !same {
@@ -902,7 +1065,7 @@ struct Look<'a> {
     hidden: usize,
     heads: usize,
     head_dim: usize,
-    renormalize: bool,
+    facts: arch::Facts,
 }
 
 impl Look<'_> {
@@ -910,7 +1073,7 @@ impl Look<'_> {
         let has = |field: &str| self.names.has(l, field);
         let kinds = [has("attn_q.weight"), has("shortconv.conv.weight"), has("ssm_a")];
         let mixer = match kinds {
-            [true, false, false] => Mixer::Attention(self.attention(l)?),
+            [true, false, false] => Mixer::Attention(self.attention(l, "attn")?),
             [false, true, false] => {
                 let kernel = self.names.dim(l, "shortconv.conv.weight", 0).unwrap_or(0);
                 if kernel < 2 || self.m.size("shortconv.l_cache").is_some_and(|k| k != kernel) {
@@ -922,8 +1085,19 @@ impl Look<'_> {
             [false, false, false] => return Err(format!("blk.{l} has no token mixer any block here is ({})", self.fields(l))),
             _ => return Err(format!("blk.{l} has more than one token mixer ({})", self.fields(l))),
         };
+        let says = self.m.get("feed_forward.activation").and_then(GgufValue::as_str);
+        let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
-            (true, None) => FeedForward::Dense { width: self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0) },
+            (true, None) => {
+                if let Some(other) = says.filter(|a| *a != "silu") {
+                    return Err(format!("feed_forward.activation {other:?} in a gated layer is not implemented (silu)"));
+                }
+                FeedForward::Dense { width }
+            }
+            (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
+                let act = says.map_or_else(|| self.facts.activation.ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
+                FeedForward::Plain { width, act, bias: has("ffn_up.bias") }
+            }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || experts < 2 || !(1..=experts).contains(&top_k) {
@@ -937,7 +1111,7 @@ impl Look<'_> {
                         Some(2) => Score::Sigmoid,
                         Some(other) => return Err(format!("expert_gating_func {other} is not implemented (softmax, sigmoid)")),
                     },
-                    renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.renormalize),
+                    renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.facts.renormalize),
                     biased: has("exp_probs_b.bias"),
                 };
                 FeedForward::Routed { width, experts, top_k, route, shared }
@@ -945,8 +1119,14 @@ impl Look<'_> {
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };
         // A layer with both has a norm after its mixer too.
-        let ffn_norm = if has("ffn_norm.weight") { "ffn_norm.weight" } else { "post_attention_norm.weight" };
-        Ok(Layer { mixer, ffn, ffn_norm, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        let after = !has("attn_norm.weight") && has("attn_output_norm.weight");
+        let (attn_norm, ffn_norm) = match (after, has("ffn_norm.weight")) {
+            (true, _) => ("attn_output_norm.weight", "layer_output_norm.weight"),
+            (false, true) => ("attn_norm.weight", "ffn_norm.weight"),
+            (false, false) => ("attn_norm.weight", "post_attention_norm.weight"),
+        };
+        let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     fn fields(&self, l: usize) -> String {
@@ -954,16 +1134,18 @@ impl Look<'_> {
         if all.is_empty() { "no tensors at all".into() } else { all.join(", ") }
     }
 
-    fn attention(&self, l: usize) -> Result<Attention, String> {
+    /// The attention whose tensors start with `of`.
+    fn attention(&self, l: usize, of: &str) -> Result<Attention, String> {
         let (n, d) = (self.heads, self.head_dim);
         // A list has no entry for a draft layer beside the trunk.
-        let seen = || self.names.dim(l, "attn_k.weight", 1).filter(|k| d > 0 && k.is_multiple_of(d)).map(|k| k / d);
+        let seen = || self.names.dim(l, &format!("{of}_k.weight"), 1).filter(|k| d > 0 && k.is_multiple_of(d)).map(|k| k / d);
         let kv = self.m.per_layer("attention.head_count_kv", l).filter(|&k| k > 0).or_else(seen).unwrap_or(n);
         if d < 2 || !d.is_multiple_of(2) || !n.is_multiple_of(kv) {
             return Err(format!("blk.{l}: {n} heads of {d} over {kv} key/value heads"));
         }
         let has = |field: &str| self.names.has(l, field);
-        let qk_norm = has("attn_q_norm.weight").then(|| if self.names.dim(l, "attn_q_norm.weight", 0) == Some(d) { QkNorm::Head } else { QkNorm::Projection });
+        let its = |field: &str| has(&format!("{of}_{field}"));
+        let qk_norm = its("q_norm.weight").then(|| if self.names.dim(l, &format!("{of}_q_norm.weight"), 0) == Some(d) { QkNorm::Head } else { QkNorm::Projection });
         let indexer = has("indexer.q_proj.weight")
             .then(|| -> Result<Indexer, String> {
                 Ok(Indexer {
@@ -976,10 +1158,11 @@ impl Look<'_> {
             .transpose()?;
         Ok(Attention {
             shape: HeadShape { num_heads: n, num_kv_heads: kv, head_dim: d },
-            bias: has("attn_q.bias"),
-            out_bias: has("attn_output.bias"),
+            bias: its("q.bias"),
+            k_bias: its("k.bias"),
+            out_bias: its("output.bias"),
             qk_norm,
-            output_gate: self.names.dim(l, "attn_q.weight", 1) == Some(2 * n * d),
+            output_gate: self.names.dim(l, &format!("{of}_q.weight"), 1) == Some(2 * n * d),
             indexer,
         })
     }

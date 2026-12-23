@@ -9,7 +9,6 @@
 
 
 use mummu::hub;
-use mummu::models::minilm;
 use tokenizers::Tokenizer;
 
 /// Small enough to download in seconds, real enough to prove the pipeline.
@@ -50,12 +49,12 @@ fn hub_download_then_load_then_embed() {
 
     // Checked load + a real embedding: the downloaded artifacts are usable.
     let device = mummu::backend::cpu_device();
-    let loaded = minilm::load_from_dir(&dir, &device).expect("checked load");
+    let loaded = mummu::onboard::onboard_trunk(&dir, &device).expect("checked load");
     let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer loads");
     let enc = tok
         .encode("Downloads that verify themselves.", true)
         .expect("encodes");
-    let embedding = mummu::onboard::pool::embed(&mummu::onboard::ingest::minilm(&loaded), enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
+    let embedding = mummu::onboard::pool::embed(&loaded, enc.get_ids(), mummu::embed::Pooling::Mean, true, &device)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()

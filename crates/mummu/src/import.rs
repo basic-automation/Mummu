@@ -1,17 +1,8 @@
-//! Weight import: checkpoint files → Burn modules, checked and loud.
-//!
-//! What the loads that fill a module tree share (a language model's reads its
-//! file directly, [`crate::onboard::weights`]): a dtype-cast adapter (HF ships
-//! bf16, which wgpu can't ingest directly), a weights-file picker
-//! (**safetensors** preferred, the `PyTorch` state dict `pytorch_model.bin` as
-//! the fallback for models never re-shipped as safetensors), and a
-//! checked-load wrapper that **fails on missing or errored params** instead
-//! of silently zero-initing — a partial load is a quietly broken model.
+//! What every import shares: what can go wrong, a smoke test of the loaded
+//! model, and values onto a device. The weights themselves come through one
+//! loader ([`crate::onboard`]).
 
 use std::path::{Path, PathBuf};
-
-use burn::module::Module;
-use burn::store::{ModuleSnapshot, ModuleStore};
 
 /// Everything that can go wrong turning files on disk into a loaded model.
 #[derive(Debug, thiserror::Error)]
@@ -20,18 +11,6 @@ pub enum ImportError {
     MissingFile(PathBuf),
     #[error("parse {file}: {reason}")]
     Parse { file: PathBuf, reason: String },
-    #[error("load weights ({file}): {reason}")]
-    Load { file: PathBuf, reason: String },
-    #[error(
-        "weight load incomplete ({file}): {applied} applied, {missing} missing, {errors} errors\n{report}"
-    )]
-    Incomplete {
-        file: PathBuf,
-        applied: usize,
-        missing: usize,
-        errors: usize,
-        report: String,
-    },
     /// A checkpoint's own metadata files disagree with each other (e.g.
     /// `tokenizer_config.json` names an EOS `config.json` does not, or a
     /// chat-template whose tool-call convention is not the one this family's
@@ -153,64 +132,6 @@ pub fn logit_sanity(logits: &[f32], expected_vocab: usize) -> Result<SanitySmoke
     })
 }
 
-/// Cast bf16/f16/f64 float tensors to a target dtype on load. HF checkpoints
-/// are commonly stored in **bf16**; `burn-store` keeps the source dtype, which
-/// the wgpu backend can't ingest.
-///
-/// Was Mummu's own `CastFloatAdapter` until burn 0.22.0-pre.3, which ships the
-/// same thing upstream — same rule (non-float and already-target tensors pass
-/// through), same lazy composition onto the byte source, and it tracks the
-/// store's own `PackTensor` redesign for free. Re-exported here so the ports
-/// keep importing their adapters from one place.
-pub use burn::store::FloatCastAdapter;
-
-/// Load `store` (any format: safetensors, `PyTorch` state dict, …) into
-/// `module`, refusing partial results.
-///
-/// Any missing param or per-tensor error is an [`ImportError::Incomplete`]
-/// carrying the store's own readable report. Unused checkpoint tensors are
-/// *allowed* (e.g. BERT's intentionally-skipped `pooler.*`) — callers that
-/// care inspect the report.
-///
-/// One call into burn's store and one result back, with no per-tensor hook to
-/// count through: a load that comes this way (BERT, Whisper: small files)
-/// renders indeterminate. A language model's is counted
-/// ([`crate::onboard::weights`]).
-///
-/// # Errors
-///
-/// [`ImportError::Load`] when the store itself fails (an unreadable or
-/// malformed checkpoint file); [`ImportError::Incomplete`] when any module
-/// param is missing from the checkpoint or errored while being applied.
-pub fn load_checked<M, S>(
-    module: &mut M,
-    store: &mut S,
-    weights_path: &Path,
-) -> Result<(), ImportError>
-where
-    M: Module + ModuleSnapshot,
-    S: ModuleStore,
-{
-    let report = module.load_from(store).map_err(|e| ImportError::Load {
-        file: weights_path.to_path_buf(),
-        reason: e.to_string(),
-    })?;
-    if !report.errors.is_empty() || !report.missing.is_empty() {
-        return Err(ImportError::Incomplete {
-            file: weights_path.to_path_buf(),
-            applied: report.applied.len(),
-            missing: report.missing.len(),
-            errors: report.errors.len(),
-            report: format!("{report}"),
-        });
-    }
-    debug_assert!(
-        !report.applied.is_empty(),
-        "load_checked: a successful load must have applied at least one tensor"
-    );
-    Ok(())
-}
-
 thread_local! {
     static FLOAT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -250,35 +171,6 @@ pub fn required_file(dir: &Path, file: &str) -> Result<PathBuf, ImportError> {
     }
 }
 
-/// The weights checkpoint found in a model dir.
-#[derive(Debug, Clone)]
-pub enum WeightsFile {
-    /// `model.safetensors` — the primary format.
-    Safetensors(PathBuf),
-    /// `pytorch_model.bin` — the `PyTorch` state dict older checkpoints ship.
-    PytorchBin(PathBuf),
-}
-
-/// Pick the weights file in `dir`: `model.safetensors` when present, else
-/// `pytorch_model.bin`. Reports the *safetensors* name when neither exists
-/// (it's the file a fresh download would produce).
-///
-/// # Errors
-///
-/// [`ImportError::MissingFile`] (naming `model.safetensors`) when neither
-/// file exists in `dir`.
-pub fn weights_file(dir: &Path) -> Result<WeightsFile, ImportError> {
-    let safetensors = dir.join("model.safetensors");
-    if safetensors.is_file() {
-        return Ok(WeightsFile::Safetensors(safetensors));
-    }
-    let bin = dir.join("pytorch_model.bin");
-    if bin.is_file() {
-        return Ok(WeightsFile::PytorchBin(bin));
-    }
-    Err(ImportError::MissingFile(safetensors))
-}
-
 // ---- Values onto a device ----
 
 /// Build a device tensor from row-major f32 `values` of `shape`, cast to the
@@ -294,7 +186,7 @@ pub(crate) fn device_tensor<const D: usize>(
 
 /// A GGUF-layout `[out, in]` weight as burn's `[in, out]`: packed at
 /// `policy` when eligible — transposed and block-quantized on the host
-/// (the same quantizer as [`KeepQuantized`]; no f32 copy on the device) —
+/// (no f32 copy on the device) —
 /// else float.
 pub(crate) fn packed_or_float(
     values: &[f32],
@@ -330,7 +222,6 @@ pub(crate) fn packed_or_float(
 mod tests {
 
     use super::*;
-    use burn::tensor::DType;
 
     #[test]
     fn required_file_finds_present_and_rejects_absent() {
@@ -341,12 +232,6 @@ mod tests {
         let err = required_file(&dir, "nope.bin").unwrap_err();
         assert!(matches!(err, ImportError::MissingFile(_)));
         std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "float dtype")]
-    fn cast_adapter_rejects_non_float_target() {
-        let _ = FloatCastAdapter::to(DType::I32);
     }
 
     #[test]
@@ -412,26 +297,5 @@ mod tests {
     #[should_panic(expected = "expected_vocab must be positive")]
     fn logit_sanity_rejects_zero_vocab() {
         let _ = logit_sanity(&[], 0);
-    }
-
-    #[test]
-    fn weights_file_prefers_safetensors_falls_back_to_pytorch() {
-        let dir = std::env::temp_dir().join("mummu_weights_file_test");
-        std::fs::create_dir_all(&dir).unwrap();
-        // Neither present: missing, reported by the safetensors name.
-        assert!(matches!(
-            weights_file(&dir),
-            Err(ImportError::MissingFile(p)) if p.ends_with("model.safetensors")
-        ));
-        // Only the state dict: the PyTorch path.
-        std::fs::write(dir.join("pytorch_model.bin"), b"pt").unwrap();
-        assert!(matches!(weights_file(&dir), Ok(WeightsFile::PytorchBin(_))));
-        // Both: safetensors wins.
-        std::fs::write(dir.join("model.safetensors"), b"st").unwrap();
-        assert!(matches!(
-            weights_file(&dir),
-            Ok(WeightsFile::Safetensors(_))
-        ));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

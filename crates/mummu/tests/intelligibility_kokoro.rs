@@ -78,7 +78,7 @@ fn low_pass(x: &[f32], fc: f64) -> Vec<f32> {
 
 /// Played `f`× slower (tape-style: pitch drops too).
 fn stretch(x: &[f32], f: f64) -> Vec<f32> {
-    mummu::models::whisper::resample(x, SAMPLE_RATE, (f64::from(SAMPLE_RATE) * f) as u32)
+    mummu::audio::mel::resample(x, SAMPLE_RATE, (f64::from(SAMPLE_RATE) * f) as u32)
 }
 
 /// Uniform quantisation to `bits` over ±peak.

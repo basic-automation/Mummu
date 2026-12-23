@@ -1332,11 +1332,13 @@ mod tests {
                     path: s0,
                     data_offset: 64,
                     tensors: 0..1,
+                    held: None,
                 },
                 GgufShard {
                     path: s1,
                     data_offset: 100,
                     tensors: 1..3,
+                    held: None,
                 },
             ],
         };

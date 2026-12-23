@@ -26,6 +26,7 @@ use tokenizers::models::bpe::{BPE, Vocab};
 /// A minimal but valid Qwen3 `config.json` (tiny dims — the model is never
 /// built in the negative case; the gate rejects first). `eos_token_id` is 5.
 const MIN_QWEN3_CONFIG: &str = r#"{
+    "model_type": "qwen3",
     "vocab_size": 10,
     "hidden_size": 4,
     "intermediate_size": 8,
@@ -118,9 +119,7 @@ fn load_from_dir_passes_the_gate_when_metadata_agrees() {
         Err(ImportError::Inconsistent { .. }) => {
             panic!("an agreeing checkpoint must clear the gate, but it was rejected")
         }
-        Err(
-            ImportError::Load { .. } | ImportError::Incomplete { .. } | ImportError::Parse { .. },
-        ) => {}
+        Err(ImportError::Parse { file, .. }) if !file.ends_with("config.json") => {}
         Err(other) => panic!("expected a downstream weight error, got {other:?}"),
         Ok(_) => panic!("empty weights must fail the load after the gate"),
     }
@@ -236,9 +235,7 @@ fn load_from_dir_passes_the_gate_when_tokenizer_ids_agree() {
         Err(ImportError::Inconsistent { reason, .. }) => {
             panic!("agreeing tokenizer ids must clear the gate, but it was rejected: {reason}")
         }
-        Err(
-            ImportError::Load { .. } | ImportError::Incomplete { .. } | ImportError::Parse { .. },
-        ) => {}
+        Err(ImportError::Parse { file, .. }) if !file.ends_with("config.json") => {}
         Err(other) => panic!("expected a downstream weight error, got {other:?}"),
         Ok(_) => panic!("empty weights must fail the load after the gate"),
     }

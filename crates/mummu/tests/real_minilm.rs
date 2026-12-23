@@ -10,7 +10,6 @@
 
 use std::path::PathBuf;
 
-use mummu::models::minilm;
 use mummu_num::narrow;
 use tokenizers::Tokenizer;
 
@@ -32,12 +31,12 @@ fn minilm_embeds_similar_sentences_closer_than_dissimilar() {
     };
     let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("tokenizer.json loads");
     let device = mummu::backend::cpu_device();
-    let loaded = minilm::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_trunk(&dir, &device).expect("weights load checked");
 
     let embed = |text: &str| -> Vec<f32> {
         let enc = tok.encode(text, true).expect("encodes");
         let ids = enc.get_ids().to_vec();
-        mummu::onboard::pool::embed(&mummu::onboard::ingest::minilm(&loaded), &ids, mummu::embed::Pooling::Mean, true, &device)
+        mummu::onboard::pool::embed(&loaded, &ids, mummu::embed::Pooling::Mean, true, &device)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()
@@ -95,8 +94,8 @@ fn minilm_embedding_matches_candle_reference() {
     assert_eq!(ids, fixture_ids, "tokenizations diverge");
 
     let device = mummu::backend::cpu_device();
-    let loaded = minilm::load_from_dir(&dir, &device).expect("weights load checked");
-    let ours = mummu::onboard::pool::embed(&mummu::onboard::ingest::minilm(&loaded), &ids, mummu::embed::Pooling::Mean, true, &device)
+    let loaded = mummu::onboard::onboard_trunk(&dir, &device).expect("weights load checked");
+    let ours = mummu::onboard::pool::embed(&loaded, &ids, mummu::embed::Pooling::Mean, true, &device)
             .into_data()
             .convert::<f32>()
             .try_to_vec::<f32>()

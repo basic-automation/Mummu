@@ -480,6 +480,10 @@ pub struct GgufShard {
     /// Half-open range into [`GgufFile::tensors`] owned by this shard.
     /// Ranges partition the table in shard order and never overlap.
     pub tensors: std::ops::Range<usize>,
+    /// The payload itself, for a format whose tensors are not laid out in
+    /// their file as a GGUF's are ([`crate::pytorch`]); `path` then only
+    /// names where it came from.
+    pub held: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 /// A parsed GGUF header: typed metadata + the located tensor table.
@@ -611,6 +615,7 @@ impl GgufFile {
                 path: shard_path.clone(),
                 data_offset: shard.data_offset,
                 tensors: start..tensors.len(),
+                held: None,
             });
             // Keep the header whose metadata is the real one: the richest KV
             // wins, which is the full-metadata shard regardless of position.
@@ -686,6 +691,9 @@ impl GgufFile {
             reason: "no such tensor".into(),
         })?;
         let info = &self.tensors[index];
+        if let Some(bytes) = self.held(index)? {
+            return Ok(bytes.to_vec());
+        }
         // Split models keep each tensor's offset relative to ITS OWN shard's
         // payload base, so the file and the base must be resolved together.
         let (payload_path, payload_base) = self.payload_location(index);
@@ -732,6 +740,9 @@ impl GgufFile {
             reason: "no such tensor".into(),
         })?;
         let info = &self.tensors[index];
+        if let Some(bytes) = self.held(index)? {
+            return Ok(bytes.to_vec().into());
+        }
         let (payload_path, payload_base) = self.payload_location(index);
         let payload_path = payload_path.to_path_buf();
         let io = |source: std::io::Error| GgufError::Io { path: payload_path.display().to_string(), source };
@@ -848,6 +859,14 @@ impl GgufFile {
                 )
             });
         (&shard.path, shard.data_offset)
+    }
+
+    /// Tensor `index`'s bytes when its shard's payload is in memory.
+    fn held(&self, index: usize) -> Result<Option<&[u8]>, GgufError> {
+        let Some(bytes) = self.shards.iter().find(|s| s.tensors.contains(&index)).and_then(|s| s.held.as_ref()) else { return Ok(None) };
+        let info = &self.tensors[index];
+        let range = usize::try_from(info.offset).ok().zip(usize::try_from(info.byte_len()).ok()).and_then(|(at, len)| bytes.get(at..at.checked_add(len)?));
+        range.map(Some).ok_or_else(|| GgufError::BadTensor { path: self.path.display().to_string(), index, reason: format!("{}: payload ends past what was read", info.name) })
     }
 
     /// Number of shards backing this header (1 for a single-file GGUF).

@@ -31,6 +31,7 @@ fn check(path: &str) -> String {
         };
         let ffn = match l.ffn {
             FeedForward::Dense { .. } => "dense".into(),
+            FeedForward::Plain { act, .. } => format!("plain {act:?}"),
             FeedForward::Routed { experts, top_k, shared, .. } => format!("top {top_k} of {experts}, shared {}", shared.is_some()),
         };
         let kind = format!("{mixer} + {ffn}{}", if l.ngram.is_some() { " + ngram" } else { "" });
@@ -40,7 +41,7 @@ fn check(path: &str) -> String {
         }
     }
     let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("{n} x {k}")).collect();
-    format!("LOADS {head}: {}; {:?} pairs, streams {:?}, draft {}, {:?}, folded {}", kinds.join("; "), x.rope.pairs, x.streams, x.draft.is_some(), x.output, x.folded.is_some())
+    format!("LOADS {head}: {}; {}, streams {:?}, draft {}, {:?}, folded {}", kinds.join("; "), x.positions.map_or_else(|| format!("{:?} pairs", x.rope.pairs), |p| format!("{p:?}")), x.streams, x.draft.is_some(), x.output, x.folded.is_some())
 }
 
 fn main() {
