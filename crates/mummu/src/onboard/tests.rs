@@ -154,8 +154,10 @@ fn a_pooled_graph_still_gives_every_row() {
     let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
     let n = crate::spec::MAX_WINDOW + 4;
     let ids: Vec<u32> = (0..n as u32).map(|i| 1 + i % 20).collect();
-    let plain = host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device));
     let pool = || rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    // As many threads as the graph's pools will have: auto races the host
+    // attention kernels per thread count, and equal bits need the same one.
+    let plain = pool().install(|| host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)));
     g.set_pool(&g.pool, pool());
     g.set_pool(&g.prefill_pool, pool());
     for w in [3, n] {

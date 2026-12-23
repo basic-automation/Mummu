@@ -3310,6 +3310,8 @@ mod tests {
     /// bringing them home gives the host's bits back.
     #[test]
     fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
+        // Equal bits at home need one host DeltaNet path throughout.
+        let _path = crate::flex::gdn::TOGGLE_LOCK.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         use crate::onboard::{Block, Graph, rehome};
         let host = crate::backend::cpu_device();
         // The host's packed weights too: the card packs its own.
@@ -3357,10 +3359,16 @@ mod tests {
                         rehome::run_on(&mut g, p, &host);
                     }
                 }
-                for (a, b) in run(&g, &card).iter().flatten().zip(want.iter().flatten()) {
-                    // Integer kernels round their inputs, each device its own way.
-                    let near = if name == "packed" { 5e-2 } else { 2e-3 };
-                    assert!((a - b).abs() < near * b.abs().max(1.0), "{name}, {what} on the card: {a} vs {b}");
+                for (got, want) in run(&g, &card).iter().zip(&want) {
+                    let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    for (a, b) in got.iter().zip(want) {
+                        // Integer kernels round their inputs, each device its
+                        // own way. A CUDA matmul may run in TF32 (10 mantissa
+                        // bits), whose error follows a row's largest value,
+                        // not the element's own.
+                        let near = if name == "packed" { 5e-2 * b.abs().max(1.0) } else { 1e-3 * peak };
+                        assert!((a - b).abs() < near, "{name}, {what} on the card: {a} vs {b} (peak {peak})");
+                    }
                 }
                 for (i, a) in away {
                     rehome::recall(&mut g, &parts[i], a);
