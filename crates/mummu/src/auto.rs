@@ -1562,7 +1562,7 @@ fn tune_graph_threads(
     let fp = crate::persist::cpu_fingerprint();
     let ranked = crate::backend::cpus_ranked();
     let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
-    let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v2-{id}-{fp}"), "graph decode", &|| {
+    let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v3-{id}-{fp}"), "graph decode", &|| {
         sample.run(graph, device).map(|_| ())
     })?;
     graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
@@ -1604,7 +1604,7 @@ fn tune_team(
     if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("decode-team-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("decode-team-v2-{id}-{}", crate::persist::cpu_fingerprint());
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let busy = machine_busy(all);
     let ranked = crate::backend::cpus_ranked();
