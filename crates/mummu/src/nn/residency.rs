@@ -355,7 +355,7 @@ mod tests {
         let moves = pool.moves();
         let kept = pool.bank(0).unwrap();
         close(&run(), "one of three resident");
-        for set in [[0u16, 5, 2], [1, 5, 6], [3, 4, 7]] {
+        for set in [[0u16, 2, 5], [1, 5, 6], [3, 4, 7]] {
             assert!(pool.exchange(0, &set).is_some(), "{set:?}");
             assert_eq!(kept.experts(), set, "the same bank");
             let table = kept.table().unwrap().clone().into_data().convert::<i64>().try_into_vec::<i64>().unwrap();

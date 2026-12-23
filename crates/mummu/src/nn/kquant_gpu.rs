@@ -135,7 +135,16 @@ pub fn device_bytes(w: &KQuantWeight) -> u64 {
 /// empty (Qwen4-35B-A3B: 8.0 GB of blocks in 11.3 GB).
 fn upload_words(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
     let (words, row) = layout_words(&[w]);
-    crate::backend::persistent(device, || Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32)))
+    crate::backend::persistent(device, || rows_of(words, w.out, row, device))
+}
+
+/// `words` as `[rows, row]` on `device`, back to back. Made as one row and
+/// reshaped: a matrix is allocated with every row rounded up to 512 bytes,
+/// which a weight's rows are not multiples of (512 inputs of Q6_K are 424
+/// bytes, 1024 of Q4_K 608: 1.3 GB of `OLMoE`'s 5.5, none of it counted).
+fn rows_of(words: Vec<u32>, rows: usize, row: usize, device: &Device) -> Tensor<2, Int> {
+    let n = words.len();
+    Tensor::<1, Int>::from_data(TensorData::new(words, [n]), (device, DType::U32)).reshape([rows, row])
 }
 
 /// The device words of equal weights `ws` back to back, and words per row.
@@ -344,7 +353,7 @@ impl GpuBank {
         let rows = ws.len() * f.out;
         let last = words.last().copied();
         let landed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let t = crate::backend::persistent(device, move || Tensor::<2, Int>::from_data(TensorData::new(words, [rows, row]), (device, DType::U32)));
+            let t = crate::backend::persistent(device, move || rows_of(words, rows, row, device));
             let back = t.clone().slice([rows - 1..rows, row - 1..row]).into_data().try_into_vec::<u32>().ok().and_then(|v| v.first().copied());
             (t, back)
         }));
@@ -381,7 +390,7 @@ impl GpuBank {
             return Err("not of this bank's kind and shape".into());
         }
         let (words, row) = layout_words(&[w]);
-        let new = Tensor::<2, Int>::from_data(TensorData::new(words, [w.out, row]), (device, DType::U32));
+        let new = rows_of(words, w.out, row, device);
         Ok(write_rows(&self.words, new, slot * self.out))
     }
 

@@ -77,13 +77,51 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
         pool.set_resident(l, if l % 5 == 4 { &[] } else { &on }, &dev).expect("room for part of a layer");
     }
     assert!(!g.static_capturable(&dev), "the host has work in the step");
-    let (want, margin) = ordinary(&g, &prompt, 48, &dev);
-    for what in ["recorded in parts", "the parts reused"] {
-        let t = std::time::Instant::now();
-        let got = greedy(&g, &prompt, 48, &dev);
-        eprintln!("{what}: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-        same_but_for_ties(&got, &want, &margin, what);
+    // Step by step over the same tokens from the same prefill, the logits
+    // agree to the kernels' own difference in summation order.
+    let ids = ordinary(&g, &prompt, 40, &dev).0;
+    let far = parts_from_ordinary(&g, &prompt, &ids, &dev);
+    eprintln!("recorded in parts: logits within {far:.1e} of the ordinary step's");
+    assert!(far < 1e-2, "{far}");
+    // Experts change places between steps and the recordings go on.
+    let moves = pool.moves();
+    let far = {
+        let on = pool.bank(0).expect("partly resident").experts();
+        let other: Vec<u16> = (0..64u16).filter(|e| !on.contains(e)).take(on.len()).chain(on.iter().copied()).take(on.len()).collect();
+        let mut other = other;
+        other.sort_unstable();
+        assert!(pool.exchange(0, &other).is_some());
+        parts_from_ordinary(&g, &prompt, &ids, &dev)
+    };
+    eprintln!("after an exchange: within {far:.1e}");
+    assert!(far < 1e-2 && pool.moves() == moves, "{far}");
+    let first = greedy(&g, &prompt, 24, &dev);
+    assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
+}
+
+/// The largest relative difference of a step's logits, recorded in parts
+/// against ordinary, over `ids` after `prompt`.
+fn parts_from_ordinary(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> f32 {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use mummu::capture::StaticDecode as _;
+    use mummu::models::CausalLm as _;
+    let mut cache = g.new_cache();
+    let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
+    let mut st = g.static_state(1, 256, dev);
+    g.seed_static(&mut st, 0, &cache);
+    let int = mummu::backend::int_dtype(dev);
+    let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+    let mut far = 0f32;
+    for (i, &id) in ids.iter().enumerate() {
+        let past = prompt.len() + i;
+        let a = host(g.forward(&[id], past, &mut cache, dev));
+        let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(id).unwrap()], [1, 1]), (dev, int));
+        let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(past).unwrap()], [1]), (dev, int));
+        let b = host(g.forward_static(&t, &p, &mut st, 256));
+        let (n, d) = a.iter().zip(&b).fold((0f32, 0f32), |(n, d), (x, y)| (n + (x - y) * (x - y), d + x * x));
+        far = far.max((n / d).sqrt());
     }
+    far
 }
 
 /// `n` greedy tokens by the ordinary step, and how sure it was of each.
