@@ -19,6 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use burn::tensor::Tensor;
+use mummu::disk::{self, Layout, Remote, Stored};
 use mummu::models::CausalLm;
 use mummu::models::qwen35;
 use mummu::pack::{Pack, Precision};
@@ -61,7 +62,7 @@ fn import_pack_once(path: &Path, trunk: usize) -> PathBuf {
             path,
             &pack_dir,
             &Precision::ALL,
-            &|info| qwen35::pack_actions(info, trunk),
+            &|info| disk::import_action(info, trunk),
             |i, n, name| {
                 if i % 50 == 0 {
                     eprintln!("[pack-gate] import {i}/{n} {name}");
@@ -130,6 +131,11 @@ fn qwen35_pack_round_trips_every_level() {
         let mut cache = m.new_cache();
         m.forward(&prompt, 0, &mut cache, &device)
     };
+    let pack_logits = |p: Precision| {
+        let m = Stored::open_pack(&pack_dir, &Layout::on(&device, &|_| p), Remote::None).expect("pack load");
+        let mut cache = m.graph.new_cache();
+        m.graph.forward(&prompt, 0, &mut cache, &device)
+    };
 
     // 1. F32: the pack is a copy of the source.
     let ref_logits = {
@@ -137,11 +143,7 @@ fn qwen35_pack_round_trips_every_level() {
         logits_of(&m)
     };
     let ref_top = argmax(&ref_logits);
-    let f32_logits = {
-        let m =
-            qwen35::load_from_pack(&pack_dir, &device, &|_| Precision::F32).expect("pack f32 load");
-        logits_of(&m)
-    };
+    let f32_logits = pack_logits(Precision::F32);
     let d = max_abs_diff(&ref_logits, &f32_logits);
     eprintln!("[pack-gate] F32 pack vs GGUF f32: max |Δlogit| = {d:.3e}, top {ref_top}");
     assert!(
@@ -150,11 +152,7 @@ fn qwen35_pack_round_trips_every_level() {
     );
 
     // F16: every linear stored at half precision; must still pick the same token.
-    let f16_logits = {
-        let m =
-            qwen35::load_from_pack(&pack_dir, &device, &|_| Precision::F16).expect("pack f16 load");
-        logits_of(&m)
-    };
+    let f16_logits = pack_logits(Precision::F16);
     let d = max_abs_diff(&ref_logits, &f16_logits);
     eprintln!(
         "[pack-gate] F16 pack vs f32: max |Δlogit| = {d:.3e}, top {}",
@@ -176,11 +174,7 @@ fn qwen35_pack_round_trips_every_level() {
                 .expect("streaming quantized load");
             logits_of(&m)
         };
-        let packed = {
-            let m = qwen35::load_from_pack(&pack_dir, &device, &|_| precision)
-                .expect("pack quantized load");
-            logits_of(&m)
-        };
+        let packed = pack_logits(precision);
         let d = max_abs_diff(&stream, &packed);
         eprintln!(
             "[pack-gate] {precision:?}: pack vs streaming max |Δlogit| = {d:.3e}; tops {} / {} (f32 {ref_top})",

@@ -14,9 +14,9 @@ use burn::tensor::Device;
 use futures::FutureExt;
 use mummu::cache::ModelSlot;
 use mummu::chat::{ChatMl, Role, ToolCall, Turn};
+use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
-use mummu::models::{lfm2, olmoe, qwen2, qwen3, qwen35};
 use mummu::registry::{Architecture, ModelSpec, WeightFormat};
 use mummu_num::{f64_from_u64, f64_from_usize};
 use tokenizers::Tokenizer;
@@ -35,9 +35,10 @@ mod placement;
 #[path = "decoder.rs"]
 mod decoder;
 
-/// One chat-servable model: the architecture-erased LM plus its tokenizer.
+/// One chat-servable model: its graph (whatever the architecture) plus its
+/// tokenizer.
 pub struct Loaded {
-    pub lm: AnyLm,
+    pub lm: Stored,
     /// Shared with the decode thread's sessions (see `decoder`), which hand
     /// it to every request that joins them.
     pub tokenizer: Arc<Tokenizer>,
@@ -53,10 +54,13 @@ pub struct Loaded {
     /// Where it was loaded — which is where it runs. A request that finds it
     /// resident uses THIS, not whatever its own plan said.
     backend: BackendChoice,
-    /// Every device it placed anything on ([`devices_of`]), as recovery keys
+    /// Every device it placed anything on ([`Touched`]), as recovery keys
     /// them: what its clean load cleared, what its tokens vouch for, and what
     /// a failure while it runs is charged to.
     devices: Vec<DeviceKey>,
+    /// On the host only because another process was using the card's compute:
+    /// the placement watch unloads it once the card is free.
+    exiled: bool,
     /// Decode states kept between requests, resumed by any later prompt
     /// that shares a token prefix with them ([`mummu::reuse`]): a chat's
     /// next turn prefills only what is new. Dies with this load.
@@ -71,17 +75,6 @@ impl Loaded {
     fn condemned(&self) -> bool {
         self.fault_epoch != recovery::fault_epoch()
     }
-}
-
-/// Architecture-erased causal LM. `CausalLm` itself can't be a trait object
-/// (associated `Cache` type, generic `on_token`), so erase by enum instead —
-/// the zoo is closed and small.
-pub enum AnyLm {
-    Qwen2(qwen2::LoadedQwen2),
-    Qwen3(qwen3::LoadedQwen3),
-    Lfm2(lfm2::LoadedLfm2),
-    Olmoe(olmoe::LoadedOlmoe),
-    Qwen35(qwen35::LoadedQwen35),
 }
 
 /// Which backend serves generations, decided once per process.
@@ -535,14 +528,15 @@ pub fn resident_dirs() -> Vec<std::path::PathBuf> {
     SLOT.loaded_key().into_iter().collect()
 }
 
-/// Load the model and leave its graph tuned: the one exit every served
-/// architecture goes through ([`tune_loaded`]).
+/// Load the model and leave its graph tuned: the one path of every served
+/// model. Where its weights come from depends on the file alone
+/// ([`disk::wants_pack`]), never on the architecture.
 fn load_any(
     spec: &ModelSpec,
     models_root: &Path,
     device: &Device,
     backend: BackendChoice,
-) -> Result<(AnyLm, Tokenizer), String> {
+) -> Result<(Stored, Tokenizer), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -555,26 +549,20 @@ fn load_any(
             let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
                 .map_err(|e| format!("tokenizer.json: {e}"))?;
             let weights = first_safetensors(&dir)?;
-            (load_safetensors(spec, &dir, device)?, tokenizer, weights)
+            (Stored::open_dir(&dir, device)?, tokenizer, weights)
         }
         WeightFormat::Gguf { file } => {
             let path = dir.join(file);
             let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
             let tokenizer = mummu::tokenizer::tokenizer_from_gguf(&f)?;
-            let packed = needs_pack(&f, spec.architecture);
+            let packed = disk::wants_pack(&f);
             drop(f);
             let lm = if packed {
-                load_qwen35_pack(&dir, &path, spec, backend)?
+                place_layers(&ensure_pack(&dir, &path, spec)?, backend)?
             } else {
-                // The file is mapped on the host; the library decides what of
-                // it an accelerator holds once the whole graph is known.
-                let later = backend != BackendChoice::Cpu && mummu::nn::kquant::supported(device);
-                let mut lm = load_graph_lm(&path, spec, if later { mummu::backend::cpu_device() } else { device.clone() })?;
-                if later && let Err(e) = mummu::onboard::place::place(lm.graph_mut(), &mummu::auto::file_id(&path), device) {
-                    eprintln!("[mummu-serve] placement: {e}; the whole model is loaded on {}", label_of(backend));
-                    lm = load_graph_lm(&path, spec, device.clone())?;
-                }
-                lm
+                // The library decides what of it an accelerator holds once
+                // the whole graph is known (`mummu::onboard::place`).
+                Stored::open_gguf(&path, device)?
             };
             (lm, tokenizer, path)
         }
@@ -590,53 +578,24 @@ fn load_any(
         // No GGUF for the library to onboard: it tunes a host copy from the
         // same loader.
         WeightFormat::Safetensors => {
-            let (spec, dir, id, prompt) = (spec.clone(), dir.clone(), id.clone(), prompt.clone());
+            let (dir, id, prompt) = (dir.clone(), id.clone(), prompt.clone());
             mummu::init::tune_in_background(&id.clone(), move || {
                 let host = mummu::backend::cpu_device();
-                let mut lm = load_safetensors(&spec, &dir, &host)?;
-                mummu::auto::tune_graph(lm.graph_mut(), &id, prompt, &host).map(|_| ())
+                let mut lm = Stored::open_dir(&dir, &host)?;
+                mummu::auto::tune_graph(&mut lm.graph, &id, prompt, &host).map(|_| ())
             });
         }
     };
-    if let Err(e) = tune_loaded(&mut lm, &id, prompt.clone(), device, queue) {
+    if let Err(e) = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue) {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
     }
+    // A model split across devices batches whatever the static step's race
+    // said: that raced one sequence, and here several share each host layer's
+    // weight read, which is where a split model's token goes.
+    if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
+        lm.graph.static_on.store(true, SeqCst);
+    }
     Ok((lm, tokenizer))
-}
-
-/// Is this a checkpoint the graph loader has no native blocks for? A qwen35
-/// file in another format (ternary, `IQ4`, floats) is served from its
-/// `.mummu` pack, layer by layer; everything else from the file itself.
-fn needs_pack(f: &GgufFile, arch: Architecture) -> bool {
-    arch == Architecture::Qwen35
-        && f.tensors
-            .iter()
-            .filter(|t| t.dims.len() == 2)
-            .any(|t| mummu::nn::kquant::Kind::of(t.dtype).is_none())
-}
-
-/// `path` through its family's loader onto `device`.
-fn load_graph_lm(path: &Path, spec: &ModelSpec, device: Device) -> Result<AnyLm, String> {
-    Ok(match spec.architecture {
-        Architecture::Qwen2 => AnyLm::Qwen2(qwen2::load_from_gguf(path, &device).map_err(|e| e.to_string())?),
-        Architecture::Qwen3 => AnyLm::Qwen3(qwen3::load_from_gguf(path, &device).map_err(|e| e.to_string())?),
-        Architecture::Lfm2 => AnyLm::Lfm2(lfm2::load_from_gguf(path, &device).map_err(|e| e.to_string())?),
-        Architecture::Olmoe => AnyLm::Olmoe(olmoe::load_from_gguf(path, &device).map_err(|e| e.to_string())?),
-        Architecture::Qwen35 => AnyLm::Qwen35(qwen35::load_from_gguf(path, &device).map_err(|e| e.to_string())?),
-        Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => return Err(not_chat_servable(spec)),
-    })
-}
-
-/// The one tuner call of a served model, whatever its architecture:
-/// [`mummu::auto::tune_served`] on the graph it decodes with.
-pub(crate) fn tune_loaded(
-    lm: &mut AnyLm,
-    id: &str,
-    prompt: Vec<u32>,
-    device: &Device,
-    queue: impl FnOnce(),
-) -> Result<(), String> {
-    mummu::auto::tune_served(lm.graph_mut(), id, prompt, device, queue)
 }
 
 /// The first weights shard of a safetensors checkpoint, whose content
@@ -648,40 +607,6 @@ fn first_safetensors(dir: &Path) -> Result<std::path::PathBuf, String> {
         .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
         .min()
         .ok_or_else(|| format!("{} holds no .safetensors file", dir.display()))
-}
-
-fn load_safetensors(spec: &ModelSpec, dir: &Path, device: &Device) -> Result<AnyLm, String> {
-    Ok(match spec.architecture {
-        Architecture::Qwen2 => {
-            AnyLm::Qwen2(qwen2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Qwen3 => {
-            AnyLm::Qwen3(qwen3::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Lfm2 => {
-            AnyLm::Lfm2(lfm2::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::Olmoe => {
-            AnyLm::Olmoe(olmoe::load_from_dir(dir, device).map_err(|e| e.to_string())?)
-        }
-        Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Qwen3Rerank => {
-            return Err(not_chat_servable(spec));
-        }
-        Architecture::Qwen35 => {
-            return Err("qwen35 loads from GGUF only (no safetensors import yet)".into());
-        }
-    })
-}
-
-/// A qwen35 checkpoint without native blocks, from its pack: whole layers,
-/// each on the device and at the precision `placement` planned.
-fn load_qwen35_pack(
-    dir: &Path,
-    path: &Path,
-    spec: &ModelSpec,
-    backend: BackendChoice,
-) -> Result<AnyLm, String> {
-    Ok(AnyLm::Qwen35(build_layered_qwen35(&ensure_pack(dir, path, spec)?, backend)?))
 }
 
 /// Lifts every call out of a whole answer, with the prose around them.
@@ -1135,7 +1060,7 @@ fn gib(bytes: u64) -> f64 {
 /// one hard signal, and the reason it can act without waiting for the dwell.
 static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Load a dense qwen35 pack with **whole layers** placed by the shared
+/// Load a pack with **whole layers** placed by the shared
 /// planner (`mummu::schedule::choices::place_chain`): which device each layer is on and at what precision each of its
 /// parts is stored, from measured device rates and the card's live capacity
 /// (`placement`; the equations are in `mummu::mix::joint` and
@@ -1147,11 +1072,8 @@ static ALLOC_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// every token, so splitting a layer across devices buys nothing and costs a
 /// crossing (measured 24.7 s/tok split, 4.8 whole). Cluster granularity
 /// stays right for a routed `MoE`.
-fn build_layered_qwen35(
-    pack_dir: &Path,
-    main: BackendChoice,
-) -> Result<qwen35::LoadedQwen35, String> {
-    let live = placement::plan_load(pack_dir, main)?;
+fn place_layers(pack_dir: &Path, main: BackendChoice) -> Result<Stored, String> {
+    let live = placement::plan_load(placement::Weights::pack(pack_dir)?, main)?;
     let device = device_of(main);
     let host = mummu::backend::cpu_device();
     let on_card = live.loader_choice();
@@ -1186,8 +1108,9 @@ fn build_layered_qwen35(
     // this line runs with the model slot lock held, and a wedged card's
     // `nvmlDeviceGetMemoryInfo` parks for seconds — see `status::vram_baseline`.
     let vram_before = crate::status::vram_baseline(RESIDENCY_BASELINE_BUDGET);
-    let model = qwen35::load_from_pack_layered(pack_dir, &dev_for, &embed, &head, &choose)
-        .map_err(|e| e.to_string())?;
+    let layout = disk::Layout { layer: Box::new(dev_for), embed, head, choose: &choose };
+    let mut model = Stored::open_pack(pack_dir, &layout, disk::Remote::None)?;
+    drop(layout);
     let secs = started.elapsed().as_secs_f32();
     eprintln!("[mummu-serve] layered model resident in {secs:.0}s");
     // The load is the first measurement of what re-reading a layer costs,
@@ -1198,7 +1121,7 @@ fn build_layered_qwen35(
     // and it has no count of its own — so the bar goes indeterminate rather
     // than freezing at 851/851 for the tens of seconds this takes.
     mummu::progress::phase(mummu::progress::Phase::Packing);
-    warm_host_twins(&model, 0);
+    warm_host_twins(&mut model);
     drop(choose);
     drop(on_card);
     // The load's staging pages and the rate probes' buffers go back to the
@@ -1218,62 +1141,9 @@ fn build_layered_qwen35(
 /// `try_q4s_gemv`, whose flex path builds and registers the twin as a side
 /// effect; float-precision host layers and the accelerator's tensors
 /// decline and cost nothing.
-fn warm_host_twins(model: &qwen35::LoadedQwen35, from_layer: usize) {
-    use burn::tensor::Tensor;
-    if !mummu::flex::registry::enabled()
-        || from_layer >= model.model.layers.len()
-    {
-        return;
-    }
+fn warm_host_twins(model: &mut Stored) {
     let started = Instant::now();
-    let mut built = 0usize;
-    let mut warm = |l: &burn::nn::Linear| {
-        let w = l.weight.val();
-        if !matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
-            return;
-        }
-        let k = w.dims()[0];
-        if !k.is_multiple_of(32) {
-            return;
-        }
-        let x = Tensor::<2>::zeros([1, k], &w.device());
-        if mummu::nn::try_q4s_gemv(&x, &w).is_some() {
-            built += 1;
-        }
-    };
-    for layer in model.model.layers.iter().skip(from_layer) {
-        if let Some(a) = &layer.self_attn {
-            warm(&a.q_proj);
-            warm(&a.k_proj);
-            warm(&a.v_proj);
-            warm(&a.o_proj);
-        }
-        if let Some(d) = &layer.linear_attn {
-            warm(&d.qkv_proj);
-            warm(&d.z_proj);
-            warm(&d.beta_proj);
-            warm(&d.alpha_proj);
-            warm(&d.out_proj);
-        }
-        warm(&layer.mlp.gate_proj);
-        warm(&layer.mlp.up_proj);
-        warm(&layer.mlp.down_proj);
-    }
-    // The lm_head was the one host projection the old warm skipped — its
-    // ~700 MiB twin then packed lazily ON THE FIRST TOKEN (with a second
-    // 4-bit rounding logged) and stalled it by seconds. Warm it like the
-    // rest; the extra zero-GEMV also builds the bounded head's row-norm
-    // metadata while the load bar is already up.
-    if let Some(head) = &model.model.lm_head {
-        warm(head);
-        if mummu::flex::head::enabled() {
-            let w = head.weight.val();
-            if matches!(w.dtype(), burn::tensor::DType::QFloat(_)) {
-                let x = Tensor::<2>::zeros([1, w.dims()[0]], &w.device());
-                let _ = mummu::nn::try_q4s_head(&x, &w);
-            }
-        }
-    }
+    let built = model.warm_host();
     if built > 0 {
         eprintln!(
             "[mummu-serve] vnni twins: {built} host projections packed in {:.1}s",
@@ -1295,11 +1165,6 @@ fn source_bits_per_param(pack: &mummu::pack::Pack) -> f64 {
     } else {
         f64_from_u64(pack.manifest.source_bytes) * 8.0 / f64_from_u64(params)
     }
-}
-
-/// The layer a GGUF tensor name belongs to (`blk.7.ffn_up.weight` -> 7).
-fn layer_index(name: &str) -> Option<usize> {
-    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
 /// The projection the speed probes time: a layer-0 expert's when the pack
@@ -1351,7 +1216,11 @@ fn probe_projection_ms(
     let w = pack.tensor::<2>(entry, precision, device).ok()?;
     let k = w.dims()[0];
     let x = Tensor::<2>::zeros([1, k], device);
-    let gemv = || mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone()));
+    time_product(device, &|| mummu::nn::try_q4s_gemv(&x, &w).unwrap_or_else(|| x.clone().matmul(w.clone())))
+}
+
+/// Milliseconds one call of `gemv` takes on `device`, amortized over a batch.
+fn time_product(device: &Device, gemv: &dyn Fn() -> burn::tensor::Tensor<2>) -> Option<f64> {
     let touch = |y: burn::tensor::Tensor<2>| {
         // Force the device to finish; wgpu readbacks are deferred-mapped, so
         // the fence surfaces at the first touch of the bytes, not here.
@@ -1678,14 +1547,13 @@ fn residency_suspect_line(planned: u64, observed: u64, label: &str) -> String {
 /// managed models dir), importing it on first use. Mummu manages it: every
 /// level is stored (q2 only for a ternary source) so the placement planner
 /// can pick any rung, and the pack is the only expert-tiering source.
-/// Errors if the import fails or the family has no pack form.
+/// Errors if the import fails.
 fn ensure_pack(
     model_dir: &Path,
     gguf_path: &Path,
     spec: &ModelSpec,
 ) -> Result<std::path::PathBuf, String> {
     use mummu::pack::{Pack, Precision};
-    type ActionMap = Box<dyn Fn(&mummu::gguf::GgufTensorInfo) -> Option<mummu::pack::ImportAction>>;
     let pack_dir = model_dir.join("pack");
     let precisions = Precision::ALL.to_vec();
     if Pack::is_pack(&pack_dir) {
@@ -1719,15 +1587,7 @@ fn ensure_pack(
     );
     let started = Instant::now();
     let header = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
-    let map: ActionMap = match spec.architecture {
-        Architecture::Qwen35 => {
-            let cfg = qwen35::Qwen35Config::from_gguf(&header)?;
-            let trunk = cfg.num_layers;
-            Box::new(move |info| qwen35::pack_actions(info, trunk))
-        }
-        Architecture::Olmoe => Box::new(olmoe::pack_actions),
-        _ => return Err(format!("{} has no pack form", spec.name)),
-    };
+    let trunk = disk::trunk_layers(&header)?;
     // Bytes per tensor index, as a prefix sum, while the header is still
     // open. `import_gguf` reports (index, total, name) and the numbers it
     // reports were already going to the log as percentages — this is what
@@ -1764,7 +1624,7 @@ fn ensure_pack(
         import_bytes.len() as u64,
         mummu::progress::Unit::Tensors,
     );
-    mummu::pack::import_gguf(gguf_path, &tmp, &precisions, &*map, |i, n, name| {
+    mummu::pack::import_gguf(gguf_path, &tmp, &precisions, &|t| disk::import_action(t, trunk), |i, n, name| {
         // `i` is the tensor about to be read, so `i` are done and the prefix
         // sum at `i` is what has come off the disk.
         mummu::progress::advance(i as u64, import_bytes.get(i).copied().unwrap_or(0));
@@ -1792,12 +1652,12 @@ fn ensure_pack(
     Ok(pack_dir)
 }
 
-/// P9 stage 3(c): a dense qwen35 pack gets its FFNs partitioned into neuron
+/// P9 stage 3(c): a dense pack gets its FFNs partitioned into neuron
 /// clusters **in place**, once (exact — the neurons are only reordered), so
 /// the tier runtime can spread them across devices. Crash-safe per layer
 /// (journal); a pack partitioned before is left alone.
 fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
-    // Every dense decoder, not just qwen35. Partitioning is EXACT — the
+    // Partitioning is EXACT — the
     // neurons of a layer's FFN are only reordered, consistently across
     // gate/up columns and down rows — so a pack is safe to partition even
     // for a loader that ignores the partition entirely. That is what makes
@@ -1805,16 +1665,11 @@ fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
     // whether a given model's loader spreads them across devices is then its
     // own business rather than a fork in the format.
     //
-    // OLMoE is excluded because its FFN is already a bank of experts with its
-    // own tiering; MiniLm is an embedder with nothing worth spreading.
-    let dense = matches!(
-        spec.architecture,
-        Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Lfm2 | Architecture::Qwen35
-    );
-    if !dense {
+    // A pack that stores experts has nothing dense to cluster.
+    let mut pack = mummu::pack::Pack::open(pack_dir)?;
+    if disk::expert_shape(&pack).is_some() {
         return Ok(());
     }
-    let mut pack = mummu::pack::Pack::open(pack_dir)?;
     if pack.manifest.ffn_partition.is_some() {
         return Ok(());
     }
@@ -1827,13 +1682,7 @@ fn ensure_partition(pack_dir: &Path, spec: &ModelSpec) -> Result<(), String> {
     // Trunk depth from the GGUF header, which every architecture records the
     // same way; the FFN names are the standard triple for all of them.
     let header = pack.header()?;
-    let trunk = header
-        .metadata
-        .iter()
-        .find(|(k, _)| k.ends_with(".block_count"))
-        .and_then(|(_, v)| v.as_u64())
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or("pack header has no <arch>.block_count")?;
+    let trunk = disk::trunk_layers(&header)?;
     drop(header);
     eprintln!(
         "[mummu-serve] partitioning {}'s FFNs into {} clusters per layer (one-time, in place)",
@@ -2108,10 +1957,9 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
         from_resident: false,
     };
 
-    // Only the qwen35 loader consumes a policy today; everything else keeps
-    // its classic path on the preferred backend — unless another process is
-    // using the card's compute (see `sysmon`): a model whose loader cannot
-    // spread over the card and the host then loads on the host, where it
+    // A model that is not placed part by part runs whole on the preferred
+    // backend — unless another process is using the card's compute (see
+    // `sysmon`): it then loads on the host, where it
     // only ever gets idle cycles. The placement watch moves it back when
     // the card is free again.
     let whole = if placement::gpu_yielded() {
@@ -2160,10 +2008,8 @@ async fn drive(
     let (spec, models_root) = (req.spec, req.models_root);
     let key = spec.dir(models_root);
     // The queue clock. Everything from here until this request holds the
-    // slot or joins a batch is waiting, less only the load it may run: the
-    // warm/cold look below takes the slot's lock and so waits out whoever
-    // holds it, which is most of a queued request's wait — a clock started
-    // at the acquire found the slot already free and read ~0. A client that
+    // slot or joins a batch is waiting, less only the load it may run: most
+    // of a queued request's wait is for whoever holds the slot. A client that
     // hangs up meanwhile ends the wait (see `left_the_queue`).
     let waiting = Instant::now();
     // A batch already decoding this model takes the request between steps;
@@ -2173,28 +2019,6 @@ async fn drive(
     if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
         return r;
     }
-    // Wait for the slot to be free to look at, joining a session of this
-    // model that starts meanwhile (the wait has no side effect to abandon).
-    // What it holds is decided below, under its lock.
-    let _ = {
-        let look = slot.loaded_key_async();
-        tokio::pin!(look);
-        loop {
-            tokio::select! {
-                biased;
-                () = req.cancel.cancelled() => return Ok(left_the_queue(waiting)),
-                k = &mut look => break k,
-                changed = sessions.changed() => {
-                    if changed.is_err() {
-                        break (&mut look).await;
-                    }
-                    if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
-                        return r;
-                    }
-                }
-            }
-        }
-    };
     // The progress guard covers the load AND the first forward, because to the
     // person watching an empty bubble those are one wait.
     //
@@ -2202,8 +2026,8 @@ async fn drive(
     // that knows a load is happening rather than guessing: `acquire` runs that
     // closure under the slot lock and only on a miss, so "a load ran" and "the
     // guard exists" are the same event and cannot come apart. Deciding out
-    // here let them: an eviction in the window above made a
-    // load run with no guard at all, the loaders wrote their phase and counts
+    // here from a look at the slot let them: an eviction right after it made
+    // a load run with no guard at all, the loaders wrote their phase and counts
     // through the free functions anyway, and the bar sat at N/N `loading`
     // forever because nothing owned it to call `finish()`. That is exactly the
     // state `Load`'s doc comment promises `Drop` covers.
@@ -2595,24 +2419,22 @@ fn head_k_for(req: &GenerationRequest<'_>) -> usize {
     }
 }
 
-/// The rendered prompt, tokenized for `spec`'s family.
-///
-/// `ChatML` renderers leave specials to the tokenizer; the Tulu render already
-/// embeds its own BOS (the `real_olmoe.rs` pattern), so Olmoe is the one
-/// family that does not ask for them again.
-fn encode_prompt(m: &Loaded, spec: &ModelSpec, prompt: &str) -> Result<Vec<u32>, ChatError> {
-    encode_with(&m.tokenizer, spec, prompt)
-}
-
-/// [`encode_prompt`] with the tokenizer in hand (a request that joins a
-/// decode session has the session's, not the model).
-fn encode_with(tok: &Tokenizer, spec: &ModelSpec, prompt: &str) -> Result<Vec<u32>, ChatError> {
-    let add_special = spec.architecture != Architecture::Olmoe;
-    let ids = tok
-        .encode(prompt, add_special)
-        .map_err(|e| format!("prompt encode: {e}"))?
-        .get_ids()
-        .to_vec();
+/// The rendered prompt's tokens. The tokenizer adds its own specials, except
+/// where a template already opened with the same one.
+fn encode_prompt(tok: &Tokenizer, prompt: &str) -> Result<Vec<u32>, ChatError> {
+    let encode = |special| {
+        tok.encode(prompt, special)
+            .map(|e| e.get_ids().to_vec())
+            .map_err(|e| format!("prompt encode: {e}"))
+    };
+    let mut ids = encode(true)?;
+    if let [a, b, ..] = ids[..]
+        && a == b
+        && encode(false)?.first() == Some(&a)
+        && tok.get_added_tokens_decoder().get(&a).is_some_and(|t| t.special)
+    {
+        ids.remove(0);
+    }
     if ids.is_empty() {
         return Err("prompt encoded to zero tokens".into());
     }
@@ -2644,7 +2466,7 @@ fn prepare(
     prompt: &str,
 ) -> Result<Prepared, ChatError> {
     let spec = req.spec;
-    let prompt_ids = encode_with(tok, spec, prompt)?;
+    let prompt_ids = encode_prompt(tok, prompt)?;
     let constraint = req.format.map(|f| match f {
         crate::OutputFormat::Json => Box::new(mummu::constrain::JsonConstraint::new(
             token_bytes_for(&spec.name, tok),
@@ -2882,7 +2704,7 @@ async fn generate_on(
     on_delta: &mut impl FnMut(&str) -> ControlFlow<()>,
 ) -> Result<ChatResult, ChatError> {
     let (spec, opts, max_tokens) = (req.spec, req.opts, req.max_tokens);
-    let prompt_ids = encode_prompt(m, spec, prompt)?;
+    let prompt_ids = encode_prompt(&m.tokenizer, prompt)?;
     // Where the incident's read failed: the first forward over a model
     // whose weights the device never initialized.
     #[cfg(feature = "fault-injection")]
@@ -2973,24 +2795,10 @@ async fn generate_on(
         on_token: &mut on_token,
         cancel: req.cancel,
     };
-    let out = if let (AnyLm::Qwen35(vlm), false) = (&m.lm, placed.is_empty()) {
-        mummu::models::generate_multimodal(
-            vlm,
-            &mummu::models::MultimodalPrompt {
-                ids: &prompt_ids,
-                placed: &placed,
-                max_tokens,
-                opts,
-                device,
-            },
-            on_token,
-            constraint,
-        )
-        .await?
-    } else {
-        m.lm.generate(&prompt_ids, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
-            .await?
-    };
+    let out = m
+        .lm
+        .generate(&prompt_ids, &placed, max_tokens, opts, device, Some(&m.reuse), on_token, constraint)
+        .await?;
 
     let Generated { ids: out, finish } = out;
     let text = decode_answer(&m.tokenizer, &out, &keep).map_err(|e| format!("decode: {e}"))?;
@@ -3064,13 +2872,15 @@ fn encode_images(
     if req.images.is_empty() {
         return Ok(Vec::new());
     }
-    let AnyLm::Qwen35(_) = &m.lm else {
+    if !takes_images(req.spec, req.models_root, m.lm.graph.hidden) {
         return Err(format!(
-            "{} is loaded as a text-only architecture and cannot take images",
+            "{} has no vision tower for its width beside its weights and cannot take images",
             req.spec.name
         )
         .into());
-    };
+    }
+    // On the model's own stream: the rows are spliced into its prompt.
+    mummu::home::HOME.run(|| {
     let tower = tower_for(req.spec, req.models_root, device)?;
     let tokens = mummu::vision::VisionTokens::resolve(&m.tokenizer)?;
     let started = Instant::now();
@@ -3085,6 +2895,7 @@ fn encode_images(
         started.elapsed()
     );
     Ok(mummu::vision::place(prompt_ids, tokens.pad, rows)?)
+    })
 }
 
 /// What every completed generation owes: the in-situ bandwidth ledger.
@@ -3176,7 +2987,7 @@ fn load_for_slot(
         return Err(ChatError::restarting());
     }
     // Whatever placement was live described the model this load replaces.
-    placement::forget(None);
+    placement::forget();
     // So did whatever the decode thread kept on the card for it.
     decoder::release_wait(RELEASE_BUDGET);
     // A plan from `plan_fit`'s "already resident" shortcut assumed a hit: no
@@ -3276,6 +3087,7 @@ fn load_for_slot(
         fault_epoch: mark.global(),
         backend: plan.backend,
         devices: keys,
+        exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
         reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }
@@ -3290,7 +3102,7 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// Drop the model `m` holds because a device failed under it — through the
 /// guard, so no request queued on the slot is ever handed it (see
 /// `mummu::cache::SlotGuard::evict`) — with everything that belongs to it:
-/// its tier runtime and its residency note.
+/// its placement and its residency note.
 ///
 /// A conscious trade-off, stated where it is made: ANY device failure evicts,
 /// even one that left the weights intact — a transient activation OOM after a
@@ -3304,7 +3116,7 @@ const RELEASE_BUDGET: Duration = Duration::from_secs(5);
 /// between is exactly what escalates to the self-restart, whose clean
 /// process starts with every pool empty. See `recovery`'s "Trade-offs".
 fn evict_held(m: mummu::cache::SlotGuard<'_, Loaded>, dir: &Path, model: &str) {
-    placement::forget(None);
+    placement::forget();
     forget_resident(dir);
     // The evicted key is `dir`, which the line below already names.
     let _evicted = m.evict();
@@ -3412,32 +3224,19 @@ mod plan_fit_tests {
     }
 }
 
-/// The 27B this project actually serves, for tests of its placement terms.
+/// The 27B this project actually serves, for tests of its placement terms:
+/// 64 layers, every fourth full attention.
 #[cfg(test)]
-const fn cfg_27b_for_tests() -> qwen35::Qwen35Config {
-    qwen35::Qwen35Config {
-        vocab_size: 248_320,
-        context_length: None,
-        hidden_size: 5120,
-        num_layers: 64,
-        num_attention_heads: 24,
-        num_key_value_heads: 4,
-        head_dim: 256,
-        intermediate_size: 17408,
-        rms_norm_eps: 1e-6,
-        rope_theta: 10_000.0,
-        rope_dim: 64,
-        full_attention_interval: 4,
-        conv_kernel: 4,
-        d_inner: 4096,
-        d_state: 128,
-        n_k_heads: 16,
-        n_v_heads: 32,
-        gdn_gate: qwen35::GdnGate::Silu,
-        gdn_l2: qwen35::GdnL2::AddEps,
-        eos_token_id: mummu::models::qwen2::EosIds::One(0),
-        hadamard: None,
-    }
+fn facts_27b_for_tests() -> disk::Facts {
+    let layer = |l: usize| {
+        if (l + 1).is_multiple_of(4) {
+            disk::LayerState { per_token: 2 * 4 * 256, fixed: 0 }
+        } else {
+            // Conv: 3 taps of `4096 + 2 · 16 · 128` channels; 32 heads of 128².
+            disk::LayerState { per_token: 0, fixed: 3 * (4096 + 2 * 16 * 128) + 32 * 128 * 128 }
+        }
+    };
+    disk::Facts { hidden: 5120, heads: 24, ffn: 17408, widest: 5120 * 17408, layers: (0..64).map(layer).collect() }
 }
 
 #[cfg(test)]
@@ -3874,7 +3673,23 @@ fn mmproj_path(spec: &ModelSpec, models_root: &Path) -> Option<std::path::PathBu
 /// Is this model able to take images at all? What `/api/show` reports as
 /// "vision" (see `crate::shim`).
 pub fn supports_vision(spec: &ModelSpec, models_root: &Path) -> bool {
-    spec.architecture == Architecture::Qwen35 && mmproj_path(spec, models_root).is_some()
+    let Some(path) = spec.gguf_path(models_root) else {
+        return false;
+    };
+    mmproj_path(spec, models_root).is_some()
+        && GgufFile::open(&path)
+            .ok()
+            .and_then(|f| disk::Facts::of(&f).ok())
+            .is_some_and(|f| takes_images(spec, models_root, f.hidden))
+}
+
+/// Is there a tower beside the weights that projects into a model `hidden`
+/// wide? A stray one made for another model does not.
+fn takes_images(spec: &ModelSpec, models_root: &Path, hidden: usize) -> bool {
+    mmproj_path(spec, models_root)
+        .and_then(|p| GgufFile::open(&p).ok())
+        .and_then(|f| f.get("clip.vision.projection_dim").and_then(mummu::gguf::GgufValue::as_u64))
+        .is_some_and(|w| w == hidden as u64)
 }
 
 /// On-device bytes a model's vision tower will occupy, or 0 when it has

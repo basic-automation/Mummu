@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use burn::module::Module;
 use burn::nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::store::{ModuleAdapter, PyTorchToBurnAdapter, SafetensorsStore};
-use burn::tensor::{Device, Int, Tensor};
+use burn::tensor::{Device, Tensor};
 
 use crate::attn_config::{RopeScaling, check_sliding_window, sliding_window_from_gguf};
 use crate::gguf::{GgufFile, GgufMap, GgufTensorInfo, GgufValue};
@@ -449,6 +449,19 @@ fn qwen3_gguf_name(name: &str) -> Option<String> {
     Some(format!("model.layers.{layer}.{mapped}"))
 }
 
+/// The model a GGUF header describes, its parameters not yet made: what a
+/// pack's tensors are read into ([`crate::disk`]).
+pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedQwen3, String> {
+    let config = Qwen3Config::from_gguf(f)?;
+    let model = build(&config, device);
+    Ok(LoadedQwen3 { model, config, tokenizer_config: None, graph: std::sync::OnceLock::new() })
+}
+
+/// A GGUF tensor's parameter path in [`Qwen3`].
+pub(crate) fn gguf_param(info: &GgufTensorInfo) -> Option<String> {
+    crate::disk::param_path(gguf_tensor_to_hf(info))
+}
+
 /// Load a Qwen3 model straight from a **GGUF** file.
 ///
 /// Hyperparameters come from the `qwen3.*` metadata, weights are dequantized
@@ -567,50 +580,12 @@ impl LoadedQwen3 {
     }
 }
 
-/// The static step is the onboarded graph's ([`crate::onboard::static_step`]);
-/// this adapter only maps the per-layer KV cache onto the graph's state.
-impl crate::capture::StaticDecode for LoadedQwen3 {
-    type State = crate::onboard::static_step::GraphStatic;
-
-    fn static_supported(&self, device: &Device) -> bool {
-        self.onboarded().static_ok(device)
-    }
-
-    fn static_capturable(&self, device: &Device) -> bool {
-        self.onboarded().static_ok(device) && self.onboarded().static_capturable(device)
-    }
-
-    fn static_bounded_head(&self) -> bool {
-        self.onboarded().static_bounded_head()
-    }
-
-    fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        self.onboarded().static_bytes(slots, max_ctx, device)
-    }
-
-    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
-        self.onboarded().new_static(slots, max_ctx, device)
-    }
-
-    fn trained_context(&self) -> Option<usize> {
-        self.config.max_position_embeddings
-    }
-
-    fn forward_static(
-        &self,
-        tokens: &Tensor<2, Int>,
-        positions: &Tensor<1, Int>,
-        state: &mut Self::State,
-        len: usize,
-    ) -> Tensor<2> {
-        self.onboarded().step_static(tokens, positions, state, len)
-    }
-
-    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
-        let states: Vec<crate::onboard::NodeState> =
-            cache.iter().map(|kv| crate::onboard::NodeState::Kv(kv.clone())).collect();
-        self.onboarded().seed_static_states(state, slot, &states);
-    }
+/// [`toy_for_tests`] as the graph a server decodes with, its static step on.
+#[cfg(test)]
+pub(crate) fn toy_graph(device: &Device) -> crate::onboard::Graph {
+    let m = toy_for_tests(device);
+    let _ = m.onboarded();
+    m.graph.into_inner().expect("just built")
 }
 
 /// A small random Qwen3 with no EOS (a decode always runs its full length),

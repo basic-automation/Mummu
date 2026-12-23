@@ -149,44 +149,46 @@ fn weighs(b: &Block) -> bool {
 pub fn bytes(g: &Graph, part: &Part, device: &Device) -> u64 {
     let mut s = Size { bytes: 0, float: crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64, table: false };
     for i in part.nodes.clone().chain(part.table) {
-        match &g.nodes[i].block {
-            Block::Embed(e) => {
-                s.table = true;
-                e.visit(&mut s);
-                s.table = false;
-            }
-            Block::RmsNorm(m) => m.visit(&mut s),
-            Block::LayerNorm(m) => m.visit(&mut s),
-            Block::Linear(m) | Block::Head(Head::Linear(m)) => m.visit(&mut s),
-            Block::Attn { attn, .. } => attn.visit(&mut s),
-            Block::Delta { net, .. } => net.visit(&mut s),
-            Block::ShortConv { conv, .. } => conv.visit(&mut s),
-            Block::HcMix(m) => m.visit(&mut s),
-            Block::Ple(p) => p.block.visit(&mut s),
-            Block::Indexer { indexer, .. } => {
-                indexer.q_proj.visit(&mut s);
-                indexer.k_proj.visit(&mut s);
-            }
-            Block::MtpInput(m) => {
-                m.eh_proj.visit(&mut s);
-                m.enorm.visit(&mut s);
-                m.hnorm.visit(&mut s);
-            }
-            Block::Ffn(p) => {
-                if let Some(w) = p.pool.whole_weights(p.layer) {
-                    w.visit(&mut s);
-                }
-            }
-            Block::Routed(r) => {
-                r.router.visit(&mut s);
-                if let Some(w) = r.pool.whole_weights(r.layer) {
-                    w.visit(&mut s);
-                }
-            }
-            _ => {}
-        }
+        s.table = matches!(g.nodes[i].block, Block::Embed(_));
+        visit(&g.nodes[i].block, &mut s);
     }
     s.bytes
+}
+
+/// Every weight node `b` runs on, its pool row's whole weights included.
+pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
+    match b {
+        Block::Embed(m) => m.visit(v),
+        Block::RmsNorm(m) => m.visit(v),
+        Block::LayerNorm(m) => m.visit(v),
+        Block::Linear(m) | Block::Head(Head::Linear(m)) => m.visit(v),
+        Block::Attn { attn, .. } => attn.visit(v),
+        Block::Delta { net, .. } => net.visit(v),
+        Block::ShortConv { conv, .. } => conv.visit(v),
+        Block::HcMix(m) => m.visit(v),
+        Block::Ple(p) => p.block.visit(v),
+        Block::Indexer { indexer, .. } => {
+            indexer.q_proj.visit(v);
+            indexer.k_proj.visit(v);
+        }
+        Block::MtpInput(m) => {
+            m.eh_proj.visit(v);
+            m.enorm.visit(v);
+            m.hnorm.visit(v);
+        }
+        Block::Ffn(p) => {
+            if let Some(w) = p.pool.whole_weights(p.layer) {
+                w.visit(v);
+            }
+        }
+        Block::Routed(r) => {
+            r.router.visit(v);
+            if let Some(w) = r.pool.whole_weights(r.layer) {
+                w.visit(v);
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Size {

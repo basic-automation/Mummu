@@ -163,6 +163,42 @@ fn pool_of_folded(
     pool
 }
 
+/// Give row `layer` of `pool` other whole weights for the same neurons (the
+/// layer moved to another device or level): its views are made again over
+/// them, its far tier and settings stay.
+pub(crate) fn replace_whole(pool: &ExpertPool, layer: usize, whole: ExpertWeights, folds: Option<LayerHadamard>) {
+    // Every unit with ranges is a view into the whole weights: a dense FFN's
+    // clusters, or a routed row's shared expert.
+    for e in 0..pool.row_len(layer) {
+        let neurons: Option<Vec<usize>> = pool.home(layer, e).view_ranges().map(|r| r.iter().cloned().flatten().collect());
+        if let Some(n) = neurons {
+            pool.swap(layer, e, Arc::new(ClusterView::new(&whole, &n)));
+        }
+    }
+    pool.set_whole_folded(layer, whole, folds);
+}
+
+/// Join units held elsewhere (`far[layer]`: a partitioned FFN's remote
+/// clusters) to `g`'s dense FFN rows as their far tier.
+pub(crate) fn attach_far(g: &mut Graph, far: &[Vec<Arc<dyn ExpertExec>>]) {
+    let Some(old) = pool(g) else { return };
+    let n = old.num_layers();
+    let layers: Vec<ExpertWeights> = (0..n).map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights")).collect();
+    let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
+    let folds: Vec<Option<LayerHadamard>> = (0..n).map(|l| old.whole_folds(l)).collect();
+    let pool = pool_of_folded(&layers, &views, &folds, far);
+    for (l, ni) in g.ffn_nodes().into_iter().enumerate() {
+        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
+        if pool.has_far(l) && g.nodes[ni].inputs.len() == 1 {
+            // A far tier also reads the residual the FFN adds onto.
+            let residual = g.nodes[ni + 1].inputs[0];
+            g.nodes[ni].inputs.push(residual);
+            g.nodes[ni].take.push(false);
+        }
+    }
+    g.finalize().expect("the graph stays well-formed");
+}
+
 /// Convert dense FFNs (`mlps`, in layer order) into one shared pool: one
 /// all-neuron view per layer until [`partition`] clusters them. The
 /// returned parts go into the graph's FFN nodes.

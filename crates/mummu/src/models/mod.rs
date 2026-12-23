@@ -468,11 +468,9 @@ pub struct MultimodalPrompt<'a> {
 
 /// [`generate_constrained`] for a prompt that carries images.
 ///
-/// Qwen3-VL specific by necessity: the embedding/trunk split it needs
-/// (`embed` + `forward_embeds`) exists on `LoadedQwen35`, because that is
-/// the only architecture in the zoo with a vision tower. Text-only callers
-/// should use [`generate_constrained`], which is the same decode loop
-/// without the splice.
+/// For a model whose vision tower projects into its hidden space. Text-only
+/// callers should use [`generate_constrained`], which is the same decode
+/// loop without the splice.
 ///
 /// `prompt.placed` carries the tower's output and the prompt positions it
 /// belongs at; see [`crate::vision::place`]. The splice happens per prefill
@@ -483,7 +481,7 @@ pub struct MultimodalPrompt<'a> {
 /// As [`generate_constrained`]: a failed logits readback, or a constraint
 /// that leaves no admissible token.
 pub async fn generate_multimodal(
-    model: &qwen35::LoadedQwen35,
+    model: &crate::onboard::Graph,
     prompt: &MultimodalPrompt<'_>,
     on_token: impl OnToken,
     constraint: Option<&mut dyn crate::constrain::Constraint>,
@@ -491,7 +489,7 @@ pub async fn generate_multimodal(
     let mut cache = model.new_cache();
     generate_loop(
         |ids, past, need_logits| {
-            let x = crate::vision::splice(model.embed(ids, prompt.device), past, prompt.placed);
+            let x = crate::vision::splice(crate::disk::token_rows(model, ids, prompt.device), past, prompt.placed);
             model.forward_embeds(x, past, &mut cache, prompt.device, need_logits)
         },
         prompt.ids,

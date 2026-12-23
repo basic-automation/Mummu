@@ -39,8 +39,9 @@ use burn::module::{Module, Param};
 use burn::nn::{
     Embedding, EmbeddingConfig, Linear, LinearConfig, RmsNorm,
 };
-use burn::tensor::{Device, Int, Tensor, TensorData};
-use mummu_num::f64_from_u64;
+use burn::tensor::{Device, Tensor};
+#[cfg(test)]
+use burn::tensor::{Int, TensorData};
 #[cfg(test)]
 use mummu_num::f32_from_usize;
 
@@ -598,6 +599,19 @@ fn gguf_tensor_map_routed(info: &GgufTensorInfo, trunk_layers: usize, routed: bo
     Some(GgufMap::Rename(format!("model.layers.{layer}.{mapped}")))
 }
 
+/// The model a GGUF header describes, its parameters not yet made: what a
+/// pack's tensors are read into ([`crate::disk`]).
+pub(crate) fn skeleton(f: &GgufFile, device: &Device) -> Result<LoadedQwen35, String> {
+    let config = Qwen35Config::from_gguf(f)?;
+    let model = build(&config, device, f.tensor("output.weight").is_some());
+    Ok(LoadedQwen35 { model, config, tokenizer_config: None, ffn_pool: None, experts: None, graph: std::sync::OnceLock::new() })
+}
+
+/// A trunk GGUF tensor's parameter path in [`Qwen35`].
+pub(crate) fn gguf_param(info: &GgufTensorInfo, trunk_layers: usize) -> Option<String> {
+    crate::disk::param_path(gguf_tensor_map_routed(info, trunk_layers, false))
+}
+
 /// GGUF per-layer field → this port's parameter path (minus the layer
 /// prefix). Shared by the GGUF map and the pack loader (and qwen4exp, whose
 /// GDN and attention tensors carry the same names and shapes).
@@ -1032,431 +1046,12 @@ fn assign_param(
     assign_layer_field(layer, name, field, raw)
 }
 
-/// How each GGUF tensor enters a `.mummu` pack (see `crate::pack`).
-#[must_use]
-pub fn pack_actions(
-    info: &GgufTensorInfo,
-    trunk_layers: usize,
-) -> Option<crate::pack::ImportAction> {
-    use crate::pack::ImportAction as A;
-    match info.name.as_str() {
-        "token_embd.weight" => return Some(A::Embedding),
-        "output_norm.weight" => return Some(A::Vector),
-        "output.weight" => return Some(A::Linear),
-        _ => {}
-    }
-    let rest = info.name.strip_prefix("blk.")?;
-    let (layer, field) = rest.split_once('.')?;
-    let layer: usize = layer.parse().ok()?;
-    if layer >= trunk_layers {
-        return Some(A::Skip);
-    }
-    Some(match field {
-        "ssm_conv1d.weight" => A::Conv,
-        "attn_norm.weight"
-        | "post_attention_norm.weight"
-        | "attn_q_norm.weight"
-        | "attn_k_norm.weight"
-        | "ssm_dt.bias"
-        | "ssm_a"
-        | "ssm_norm.weight" => A::Vector,
-        _ => {
-            qwen35_field(field)?; // known linear fields only
-            A::Linear
-        }
-    })
-}
-
 /// The FFN entry names of every trunk layer.
 ///
 /// Re-exported from [`crate::partition::ffn_names`], which is where it
 /// belongs: every dense decoder in the zoo stores the same GGUF triple, so
 /// this is not a qwen35 fact. Kept as a path so existing callers do not move.
 pub use crate::partition::ffn_names;
-
-/// Pack tensor name → parameter path (the pack keeps GGUF names).
-fn pack_param_path(name: &str, trunk_layers: usize) -> Option<String> {
-    match name {
-        "token_embd.weight" => return Some("model.embed_tokens.weight".into()),
-        "output_norm.weight" => return Some("model.norm.weight".into()),
-        "output.weight" => return Some("lm_head.weight".into()),
-        _ => {}
-    }
-    let rest = name.strip_prefix("blk.")?;
-    let (layer, field) = rest.split_once('.')?;
-    let layer: usize = layer.parse().ok()?;
-    if layer >= trunk_layers {
-        return None;
-    }
-    if field == "ssm_conv1d.weight" {
-        return Some(format!("model.layers.{layer}.linear_attn.conv1d.weight"));
-    }
-    Some(format!("model.layers.{layer}.{}", qwen35_field(field)?))
-}
-
-/// Load from a `.mummu` pack, choosing each tensor's precision through
-/// `choose` (the planner's tiering hook — per tensor, so a policy can mix
-/// levels). Quantized levels arrive pre-packed (no re-quantization).
-///
-/// # Errors
-///
-/// An [`ImportError::Parse`] naming `dir` for: a pack that does not open,
-/// or whose header [`Qwen35Config::from_gguf`] refuses; an entry with no
-/// stored precision, or one that does not read; a tensor its field rejects;
-/// or a trunk tensor count other than the architecture's.
-pub fn load_from_pack(
-    dir: &Path,
-    device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-) -> Result<LoadedQwen35, ImportError> {
-    load_from_pack_inner(dir, device, choose, None, None)
-}
-
-/// Load a **partitioned** pack with only `local(layer)` FFN clusters in each
-/// layer's `mlp`.
-///
-/// Each entry is at the level `choose` picks for it; the caller attaches the
-/// remote clusters as an `ExpertPool` via [`LoadedQwen35::with_ffn_pool`].
-/// Every layer must keep at least one local cluster.
-///
-/// # Errors
-///
-/// As [`load_from_pack`], plus: a Hadamard-folded checkpoint (its
-/// down-projection transform spans the whole FFN axis); a pack with no FFN
-/// partition; a layer whose `local` set is empty or names a cluster the
-/// partition does not have.
-pub fn load_from_pack_partitioned(
-    dir: &Path,
-    device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-    local: &dyn Fn(usize) -> Vec<usize>,
-) -> Result<LoadedQwen35, ImportError> {
-    load_from_pack_inner(dir, device, choose, Some(local), None)
-}
-
-/// [`load_from_pack_partitioned`], with the **embedding table pinned to
-/// `embed_device`** instead of following the rest of the model.
-///
-/// An embedding is a gather, not a matmul, so it is the one large tensor a
-/// pack never quantizes — on the 27B it is 5.09 GB, a quarter of the model,
-/// and it is read once per token while a layer's weights are read 65 times.
-/// Holding it on the host frees that VRAM for weights that actually compute,
-/// at the cost of one `[1, hidden]` transfer per token.
-///
-/// # Errors
-///
-/// As [`load_from_pack_partitioned`].
-pub fn load_from_pack_partitioned_split(
-    dir: &Path,
-    device: &Device,
-    embed_device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-    local: &dyn Fn(usize) -> Vec<usize>,
-) -> Result<LoadedQwen35, ImportError> {
-    load_from_pack_inner(dir, device, choose, Some(local), Some(embed_device))
-}
-
-/// Load a pack with **each layer on its own device** — the dense-model
-/// placement (llama.cpp calls the knob `n_gpu_layers`).
-///
-/// `layer_device(l)` says where layer `l` lives; every tensor of that layer,
-/// trunk and FFN alike, is loaded there, so a layer never crosses a device
-/// boundary mid-computation. Activations cross once, where the assignment
-/// changes.
-///
-/// This exists because the cluster-granular path is the wrong shape for a
-/// dense model: it splits each layer's FFN across devices, and since every
-/// cluster runs on every token there is no selectivity to pay for the
-/// crossing — measured at 24.7 s/tok against 4.8 for keeping layers whole.
-/// Cluster granularity stays right for a routed `MoE`, where only top-k
-/// experts are touched.
-///
-/// # Errors
-///
-/// An [`ImportError::Parse`] naming `dir` for: a pack that does not open,
-/// or whose header [`Qwen35Config::from_gguf`] refuses; an entry with no
-/// stored precision, or one that does not read; a tensor its field rejects;
-/// or a trunk tensor count other than the architecture's.
-pub fn load_from_pack_layered(
-    dir: &Path,
-    layer_device: &dyn Fn(usize) -> Device,
-    embed_device: &Device,
-    head_device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-) -> Result<LoadedQwen35, ImportError> {
-    use crate::pack::{Pack, Role};
-    let parse = |reason: String| ImportError::Parse {
-        file: dir.to_path_buf(),
-        reason,
-    };
-    let pack = Pack::open(dir).map_err(parse)?;
-    let header = pack.header().map_err(parse)?;
-    let config = Qwen35Config::from_gguf(&header).map_err(parse)?;
-    let untied = pack.entry("output.weight").is_some();
-    let trunk = config.num_layers;
-
-    // Build the skeleton on the HOST, never on an accelerator.
-    //
-    // `build` materializes every parameter as f32. Building it on layer 0's
-    // device asked ONE device for the whole model at f32 — measured from the
-    // manifest, 100.20 GiB against a card with ~13 GiB usable, a 7.7x
-    // overshoot — so allocation failed roughly a thousand times and the card
-    // ended up holding nothing while the planner reported 44 of 64 layers
-    // placed. None of it was ever needed: the loop below replaces every
-    // parameter through `assign_param`, which takes the destination device
-    // per tensor, and the `assigned != expected` check proves none is
-    // missed. These are dead allocations — every one is overwritten before
-    // any reader sees it — so dropping them cannot change results.
-    //
-    // The per-layer `to_device` pre-move goes for the same reason: it moved
-    // f32 skeleton weights onto the card purely to overwrite them.
-    let build_host = crate::backend::cpu_device();
-    let mut model = build(&config, &build_host, untied);
-
-    // A cold load is a multi-minute disk read (~17 GB for the 27B off an
-    // HDD), and nothing else prints between the fit plan and "resident" —
-    // without these lines a slow load is indistinguishable from a hang.
-    // Bytes come from the pack's own read counter, so the line reports what
-    // actually came off the disk.
-    let expected = expected_tensor_count(&config, untied);
-    let load_started = std::time::Instant::now();
-    let mut last_progress = std::time::Instant::now();
-    // Announce before the first read: the embedding is a single multi-GiB
-    // range near the front of the manifest, so the first between-tensor
-    // progress check can be tens of seconds out.
-    eprintln!("[mummu] load: assigning {expected} tensors from the pack");
-    // The same numbers, structured, for a progress bar: the print above is
-    // throttled to one line per 15 s so `docker logs` stays readable, which is
-    // far too coarse for a bar. See `crate::progress`.
-    crate::progress::begin(
-        crate::progress::Phase::Loading,
-        expected as u64,
-        crate::progress::Unit::Tensors,
-    );
-
-    let mut assigned = 0usize;
-    for entry in &pack.manifest.tensors {
-        let Some(path) = pack_param_path(&entry.name, trunk) else {
-            continue;
-        };
-        // Which device this tensor belongs on: its layer's, or the special
-        // homes for the embedding and the head.
-        let device = match entry.role {
-            Role::Embedding => embed_device.clone(),
-            _ => layer_of_path(&path).map_or_else(|| head_device.clone(), &layer_device),
-        };
-        let precision = stored_precision(entry, choose)
-            .ok_or_else(|| parse(format!("'{}' has no stored precision", entry.name)))?;
-        // Weights live as long as the placement: exact-size allocations on
-        // an accelerator (`backend::persistent`).
-        crate::backend::persistent(&device, || {
-            let src = match entry.role {
-                Role::Linear | Role::Expert { .. } | Role::Embedding => ParamSrc::Ready2(Box::new(
-                    pack.tensor::<2>(entry, precision, &device).map_err(parse)?,
-                )),
-                Role::Vector | Role::Conv => ParamSrc::F32 {
-                    values: pack.read_f32(entry).map_err(parse)?,
-                    shape: entry.shape.clone(),
-                },
-            };
-            assign_param(&mut model, &path, src, QuantPolicy::Off, &device).map_err(parse)
-        })?;
-        assigned += 1;
-        // Every tensor, not every 15 s: three relaxed stores next to a
-        // multi-megabyte disk read and a dequantize.
-        crate::progress::advance(assigned as u64, pack.bytes_read());
-        if last_progress.elapsed().as_secs() >= 15 {
-            let gib = f64_from_u64(pack.bytes_read()) / f64::from(1u32 << 30);
-            let secs = load_started.elapsed().as_secs_f64();
-            eprintln!(
-                "[mummu] load: {assigned}/{expected} tensors — {gib:.2} GiB off the pack in {secs:.0}s ({:.0} MB/s)",
-                f64_from_u64(pack.bytes_read()) / f64::from(1u32 << 20) / secs,
-            );
-            last_progress = std::time::Instant::now();
-        }
-    }
-    // Every parameter above was assigned onto its own device. Pin the three
-    // specials, which the pack may not cover on every path; `to_device` is a
-    // no-op for a tensor already home.
-    model.embed_tokens = model.embed_tokens.clone().to_device(embed_device);
-    model.norm = model.norm.clone().to_device(head_device);
-    if let Some(h) = model.lm_head.take() {
-        model.lm_head = Some(h.to_device(head_device));
-    }
-    if assigned != expected {
-        return Err(parse(format!(
-            "pack supplied {assigned} trunk tensors, the architecture needs {expected}"
-        )));
-    }
-    Ok(LoadedQwen35 {
-        model,
-        config,
-        tokenizer_config: None,
-        ffn_pool: None,
-        experts: None,
-        graph: std::sync::OnceLock::new(),
-    })
-}
-
-/// Move whole layers of a resident [`load_from_pack_layered`] model to
-/// `device`, re-reading each of their tensors from the pack at the precision
-/// `choose` names. Returns the bytes read off the pack.
-///
-/// This is how a placement changes without a reload: a layer is ~220 MiB of
-/// the 27B, so moving a few costs seconds where reloading the model costs
-/// minutes of disk. Tensors are re-read rather than converted from their
-/// current home because the two homes keep different precisions (the host
-/// runs Q4 for its bandwidth, the card whatever its mix chose), and a
-/// requantized copy compounds two roundings where the pack's blob has one —
-/// measured 0.0997 vs 0.1090 for Q8-then-requantize on the ladder probe.
-///
-/// Every tensor of a moved layer lands on `device` before the old copy is
-/// released (it is replaced in place), so the peak is the old layer plus the
-/// new one, never the whole model twice. The forward pass follows each
-/// layer's own device (see `Qwen35::forward`), so a model placed as any mix
-/// of layers runs unchanged. Caches are per generation, so the caller must
-/// hold the model exclusively (no generation in flight) — `&mut` says so.
-///
-/// # Errors
-/// A pack that cannot be read, or a tensor it does not store.
-pub fn relocate_layers(
-    loaded: &mut LoadedQwen35,
-    dir: &Path,
-    layers: &[usize],
-    device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-) -> Result<u64, ImportError> {
-    use crate::pack::{Pack, Role};
-    let parse = |reason: String| ImportError::Parse {
-        file: dir.to_path_buf(),
-        reason,
-    };
-    if layers.is_empty() {
-        return Ok(0);
-    }
-    let pack = Pack::open(dir).map_err(parse)?;
-    let trunk = loaded.config.num_layers;
-    if let Some(&bad) = layers.iter().find(|&&l| l >= trunk) {
-        return Err(parse(format!("layer {bad} is past the trunk ({trunk})")));
-    }
-    // The graph shares the old weights: drop it before the move (it would
-    // keep them allocated and keep running them), rebuild it after.
-    let tuned = loaded.graph.take().map(|g| crate::auto::GraphTune::of(&g));
-    let mut moved = 0usize;
-    for entry in &pack.manifest.tensors {
-        let Some(path) = pack_param_path(&entry.name, trunk) else {
-            continue;
-        };
-        if !layer_of_path(&path).is_some_and(|l| layers.contains(&l)) {
-            continue;
-        }
-        let precision = stored_precision(entry, choose)
-            .ok_or_else(|| parse(format!("'{}' has no stored precision", entry.name)))?;
-        let model = &mut loaded.model;
-        crate::backend::persistent(device, || {
-            let src = match entry.role {
-                Role::Linear | Role::Expert { .. } | Role::Embedding => ParamSrc::Ready2(Box::new(
-                    pack.tensor::<2>(entry, precision, device).map_err(parse)?,
-                )),
-                Role::Vector | Role::Conv => ParamSrc::F32 {
-                    values: pack.read_f32(entry).map_err(parse)?,
-                    shape: entry.shape.clone(),
-                },
-            };
-            assign_param(model, &path, src, QuantPolicy::Off, device).map_err(parse)
-        })?;
-        moved += 1;
-    }
-    if moved == 0 {
-        return Err(parse(format!(
-            "the pack holds no tensors for layers {layers:?}"
-        )));
-    }
-    if let Some(t) = tuned {
-        let mut g = crate::onboard::ingest::qwen35(loaded);
-        t.apply(&mut g);
-        loaded.graph = std::sync::OnceLock::from(g);
-    }
-    Ok(pack.bytes_read())
-}
-
-/// The device a layer of a resident model lives on (its input norm's, which
-/// is where `forward` moves the activations for it).
-#[must_use]
-pub fn layer_device(loaded: &LoadedQwen35, layer: usize) -> Option<Device> {
-    loaded
-        .model
-        .layers
-        .get(layer)
-        .map(|l| l.input_norm.gamma.val().device())
-}
-
-/// The layer index a parameter path belongs to, if any
-/// (`model.layers.7.mlp.gate_proj.weight` -> 7).
-fn layer_of_path(path: &str) -> Option<usize> {
-    path.strip_prefix("model.layers.")?
-        .split('.')
-        .next()?
-        .parse()
-        .ok()
-}
-
-/// One layer's FFN restricted to `clusters` of a partitioned pack, at
-/// `precision`, in Linear layout.
-///
-/// The local slab or a remote executor's weights: columns of gate/up and
-/// rows of down are sliced straight from the stored bytes (no
-/// re-quantization).
-///
-/// # Errors
-///
-/// A pack with no FFN partition; a `layer` past it; a cluster index the
-/// layer does not have, or an empty cluster set; a gate/up/down entry the
-/// pack does not carry; or a slice that does not read.
-///
-/// # Panics
-///
-/// When a partition entry stores no precision level at all — a pack
-/// invariant the writer enforces.
-pub fn load_ffn_clusters(
-    pack: &crate::pack::Pack,
-    layer: usize,
-    clusters: &[usize],
-    precision: crate::pack::Precision,
-    device: &Device,
-) -> Result<crate::nn::ExpertWeights, String> {
-    use burn::module::Param;
-    let part = pack
-        .manifest
-        .ffn_partition
-        .as_ref()
-        .ok_or("pack has no FFN partition")?;
-    let spans = part.layers.get(layer).ok_or("layer out of range")?;
-    let names = &part.names[layer];
-    let ranges: Vec<(usize, usize)> = clusters
-        .iter()
-        .map(|&c| {
-            spans
-                .get(c)
-                .map(|s| (s.start, s.len))
-                .ok_or_else(|| format!("cluster {c} out of range"))
-        })
-        .collect::<Result<_, _>>()?;
-    if ranges.is_empty() {
-        return Err(format!("layer {layer}: empty cluster set"));
-    }
-    let entry = |name: &str| pack.entry(name).ok_or_else(|| format!("missing {name}"));
-    let level_of =
-        |e: &crate::pack::TensorEntry| stored_precision(e, &|_| precision).expect("stored level");
-    let gate = entry(&names[0])?;
-    let up = entry(&names[1])?;
-    let down = entry(&names[2])?;
-    Ok(crate::nn::ExpertWeights {
-        gate: Param::from_tensor(pack.tensor_cols(gate, level_of(gate), &ranges, device)?),
-        up: Param::from_tensor(pack.tensor_cols(up, level_of(up), &ranges, device)?),
-        down: Param::from_tensor(pack.tensor_rows(down, level_of(down), &ranges, device)?),
-    })
-}
 
 impl LoadedQwen35 {
     /// Attach the remote FFN clusters (one pool row per layer, ragged).
@@ -1481,164 +1076,6 @@ impl LoadedQwen35 {
         self.graph = std::sync::OnceLock::new();
         self
     }
-}
-
-/// The level `choose` picks for `entry` when the pack stores it, else the
-/// best level it does store (`None` for an entry with no level at all).
-fn stored_precision(
-    entry: &crate::pack::TensorEntry,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-) -> Option<crate::pack::Precision> {
-    let wanted = choose(entry);
-    if entry.precisions.contains_key(&wanted) {
-        Some(wanted)
-    } else {
-        entry.precisions.keys().max().copied()
-    }
-}
-
-/// Partitioned FFN entries → `(layer, proj index)`, for the local-cluster
-/// path; empty when no partitioned load was asked for.
-fn ffn_partition_index(
-    pack: &crate::pack::Pack,
-    partitioned: bool,
-) -> Result<std::collections::HashMap<&str, (usize, usize)>, String> {
-    match (partitioned, &pack.manifest.ffn_partition) {
-        (true, Some(part)) => Ok(part
-            .names
-            .iter()
-            .enumerate()
-            .flat_map(|(l, n)| {
-                n.iter()
-                    .enumerate()
-                    .map(move |(i, name)| (name.as_str(), (l, i)))
-            })
-            .collect()),
-        (true, None) => Err("partitioned load requested but the pack has no FFN partition".into()),
-        (false, _) => Ok(std::collections::HashMap::new()),
-    }
-}
-
-/// One partitioned FFN entry (`slot` = its `(layer, proj index)`) restricted
-/// to that layer's local `clusters`, at the level `choose` picks: columns of
-/// gate/up, rows of down.
-fn load_local_ffn(
-    pack: &crate::pack::Pack,
-    entry: &crate::pack::TensorEntry,
-    slot: (usize, usize),
-    clusters: &[usize],
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-    device: &Device,
-) -> Result<Tensor<2>, String> {
-    let (layer, proj) = slot;
-    let part = pack.manifest.ffn_partition.as_ref().expect("checked above");
-    let spans = &part.layers[layer];
-    let ranges: Vec<(usize, usize)> = clusters
-        .iter()
-        .map(|&c| {
-            spans
-                .get(c)
-                .map(|s| (s.start, s.len))
-                .ok_or_else(|| format!("layer {layer}: cluster {c} out of range"))
-        })
-        .collect::<Result<_, _>>()?;
-    if ranges.is_empty() {
-        return Err(format!(
-            "layer {layer}: no local FFN cluster (every layer needs one)"
-        ));
-    }
-    let precision = stored_precision(entry, choose).expect("stored level");
-    if proj == 2 {
-        pack.tensor_rows(entry, precision, &ranges, device)
-    } else {
-        pack.tensor_cols(entry, precision, &ranges, device)
-    }
-}
-
-fn load_from_pack_inner(
-    dir: &Path,
-    device: &Device,
-    choose: &dyn Fn(&crate::pack::TensorEntry) -> crate::pack::Precision,
-    local: Option<&dyn Fn(usize) -> Vec<usize>>,
-    embed_device: Option<&Device>,
-) -> Result<LoadedQwen35, ImportError> {
-    use crate::pack::{Pack, Role};
-    let parse = |reason: String| ImportError::Parse {
-        file: dir.to_path_buf(),
-        reason,
-    };
-    let pack = Pack::open(dir).map_err(parse)?;
-    let header = pack.header().map_err(parse)?;
-    let config = Qwen35Config::from_gguf(&header).map_err(parse)?;
-    let untied = pack.entry("output.weight").is_some();
-    let trunk = config.num_layers;
-    let mut model = build(&config, device, untied);
-
-    // The FFN down-projection's input transform spans the whole intermediate
-    // axis; splitting that axis into clusters (partitioned load, remote
-    // pools) would transform each piece alone. Refuse rather than run wrong.
-    if local.is_some() && config.hadamard.is_some() {
-        return Err(parse(
-            "a Hadamard-folded checkpoint cannot be loaded partitioned (the down-projection transform spans the whole FFN axis)".into(),
-        ));
-    }
-
-    let ffn_index = ffn_partition_index(&pack, local.is_some()).map_err(parse)?;
-    // Same structured signal as the layered loader: this is the other pack
-    // path a chat request can take, and a bar that only moves for one of them
-    // is worse than no bar. No print here — this loader has never had one, and
-    // the log page's lines are not what the bar reads (see `crate::progress`).
-    crate::progress::begin(
-        crate::progress::Phase::Loading,
-        expected_tensor_count(&config, untied) as u64,
-        crate::progress::Unit::Tensors,
-    );
-    let mut assigned = 0usize;
-    for entry in &pack.manifest.tensors {
-        let Some(path) = pack_param_path(&entry.name, trunk) else {
-            continue; // NextN block members, if a pack kept any
-        };
-        let src = if let (Some(local), Some(&slot)) = (local, ffn_index.get(entry.name.as_str())) {
-            let clusters = local(slot.0);
-            let t = load_local_ffn(&pack, entry, slot, &clusters, choose, device).map_err(parse)?;
-            ParamSrc::Ready2(Box::new(t))
-        } else {
-            let precision = stored_precision(entry, choose)
-                .ok_or_else(|| parse(format!("'{}' has no stored precision", entry.name)))?;
-            match entry.role {
-                // The embedding may live somewhere else entirely — see
-                // `load_from_pack_partitioned_split`.
-                Role::Embedding => ParamSrc::Ready2(Box::new(
-                    pack.tensor::<2>(entry, precision, embed_device.unwrap_or(device))
-                        .map_err(parse)?,
-                )),
-                Role::Linear | Role::Expert { .. } => ParamSrc::Ready2(Box::new(
-                    pack.tensor::<2>(entry, precision, device).map_err(parse)?,
-                )),
-                Role::Vector | Role::Conv => ParamSrc::F32 {
-                    values: pack.read_f32(entry).map_err(parse)?,
-                    shape: entry.shape.clone(),
-                },
-            }
-        };
-        assign_param(&mut model, &path, src, QuantPolicy::Off, device).map_err(parse)?;
-        assigned += 1;
-        crate::progress::advance(assigned as u64, pack.bytes_read());
-    }
-    let expected = expected_tensor_count(&config, untied);
-    if assigned != expected {
-        return Err(parse(format!(
-            "pack supplied {assigned} trunk tensors, the architecture needs {expected}"
-        )));
-    }
-    Ok(LoadedQwen35 {
-        model,
-        config,
-        tokenizer_config: None,
-        ffn_pool: None,
-        experts: None,
-        graph: std::sync::OnceLock::new(),
-    })
 }
 
 impl CausalLm for LoadedQwen35 {
@@ -1698,44 +1135,13 @@ impl LoadedQwen35 {
         self.graph.get_or_init(|| crate::onboard::ingest::qwen35(self))
     }
 
-    /// The shared body of `forward` / `forward_advance`: runs the trunk,
-    /// and computes the final norm + `lm_head` only when `need_logits` —
-    /// a non-final prefill chunk advances every cache without paying the
-    /// head projection (~68 ms/call on the 27B's host head).
-    /// The forward over rows already in hidden space (image patches
-    /// spliced into a prompt), on the onboarded graph.
-    ///
-    /// # Panics
-    ///
-    /// On an empty span or a `cache` whose length is not the layer count.
-    pub fn forward_embeds(
-        &self,
-        x: Tensor<3>,
-        past: usize,
-        cache: &mut [Qwen35Kv],
-        device: &Device,
-        need_logits: bool,
-    ) -> Option<Tensor<2>> {
-        crate::onboard::run::forward_embeds_mapped(
-            self.onboarded(),
-            x,
-            past,
-            cache,
-            device,
-            need_logits,
-            hybrid_into,
-            hybrid_back,
-            || Qwen35Kv::Attn(None),
-        )
-    }
-
     /// Look `new_ids` up in the embedding table: `[1, t, hidden]` on
     /// `device`.
     ///
     /// Split out of [`Self::forward_impl`] so a caller can splice non-text
     /// rows into the sequence — image tokens from the vision tower — and
-    /// hand the result to [`Self::forward_embeds`]. Text-only decoding goes
-    /// through exactly the same code as before.
+    /// hand the result to the trunk. The parity reference's half of
+    /// [`crate::disk::token_rows`].
     ///
     /// # Panics
     ///
@@ -1743,8 +1149,8 @@ impl LoadedQwen35 {
     /// `i32`, so an id at or above 2^31 has no representation. Every real
     /// vocabulary is orders of magnitude below that, so this is a
     /// corrupt-id guard rather than a workload condition.
-    #[must_use]
-    pub fn embed(&self, new_ids: &[u32], device: &Device) -> Tensor<3> {
+    #[cfg(test)]
+    fn embed(&self, new_ids: &[u32], device: &Device) -> Tensor<3> {
         let t = new_ids.len();
         // The embedding may live on a different device from the rest of the
         // model (it is a gather, so it is often left on the host to keep VRAM
@@ -2039,48 +1445,6 @@ impl LoadedQwen35 {
                 .matmul(table.swap_dims(0, 1))
                 .to_device(&out_device)
         }
-    }
-}
-
-/// The static step is the onboarded graph's ([`crate::onboard::static_step`]):
-/// folds, split devices, the fused host `DeltaNet` step and the bounded head
-/// are graph nodes' static forms. This adapter maps the per-layer cache onto
-/// the graph's state. Like the dynamic path it is the plain forward (no
-/// `static_on` tuning gate), so a supported model always may take it.
-impl crate::capture::StaticDecode for LoadedQwen35 {
-    type State = crate::onboard::static_step::GraphStatic;
-
-    fn static_supported(&self, device: &Device) -> bool {
-        self.onboarded().static_form_ok(device)
-    }
-
-    fn static_capturable(&self, device: &Device) -> bool {
-        self.onboarded().static_capturable(device)
-    }
-
-    fn static_bounded_head(&self) -> bool {
-        self.onboarded().static_bounded_head()
-    }
-
-    fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
-        self.onboarded().static_bytes(slots, max_ctx, device)
-    }
-
-    fn static_state(&self, slots: usize, max_ctx: usize, device: &Device) -> Self::State {
-        self.onboarded().new_static(slots, max_ctx, device)
-    }
-
-    fn trained_context(&self) -> Option<usize> {
-        self.config.context_length
-    }
-
-    fn forward_static(&self, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int>, state: &mut Self::State, len: usize) -> Tensor<2> {
-        self.onboarded().step_static(tokens, positions, state, len)
-    }
-
-    fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache) {
-        let states: Vec<crate::onboard::NodeState> = crate::spec::SpecCache::snapshot(cache).into_iter().map(hybrid_into).collect();
-        self.onboarded().seed_static_states(state, slot, &states);
     }
 }
 
@@ -3097,6 +2461,13 @@ mod tests {
         }
     }
 
+    /// The graph a server decodes `m` with, its static step kept on.
+    fn served(m: &LoadedQwen35) -> crate::onboard::Graph {
+        let g = crate::onboard::ingest::qwen35(m);
+        g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        g
+    }
+
     /// The static step (both block kinds, several slots at once) computes
     /// the dynamic decode's logits: each slot prefilled on the dynamic path
     /// and seeded, then teacher-forced through the same tokens as a
@@ -3110,7 +2481,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::flex::gdn::force_disable(true);
         let _restore = RestoreFused;
-        let m = toy_model();
+        let m = served(&toy_model());
         let device = crate::backend::cpu_device();
         let int = crate::backend::int_dtype(&device);
         let prompts: [&[u32]; 2] = [&[3, 17, 42], &[9, 60, 11, 5, 23]];
@@ -3143,7 +2514,7 @@ mod tests {
                 .into_data()
                 .try_to_vec::<f32>()
                 .unwrap();
-            let vocab = m.config.vocab_size;
+            let vocab = m.vocab;
             for (slot, cache) in dynamic.iter_mut().enumerate() {
                 let want = m
                     .forward(
@@ -3183,6 +2554,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let prompt = [3u32, 14, 15, 9, 26];
         let runs: Vec<Vec<u32>> = [StepMode::Dynamic, StepMode::Static, StepMode::Captured]
@@ -3214,6 +2586,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let prompt = [3u32, 14, 15, 9, 26];
         let dynamic = greedy_decode(&m, &prompt, 1100, &device, StepMode::Dynamic);
@@ -3241,6 +2614,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let p = |at, prompt, max_tokens, cancel_at| Planned {
             at,
@@ -3396,6 +2770,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         assert!(m.static_supported(&device));
         assert!(
@@ -3443,6 +2818,7 @@ mod tests {
         let Some((m, card)) = split_toy() else {
             return;
         };
+        let m = served(&m);
         let host = crate::backend::cpu_device();
         assert!(m.static_supported(&card), "card and host");
         assert!(!m.static_capturable(&card), "layers on the host");
@@ -3481,7 +2857,7 @@ mod tests {
     #[test]
     fn a_batch_is_charged_what_it_allocates() {
         use crate::batch::{Admission, Batcher};
-        use crate::capture::{StaticDecode, StepMode};
+        use crate::capture::StepMode;
         use crate::decode::SamplerOptions;
         let _serial = crate::flex::gdn::TOGGLE_LOCK
             .write()
@@ -3490,6 +2866,7 @@ mod tests {
         let _restore = RestoreFused;
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let greedy = SamplerOptions::greedy();
         let mut batch = Batcher::new(&m, &device, 4, StepMode::Static).expect("static path");
@@ -3500,6 +2877,7 @@ mod tests {
             opts: &greedy,
             constraint: None,
             cancel: None,
+            reuse: None,
         };
         batch
             .admit(&m, adm(&[3, 14, 15, 9, 26], 1000))
@@ -3531,6 +2909,7 @@ mod tests {
         use crate::decode::{Cancel, Finish, SamplerOptions};
         let mut m = toy_model();
         m.config.eos_token_id = EosIds::One(u32::MAX);
+        let m = served(&m);
         let device = crate::backend::cpu_device();
         let greedy = SamplerOptions::greedy();
         let mut batch = Batcher::new(&m, &device, 4, StepMode::Static).expect("static path");
@@ -3540,6 +2919,7 @@ mod tests {
             opts: &greedy,
             constraint: None,
             cancel,
+            reuse: None,
         };
         let (live, events) = batch.admit(&m, adm(&[3, 14, 15], None)).expect("admits");
         assert!(matches!(events.as_slice(), [Event::Token(_)]), "{events:?}");

@@ -563,7 +563,7 @@ pub fn limit(g: &mut Graph, most: u64) {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str) -> String {
-    format!("graph-{id}-place3-{}", crate::backend::gpu_race().name)
+    format!("graph-{id}-place4-{}", crate::backend::gpu_race().name)
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -713,6 +713,18 @@ pub(super) fn place_loaded(g: &mut Graph) {
 
 fn lock(g: &Graph) -> std::sync::MutexGuard<'_, Option<State>> {
     g.placed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Bring every trunk part home and forget the placement: `g` is about to go
+/// (or to be placed by someone else).
+pub fn withdraw(g: &mut Graph) {
+    let Some(mut st) = lock(g).take() else { return };
+    let st = &mut st;
+    for (away, (of, part)) in st.away.iter_mut().zip(&st.parts) {
+        if let (Some(a), Some(g)) = (away.take(), graph_of(g, *of)) {
+            on_stream(st.stream, || rehome::recall(g, part, a));
+        }
+    }
 }
 
 /// Is `g` placed?

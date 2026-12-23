@@ -508,6 +508,11 @@ pub struct Routing {
 
 /// One expert, resident somewhere, runnable from the host.
 pub trait ExpertExec: Send + Sync {
+    /// The parameters it owns (a view owns none): what a native site is
+    /// registered under, so its model can take it along when it leaves.
+    fn param_ids(&self) -> Vec<burn::module::ParamId> {
+        Vec::new()
+    }
     /// Where/how this expert is resident.
     fn tier(&self) -> crate::tier::Tier;
     /// Bytes it holds on its device.
@@ -721,6 +726,10 @@ where
     ExpertWeights: Send + Sync,
     Device: Send + Sync,
 {
+    fn param_ids(&self) -> Vec<burn::module::ParamId> {
+        vec![self.weights.gate.id, self.weights.up.id, self.weights.down.id]
+    }
+
     fn tier(&self) -> crate::tier::Tier {
         self.tier
     }

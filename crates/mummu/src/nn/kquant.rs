@@ -1756,6 +1756,16 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
     }
 }
 
+/// Forget the sites of `ids`: their model is gone, and their blocks go with
+/// the last reader (an accelerator's copy is freed).
+pub fn unregister(ids: impl IntoIterator<Item = ParamId>) {
+    if let Ok(mut r) = registry().write() {
+        for id in ids {
+            r.remove(&id);
+        }
+    }
+}
+
 /// A `Param` for `w` on `device`, registered in `group` ([`register`]).
 #[must_use]
 pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> {
@@ -1808,7 +1818,7 @@ fn record_route(key: String, route: u8) {
 }
 
 impl Site {
-    /// Does the site run its file blocks (not a materialized f32 / Q8)?
+    /// The group it was registered in ([`register`]).
     #[must_use]
     pub fn group(&self) -> &str {
         &self.group
@@ -1826,6 +1836,7 @@ impl Site {
         (self.w.out, self.w.inp)
     }
 
+    /// Does the site run its file blocks (not a materialized f32 / Q8)?
     #[must_use]
     pub fn is_native(&self) -> bool {
         self.mode.load(Ordering::Relaxed) == NATIVE
@@ -1853,6 +1864,14 @@ impl Site {
     #[must_use]
     pub const fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// This site's blocks again under `id`, on `device`, in this one's
+    /// place: how a native weight moves. The precision setting starts over
+    /// at the file's own blocks.
+    #[must_use]
+    pub(crate) fn registered_on(&self, id: ParamId, device: &Device) -> Tensor<2> {
+        register(id, self.w.clone(), device, &self.group)
     }
 
     /// `x [rows, in]` → `[rows, out]` at the site's precision.
