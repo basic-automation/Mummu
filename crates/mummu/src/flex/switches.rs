@@ -26,6 +26,8 @@
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
 //!   through the judge.
+//! - `host-head-coarse`: the output layer in one pass over the file's blocks,
+//!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -74,6 +76,7 @@ pub struct Profile {
     team: AtomicBool,
     half_prefill: AtomicBool,
     gpu_share: AtomicBool,
+    coarse_head: AtomicBool,
 }
 
 impl Default for Profile {
@@ -88,6 +91,7 @@ impl Default for Profile {
             team: AtomicBool::new(false),
             half_prefill: AtomicBool::new(false),
             gpu_share: AtomicBool::new(false),
+            coarse_head: AtomicBool::new(false),
         }
     }
 }
@@ -115,6 +119,11 @@ impl Profile {
     /// Set [`Self::team`] (auto's pick).
     pub fn set_team(&self, on: bool) {
         self.team.store(on, Ordering::Relaxed);
+    }
+    /// Does the output layer run in two passes?
+    #[must_use]
+    pub fn coarse_head(&self) -> bool {
+        self.coarse_head.load(Ordering::Relaxed)
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {
@@ -304,6 +313,13 @@ pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
 pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
     (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
+}
+
+/// `host-head-coarse` on `p`: 0 one pass over the file's blocks, 1 two.
+#[must_use]
+pub fn coarse_head_knob(p: &Arc<Profile>) -> Switch {
+    let p = Arc::clone(p);
+    (Knob { name: "host-head-coarse".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.coarse_head.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.

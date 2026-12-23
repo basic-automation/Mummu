@@ -1562,7 +1562,7 @@ fn tune_graph_threads(
     let fp = crate::persist::cpu_fingerprint();
     let ranked = crate::backend::cpus_ranked();
     let sample = LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS);
-    let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v2-{id}-{fp}"), "graph decode", &|| {
+    let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v3-{id}-{fp}"), "graph decode", &|| {
         sample.run(graph, device).map(|_| ())
     })?;
     graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
@@ -1604,7 +1604,7 @@ fn tune_team(
     if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let key = format!("decode-team-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let key = format!("decode-team-v2-{id}-{}", crate::persist::cpu_fingerprint());
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let busy = machine_busy(all);
     let ranked = crate::backend::cpus_ranked();
@@ -1972,6 +1972,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         .chain(crate::nn::precision::precision_knob(&floats))
         .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
         .chain(crate::flex::switches::host_knobs(&graph.host, &host_side, has_gdn))
+        .chain(graph.coarse_head_fits().then(|| crate::flex::switches::coarse_head_knob(&graph.host)))
         .collect();
     let routed = graph.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some((Arc::clone(&r.pool), r.top_k)) } else { None });
     if let Some((pool, k)) = routed {
