@@ -4,8 +4,9 @@
 //! prefill plus one decode step) at 128/512 tokens, first call and settled,
 //! and decode steps (median of 5 passes, and the first pass alone).
 //!
-//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof]` -> the answer on
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk]` -> the answer on
 //! stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use synthetic token ids
+//! (`talk` stops after the chat answers)
 //! (vocab-safe, repeating 1000..21000 pattern).
 
 use std::time::Instant;
@@ -87,6 +88,9 @@ fn main() {
         eprintln!("[q4exp-bench] then {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
     }
 
+    if a.iter().any(|s| s == "talk") {
+        return;
+    }
     let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
     let mut ttft = std::collections::BTreeMap::new();
     for n in [128usize, 512, 4096] {
