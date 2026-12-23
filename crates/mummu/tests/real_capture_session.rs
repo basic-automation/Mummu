@@ -109,12 +109,13 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     let exact = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
     eprintln!("after an exchange: within {exact:.1e}");
     assert!(exact < 1e-3 && pool.moves() == moves, "{exact}");
-    // As it is served: no further off than that rounding itself is.
+    // As it is served: both ways round, each to its own side, so they may be
+    // further apart than either is from exact (independent errors: 1.4 times).
     homes(mummu::nn::kquant::NATIVE);
     let (far, native) = parts_from_ordinary(&g, &prompt, &ids, &dev);
     let rounding = apart(&plain, &native);
     eprintln!("recorded in parts, native: within {far:.1e}; the rounding at home alone: {rounding:.1e}");
-    assert!(far < rounding, "{far} against {rounding}");
+    assert!(far < 2.0 * rounding, "{far} against {rounding}");
     let first = greedy(&g, &prompt, 24, &dev);
     assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
 }
