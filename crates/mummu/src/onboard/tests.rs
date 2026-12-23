@@ -265,7 +265,7 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
     use std::sync::atomic::Ordering::Relaxed;
     let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let device = crate::backend::cpu_device();
-    let g = super::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &device));
+    let g = Toy::plain().graph(&device);
     let id = format!("race-in-pieces-{}", std::process::id());
     forget(&id);
     let prompt: Vec<u32> = (1..13).collect();
