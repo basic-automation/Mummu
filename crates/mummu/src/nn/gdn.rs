@@ -25,7 +25,6 @@ use mummu_num::{f32_from_usize, narrow};
 
 pub use crate::flex::gdn::{GdnGate, GdnL2};
 
-use super::LayerKv;
 use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
 
 /// Shape and numerics of one [`GatedDeltaNet`].
@@ -92,13 +91,6 @@ impl GatedDeltaNetConfig {
 /// A bias-free `Linear`.
 fn bias_free_linear(inp: usize, out: usize, device: &Device) -> Linear {
     LinearConfig::new(inp, out).with_bias(false).init(device)
-}
-
-/// Per-layer state of a hybrid stack: softmax-attention KV or `DeltaNet`
-/// state.
-pub enum HybridCache {
-    Attn(LayerKv),
-    Delta(DeltaState),
 }
 
 /// Gated `DeltaNet` linear attention (see the module docs).
@@ -232,9 +224,6 @@ impl GatedDeltaNet {
             super::conv::causal_conv(&self.conv1d, mixed.swap_dims(1, 2), cfg.conv_kernel, &mut cache.conv);
         let conv_out = activation::silu(conv_out.swap_dims(1, 2)); // [b, t, conv_dim]
         super::trace_tensor("gdn.conv_silu", &conv_out);
-        if gdn_l2_probe::enabled() {
-            gdn_l2_probe::record(&conv_out, cfg);
-        }
         drop(prof_conv);
         let prof_split = crate::prof::scope("delta.split");
         let (query, keys, values) = split_qkv(conv_out, cfg);
@@ -725,92 +714,6 @@ pub(crate) fn split_qkv(conv_out: Tensor<3>, cfg: &GatedDeltaNetConfig) -> (Tens
     (query, keys, values)
 }
 
-/// Diagnostic tap on the per-head ‖q‖ and ‖k‖ entering the `DeltaNet`'s L2
-/// normalization.
-///
-/// These are the numbers that decide whether the [`GdnL2`] form matters on
-/// a checkpoint: the two forms differ by `1 − ‖x‖/sqrt(‖x‖²+ε)` relative,
-/// which is 29% at ‖x‖ = 1e-3 and 5e-5 at 0.1 for ε = 1e-6. Off by default;
-/// while on, every tensor-path `DeltaNet` forward reads its conv output
-/// back to the host. The fused host decode step is not tapped, so probe
-/// prefills (or decode with `MUMMU_FUSED_GDN=0`).
-pub mod gdn_l2_probe {
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    use super::GatedDeltaNetConfig;
-    use burn::tensor::Tensor;
-    use mummu_num::narrow;
-
-    static ON: AtomicBool = AtomicBool::new(false);
-    static SINK: Mutex<Vec<Record>> = Mutex::new(Vec::new());
-
-    /// One tensor-path `DeltaNet` forward, in call order: a prefill visits
-    /// the `DeltaNet` layers in model order, so the `i`-th record of a single
-    /// forward is the `i`-th `DeltaNet` layer.
-    #[derive(Debug, Clone)]
-    pub struct Record {
-        /// Positions in the forward (`b · t`).
-        pub tokens: usize,
-        /// `n_k_heads`.
-        pub heads: usize,
-        /// Pre-normalization head norms, `[tokens · heads]` token-major.
-        pub q: Vec<f32>,
-        pub k: Vec<f32>,
-    }
-
-    /// Turn the tap on or off (process-wide).
-    pub fn set_enabled(on: bool) {
-        ON.store(on, Ordering::Relaxed);
-    }
-
-    pub(super) fn enabled() -> bool {
-        ON.load(Ordering::Relaxed)
-    }
-
-    /// Drain everything recorded since the last call.
-    pub fn take() -> Vec<Record> {
-        std::mem::take(
-            &mut *SINK
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    /// Read back `conv_out` `[b, t, conv_dim]` (after conv + `SiLU`) and keep
-    /// the q and k head norms, summed in f64.
-    pub(super) fn record(conv_out: &Tensor<3>, cfg: &GatedDeltaNetConfig) {
-        let [b, t, _] = conv_out.dims();
-        let (heads, ds, key_dim) = (cfg.n_k_heads, cfg.d_state, cfg.key_dim());
-        let host = conv_out
-            .clone()
-            .narrow(2, 0, 2 * key_dim)
-            .into_data()
-            .convert::<f32>()
-            .try_to_vec::<f32>()
-            .expect("conv output reads back as f32");
-        let tokens = b * t;
-        let (mut q, mut k) = (
-            Vec::with_capacity(tokens * heads),
-            Vec::with_capacity(tokens * heads),
-        );
-        for row in host.chunks_exact(2 * key_dim) {
-            let (qs, ks) = row.split_at(key_dim);
-            let norm = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
-            q.extend(qs.chunks_exact(ds).map(|h| narrow(norm(h))));
-            k.extend(ks.chunks_exact(ds).map(|h| narrow(norm(h))));
-        }
-        SINK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Record {
-                tokens,
-                heads,
-                q,
-                k,
-            });
-    }
-}
-
 
 /// Which evaluation of the recurrence a span of `t` tokens on `device`
 /// takes: `Some(chunk)` the chunkwise-parallel form at that chunk length,
@@ -1219,6 +1122,170 @@ mod tests {
     use burn::tensor::Distribution;
 
     use super::*;
+
+    /// Max |a − b| across two same-shape tensors, read back on the host.
+    fn max_abs_diff<const D: usize>(a: Tensor<D>, b: Tensor<D>) -> f32 {
+        a.sub(b)
+            .abs()
+            .max()
+            .into_data()
+            .convert::<f32>()
+            .try_to_vec::<f32>()
+            .unwrap()[0]
+    }
+
+    /// Random recurrence inputs shaped like the post-conv/norm/tile tensors:
+    /// q/k/v `[b, hv, t, ds]`, decay logits g ≤ 0 (softplus·a with a < 0
+    /// guarantees that in the real model), β ∈ (0, 1) (a sigmoid). q and k
+    /// are L2-normalized per position like the model's are — unit ‖k‖ is
+    /// what keeps the delta-rule map `γ(I − βkkᵀ)` contractive, so long
+    /// test sequences stay O(1) instead of drifting past an abs tolerance.
+    fn random_recurrence_inputs(
+        t: usize,
+        g_range: (f64, f64),
+        device: &Device,
+    ) -> (Tensor<4>, Tensor<4>, Tensor<4>, Tensor<3>, Tensor<3>) {
+        let (b, hv, ds) = (1, 3, 4);
+        let dims = [b, hv, t, ds];
+        let uni = Distribution::Uniform(-1.0, 1.0);
+        let l2 = |x: Tensor<4>| {
+            let norm = x.clone().powi_scalar(2).sum_dim(3).sqrt().clamp_min(1e-6);
+            x.div(norm)
+        };
+        (
+            l2(Tensor::<4>::random(dims, uni, device)),
+            l2(Tensor::<4>::random(dims, uni, device)),
+            Tensor::<4>::random(dims, uni, device),
+            Tensor::<3>::random(
+                [b, t, hv],
+                Distribution::Uniform(g_range.0, g_range.1),
+                device,
+            ),
+            Tensor::<3>::random([b, t, hv], Distribution::Uniform(0.05, 0.95), device),
+        )
+    }
+
+    /// The chunked evaluation is exact: identical inputs and initial state
+    /// must reproduce the sequential recurrence's outputs AND final state.
+    /// Lengths cross the chunk boundaries of C = 64 (5 < C; 64 = exactly
+    /// one chunk; 100 = one full + one partial; 129 = two full + a final
+    /// chunk of ONE token), each from both a zero and a random carried
+    /// state (`None` vs `Some(S)` in the cache).
+    /// The five recurrence inputs as the borrowed bundle the kernels take.
+    fn inputs_of(
+        (q, k, v, g, beta): &(Tensor<4>, Tensor<4>, Tensor<4>, Tensor<3>, Tensor<3>),
+    ) -> RecurrenceInputs<'_> {
+        RecurrenceInputs { q, k, v, g, beta }
+    }
+
+    #[test]
+    fn chunked_recurrence_matches_sequential() {
+        let device = crate::backend::cpu_device();
+        let (batch, hv, ds) = (1, 3, 4);
+        let scale = 1.0 / f32_from_usize(ds).sqrt();
+        for &len in &[5usize, 64, 100, 129] {
+            for random_state in [false, true] {
+                let inputs = random_recurrence_inputs(len, (-1.0, 0.0), &device);
+                let inputs = inputs_of(&inputs);
+                let s0 = if random_state {
+                    Tensor::<4>::random(
+                        [batch, hv, ds, ds],
+                        Distribution::Uniform(-1.0, 1.0),
+                        &device,
+                    )
+                } else {
+                    Tensor::<4>::zeros([batch, hv, ds, ds], &device)
+                };
+                let (o_seq, s_seq) = gdn_recurrence_sequential(&inputs, s0.clone(), scale);
+                let (o_chk, s_chk) = gdn_recurrence_chunked(&inputs, s0, scale, 64);
+                let od = max_abs_diff(o_seq, o_chk);
+                let sd = max_abs_diff(s_seq, s_chk);
+                assert!(
+                    od < 1e-4,
+                    "outputs diverge at t={len} (random_state={random_state}): {od}"
+                );
+                assert!(
+                    sd < 1e-4,
+                    "final state diverges at t={len} (random_state={random_state}): {sd}"
+                );
+            }
+        }
+    }
+
+    /// γ-underflow stress: decay near 0.5/step over t = 128 puts the raw
+    /// cumulative product at ~0.5¹²⁸ ≈ 3e-39 — below f32's smallest
+    /// normal — so any `P_t/P_j` formed as a ratio of products dies. The
+    /// exp-of-cumsum-difference form must keep the chunked path on top of
+    /// the sequential reference anyway.
+    #[test]
+    fn chunked_recurrence_survives_gamma_underflow() {
+        let device = crate::backend::cpu_device();
+        let (batch, hv, ds) = (1, 3, 4);
+        let scale = 1.0 / f32_from_usize(ds).sqrt();
+        let inputs = random_recurrence_inputs(128, (-0.8, -0.6), &device);
+        let inputs = inputs_of(&inputs);
+        let s0 = Tensor::<4>::random(
+            [batch, hv, ds, ds],
+            Distribution::Uniform(-1.0, 1.0),
+            &device,
+        );
+        let (o_seq, s_seq) = gdn_recurrence_sequential(&inputs, s0.clone(), scale);
+        let (o_chk, s_chk) = gdn_recurrence_chunked(&inputs, s0, scale, 64);
+        let od = max_abs_diff(o_seq, o_chk);
+        let sd = max_abs_diff(s_seq, s_chk);
+        assert!(od < 1e-4, "outputs diverge under strong decay: {od}");
+        assert!(sd < 1e-4, "final state diverges under strong decay: {sd}");
+    }
+
+    /// Repeated-key stress, the failure the real Flash-Next weights hit on a
+    /// repetitive 285-token prompt (layer 45 went NaN at token 192, the
+    /// first token of a later full chunk): with (nearly) parallel keys,
+    /// β near 1 and almost no decay, `A[t, j] ≈ 1` below the diagonal. The
+    /// true `(I + A)⁻¹` stays bounded (its entries are delta-rule
+    /// sensitivities, at most 1), but its power-series terms `N^k` are
+    /// binomials up to C(62, 31) ≈ 5e17 at C = 64, so any evaluation that
+    /// forms them cancels catastrophically in f32. The chunked path must
+    /// still track the sequential reference.
+    #[test]
+    fn chunked_recurrence_survives_repeated_keys() {
+        let device = crate::backend::cpu_device();
+        let (batch, hv, ds, len) = (1, 3, 4, 192);
+        let scale = 1.0 / f32_from_usize(ds).sqrt();
+        let (query, _, values, _, _) = random_recurrence_inputs(len, (-1.0, 0.0), &device);
+        // One unit key per head, repeated at every position, with a tiny
+        // per-token wobble so the keys are parallel but not bit-identical.
+        let base = Tensor::<4>::random(
+            [batch, hv, 1, ds],
+            Distribution::Uniform(-1.0, 1.0),
+            &device,
+        )
+        .repeat_dim(2, len)
+        .add(Tensor::<4>::random(
+            [batch, hv, len, ds],
+            Distribution::Uniform(-1e-3, 1e-3),
+            &device,
+        ));
+        let keys = base
+            .clone()
+            .div(base.powi_scalar(2).sum_dim(3).sqrt().clamp_min(1e-6));
+        let decay =
+            Tensor::<3>::random([batch, len, hv], Distribution::Uniform(-1e-3, 0.0), &device);
+        let beta = Tensor::<3>::random([batch, len, hv], Distribution::Uniform(0.9, 0.99), &device);
+        let inputs = RecurrenceInputs {
+            q: &query,
+            k: &keys,
+            v: &values,
+            g: &decay,
+            beta: &beta,
+        };
+        let s0 = Tensor::<4>::zeros([batch, hv, ds, ds], &device);
+        let (o_seq, s_seq) = gdn_recurrence_sequential(&inputs, s0.clone(), scale);
+        let (o_chk, s_chk) = gdn_recurrence_chunked(&inputs, s0, scale, 64);
+        let od = max_abs_diff(o_seq, o_chk);
+        let sd = max_abs_diff(s_seq, s_chk);
+        assert!(od < 1e-3, "outputs diverge under repeated keys: {od}");
+        assert!(sd < 1e-3, "final state diverges under repeated keys: {sd}");
+    }
 
     /// Where the flex host's chunked prefill overtakes the sequential loop
     /// ([`FLEX_SEQ_MAX`]). Timing, not a check: run with

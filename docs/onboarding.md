@@ -37,12 +37,31 @@ generalised so that every other model gets it too.**
 
 ## The onboarding steps
 
-### 1. Ingest
-Read the checkpoint (GGUF, safetensors or PyTorch) and config. Map tensors to
-graph blocks. Undo storage tricks at load: split fused tensors into their
-parts, fold weight-norm and batch-norm, apply fixed scales. The real Qwen4
-35B, for example, stores `hc_*_down_inject`, `attn_qkv_gate` and
-`ssm_beta_alpha` fused; the loader splits them.
+### 1. Read the features
+A language model needs no code of its own to load. `onboard::features` reads
+what each layer is made of off the header: the tensors present, their shapes
+and the metadata (attention with its bias, q/k norm, output gate and sparse
+indexer; short conv; DeltaNet; dense or routed feed-forward, with a shared
+expert or not; residual streams; n-gram rows; a draft layer; a tied head).
+`onboard::build` turns that into the graph, and `onboard::weights` hands over
+the values: native blocks mapped from the file, floats read.
+
+- **An architecture nobody named loads** when it is made of these blocks.
+- **Nothing is passed over.** The features say which tensors the file must
+  have; one no block takes, one missing or one of another shape is refused by
+  name, and so is a metadata key nothing understands.
+- **`onboard::arch` is the only place with family names.** An entry holds what
+  the file does not state (a rotary order, a gate's activation). A family that
+  needs nothing special has none.
+- A safetensors directory is the same thing: `onboard::hf` gives its tensors
+  their GGUF names and its `config.json` the GGUF keys.
+- Storage tricks are undone here: matrices stacked into one tensor
+  (`attn_qkv_gate`) are read as their parts, experts in tensors of their own
+  become rows.
+
+A new kind of layer is a new variant of `features::Mixer` or `FeedForward`,
+its tensors in `Features::tensors`, its module in `build`, and a toy in
+`onboard::toys`, which every generic test then runs over.
 
 ### 2. Build the graph
 Express the model as a list of shared nodes (`onboard::ir`): embedding,

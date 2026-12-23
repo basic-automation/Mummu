@@ -544,7 +544,7 @@ fn verify_stream(
 /// `model.safetensors` when the repo is single-file, else every shard listed
 /// by `model.safetensors.index.json` — and, when the repo ships them, the
 /// optional siblings in [`OPTIONAL_FILES`]. Returns `dest_dir` ready for the
-/// per-model `load_from_dir`.
+/// loader ([`crate::onboard::onboard_dir`]).
 ///
 /// `config.json` and `tokenizer.json` are required: a 404 on either is an
 /// error. The optional siblings are best-effort, because a repo that does not

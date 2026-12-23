@@ -16,7 +16,6 @@ use std::path::PathBuf;
 
 use mummu::gguf::{GgufFile, GgufValue};
 use mummu::models::CausalLm;
-use mummu::models::olmoe;
 use mummu_num::f64_from_usize;
 
 fn hub_dest() -> PathBuf {
@@ -98,9 +97,9 @@ async fn olmoe_gguf_loads_and_decodes_on_cpu() {
     let path = fetch_olmoe();
     let f = GgufFile::open(&path).expect("valid GGUF");
     assert_eq!(f.architecture(), Some("olmoe"), "wrong architecture");
-    let cfg = olmoe::OlmoeConfig::from_gguf(&f).expect("config from metadata");
-    assert_eq!(cfg.num_experts, 64, "1B-7B has 64 experts");
-    assert_eq!(cfg.num_experts_per_tok, 8, "1B-7B routes top-8");
+    let x = mummu::onboard::features::Features::of(&f).expect("features from the header");
+    let mummu::onboard::features::FeedForward::Routed { experts, top_k, .. } = x.layers[0].ffn else { panic!("it routes") };
+    assert_eq!((experts, top_k), (64, 8), "1B-7B routes to the top 8 of 64 experts");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from metadata");
     // The zephyr-style template from the model card, BOS first.
     let bos = f
@@ -127,17 +126,17 @@ async fn olmoe_gguf_loads_and_decodes_on_cpu() {
 
     let device = mummu::backend::cpu_device();
     let start = std::time::Instant::now();
-    let loaded = olmoe::load_from_gguf(&path, &device).expect("checked load");
+    let loaded = mummu::onboard::open(&path, &device).expect("checked load");
     eprintln!(
         "[real_olmoe] loaded {} layers x {} experts in {:.1}s",
-        loaded.config.num_hidden_layers,
-        loaded.config.num_experts,
+        x.layers.len(),
+        experts,
         start.elapsed().as_secs_f64()
     );
 
     // Liveness first: finite, vocab-wide, non-degenerate logits.
     let smoke = loaded
-        .sanity_check(&prompt, loaded.config.vocab_size, &device)
+        .sanity_check(&prompt, loaded.vocab, &device)
         .await
         .expect("sanity smoke");
     eprintln!("[real_olmoe] sanity: {smoke:?}");

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use mummu_num::narrow;
 use tokenizers::Tokenizer;
 
@@ -113,7 +112,7 @@ fn qwen2_first_forward_top_k_matches_candle_reference() {
     assert_eq!(prompt_ids, fixture_ids, "tokenizations diverge");
 
     let device = mummu::backend::gpu_device();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let mut cache = loaded.new_cache();
     let logits = loaded
         .forward(&prompt_ids, 0, &mut cache, &device)
@@ -183,7 +182,7 @@ async fn qwen2_greedy_sequence_matches_ollama_reference() {
         .to_vec();
 
     let device = mummu::backend::gpu_device();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let ids = loaded
         .greedy_generate(&prompt_ids, MAX_TOKENS, &device)
         .await

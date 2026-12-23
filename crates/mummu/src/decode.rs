@@ -1928,7 +1928,7 @@ mod tests {
     #[test]
     fn speculative_greedy_equals_plain_greedy_on_a_toy_qwen3() {
         let device = crate::backend::cpu_device();
-        let m = crate::models::qwen3::toy_for_tests(&device);
+        let m = crate::onboard::toys::served(&device);
         let (drafted, kept) = spec_check::greedy_identical(&m, 40);
         assert!(drafted > 0, "prompt lookup must have drafted");
         eprintln!("qwen3 toy: drafted {drafted}, kept {kept}");
@@ -1944,7 +1944,7 @@ mod tests {
         // Random toys: a few of them repeat enough for drafts to change
         // which draw lands where.
         for seed in 0..64 {
-            let m = crate::models::qwen3::toy_for_tests(&device);
+            let m = crate::onboard::toys::served(&device);
             let opts = SamplerOptions { temperature: 0.9, top_p: 0.95, top_k: 20, seed };
             drafted += spec_check::identical(&m, &opts, 24).0;
         }

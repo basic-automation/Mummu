@@ -32,7 +32,6 @@
 use std::path::PathBuf;
 
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 
 /// Refuse an unbounded generation: this probe is a counter, not a benchmark,
 /// and the log it drives grows with every dispatch.
@@ -62,7 +61,7 @@ fn main() {
     );
 
     let device = mummu::backend::gpu_device();
-    let loaded = match qwen2::load_from_dir(&dir, &device) {
+    let loaded = match mummu::onboard::onboard_dir(&dir, &device) {
         Ok(model) => model,
         Err(err) => {
             eprintln!("weights failed to load: {err}");

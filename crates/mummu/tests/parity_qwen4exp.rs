@@ -40,7 +40,7 @@ use std::time::Instant;
 use llama_ref::logprobs_at;
 use mummu::gguf::GgufFile;
 use mummu::models::CausalLm;
-use mummu::models::qwen4exp::{self, LoadedQwen4exp};
+use mummu::onboard::Graph;
 use mummu_num::{f64_from_usize, narrow};
 use qwen4exp_fixture::{FIRST_SHARD, Fixture, compare_leg};
 
@@ -64,13 +64,13 @@ fn rss_mib() -> (u64, u64) {
     (field("VmRSS:"), field("VmHWM:"))
 }
 
-fn load(first: &std::path::Path) -> (LoadedQwen4exp, tokenizers::Tokenizer) {
+fn load(first: &std::path::Path) -> (Graph, tokenizers::Tokenizer) {
     let f = GgufFile::open_sharded(first).expect("split set opens");
     let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer from gguf");
     drop(f);
     let device = mummu::backend::cpu_device();
     let t0 = Instant::now();
-    let model = qwen4exp::load_from_gguf(first, &device).expect("qwen4exp loads");
+    let model = mummu::onboard::open(first, &device).expect("qwen4exp loads");
     let (rss, hwm) = rss_mib();
     eprintln!(
         "[parity/qwen4exp] load {:.1} s, RSS {rss} MiB, peak RSS {hwm} MiB",

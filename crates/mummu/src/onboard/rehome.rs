@@ -70,7 +70,7 @@ pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
             Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
-            Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) | Block::Conv1d(_) | Block::ConvT1d(_) | Block::Lstm { .. } => false,
+            Block::PosEmbed { .. } | Block::PosSlice(_) | Block::Conv(_) => false,
             _ => true,
         };
         if !ok {
@@ -578,6 +578,7 @@ fn check(b: &Block) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::onboard::toys::Toy;
 
     /// One rule for every graph's token table: untied, it is a part of its
     /// own for the plan to weigh, routed graph or not; tied, it goes with the
@@ -586,15 +587,15 @@ mod tests {
     fn the_token_table_is_placed_like_any_other_weight() {
         let host = crate::backend::cpu_device();
         let table = |g: &Graph| g.nodes.iter().position(|n| matches!(n.block, Block::Embed(_))).expect("a table");
-        let olmoe = crate::onboard::ingest::olmoe(&crate::models::olmoe::toy_for_tests(&host));
-        let at = table(&olmoe);
-        let p = parts(&olmoe);
+        let routed = Toy::routed().graph(&host);
+        let at = table(&routed);
+        let p = parts(&routed);
         assert!(p[0].nodes.contains(&at) && p.iter().all(|x| x.table.is_none()), "{p:?}");
-        assert!(bytes(&olmoe, &p[0], &host) > 0);
+        assert!(bytes(&routed, &p[0], &host) > 0);
 
-        let qwen2 = crate::onboard::ingest::qwen2(&crate::models::qwen2::toy_for_tests(32, &host));
-        let at = table(&qwen2);
-        let p = parts(&qwen2);
+        let tied = Toy::tied().graph(&host);
+        let at = table(&tied);
+        let p = parts(&tied);
         assert!(p.iter().all(|x| !x.nodes.contains(&at)), "{p:?}");
         assert_eq!(p.last().and_then(|x| x.table), Some(at), "{p:?}");
     }

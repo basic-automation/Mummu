@@ -12,7 +12,6 @@ use std::path::PathBuf;
 
 use mummu::chat::{ChatMl, ToolSpec, Turn, parse_tool_calls};
 use mummu::models::CausalLm;
-use mummu::models::qwen2;
 use tokenizers::Tokenizer;
 
 fn qwen2_dir() -> Option<PathBuf> {
@@ -51,7 +50,7 @@ async fn qwen2_emits_a_parseable_tool_call() {
         .to_vec();
 
     let device = mummu::backend::gpu_device();
-    let loaded = qwen2::load_from_dir(&dir, &device).expect("weights load checked");
+    let loaded = mummu::onboard::onboard_dir(&dir, &device).expect("weights load checked");
     let ids = loaded
         .greedy_generate(&prompt, 64, &device)
         .await

@@ -1,6 +1,6 @@
 //! The block IR: a [`Graph`] of [`Node`]s over the canonical shared blocks
 //! in [`crate::nn`]. Every node owns the `nn` module it runs (the very
-//! module the per-family loader built, moved in — no second weight copy)
+//! module its loader built, moved in — no second weight copy)
 //! and records where it came from ([`Origin`]).
 //!
 //! Values flow through numbered [`Slot`]s (`[b, t, d]` tensors). A node
@@ -93,28 +93,6 @@ impl Folds {
     pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
         crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
     }
-}
-
-/// Conv parameters of the (pending) shared conv lowering — another branch
-/// builds `nn::conv`'s shifted-GEMM `Conv1d`; this records the op only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConvSpec {
-    pub in_ch: usize,
-    pub out_ch: usize,
-    pub kernel: usize,
-    pub stride: usize,
-    pub dilation: usize,
-    pub groups: usize,
-    pub padding: usize,
-    pub causal: bool,
-}
-
-/// Recurrence direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dir {
-    Fwd,
-    Bwd,
-    Bi,
 }
 
 /// How a [`RoutedFfn`] turns router logits into expert members.
@@ -265,13 +243,6 @@ pub enum Block {
     /// Pass-through that keeps a copy of its input as the forward's tapped
     /// hidden state ([`super::GraphCache::tap`]): what an MTP drafter reads.
     Tap,
-    /// Pending: the shared `Conv1d` (shifted GEMM) — `nn::conv` on
-    /// `claude/onboard-conv`.
-    Conv1d(ConvSpec),
-    /// Pending: transposed conv, lowered to a polyphase `Conv1d` set.
-    ConvT1d(ConvSpec),
-    /// Reference-only LSTM: a distillation source, never a run target.
-    Lstm { dir: Dir, hidden: usize },
 }
 
 /// The lm head.
@@ -315,9 +286,6 @@ impl Block {
             Self::Routed(_) => "routed_moe",
             Self::MtpInput(_) => "mtp_input",
             Self::Tap => "tap",
-            Self::Conv1d(_) => "conv1d",
-            Self::ConvT1d(_) => "conv_t1d",
-            Self::Lstm { .. } => "lstm",
         }
     }
 
