@@ -20,6 +20,7 @@ use burn::tensor::{DType, Device, Tensor};
 use super::ir::{Block, Graph, Head, MtpInput, PleNode, RoutedFfn};
 use crate::nn::ExpertWeights;
 use crate::nn::kquant::{self, SiteGuard};
+use crate::quant::SchemeExt;
 
 /// A run of nodes that is on one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +255,18 @@ impl ModuleMapper for Send<'_> {
 /// ([`crate::nn::moe::move_weight`] says why it does not move as it is).
 fn float_on<const D: usize>(t: Tensor<D>, to: &Device) -> Tensor<D> {
     match t.dtype() {
-        DType::QFloat(scheme) => crate::backend::move_to(t.dequantize(), to).quantize_dynamic(&scheme),
+        // Not with the scheme it has: how the values are stored differs by
+        // backend, and a device's kernels read the host's as garbage
+        // addresses.
+        DType::QFloat(scheme) => {
+            use crate::quant::QuantPolicy as P;
+            let level = [P::Q8, P::Q4, P::Q2].into_iter().find(|p| p.scheme().is_some_and(|s| s.value == scheme.value));
+            let f = crate::backend::move_to(t.dequantize(), to);
+            match level {
+                Some(p) => crate::quant::quantize_weight(p, f),
+                None => f.cast(crate::backend::float_dtype(to)),
+            }
+        }
         _ => crate::backend::move_to(t, to).cast(crate::backend::float_dtype(to)),
     }
 }

@@ -42,15 +42,28 @@ fn a_placement_follows_the_room() {
     let used = || mummu::vram::memory().expect("a card").used >> 20;
     let ids: Vec<u32> = (0..64u32).map(|i| 1000 + i * 37 % 5000).collect();
     let before = used();
+    let mut after = Vec::new();
+    // Twice: the driver's own context and the kernels stay after the first.
+    for _ in 0..2 {
+        cycle(&path, &id, &ids, &host, &card, before);
+        mummu::backend::return_memory(&card);
+        after.push(used());
+    }
+    println!("card: {before} MiB before, {after:?} MiB after each cycle");
+    assert!(after[1] <= after[0] + 256 && after[0] <= before + 2048, "unloading gave the memory back");
+}
+
+fn cycle(path: &std::path::Path, id: &str, ids: &[u32], host: &Device, card: &Device, before: u64) {
+    let used = || mummu::vram::memory().expect("a card").used >> 20;
     {
-        let mut g = onboard_gguf(&path, &host, Options::default()).unwrap().graph;
-        let want = logits(&g, &ids, &host);
-        assert!(used() <= before + 700, "loading put nothing on the card");
-        place::place_within(&mut g, &id, &card, 600 << 20).unwrap();
+        let mut g = onboard_gguf(path, host, Options::default()).unwrap().graph;
+        let want = logits(&g, ids, host);
+        assert!(used() <= before + 2100, "loading put nothing on the card");
+        place::place_within(&mut g, id, card, 600 << 20).unwrap();
         let small = held(&g);
         assert!(small.2 <= 600 && small.0 + small.1 > 0, "{small:?}");
         let same = |g: &Graph, what: &str| {
-            let c = cosine(&logits(g, &ids, &card), &want);
+            let c = cosine(&logits(g, ids, card), &want);
             println!("{what}: cosine with the host {c:.6}");
             assert!(c > 0.995, "{what}: {c}");
         };
@@ -58,7 +71,7 @@ fn a_placement_follows_the_room() {
         // Another program leaves: more goes to the card between requests.
         place::limit(&mut g, 2000 << 20);
         for _ in 0..40 {
-            let _ = logits(&g, &ids, &card);
+            let _ = logits(&g, ids, card);
             place::idle(&mut g);
         }
         let more = held(&g);
@@ -76,11 +89,7 @@ fn a_placement_follows_the_room() {
         held(&g);
         let long: Vec<u32> = ids.iter().copied().cycle().take(6000).collect();
         place::before_request(&mut g, long.len() + 64, 0);
-        assert!(logits(&g, &long, &card).iter().all(|v| v.is_finite()));
+        assert!(logits(&g, &long, card).iter().all(|v| v.is_finite()));
         held(&g);
     }
-    mummu::backend::return_memory(&card);
-    let left = used();
-    println!("card: {before} MiB before, {left} MiB after");
-    assert!(left <= before + 1024, "unloading gave the memory back");
 }

@@ -94,6 +94,15 @@ pub struct State {
     racing: Option<u64>,
 }
 
+/// The graph is gone (its nodes and pool are dropped before this): the pages
+/// its copies held go back to the driver, not to a pool nothing uses.
+impl Drop for State {
+    fn drop(&mut self) {
+        self.away.clear();
+        hand_back(&self.device);
+    }
+}
+
 /// What is saved of the timing, and for what.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Saved {
