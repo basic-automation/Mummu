@@ -1,5 +1,5 @@
-//! **The fused host GDN decode step (SPEC P3): one function where nine
-//! dispatches were.**
+//! **The fused host GDN step (SPEC P3): one function where nine dispatches
+//! were, for one token or a whole prompt.**
 //!
 //! A host-resident Gated `DeltaNet` layer at decode (`t == 1`) spends more on
 //! *op plumbing* than on arithmetic: the tensor path issues ~9 small Burn
@@ -223,7 +223,7 @@ fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-/// This token's activations, bundled so [`gdn_step`] stays inside the
+/// The tokens' activations (`t` rows each), bundled so [`gdn_step`] stays inside the
 /// argument budget.
 ///
 /// Every field is a borrowed slice, so the struct is `Copy` and passing it
@@ -231,21 +231,17 @@ fn silu(x: f32) -> f32 {
 /// the same four bindings it always had.
 #[derive(Clone, Copy, Debug)]
 pub struct GdnInputs<'a> {
-    /// The qkv projection's output, `[conv_dim]`, PRE-conv.
+    /// The qkv projection's output, `[t * conv_dim]`, PRE-conv.
     pub mixed: &'a [f32],
-    /// The gate projection's output, `[d_inner]`.
+    /// The gate projection's output, `[t * d_inner]`.
     pub z: &'a [f32],
-    /// Per-v-head β logits, `[hv]`.
+    /// Per-v-head β logits, `[t * hv]`.
     pub beta_logits: &'a [f32],
-    /// Per-v-head α logits, `[hv]`.
+    /// Per-v-head α logits, `[t * hv]`.
     pub alpha_logits: &'a [f32],
 }
 
-/// Every length [`gdn_step`] depends on, in one place so the step itself
-/// stays inside the line budget.
-///
-/// The assertions, their order and their messages are exactly the ones that
-/// used to open the step.
+/// Checks every length [`gdn_step`] depends on; returns the token count.
 #[inline]
 fn assert_shapes(
     mid: &GdnMiddle,
@@ -253,17 +249,19 @@ fn assert_shapes(
     ring: &[f32],
     state: &[f32],
     gated: &[f32],
-) {
+) -> usize {
     let (hv, ds, kk) = (mid.hv, mid.ds, mid.kk);
-    assert_eq!(input.mixed.len(), mid.conv_dim, "mixed width");
-    assert_eq!(input.z.len(), mid.d_inner, "z width");
-    assert_eq!(input.beta_logits.len(), hv, "beta width");
-    assert_eq!(input.alpha_logits.len(), hv, "alpha width");
+    let t = input.mixed.len() / mid.conv_dim;
+    assert_eq!(input.mixed.len(), t * mid.conv_dim, "mixed width");
+    assert_eq!(input.z.len(), t * mid.d_inner, "z width");
+    assert_eq!(input.beta_logits.len(), t * hv, "beta width");
+    assert_eq!(input.alpha_logits.len(), t * hv, "alpha width");
     assert_eq!(ring.len(), mid.ring_len(), "ring length");
     assert_eq!(state.len(), mid.state_len(), "state length");
-    assert_eq!(gated.len(), mid.d_inner, "output length");
+    assert_eq!(gated.len(), t * mid.d_inner, "output length");
     assert_eq!(mid.conv_w.len(), mid.conv_dim * kk, "conv taps");
     assert_eq!(mid.gamma.len(), ds, "norm gain");
+    t
 }
 
 /// The FIR of one channel per element and the ring's roll, for a kernel
@@ -398,13 +396,31 @@ simd! {
     }
 }
 
-/// One fused GDN decode step (batch 1, one token). See the module doc for
-/// the pass structure. Arguments:
+/// The conv ring as it stands before row `row` of `mixed`, whose first row
+/// follows `ring`'s newest column.
+fn ring_before(mid: &GdnMiddle, ring: &[f32], mixed: &[f32], row: usize) -> Vec<f32> {
+    let back = mid.kk - 1;
+    let mut out = vec![0f32; ring.len()];
+    for i in 0..back {
+        // Column `i` of the ring is token `row + i - back`.
+        if let Some(r) = (row + i).checked_sub(back) {
+            let from = &mixed[r * mid.conv_dim..][..mid.conv_dim];
+            out.chunks_exact_mut(back).zip(from).for_each(|(o, &x)| o[i] = x);
+        } else {
+            out.chunks_exact_mut(back).zip(ring.chunks_exact(back)).for_each(|(o, r)| o[i] = r[i + row]);
+        }
+    }
+    out
+}
+
+/// The fused middle of a GDN layer over one or more consecutive tokens of
+/// one sequence (decode, a verify window, a whole prompt). See the module
+/// doc for the pass structure. Arguments, with `t` tokens:
 ///
-/// - `input`: this token's activations — see [`GdnInputs`].
+/// - `input`: the tokens' activations, row by row — see [`GdnInputs`].
 /// - `ring`: the rolling conv window, `[conv_dim * (kk-1)]` (mutated).
 /// - `state`: the recurrent memory, `[hv * ds * ds]` (mutated).
-/// - `gated`: the output, `[d_inner]` — the vector the out projection
+/// - `gated`: the output, `[t * d_inner]` — the rows the out projection
 ///   consumes (already RMS-normed and z-gated).
 ///
 /// The kernels are plain loops the compiler vectorises for the widest
@@ -414,8 +430,10 @@ simd! {
 /// the tensor path (a product, then a sum); only the sums over a head and
 /// the activations differ from it, in the last bits.
 ///
-/// Heads are independent and run on the decode step's team where one is
-/// open ([`super::team`]), else on the rayon pool.
+/// Heads are independent, so each runs all its tokens in one task, with its
+/// `ds * ds` of state staying in that core's cache; the result is bit for
+/// bit that of `t` calls with one token each. Tasks go to the decode step's
+/// team where one is open ([`super::team`]), else to the rayon pool.
 ///
 /// # Panics
 /// On any slice length mismatch — a wiring bug, never a workload.
@@ -426,50 +444,68 @@ pub fn gdn_step(
     state: &mut [f32],
     gated: &mut [f32],
 ) {
-    assert_shapes(mid, input, ring, state, gated);
-    let (hk, hv, ds) = (mid.hk, mid.hv, mid.ds);
+    let t = assert_shapes(mid, input, ring, state, gated);
+    let (hk, hv, ds, cd) = (mid.hk, mid.hv, mid.ds, mid.conv_dim);
 
-    let mut conv_out = vec![0f32; mid.conv_dim];
-    conv_silu(input.mixed, &mid.conv_w, ring, &mut conv_out);
-
-    // Split is an offset.
-    let (qk, v_all) = conv_out.split_at_mut(2 * mid.key_dim);
-    let (q_all, k_all) = qk.split_at_mut(mid.key_dim);
-
-    // L2-normalize q and k per k-head; the attention scale folds into q.
-    for (xs, scale) in [(&mut *q_all, mid.scale), (&mut *k_all, 1.0)] {
-        for x in xs.chunks_exact_mut(ds) {
-            let by = scale / mid.l2.norm(dot(x, x), mid.l2_eps);
-            x.iter_mut().for_each(|x| *x *= by);
+    // Conv, SiLU and the q/k norms, row by row; the attention scale folds
+    // into q. Several rows are split into runs, one per thread, each from
+    // the ring as it stands at its first row.
+    let rows = |mixed: &[f32], ring: &mut [f32], out: &mut [f32]| {
+        for (mixed, out) in mixed.chunks_exact(cd).zip(out.chunks_exact_mut(cd)) {
+            conv_silu(mixed, &mid.conv_w, ring, out);
+            let (q, k) = out[..2 * mid.key_dim].split_at_mut(mid.key_dim);
+            for (xs, scale) in [(q, mid.scale), (k, 1.0)] {
+                for x in xs.chunks_exact_mut(ds) {
+                    let by = scale / mid.l2.norm(dot(x, x), mid.l2_eps);
+                    x.iter_mut().for_each(|x| *x *= by);
+                }
+            }
         }
+    };
+    let mut conv_out = vec![0f32; t * cd];
+    let runs = rayon::current_num_threads().min(t);
+    if runs < 2 {
+        rows(input.mixed, ring, &mut conv_out);
+    } else {
+        let (out_at, old) = (conv_out.as_mut_ptr() as usize, &*ring);
+        super::team::each(runs, |i| {
+            let (from, to) = (i * t / runs, (i + 1) * t / runs);
+            // SAFETY: the runs' rows are disjoint parts of `conv_out`,
+            // which outlives the call.
+            let out = unsafe { std::slice::from_raw_parts_mut((out_at as *mut f32).add(from * cd), (to - from) * cd) };
+            rows(&input.mixed[from * cd..to * cd], &mut ring_before(mid, old, input.mixed, from), out);
+        });
+        let last = ring_before(mid, ring, input.mixed, t);
+        ring.copy_from_slice(&last);
     }
 
     let (state_at, gated_at) = (state.as_mut_ptr() as usize, gated.as_mut_ptr() as usize);
-    let (q_all, k_all, v_all) = (&*q_all, &*k_all, &*v_all);
+    let conv_out = &*conv_out;
     super::team::each(hv, |head| {
-        // SAFETY: each head owns its own `ds * ds` of `state` and `ds` of
-        // `gated` (lengths asserted above); both outlive the call.
-        let (s_mat, out) = unsafe {
-            (
-                std::slice::from_raw_parts_mut((state_at as *mut f32).add(head * ds * ds), ds * ds),
-                std::slice::from_raw_parts_mut((gated_at as *mut f32).add(head * ds), ds),
-            )
-        };
-        let key = (head % hk) * ds..(head % hk + 1) * ds;
-        let val = head * ds..(head + 1) * ds;
-        let decay_log = softplus(input.alpha_logits[head] + mid.dt_bias[head]) * mid.a[head];
-        let h = Head {
-            q: &q_all[key.clone()],
-            k: &k_all[key],
-            v: &v_all[val.clone()],
-            z: &input.z[val],
-            gain: &mid.gamma,
-            beta: sigmoid(input.beta_logits[head]),
-            decay: decay_log.exp(),
-            norm_eps: mid.norm_eps,
-            gate: mid.gate,
-        };
-        head_step(h, s_mat, out, &mut vec![0f32; 3 * ds]);
+        // SAFETY: each head owns its own `ds * ds` of `state` (length
+        // asserted above), which outlives the call.
+        let s_mat = unsafe { std::slice::from_raw_parts_mut((state_at as *mut f32).add(head * ds * ds), ds * ds) };
+        let mut tmp = vec![0f32; 3 * ds];
+        // Split is an offset.
+        let (q, v) = ((head % hk) * ds, 2 * mid.key_dim + head * ds);
+        let k = mid.key_dim + q;
+        for (r, conv) in conv_out.chunks_exact(cd).enumerate() {
+            // SAFETY: and its own `ds` of every row of `gated`.
+            let out = unsafe { std::slice::from_raw_parts_mut((gated_at as *mut f32).add(r * mid.d_inner + head * ds), ds) };
+            let decay_log = softplus(input.alpha_logits[r * hv + head] + mid.dt_bias[head]) * mid.a[head];
+            let h = Head {
+                q: &conv[q..q + ds],
+                k: &conv[k..k + ds],
+                v: &conv[v..v + ds],
+                z: &input.z[r * mid.d_inner + head * ds..][..ds],
+                gain: &mid.gamma,
+                beta: sigmoid(input.beta_logits[r * hv + head]),
+                decay: decay_log.exp(),
+                norm_eps: mid.norm_eps,
+                gate: mid.gate,
+            };
+            head_step(h, s_mat, out, &mut tmp);
+        }
     });
 }
 
@@ -607,6 +643,57 @@ mod tests {
                 }
                 let worst = state.iter().zip(&want_s).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0.0, f64::max);
                 assert!(worst < 1e-4, "taps {kk}, width {ds}, step {t}: state off by {worst}");
+            }
+        }
+    }
+
+    /// A span in one call is bit for bit its tokens one by one: outputs,
+    /// ring and state, for spans shorter and longer than the kernel and for
+    /// more and fewer rows than threads, each from a carried state.
+    #[test]
+    fn a_span_is_its_tokens_one_by_one() {
+        let wave = |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| ((f32_from_usize(i) + 1.0) * f).sin()).collect() };
+        for (kk, threads) in [(2usize, 3usize), (4, 1), (4, 8), (6, 8)] {
+            let (hk, hv, ds) = (2usize, 6usize, 21usize);
+            let (key_dim, d_inner) = (hk * ds, hv * ds);
+            let conv_dim = 2 * key_dim + d_inner;
+            let mid = GdnMiddle {
+                hk,
+                hv,
+                ds,
+                kk,
+                conv_dim,
+                key_dim,
+                d_inner,
+                l2_eps: 1e-6,
+                l2: GdnL2::AddEps,
+                norm_eps: 1e-6,
+                scale: 1.0 / f32_from_usize(ds).sqrt(),
+                conv_w: wave(conv_dim * kk, 0.77),
+                dt_bias: wave(hv, 0.7),
+                a: wave(hv, 0.3).iter().map(|v| -v.abs() - 0.1).collect(),
+                gamma: wave(ds, 0.11),
+                gate: GdnGate::Silu,
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for t in [1usize, 2, 3, 5, 7, 40] {
+                let (mixed, z) = (wave(t * conv_dim, 0.19), wave(t * d_inner, 0.23));
+                let (beta, alpha) = (wave(t * hv, 0.5), wave(t * hv, 0.9));
+                let run = |rows: usize| {
+                    let (mut ring, mut state) = (wave(mid.ring_len(), 0.41), wave(mid.state_len(), 0.37));
+                    let mut out = vec![0f32; t * d_inner];
+                    for r in (0..t).step_by(rows) {
+                        let input = GdnInputs {
+                            mixed: &mixed[r * conv_dim..][..rows * conv_dim],
+                            z: &z[r * d_inner..][..rows * d_inner],
+                            beta_logits: &beta[r * hv..][..rows * hv],
+                            alpha_logits: &alpha[r * hv..][..rows * hv],
+                        };
+                        gdn_step(&mid, input, &mut ring, &mut state, &mut out[r * d_inner..][..rows * d_inner]);
+                    }
+                    [out, ring, state].map(|v| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>())
+                };
+                assert!(pool.install(|| run(t)) == pool.install(|| run(1)), "taps {kk}, {threads} threads, {t} tokens");
             }
         }
     }

@@ -115,10 +115,6 @@ pub struct GatedDeltaNet {
     pub out_proj: Linear,
 }
 
-/// Most rows the fused host step takes per forward (a verify window);
-/// longer spans (prefill) take the chunked tensor path.
-const FUSED_ROWS_MAX: usize = 8;
-
 /// `DeltaNet` decode state: the rolling conv window and the recurrent memory.
 ///
 /// The state lives in exactly one of two worlds at a time: the tensor
@@ -197,15 +193,13 @@ impl GatedDeltaNet {
         let (hv, ds) = (cfg.n_v_heads, cfg.d_state);
         let device = x.device();
 
-        // The fused host decode step (SPEC P3): one function replaces the
-        // ~9 small-tensor ops between the projections, with the state kept
-        // as plain host memory across tokens. Flex only, batch 1, t == 1;
-        // MUMMU_FUSED_GDN=0 (or the force switch) restores the path below.
-        // A few rows (a speculative verify pass) run the same step once per
-        // row over the same host state, exactly as that many decode steps,
-        // with each projection batched across the rows.
-        if (1..=FUSED_ROWS_MAX).contains(&t) && b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
-            return self.forward_fused_decode(x, cfg, cache, &device, had);
+        // The fused host step (SPEC P3): one function replaces the ~9
+        // small-tensor ops between the projections, with the state kept as
+        // plain host memory across tokens. Any span of one sequence takes
+        // it, decode and prompt alike, and lands on the bits of as many
+        // single steps, with each projection batched across the rows.
+        if b == 1 && crate::flex::gdn::enabled() && crate::backend::is_flex(&device) {
+            return self.forward_fused(x, cfg, cache, &device, had);
         }
         materialize_host_state(cache, cfg, &device);
 
@@ -252,7 +246,7 @@ impl GatedDeltaNet {
             g: &decay,
             beta: &beta,
         };
-        let (out_heads, s_new) = match chunk_plan(t, &device) {
+        let (out_heads, s_new) = match chunk_plan(t) {
             Some(chunk) => gdn_recurrence_chunked(&inputs, s0, scale, chunk),
             None => gdn_recurrence_sequential(&inputs, s0, scale),
         };
@@ -384,11 +378,11 @@ impl GatedDeltaNet {
         out
     }
 
-    /// The fused decode step (SPEC P3): projections stay tensor ops (they
+    /// The fused host step over `t` tokens (SPEC P3): projections stay tensor ops (they
     /// are single packed-GEMV dispatches on the twin path), everything
     /// between them runs as one host function over the state kept in plain
     /// memory. See `flex::gdn` for the pass structure and the algebra.
-    fn forward_fused_decode(
+    fn forward_fused(
         &self,
         x: Tensor<3>,
         cfg: &GatedDeltaNetConfig,
@@ -432,29 +426,26 @@ impl GatedDeltaNet {
             ));
         }
 
-        let (cd, di, hv) = (cfg.conv_dim(), cfg.d_inner, cfg.n_v_heads);
-        let mut gated = vec![0f32; t * di];
-        for r in 0..t {
-            crate::flex::gdn::gdn_step(
-                &middle,
-                crate::flex::gdn::GdnInputs {
-                    mixed: &mixed[r * cd..(r + 1) * cd],
-                    z: &gate_z[r * di..(r + 1) * di],
-                    beta_logits: &beta[r * hv..(r + 1) * hv],
-                    alpha_logits: &alpha[r * hv..(r + 1) * hv],
-                },
-                cache.host_conv.as_mut().expect("just filled"),
-                cache.host_state.as_mut().expect("just filled"),
-                &mut gated[r * di..(r + 1) * di],
-            );
-        }
+        let mut gated = vec![0f32; t * cfg.d_inner];
+        crate::flex::gdn::gdn_step(
+            &middle,
+            crate::flex::gdn::GdnInputs {
+                mixed: &mixed,
+                z: &gate_z,
+                beta_logits: &beta,
+                alpha_logits: &alpha,
+            },
+            cache.host_conv.as_mut().expect("just filled"),
+            cache.host_state.as_mut().expect("just filled"),
+            &mut gated,
+        );
         drop(prof_fused);
         let y = self.fused_output(gated, t, cfg, device, had);
         let out = y.dims()[2];
         y.reshape([1, t, out])
     }
 
-    /// [`Self::forward_fused_decode`] for every slot of a static step at
+    /// [`Self::forward_fused`] for every slot of a static step at
     /// once, over the host state `st` (see [`DeltaHost`]): the projections
     /// of all `k` slots in one call each (the packed GEMM streams the
     /// weights once for the whole batch), then each slot's fused middle over
@@ -720,42 +711,27 @@ pub(crate) fn split_qkv(conv_out: Tensor<3>, cfg: &GatedDeltaNetConfig) -> (Tens
 /// `None` the sequential loop.
 ///
 /// Both are exact (the chunked form is an evaluation-order change, see
-/// [`gdn_recurrence_chunked`]), so this is purely a cost choice, made from
-/// the backend: on an accelerator every op is a kernel launch, and the
-/// sequential loop's ~9 launches per token lose to one partial chunk's
-/// ~20 + ~6 per inverse level already at a handful of tokens; on the flex
-/// host an op costs its arithmetic, and the chunk's `O(c²)` extra work
-/// (the `c × c` decay/inverse matrices) has to be repaid by fewer, larger
-/// ops — the crossover [`FLEX_SEQ_MAX`] records was measured
-/// (`chunk_crossover_bench`). Decode (`t == 1`) is always sequential.
+/// [`gdn_recurrence_chunked`]), so this is purely a cost choice: every op
+/// is a kernel launch, and the sequential loop's ~9 launches per token lose
+/// to one partial chunk's ~20 + ~6 per inverse level already at a handful
+/// of tokens. Decode (`t == 1`) is always sequential. The flex host takes
+/// neither: it runs `flex::gdn` over any span of one sequence.
 ///
 /// `MUMMU_GDN_CHUNK` (`0`/`off` disables chunking, an integer sets the
 /// chunk length) and `MUMMU_GDN_SEQ_MAX` (the longest sequential span)
 /// remain as debug overrides only.
-pub(crate) fn chunk_plan(t: usize, device: &Device) -> Option<usize> {
+pub(crate) fn chunk_plan(t: usize) -> Option<usize> {
     let (chunk, seq_max) = *debug_overrides();
     let chunk = chunk.unwrap_or(Some(DEFAULT_CHUNK))?;
-    let seq_max = seq_max.unwrap_or_else(|| {
-        if crate::backend::is_flex(device) {
-            FLEX_SEQ_MAX
-        } else {
-            ACCEL_SEQ_MAX
-        }
-    });
+    let seq_max = seq_max.unwrap_or(SEQ_MAX);
     (t > seq_max.max(1)).then_some(chunk)
 }
 
 /// Chunk length of the chunkwise-parallel prefill.
 const DEFAULT_CHUNK: usize = 64;
-/// Longest span an accelerator evaluates sequentially (launch arithmetic:
-/// even a partial chunk launches fewer kernels above it).
-const ACCEL_SEQ_MAX: usize = 4;
-/// Longest span the flex host evaluates sequentially. Measured with
-/// `chunk_crossover_bench` (16 heads × 128, busy 2026-12-11 host): chunked
-/// beat sequential 3x at t = 3..6 (0.19 vs 0.55 ms at t = 3) and 2x at
-/// t = 64 (13 vs 28 ms), with noise-level reversals at t = 8/16 — the
-/// host's crossover is no later than the accelerator's, so the same 4.
-const FLEX_SEQ_MAX: usize = ACCEL_SEQ_MAX;
+/// Longest span evaluated sequentially (launch arithmetic: even a partial
+/// chunk launches fewer kernels above it).
+const SEQ_MAX: usize = 4;
 
 /// The env debug overrides of [`chunk_plan`], read once per process:
 /// `(chunk, seq_max)`, where `chunk` is `None` when unset and `Some(None)`
@@ -1287,17 +1263,51 @@ mod tests {
         assert!(sd < 1e-3, "final state diverges under repeated keys: {sd}");
     }
 
-    /// Where the flex host's chunked prefill overtakes the sequential loop
-    /// ([`FLEX_SEQ_MAX`]). Timing, not a check: run with
-    /// `cargo test --release -p mummu --lib chunk_crossover_bench -- --ignored --nocapture`
+    /// A prompt span through the chunked tensor form and through the fused
+    /// host step, which also does the conv, the norms and the gated output.
+    /// Timing, not a check: run with
+    /// `cargo test --release -p mummu --lib host_span_bench -- --ignored --nocapture`
     /// on a quiet machine. Real head geometry (16 value heads of 128).
     #[test]
     #[ignore = "timing measurement"]
-    fn chunk_crossover_bench() {
+    fn host_span_bench() {
+        use crate::flex::gdn::{GdnInputs, GdnMiddle, gdn_step};
         let device = crate::backend::cpu_device();
-        let (b, hv, ds) = (1, 16, 128);
+        let (b, hv, ds, kk) = (1, 16, 128, 4);
+        let (key_dim, d_inner, conv_dim) = (hv * ds, hv * ds, 3 * hv * ds);
         let scale = 1.0 / f32_from_usize(ds).sqrt();
-        for t in [2usize, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64] {
+        let wave = |n: usize, f: f32| -> Vec<f32> { (0..n).map(|i| (f32_from_usize(i) * f).sin()).collect() };
+        let mid = GdnMiddle {
+            hk: hv,
+            hv,
+            ds,
+            kk,
+            conv_dim,
+            key_dim,
+            d_inner,
+            l2_eps: 1e-6,
+            l2: GdnL2::AddEps,
+            norm_eps: 1e-6,
+            scale,
+            conv_w: wave(conv_dim * kk, 0.13),
+            dt_bias: wave(hv, 0.7),
+            a: wave(hv, 0.3).iter().map(|v| -v.abs() - 0.1).collect(),
+            gamma: wave(ds, 0.11),
+            gate: GdnGate::Silu,
+        };
+        let median = |f: &mut dyn FnMut()| {
+            f();
+            let mut ms: Vec<f64> = (0..15)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    f();
+                    start.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            ms[7]
+        };
+        for t in [1usize, 4, 16, 64, 512] {
             let q = Tensor::<4>::random([b, hv, t, ds], Distribution::Normal(0.0, 0.1), &device);
             let k = Tensor::<4>::random([b, hv, t, ds], Distribution::Normal(0.0, 0.1), &device);
             let v = Tensor::<4>::random([b, hv, t, ds], Distribution::Normal(0.0, 1.0), &device);
@@ -1311,25 +1321,19 @@ mod tests {
                 beta: &beta,
             };
             let s0 = Tensor::<4>::zeros([b, hv, ds, ds], &device);
-            let time = |chunked: bool| {
-                let run = || {
-                    let (o, s) = if chunked {
-                        gdn_recurrence_chunked(&inputs, s0.clone(), scale, DEFAULT_CHUNK)
-                    } else {
-                        gdn_recurrence_sequential(&inputs, s0.clone(), scale)
-                    };
-                    let _ = (o.into_data(), s.into_data());
-                };
-                run();
-                let reps = 20;
-                let start = std::time::Instant::now();
-                for _ in 0..reps {
-                    run();
-                }
-                start.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
-            };
-            let (seq, chk) = (time(false), time(true));
-            eprintln!("t={t:3}  sequential {seq:8.3} ms   chunked {chk:8.3} ms");
+            let chunked = median(&mut || {
+                let (o, s) = gdn_recurrence_chunked(&inputs, s0.clone(), scale, DEFAULT_CHUNK);
+                let _ = (o.into_data(), s.into_data());
+            });
+            let (mixed, z) = (wave(t * conv_dim, 0.019), wave(t * d_inner, 0.023));
+            let (beta, alpha) = (wave(t * hv, 0.5), wave(t * hv, 0.9));
+            let (mut ring, mut state) = (vec![0f32; mid.ring_len()], vec![0f32; mid.state_len()]);
+            let mut out = vec![0f32; t * d_inner];
+            let fused = median(&mut || {
+                let input = GdnInputs { mixed: &mixed, z: &z, beta_logits: &beta, alpha_logits: &alpha };
+                gdn_step(&mid, input, &mut ring, &mut state, &mut out);
+            });
+            eprintln!("t={t:3}  chunked {chunked:8.3} ms   fused {fused:8.3} ms");
         }
     }
 }
