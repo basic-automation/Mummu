@@ -113,10 +113,12 @@ pub fn onboard_dir(dir: &Path, device: &Device) -> Result<Graph, ImportError> {
 /// # Errors
 /// As [`onboard_dir`].
 pub fn onboard_trunk(dir: &Path, device: &Device) -> Result<Graph, ImportError> {
-    let f = hf::open(dir, false)?;
-    let in_dir = |reason| ImportError::Parse { file: dir.to_path_buf(), reason };
-    let x = features::Features::of(&f).map_err(in_dir)?.headless();
-    load(&f, &x, device, Options::default()).map_err(in_dir)
+    trunk_of(&hf::open(dir, false)?, device).map_err(|reason| ImportError::Parse { file: dir.to_path_buf(), reason })
+}
+
+/// The trunk in an open file.
+pub(crate) fn trunk_of(f: &GgufFile, device: &Device) -> Result<Graph, String> {
+    load(f, &features::Features::of(f)?.headless(), device, Options::default())
 }
 
 /// The encoder and the decoder of a checkpoint directory that holds both.

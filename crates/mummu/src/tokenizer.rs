@@ -8,6 +8,8 @@
 //! NFC → Split(pre regex) → `ByteLevel` → BPE, with control/user-defined
 //! tokens re-added as special/non-special added tokens. Verified
 //! byte-identical vs the checkpoint's `tokenizer.json` in `tests/real_gguf.rs`.
+//! The other kinds a GGUF can name go to the assembly their own files use:
+//! `llama` and `t5` to the `SentencePiece` one below, `bert` to `WordPiece`.
 //!
 //! **`SentencePiece` `tokenizer.model`** ([`tokenizer_from_spm`]) — the SPM
 //! proto the Llama/Gemma/T5 families ship. A bounded hand-rolled protobuf
@@ -200,26 +202,37 @@ fn add_and_verify_gguf_specials(
     Ok(())
 }
 
+/// A flag of `tokenizer.ggml.*`, when the file has it.
+fn flag(f: &GgufFile, key: &str) -> Option<bool> {
+    match f.get(&format!("tokenizer.ggml.{key}")) {
+        Some(GgufValue::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
 /// Build an HF [`Tokenizer`] from a GGUF file's `tokenizer.ggml.*` metadata.
 ///
-/// Supports the `gpt2` (byte-level BPE) tokenizer model with a known `pre`
-/// regex. Token ids are the `tokens` array indexes; control (type 3) tokens
-/// become special added tokens, user-defined (type 4) become non-special
-/// added tokens, unused (type 5) padding entries are skipped. Every added
+/// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
+/// known `pre` regex), `llama` (`SentencePiece` BPE), `t5` (`SentencePiece`
+/// unigram) or `bert` (`WordPiece`). Token ids are the `tokens` array
+/// indexes; control (type 3) tokens become special added tokens,
+/// user-defined (type 4) become non-special added tokens. Every added
 /// token's id is verified after construction — a drifted id would silently
-/// corrupt every prompt, so it fails loudly instead.
+/// corrupt every prompt, so it fails loudly instead. The tokens the file
+/// puts around every text (`add_bos_token`, `add_eos_token`,
+/// `add_sep_token`) go in a template.
 ///
 /// # Errors
 ///
-/// When `tokenizer.ggml.model` is missing or not `gpt2`; when
+/// When `tokenizer.ggml.model` is missing or none of the above; when
 /// `tokenizer.ggml.pre` is missing or names a family with no registered
-/// regex; when `tokens`, `token_type` or `merges` is missing, not an array,
-/// or malformed (token/type lengths differ, a non-string token, a
-/// non-integer or unsupported token type, a merge that is not
-/// `"left right"`, an index past `u32`); when the BPE model, normalizer,
-/// split regex or BOS template fails to build; when `add_bos_token` is set
-/// without a `bos_token_id` inside the vocab; or when an added token
-/// resolves to an id other than its array index.
+/// regex (byte-level BPE only); when `tokens`, `token_type`, `merges` or
+/// `scores` is missing, not an array, or malformed (lengths differ, a
+/// non-string token, a non-integer or unsupported token type, a merge that
+/// is not `"left right"`, an index past `u32`); when the model, normalizer,
+/// split regex or template fails to build; when a token to put around a text
+/// has no id inside the vocab; or when an added token resolves to an id
+/// other than its array index.
 ///
 /// # Panics
 ///
@@ -230,11 +243,54 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
         .get("tokenizer.ggml.model")
         .and_then(GgufValue::as_str)
         .ok_or("missing GGUF metadata 'tokenizer.ggml.model'")?;
-    if model != "gpt2" {
-        return Err(format!(
-            "tokenizer model '{model}' is not supported yet (only gpt2 byte-level BPE)"
-        ));
+    // Whether the kind puts a start and an end token around a text when the
+    // file does not say.
+    let (mut tok, start, end) = match model {
+        "gpt2" => {
+            let (tok, start) = byte_level_from_gguf(f)?;
+            (tok, start, false)
+        }
+        "llama" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE)?, true, false),
+        "t5" => (sentence_pieces_from_gguf(f, SPM_MODEL_UNIGRAM)?, false, true),
+        "bert" => (word_pieces_from_gguf(f)?, true, true),
+        other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, t5 and bert are)")),
+    };
+    // BERT ends a text with its separator.
+    let last = if model == "bert" { ("add_sep_token", "seperator_token_id") } else { ("add_eos_token", "eos_token_id") };
+    let id = |on: bool, key: &str| -> Result<Option<(String, u32)>, String> {
+        if !on {
+            return Ok(None);
+        }
+        let id = f
+            .get(&format!("tokenizer.ggml.{key}"))
+            .and_then(GgufValue::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| format!("the tokenizer puts '{key}' around a text, but tokenizer.ggml.{key} is missing"))?;
+        let text = required_array(f, "tokenizer.ggml.tokens")?
+            .get(id as usize)
+            .and_then(GgufValue::as_str)
+            .ok_or_else(|| format!("{key} {id} is out of vocab range"))?;
+        Ok(Some((text.to_string(), id)))
+    };
+    let first = id(flag(f, "add_bos_token").unwrap_or(start), "bos_token_id")?;
+    let last = id(flag(f, last.0).unwrap_or(end), last.1)?;
+    if first.is_some() || last.is_some() {
+        let name = |t: &Option<(String, u32)>| t.as_ref().map(|(s, _)| s.clone());
+        let around: Vec<String> = [name(&first), Some("$A".into()), name(&last)].into_iter().flatten().collect();
+        let template = TemplateProcessing::builder()
+            .try_single(around.join(" "))
+            .map_err(|e| format!("template: {e}"))?
+            .special_tokens(first.into_iter().chain(last).collect::<Vec<_>>())
+            .build()
+            .map_err(|e| format!("template: {e}"))?;
+        tok.with_post_processor(Some(template));
     }
+    Ok(tok)
+}
+
+/// The byte-level BPE kind, and whether its family starts a text with a BOS
+/// when the file does not say.
+fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
     let pre = f
         .get("tokenizer.ggml.pre")
         .and_then(GgufValue::as_str)
@@ -279,38 +335,75 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
     tok.with_pre_tokenizer(Some(Sequence::new(stages)));
     tok.with_decoder(Some(byte_level));
 
-    // `tokenizer.ggml.add_bos_token` → a BOS-prepending template processor
-    // (what the family's tokenizer.json does); otherwise the offsets-only
-    // ByteLevel processor.
-    let add_bos = f
-        .get("tokenizer.ggml.add_bos_token")
-        .and_then(|v| match *v {
-            GgufValue::Bool(b) => Some(b),
-            _ => None,
-        })
-        // Files from before the key was written.
-        .unwrap_or(pre.starts_with("llama") || pre == "tekken");
-    if add_bos {
-        let bos_id = f
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(GgufValue::as_u64)
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or("add_bos_token is set but tokenizer.ggml.bos_token_id is missing")?;
-        let bos = tokens
-            .get(bos_id as usize)
-            .and_then(GgufValue::as_str)
-            .ok_or_else(|| format!("bos_token_id {bos_id} is out of vocab range"))?;
-        let template = TemplateProcessing::builder()
-            .try_single(format!("{bos} $A"))
-            .map_err(|e| format!("BOS template: {e}"))?
-            .special_tokens(vec![(bos.to_string(), bos_id)])
-            .build()
-            .map_err(|e| format!("BOS template: {e}"))?;
-        tok.with_post_processor(Some(template));
-    } else {
-        tok.with_post_processor(Some(byte_level));
-    }
+    // The offsets-only ByteLevel processor.
+    tok.with_post_processor(Some(byte_level));
+    add_and_verify_gguf_specials(&mut tok, &added)?;
+    // For files from before `add_bos_token` was written.
+    Ok((tok, pre.starts_with("llama") || pre == "tekken"))
+}
 
+/// The `SentencePiece` kinds: the proto's fields, as a GGUF carries them.
+fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64) -> Result<Tokenizer, String> {
+    let tokens = required_array(f, "tokenizer.ggml.tokens")?;
+    let types = required_array(f, "tokenizer.ggml.token_type")?;
+    let scores = required_array(f, "tokenizer.ggml.scores")?;
+    if tokens.len() != types.len() || tokens.len() != scores.len() {
+        return Err(format!("tokens ({}), token_type ({}) and scores ({}) lengths differ", tokens.len(), types.len(), scores.len()));
+    }
+    let pieces = tokens.iter().zip(types).zip(scores).enumerate().map(|(i, ((token, ty), score))| {
+        Ok(SpmPiece {
+            text: token.as_str().ok_or_else(|| format!("token {i} is not a string"))?.to_string(),
+            score: score.as_f32().map(f64::from).ok_or_else(|| format!("score {i} is not a float"))?,
+            kind: ty.as_i64().ok_or_else(|| format!("token_type {i} is not an integer"))?,
+        })
+    });
+    let charsmap = match f.get("tokenizer.ggml.precompiled_charsmap").and_then(GgufValue::as_array) {
+        // Written as signed or unsigned bytes: the same eight bits.
+        Some(bytes) => bytes.iter().map(|b| b.as_i64().map(|b| b.to_le_bytes()[0])).collect::<Option<Vec<u8>>>().ok_or("precompiled_charsmap is not bytes")?,
+        None => Vec::new(),
+    };
+    let unk = f.get("tokenizer.ggml.unknown_token_id").and_then(GgufValue::as_i64);
+    let proto = SpmProto {
+        pieces: pieces.collect::<Result<_, String>>()?,
+        model_type,
+        unk_id: unk.unwrap_or(if model_type == SPM_MODEL_BPE { 0 } else { 2 }),
+        precompiled_charsmap: charsmap,
+        add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or(true),
+        remove_extra_whitespaces: flag(f, "remove_extra_whitespaces").unwrap_or(false),
+        escape_whitespaces: true,
+    };
+    tokenizer_from_proto(&proto)
+}
+
+/// The `WordPiece` kind. A GGUF writes a piece that starts a word as
+/// `\u{2581}word` and one that continues it bare; BERT's own files write
+/// `word` and `##word`.
+fn word_pieces_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
+    use tokenizers::models::wordpiece::WordPiece;
+    use tokenizers::normalizers::bert::BertNormalizer;
+    use tokenizers::pre_tokenizers::bert::BertPreTokenizer;
+
+    let (stored, added) = gguf_vocab(required_array(f, "tokenizer.ggml.tokens")?, required_array(f, "tokenizer.ggml.token_type")?)?;
+    let special: std::collections::HashSet<u32> = added.iter().map(|t| t.0).collect();
+    let mut vocab = Vocab::default();
+    for (text, id) in stored {
+        let piece = match text.strip_prefix('\u{2581}') {
+            _ if special.contains(&id) => text,
+            Some(word) => word.to_string(),
+            None => format!("##{text}"),
+        };
+        vocab.insert(piece, id);
+    }
+    // Without the key: a vocabulary with no upper-case word is of lower-cased
+    // text.
+    let lower = flag(f, "normalizer.lowercase").unwrap_or_else(|| !vocab.iter().any(|(w, id)| !special.contains(id) && w.bytes().any(|b| b.is_ascii_uppercase())));
+    let unk = f.get("tokenizer.ggml.unknown_token_id").and_then(GgufValue::as_u64);
+    let unk = added.iter().find(|t| Some(u64::from(t.0)) == unk).ok_or("no special token at tokenizer.ggml.unknown_token_id")?;
+    let model = WordPiece::builder().vocab(vocab).unk_token(unk.1.clone()).build().map_err(|e| format!("WordPiece build: {e}"))?;
+    let mut tok = Tokenizer::new(model);
+    tok.with_normalizer(Some(BertNormalizer::new(true, true, None, lower))).map_err(|e| format!("normalizer: {e}"))?;
+    tok.with_pre_tokenizer(Some(BertPreTokenizer));
+    tok.with_decoder(Some(tokenizers::decoders::wordpiece::WordPiece::default()));
     add_and_verify_gguf_specials(&mut tok, &added)?;
     Ok(tok)
 }
@@ -695,7 +788,8 @@ fn parse_model_proto(buf: &[u8]) -> Result<SpmProto, String> {
 /// dispatched on the proto's `model_type`:
 ///
 /// - **UNIGRAM** (T5/ALBERT/Gemma): `Precompiled` charsmap normalizer (+ a
-///   `{2,}`-space collapse when `remove_extra_whitespaces`), a Metaspace
+///   `{2,}`-space collapse and no trailing space when
+///   `remove_extra_whitespaces`), a Metaspace
 ///   pre-tokenizer/decoder driven by `add_dummy_prefix`, and a `Unigram`
 ///   model over the proto's pieces (index = token id).
 /// - **BPE** (Llama-2 family): merges reconstructed from the vocab + scores
@@ -734,16 +828,21 @@ pub fn tokenizer_from_spm(path: &Path) -> Result<Tokenizer, String> {
     }
     let buf = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let proto = parse_model_proto(&buf).map_err(|e| format!("{}: {e}", path.display()))?;
+    tokenizer_from_proto(&proto)
+}
+
+/// The tokenizer a proto describes, whichever file its fields came from.
+fn tokenizer_from_proto(proto: &SpmProto) -> Result<Tokenizer, String> {
     let mut tok = match proto.model_type {
-        SPM_MODEL_UNIGRAM => assemble_spm_unigram(&proto)?,
-        SPM_MODEL_BPE => assemble_spm_bpe(&proto)?,
+        SPM_MODEL_UNIGRAM => assemble_spm_unigram(proto)?,
+        SPM_MODEL_BPE => assemble_spm_bpe(proto)?,
         other => {
             return Err(format!(
                 "SentencePiece model_type {other} is not supported (UNIGRAM and BPE are)"
             ));
         }
     };
-    add_and_verify_spm_specials(&mut tok, &proto)?;
+    add_and_verify_spm_specials(&mut tok, proto)?;
     Ok(tok)
 }
 
@@ -775,7 +874,7 @@ fn assemble_spm_unigram(proto: &SpmProto) -> Result<Tokenizer, String> {
         Unigram::from(vocab, Some(unk), byte_fallback).map_err(|e| format!("unigram: {e}"))?;
     let mut tok = Tokenizer::new(model);
 
-    let mut normalizers: Vec<tokenizers::normalizers::NormalizerWrapper> = Vec::with_capacity(2);
+    let mut normalizers: Vec<tokenizers::normalizers::NormalizerWrapper> = Vec::with_capacity(3);
     if !proto.precompiled_charsmap.is_empty() {
         let pre = Precompiled::from(&proto.precompiled_charsmap)
             .map_err(|e| format!("precompiled charsmap: {e}"))?;
@@ -787,6 +886,8 @@ fn assemble_spm_unigram(proto: &SpmProto) -> Result<Tokenizer, String> {
         let collapse = Replace::new(ReplacePattern::Regex(" {2,}".into()), " ")
             .map_err(|e| format!("replace: {e}"))?;
         normalizers.push(collapse.into());
+        // At the end of a text too; at its start the pre-tokenizer does it.
+        normalizers.push(tokenizers::normalizers::Strip::new(false, true).into());
     }
     if !normalizers.is_empty() {
         tok.with_normalizer(Some(NormSequence::new(normalizers)))
@@ -980,10 +1081,47 @@ mod tests {
         assert_eq!(tok.token_to_id("[PAD4]"), None);
     }
 
+    /// [`toy_gguf`] as another kind of tokenizer.
+    fn toy_kind(model: &str, tokens: &[(&str, i32)], more: Vec<(&str, GgufValue)>) -> GgufFile {
+        let array = |v: Vec<GgufValue>| GgufValue::Array(v);
+        let mut f = toy_gguf();
+        f.metadata = vec![
+            ("tokenizer.ggml.model".into(), GgufValue::Str(model.into())),
+            ("tokenizer.ggml.tokens".into(), array(tokens.iter().map(|t| GgufValue::Str(t.0.into())).collect())),
+            ("tokenizer.ggml.token_type".into(), array(tokens.iter().map(|t| GgufValue::I32(t.1)).collect())),
+            ("tokenizer.ggml.unknown_token_id".into(), GgufValue::U32(0)),
+            ("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(1)),
+        ];
+        f.metadata.extend(more.into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)));
+        f
+    }
+
+    #[test]
+    fn toy_gguf_word_pieces_continue_words_and_wrap_the_text() {
+        let tokens = [("[UNK]", 3), ("[CLS]", 3), ("[SEP]", 3), ("\u{2581}play", 1), ("ing", 1), ("\u{2581}ing", 1), ("\u{2581}!", 1)];
+        let mut f = toy_kind("bert", &tokens, vec![("seperator_token_id", GgufValue::U32(2))]);
+        let ids = |f: &GgufFile, text: &str| tokenizer_from_gguf(f).expect("builds").encode(text, true).expect("encodes").get_ids().to_vec();
+        assert_eq!(ids(&f, "Playing ing! x"), [1, 3, 4, 5, 6, 0, 2], "lower-cased, `ing` inside and at the start of a word");
+        f.metadata.push(("tokenizer.ggml.normalizer.lowercase".into(), GgufValue::Bool(false)));
+        assert_eq!(ids(&f, "Playing"), [1, 0, 2], "a cased vocabulary keeps the case");
+    }
+
+    #[test]
+    fn toy_gguf_sentence_pieces_build_both_kinds() {
+        let tokens = [("<unk>", 2), ("<s>", 3), ("</s>", 3), ("\u{2581}", 1), ("a", 1), ("b", 1), ("ab", 1), ("\u{2581}ab", 1)];
+        let scores = || GgufValue::Array([0.0, 0.0, 0.0, -4.0, -5.0, -5.0, -3.0, -2.0].map(GgufValue::F32).to_vec());
+        for (model, around) in [("llama", (true, false)), ("t5", (false, true))] {
+            let f = toy_kind(model, &tokens, vec![("scores", scores()), ("eos_token_id", GgufValue::U32(2))]);
+            let ids = tokenizer_from_gguf(&f).expect("builds").encode("ab ab", true).expect("encodes").get_ids().to_vec();
+            let want: Vec<u32> = around.0.then_some(1).into_iter().chain([7, 7]).chain(around.1.then_some(2)).collect();
+            assert_eq!(ids, want, "{model}");
+        }
+    }
+
     #[test]
     fn unknown_model_pre_and_bad_merges_fail_loudly() {
         let mut f = toy_gguf();
-        f.metadata[0].1 = GgufValue::Str("sentencepiece".into());
+        f.metadata[0].1 = GgufValue::Str("rwkv".into());
         assert!(tokenizer_from_gguf(&f).unwrap_err().contains("gpt2"));
 
         let mut f = toy_gguf();
