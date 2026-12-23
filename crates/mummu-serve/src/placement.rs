@@ -97,7 +97,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use mummu::disk::{self, Facts, layer_of};
+use mummu::disk::{Facts, layer_of};
 use mummu::mix::joint;
 use mummu::mix::{Kind, QuantPolicy};
 use mummu::pack::{Pack, Precision, Role, TensorEntry};
@@ -478,15 +478,6 @@ fn inventory_vram() -> Option<u64> {
         .iter()
         .filter_map(|g| g.vram_bytes)
         .max()
-}
-
-/// Non-weight bytes a planner without a model config should hold back: the
-/// measured residual, but never less than its prior. ε̂ no longer covers the
-/// prefill transients ([`transient_bytes_at`]), and such a planner cannot add
-/// them — it has no context and no shapes to add them from.
-pub(super) fn nonweight_estimate() -> u64 {
-    let card = inventory_vram();
-    residual_for(card).max(residual_prior(card))
 }
 
 /// Where ε̂ is kept between processes: a recovery restart must not forget
@@ -1481,17 +1472,15 @@ fn measure_device(
         let Some(bytes) = blob_bytes(entry, p) else {
             continue;
         };
-        let Some(ms) = weights.probe_ms(entry, device, p) else {
+        let Some(ms) = weights.probe_ms(device, p) else {
             continue;
         };
-        let ms = ms.max(weights.floor_ms(entry, p, host).unwrap_or(0.0));
+        let ms = ms.max(weights.floor_ms(p, host).unwrap_or(0.0));
         let q = policy_of(p);
         let bytes = f64_from_u64(bytes);
         m.rate.push((q, ms / 1e3 / bytes));
         // Resident bytes per pack byte on this device at this level.
         let resident = match (host, p) {
-            // A file's blocks are read as mapped; on the card, padded.
-            _ if weights.is_file() => bytes * if host { 1.0 } else { CARD_PAD },
             // i8 slab + f32 block scales, plus the packed VNNI twin beside it.
             (true, Precision::Q4) => {
                 let twin = if mummu::flex::registry::enabled() {
@@ -1593,16 +1582,10 @@ fn measure_crossing(hidden: usize, accel: &burn::tensor::Device) -> f64 {
 pub(super) struct Weights {
     /// The model's own directory.
     pub dir: PathBuf,
-    from: From,
+    pack: Pack,
     entries: Vec<TensorEntry>,
     facts: Facts,
     source_bits: f64,
-}
-
-enum From {
-    Pack(Pack),
-    /// A GGUF whose blocks run as stored.
-    File(mummu::gguf::GgufFile),
 }
 
 impl Weights {
@@ -1613,23 +1596,8 @@ impl Weights {
             facts: Facts::of(&pack.header()?)?,
             entries: pack.manifest.tensors.clone(),
             source_bits: super::source_bits_per_param(&pack),
-            from: From::Pack(pack),
+            pack,
         })
-    }
-
-    pub fn file(path: &Path, f: mummu::gguf::GgufFile) -> Result<Self, String> {
-        let (bytes, elements) = f.tensors.iter().fold((0, 0), |(b, n), t| (b + t.byte_len(), n + t.element_count()));
-        Ok(Self {
-            dir: path.parent().unwrap_or(path).to_path_buf(),
-            facts: Facts::of(&f)?,
-            entries: disk::inventory(&f),
-            source_bits: f64_from_u64(bytes) * 8.0 / f64_from_u64(elements.max(1)),
-            from: From::File(f),
-        })
-    }
-
-    const fn is_file(&self) -> bool {
-        matches!(self.from, From::File(_))
     }
 
     fn entry(&self, name: &str) -> Option<&TensorEntry> {
@@ -1642,22 +1610,14 @@ impl Weights {
     }
 
     /// One decode-shape product of `entry` at `p` on `device`, ms.
-    fn probe_ms(&self, entry: &TensorEntry, device: &burn::tensor::Device, p: Precision) -> Option<f64> {
-        match &self.from {
-            From::Pack(pack) => super::probe_projection_ms(pack, device, p),
-            From::File(f) => super::probe_blocks_ms(f, entry, device),
-        }
+    fn probe_ms(&self, device: &burn::tensor::Device, p: Precision) -> Option<f64> {
+        super::probe_projection_ms(&self.pack, device, p)
     }
 
     /// The least a probe of `entry` may report: its bytes over the memory's
     /// bandwidth, which one tensor in a cache does not show.
-    fn floor_ms(&self, entry: &TensorEntry, p: Precision, host: bool) -> Option<f64> {
-        match (&self.from, host) {
-            (From::Pack(pack), true) => super::host_probe_floor_ms(pack, p),
-            (From::Pack(pack), false) => super::card_probe_floor_ms(pack, p),
-            (From::File(_), true) => Some(f64_from_u64(blob_bytes(entry, p)?) / (super::host_dram_gbps() * 1e6)),
-            (From::File(_), false) => Some(f64_from_u64(blob_bytes(entry, p)?) / mummu::vram::memory_bandwidth()? * 1e3),
-        }
+    fn floor_ms(&self, p: Precision, host: bool) -> Option<f64> {
+        if host { super::host_probe_floor_ms(&self.pack, p) } else { super::card_probe_floor_ms(&self.pack, p) }
     }
 }
 
@@ -1674,8 +1634,6 @@ pub(super) struct Live {
     measured: bool,
     pub assignment: joint::Assignment,
     improve_wanted: u32,
-    /// The token table's bytes on the card, for a model loaded there whole.
-    table_card_bytes: u64,
     /// The head's bytes on the card at its load precision, and whether the
     /// load put it there (it follows the last layer, and its bytes were
     /// reserved in the solve that decided so).
@@ -1720,22 +1678,15 @@ impl Live {
             // The card's pool padding, as for the layers.
             padded(bytes)
         });
-        let table_card_bytes = weights.entry("token_embd.weight").map_or(0, |e| padded(e.shape.iter().product::<usize>() as u64 * 4));
         let layers = weights.facts.layers.len();
         let maps = layer_maps(&weights.entries, layers, ceiling);
         let model = weights
             .dir
             .file_name()
             .map_or_else(|| weights.dir.display().to_string(), |n| n.to_string_lossy().into_owned());
-        // A file's blocks take their own bytes; a pack's levels take what the
-        // probe finds they do.
-        let as_stored = |pad: f64| DeviceModel {
-            rate: Vec::new(),
-            resident: if weights.is_file() { vec![(QuantPolicy::Q4, pad)] } else { Vec::new() },
-        };
         Self {
-            host: as_stored(1.0),
-            accel: as_stored(CARD_PAD),
+            host: DeviceModel::default(),
+            accel: DeviceModel::default(),
             weights,
             backend,
             model,
@@ -1746,7 +1697,6 @@ impl Live {
                 layers: vec![joint::Choice { device: 0, levels: Vec::new() }; layers],
             },
             improve_wanted: 0,
-            table_card_bytes,
             head_card_bytes,
             head_on_card: false,
             head_is_table,
@@ -1813,18 +1763,6 @@ impl Live {
     /// Every layer and the head on the card: the model as one device's.
     pub fn all_on_card(&self) -> bool {
         self.head_on_card && self.layers_on_card() == self.assignment.layers.len()
-    }
-
-    /// The layers the card holds.
-    pub fn card_layers(&self) -> Vec<usize> {
-        (0..self.assignment.layers.len()).filter(|&l| self.assignment.layers[l].device == 1).collect()
-    }
-
-    /// The placement with every layer on the card, each part at its best
-    /// stored level.
-    fn whole(&self) -> joint::Assignment {
-        let best = |m: &LayerMap| m.parts.iter().filter_map(|p| p.levels.iter().map(|l| l.0).max_by_key(|q| q.bits())).collect();
-        joint::Assignment { layers: self.maps.iter().map(|m| joint::Choice { device: 1, levels: best(m) }).collect() }
     }
 
     /// The idle re-probe: each device whose schedule is due, and whose gate
@@ -2227,30 +2165,12 @@ pub(super) fn plan_load(weights: Weights, backend: BackendChoice) -> Result<Live
     let mut live = Live::new(weights, backend);
     let (ctx, tower) = request().unwrap_or_else(|| (idle_context(), false));
     let reading = card(backend);
-    // A file's blocks have one level, so with room for all of them on the
-    // card there is nothing to choose, and nothing to measure for it. A card
-    // that reports no memory is trusted, as ever.
-    if live.weights.is_file() {
-        let whole = live.whole();
-        let pb = live.problem(ctx, tower, reading.as_ref(), View::Now);
-        let fits = pb.devices.get(1).is_none_or(|d| {
-            let table = if live.head_is_table { 0 } else { live.table_card_bytes };
-            joint::used_of(&pb, &whole)[1] + live.head_card_bytes + table <= d.capacity
-        });
-        if fits {
-            live.assignment = whole;
-            live.head_on_card = true;
-            return Ok(live);
-        }
-    }
     live.measure();
     // The head follows the last layer. Solve with its bytes reserved on the
     // card first; if the last layer does not land there after all, the head
     // stays on the host and the reservation is given back to layers.
     let mut pb = live.problem(ctx, tower, reading.as_ref(), View::Now);
-    // A split file's tied head stays with its table: on the host, in the
-    // file's own blocks.
-    let with_head = pb.devices.len() > 1 && live.head_card_bytes > 0 && !(live.weights.is_file() && live.head_is_table);
+    let with_head = pb.devices.len() > 1 && live.head_card_bytes > 0;
     if with_head {
         pb.devices[1].fixed += live.head_card_bytes;
     }
@@ -2580,6 +2500,15 @@ pub(super) fn before_request(
     set_request(ctx, needs_tower);
     // This request's prefill high-water starts here (`after_request`).
     let _ = mummu::backend::take_pool_peak();
+    if !layered(key) {
+        // The library's placement: weights go home until this context, and
+        // the tower if it is still to come, fit beside the rest.
+        let tower = if needs_tower && !super::tower_resident() { super::VISION_RESERVE.load(std::sync::atomic::Ordering::SeqCst) } else { 0 };
+        if m.backend != BackendChoice::Cpu && mummu::home::HOME.run(|| mummu::onboard::place::before_request(&mut m.lm.graph, ctx, tower)) {
+            weights_moved();
+        }
+        return None;
+    }
     LIVE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
@@ -2736,6 +2665,18 @@ impl Live {
     }
 }
 
+/// Is the model under `key` a pack whose layers this module places?
+fn layered(key: &Path) -> bool {
+    LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().is_some_and(|l| l.weights.dir == key)
+}
+
+/// Weights of the resident model are on another device now: what was
+/// recorded over them, and state kept from earlier requests, goes.
+fn weights_moved() {
+    EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    super::decoder::release();
+}
+
 /// Make `live` the placement of the model now resident.
 pub(super) fn adopt(live: Live) {
     *LIVE
@@ -2770,10 +2711,9 @@ fn tick() {
         // cached graphs and state leave the card.
         super::decoder::release();
     }
-    // A chat model that is one device's (it fitted the card whole, or its
-    // experts are spread by their own planner) is moved whole: unloaded, so
-    // its next request loads it where the plan then says — the host while
-    // yielding, the card again after.
+    // A chat model the library places is moved whole when the card changes
+    // hands: unloaded, so its next request loads it where the plan
+    // then says — the host while yielding, the card again after.
     let mut move_whole: Option<&'static str> = None;
     // Idle tower: its VRAM goes back to layers.
     let idle_tower = TOWER_USED
@@ -2792,17 +2732,22 @@ fn tick() {
                 TOWER_IDLE.as_secs()
             );
         }
-        let layered = LIVE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|l| l.weights.dir == key && !(l.weights.is_file() && l.all_on_card()));
-        if yielded && !layered && m.backend != BackendChoice::Cpu {
-            move_whole = Some("another process is using the GPU's compute");
-            return;
-        }
         if !yielded && m.exiled {
             move_whole = Some("the GPU is free again");
+            return;
+        }
+        if !layered(key) {
+            if yielded && m.backend != BackendChoice::Cpu {
+                move_whole = Some("another process is using the GPU's compute");
+            } else if m.backend != BackendChoice::Cpu {
+                // Idle: follow the card's room and the measured use.
+                let (lm, backend) = (&mut m.lm, m.backend);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mummu::home::HOME.run(|| mummu::onboard::place::idle(&mut lm.graph)))) {
+                    Ok(true) => weights_moved(),
+                    Ok(false) => {}
+                    Err(p) => failure = Some((key.display().to_string(), backend, crate::recovery::payload_text(&*p))),
+                }
+            }
             return;
         }
         let ctx = idle_context();

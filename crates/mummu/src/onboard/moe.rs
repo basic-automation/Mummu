@@ -21,6 +21,7 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
 use burn::module::Param;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
@@ -70,16 +71,6 @@ impl ClusterView {
         Self { whole: whole.clone(), idx, ranges, stride: std::sync::atomic::AtomicUsize::new(1), tier: crate::tier::Tier { device: 0, precision } }
     }
 
-    /// A projection's weight, float (a quantized one is read through its
-    /// own blocks: dequantized, never re-rounded).
-    fn float(p: &Param<Tensor<2>>) -> Tensor<2> {
-        let t = crate::nn::kquant::value(p);
-        match t.dtype() {
-            DType::QFloat(_) => t.dequantize(),
-            _ => t,
-        }
-    }
-
     /// The view's gate activations: its columns of the layer's `gate`, read
     /// through the layer's own (possibly packed) blocks — the same kernel
     /// and terms the pool's grouped path uses for these columns.
@@ -93,34 +84,18 @@ impl ExpertExec for ClusterView {
         self.tier
     }
 
-    fn stageable(&self) -> bool {
-        true
-    }
-
-    fn is_staged(&self) -> bool {
-        false
-    }
-
-    fn stage_bytes(&self) -> u64 {
-        let [hidden, _] = self.whole.gate.val().dims();
-        4 * 3 * (hidden * self.idx.dims()[0]) as u64
-    }
-
-    /// The view's neurons materialised on `device` (dequantized once, the
-    /// arithmetic of [`Self::run_tensor`]).
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        let take = |p: &Param<Tensor<2>>, dim: usize| Param::from_tensor(Self::float(p).select(dim, self.idx.clone()).to_device(device));
-        let w = ExpertWeights { gate: take(&self.whole.gate, 1), up: take(&self.whole.up, 1), down: take(&self.whole.down, 0) };
-        let bytes = self.stage_bytes();
-        Some(Arc::new(crate::nn::DeviceExpert::new(w, device.clone(), self.tier, bytes)))
-    }
-
     fn resident_bytes(&self) -> u64 {
         0 // a view: the bytes belong to the layer's whole weights
     }
 
     fn view_ranges(&self) -> Option<&[std::ops::Range<usize>]> {
         Some(&self.ranges)
+    }
+
+    fn follow(&self, whole: &ExpertWeights) -> Option<Arc<dyn ExpertExec>> {
+        let v = Self::new(whole, &self.ranges.iter().cloned().flatten().collect::<Vec<_>>());
+        v.set_probe_stride(self.stride.load(std::sync::atomic::Ordering::Relaxed));
+        Some(Arc::new(v))
     }
 
     fn set_probe_stride(&self, stride: usize) {
@@ -252,9 +227,23 @@ pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: 
     (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
 }
 
-/// The pool of `g`'s FFNs (all FFN nodes share one).
+/// The pool `g` runs its experts on: its routed mixtures' (one row per
+/// layer, routed and shared experts alike) when it has them, else its
+/// converted dense FFNs' ([`ffn_pool`]).
 #[must_use]
 pub fn pool(g: &Graph) -> Option<Arc<ExpertPool>> {
+    g.nodes
+        .iter()
+        .find_map(|n| match &n.block {
+            Block::Routed(r) => Some(Arc::clone(&r.pool)),
+            _ => None,
+        })
+        .or_else(|| ffn_pool(g))
+}
+
+/// The pool of `g`'s converted dense FFNs (all FFN nodes share one).
+#[must_use]
+pub fn ffn_pool(g: &Graph) -> Option<Arc<ExpertPool>> {
     g.nodes.iter().find_map(|n| match &n.block {
         Block::Ffn(p) => Some(Arc::clone(&p.pool)),
         _ => None,
@@ -318,7 +307,7 @@ fn clusters(id: &str, layer: usize, w: &ExpertWeights, want: usize) -> Vec<Vec<u
 /// Keep-all is unchanged (the whole layer, fused). `id` keys the cache.
 pub fn partition(g: &mut Graph, id: &str, want: usize) {
     let ffns = g.ffn_nodes();
-    let Some(old) = pool(g) else { return };
+    let Some(old) = ffn_pool(g) else { return };
     let layers: Vec<ExpertWeights> = (0..old.num_layers())
         .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
         .collect();
@@ -383,22 +372,6 @@ impl GeluMlp {
 impl ExpertExec for GeluMlp {
     fn tier(&self) -> crate::tier::Tier {
         crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 }
-    }
-
-    fn stageable(&self) -> bool {
-        true
-    }
-
-    fn is_staged(&self) -> bool {
-        false
-    }
-
-    fn stage_bytes(&self) -> u64 {
-        4 * (self.fc1.weight.val().dims().iter().product::<usize>() + self.fc2.weight.val().dims().iter().product::<usize>()) as u64
-    }
-
-    fn copy_to(&self, device: &burn::tensor::Device) -> Option<Arc<dyn ExpertExec>> {
-        Some(Arc::new(Self { fc1: crate::nn::linear_copied_to(&self.fc1, device), fc2: crate::nn::linear_copied_to(&self.fc2, device) }))
     }
 
     fn resident_bytes(&self) -> u64 {

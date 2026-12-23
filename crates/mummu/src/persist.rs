@@ -16,14 +16,28 @@ pub fn set_dir(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// This user's cache directory, before any [`set_dir`].
+fn user_dir() -> PathBuf {
+    let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    env("MUMMU_CACHE_DIR")
+        .or_else(|| env("XDG_CACHE_HOME").map(|d| d.join("mummu")))
+        .or_else(|| env("HOME").map(|d| d.join(".cache/mummu")))
+        .unwrap_or_else(|| std::env::temp_dir().join("mummu"))
+}
+
+/// Unit tests run toy models that share cache keys with each other: one
+/// test's tuned pick (a lossy speculative acceptance, say) read by another
+/// test's parity check, today or next week, is a failure of neither. Each
+/// test process gets a cache of its own.
+const ISOLATED: bool = cfg!(any(test, feature = "toy-models"));
+
 /// The cache directory.
 pub fn dir() -> PathBuf {
     DIR.get_or_init(|| {
-        let env = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        env("MUMMU_CACHE_DIR")
-            .or_else(|| env("XDG_CACHE_HOME").map(|d| d.join("mummu")))
-            .or_else(|| env("HOME").map(|d| d.join(".cache/mummu")))
-            .unwrap_or_else(|| std::env::temp_dir().join("mummu"))
+        if ISOLATED && std::env::var_os("MUMMU_CACHE_DIR").is_none() {
+            return std::env::temp_dir().join(format!("mummu-tests-{}", std::process::id()));
+        }
+        user_dir()
     })
     .clone()
 }
@@ -32,7 +46,7 @@ pub fn dir() -> PathBuf {
 /// Mummu like every other cache entry; nothing to configure.
 #[must_use]
 pub fn models_dir() -> PathBuf {
-    dir().join("models")
+    if ISOLATED { user_dir().join("models") } else { dir().join("models") }
 }
 
 fn path(key: &str) -> PathBuf {

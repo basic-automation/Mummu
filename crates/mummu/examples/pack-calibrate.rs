@@ -102,16 +102,8 @@ fn remote_clusters(pack: &Pack, layers: usize, epl: usize, device: &Device) -> V
                 .map(|c| {
                     let w = disk::clusters(pack, l, &[c], Precision::F32, device)
                         .expect("cluster");
-                    Arc::new(DeviceExpert {
-                        weights: w,
-                        device: device.clone(),
-                        tier: Tier {
-                            device: 0,
-                            precision: Precision::F32,
-                        },
-                        bytes: 0,
-                        native_ok: std::sync::atomic::AtomicBool::new(true),
-                    }) as Arc<dyn ExpertExec>
+                    let tier = Tier { device: 0, precision: Precision::F32 };
+                    Arc::new(DeviceExpert::new(w, device.clone(), tier, 0)) as Arc<dyn ExpertExec>
                 })
                 .collect()
         })

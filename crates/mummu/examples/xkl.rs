@@ -1,6 +1,10 @@
 //! Token-aligned cross-engine quality check against llama.cpp.
 //!
-//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks] [text-file] [tuned]`
+//! `xkl <gguf> <cpu|cuda> <base.kld> [chunks | from..to] [text-file] [tuned]`
+//!
+//! Each finished chunk prints an `XKL_CHUNK {...}` line of its sums, so a run
+//! split into ranges (or cut short) pools: `bench/xkl-pool.py` reads those
+//! lines and prints the same summary over all of them.
 //!
 //! With `tuned` the graph is tuned by [`mummu::auto::tune_graph`] as real use
 //! tunes it (its judged picks); without, every knob is exact.
@@ -55,7 +59,11 @@ fn main() {
     let ctx = i32_at(&raw, 8) as usize;
     let n_vocab = i32_at(&raw, 12) as usize;
     let n_chunk = i32_at(&raw, 16) as usize;
-    let want = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(n_chunk).min(n_chunk);
+    let (from, to) = match a.get(4).and_then(|s| s.split_once("..")) {
+        Some((x, y)) => (x.parse().expect("from"), y.parse().expect("to")),
+        None => (0, a.get(4).and_then(|s| s.parse().ok()).unwrap_or(n_chunk)),
+    };
+    let (from, to): (usize, usize) = (from, to.min(n_chunk));
     let tokens: Vec<u32> = (0..n_chunk * ctx).map(|i| i32_at(&raw, 20 + 4 * i) as u32).collect();
     let nv = 2 * n_vocab.div_ceil(2) + 4;
     let first = ctx / 2;
@@ -90,7 +98,8 @@ fn main() {
         top1: usize,
     }
     let mut base_nll: Vec<f64> = Vec::new();
-    let mut score = |arm: &mut Arm, l: &[f32], c: usize, k: usize, target: usize, record_base: bool| {
+    // Returns llama.cpp's NLL of the row.
+    let score = |arm: &mut Arm, l: &[f32], c: usize, k: usize, target: usize| -> f64 {
         assert!(l.len() >= n_vocab, "mummu vocab {} < llama vocab {n_vocab}", l.len());
         let l = &l[..n_vocab];
         let (imax, &mx) = l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
@@ -102,9 +111,6 @@ fn main() {
         let minlp = f32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap());
         let q = |i: usize| u16::from_le_bytes(raw[o + 8 + 2 * i..o + 10 + 2 * i].try_into().unwrap());
         let base = |i: usize| (scale * f32::from(q(i)) + minlp) as f64;
-        if record_base {
-            base_nll.push(-base(target));
-        }
         let (mut s, mut ib, mut bmax) = (0f64, 0usize, f64::NEG_INFINITY);
         for i in 0..n_vocab {
             let pb = base(i);
@@ -118,6 +124,7 @@ fn main() {
         }
         arm.kld.push(s);
         arm.top1 += usize::from(ib == imax);
+        -base(target)
     };
     // On an accelerator whose graph has a static step, the static step (the
     // math the captured decode replays) runs on the same rows too, so the
@@ -130,7 +137,8 @@ fn main() {
     };
     let (mut dynamic, mut stat) = (Arm::default(), Arm::default());
     let t = std::time::Instant::now();
-    for c in 0..want {
+    for c in from..to {
+        let (at, same) = (dynamic.nll.len(), dynamic.top1);
         let mut toks = tokens[c * ctx..(c + 1) * ctx].to_vec();
         if let Some(b) = bos {
             toks[0] = b;
@@ -158,11 +166,19 @@ fn main() {
                 }
             }
             let target = toks[pos + 1] as usize;
-            score(&mut dynamic, &l, c, k, target, true);
+            base_nll.push(score(&mut dynamic, &l, c, k, target));
             if with_static {
-                score(&mut stat, &ls, c, k, target, false);
+                let _ = score(&mut stat, &ls, c, k, target);
             }
         }
+        let (nll, base, kld) = (&dynamic.nll[at..], &base_nll[at..], &dynamic.kld[at..]);
+        println!(
+            "XKL_CHUNK {}",
+            serde_json::json!({
+                "chunk": c, "n": nll.len(), "nll": nll.iter().sum::<f64>(), "nll_llama": base.iter().sum::<f64>(),
+                "kld": kld.iter().sum::<f64>(), "same": dynamic.top1 - same, "d2": nll.iter().zip(base).map(|(a, b)| (a - b).powi(2)).sum::<f64>(),
+            })
+        );
     }
     // Paired comparison of two per-row NLL series on identical rows: the
     // PPL ratio exp(mean(a - b)) and its standard error (delta method).
@@ -206,7 +222,7 @@ fn main() {
     let ratio = md.exp();
     let j = serde_json::json!({
         "model": path.file_name().map(|s| s.to_string_lossy().to_string()),
-        "device": which, "tuned": tuned, "ctx": ctx, "chunks": want, "scored": cnt,
+        "device": which, "tuned": tuned, "ctx": ctx, "chunks": to - from, "scored": cnt,
         "ppl_mummu": ppl(&dynamic.nll), "ppl_llama": ppl(&base_nll),
         "ppl_ratio": ratio, "ppl_ratio_se": ratio * se,
         "ppl_ratio_se_token": ratio * se_tok, "ppl_ratio_se_chunk": ratio * se_chunk,

@@ -102,6 +102,7 @@ fn remote_clusters(
                         },
                         bytes: 0,
                         native_ok: std::sync::atomic::AtomicBool::new(true),
+                        sites: std::sync::Arc::default(),
                     }) as Arc<dyn ExpertExec>
                 })
                 .collect()

@@ -102,6 +102,13 @@ pub(crate) fn current_stream() -> u64 {
     StreamId::current().value
 }
 
+/// Run `f` with its device work on `stream` ([`current_stream`]): how work
+/// that moves to another thread while its caller waits stays on the
+/// caller's stream.
+pub(crate) fn on_stream<T>(stream: u64, f: impl FnOnce() -> T) -> T {
+    StreamId { value: stream }.executes(f)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

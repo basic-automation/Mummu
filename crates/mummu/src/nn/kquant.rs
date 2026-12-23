@@ -36,7 +36,7 @@ const QK: usize = 256;
 mod panel;
 
 /// A block format this module computes on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Q4K,
     Q5K,
@@ -108,6 +108,17 @@ impl std::ops::Deref for Blocks {
 }
 
 impl Blocks {
+    /// Bytes `r` of these blocks: a narrower window of the same map
+    /// (owned bytes are copied).
+    #[must_use]
+    pub fn slice(&self, r: std::ops::Range<usize>) -> Self {
+        assert!(r.start <= r.end && r.end <= self.len(), "blocks slice {r:?} of {}", self.len());
+        match self {
+            Self::Owned(v) => Self::Owned(v[r].to_vec()),
+            Self::Mapped(m, w) => Self::Mapped(std::sync::Arc::clone(m), w.start + r.start..w.start + r.end),
+        }
+    }
+
     /// Drop a mapped window's pages from this process's resident set (the
     /// page cache keeps them; a later read faults them back in). Called
     /// once the blocks live on an accelerator, so the host copy the upload
@@ -170,6 +181,20 @@ impl KQuantWeight {
         })
     }
 
+    /// Output rows `r` as a weight of their own: rows are whole blocks, so
+    /// the part of a fused projection, or one expert of a bank, is a window
+    /// of the same bytes (no copy when mapped).
+    #[must_use]
+    pub fn split_rows(&self, r: std::ops::Range<usize>) -> Self {
+        let rb = self.row_bytes();
+        Self { kind: self.kind, out: r.len(), inp: self.inp, bytes: self.bytes.slice(r.start * rb..r.end * rb) }
+    }
+
+    /// [`Blocks::release_resident`] on this weight's blocks.
+    pub fn release_resident(&self) {
+        self.bytes.release_resident();
+    }
+
     fn row_bytes(&self) -> usize {
         self.inp / self.kind.block() * self.kind.block_bytes()
     }
@@ -190,13 +215,19 @@ impl KQuantWeight {
     /// `[in, out]` (row-major).
     #[must_use]
     pub fn dequantize_in_out(&self) -> Vec<f32> {
-        let rows = crate::gguf::dequantize(self.kind.ggml(), &self.bytes).expect("whole blocks");
+        use rayon::prelude::*;
+        // Transposed in parallel, a few input columns at a time (a straight
+        // double loop misses the cache on every store).
+        const COLS: usize = 16;
+        let rows = self.dequantize_out_in();
         let mut t = vec![0f32; rows.len()];
-        for (o, row) in rows.chunks_exact(self.inp).enumerate() {
-            for (i, v) in row.iter().enumerate() {
-                t[i * self.out + o] = *v;
+        t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
+            for (o, row) in rows.chunks_exact(self.inp).enumerate() {
+                for (i, v) in row[b * COLS..].iter().take(COLS).enumerate() {
+                    dst[i * self.out + o] = *v;
+                }
             }
-        }
+        });
         t
     }
 
@@ -1510,10 +1541,12 @@ pub struct Site {
     /// Per row-count bucket (`m` rounded up to a power of two): 0 not yet
     /// known, 1 the integer kernel, 2 dequantize-then-matmul (transient
     /// f32; both exact to the file's blocks, the second without the Q8
-    /// activation rounding). Read from [`route_verdict`] on first use.
-    /// Raced route per batch bucket: 0..12 exact arms, 12..24 with the
-    /// half arm allowed.
-    route: [AtomicU8; 24],
+    /// activation rounding). Raced once per bucket on first use, and
+    /// shared by every site of the same shape, block kind and device (an
+    /// expert bank's members, a model's repeated layers): the kernels'
+    /// cost depends on nothing else, so one race answers for all of them.
+    /// 0..12: the exact arms; 12..24: with the half arm allowed.
+    route: Arc<[AtomicU8; 24]>,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1539,30 +1572,150 @@ pub fn supported(device: &Device) -> bool {
     crate::backend::is_flex(device) || super::kquant_gpu::supported(device)
 }
 
+/// The prefill route table shared by sites of `w`'s shape and kind on
+/// `device` ([`Site::route`]).
+fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 24]> {
+    // Keyed by value (shape, kind) and by device equality — no Debug strings.
+    type Key = (usize, usize, Kind);
+    type Row = Vec<(Device, Arc<[AtomicU8; 24]>)>;
+    static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
+    let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let row = m.entry((w.inp, w.out, w.kind)).or_default();
+    if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
+        return Arc::clone(r);
+    }
+    let r: Arc<[AtomicU8; 24]> = Arc::default();
+    row.push((device.clone(), Arc::clone(&r)));
+    r
+}
+
 /// Register `w` under `id` in `group` (the weights id its precision knob
 /// is tuned under) and return the param's placeholder value: a zero-stride
 /// `[in, out]` tensor (the shape, no bytes).
 #[must_use]
 pub fn register(id: ParamId, w: KQuantWeight, device: &Device, group: &str) -> Tensor<2> {
-    let dtype = crate::backend::float_dtype(device);
-    let ph = Tensor::<2>::zeros([1, 1], (device, dtype)).expand([w.inp, w.out]);
+    let ph = placeholder(&w, device);
     let gpu = (!crate::backend::is_flex(device)).then(|| super::kquant_gpu::GpuWeight::upload(&w, device));
     if gpu.is_some() {
         w.bytes.release_resident();
     }
+    insert(id, w, gpu, device, group, NATIVE);
+    ph
+}
+
+/// The token table `w` as the value (`shape`, `[vocab, width]`) of param
+/// `id`, for a graph loaded on `device`: every loader's one rule for where a
+/// table goes. The file's blocks on `device`, or on the host when an
+/// accelerator has no measured room for them; a gather dequantizes only the
+/// rows it reads and a tied head runs over the same blocks. A graph loaded on
+/// the host has it there; [`crate::onboard::place`] then moves it like any
+/// other weight.
+#[must_use]
+pub fn token_table<const D: usize>(id: ParamId, w: KQuantWeight, device: &Device, group: &str, shape: impl Into<burn::tensor::Shape>) -> Tensor<D> {
+    let room = || crate::vram::available_on(device).is_some_and(|free| super::kquant_gpu::device_bytes(&w) <= free);
+    let home = if crate::backend::is_flex(device) || room() { device.clone() } else { crate::backend::cpu_device() };
+    // Its own group: the precision knob over the projections never makes a
+    // float copy of the vocabulary.
+    let _ = register(id, w, &home, &format!("{group}#embed"));
+    blank::<D>(&home).expand(shape.into())
+}
+
+/// The value of a param whose weight is a site: its shape, no bytes.
+fn placeholder(w: &KQuantWeight, device: &Device) -> Tensor<2> {
+    blank::<2>(device).expand([w.inp, w.out])
+}
+
+/// One zero on `device`, to be expanded to a site's shape.
+pub(crate) fn blank<const D: usize>(device: &Device) -> Tensor<D> {
+    Tensor::<D>::zeros([1; D], (device, crate::backend::float_dtype(device)))
+}
+
+/// A bank of `n` equal weights stored back to back in `whole` (`[n·out,
+/// in]`, a GGUF expert tensor) as `n` host params, one site each, every one
+/// a window of the same bytes: nothing is copied. A device gets them from
+/// [`resident`], once placement has decided which.
+///
+/// # Panics
+/// `whole` is not `n` equal weights.
+#[must_use]
+pub fn bank_params(whole: &KQuantWeight, n: usize, group: &str) -> Vec<Param<Tensor<2>>> {
+    assert!(n > 0 && whole.out.is_multiple_of(n), "a bank of {n} over {} rows", whole.out);
+    let device = crate::backend::cpu_device();
+    let out = whole.out / n;
+    let mut ph = None;
+    (0..n)
+        .map(|e| {
+            let w = whole.split_rows(e * out..(e + 1) * out);
+            let ph = ph.get_or_insert_with(|| placeholder(&w, &device)).clone();
+            let id = ParamId::new();
+            insert(id, w, None, &device, group, NATIVE);
+            Param::initialized(id, ph)
+        })
+        .collect()
+}
+
+/// The weights of `homes` (equal in kind and shape) in one checked upload
+/// on `device`: the bank, and a param per slot that reads its rows of it.
+/// The new sites run at their home's precision, join its group (so the
+/// precision knob covers them) and live until `guard` drops.
+///
+/// # Errors
+/// Unequal weights, or an upload that did not land.
+pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGuard) -> Result<(Arc<super::kquant_gpu::GpuBank>, Vec<Param<Tensor<2>>>), String> {
+    let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
+    let bank = super::kquant_gpu::GpuBank::upload(&ws, device)?;
+    let ph = placeholder(ws[0], device);
+    let ps = homes
+        .iter()
+        .zip(bank.members())
+        .map(|(h, g)| {
+            // The upload read the blocks; the device serves them now.
+            h.w.release_resident();
+            let id = ParamId::new();
+            insert(id, h.w.clone(), Some(g), device, &h.group, h.mode.load(Ordering::Relaxed));
+            guard.0.push(id);
+            Param::initialized(id, ph.clone())
+        })
+        .collect();
+    Ok((bank, ps))
+}
+
+/// Sites that live as long as this guard: a resident expert's, or a whole
+/// model's (held by its graph, so unloading frees its blocks).
+#[derive(Debug, Default)]
+pub struct SiteGuard(Vec<ParamId>);
+
+impl SiteGuard {
+    /// Free `id`'s site with this guard, if it is one.
+    pub fn add(&mut self, id: ParamId) {
+        if site(&id).is_some() {
+            self.0.push(id);
+        }
+    }
+}
+
+impl Drop for SiteGuard {
+    fn drop(&mut self) {
+        if let Ok(mut r) = registry().write() {
+            self.0.iter().for_each(|id| drop(r.remove(id)));
+        }
+    }
+}
+
+fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight>, device: &Device, group: &str, mode: u8) {
+    let route = shared_route(&w, device);
     let s = Site {
         w,
         gpu,
-        mode: AtomicU8::new(NATIVE),
+        mode: AtomicU8::new(mode),
         alt: Mutex::new(None),
-        route: Default::default(),
+        route,
         device: device.clone(),
         group: group.to_string(),
     };
     if let Ok(mut r) = registry().write() {
         r.insert(id, Arc::new(s));
     }
-    ph
 }
 
 /// Forget the sites of `ids`: their model is gone, and their blocks go with
@@ -1623,6 +1776,48 @@ fn record_route(key: String, route: u8) {
 }
 
 impl Site {
+    /// The group it was registered in ([`register`]).
+    #[must_use]
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// The file's block format.
+    #[must_use]
+    pub const fn kind(&self) -> Kind {
+        self.w.kind
+    }
+
+    /// `(outputs, inputs)`.
+    #[must_use]
+    pub const fn shape(&self) -> (usize, usize) {
+        (self.w.out, self.w.inp)
+    }
+
+    /// Does the site run its file blocks (not a materialized f32 / Q8)?
+    #[must_use]
+    pub fn is_native(&self) -> bool {
+        self.mode.load(Ordering::Relaxed) == NATIVE
+    }
+
+    /// The file blocks' byte count.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.w.bytes()
+    }
+
+    /// Bytes the file blocks take on an accelerator.
+    #[must_use]
+    pub fn device_bytes(&self) -> u64 {
+        super::kquant_gpu::device_bytes(&self.w)
+    }
+
+    /// The device the site computes on.
+    #[must_use]
+    pub const fn device(&self) -> &Device {
+        &self.device
+    }
+
     /// This site's blocks again under `id`, on `device`, in this one's
     /// place: how a native weight moves. The precision setting starts over
     /// at the file's own blocks.
@@ -1636,14 +1831,7 @@ impl Site {
     pub fn forward(&self, x: Tensor<2>) -> Tensor<2> {
         let mode = self.mode.load(Ordering::Relaxed);
         if mode != NATIVE {
-            let alt = self.alt.lock().ok().and_then(|a| {
-                a.as_ref()
-                    .filter(|(m, _)| *m == mode)
-                    .map(|(_, t)| t.clone())
-            });
-            if let Some(t) = alt {
-                return super::linear::project(x, t);
-            }
+            return super::linear::project(x, self.materialized(mode));
         }
         let [m, _] = x.dims();
         if m == 1 {
@@ -1661,7 +1849,7 @@ impl Site {
         // model's judge accepted it ([`crate::flex::switches::half_prefill_on`]);
         // its verdicts live in their own route slots (the exact arms'
         // race never sees it).
-        let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on();
+        let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on() && self.half_fits();
         if half && crate::flex::switches::half_prefill_forced() {
             return self.half(x);
         }
@@ -1722,18 +1910,31 @@ impl Site {
                         eprintln!("[mummu] k-quant prefill [{} x {}] m~{}: half {:.3} ms", self.w.inp, self.w.out, 1usize << b, th.as_secs_f64() * 1e3);
                     }
                 }
-                let mut route = if td < ti { 2 } else { 1 };
+                let mut mine = if td < ti { 2 } else { 1 };
                 if tp.is_some_and(|tp| tp < ti.min(td)) {
-                    route = 3;
+                    mine = 3;
                 }
                 if th.is_some_and(|th| th < ti.min(td).min(tp.unwrap_or(std::time::Duration::MAX))) {
-                    route = 4;
+                    mine = 4;
                 }
-                self.route[slot].store(route, Ordering::Relaxed);
-                record_route(key, route);
-                // The racing call answers with the integer arm (the reference),
-                // so the first output never depends on which arm won.
-                self.integer(x)
+                // One route per bucket: the first racer to finish decides
+                // (sites of one shape share the route, and their races can
+                // run concurrently). Every call, the racing one included,
+                // answers with the decided route, so a site's bits never
+                // depend on which call raced.
+                let route = match self.route[slot].compare_exchange(0, mine, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => {
+                        record_route(key, mine);
+                        mine
+                    }
+                    Err(r) => r,
+                };
+                match route {
+                    2 => self.dequantized(x),
+                    3 => self.panels(x),
+                    4 => self.half(x),
+                    _ => self.integer(x),
+                }
             }
         }
     }
@@ -1895,6 +2096,18 @@ impl Site {
         )
     }
 
+    /// Has the accelerator room for the f16 arm, which holds the whole
+    /// weight as halves while it runs? Without it the arm is none: an
+    /// allocation that fails there poisons the device, it does not lose a
+    /// race. (An output layer of 248320 tokens takes 1 GB beside a model
+    /// that fills the card.) The f32 arm expands a slab at a time and always
+    /// fits.
+    fn half_fits(&self) -> bool {
+        const SMALL: u64 = 64 << 20;
+        let need = 2 * (self.w.inp * self.w.out) as u64;
+        need <= SMALL || crate::vram::memory().is_none_or(|m| 2 * need <= m.free)
+    }
+
     fn extra_bytes(&self, mode: u8) -> u64 {
         let n = (self.w.inp * self.w.out) as u64;
         match mode {
@@ -1904,23 +2117,28 @@ impl Site {
         }
     }
 
+    /// The weight as `mode`'s tensor, made on first use: a site that never
+    /// runs (the home of an expert resident elsewhere) holds nothing extra.
+    fn materialized(&self, mode: u8) -> Tensor<2> {
+        let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, t)) = alt.as_ref().filter(|(m, _)| *m == mode) {
+            return t.clone();
+        }
+        *alt = None; // drop the other materialization first
+        let f = self.float();
+        let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
+            crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
+        } else {
+            f
+        };
+        *alt = Some((mode, t.clone()));
+        t
+    }
+
     fn set_mode(&self, mode: u8) {
-        if mode != NATIVE {
-            let mut alt = self
-                .alt
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if alt.as_ref().is_none_or(|(m, _)| *m != mode) {
-                *alt = None; // drop the other materialization first
-                let f = self.float();
-                let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
-                    crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
-                } else {
-                    f
-                };
-                *alt = Some((mode, t));
-            }
-        } else if let Ok(mut alt) = self.alt.lock() {
+        if let Ok(mut alt) = self.alt.lock()
+            && alt.as_ref().is_some_and(|(m, _)| *m != mode)
+        {
             *alt = None;
         }
         self.mode.store(mode, Ordering::Relaxed);
@@ -1966,6 +2184,7 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
     if sites.is_empty() {
         return None;
     }
+    let group = group.to_string();
     // Only the settings that fit are offered, so a race never times a
     // setting that silently stayed native.
     let modes: Vec<u8> = [NATIVE, F32, Q8]
@@ -1980,7 +2199,9 @@ pub fn precision_knob(group: &str) -> Option<(crate::auto::Knob, Box<dyn Fn(usiz
         },
         Box::new(move |s| {
             let mode = modes.get(s).copied().unwrap_or(NATIVE);
-            sites.iter().for_each(|site| site.set_mode(mode));
+            // The group as it is now: placement may have moved sites since.
+            let now: Vec<Arc<Site>> = registry().read().map_or_else(|_| Vec::new(), |r| r.values().filter(|s| s.group == group).cloned().collect());
+            now.iter().for_each(|site| site.set_mode(mode));
         }),
     ))
 }
@@ -2014,7 +2235,18 @@ const MAX_ALT_OVER_NATIVE: u64 = 4;
 fn precision_fits(sites: &[Arc<Site>], mode: u8) -> bool {
     let need: u64 = sites.iter().map(|s| s.extra_bytes(mode)).sum();
     let native: u64 = sites.iter().map(|s| s.w.bytes() as u64).sum();
-    need <= MAX_ALT_OVER_NATIVE * native && crate::auto::mem_available_bytes().is_none_or(|a| need <= a / 2)
+    // Each site's extra bytes land on its own device: host RAM against
+    // `MemAvailable`, an accelerator's against its free memory. Judging
+    // GPU sites by host RAM let OLMoE's f32 setting (~4x its Q4_K experts)
+    // be tried in 16 GB of VRAM, which aborted out of device memory.
+    let on_host = |s: &&Arc<Site>| crate::backend::is_flex(&s.device);
+    let host: u64 = sites.iter().filter(on_host).map(|s| s.extra_bytes(mode)).sum();
+    let dev: u64 = need - host;
+    // Making a weight's Q8 goes through its whole f32 there.
+    let through = sites.iter().filter(|s| !on_host(s)).map(|s| s.extra_bytes(F32)).max().unwrap_or(0);
+    need <= MAX_ALT_OVER_NATIVE * native
+        && crate::auto::mem_available_bytes().is_none_or(|a| host <= a / 2)
+        && (dev == 0 || crate::vram::memory().is_none_or(|m| dev + through <= m.free / 2))
 }
 
 /// The precision `group`'s native sites run at now (`None`: no sites) —
@@ -2042,7 +2274,7 @@ pub fn group_bytes(group: &str) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn lcg(seed: &mut u64) -> u8 {
@@ -2050,6 +2282,28 @@ mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
+    }
+
+    /// A bank's members are windows of the stacked tensor, a staged copy
+    /// answers with the same bits, and its sites go with it.
+    #[test]
+    fn bank_members_are_rows_and_a_copy_frees_its_sites() {
+        let device = crate::backend::cpu_device();
+        let (n, out, inp) = (3, 32, 256);
+        let whole = KQuantWeight::new(Kind::Q5K, n * out, inp, blocks(Kind::Q5K, n * out, inp)).unwrap();
+        let ps = bank_params(&whole, n, "bank-test");
+        let x = Tensor::<2>::from_data(TensorData::new((0..inp).map(|i| (i % 7) as f32 - 3.0).collect::<Vec<_>>(), [1, inp]), &device);
+        let v = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let all = v(Tensor::from_data(TensorData::new(whole.matmul(&v(x.clone()), 1), [1, n * out]), &device));
+        for (e, p) in ps.iter().enumerate() {
+            let y = v(site(&p.id).unwrap().forward(x.clone()));
+            assert_eq!(y, all[e * out..(e + 1) * out], "member {e}");
+        }
+        let mut guard = SiteGuard::default();
+        guard.add(ps[1].id);
+        drop(guard);
+        assert!(site(&ps[1].id).is_none(), "freed with its guard");
+        assert!(site(&ps[0].id).is_some(), "the others stay");
     }
 
     /// Random but valid blocks of `kind` (finite f16 scales).
@@ -2373,6 +2627,8 @@ mod tests {
             .map(|_| (f32::from(lcg(&mut r)) - 128.0) / 64.0)
             .collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
+        // `forward` first: it settles the bucket's route, which the range
+        // op then shares.
         let whole = s
             .forward(x.clone())
             .into_data()

@@ -23,7 +23,6 @@
 //! the exact path the cluster quality is irrelevant; it matters for
 //! skipping, and the skip table measures that honestly.
 
-use std::collections::BTreeMap;
 
 use mummu_num::f32_from_usize;
 
@@ -454,57 +453,6 @@ fn repair_layer(
     )
     .map_err(|e| e.to_string())?;
     Ok(Some(done.spans))
-}
-
-/// Bytes one cluster of a layer's FFN costs at each stored level (gate +
-/// up + down slices), for the tier planner.
-///
-/// # Errors
-///
-/// When the pack has no FFN partition, `layer` is past the partitioned
-/// layers, or one of the layer's three entries is missing from the
-/// manifest.
-pub fn cluster_costs(pack: &Pack, layer: usize) -> Result<Vec<crate::tier::ExpertCost>, String> {
-    let part = pack
-        .manifest
-        .ffn_partition
-        .as_ref()
-        .ok_or("pack has no FFN partition")?;
-    let names = part.names.get(layer).ok_or("layer out of range")?;
-    let spans = &part.layers[layer];
-    let mut per_neuron: BTreeMap<Precision, u64> = BTreeMap::new();
-    for name in names {
-        let e = pack.entry(name).ok_or_else(|| format!("missing {name}"))?;
-        let inter = if e.shape[0] > e.shape[1] {
-            e.shape[0]
-        } else {
-            e.shape[1]
-        };
-        let numel = e.shape.iter().product::<usize>() as u64;
-        for (&p, blob) in &e.precisions {
-            let bytes = match p {
-                Precision::Q2 | Precision::Q4 | Precision::Q8 => blob.values_len + blob.scales_len,
-                Precision::F32 => numel * 4,
-                // f16 is TWO bytes. Costing it as four made it look exactly
-                // as expensive as f32 to the tier planner, so it could never
-                // win a placement — which is why an f16 rung never appeared
-                // in a plan despite being the cheapest lossless option for a
-                // quantized source.
-                Precision::F16 => numel * 2,
-            };
-            // Bytes per neuron (column/row) — the entry is [hidden, inter] or [inter, hidden].
-            *per_neuron.entry(p).or_insert(0) += bytes / inter as u64;
-        }
-    }
-    Ok(spans
-        .iter()
-        .map(|s| crate::tier::ExpertCost {
-            bytes: per_neuron
-                .iter()
-                .map(|(&p, &b)| (p, b * s.len as u64))
-                .collect(),
-        })
-        .collect())
 }
 
 /// Quantize-and-pack helper re-exported for the rewrite path's tests.

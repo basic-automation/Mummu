@@ -124,13 +124,13 @@ A feature is generalised when any model can use it without new code. Ask:
 | Came from | Feature | Now shared as |
 |---|---|---|
 | qwen35 | Hadamard folds | node property; folded keep-all path in the pool |
-| qwen35 | remote FFN pool | `ExpertPool` tiers; cluster vs whole-layer granularity is the planner's call (`placement::cluster_tiers`) |
+| qwen35 | remote FFN pool | `ExpertPool` far tier; where whole parts and experts run is `onboard::place`'s call |
 | qwen35 | remote/local FFN overlap | pool feature for every tiered MoE |
 | qwen35 | host-staged clusters (`StagedExpert`) | pool staging (`ExpertPool::stage_unit`, `ExpertExec::copy_to`) for every expert kind |
 | qwen35 | `ffn_skip_tau` | the pool's keep-fraction, an auto knob for every pool with more than one unit per layer (`auto::pool_knobs`) |
-| olmoe | tier planning (`tier::plan_tiers`) | one placement planner for every pool (`nn::placement`) |
-| olmoe | per-request re-tier (`moe_adapt`) | the pool's placement controller (`ExpertPool::placement_step`) |
-| qwen4exp | hot/cold placement (f32 hot experts, cold on slow cores) | placement's fast tier + `set_cold_pool`, the `hot-placement` knob for every pool |
+| olmoe | tier planning | one placement for every graph (`onboard::place` over `nn::placement` and `mummu_schedule::choices`) |
+| olmoe | per-request re-tier (`moe_adapt`) | `onboard::place::after_request` |
+| qwen4exp | hot/cold placement (f32 hot experts, cold on slow cores) | partly resident rows (`nn::residency`), the `placement` knob for every graph |
 | qwen4exp | file-backed bank read-ahead | in-place staging (`stages_in_place`), lookahead for every pool |
 | qwen35 | layers split across devices | per-node device placement |
 | qwen35 | lookahead verify, pool/residual/layer traces | runner diagnostics under `MUMMU_TRACE` |
