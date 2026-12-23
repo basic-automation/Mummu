@@ -42,10 +42,12 @@ fn main() {
         mummu::auto::tune_graph(&mut m, &mummu::auto::file_id(&path), sample, &device).expect("tune");
     }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
-    let text = "<|im_start|>user\nWhat is the capital of France? Answer in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-    let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
-    let answer = pollster::block_on(m.greedy_generate(&prompt, 24, &device)).expect("generate");
-    eprintln!("[q4exp-bench] answer: {:?}", tok.decode(&answer, false).unwrap_or_default());
+    for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {
+        let text = format!("<|im_start|>user\n{q} Answer in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        let prompt = tok.encode(text, false).unwrap().get_ids().to_vec();
+        let answer = pollster::block_on(m.greedy_generate(&prompt, 24, &device)).expect("generate");
+        eprintln!("[q4exp-bench] answer: {:?}", tok.decode(&answer, false).unwrap_or_default());
+    }
 
     let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
     let mut ttft = std::collections::BTreeMap::new();
