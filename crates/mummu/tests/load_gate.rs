@@ -119,7 +119,7 @@ fn load_from_dir_passes_the_gate_when_metadata_agrees() {
             panic!("an agreeing checkpoint must clear the gate, but it was rejected")
         }
         Err(
-            ImportError::Load { .. } | ImportError::Incomplete { .. } | ImportError::Parse { .. },
+            ImportError::Parse { .. },
         ) => {}
         Err(other) => panic!("expected a downstream weight error, got {other:?}"),
         Ok(_) => panic!("empty weights must fail the load after the gate"),
@@ -237,7 +237,7 @@ fn load_from_dir_passes_the_gate_when_tokenizer_ids_agree() {
             panic!("agreeing tokenizer ids must clear the gate, but it was rejected: {reason}")
         }
         Err(
-            ImportError::Load { .. } | ImportError::Incomplete { .. } | ImportError::Parse { .. },
+            ImportError::Parse { .. },
         ) => {}
         Err(other) => panic!("expected a downstream weight error, got {other:?}"),
         Ok(_) => panic!("empty weights must fail the load after the gate"),

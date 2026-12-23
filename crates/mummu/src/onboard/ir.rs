@@ -43,9 +43,6 @@ pub enum AttnKind {
     Causal,
     /// Full bidirectional, no cache, no `RoPE` (encoders).
     Bidirectional,
-    /// Full self-attention without `RoPE` through the unrotated path (an
-    /// encoder–decoder's encoder: no mask, no cache).
-    Full,
     /// Cross-attention over a memory (encoder output) projected once into
     /// state `memory` ([`Graph::set_memory`]); no `RoPE`, no mask.
     Cross { memory: usize },

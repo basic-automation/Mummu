@@ -7,8 +7,8 @@
 //!    distilled / partitioned + score).
 //! 2. [`features`] — what a language model is made of, read off its header;
 //!    [`build`] turns that into a graph over some [`weights`].
-//!    One path for every architecture: names appear in [`arch`] alone.
-//!    ([`ingest`]: the encoders whose loaders are their own.)
+//!    One path for every architecture: names appear in [`arch`] alone. An
+//!    encoder-decoder is two of them ([`parts`]).
 //! 3. [`run`] — the one runner over a graph, with per-node state (KV,
 //!    `DeltaNet`, conv); a [`Graph`] is a [`crate::models::CausalLm`]
 //!    (speculative rollback included).
@@ -23,11 +23,11 @@ pub mod build;
 pub mod diag;
 pub mod features;
 pub mod hf;
-pub mod ingest;
 pub mod ir;
 pub mod layers;
 pub mod moe;
 pub mod mtp;
+pub mod parts;
 pub mod place;
 pub mod pool;
 pub mod rehome;
@@ -115,6 +115,20 @@ pub fn onboard_trunk(dir: &Path, device: &Device) -> Result<Graph, ImportError> 
     load(&f, &x, device, Options::default()).map_err(in_dir)
 }
 
+/// The encoder and the decoder of a checkpoint directory that holds both.
+///
+/// # Errors
+/// As [`onboard_dir`], or a checkpoint of one half.
+pub fn onboard_pair(dir: &Path, device: &Device) -> Result<(Graph, Graph), ImportError> {
+    let f = hf::open(dir, false)?;
+    let in_dir = |reason| ImportError::Parse { file: dir.to_path_buf(), reason };
+    let part = |h: parts::Half| -> Result<Graph, String> {
+        let f = parts::half(&f, h)?;
+        load(&f, &features::Features::of(&f)?, device, Options::default())
+    };
+    Ok((part(parts::Half::Encoder).map_err(in_dir)?, part(parts::Half::Decoder).map_err(in_dir)?))
+}
+
 /// A language model from a GGUF or a checkpoint directory.
 ///
 /// # Errors
@@ -134,7 +148,7 @@ mod graph_tests;
 #[cfg(test)]
 mod loader_tests;
 #[cfg(test)]
-mod reference;
+pub(crate) mod reference;
 #[cfg(any(test, feature = "toy-models"))]
 #[doc(hidden)]
 pub mod toys;

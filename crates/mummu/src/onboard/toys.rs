@@ -5,11 +5,11 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Features, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Features, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
-use crate::nn::{GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape, Score};
+use crate::nn::{Activation, GatedDeltaNetConfig, GdnGate, GdnL2, HeadShape, Score};
 
 /// A toy's hidden width: two heads of 32.
 pub const HIDDEN: usize = 64;
@@ -28,6 +28,7 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
     Attention {
         shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 },
         bias: false,
+        k_bias: false,
         out_bias: false,
         qk_norm,
         output_gate: false,
@@ -36,7 +37,7 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
 }
 
 const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
-    Layer { mixer, ffn, ffn_norm: "ffn_norm.weight", ngram: None }
+    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", ngram: None }
 }
 
 const DENSE: FeedForward = FeedForward::Dense { width: 128 };
@@ -62,7 +63,12 @@ impl Toy {
         let x = Features {
             hidden: HIDDEN,
             vocab: VOCAB,
+            stem: Vec::new(),
+            norm: NormKind::Rms,
             eps: f64::from(1e-6f32),
+            post: false,
+            causal: true,
+            positions: None,
             rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
             scales: Scales::NONE,
             layers,
@@ -71,7 +77,7 @@ impl Toy {
             streams: None,
             delta: None,
             output: Output::Head,
-            out_norm: "output_norm.weight",
+            out_norm: Some("output_norm.weight"),
             folded: None,
             eos: vec![0],
             max_positions: Some(512),
@@ -81,7 +87,7 @@ impl Toy {
 
     /// Attention with biases, dense layers.
     pub fn plain() -> Self {
-        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, ..attention(None) }), DENSE); 2])
+        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, k_bias: true, ..attention(None) }), DENSE); 2])
     }
 
     /// Attention with per-head q/k norms, the table as the head.
@@ -96,7 +102,7 @@ impl Toy {
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, DENSE)]);
         t.x.output = Output::Tied;
-        t.x.out_norm = "token_embd_norm.weight";
+        t.x.out_norm = Some("token_embd_norm.weight");
         t
     }
 
@@ -147,7 +153,7 @@ impl Toy {
     pub fn streams() -> Self {
         let mut t = Self::hybrid("qwen4exp", routed(SHARED), GdnGate::Sigmoid);
         t.x.streams = Some(Streams { count: 2, rank: 16 });
-        t.x.out_norm = "output_norm.weight";
+        t.x.out_norm = Some("output_norm.weight");
         for l in &mut t.x.layers {
             if let Mixer::Attention(a) = &mut l.mixer {
                 a.indexer = Some(Indexer { heads: 2, dim: 16, top_k: 6, ratio: 2 });
@@ -186,6 +192,47 @@ impl Toy {
         t.x.rope.gain = (SCORES * 32f32.sqrt()).sqrt();
         t.x.output = Output::Tied;
         t
+    }
+
+    /// Layers over learned positions: norms with a bias, plain feed-forward
+    /// parts.
+    fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
+        let ffn = FeedForward::Plain { width: 128, act: Activation::Gelu, bias: true };
+        let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), ffn); 2]);
+        t.x.norm = NormKind::Layer;
+        t.x.positions = Some(positions);
+        t.x.max_positions = Some(positions.rows);
+        t
+    }
+
+    /// A sentence encoder: attention both ways, every part normed after it
+    /// joins the residual, kinds of segments.
+    pub fn sentence() -> Self {
+        let attn = Attention { bias: true, k_bias: true, out_bias: true, ..attention(None) };
+        let mut t = Self::learned("bert", attn, Learned { rows: 32, types: Some(2), normed: true });
+        t.x.post = true;
+        t.x.causal = false;
+        t.x.out_norm = None;
+        t.x.output = Output::Hidden;
+        for l in &mut t.x.layers {
+            (l.attn_norm, l.ffn_norm) = ("attn_output_norm.weight", "layer_output_norm.weight");
+        }
+        t.endless()
+    }
+
+    /// Both halves of an encoder-decoder: frames through a stem of
+    /// convolutions, and a causal decoder that attends to what comes out.
+    pub fn halves() -> [Self; 2] {
+        let attn = Attention { bias: true, out_bias: true, ..attention(None) };
+        let half = |rows| Self::learned("whisper", attn, Learned { rows, types: None, normed: false });
+        let (mut enc, mut dec) = (half(16), half(32));
+        enc.x.vocab = 0;
+        enc.x.stem = vec![StemConv { kernel: 3, inp: 8, out: HIDDEN, stride: 1 }, StemConv { kernel: 3, inp: HIDDEN, out: HIDDEN, stride: 2 }];
+        enc.x.causal = false;
+        enc.x.output = Output::Hidden;
+        dec.x.output = Output::Tied;
+        dec.x.layers.iter_mut().for_each(|l| l.cross = Some(attn));
+        [enc, dec]
     }
 
     /// A draft layer shaped like the last one.
@@ -228,7 +275,7 @@ impl Toy {
     pub fn wide(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             match &mut l.ffn {
-                FeedForward::Dense { width } | FeedForward::Routed { width, .. } => *width = 1024,
+                FeedForward::Dense { width } | FeedForward::Plain { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
             }
         }
         self
@@ -255,8 +302,8 @@ impl Toy {
             .kv_u32(&k("attention.head_count"), 2)
             .kv_u32(&k("attention.key_length"), 32)
             .kv_u32(&k("attention.value_length"), 32)
-            .kv_u32(&k("context_length"), 512)
-            .kv_f32(&k("attention.layer_norm_rms_epsilon"), x.eps as f32)
+            .kv_u32(&k("context_length"), n(x.max_positions.unwrap_or(512)))
+            .kv_f32(&k(if x.norm == NormKind::Rms { "attention.layer_norm_rms_epsilon" } else { "attention.layer_norm_epsilon" }), x.eps as f32)
             .kv_f32(&k("rope.freq_base"), x.rope.theta)
             .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
         if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width } = l.ffn { Some(width) } else { None }) {
