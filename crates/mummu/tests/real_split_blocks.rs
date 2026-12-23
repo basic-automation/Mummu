@@ -56,7 +56,7 @@ fn a_split_model_answers_and_moves_back_unchanged() {
         for l in half..m.layers() {
             HOME.run(|| m.relocate(l, &card, &keep)).expect("to the card");
         }
-        assert_eq!((m.layer_device(0), m.layer_device(half)), (None, Some(card.clone())));
+        assert_eq!((m.layer_device(0), m.layer_device(half)), (Some(host.clone()), Some(card.clone())));
         eprintln!("{var}: layers {half}.. on the card");
         answers(&m, &card);
         for l in half..m.layers() {

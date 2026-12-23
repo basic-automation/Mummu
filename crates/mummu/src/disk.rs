@@ -181,6 +181,7 @@ impl Stored {
         let nodes = layer_nodes(&self.graph).get(l).cloned().ok_or_else(|| format!("layer {l} is past the trunk"))?;
         let pack = self.pack.as_deref().map(Pack::open).transpose()?;
         self.graph.decode_session = crate::capture::SessionSlot::default();
+        stay(&mut self.graph);
         let mut mv = Move { pack: pack.as_ref(), entries: &self.entries, device, choose, error: None };
         // The layer's folded projections, for an FFN whose weights carry them.
         let folds = self.graph.nodes[nodes.clone()].iter().find_map(|n| match &n.block {
@@ -216,6 +217,7 @@ impl Stored {
         let tail = layer_nodes(&self.graph).last().map_or(0, |r| r.end);
         let pack = self.pack.as_deref().map(Pack::open).transpose()?;
         self.graph.decode_session = crate::capture::SessionSlot::default();
+        stay(&mut self.graph);
         let mut mv = Move { pack: pack.as_ref(), entries: &self.entries, device, choose, error: None };
         for n in &mut self.graph.nodes[tail..] {
             map_block(&mut n.block, &mut mv);
@@ -429,6 +431,19 @@ fn layer_nodes(g: &Graph) -> Vec<Range<usize>> {
         }
     }
     out
+}
+
+/// Name the device of every node that follows the run's: part of the graph is
+/// about to leave, and the run will be on that part's device while the
+/// weights left behind are where they were.
+fn stay(g: &mut Graph) {
+    let home = g.nodes.iter().find_map(|n| match &n.block {
+        Block::RmsNorm(m) if n.device.is_none() => Some(m.gamma.val().device()),
+        _ => None,
+    });
+    if let Some(home) = home {
+        g.nodes.iter_mut().filter(|n| n.device.is_none()).for_each(|n| n.device = Some(home.clone()));
+    }
 }
 
 fn set_devices(g: &mut Graph, layout: &Layout<'_>) {
