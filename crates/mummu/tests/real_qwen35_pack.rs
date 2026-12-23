@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 
 use burn::tensor::Tensor;
-use mummu::disk::{self, Layout, Remote, Stored};
+use mummu::disk::{self, Remote, Stored};
 use mummu::models::CausalLm;
 use mummu::models::qwen35;
 use mummu::pack::{Pack, Precision};
@@ -132,7 +132,7 @@ fn qwen35_pack_round_trips_every_level() {
         m.forward(&prompt, 0, &mut cache, &device)
     };
     let pack_logits = |p: Precision| {
-        let m = Stored::open_pack(&pack_dir, &Layout::on(&device, &|_| p), Remote::None).expect("pack load");
+        let m = Stored::read_pack(&pack_dir, &device, &|_| p, Remote::None).expect("pack load");
         let mut cache = m.graph.new_cache();
         m.graph.forward(&prompt, 0, &mut cache, &device)
     };
@@ -190,5 +190,50 @@ fn qwen35_pack_round_trips_every_level() {
             d <= 5e-2,
             "{precision:?} pack vs streaming Δ={d} — same quantizer expected"
         );
+    }
+}
+
+/// What a server loads from a pack answers as the GGUF it was made from,
+/// token by token, at its exact level; and at every level the placement may
+/// use it still answers right.
+///
+/// `MUMMU_PACK_GGUF`: a GGUF with its `pack/` beside it.
+#[test]
+#[ignore = "needs multi-GB local weights (MUMMU_PACK_GGUF)"]
+fn a_served_pack_answers_as_its_gguf() {
+    use mummu::onboard::place;
+    let path = PathBuf::from(std::env::var_os("MUMMU_PACK_GGUF").expect("set MUMMU_PACK_GGUF"));
+    let f = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
+    let tok = mummu::tokenizer::tokenizer_from_gguf(&f).expect("tokenizer");
+    drop(f);
+    let host = mummu::backend::cpu_device();
+    let answers = |m: &Stored| -> Vec<Vec<u32>> {
+        [
+            "What is the capital of France? Answer in one short sentence.",
+            "Here is a list of animals: a sparrow, a salmon, an oak, a wolf. Exactly one entry of that list is not an animal but a tree. Which one is it?",
+        ]
+        .into_iter()
+        .map(|q| {
+            let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            let ids = tok.encode(text, false).expect("encodes").get_ids().to_vec();
+            let greedy = mummu::decode::SamplerOptions::greedy();
+            let out = pollster::block_on(m.generate(&ids, &[], 120, &greedy, &host, None, |_| std::ops::ControlFlow::Continue(()), None)).expect("answers");
+            eprintln!("  {:?}", tok.decode(&out.ids, true).expect("decodes"));
+            out.ids
+        })
+        .collect()
+    };
+    let want = answers(&Stored::open_gguf(&path, &host).expect("gguf loads"));
+    let mut m = Stored::open_pack(&path.with_file_name("pack"), &mummu::auto::file_id(&path), &host).expect("pack loads");
+    place::set_level(&mut m.graph, 0);
+    assert_eq!(answers(&m), want, "at the exact level");
+    for level in [1, 2] {
+        place::set_level(&mut m.graph, level);
+        eprintln!("{}", place::describe_placement(&m.graph).expect("placed"));
+        let got = answers(&m);
+        for (ids, word) in got.iter().zip(["Paris", "oak"]) {
+            let text = tok.decode(ids, true).expect("decodes").to_lowercase();
+            assert!(text.contains(&word.to_lowercase()), "level {level}: {text}");
+        }
     }
 }

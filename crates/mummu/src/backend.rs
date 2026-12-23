@@ -1352,29 +1352,6 @@ pub fn return_memory(device: &burn::tensor::Device) {
     let _ = burn::tensor::Device::sync(device);
 }
 
-/// The most bytes an accelerator's pool held at the end of a prefill since
-/// the last [`take_pool_peak`] — the high-water a request's working set
-/// reached, which a reading after the request can miss: a batch hands its
-/// emptied pages back between the prefill and the request's end.
-static POOL_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Note `device`'s pool as a prefill ends (see [`take_pool_peak`]). A no-op
-/// on the host. Waits for the device's queued work, so once per prefill.
-pub fn note_pool_peak(device: &burn::tensor::Device) {
-    if is_flex(device) {
-        return;
-    }
-    if let Some(u) = device.memory_pool_usage() {
-        POOL_PEAK.fetch_max(u.bytes_reserved, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-/// The pool's prefill high-water since the last call, and reset it.
-#[must_use]
-pub fn take_pool_peak() -> u64 {
-    POOL_PEAK.swap(0, std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Run `f` with `device`'s allocations persistent: each one exact-size and
 /// its own driver allocation, freed only by an explicit cleanup — on the
 /// host, as is.

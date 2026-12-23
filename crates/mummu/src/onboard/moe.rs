@@ -163,21 +163,6 @@ fn pool_of_folded(
     pool
 }
 
-/// Give row `layer` of `pool` other whole weights for the same neurons (the
-/// layer moved to another device or level): its views are made again over
-/// them, its far tier and settings stay.
-pub(crate) fn replace_whole(pool: &ExpertPool, layer: usize, whole: ExpertWeights, folds: Option<LayerHadamard>) {
-    // Every unit with ranges is a view into the whole weights: a dense FFN's
-    // clusters, or a routed row's shared expert.
-    for e in 0..pool.row_len(layer) {
-        let neurons: Option<Vec<usize>> = pool.home(layer, e).view_ranges().map(|r| r.iter().cloned().flatten().collect());
-        if let Some(n) = neurons {
-            pool.swap(layer, e, Arc::new(ClusterView::new(&whole, &n)));
-        }
-    }
-    pool.set_whole_folded(layer, whole, folds);
-}
-
 /// Join units held elsewhere (`far[layer]`: a partitioned FFN's remote
 /// clusters) to `g`'s dense FFN rows as their far tier.
 pub(crate) fn attach_far(g: &mut Graph, far: &[Vec<Arc<dyn ExpertExec>>]) {

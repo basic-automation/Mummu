@@ -26,6 +26,7 @@ pub mod mtp;
 pub mod place;
 pub mod pool;
 pub mod rehome;
+pub mod source;
 pub mod static_step;
 pub mod teacher;
 pub mod run;
