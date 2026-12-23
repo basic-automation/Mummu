@@ -855,7 +855,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
     if crate::flex::switches::half_prefill_forced() {
         return true;
     }
-    let shape = path_shape("attention-mma-v1", query, k_all, mask.is_some(), causal);
+    let shape = path_shape("attention-mma-v2", query, k_all, mask.is_some(), causal);
     path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), false, |c, t| {
         let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.causal);
         // NaN or overflow anywhere makes the f32 sum non-finite.

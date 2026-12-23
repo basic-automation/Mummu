@@ -202,7 +202,14 @@ impl ExpertWeights {
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
         use super::linear::project_param;
-        let acts = super::linear::swiglu_param(x, &self.gate, &self.up);
+        if let Some(y) = super::kquant::swiglu_tiled(&x, [&self.gate, &self.up, &self.down]) {
+            return y;
+        }
+        let acts = {
+            let _s = crate::prof::scope("ffn.gate_up");
+            super::linear::swiglu_param(x, &self.gate, &self.up)
+        };
+        let _s = crate::prof::scope("ffn.down");
         project_param(acts, &self.down)
     }
 

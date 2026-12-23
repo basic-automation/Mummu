@@ -120,7 +120,7 @@ mod cube_impl {
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::Shape;
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
-    use cubecl::cmma;
+    use cubecl::cmma::{self, MmaDefinition};
     use cubecl::prelude::*;
 
     /// Masked-out score (finite: `exp(masked - max)` must not be `0·∞`).
@@ -587,6 +587,347 @@ mod cube_impl {
         }
     }
 
+    /// `k` `[h, kv, hd]` as f16, and `v` as f16 with keys and head dimensions
+    /// swapped, `[h, hd, kvp]`: the order [`mma_tiles_kernel`]'s operands are
+    /// read in. `kvp` is `kv` rounded up to whole 16-key tiles. Within a tile
+    /// the four keys lane `t` of a quad multiplies (`2t, 2t+1, 2t+8, 2t+9`)
+    /// lie together.
+    #[cube(launch)]
+    fn kv_prep_kernel(
+        k: &Tensor<Vector<f32, Const<4>>>,
+        v: &Tensor<f32>,
+        k16: &mut Tensor<Vector<half::f16, Const<4>>>,
+        v16: &mut Tensor<Vector<half::f16, Const<4>>>,
+        kv: u32,
+        kvp: u32,
+        #[comptime] hd: usize,
+    ) {
+        let kv = usize::cast_from(kv);
+        let kvp = usize::cast_from(kvp);
+        let id = ABSOLUTE_POS;
+        if id < k16.len() {
+            k16[id] = Vector::cast_from(k[id]);
+        }
+        if id < v16.len() {
+            let c = id % (kvp / 4);
+            let row = id / (kvp / 4);
+            let d = row % hd;
+            let h = row / hd;
+            let key = c / 4 * 16 + c % 4 * 2;
+            let mut out = Vector::<half::f16, Const<4>>::new(half::f16::new(0.0f32));
+            #[unroll]
+            for e in 0..4usize {
+                let j = key + comptime!(e / 2 * 8 + e % 2);
+                if j < kv {
+                    out.insert(e, half::f16::cast_from(v[(h * kv + j) * hd + d]));
+                }
+            }
+            v16[id] = out;
+        }
+    }
+
+    /// Reduce over the four lanes of each quad.
+    #[cube]
+    fn quad_max(v: f32) -> f32 {
+        let a = f32::max(v, plane_shuffle_xor(v, 1u32));
+        f32::max(a, plane_shuffle_xor(a, 2u32))
+    }
+    #[cube]
+    fn quad_sum(v: f32) -> f32 {
+        let a = v + plane_shuffle_xor(v, 1u32);
+        a + plane_shuffle_xor(a, 2u32)
+    }
+
+    /// The tensor-core kernel with everything that belongs to a row in
+    /// registers. A plane owns 16 query rows (numbered as in
+    /// [`flash_kernel`]): their queries are `mma` operands from the start of
+    /// the block to its end, the scores come back as accumulators, and since
+    /// an accumulator gives a lane the same rows and keys as a left operand
+    /// takes, the probabilities are the operand of the value product as they
+    /// are. Only the K and V of a key tile (`kt` keys) are staged, once for
+    /// the workgroup, already in the operands' order ([`kv_prep_kernel`]).
+    #[cube(launch)]
+    #[allow(clippy::too_many_arguments)]
+    fn mma_tiles_kernel(
+        q: &Tensor<Vector<f32, Const<4>>>,
+        k: &Tensor<Vector<half::f16, Const<4>>>,
+        v: &Tensor<Vector<half::f16, Const<4>>>,
+        out: &mut Tensor<f32>,
+        scale: f32,
+        group: u32,
+        t: u32,
+        kv: u32,
+        kvp: u32,
+        #[comptime] hd: usize,
+        #[comptime] planes: usize,
+        #[comptime] kt: usize,
+        #[comptime] causal: bool,
+    ) {
+        let def = MmaDefinition::<half::f16, half::f16, f32>::new(16usize, 8usize, 16usize);
+        let group = usize::cast_from(group);
+        let t = usize::cast_from(t);
+        let kv = usize::cast_from(kv);
+        let kvp = usize::cast_from(kvp);
+        let past = kv - t;
+        let rows = t * group;
+        let lane = usize::cast_from(UNIT_POS_X);
+        let plane = usize::cast_from(UNIT_POS_Y);
+        let unit = plane * 32 + lane;
+        let n_units = comptime!(planes * 32);
+        // The lane's place in its quad, and the quad.
+        let tl = lane % 4;
+        let quad = lane / 4;
+        let bkv = usize::cast_from(CUBE_POS_Y);
+        let r0 = usize::cast_from(CUBE_POS_X) * comptime!(planes * 16);
+        // Rows of 4-value words, padded so that the eight rows one load
+        // touches lie in different banks.
+        let kw = comptime!(hd / 4);
+        let kp = comptime!(hd / 4 + 4);
+        let vw = comptime!(kt / 4);
+        let vp = comptime!(kt / 4 + 4);
+        let mut ks = Shared::<[Vector<half::f16, Const<4>>]>::new_slice(comptime!(kt * (hd / 4 + 4)));
+        let mut vs = Shared::<[Vector<half::f16, Const<4>>]>::new_slice(comptime!(hd * (kt / 4 + 4)));
+
+        // This lane's two rows: their place in the output, the keys they see.
+        let mut place = Array::<usize>::new(2usize);
+        let mut lim = Array::<usize>::new(2usize);
+        let mut live = Array::<bool>::new(2usize);
+        let mut m = Array::<f32>::new(2usize);
+        let mut l = Array::<f32>::new(2usize);
+        #[unroll]
+        for h in 0..2usize {
+            let r = r0 + plane * 16 + 8 * h + quad;
+            let ok = r < rows;
+            let r = select(ok, r, 0usize);
+            let i = r / group;
+            place[h] = ((bkv * group + r % group) * t + i) * hd;
+            live[h] = ok;
+            let mut see = kv;
+            if comptime!(causal) {
+                see = past + i + 1;
+            }
+            lim[h] = see;
+            m[h] = NEG;
+            l[h] = 0.0f32;
+        }
+        let mut qa = Sequence::<Array<Vector<half::f16, Const<2>>>>::new();
+        #[unroll]
+        for c in 0..comptime!(hd / 16) {
+            let mut a = Array::<Vector<half::f16, Const<2>>>::new(4usize);
+            #[unroll]
+            for h in 0..2usize {
+                let x = q[place[h] / 4 + 4 * c + tl];
+                #[unroll]
+                for i in 0..2usize {
+                    let mut e = Vector::<half::f16, Const<2>>::empty();
+                    e.insert(0usize, half::f16::cast_from(x.extract(comptime!(2 * i)) * scale));
+                    e.insert(1usize, half::f16::cast_from(x.extract(comptime!(2 * i + 1)) * scale));
+                    a[comptime!(2 * i + h)] = e;
+                }
+            }
+            qa.push(a);
+        }
+        let mut o = Sequence::<Array<Vector<f32, Const<1>>>>::new();
+        #[unroll]
+        for _ in 0..comptime!(hd / 8) {
+            let mut a = Array::<Vector<f32, Const<1>>>::new(4usize);
+            #[unroll]
+            for i in 0..4usize {
+                a[i] = Vector::new(0.0f32);
+            }
+            o.push(a);
+        }
+
+        // The keys the workgroup's last row sees.
+        let mut k_end = kv;
+        if comptime!(causal) {
+            let end = r0 + comptime!(planes * 16);
+            let last = select(end < rows, end, rows) - 1;
+            k_end = past + last / group + 1;
+        }
+        let kbase = bkv * kv * kw;
+        let vbase = bkv * hd * (kvp / 4);
+
+        let mut j0 = 0usize;
+        while j0 < k_end {
+            // The last tile's operands are read before this one is staged.
+            sync_cube();
+            let mut e = unit;
+            while e < comptime!(kt * hd / 4) {
+                let j = e / kw;
+                let c = e % kw;
+                let mut x = Vector::<half::f16, Const<4>>::new(half::f16::new(0.0f32));
+                if j0 + j < kv {
+                    x = k[kbase + (j0 + j) * kw + c];
+                }
+                ks[j * kp + c] = x;
+                let d = e / vw;
+                let c = e % vw;
+                let mut x = Vector::<half::f16, Const<4>>::new(half::f16::new(0.0f32));
+                if j0 / 4 + c < kvp / 4 {
+                    x = v[vbase + d * (kvp / 4) + j0 / 4 + c];
+                }
+                vs[d * vp + c] = x;
+                e += n_units;
+            }
+            sync_cube();
+
+            // Scores: 16 rows by `kt` keys.
+            let mut s = Sequence::<Array<Vector<f32, Const<1>>>>::new();
+            #[unroll]
+            for b in 0..comptime!(kt / 8) {
+                let mut a = Array::<Vector<f32, Const<1>>>::new(4usize);
+                #[unroll]
+                for i in 0..4usize {
+                    a[i] = Vector::new(0.0f32);
+                }
+                #[unroll]
+                for c in 0..comptime!(hd / 16) {
+                    let rb = operand(ks[(8 * b + quad) * kp + 4 * c + tl]);
+                    def.execute_inplace(qa.index(c), &rb, &mut a);
+                }
+                s.push(a);
+            }
+
+            // Online softmax over the tile.
+            let mut corr = Array::<f32>::new(2usize);
+            #[unroll]
+            for h in 0..2usize {
+                let mut mx = f32::new(NEG);
+                #[unroll]
+                for b in 0..comptime!(kt / 8) {
+                    #[unroll]
+                    for i in 0..2usize {
+                        let j = j0 + 8 * b + 2 * tl + i;
+                        let x = select(j < lim[h], s.index(b)[comptime!(2 * h + i)].extract(0usize), f32::new(NEG));
+                        s.index_mut(b)[comptime!(2 * h + i)] = Vector::new(x);
+                        mx = f32::max(mx, x);
+                    }
+                }
+                let new = f32::max(m[h], quad_max(mx));
+                corr[h] = f32::exp(m[h] - new);
+                m[h] = new;
+                let mut sum = 0.0f32;
+                #[unroll]
+                for b in 0..comptime!(kt / 8) {
+                    #[unroll]
+                    for i in 0..2usize {
+                        let j = j0 + 8 * b + 2 * tl + i;
+                        let x = select(j < lim[h], f32::exp(s.index(b)[comptime!(2 * h + i)].extract(0usize) - new), 0.0f32);
+                        s.index_mut(b)[comptime!(2 * h + i)] = Vector::new(x);
+                        sum += x;
+                    }
+                }
+                l[h] = l[h] * corr[h] + quad_sum(sum);
+            }
+
+            // Values: the tile's probabilities as they lie.
+            let mut pa = Sequence::<Array<Vector<half::f16, Const<2>>>>::new();
+            #[unroll]
+            for b in 0..comptime!(kt / 16) {
+                let mut a = Array::<Vector<half::f16, Const<2>>>::new(4usize);
+                #[unroll]
+                for x in 0..2usize {
+                    #[unroll]
+                    for h in 0..2usize {
+                        let mut e = Vector::<half::f16, Const<2>>::empty();
+                        e.insert(0usize, half::f16::cast_from(s.index(comptime!(2 * b + x))[comptime!(2 * h)].extract(0usize)));
+                        e.insert(1usize, half::f16::cast_from(s.index(comptime!(2 * b + x))[comptime!(2 * h + 1)].extract(0usize)));
+                        a[comptime!(2 * x + h)] = e;
+                    }
+                }
+                pa.push(a);
+            }
+            #[unroll]
+            for d in 0..comptime!(hd / 8) {
+                #[unroll]
+                for i in 0..4usize {
+                    let x = o.index(d)[i].extract(0usize) * corr[comptime!(i / 2)];
+                    o.index_mut(d)[i] = Vector::new(x);
+                }
+                #[unroll]
+                for b in 0..comptime!(kt / 16) {
+                    let rb = operand(vs[(8 * d + quad) * vp + 4 * b + tl]);
+                    def.execute_inplace(pa.index(b), &rb, o.index_mut(d));
+                }
+            }
+            j0 += kt;
+        }
+
+        #[unroll]
+        for d in 0..comptime!(hd / 8) {
+            #[unroll]
+            for i in 0..4usize {
+                if live[comptime!(i / 2)] {
+                    out[place[comptime!(i / 2)] + 8 * d + 2 * tl + comptime!(i % 2)] = o.index(d)[i].extract(0usize) / l[comptime!(i / 2)];
+                }
+            }
+        }
+    }
+
+    /// A staged word as the lane's right operand.
+    #[cube]
+    fn operand(x: Vector<half::f16, Const<4>>) -> Array<Vector<half::f16, Const<2>>> {
+        let mut b = Array::<Vector<half::f16, Const<2>>>::new(2usize);
+        #[unroll]
+        for i in 0..2usize {
+            let mut e = Vector::<half::f16, Const<2>>::empty();
+            e.insert(0usize, x.extract(comptime!(2 * i)));
+            e.insert(1usize, x.extract(comptime!(2 * i + 1)));
+            b[i] = e;
+        }
+        b
+    }
+
+    /// One tensor-core launch. `cfg`: `[planes, keys per tile, 0]` for
+    /// [`mma_tiles_kernel`], `[4, 0, 0]` for [`mma_flash_kernel`].
+    fn launch_mma<R: CubeRuntime>(q: &CubeTensor<R>, k: &CubeTensor<R>, v: &CubeTensor<R>, out: &CubeTensor<R>, scale: f32, dims: (usize, usize, usize, usize, usize), causal: bool, cfg: [u32; 3]) {
+        let (bnh, t, bnkv, kv, hd) = dims;
+        let (planes, kt) = (cfg[0], cfg[1] as usize);
+        let group = bnh / bnkv;
+        let client = q.client.clone();
+        let count = CubeCount::Static(u32::try_from((t * group).div_ceil(planes as usize * 16)).expect("blocks fit u32"), u32::try_from(bnkv).expect("heads fit u32"), 1);
+        let dim = CubeDim::new_2d(32, planes);
+        let (q, k, v, out) = (q.clone(), k.clone(), v.clone(), out.clone().into_tensor_arg());
+        if kt == 0 {
+            mma_flash_kernel::launch::<R>(&client, count, dim, q.into_tensor_arg(), k.into_tensor_arg(), v.into_tensor_arg(), out, scale, group as u32, t as u32, kv as u32, hd as u32, planes, causal);
+            return;
+        }
+        let kvp = kv.next_multiple_of(16);
+        let half = |shape: Shape| empty_device::<R, half::f16>(client.clone(), q.device.clone(), shape);
+        let (k16, v16) = (half(Shape::new([bnkv, kv, hd])), half(Shape::new([bnkv, hd, kvp])));
+        kv_prep_kernel::launch::<R>(
+            &client,
+            CubeCount::Static(u32::try_from((bnkv * kvp * hd / 4).div_ceil(256)).expect("units fit u32"), 1, 1),
+            CubeDim::new_1d(256),
+            k.into_tensor_arg(),
+            v.into_tensor_arg(),
+            k16.clone().into_tensor_arg(),
+            v16.clone().into_tensor_arg(),
+            kv as u32,
+            kvp as u32,
+            hd,
+        );
+        mma_tiles_kernel::launch::<R>(
+            &client,
+            count,
+            dim,
+            q.into_tensor_arg(),
+            k16.into_tensor_arg(),
+            v16.into_tensor_arg(),
+            out,
+            scale,
+            group as u32,
+            t as u32,
+            kv as u32,
+            kvp as u32,
+            hd,
+            planes as usize,
+            kt,
+            causal,
+        );
+    }
+
     /// (planes, rows per plane, splits).
     type Config = (u32, u32, u32);
     type Key = (String, usize, usize, usize, usize, usize, bool);
@@ -755,6 +1096,9 @@ mod cube_impl {
     /// Allocates a launch's buffers and returns the launch over them.
     type MakeRun = Box<dyn Fn() -> Box<dyn Fn(Config)> + Send>;
 
+    /// The tensor-core launches worth timing ([`launch_mma`]).
+    const MMA_LAUNCHES: [pick::Config; 5] = [[8, 32, 0], [4, 32, 0], [8, 64, 0], [4, 64, 0], [4, 0, 0]];
+
     impl<R: CubeRuntime> AttnGpuOps for CubeBackend<R> {
         fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
             let q = into_contiguous(q);
@@ -788,26 +1132,36 @@ mod cube_impl {
             let [_, nkv, kv, _] = k.meta.shape().dims::<4>();
             let client = q.client.clone();
             let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, nh, t, hd]));
-            let group = nh / nkv;
-            let rows = t * group;
-            let planes = 4u32;
-            let br = (planes * 16) as usize;
-            mma_flash_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(rows.div_ceil(br)).expect("blocks fit u32"), u32::try_from(b * nkv).expect("heads fit u32"), 1),
-                CubeDim::new_2d(32, planes),
-                q.into_tensor_arg(),
-                k.into_tensor_arg(),
-                v.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                scale,
-                group as u32,
-                t as u32,
-                kv as u32,
-                hd as u32,
-                planes,
-                causal,
-            );
+            let dims = (b * nh, t, b * nkv, kv, hd);
+            let shape = pick::Shape {
+                kernel: "attention-mma-tiles-v1",
+                device: format!("{:?}", q.device),
+                dims: [hd, nh / nkv, bucket(t), bucket(kv), b * nkv, usize::from(causal), 0, 0],
+            };
+            let race = move |client: &ComputeClient<R>, timer: &pick::Timer<'_>, run: &dyn Fn(pick::Config)| {
+                let best = timer.fastest(MMA_LAUNCHES, 1, run, &|| {
+                    let _ = cubecl::future::block_on(client.sync());
+                })?;
+                if crate::auto::trace_on() {
+                    eprintln!("[mummu] mma attention hd {hd} group {} t={t} kv={kv}: {} planes, {} keys a tile at {:.3} ms", nh / nkv, best.0[0], best.0[1], best.1);
+                }
+                Some(best)
+            };
+            let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, dims, causal, c);
+            let (c, _) = pick::pick(&shape, || MMA_LAUNCHES[0], &|timer| race(&client, timer, &run), || {
+                let like = [&q, &k, &v, &out].map(Like::new);
+                let bytes = like.iter().map(Like::bytes).sum();
+                let client = client.clone();
+                pick::Later {
+                    bytes,
+                    long: false,
+                    race: Box::new(move |timer| {
+                        let [q, k, v, out] = like.each_ref().map(Like::make);
+                        race(&client, timer, &|c| launch_mma(&q, &k, &v, &out, scale, dims, causal, c))
+                    }),
+                }
+            });
+            run(c);
             out
         }
     }
