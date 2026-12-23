@@ -348,10 +348,15 @@ impl Graph {
         let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
         let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
-        if bytes(t) <= free {
+        // Beside weights that did not all fit, a piece is no larger than the
+        // reserve is made for: a larger one takes more, the reserve grows to
+        // what it took, and the next one finds that room free and grows too
+        // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
+        let most = if super::place::split(self) { super::place::PIECE } else { t };
+        if t <= most && bytes(t) <= free {
             return t;
         }
-        let mut c = t.next_power_of_two() / 2;
+        let mut c = (t.next_power_of_two() / 2).min(most.max(1));
         while c > 64 && bytes(c) > free {
             c /= 2;
         }

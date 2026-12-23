@@ -45,7 +45,7 @@ use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, 
 pub const IDLE_CTX: usize = 4096;
 
 /// The prompt piece the reserve covers.
-const PIECE: usize = 512;
+pub(super) const PIECE: usize = 512;
 
 /// Share of the card nothing plans on: other programs' growth and the
 /// allocator's rounding between two readings.

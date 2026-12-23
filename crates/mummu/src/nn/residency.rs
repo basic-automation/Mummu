@@ -310,3 +310,61 @@ impl ExpertPool {
         Some(y)
     }
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+    use crate::nn::kquant::{Kind, KQuantWeight, bank_params};
+    use crate::nn::moe::Routing;
+
+    /// A row whose residents are exchanged in place answers as it does from
+    /// home, by either path, and a reader of the old table sees the new one.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_exchanged_experts_answer_as_at_home() {
+        let (n, hidden, mid) = (8usize, 512usize, 256usize);
+        let host = crate::backend::cpu_device();
+        let gpu = crate::backend::cuda_device();
+        let bank = |kind: Kind, out: usize, inp: usize| {
+            let w = KQuantWeight::new(kind, n * out, inp, crate::nn::kquant::tests::blocks(kind, n * out, inp)).unwrap();
+            bank_params(&w, n, "exchange-test")
+        };
+        let (g, u, d) = (bank(Kind::Q5K, mid, hidden), bank(Kind::Q5K, mid, hidden), bank(Kind::Q6K, hidden, mid));
+        let tier = crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 };
+        let row: Vec<Arc<dyn ExpertExec>> = g
+            .into_iter()
+            .zip(u)
+            .zip(d)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .collect();
+        let pool = ExpertPool::new(vec![row]);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        let xt = Tensor::<2>::from_data(TensorData::new(x.clone(), [1, hidden]), (&gpu, DType::F32));
+        let mut routing = Routing { tokens: 1, per_expert: vec![(Vec::new(), Vec::new()); n] };
+        for (e, w) in [(1usize, 0.4f32), (5, 0.35), (6, 0.25)] {
+            routing.per_expert[e] = (vec![0], vec![w]);
+        }
+        let run = || pool.run_layer(0, xt.clone(), &routing).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let want = run();
+        let close = |got: &[f32], what: &str| {
+            let (num, den) = got.iter().zip(&want).fold((0f32, 0f32), |(n, d), (a, b)| (n + (a - b) * (a - b), d + b * b));
+            // The host rounds its activations to 8 bits, the card does not.
+            assert!((num / den).sqrt() < 2e-2, "{what}: {}", (num / den).sqrt());
+        };
+        pool.set_resident(0, &[0, 1, 2], &gpu).unwrap();
+        let moves = pool.moves();
+        let kept = pool.bank(0).unwrap();
+        close(&run(), "one of three resident");
+        for set in [[0u16, 5, 2], [1, 5, 6], [3, 4, 7]] {
+            assert!(pool.exchange(0, &set).is_some(), "{set:?}");
+            assert_eq!(kept.experts(), set, "the same bank");
+            let table = kept.table().unwrap().clone().into_data().convert::<i64>().try_into_vec::<i64>().unwrap();
+            for (e, &at) in table.iter().enumerate() {
+                assert_eq!(kept.slot(e).map_or(0, |s| s as i64 + 1), at, "expert {e}");
+            }
+            close(&run(), "after an exchange");
+        }
+        assert_eq!(pool.moves(), moves, "no recording is lost");
+        assert!(pool.exchange(0, &[1, 2]).is_none(), "another size is a new bank");
+    }
+}

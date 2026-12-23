@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
 
 use super::ir::{Block, Gate, Graph, RoutedFfn, StateKind};
-use super::run::{Exec, Slots, Until};
+use super::run::{Exec, Slots};
 use super::static_step::{GraphStatic, StaticSteps};
 use crate::capture::{StaticState as _, lock};
 use crate::nn::static_kv::{StepInputs, overwrite};

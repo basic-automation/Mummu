@@ -1031,7 +1031,8 @@ mod cube_impl {
         let i = ABSOLUTE_POS;
         if i < new.shape(0) * cols {
             let (r, c) = (i / cols, i % cols);
-            into[(usize::cast_from(at) + r) * into.stride(0) + c] = new[r * new.stride(0) + c];
+            let to = (usize::cast_from(at) + r) * into.stride(0) + c;
+            into[to] = new[r * new.stride(0) + c];
         }
         if i == 0 {
             done[0] = 1.0f32;
