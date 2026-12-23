@@ -8,16 +8,13 @@ use burn::tensor::{Device, Tensor, activation};
 
 use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
 
-/// A function of each value on its own.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What stands between the matrices of a feed-forward part without a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
     /// Exact (erf) `GELU`.
     Gelu,
     /// `GELU` through its tanh approximation.
     GeluTanh,
-    /// The value, times this below zero.
-    Leaky(f64),
-    Sigmoid,
 }
 
 impl Activation {
@@ -36,8 +33,6 @@ impl Activation {
         match self {
             Self::Gelu => activation::gelu(x),
             Self::GeluTanh => activation::gelu_approximate(x),
-            Self::Leaky(slope) => activation::leaky_relu(x, slope),
-            Self::Sigmoid => activation::sigmoid(x),
         }
     }
 }

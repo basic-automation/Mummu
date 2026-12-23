@@ -62,7 +62,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
     (
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
-        (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.table, x.passes),
+        (x.stem.clone(), x.norm, x.post, x.causal, x.positions),
     )
 }
 
@@ -154,7 +154,7 @@ fn answers(g: &Graph, plain: bool) -> Vec<f32> {
 fn encoders_are_found_and_built_like_any_model() {
     let _path = steady();
     let [enc, dec] = Toy::halves();
-    for t in [Toy::sentence(), Toy::shared(), enc, dec] {
+    for t in [Toy::sentence(), enc, dec] {
         let path = t.file(false);
         let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
         assert_eq!(told(&x), told(&t.x), "{}", t.arch);

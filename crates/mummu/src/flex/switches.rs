@@ -146,7 +146,7 @@ pub fn scoped<R>(p: Option<Arc<Profile>>, f: impl FnOnce() -> R) -> R {
 }
 
 // Every decision site must call this on the thread that `scoped` set up
-// (Graph::run, or the MoE fan-outs that re-install the
+// (Graph::run / WorkPool::run, or the MoE fan-outs that re-install the
 // profile on their workers). A read inside a rayon worker closure that was
 // not wrapped in `scoped` silently gets the untuned defaults `d`: move such
 // a read before the `par_iter`, or wrap the closure in
@@ -288,8 +288,7 @@ pub fn conv_kernel_knob(p: &Arc<Profile>) -> Switch {
 /// The host-path switches a graph on `device` exposes, writing `p`.
 /// `has_gdn`: the graph has a gated-delta-net block. Accelerator-resident
 /// graphs expose only the accelerator prefill switch ([`half_prefill_knob`]).
-/// The conv kernel has a knob of its own ([`conv_kernel_knob`]), offered
-/// where convs run in int8.
+/// The conv kernel is Kokoro's ([`conv_kernel_knob`]), not a graph's.
 pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool) -> Vec<Switch> {
     if !crate::backend::is_flex(device) {
         return if crate::nn::kquant_gpu::supported(device) { vec![half_prefill_knob(p)] } else { Vec::new() };

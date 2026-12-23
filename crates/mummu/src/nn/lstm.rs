@@ -12,7 +12,6 @@
 //! The input projection is one matmul on the device; the recurrence (tiny
 //! per-step matvecs) runs on the host, the two directions in parallel.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use burn::tensor::{Tensor, TensorData};
@@ -91,11 +90,6 @@ struct Reduced {
     fill: Vec<f32>,
 }
 
-/// Unit-pruning levels: fraction of hidden units kept.
-pub const KEEP: [f32; 5] = [1.0, 0.95, 0.9, 0.8, 0.7];
-/// Low-rank levels: rank as a fraction of the input width (0: full).
-pub const RANK: [f32; 4] = [0.0, 0.75, 0.5, 0.25];
-
 /// Calibration a reduced form is built from (cacheable).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 pub struct LstmCalib {
@@ -117,8 +111,6 @@ pub struct BiLstm {
     /// The reduced form in use (None: exact). Behind a lock so a knob can
     /// switch it on a shared model.
     reduced: RwLock<Option<Arc<Reduced>>>,
-    /// The levels in [`KEEP`] and [`RANK`] it was built for.
-    levels: [AtomicUsize; 2],
 }
 
 impl BiLstm {
@@ -126,13 +118,13 @@ impl BiLstm {
     /// `whh`: host `[2][H][4H]`.
     #[must_use]
     pub fn new(wih: Tensor<2>, b: Tensor<1>, whh: Vec<f32>, h: usize) -> Self {
-        Self { wih, b, whh: whh.into(), h, calib: None, stats: None, reduced: RwLock::new(None), levels: Default::default() }
+        Self { wih, b, whh: whh.into(), h, calib: None, stats: None, reduced: RwLock::new(None) }
     }
 
     /// [`Self::new`] over recurrent weights shared with another layer value.
     #[must_use]
     pub fn new_shared(wih: Tensor<2>, b: Tensor<1>, whh: Arc<[f32]>, h: usize) -> Self {
-        Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None), levels: Default::default() }
+        Self { wih, b, whh, h, calib: None, stats: None, reduced: RwLock::new(None) }
     }
 
     /// The exact layer's weights: input projection `[in, 8H]` (forward |
@@ -168,25 +160,6 @@ impl BiLstm {
             let var = s.sq.iter().zip(&mean).map(|(q, m)| ((q / n) as f32 - m * m).max(0.0)).collect();
             self.stats = Some(LstmCalib { mean, var });
         }
-    }
-
-    /// Switch to level `s` of [`KEEP`].
-    pub fn set_keep(&self, s: usize) {
-        self.levels[0].store(s, Ordering::Relaxed);
-        self.reduce();
-    }
-
-    /// Switch to level `s` of [`RANK`].
-    pub fn set_rank(&self, s: usize) {
-        self.levels[1].store(s, Ordering::Relaxed);
-        self.reduce();
-    }
-
-    fn reduce(&self) {
-        let [keep, rank] = [0, 1].map(|i| self.levels[i].load(Ordering::Relaxed));
-        let (keep, rank) = (KEEP[keep.min(KEEP.len() - 1)], RANK[rank.min(RANK.len() - 1)]);
-        let kept = (self.h as f32 * keep).round() as usize;
-        self.configure(kept, (rank > 0.0).then(|| (self.input_dim() as f32 * rank) as usize));
     }
 
     /// Keep `keep` units per direction (lowest-variance ones pruned) and,

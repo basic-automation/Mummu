@@ -77,13 +77,12 @@ impl Reference<'_> {
                     crate::nn::kquant::embed(e, ids.reshape([1, t]))
                 }
                 Block::Features => frames.clone().expect("a stem reads frames"),
-                Block::Conv { layer: c, .. } => {
+                Block::Conv(c) => {
                     let spec = c.spec();
                     let o = burn::tensor::ops::ConvOptions::new([spec.stride], [spec.pads().0], [spec.dilation], spec.groups);
                     burn::tensor::module::conv1d(x(0), c.weight(), c.bias(), o)
                 }
-                Block::Act(a) => a.apply(x(0)),
-                Block::Linear(l) => crate::nn::linear(l.inner(), x(0)),
+                Block::Gelu => activation::gelu(x(0)),
                 Block::Transpose => x(0).swap_dims(1, 2),
                 Block::PosEmbed { pos, types } => {
                     let x = x(0);
