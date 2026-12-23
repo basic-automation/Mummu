@@ -487,12 +487,17 @@ pub(super) fn before_request(m: &mut Loaded, ctx: usize, needs_tower: bool) {
 /// Whether weights moved.
 fn follow(m: &mut Loaded, yielded: bool) -> bool {
     let [host, card] = SETTLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).slowdowns();
-    let _work = crate::sysmon::DeviceWork::enter();
     let g = &mut m.lm.graph;
     mummu::home::HOME.run(|| {
         place::limit(g, if yielded { 0 } else { u64::MAX });
         place::pressed(g, host, card);
-        place::idle(g)
+        if !place::due(g) {
+            return false;
+        }
+        // Ours, not a co-tenant's; only now, or every look would hide what
+        // others do on the card in that second.
+        let _work = crate::sysmon::DeviceWork::enter();
+        place::after_request(g)
     })
 }
 

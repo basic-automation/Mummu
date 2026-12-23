@@ -1448,8 +1448,14 @@ pub fn after_request(g: &mut Graph) -> bool {
 /// nothing until the card's room changed by more than the guard, or enough
 /// tokens were counted to change what is hot.
 pub fn idle(g: &mut Graph) -> bool {
+    due(g) && after_request(g)
+}
+
+/// The look of [`idle`] alone: is there anything to follow? Touches no
+/// device.
+pub fn due(g: &mut Graph) -> bool {
     let pool = pool_of(g);
-    let due = with(g, |g, st| {
+    with(g, |g, st| {
         if st.racing.is_some() {
             return false;
         }
@@ -1481,8 +1487,8 @@ pub fn idle(g: &mut Graph) -> bool {
             }
         }
         due
-    });
-    due == Some(true) && after_request(g)
+    })
+    .unwrap_or(false)
 }
 
 fn trunk_held(st: &State) -> Vec<bool> {

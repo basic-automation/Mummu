@@ -918,6 +918,7 @@ mod tests {
     /// [`a_pack_is_placed_as_its_gguf_is`] on a card: all of it, part of it,
     /// none of it, and all of it again.
     #[test]
+    #[ignore = "needs a card no other test is filling: --ignored --test-threads 1 gpu_"]
     fn gpu_a_pack_and_its_gguf_share_a_card_alike() {
         use crate::onboard::place;
         if !crate::backend::inventory().has_gpu() || crate::vram::memory().is_none() {
