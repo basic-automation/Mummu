@@ -325,14 +325,15 @@ fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
     let (mut looks, mut gave_way) = (0, 0);
     loop {
         looks += 1;
-        assert!(looks < 100, "it ends");
+        assert!(looks < 1000, "it ends");
         // Somebody wants the model after a few forwards of every other look.
         let left = Cell::new(if looks % 2 == 1 { 3 } else { usize::MAX });
         let stop = || {
             left.set(left.get().saturating_sub(1));
             left.get() == 0
         };
-        if race.advance(&g, &stop).expect("advance") {
+        if let Some(n) = race.advance(&g, &stop).expect("advance") {
+            assert_eq!(g.host.micro_batch(), n);
             break;
         }
         gave_way += usize::from(left.get() == 0);
@@ -369,7 +370,7 @@ fn gpu_prompt_batch_picks_are_per_device() {
     let (g, race) = start(&cuda, false);
     let mut race = race.expect("no pick yet");
     assert_eq!(race.steps, [512, 1024], "what the decode drivers feed at most");
-    while !race.advance(&g, &|| false).expect("advance") {}
+    while race.advance(&g, &|| false).expect("advance").is_none() {}
     assert!(race.steps.contains(&g.host.device_batch()));
     let (next, none) = start(&cuda, true);
     assert!(none.is_none() && next.host.device_batch() == g.host.device_batch(), "the pick is there for the next load");
@@ -389,7 +390,8 @@ fn a_rejected_two_pass_head_leaves_no_copy() {
     let mut toy = Toy::plain();
     (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
     let path = toy.file(true);
-    let g = crate::disk::Stored::open_gguf(&path, &device).unwrap().graph;
+    let stored = crate::disk::Stored::open_gguf(&path, &device).unwrap();
+    let g = &stored.graph;
     let head = g.nodes.iter().find_map(|n| if let Block::Head(Head::Linear(l)) = &n.block { Some(l.weight.clone()) } else { None }).expect("a head of its own");
     assert!(coarse::fits(&head) && !coarse::held(&head));
     let knob = crate::flex::switches::two_pass_head_knob(&g.host).1;

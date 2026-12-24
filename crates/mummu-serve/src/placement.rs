@@ -506,16 +506,16 @@ fn race(m: &mut Loaded) {
             return;
         }
     }
-    // A prompt once begun is walked to its end, which can take a second: only
+    // One walk of a wide piece can take a second, more on the host: only
     // on a model left alone since its last answer (a request loads it and
     // wants it until then). A chat that never leaves such a gap still gets
     // the race below.
     if let Some(batch) = m.racing.batch.as_mut().filter(|_| super::Wanted::nobody_for(QUIET)) {
-        let _work = crate::sysmon::DeviceWork::enter();
+        let _work = (m.backend != BackendChoice::Cpu).then(crate::sysmon::DeviceWork::enter);
         match mummu::home::HOME.run(|| batch.advance(&m.lm.graph, &super::Wanted::any)) {
             // Another look first: the kernels it met may have races waiting.
-            Ok(false) => return,
-            Ok(true) => eprintln!("[mummu-serve] prompts are walked up to {} rows at a time", m.lm.graph.host.device_batch()),
+            Ok(None) => return,
+            Ok(Some(n)) => eprintln!("[mummu-serve] prompts are walked up to {n} rows at a time"),
             Err(e) => eprintln!("[mummu-serve] prompt batch race dropped: {e}"),
         }
         m.racing.batch = None;
@@ -653,6 +653,12 @@ fn tick() {
             return;
         }
         if m.backend == BackendChoice::Cpu {
+            // Nothing moves, but it has races of its own.
+            if !m.racing.is_empty()
+                && let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| race(m)))
+            {
+                failure = Some((key.display().to_string(), m.backend, crate::recovery::payload_text(&*p)));
+            }
             return;
         }
         if place::held(&m.lm.graph).is_none() {

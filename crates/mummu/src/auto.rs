@@ -1471,18 +1471,20 @@ pub fn tune_graph(
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
     let picks = tune_graph_settings(graph, id, &prompt, device)?;
+    // On the knobs as picked: the prefill arms decide what a row costs.
+    if let Some(race) = BatchRace::start(graph, id, &prompt, device) {
+        race.finish(graph)?;
+    }
     // And on an accelerator, whether decode replays the captured static
     // step (`capture::generate_auto`) or runs the ordinary one.
     if !crate::backend::is_flex(device) {
-        if let Some(race) = BatchRace::start(graph, id, &prompt, device) {
-            race.finish(graph)?;
-        }
         crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
     }
     Ok(picks)
 }
 
-/// [`tune_graph`] short of the captured-step race.
+/// [`tune_graph`] short of the races a server leaves for idle time
+/// ([`Races`]).
 fn tune_graph_settings(
     graph: &mut crate::onboard::Graph,
     id: &str,
@@ -1500,8 +1502,6 @@ fn tune_graph_settings(
     }
     let picks = tune_graph_knobs(graph, id, prompt.to_vec(), device)?;
     if crate::backend::is_flex(device) {
-        // On the knobs as picked: the prefill arms decide what a row costs.
-        tune_micro_batch(graph, id, prompt, device)?;
         tune_team(graph, id, prompt, device)?;
     }
     // Then speculation's lossy acceptance, on the weights as tuned.
@@ -1518,11 +1518,12 @@ fn tune_graph_settings(
 /// `queue` puts the full tune in the background ([`crate::init`]) unless one
 /// is already pending, and `graph` serves exact settings until the next load.
 ///
-/// The races of the served copy itself (accelerators only) never run here: on
+/// The races of the served copy itself never run here: on
 /// a busy machine the captured step's held a model's first answer back for
 /// nine minutes. Those without a cached verdict are returned, for the caller
-/// to advance while nothing wants the model; whole prompts and the ordinary
-/// step serve meanwhile.
+/// to advance while nothing wants the model; the default walk and the ordinary
+/// step serve meanwhile. How a prompt is best walked depends on the knobs, so
+/// weights not tuned yet leave that race to the load that has them.
 ///
 /// # Errors
 /// The sample fails.
@@ -1534,18 +1535,17 @@ pub fn tune_served(
     queue: impl FnOnce(),
 ) -> Result<Races, String> {
     let split = crate::onboard::place::split(graph);
+    let mut batch = None;
     if knobs_cached(&graph_key(id, split)) {
         tune_graph_settings(graph, id, &prompt, device)?;
+        batch = BatchRace::start(graph, id, &prompt, device);
     } else if !split && !background_pending(id) {
         queue();
     }
     if crate::backend::is_flex(device) {
-        return Ok(Races::default());
+        return Ok(Races { batch, step: None });
     }
-    Ok(Races {
-        batch: BatchRace::start(graph, id, &prompt, device),
-        step: crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err(),
-    })
+    Ok(Races { batch, step: crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err() })
 }
 
 /// The graph's host pools: the fastest of pinned pools over the fastest
@@ -1667,57 +1667,57 @@ fn tune_team(
     Ok(())
 }
 
-/// Race the host prompt micro-batch
-/// ([`crate::flex::switches::MICRO_BATCH_STEPS`]; see [`BatchRace`]) here
-/// and now. Left alone in the idle-priority background, like the thread
-/// counts.
-fn tune_micro_batch(
-    graph: &crate::onboard::Graph,
-    id: &str,
-    prompt: &[u32],
-    device: &burn::tensor::Device,
-) -> Result<(), String> {
-    if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
-        return Ok(());
-    }
-    BatchRace::start(graph, id, prompt, device).map_or(Ok(()), |race| race.finish(graph))
-}
-
 /// The race of how many prompt rows one forward walks the graph with at a
 /// time: [`crate::flex::switches::MICRO_BATCH_STEPS`] on the host,
 /// [`crate::flex::switches::DEVICE_BATCH_STEPS`] on an accelerator, up to the
 /// pieces the decode drivers cut a prompt into
 /// ([`crate::decode::prefill_chunk_len`]). Lossless (the same rows in smaller
-/// walks), so time alone decides: a prompt of the widest size, best of two
-/// rounds, a size more than [`RACE_CLEAR_GAP`] behind after the first is out.
-/// Cached per weights x device x machine; what was timed on a busy machine
-/// serves until a quiet load times it again.
+/// walks), so time alone decides.
 ///
-/// It runs in pieces ([`Self::advance`]), so that a server can race it while
-/// nobody wants the model.
+/// One piece weeds out the sizes more than [`RACE_CLEAR_GAP`] behind. The
+/// rest take turns over a prompt of [`Self::ROWS`], most of which reads
+/// cached rows as a first piece does not, until one is resolved ahead of the
+/// others or [`Self::ROUNDS`] are over; then the best median has it. (The
+/// best of two first pieces changed its mind between two runs of the same
+/// code, and long prompts lost 8%.)
+///
+/// Cached per weights x device x machine; what was timed on a busy machine
+/// serves until a quiet load times it again. It runs in pieces
+/// ([`Self::advance`]), so that a server can race it while nobody wants the
+/// model.
 #[derive(Debug)]
 pub struct BatchRace {
     pub(crate) key: String,
     device: burn::tensor::Device,
     pub(crate) steps: Vec<usize>,
-    /// The timed prompt.
+    /// The timed prompt, and the piece of it a driver feeds at once.
     long: Vec<u32>,
+    chunk: usize,
     warm: bool,
-    /// Runs timed so far: size `n % steps` in round `n / steps`.
-    at: usize,
-    times: Vec<f64>,
+    /// Seconds of the first piece, size by size.
+    first: Vec<f64>,
+    /// Seconds of the whole prompt in every round, by size.
+    times: Vec<Vec<f64>>,
+    /// Sizes (places in `steps`) still in the race.
+    left: Vec<usize>,
     busy: bool,
 }
 
 impl BatchRace {
-    /// Rounds a size is timed in.
-    const ROUNDS: usize = 2;
+    /// Rows of the timed prompt: a long one, as sessions time them.
+    const ROWS: usize = 4096;
+    /// Fewest and most rounds over it.
+    const ROUNDS: (usize, usize) = (3, 7);
 
     /// Applies the size this machine has for the weights `id` on `device`,
     /// and returns the race still to be run: there is none yet, or it was
     /// timed while the machine was busy and it is not now. `None`: nothing to
-    /// race.
+    /// race. Left alone in the idle-priority background, like the thread
+    /// counts.
     fn start(graph: &crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Option<Self> {
+        if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+            return None;
+        }
         Self::start_on(graph, id, prompt, device, machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get)))
     }
 
@@ -1727,15 +1727,14 @@ impl BatchRace {
         let host = crate::backend::is_flex(device);
         // A model whose weights are not all on the card keeps its placement's
         // piece size.
-        if off || prompt.is_empty() || (!host && crate::onboard::place::split(graph)) || !(host || graph.advances_in_pieces()) {
+        if off || prompt.is_empty() || !(host || graph.advances_in_pieces()) || (!host && crate::onboard::place::split(graph)) {
             return None;
         }
-        let (longest, steps) = Self::sizes(host, crate::decode::prefill_chunk_len(), graph.max_positions);
-        let key = if host {
-            format!("micro-batch-v1-{id}-{}", crate::persist::cpu_fingerprint())
-        } else {
-            format!("device-batch-v2-{id}-{longest}-{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint())
-        };
+        let rows = Self::ROWS.min(graph.max_positions.unwrap_or(usize::MAX));
+        let chunk = crate::decode::prefill_chunk_len().min(rows);
+        let steps = Self::sizes(host, chunk);
+        let machine = if host { crate::persist::cpu_fingerprint() } else { crate::persist::machine_fingerprint().to_string() };
+        let key = format!("prompt-batch-v1-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
         if let Some((n, was_busy)) = crate::persist::read(&key).as_deref().and_then(|v| Self::saved(v, &steps)) {
             Self::set(graph, host, n);
             if !was_busy || busy {
@@ -1745,19 +1744,19 @@ impl BatchRace {
         if steps.len() < 2 {
             return None;
         }
-        let long = prompt.iter().copied().cycle().take(longest).collect();
-        Some(Self { key, device: device.clone(), times: vec![f64::MAX; steps.len()], steps, long, warm: false, at: 0, busy })
+        let long = prompt.iter().copied().cycle().take(rows).collect();
+        let mut race = Self { key, device: device.clone(), steps, long, chunk, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy };
+        race.restart();
+        Some(race)
     }
 
-    /// Rows of the timed prompt and the sizes worth timing on it: a size past
-    /// what one forward is ever given is that forward whole, and one of them
-    /// is enough.
-    fn sizes(host: bool, chunk: usize, positions: Option<usize>) -> (usize, Vec<usize>) {
+    /// The sizes worth timing on pieces of `chunk` rows: one of those that
+    /// hold a piece whole is enough.
+    fn sizes(host: bool, chunk: usize) -> Vec<usize> {
         use crate::flex::switches::{DEVICE_BATCH_STEPS, MICRO_BATCH_STEPS};
         let all: &[usize] = if host { &MICRO_BATCH_STEPS } else { &DEVICE_BATCH_STEPS };
-        let longest = chunk.min(all[all.len() - 1]).min(positions.unwrap_or(usize::MAX));
-        let smaller = all.iter().take_while(|&&n| n < longest).count();
-        (longest, all[..all.len().min(smaller + 1)].to_vec())
+        let smaller = all.iter().take_while(|&&n| n < chunk).count();
+        all[..all.len().min(smaller + 1)].to_vec()
     }
 
     /// `"<rows>"`, or `"<rows> busy"` timed on a busy machine.
@@ -1771,79 +1770,129 @@ impl BatchRace {
         if host { graph.host.set_micro_batch(n) } else { graph.host.set_device_batch(n) }
     }
 
-    /// Start over: `graph`'s weights moved, so what was timed no longer holds.
+    /// Start over: the graph's weights moved, so what was timed no longer
+    /// holds.
     pub fn restart(&mut self) {
-        (self.warm, self.at) = (false, 0);
-        self.times.fill(f64::MAX);
+        self.warm = false;
+        self.first.clear();
+        self.times = vec![Vec::new(); self.steps.len()];
+        self.left = (0..self.steps.len()).collect();
     }
 
     /// Run on: the warm-up (the kernels each size meets first are raced
-    /// around it), then the timed runs, until `stop` says so. It is asked
-    /// between two forwards; the run it interrupts is run again. Whether the
-    /// race is over: until then `graph` walks as it did before.
+    /// around it), then the timed passes, until `stop` says so. It is asked
+    /// at every walk of the graph; the pass it interrupts is run again.
+    /// `Some`: the size it settled on, set and saved. Until then `graph`
+    /// walks as it did before.
     ///
     /// # Errors
-    /// A forward fails: nothing is cached.
-    pub fn advance(&mut self, graph: &crate::onboard::Graph, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+    /// A forward fails, or the model's weights are no longer together on the
+    /// card and its placement sets the pieces: nothing is cached.
+    pub fn advance(&mut self, graph: &crate::onboard::Graph, stop: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
         let host = crate::backend::is_flex(&self.device);
         if !host && crate::onboard::place::split(graph) {
-            return Ok(true); // moved apart since: its placement sets the pieces
+            return Err("the weights are on two devices now".into());
         }
         let before = if host { graph.host.micro_batch() } else { graph.host.device_batch() };
         let r = self.piece(graph, host, stop);
-        match &r {
-            Ok(Some(n)) => {
-                Self::set(graph, host, *n);
-                if trace_on() {
-                    eprintln!("auto: graph prompt micro-batch {:?} -> {n}", self.steps.iter().zip(&self.times).collect::<Vec<_>>());
-                }
-                crate::persist::write(&self.key, &format!("{n}{}", if self.busy { " busy" } else { "" }));
+        if let Ok(Some(n)) = r {
+            Self::set(graph, host, n);
+            if trace_on() {
+                eprintln!("auto: graph prompt micro-batch {:?}: first piece {:?} s, {} rows {:?} s -> {n}", self.steps, self.first, self.long.len(), self.times);
             }
-            _ => Self::set(graph, host, before),
+            crate::persist::write(&self.key, &format!("{n}{}", if self.busy { " busy" } else { "" }));
+        } else {
+            Self::set(graph, host, before);
         }
-        r.map(|n| n.is_some())
+        r
     }
 
-    /// The winner, once every run is timed.
-    fn piece(&mut self, graph: &crate::onboard::Graph, host: bool, stop: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
+    /// Seconds the first `rows` of the prompt take `n` at a time, fed as the
+    /// decode drivers feed them; `None`: stopped.
+    fn pass(&self, graph: &crate::onboard::Graph, host: bool, rows: usize, n: usize, stop: &dyn Fn() -> bool) -> Result<Option<f64>, String> {
         use crate::models::CausalLm as _;
-        let run = |n: usize| -> Result<Option<f64>, String> {
+        Self::set(graph, host, n);
+        let t = std::time::Instant::now();
+        let (mut cache, mut past) = (graph.new_cache(), 0);
+        // Walk by walk, as one forward of the whole piece would.
+        for walk in self.long[..rows].chunks(self.chunk).flat_map(|piece| piece.chunks(n)) {
             if stop() {
                 return Ok(None);
             }
-            Self::set(graph, host, n);
-            let t = std::time::Instant::now();
-            let mut c = graph.new_cache();
-            graph.forward(&self.long, 0, &mut c, &self.device).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
-            let took = t.elapsed().as_secs_f64();
-            Ok((!stop()).then_some(took))
-        };
+            if past + walk.len() < rows {
+                graph.forward_advance(walk, past, &mut cache, &self.device);
+            } else {
+                graph.forward(walk, past, &mut cache, &self.device).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
+            }
+            past += walk.len();
+        }
+        let took = t.elapsed().as_secs_f64();
+        Ok((!stop()).then_some(took))
+    }
+
+    /// The winner, once it is settled.
+    fn piece(&mut self, graph: &crate::onboard::Graph, host: bool, stop: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
         if !self.warm {
             for &n in &self.steps {
-                if run(n)?.is_none() {
+                if self.pass(graph, host, self.chunk, n, stop)?.is_none() {
                     return Ok(None);
                 }
             }
             self.warm = true;
             return Ok(None);
         }
-        while self.at < Self::ROUNDS * self.steps.len() {
-            let i = self.at % self.steps.len();
-            let best = self.times.iter().copied().fold(f64::MAX, f64::min);
-            if self.at < self.steps.len() || self.times[i] <= best * (1.0 + RACE_CLEAR_GAP) {
-                let Some(t) = run(self.steps[i])? else { return Ok(None) };
-                self.times[i] = self.times[i].min(t);
+        while self.first.len() < self.steps.len() {
+            let Some(t) = self.pass(graph, host, self.chunk, self.steps[self.first.len()], stop)? else { return Ok(None) };
+            self.first.push(t);
+            if self.first.len() == self.steps.len() {
+                let best = self.first.iter().copied().fold(f64::MAX, f64::min);
+                self.left.retain(|&i| self.first[i] <= best * (1.0 + RACE_CLEAR_GAP));
             }
-            self.at += 1;
+        }
+        while self.left.len() > 1 {
+            let round = self.left.iter().map(|&i| self.times[i].len()).min().unwrap_or(0);
+            if round >= Self::ROUNDS.1 {
+                break;
+            }
+            // Turn about, so that none always runs on what the other left.
+            let mut order = self.left.clone();
+            if round % 2 == 1 {
+                order.reverse();
+            }
+            for i in order {
+                if self.times[i].len() == round {
+                    let Some(t) = self.pass(graph, host, self.long.len(), self.steps[i], stop)? else { return Ok(None) };
+                    self.times[i].push(t);
+                }
+            }
+            if round + 1 >= Self::ROUNDS.0 {
+                Self::drop_beaten(&self.times, &mut self.left);
+            }
         }
         self.busy |= machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
-        let i = (0..self.steps.len()).min_by(|&a, &b| self.times[a].total_cmp(&self.times[b])).unwrap_or(0);
-        Ok(Some(self.steps[i]))
+        Ok(Some(self.steps[Self::ahead(&self.times, &self.left)]))
+    }
+
+    /// Whichever of `left` has the best median.
+    fn ahead(times: &[Vec<f64>], left: &[usize]) -> usize {
+        let median = |i: usize| {
+            let mut t = times[i].clone();
+            t.sort_by(f64::total_cmp);
+            t.get(t.len() / 2).copied().unwrap_or(f64::MAX)
+        };
+        left.iter().copied().min_by(|&a, &b| median(a).total_cmp(&median(b))).unwrap_or(0)
+    }
+
+    /// Leaves those of `left` that the best of them has not clearly beaten,
+    /// round for round.
+    fn drop_beaten(times: &[Vec<f64>], left: &mut Vec<usize>) {
+        let best = Self::ahead(times, left);
+        left.retain(|&i| i == best || !crate::onboard::static_step::clearly_faster(&times[best], &times[i]));
     }
 
     /// The whole race, here and now.
     fn finish(mut self, graph: &crate::onboard::Graph) -> Result<(), String> {
-        while !self.advance(graph, &|| false)? {}
+        while self.advance(graph, &|| false)?.is_none() {}
         Ok(())
     }
 }
@@ -2538,6 +2587,30 @@ pub(crate) mod clock {
 #[cfg(test)]
 mod knob_tests {
     use super::*;
+
+    /// What went wrong on 2026-12-24: one lucky pass put a size ahead that is
+    /// 8% slower over long prompts. Rounds settle that, and leave sizes the
+    /// noise cannot tell apart to the better median.
+    #[test]
+    fn prompt_batches_are_settled_round_for_round() {
+        let close = [vec![8.6, 8.7, 7.9], vec![7.95, 8.0, 8.05], vec![9.0, 9.1, 8.9]];
+        let mut left = vec![0, 1, 2];
+        BatchRace::drop_beaten(&close, &mut left);
+        assert!(left.contains(&1) && !left.contains(&2), "{left:?}");
+        assert_eq!(BatchRace::ahead(&close, &[0, 1]), 1, "the best pass is the other's, the median is not");
+        let steady = [vec![8.6, 8.7, 8.65], vec![7.95, 8.0, 8.05]];
+        let mut left = vec![0, 1];
+        BatchRace::drop_beaten(&steady, &mut left);
+        assert_eq!(left, [1], "8% in every round is settled");
+        let even = [vec![8.0, 8.1, 7.9], vec![8.05, 7.95, 8.0]];
+        let mut left = vec![0, 1];
+        BatchRace::drop_beaten(&even, &mut left);
+        assert_eq!(left, [0, 1], "noise is not");
+        assert_eq!(BatchRace::sizes(true, 1024), [128, 256, 512, 1024]);
+        assert_eq!(BatchRace::sizes(false, 1024), [512, 1024]);
+        assert_eq!(BatchRace::sizes(false, 700), [512, 1024], "1024 holds such a piece whole");
+        assert_eq!(BatchRace::sizes(false, 400), [512], "nothing to race");
+    }
 
     /// A fake model: knob setting `s` takes `20 - 4·s` ms (or flat when
     /// `flat`), and its argmax goes wrong on every row past `bad_from`.

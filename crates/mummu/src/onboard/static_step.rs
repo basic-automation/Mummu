@@ -904,6 +904,12 @@ fn saved(key: &str, ledger: &Ledger) -> Option<bool> {
     if v == Some("0") { Some(false) } else { loss.map(|_| true) }
 }
 
+/// Has `a` beaten `b` beyond the noise, by their seconds in rounds both ran?
+pub(crate) fn clearly_faster(a: &[f64], b: &[f64]) -> bool {
+    let r = Race::judge(b, a, 0.01);
+    r.resolved && r.captured_wins()
+}
+
 /// The static-step speed race over alternating pairs of per-token times.
 #[derive(Debug, Clone)]
 struct Race {
