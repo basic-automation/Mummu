@@ -736,7 +736,7 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
     let packed = |t: Toy| super::build::build(&t.x, &mut Packed(t.weights(&host))).unwrap();
     let folded = super::loader_tests::folded().1;
     let folded = super::onboard_gguf(&folded, &host, super::Options::default()).unwrap().graph;
-    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded)] {
+    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded), ("windowed", Toy::windowed().graph(&host)), ("capped", Toy::capped().graph(&host)), ("borrowing", Toy::borrowing().graph(&host))] {
         rehome::movable(&g).expect("every block of it moves");
         let parts = rehome::parts(&g);
         assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");
