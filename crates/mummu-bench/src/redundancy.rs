@@ -218,8 +218,8 @@ pub struct Expert {
 pub enum Choice {
     /// Pivoted QR of the patterns, each as long as its output weights make it.
     Qr,
-    /// The spline tree: drop the middle neuron nearest its two neighbours'
-    /// chord, then join the neurons up again.
+    /// The spline tree: join the neurons by the shortest tree, drop the one
+    /// its neighbours there cover best, then join the rest up again.
     Tree,
     /// Drop the neuron its best single partner covers best.
     Pair,
@@ -442,13 +442,19 @@ fn least_of(costs: &[f64]) -> usize {
     (0..costs.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).expect("one is alive")
 }
 
-/// The middle neuron of the shortest tree that is nearest the straight line
-/// between two of its neighbours (`‖u‖²‖v‖² - ⟨u, v⟩²` over `‖u + v‖²`).
+/// The neuron that its neighbours in the shortest tree cover best: a middle
+/// one by the two of them that leave the least of it, each scaled freely, an
+/// end by its only one.
+///
+/// Links are as long as what one neuron leaves of the other, `1 - cos²`:
+/// neither strength nor sign keeps two apart, as neither keeps one from
+/// taking over the other's output weights.
 fn tree_drop(t: &Table, alive: &[usize]) -> usize {
     let n = alive.len();
+    let g = |a: usize, b: usize| t.at(alive[a], alive[b]);
     let far = |a: usize, b: usize| {
-        let (i, j) = (alive[a], alive[b]);
-        2.0f64.mul_add(-t.at(i, j), t.at(i, i) + t.at(j, j)).max(0.0)
+        let both = g(a, a) * g(b, b);
+        if both > 0.0 { 1.0 - g(a, b).powi(2) / both } else { 1.0 }
     };
     let mut near: Vec<(f64, usize)> = (0..n).map(|b| (far(0, b), 0)).collect();
     let mut open = vec![true; n];
@@ -468,13 +474,20 @@ fn tree_drop(t: &Table, alive: &[usize]) -> usize {
     }
     let cost = |b: usize| {
         let ends = &links[b];
-        let mut best = f64::INFINITY;
+        // Left of `b` by one neighbour, and by two.
+        let one = |a: usize| if g(a, a) > 0.0 { g(b, b) - g(a, b).powi(2) / g(a, a) } else { g(b, b) };
+        let mut best = ends.iter().map(|&a| one(a)).fold(g(b, b), f64::min);
         for (x, &a) in ends.iter().enumerate() {
             for &c in &ends[..x] {
-                let (u, v, z) = (far(a, b), far(b, c), far(a, c));
-                let dot = (z - u - v) / 2.0;
-                let miss = if z > 0.0 { dot.mul_add(-dot, u * v).max(0.0) / z } else { u };
-                best = best.min(miss);
+                // What `a` leaves of `c`, and of `b` in `c`'s direction.
+                if g(a, a) <= 0.0 {
+                    continue;
+                }
+                let rest = g(c, c) - g(a, c).powi(2) / g(a, a);
+                if rest > 1e-9 * g(c, c) {
+                    let along = g(b, c) - g(a, b) * g(a, c) / g(a, a);
+                    best = best.min(one(a) - along * along / rest);
+                }
             }
         }
         best
@@ -626,7 +639,7 @@ mod tests {
         let (x, _) = planted(&twins(), 12);
         assert_eq!(x.dimensions(0.9999), 16);
         assert!(x.misses().iter().all(|&(one, all)| one < 1e-6 && all < 1e-4));
-        for by in [Choice::Qr, Choice::Pair] {
+        for by in [Choice::Qr, Choice::Tree, Choice::Pair] {
             assert!(x.error(&x.order(by, 16)[..16]).1 < 1e-6, "{by:?}");
         }
         assert!(x.floors(&[16])[0] < 1e-6);
