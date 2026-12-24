@@ -595,8 +595,17 @@ pub fn pinned_pool_with(
     demote: bool,
 ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     let n = if cpus.is_empty() { threads } else { cpus.len() };
+    pool_on(cpus, n, demote)
+}
+
+/// A rayon pool of `threads` workers that share `cpus` (any CPU: empty),
+/// demoted or not ([`pinned_pool_with`]).
+///
+/// # Errors
+/// The pool cannot be built.
+pub(crate) fn pool_on(cpus: Vec<usize>, threads: usize, demote: bool) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(n.max(1))
+        .num_threads(threads.max(1))
         .start_handler(move |_| {
             pin_to(&cpus);
             if demote {
@@ -615,6 +624,18 @@ pub fn demote_current_thread() -> bool {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 is the calling thread; `param` is a valid stack local.
     unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) == 0 }
+}
+
+/// Is the calling thread in the idle class ([`demote_current_thread`])?
+#[must_use]
+pub(crate) fn demoted() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a plain query about the calling thread.
+    unsafe {
+        libc::sched_getscheduler(0) == libc::SCHED_IDLE
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
 }
 
 /// Windows: `BELOW_NORMAL`.
