@@ -678,6 +678,13 @@ pub struct Usage {
 /// Tokens after which a count weighs half.
 pub const HALF_LIFE: f64 = 4096.0;
 
+/// Counted tokens that weigh as much as knowing nothing (every expert alike).
+/// The experts a few hundred tokens ran are picked and scored on the same
+/// tokens, and the next request is about something else: Qwen3.6-35B's parts
+/// of rows were planned to catch 59% of the runs after one answer and caught
+/// 39% of the later ones, which cost more than the whole rows they replaced.
+pub const DOUBT: f64 = 512.0;
+
 impl Usage {
     /// Fold in the counts since the last call: `runs[row][expert]` over
     /// `tokens[row]` counted tokens. A row without tokens is untouched.
@@ -698,11 +705,15 @@ impl Usage {
         }
     }
 
-    /// Runs per token of `row`'s experts; `None`: never counted.
+    /// Expected runs per token of `row`'s experts: the counted ones, drawn
+    /// towards every expert alike as far as few tokens were counted
+    /// ([`DOUBT`]); `None`: never counted.
     #[must_use]
     pub fn per_token(&self, row: usize) -> Option<Vec<f64>> {
         let t = self.tokens.get(row).copied().filter(|t| *t > 0.0)?;
-        Some(self.runs[row].iter().map(|r| r / t).collect())
+        let runs = &self.runs[row];
+        let alike = runs.iter().sum::<f64>() / t / runs.len().max(1) as f64;
+        Some(runs.iter().map(|r| (r + DOUBT * alike) / (t + DOUBT)).collect())
     }
 
     /// Does it describe rows of these sizes?
@@ -906,6 +917,29 @@ mod tests {
         u.fold(&[vec![0; 4], vec![1; 4]], &[0, 2]);
         assert!(u.per_token(0).is_none() && u.per_token(1).is_some());
         assert!((row(16, 4).p(3) - 0.25).abs() < 1e-12, "every expert alike");
+    }
+
+    /// A few hundred tokens' favourites do not break up whole rows; the same
+    /// favourites over many tokens do, where a part then costs less. The rates
+    /// are Qwen3.6-35B's: a quarter of a row beats whole rows for its bytes
+    /// from about six of eight runs on.
+    #[test]
+    fn parts_of_rows_take_evidence() {
+        let (units, k) = (256, 8);
+        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: [0.478e-3, 0.0, 0.0622e-3] };
+        // A quarter of the experts take 13 of every 16 runs.
+        let plan = |tokens: u64| {
+            let mut u = Usage::default();
+            let runs = |e: usize| if e < units / 4 { tokens * 13 / 128 } else { tokens / 128 };
+            u.fold(&vec![(0..units).map(runs).collect(); 4], &[tokens; 4]);
+            let rows: Vec<Row> = (0..4).map(|l| Row { uses: u.per_token(l), ..row(units, k) }).collect();
+            let sum: f64 = (0..units).map(|e| rows[0].p(e)).sum();
+            assert!((sum - k as f64).abs() < 1e-9, "still {k} runs a token: {sum}");
+            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[units as u64 * MIB] }.solve(Arm::Mixed, &[r]);
+            (p.whole(&rows), p.slots(&rows))
+        };
+        assert_eq!(plan(256), (1, 0), "one answer");
+        assert_eq!(plan(1 << 20).0, 0, "a lasting pattern");
     }
 
     /// Any subset that fits, priced by the same costs, is no better than

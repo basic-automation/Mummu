@@ -705,6 +705,10 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     }
     let hidden = g.hidden;
     let mut done = vec![false; rates.len()];
+    // One row's timing decides for a whole class and is off by a quarter now
+    // and then: several, spread over the class, and their medians.
+    let sample: Vec<usize> = which.iter().flat_map(|&c| spread(&(t..rows.len()).filter(|&r| rows[r].class == c).collect::<Vec<_>>(), ROWS_TIMED)).collect();
+    let mut timed_rows: BTreeMap<usize, Vec<RowTimes>> = BTreeMap::new();
     let mut moved_off = Vec::new();
     let mut card = Card::new(g, st, rows, room);
     // One part of each class on the card; a routing part carries the timing
@@ -715,7 +719,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         links.iter().map(|l| (Some(l.part), l.row)).collect()
     };
     for (part, row) in steps {
-        let new_row = row.is_some_and(|r| which.contains(&rows[r].class) && !done[rows[r].class]);
+        let new_row = row.is_some_and(|r| sample.contains(&r));
         // The part at every level not timed yet; at any for its row's sake.
         let mut at: Vec<(u16, usize)> = part.filter(|&p| parts[p].0 == Of::Main).map_or_else(Vec::new, |p| {
             let all: Vec<(u16, usize)> = if rows[p].levels.is_empty() { vec![(0, rows[p].class)] } else { rows[p].open().map(|l| (l.id, l.class)).collect() };
@@ -738,9 +742,10 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
             }
             let there = was_there || part.is_some_and(|p| card.room(0).is_some_and(|r| r >= rows[p].held(&[level])) && card.put(0, p, &[level]).is_ok());
             if let Some(r) = row.filter(|_| new_row && n == 0) {
-                done[rows[r].class] = true;
                 if there {
-                    let timed = time_rows(&mut card, r, t, hidden);
+                    let of_class = timed_rows.entry(rows[r].class).or_default();
+                    of_class.push(time_rows(&mut card, r, t, hidden));
+                    let timed = rates_of(of_class, rows[r].k as f64);
                     let known = &mut rates[rows[r].class];
                     // An older reading beats none.
                     known.host_s = timed.host_s.max(if timed.host_s > 0.0 { 0.0 } else { known.host_s });
@@ -798,12 +803,44 @@ fn median(mut s: Vec<f64>) -> f64 {
     s.get(s.len() / 2).copied().unwrap_or(0.0)
 }
 
+/// Rows of a class that are timed.
+const ROWS_TIMED: usize = 3;
+
+/// At most `n` of `of`, evenly spread, the first and the last included.
+fn spread(of: &[usize], n: usize) -> Vec<usize> {
+    if of.len() <= n || n < 2 {
+        return of[..of.len().min(n)].to_vec();
+    }
+    (0..n).map(|i| of[i * (of.len() - 1) / (n - 1)]).collect()
+}
+
+/// What one row was seen to take: at home, in part `(hits, seconds)`, whole.
+#[derive(Debug, Default)]
+struct RowTimes {
+    host: Option<f64>,
+    part: Vec<(f64, f64)>,
+    full: Option<f64>,
+}
+
+/// The rates of a class of rows running `k` experts from those `timed`: the
+/// medians, and one line through every row's points.
+fn rates_of(timed: &[RowTimes], k: f64) -> Rates {
+    let mid = |s: Vec<f64>| (!s.is_empty()).then(|| median(s));
+    let part: Vec<(f64, f64)> = timed.iter().flat_map(|r| r.part.iter().copied()).collect();
+    Rates {
+        host_s: mid(timed.iter().filter_map(|r| r.host).collect()).unwrap_or(Rates::UNKNOWN.host_s),
+        full_s: mid(timed.iter().filter_map(|r| r.full).collect()).unwrap_or(Rates::UNKNOWN.full_s),
+        // A line needs two points.
+        mixed: if part.len() > 1 { Rates::fit(&part, k) } else { Rates::UNKNOWN.mixed },
+    }
+}
+
 /// What is read to empty the host's caches: more than the last level of any
 /// host an accelerator sits in holds, on each of its core groups.
 const COLD_BYTES: usize = 256 << 20;
 
 /// Row item `r` (its router is on the card) at home, in part and whole.
-fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
+fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes {
     let device = card.device.clone();
     let (units, k) = (card.rows[r].units, card.rows[r].k as f64);
     let other = vec![1u64; COLD_BYTES / 8];
@@ -825,16 +862,12 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
         let hits: u64 = runs[..n].iter().sum();
         Some((if total > 0 { k * hits as f64 / total as f64 } else { k }, s))
     };
-    let mut out = Rates::UNKNOWN;
+    let mut out = RowTimes::default();
     if let Some((_, s)) = probe(card, 0) {
-        out.host_s = s;
+        out.host = Some(s);
         // The busiest experts are what a part holds: most runs hit.
-        let part: Vec<(f64, f64)> = [units / 4, units / 2, units * 3 / 4, units * 7 / 8].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
-        // A line needs two points.
-        if part.len() > 1 {
-            out.mixed = Rates::fit(&part, k);
-        }
-        out.full_s = probe(card, units).map_or(f64::MAX, |x| x.1);
+        out.part = [units / 4, units / 2, units * 3 / 4, units * 7 / 8].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
+        out.full = probe(card, units).map(|x| x.1);
     }
     let _ = card.release(r);
     card.settle();
@@ -842,7 +875,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v5-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v6-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -907,7 +940,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place6-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place7-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -1321,14 +1354,25 @@ impl Drop for Recordings {
     }
 }
 
+/// What the next set of recordings is expected to take after one took `took`,
+/// where `before` was expected: more counts at once, up to half of a card of
+/// `total`, less by half the difference each time. A number that could only
+/// grow would keep its room empty for good after one odd reading
+/// ([`Seen::after`]). Nothing measured says nothing.
+fn expected_recording(before: u64, took: u64, total: Option<u64>) -> u64 {
+    let took = total.map_or(took, |t| took.min(t / 2));
+    if took == 0 { before } else { took.max(took + before.saturating_sub(took) / 2) }
+}
+
 /// A set of recordings of `g`'s decode step took `bytes`: the next one will
 /// too, so weights leave it that much from the next plan on.
 pub(super) fn note_recorded(g: &Graph, bytes: u64) -> Option<Recordings> {
     let mut slot = lock(g);
     let st = slot.as_mut()?;
-    if bytes > st.recorded {
-        st.recorded = bytes;
-        write(&recorded_key(&st.id, &st.device), &bytes);
+    let expect = expected_recording(st.recorded, bytes, card().map(|c| c.0));
+    if expect != st.recorded {
+        st.recorded = expect;
+        write(&recorded_key(&st.id, &st.device), &expect);
     }
     st.recordings.fetch_add(bytes, Ordering::Relaxed);
     Some(Recordings(Arc::clone(&st.recordings), bytes))
@@ -1805,6 +1849,19 @@ mod tests {
         Toy::delta().graph(&crate::backend::cpu_device())
     }
 
+    /// One row timed beside a hiccup does not price its class.
+    #[test]
+    fn a_class_is_priced_by_several_rows() {
+        assert_eq!(spread(&[3, 4, 5, 6, 7, 8, 9], 3), [3, 6, 9]);
+        assert_eq!(spread(&[3, 4], 3), [3, 4]);
+        assert!(spread(&[], 3).is_empty());
+        let row = |host: f64| RowTimes { host: Some(host), part: vec![(2.0, 0.8), (6.0, 0.6)], full: Some(0.1) };
+        let r = rates_of(&[row(0.8), row(2.2), row(0.79)], 8.0);
+        assert_eq!((r.host_s, r.full_s), (0.8, 0.1));
+        assert!((r.mixed[2] - 0.05).abs() < 1e-9 && (r.mixed[0] - 0.5).abs() < 1e-9, "{r:?}");
+        assert_eq!(rates_of(&[], 8.0), Rates::UNKNOWN);
+    }
+
     /// Every timed pass over a row starts with the host's caches emptied: the
     /// passes ask for the same experts, a decode between two visits does not
     /// (Qwen3.6-35B was given rows in part that cost more than at home).
@@ -1976,6 +2033,19 @@ mod memory_tests {
         let next = odd.after(gib(1), 1024, Some(gib(16)));
         assert_eq!(next.bytes, gib(1));
         assert_eq!(next.after(gib(2), 16, Some(gib(16))).bytes, gib(2), "more always counts");
+    }
+
+    /// One odd reading of what a recorded step takes does not keep its room
+    /// empty for good, and one that says nothing changes nothing.
+    #[test]
+    fn what_a_recording_is_expected_to_take_comes_down_again() {
+        let gib = |n: u64| n << 30;
+        let odd = expected_recording(0, gib(11), Some(gib(16)));
+        assert_eq!(odd, gib(8), "at most half the card");
+        assert_eq!(expected_recording(odd, 0, Some(gib(16))), odd);
+        let after = (0..8).fold(odd, |e, _| expected_recording(e, gib(1), Some(gib(16))));
+        assert!(after >= gib(1) && after < gib(1) + gib(1) / 16, "{after}");
+        assert_eq!(expected_recording(gib(1), gib(2), None), gib(2), "more counts at once");
     }
 
     /// The reserve follows the allocator: it covers its largest page.
