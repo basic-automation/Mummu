@@ -97,18 +97,16 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
         }
     };
     homes(mummu::nn::kquant::F32);
-    let (exact, plain) = parts_from_ordinary(&g, &prompt, &ids, &dev);
-    eprintln!("recorded in parts, exact activations at home: within {exact:.1e}");
-    assert!(exact < 1e-3, "{exact}");
+    same_step_by_step(&g, &|| pool.take_uses().0, &prompt, &ids, &dev, "recorded in parts, exact activations at home");
+    let plain = parts_from_ordinary(&g, &prompt, &ids, &dev).1;
     // Experts change places between steps and the recordings go on.
     let moves = pool.moves();
     let on = pool.bank(0).expect("partly resident").experts();
     let mut other: Vec<u16> = (0..64u16).filter(|e| !on.contains(e)).chain(on.iter().copied()).take(on.len()).collect();
     other.sort_unstable();
     assert!(pool.exchange(0, &other).is_some());
-    let exact = parts_from_ordinary(&g, &prompt, &ids, &dev).0;
-    eprintln!("after an exchange: within {exact:.1e}");
-    assert!(exact < 1e-3 && pool.moves() == moves, "{exact}");
+    same_step_by_step(&g, &|| pool.take_uses().0, &prompt, &ids, &dev, "after an exchange");
+    assert_eq!(pool.moves(), moves);
     // As it is served: both ways round, each to its own side, so they may be
     // further apart than either is from exact (independent errors: 1.4 times).
     homes(mummu::nn::kquant::NATIVE);
@@ -218,10 +216,48 @@ fn trunk_at_home(g: &Graph, mode: u8) -> usize {
     v.1
 }
 
+/// Every step recorded in parts is the ordinary one from the same state, to
+/// 1e-3, while both pick the same experts. Where the router's last two are a
+/// tie, the 5e-5 between the two steps' kernels may tip it: one expert for
+/// another in one layer, 2.8e-2 on that step's logits. That is told from a
+/// wrong step by what ran: at the first layer whose picks differ it is one
+/// expert, and few steps have such a layer.
+fn same_step_by_step(g: &Graph, uses: &dyn Fn() -> Vec<Vec<u64>>, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device, what: &str) {
+    let mut ran = Vec::new();
+    let each = steps_apart(g, prompt, ids, dev, &mut || {
+        ran.push(uses().iter().map(|l| (0..l.len()).filter(|&e| l[e] > 0).collect::<Vec<_>>()).collect::<Vec<_>>());
+    });
+    // The seeding, then a recorded and an ordinary step for each token.
+    let (mut same, mut tipped) = (0f32, Vec::new());
+    for (i, d) in each.iter().enumerate() {
+        let (parts, ordinary) = (&ran[1 + 2 * i], &ran[2 + 2 * i]);
+        match parts.iter().zip(ordinary).position(|(a, b)| a != b) {
+            None => same = same.max(*d),
+            Some(l) => {
+                let only = |a: &[usize], b: &[usize]| a.iter().copied().filter(|e| !b.contains(e)).collect::<Vec<_>>();
+                let (a, b) = (only(&parts[l], &ordinary[l]), only(&ordinary[l], &parts[l]));
+                assert!(a.len() == 1 && b.len() == 1, "{what}: step {i}, layer {l}: {a:?} for {b:?} is no tie");
+                tipped.push(format!("step {i} layer {l} {} for {}: {d:.1e}", a[0], b[0]));
+                assert!(*d < 1e-1, "{what}: {tipped:?}");
+            }
+        }
+    }
+    eprintln!("{what}: within {same:.1e}, ties {tipped:?}");
+    assert!(ran[1..].iter().all(|r| r.iter().any(|l| !l.is_empty())), "what ran is counted");
+    assert!(same < 1e-3, "{what}: {each:?}");
+    assert!(tipped.len() * 10 <= ids.len(), "{what}: {tipped:?}");
+}
+
 /// The relative difference of every step's logits, recorded in parts against
 /// ordinary, over `ids` after `prompt`, each step from the ordinary step's
 /// state: one step's tie does not reach the next.
 fn parts_step_by_step(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> Vec<f32> {
+    steps_apart(g, prompt, ids, dev, &mut || ())
+}
+
+/// [`parts_step_by_step`], `after` called once the prompt has run and after
+/// every step, the recorded one before the ordinary.
+fn steps_apart(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device, after: &mut dyn FnMut()) -> Vec<f32> {
     use burn::tensor::{Int, Tensor, TensorData};
     use mummu::capture::StaticDecode as _;
     use mummu::models::CausalLm as _;
@@ -230,13 +266,16 @@ fn parts_step_by_step(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor
     let mut cache = g.new_cache();
     let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
     let mut st = g.static_state(1, 256, dev);
+    after();
     (0..ids.len())
         .map(|i| {
             g.seed_static(&mut st, 0, &cache);
             let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(ids[i]).unwrap()], [1, 1]), (dev, int));
             let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).unwrap()], [1]), (dev, int));
             let parts = host(g.forward_static(&t, &p, &mut st, 256));
+            after();
             let want = host(g.forward(&[ids[i]], prompt.len() + i, &mut cache, dev));
+            after();
             apart(&[want], &[parts])
         })
         .collect()
@@ -358,4 +397,52 @@ fn reuse_equals_fresh(path: &str) {
         g = Box::new(*g);
         assert_eq!(*reused, greedy(&g, p, 24, &dev), "a replayed graph reads the new request's state");
     }
+}
+
+/// TEMPORARY: exchanges in one process, with the test's check after each, then many alone.
+#[test]
+#[ignore = "diagnosis"]
+fn zz_exchange_loop() {
+    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let dev = mummu::backend::cuda_device();
+    let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
+    let prompt: Vec<u32> = (0..12).map(|i| 1000 + i * 7).collect();
+    let ids = ordinary(&g, &prompt, 40, &dev).0;
+    mummu::onboard::place::limit(&mut g, 3 << 30);
+    let _ = mummu::onboard::place::after_request(&mut g);
+    let pool = g.nodes.iter().find_map(|n| if let mummu::onboard::ir::Block::Routed(r) = &n.block { Some(std::sync::Arc::clone(&r.pool)) } else { None }).expect("OLMoE routes");
+    let lay = |l: usize| {
+        let on: Vec<u16> = (0..64u16).filter(|e| (usize::from(*e) + l) % 3 > l % 2).collect();
+        pool.set_resident(l, if l % 5 == 4 { &[] } else { &on }, &dev).expect("room for part of a layer");
+    };
+    (0..pool.num_layers()).for_each(lay);
+    for l in 0..pool.num_layers() {
+        for e in 0..64 {
+            pool.home(l, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mummu::nn::kquant::F32));
+        }
+    }
+    let mut seed = 7u32;
+    let (mut failed, mut wrong) = (0, 0);
+    for n in 0..440 {
+        let l = if n < 40 { 0 } else { [0, 1, 2, 3, 5][n % 5] };
+        let on = pool.bank(l).expect("partly resident").experts();
+        let mut all: Vec<u16> = (0..64).collect();
+        for i in (1..64usize).rev() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            all.swap(i, (seed >> 8) as usize % (i + 1));
+        }
+        let mut other = all[..on.len()].to_vec();
+        other.sort_unstable();
+        if pool.exchange(l, &other).is_none() {
+            failed += 1;
+            eprintln!("LOOP {n} row {l}: exchange refused, bank there: {}", pool.bank(l).is_some());
+            lay(l);
+        }
+        if n < 40 || n % 80 == 79 {
+            let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| same_step_by_step(&g, &|| pool.take_uses().0, &prompt, &ids, &dev, &format!("LOOP {n}")))).is_ok();
+            wrong += usize::from(!ok);
+        }
+    }
+    eprintln!("LOOP end: {failed} exchanges refused, {wrong} checks failed");
+    assert!(failed + wrong == 0);
 }
