@@ -138,6 +138,7 @@ fn main() {
             // these seconds) it says how far the two overlap.
             if on && a.iter().any(|s| s == "prof") {
                 let clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                mummu::prof::reset();
                 mummu::prof::set_enabled(true);
                 let from = clock();
                 run(128);
