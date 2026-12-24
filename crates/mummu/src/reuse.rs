@@ -30,13 +30,12 @@
 //! quarter of free VRAM on a card), evicting least recently used entries.
 //!
 //! Chosen by auto, not assumed: a store starts out judging. Its first
-//! [`JUDGE_HITS`] hits each run the prompt twice, whole (the reference) and
+//! [`JUDGE_HITS`] hits each run the prompt twice more, whole (the reference) and
 //! resumed. A hit passes by the rule every choice that rounds follows: the
 //! resume's perplexity loss (its KL to the reference) is inside
 //! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
-//! quality. It then answers the request; any other is answered by a whole
-//! prefill, and one over the budget rejects reuse for the store (until it is
-//! cleared). A
+//! quality; one over the budget rejects reuse for the store (until it is
+//! cleared). The request itself is answered by a whole prefill meanwhile. A
 //! resume used to be held to the KL of one other chunking of the same prompt
 //! instead: a coin toss between two draws of rounding noise, lost for good by
 //! any model whose arms change between runs. All hits passing accepts reuse,
@@ -198,7 +197,8 @@ impl Store {
 
     /// The resume point the request path uses: [`Self::resume`] once auto
     /// has accepted reuse, nothing once it rejected it, and while judging,
-    /// the hit when it passes ([`Self::judge`]).
+    /// nothing either: the hit is judged ([`Self::judge`]) and the request
+    /// prefills in full.
     pub fn resume_for<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], device: &Device) -> Option<Resume<M::Cache>> {
         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
             return None;
@@ -211,15 +211,14 @@ impl Store {
                 // Judging runs what is not shared twice: only for a hit that
                 // saves as much, never for two prompts that merely open alike.
                 let r = self.lookup::<M::Cache>(prompt, false).filter(|r| 2 * r.at >= prompt.len())?;
-                let again = Resume { at: r.at, cache: r.cache.snapshot() };
-                self.judge(model, prompt, r, device).then_some(again)
+                self.judge(model, prompt, r, device);
+                None
             }
         }
     }
 
-    /// Judge one hit (see the module docs) and fold it into the verdict:
-    /// did it pass?
-    fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) -> bool {
+    /// Judge one hit (see the module docs) and fold it into the verdict.
+    fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
         let chunk = crate::decode::prefill_chunk_len();
         let t = Instant::now();
         let full = prefill(model, prompt, 0, model.new_cache(), chunk, device);
@@ -252,7 +251,6 @@ impl Store {
             t_resumed.as_secs_f64() * 1e3,
             t_full.as_secs_f64() * 1e3,
         );
-        pass
     }
 
     fn budget(&self, held: u64) -> u64 {
