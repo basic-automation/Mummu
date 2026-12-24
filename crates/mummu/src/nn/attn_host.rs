@@ -30,6 +30,9 @@ const KB: usize = 64;
 /// Query rows per KV head below which the keys are read as stored: the
 /// transpose costs about as much as this many rows' dots.
 const DIRECT_ROWS: usize = 16;
+/// Most partial sums per KV head in [`attend_direct`]: enough for the tasks
+/// of many threads, few enough that adding them up is nothing.
+const UNITS: usize = 32;
 /// Multiplies below which one thread beats waking others.
 const SERIAL_MACS: usize = 1 << 17;
 
@@ -208,8 +211,9 @@ pub fn attend_host(
 /// All rows that share a KV head go through its keys and values together, a
 /// span of keys to a task: a long cache streams from memory once, however
 /// many query heads read it, and few KV heads still keep every thread busy.
-/// Each task leaves its own maximum, sum and weighted values; one softmax is
-/// put together from them.
+/// Every [`UNITS`]-th of the keys leaves its own maximum, sum and weighted
+/// values, and one softmax is put together from them. That division depends
+/// on the length alone, so how many of them a task takes changes no bit.
 fn attend_direct(
     q: &[f32],
     (k, k_cap): (&[f32], usize),
@@ -223,20 +227,25 @@ fn attend_direct(
     let rows = nh / nkv * t;
     let heads = b * nkv;
     let threads = rayon::current_num_threads();
+    let unit = KB * kv.div_ceil(KB).div_ceil(UNITS);
+    let units = kv.div_ceil(unit);
     let run = |pieces: usize| {
-        let span = kv.div_ceil(pieces.div_ceil(heads)).next_multiple_of(KB);
-        let spans = kv.div_ceil(span);
-        // Per task and row: the maximum, the sum, then the values.
+        let each = units.div_ceil(pieces.div_ceil(heads));
+        let spans = units.div_ceil(each);
+        // Per unit and row: the maximum, the sum, then the values.
         let part = rows * (2 + hd);
-        let mut parts = vec![0f32; heads * spans * part];
+        let mut parts = vec![0f32; heads * units * part];
         let to = parts.as_mut_ptr() as usize;
         let one = |i: usize| {
-            let (h, j0) = (i / spans, i % spans * span);
-            let n = span.min(kv - j0);
-            // SAFETY: each task owns its part; `parts` outlives the loop.
-            let to = unsafe { std::slice::from_raw_parts_mut((to as *mut f32).add(i * part), part) };
-            let p = Span { t, hd, j0, past: if causal { kv - t.min(kv) } else { kv }, scale };
-            keys(&q[h * rows * hd..][..rows * hd], &k[(h * k_cap + j0) * hd..][..n * hd], &v[(h * v_cap + j0) * hd..][..n * hd], to, p);
+            let (h, first) = (i / spans, i % spans * each);
+            for u in first..units.min(first + each) {
+                let j0 = u * unit;
+                let n = unit.min(kv - j0);
+                // SAFETY: each task owns its units; `parts` outlives the loop.
+                let to = unsafe { std::slice::from_raw_parts_mut((to as *mut f32).add((h * units + u) * part), part) };
+                let p = Span { t, hd, j0, past: if causal { kv - t.min(kv) } else { kv }, scale };
+                keys(&q[h * rows * hd..][..rows * hd], &k[(h * k_cap + j0) * hd..][..n * hd], &v[(h * v_cap + j0) * hd..][..n * hd], to, p);
+            }
         };
         if pieces == 1 {
             (0..heads * spans).for_each(one);
@@ -246,7 +255,7 @@ fn attend_direct(
         let mut out = vec![0f32; b * nh * t * hd];
         for (r, o) in out.chunks_exact_mut(hd).enumerate() {
             let (h, r) = (r / rows, r % rows);
-            let mine = || (0..spans).map(|s| &parts[(h * spans + s) * part..][r * (2 + hd)..][..2 + hd]);
+            let mine = || (0..units).map(|u| &parts[(h * units + u) * part..][r * (2 + hd)..][..2 + hd]);
             let top = mine().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0f32;
             for p in mine().filter(|p| p[1] > 0.0) {
@@ -625,6 +634,23 @@ mod tests {
     /// Rows appended a few at a time are the rows appended at once, for a
     /// cache with one holder, one that is also held elsewhere, and one cut
     /// back; attention reads it where it is.
+    /// The raced task size, the thread count and the team change no bit.
+    #[test]
+    fn the_cut_changes_no_bit() {
+        let hd = 64;
+        for (nh, nkv, kv) in [(32, 8, 129), (12, 2, 700), (16, 16, 65), (8, 1, 2500)] {
+            let (q, k, v) = (data(nh * hd, 3), data(nkv * kv * hd, 4), data(nkv * kv * hd, 5));
+            let run = || attend_host(&q, (&k, kv), (&v, kv), [1, nh, 1, hd], [nkv, kv], 0.125, true);
+            let want = run();
+            for threads in [1, 3, 8] {
+                // The race takes its arms in turn.
+                rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                    assert!((0..8).all(|_| run() == want), "{nh}/{nkv} heads, {kv} keys, {threads} threads");
+                });
+            }
+        }
+    }
+
     #[test]
     fn an_appended_cache_is_the_concatenation() {
         let device = crate::backend::cpu_device();
