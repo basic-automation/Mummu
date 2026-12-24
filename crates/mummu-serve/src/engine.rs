@@ -2691,8 +2691,8 @@ fn load_for_slot(
         devices: keys,
         exiled: plan.backend == BackendChoice::Cpu && backend_choice() != BackendChoice::Cpu && placement::gpu_yielded(),
         racing,
+        reuse: mummu::reuse::Store::of(&background.id, &device_of(plan.backend)),
         _background: background,
-        reuse: mummu::reuse::Store::new(&device_of(plan.backend)),
     })
 }
 
