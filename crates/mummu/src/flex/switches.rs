@@ -27,7 +27,7 @@
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
 //!   through the judge. Setting 2 adds the integer tensor cores (weights as
 //!   their codes, activations as i8 with a scale per 256).
-//! - `host-head-coarse`: the output layer in one pass over the file's blocks,
+//! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
@@ -84,7 +84,7 @@ pub struct Profile {
     /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
-    coarse_head: AtomicBool,
+    two_pass_head: AtomicBool,
 }
 
 impl Default for Profile {
@@ -100,7 +100,7 @@ impl Default for Profile {
             team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
-            coarse_head: AtomicBool::new(false),
+            two_pass_head: AtomicBool::new(false),
         }
     }
 }
@@ -141,8 +141,8 @@ impl Profile {
     }
     /// Does the output layer run in two passes?
     #[must_use]
-    pub fn coarse_head(&self) -> bool {
-        self.coarse_head.load(Ordering::Relaxed)
+    pub fn two_pass_head(&self) -> bool {
+        self.two_pass_head.load(Ordering::Relaxed)
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {
@@ -341,11 +341,11 @@ pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-head-coarse` on `p`: 0 one pass over the file's blocks, 1 two.
+/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two.
 #[must_use]
-pub fn coarse_head_knob(p: &Arc<Profile>) -> Switch {
+pub fn two_pass_head_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "host-head-coarse".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.coarse_head.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "host-head-two-pass".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.two_pass_head.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `host-conv-kernel` on `p`: 0 `smmla`, 1 `sdot`.

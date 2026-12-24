@@ -107,29 +107,49 @@ impl<'a> Timer<'a> {
         }
         run();
         sync();
-        let ms = (0..3)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                (0..reps).for_each(|_| run());
-                sync();
-                t.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
-            })
-            .fold(f64::INFINITY, f64::min);
+        let ms = (0..3).map(|_| Self::once(reps, run, sync)).fold(f64::INFINITY, f64::min);
         self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms));
         Some(ms)
     }
 
-    /// The fastest of `configs` ([`Self::time`]).
+    /// Milliseconds a run takes in one batch of `reps`.
+    fn once(reps: u32, run: &dyn Fn(), sync: &dyn Fn()) -> f64 {
+        let t = std::time::Instant::now();
+        (0..reps).for_each(|_| run());
+        sync();
+        t.elapsed().as_secs_f64() * 1e3 / f64::from(reps)
+    }
+
+    /// The fastest of `configs` ([`Self::time`]). Those close to it run again
+    /// in turns, [`Self::ROUNDS`] times: a pick is kept for good, and one
+    /// variant's three runs fall together into whatever else the device does
+    /// just then. (`OLMoE`'s expert weights lost their fastest arms that way
+    /// for as long as the cache lived: 40% of a 128-token prompt's speed.)
     pub fn fastest(&self, configs: impl IntoIterator<Item = Config>, reps: u32, run: &dyn Fn(Config), sync: &dyn Fn()) -> Option<(Config, f64)> {
-        let mut best: Option<(Config, f64)> = None;
+        let mut times = Vec::new();
         for c in configs {
-            let ms = self.time(c, reps, &|| run(c), sync)?;
-            if best.is_none_or(|b| ms < b.1) {
-                best = Some((c, ms));
+            times.push((c, self.time(c, reps, &|| run(c), sync)?));
+        }
+        let least = |t: &[(Config, f64)]| t.iter().copied().reduce(|a, b| if b.1 < a.1 { b } else { a });
+        let best = least(&times)?.1;
+        times.retain(|t| t.1 <= best * Self::CLOSE);
+        if times.len() > 1 {
+            for _ in 0..Self::ROUNDS {
+                if self.of.stopped() {
+                    self.gave_way.set(true);
+                    return None;
+                }
+                for (c, ms) in &mut times {
+                    *ms = ms.min(Self::once(reps, &|| run(*c), sync));
+                }
             }
         }
-        best
+        least(&times)
     }
+
+    /// Variants up to this many times slower than the fastest are timed again.
+    const CLOSE: f64 = 2.0;
+    const ROUNDS: usize = 8;
 }
 
 /// What [`settle`] did.
@@ -391,6 +411,22 @@ mod tests {
         // Another process: the pick is read back.
         assert_eq!(ask(&Launches::default(), &s, &timed), ([2, 0, 0], true));
         assert_eq!(timed.load(Ordering::Relaxed), 12);
+    }
+
+    /// Something else has the device through all of a variant's first runs.
+    #[test]
+    fn a_stall_over_one_variants_runs_does_not_decide() {
+        let (l, s, runs) = (Launches::default(), shape("toy-stalled"), Cell::new(0));
+        let run = |c: Config| {
+            let stalled = runs.replace(runs.get() + 1) < 4;
+            std::thread::sleep(std::time::Duration::from_millis(match c[0] {
+                1 if stalled => 9,
+                1 => 2,
+                _ => 6,
+            }));
+        };
+        let best = Timer::new(&l, &s).fastest([[1, 0, 0], [2, 0, 0]], 1, &run, &|| ());
+        assert_eq!(best.map(|b| b.0), Some([1, 0, 0]));
     }
 
     #[test]
