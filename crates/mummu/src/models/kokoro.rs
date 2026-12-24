@@ -138,21 +138,28 @@ pub const SAMPLE_TEXT: [&str; 6] = [
 
 impl Sampled<3> for Kokoro {
     fn weights_id(&self) -> String {
-        format!("kokoro-{}", self.id)
+        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, self.id)
     }
 
     /// Five short assistant-style sentences and one two-word one (short
-    /// utterances are where pauses weigh most) with one `af_heart` style row.
+    /// utterances are where pauses weigh most), then the hard ones, each
+    /// with the `af_heart` style row its length takes in use: the row decides
+    /// how loud a short sentence is, and so what a lossy setting does to it.
     fn sample(&self) -> Result<crate::auto::Output, String> {
-        let style: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
+        let styles: Vec<f32> = include_bytes!("kokoro-sample-style.f32")
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
             .collect();
+        let mut styles = styles.chunks_exact(STYLE_DIM);
+        let mut say = |ids: &str| {
+            let ids: Vec<u32> = ids.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            let style = styles.next().ok_or("a sample line without its style row")?;
+            self.synth(&ids, style, 1.0, None).map(|s| s.pcm).map_err(|e| e.to_string())
+        };
         let mut clips = Vec::new();
         let mut texts: Vec<String> = SAMPLE_TEXT.iter().map(|t| (*t).to_string()).collect();
         for line in include_str!("kokoro-sample-ids.txt").lines() {
-            let ids: Vec<u32> = line.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            clips.push(say(line)?);
         }
         // Plus hard items from the speech eval set (minimal pairs, a
         // tongue-twister, rare names, numbers, near-homophones, a consonant
@@ -163,8 +170,7 @@ impl Sampled<3> for Kokoro {
             .collect();
         for i in HARD_SAMPLE {
             let (text, ids) = hard[i];
-            let ids: Vec<u32> = ids.split_whitespace().filter_map(|t| t.parse().ok()).collect();
-            clips.push(self.synth(&ids, &style, 1.0, None).map_err(|e| e.to_string())?.pcm);
+            clips.push(say(ids)?);
             texts.push(text.to_string());
         }
         Ok(crate::auto::Output::Clips { clips, texts, rate: SAMPLE_RATE })
@@ -261,7 +267,7 @@ impl Kokoro {
 
     /// The weights id [`crate::auto`] tunes `pth` under, without loading it.
     pub(crate) fn weights_id_of(pth: &Path) -> String {
-        format!("kokoro-{}", crate::auto::file_id(pth))
+        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, crate::auto::file_id(pth))
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
