@@ -51,6 +51,8 @@ pub mod kquant_gpu;
 pub mod launch;
 pub mod attn_gpu;
 pub mod tile_gpu;
+#[cfg(feature = "cuda")]
+mod tile_int_gpu;
 pub mod step_gpu;
 pub mod refarith;
 #[cfg(test)]

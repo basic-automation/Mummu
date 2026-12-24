@@ -55,18 +55,19 @@ const fn tiles_on_card() -> bool {
     false
 }
 
-/// `x [m, in] · w` → `[m, out]` f32.
+/// `x [m, in] · w` → `[m, out]` f32: `x` rounded to f16, or with `int` to i8
+/// under a scale per 256 terms, on the integer cores ([`super::tile_int_gpu`]).
 #[must_use]
-pub fn matmul(x: Tensor<2>, w: &GpuWeight) -> Tensor<2> {
+pub fn matmul(x: Tensor<2>, w: &GpuWeight, int: bool) -> Tensor<2> {
     let (words, code, out, _) = w.parts();
     let x = x.cast(FloatDType::F32);
-    Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles(x.into_dispatch(), words.into_dispatch(), code, out))
+    Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles(x.into_dispatch(), words.into_dispatch(), code, out, int))
 }
 
 /// `(silu(x · gate) ⊙ (x · up)) · down` → `[m, down.out]` f32: two launches.
 /// `None` when the shapes do not chain.
 #[must_use]
-pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight) -> Option<Tensor<2>> {
+pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight, int: bool) -> Option<Tensor<2>> {
     let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
     if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp {
         return None;
@@ -79,6 +80,7 @@ pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight) 
         d.into_dispatch(),
         [cg, cu, cd],
         [wide, out],
+        int,
     )))
 }
 
@@ -86,9 +88,9 @@ pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight) 
 /// The tiled k-quant products.
 pub trait TileGpuOps: Backend {
     /// See [`matmul`].
-    fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
+    fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self>;
     /// See [`swiglu`]; `outs` = the FFN's width, the output's.
-    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self>;
+    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
@@ -96,6 +98,7 @@ mod cube_impl {
     use super::TileGpuOps;
     use crate::nn::kquant_gpu::{block_values, block_words};
     use crate::nn::launch::{self as pick, Like};
+    use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device_dtype, tensor::CubeTensor};
@@ -499,12 +502,22 @@ mod cube_impl {
     }
 
     impl<R: CubeRuntime> TileGpuOps for CubeBackend<R> {
-        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self> {
+            if int {
+                let x = into_contiguous(x);
+                let terms = x.meta.shape()[1];
+                return int_tiles::product(&int_tiles::quantize(&x), terms, &w, None, (code, code), n_out, DType::F32);
+            }
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
             product(&x, &w, None, (code, code), n_out, DType::F32)
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self> {
+            if int {
+                let x = into_contiguous(x);
+                let act = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), (codes[0], codes[1]), outs[0], DType::F16);
+                return int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, (codes[2], codes[2]), outs[1], DType::F32);
+            }
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
             let act = product(&x, &gate, Some(&up), (codes[0], codes[1]), outs[0], DType::F16);
             product(&act, &down, None, (codes[2], codes[2]), outs[1], DType::F32)
@@ -528,6 +541,7 @@ mod fusion_impl {
         desc: CustomOpIr,
         codes: [u32; 3],
         outs: [usize; 2],
+        int: bool,
         _b: core::marker::PhantomData<B>,
     }
     impl<B1: FusionBackend + TileGpuOps> Operation<B1::FusionRuntime> for Tiles<B1> {
@@ -537,30 +551,30 @@ mod fusion_impl {
             let w = handles.get_int_tensor::<B1>(&ins[1]);
             let y = if ins.len() == 4 {
                 let (up, down) = (handles.get_int_tensor::<B1>(&ins[2]), handles.get_int_tensor::<B1>(&ins[3]));
-                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs)
+                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs, self.int)
             } else {
-                B1::kq_tiles(x, w, self.codes[0], self.outs[1])
+                B1::kq_tiles(x, w, self.codes[0], self.outs[1], self.int)
             };
             handles.register_float_tensor::<B1>(&self.desc.outputs[0].id, y);
         }
     }
 
     impl<B: FusionBackend + TileGpuOps> TileGpuOps for Fusion<B> {
-        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], n_out]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles", &[x.into_ir(), w.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], int, _b: core::marker::PhantomData })
                 .output()
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], outs[1]]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles_swiglu", &[x.into_ir(), gate.into_ir(), up.into_ir(), down.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, int, _b: core::marker::PhantomData })
                 .output()
         }
     }
@@ -568,7 +582,7 @@ mod fusion_impl {
 
 /// Tests pin the launch shape: its place in the raced list.
 #[cfg(all(test, feature = "cuda"))]
-static FORCE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+pub(super) static FORCE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
@@ -601,7 +615,7 @@ mod tests {
                 let xs = activations(m, inp);
                 for launch in 0..4 {
                     *FORCE.lock().unwrap() = Some(launch);
-                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g));
+                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g, false));
                     *FORCE.lock().unwrap() = None;
                     assert_eq!(y.len(), m * out);
                     for r in 0..m {
@@ -633,10 +647,59 @@ mod tests {
             let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             for launch in 0..4 {
                 *FORCE.lock().unwrap() = Some(launch);
-                let got = host(swiglu(x.clone(), &g, &u, &d).expect("the shapes chain"));
+                let got = host(swiglu(x.clone(), &g, &u, &d, false).expect("the shapes chain"));
                 *FORCE.lock().unwrap() = None;
                 let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(worst <= 4e-3 * peak, "launch {launch}: {worst} of {peak}");
+            }
+        }
+    }
+
+    /// The integer tiles against the exact product: every kind, launch shape
+    /// and ragged size within what i8 activations cost (the bound of the
+    /// host's integer arms, relative RMS 0.02).
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_int_tiles_stay_close_to_exact() {
+        let device = crate::backend::cuda_device();
+        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352)] {
+            let out = 72;
+            let w = random_weight(kind, out, inp, 11);
+            let exact = w.dequantize_out_in();
+            let g = GpuWeight::upload(&w, &device);
+            for m in [2usize, 37, 130] {
+                let xs = activations(m, inp);
+                let want: Vec<f32> = (0..m * out).map(|i| (0..inp).map(|k| xs[i / out * inp + k] * exact[i % out * inp + k]).sum()).collect();
+                let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+                for launch in 0..12 {
+                    *FORCE.lock().unwrap() = Some(launch);
+                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g, true));
+                    *FORCE.lock().unwrap() = None;
+                    let off = want.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+                    assert!(off <= 0.02 * size, "{kind:?} {inp} m{m} launch {launch}: relative RMS {}", off / size);
+                }
+            }
+        }
+    }
+
+    /// The integer `SwiGLU` layer against the half arm's products.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_int_tiled_swiglu_stays_close_to_the_half_arm() {
+        let device = crate::backend::cuda_device();
+        let (inp, wide, m) = (512usize, 768usize, 67usize);
+        for [g, u, d] in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q4K], [Kind::Q80, Kind::Q80, Kind::Q80]] {
+            let up = |kind, out, inp, seed| GpuWeight::upload(&random_weight(kind, out, inp, seed), &device);
+            let (g, u, d) = (up(g, wide, inp, 1), up(u, wide, inp, 2), up(d, inp, wide, 3));
+            let x = Tensor::<2>::from_data(TensorData::new(activations(m, inp), [m, inp]), &device) * 0.1;
+            let want = host(d.half(burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone())));
+            let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for launch in 0..12 {
+                *FORCE.lock().unwrap() = Some(launch);
+                let got = host(swiglu(x.clone(), &g, &u, &d, true).expect("the shapes chain"));
+                *FORCE.lock().unwrap() = None;
+                let off = want.iter().zip(&got).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+                assert!(off <= 0.03 * size, "launch {launch}: relative RMS {}", off / size);
             }
         }
     }

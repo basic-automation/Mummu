@@ -538,8 +538,9 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// (they were silently missing on a tuned pool), and a
 /// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
 /// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
-/// main's host prefill arms.
-pub const KNOBS_KEY: &str = "knobs-v22";
+/// main's host prefill arms. v23: that switch has a third setting, the
+/// integer tensor cores.
+pub const KNOBS_KEY: &str = "knobs-v23";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")

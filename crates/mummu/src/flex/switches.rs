@@ -25,7 +25,8 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge.
+//!   through the judge. Setting 2 adds the integer tensor cores (weights as
+//!   their codes, activations as i8 with a scale per 256).
 //! - `host-head-coarse`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
@@ -33,7 +34,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::auto::Knob;
 
@@ -74,7 +75,8 @@ pub struct Profile {
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
     team: AtomicBool,
-    half_prefill: AtomicBool,
+    /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
+    half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     coarse_head: AtomicBool,
 }
@@ -89,7 +91,7 @@ impl Default for Profile {
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
             team: AtomicBool::new(false),
-            half_prefill: AtomicBool::new(false),
+            half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             coarse_head: AtomicBool::new(false),
         }
@@ -197,7 +199,14 @@ pub fn int_prefill_on() -> bool {
 /// tensor-core arm (auto's judged pick; untuned: no, the exact f32 arms)?
 #[must_use]
 pub fn half_prefill_on() -> bool {
-    read(|p| p.half_prefill.load(Ordering::Relaxed), false)
+    lossy_prefill() > 0
+}
+
+/// How far that arm may round: 0 not at all, 1 to f16, 2 activations to i8
+/// too ([`crate::nn::tile_int_gpu`]).
+#[must_use]
+pub fn lossy_prefill() -> u8 {
+    read(|p| p.half_prefill.load(Ordering::Relaxed), 0)
 }
 
 /// May the running model's host prompt products leave rows to a GPU that
@@ -297,11 +306,11 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm.
+/// pick the f16 tensor-core arm, 2 the integer one as well.
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "gpu-prefill-half".into(), settings: 3, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
