@@ -10,6 +10,7 @@ pub mod attn_host;
 pub mod conv;
 pub mod conv_moe;
 pub mod expand;
+mod float_row;
 pub mod hyper;
 pub mod ple;
 pub mod precision;
