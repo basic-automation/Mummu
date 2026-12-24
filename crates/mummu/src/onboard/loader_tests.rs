@@ -288,7 +288,7 @@ fn what_no_block_takes_is_refused_by_name() {
 
         let mut other = stored(&t);
         let odd = |p: &str| other.iter().position(|(n, d, _)| n.ends_with(p) && d[0] != d[1]);
-        let at = odd("attn_k.weight").or_else(|| odd("ffn_down.weight")).unwrap();
+        let at = odd("attn_k.weight").or_else(|| odd("ffn_up.weight")).unwrap();
         let table = &mut other[at];
         table.1 = vec![table.1[1], table.1[0]];
         let name = table.0.clone();
