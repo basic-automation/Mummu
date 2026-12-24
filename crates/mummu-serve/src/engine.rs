@@ -2015,18 +2015,25 @@ fn head_k_for(req: &GenerationRequest<'_>) -> usize {
     }
 }
 
-/// The rendered prompt's tokens. The tokenizer adds its own specials, except
-/// where a template already opened with the same one.
+/// The rendered prompt's tokens. The tokenizer adds its own specials in
+/// front, except where a template already opened with the same one. What it
+/// adds after a text (an EOS, for a model that embeds) is left off: the model
+/// goes on from here.
 fn encode_prompt(tok: &Tokenizer, prompt: &str) -> Result<Vec<u32>, ChatError> {
     let encode = |special| {
         tok.encode(prompt, special)
-            .map(|e| e.get_ids().to_vec())
             .map_err(|e| format!("prompt encode: {e}"))
     };
-    let mut ids = encode(true)?;
+    let whole = encode(true)?;
+    let mut ids = whole.get_ids().to_vec();
+    // Set only on tokens the tokenizer added, never on one the text spells.
+    let added = whole.get_special_tokens_mask();
+    while ids.len() > 1 && added[ids.len() - 1] == 1 {
+        ids.pop();
+    }
     if let [a, b, ..] = ids[..]
         && a == b
-        && encode(false)?.first() == Some(&a)
+        && encode(false)?.get_ids().first() == Some(&a)
         && tok.get_added_tokens_decoder().get(&a).is_some_and(|t| t.special)
     {
         ids.remove(0);
@@ -3549,6 +3556,33 @@ mod template_tests {
             tok.add_tokens(tags).expect("tags");
         }
         tok
+    }
+
+    /// The model goes on from its prompt, so what the tokenizer puts after a
+    /// text stays out of it; what it puts in front, and an end of turn the
+    /// prompt spells itself, stay in.
+    #[test]
+    fn a_prompt_ends_where_its_text_does() {
+        let mut tok = lfm_like_tokenizer(true);
+        let id = |t: &str| tok.token_to_id(t).expect("in the vocabulary");
+        let (bos, eos, a) = (id(LFM.open), id("<|im_end|>"), id("a"));
+        let around = tokenizers::processors::template::TemplateProcessing::builder()
+            .try_single(format!("{} $A <|im_end|>", LFM.open))
+            .expect("template")
+            .special_tokens(vec![(LFM.open.to_string(), bos), ("<|im_end|>".to_string(), eos)])
+            .build()
+            .expect("template");
+        tok.with_post_processor(Some(around));
+        assert_eq!(tok.encode("a", true).expect("encode").get_ids(), [bos, a, eos], "the tokenizer's own");
+        for (prompt, want) in [
+            ("a", vec![bos, a]),
+            ("a<|im_end|>", vec![bos, a, eos]),
+            ("<|im_end|>a", vec![bos, eos, a]),
+            ("", vec![bos]),
+        ] {
+            assert_eq!(encode_prompt(&tok, prompt).expect("encode"), want, "{prompt:?}");
+        }
+        assert_eq!(encode_prompt(&tok, &format!("{}a", LFM.open)).expect("encode"), [bos, a], "opened by the template already");
     }
 
     /// The GGUF build's tags are special, so skipping specials used to
