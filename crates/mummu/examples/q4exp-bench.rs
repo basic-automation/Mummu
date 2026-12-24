@@ -91,9 +91,15 @@ fn main() {
     let load_s = t0.elapsed().as_secs_f64();
     let mut m = ob.graph;
     let tok = ob.tokenizer.expect("tokenizer");
-    if a.iter().any(|s| s == "tuned") {
-        let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
-        mummu::auto::tune_graph(&mut m, &mummu::auto::file_id(&path), sample, &device).expect("tune");
+    // Set up as a server sets it up: this machine's cached picks, and with
+    // `tuned` what it would race while idle.
+    let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
+    let races = mummu::auto::tune_served(&mut m, &mummu::auto::file_id(&path), sample, &device, || ()).expect("tune");
+    m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(knobs) = races.knobs.filter(|_| a.iter().any(|s| s == "tuned")) {
+        let t = Instant::now();
+        let picks = knobs.run(&mut m, || false).expect("tune");
+        eprintln!("[q4exp-bench] kernel settings raced in {:.0} s: {picks:?}", t.elapsed().as_secs_f64());
     }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
     for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {

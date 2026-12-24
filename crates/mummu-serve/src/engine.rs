@@ -69,7 +69,7 @@ pub struct Loaded {
     /// The captured-step race still to be run on this model, in the moments
     /// nothing wants it (see `placement::tick`); it answers on the ordinary
     /// step until then.
-    racing: Option<mummu::onboard::static_step::Tuning>,
+    racing: mummu::auto::Races,
     /// Last, so that it goes after everything else has.
     _background: placement::Background,
 }
@@ -589,7 +589,7 @@ fn load_any(
     models_root: &Path,
     device: &Device,
     backend: BackendChoice,
-) -> Result<(Stored, Tokenizer, Option<mummu::onboard::static_step::Tuning>, placement::Background), String> {
+) -> Result<(Stored, Tokenizer, mummu::auto::Races, placement::Background), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -652,14 +652,14 @@ fn load_any(
     };
     let mut racing = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue).unwrap_or_else(|e| {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
-        None
+        mummu::auto::Races::default()
     });
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
     // weight read, which is where a split model's token goes.
     if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
         lm.graph.static_on.store(true, SeqCst);
-        racing = None;
+        racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
 }

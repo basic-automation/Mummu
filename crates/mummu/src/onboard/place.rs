@@ -1526,6 +1526,17 @@ pub fn hold(g: &Graph, on: bool) {
     st.racing = on.then(|| st.room().unwrap_or(0));
 }
 
+/// Stop holding still after runs that say nothing of how the model is used:
+/// what they counted is dropped.
+pub(crate) fn release(g: &Graph) {
+    if let Some(pool) = pool_of(g) {
+        pool.take_uses();
+    }
+    if let Some(st) = lock(g).as_mut() {
+        st.racing = None;
+    }
+}
+
 fn fold(pool: Option<&ExpertPool>, st: &mut State) {
     let Some(pool) = pool else { return };
     let (runs, tokens) = pool.take_uses();
