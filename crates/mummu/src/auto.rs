@@ -1605,6 +1605,7 @@ impl KnobTuning {
         for (k, set) in &knobs {
             set(pick(k).unwrap_or(0));
         }
+        let _ = tune_device_batch(graph, &self.id, &self.prompt, &self.device, false);
         let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
         knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy(all))
     }
@@ -1617,7 +1618,11 @@ impl KnobTuning {
     /// A sample fails.
     pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
         crate::onboard::place::hold(graph, true);
-        let done = crate::init::interruptible(stop, || tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device));
+        let done = crate::init::interruptible(stop, || {
+            let picks = tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device)?;
+            tune_device_batch(graph, &self.id, &self.prompt, &self.device, true)?;
+            Ok(picks)
+        });
         crate::onboard::place::release(graph);
         if !matches!(done, Some(Ok(_))) {
             self.apply(graph);
@@ -1793,10 +1798,13 @@ fn tune_device_batch(
 ) -> Result<(), String> {
     use crate::flex::switches::DEVICE_BATCH_STEPS as STEPS;
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
-    if off || prompt.is_empty() || crate::onboard::place::split(graph) {
+    if off || prompt.is_empty() {
         return Ok(());
     }
-    let key = format!("device-batch-v1-{id}-{}", crate::persist::machine_fingerprint());
+    // A graph with experts at home runs up to as wide a piece as its room
+    // allows, whatever is set here.
+    let place = if crate::onboard::place::split(graph) { "-split" } else { "" };
+    let key = format!("device-batch-v1-{id}{place}-{}", crate::persist::machine_fingerprint());
     if let Some(n) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| STEPS.contains(n)) {
         graph.host.set_device_batch(n);
         return Ok(());
