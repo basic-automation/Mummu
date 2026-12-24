@@ -88,3 +88,46 @@ fn a_split_model_answers_and_moves_back_unchanged() {
         answers(&m, &card);
     }
 }
+
+/// A chat's next question starts from what its last one computed, on a model
+/// in two places too, whether its state rewinds (a KV cache) or not (a
+/// recurrent one), and its answers stay right.
+#[test]
+#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_PACK_GGUF) + a CUDA card"]
+fn a_follow_up_on_a_split_model_resumes_the_chat() {
+    let card = mummu::backend::cuda_device();
+    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_PACK_GGUF"] {
+        let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+        let path = Path::new(&path);
+        let f = mummu::gguf::GgufFile::open(path).expect("gguf");
+        let tok = tokenizer_from_gguf(&f).expect("tokenizer");
+        let id = mummu::auto::file_id(path);
+        let mut m = HOME.run(|| if mummu::disk::wants_pack(&f) { Stored::open_pack(&path.with_file_name("pack"), &id, &card) } else { Stored::open_gguf(path, &card) }).expect("load");
+        let whole = place::held(&m.graph).expect("placed");
+        HOME.run(|| {
+            place::limit(&mut m.graph, whole / 2);
+            place::idle(&mut m.graph);
+        });
+        let think = if var == "MUMMU_PACK_GGUF" { "<think>\n\n</think>\n\n" } else { "" };
+        let notes = "The workshop opens at nine, closes at six and sells maps, globes and old atlases. ".repeat(60);
+        let mut chat = format!("<|im_start|>system\nAnswer briefly.\n{notes}<|im_end|>\n");
+        let store = mummu::reuse::Store::new(&card);
+        let mut before = 0;
+        for (turn, (q, want)) in ASK.iter().enumerate() {
+            chat.push_str(&format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"));
+            let ids = tok.encode(format!("{chat}{think}"), true).expect("encodes").get_ids().to_vec();
+            let at = store.peek::<<mummu::onboard::Graph as mummu::models::CausalLm>::Cache>(&ids).map_or(0, |r| r.at);
+            // The first follow-up teaches a recurrent state where to stop.
+            if turn > 1 {
+                assert!(at >= before / 2 && at > 0, "{var} turn {turn}: resumes at {at}, the last prompt had {before}");
+            }
+            before = ids.len();
+            let out = HOME.run(|| pollster::block_on(m.generate(&ids, &[], 24, &SamplerOptions::greedy(), &card, Some(&store), |_| ControlFlow::Continue(()), None))).expect("answers");
+            let text = tok.decode(&out.ids, true).expect("decodes");
+            eprintln!("{var} turn {turn}: {} tokens, resumed at {at}: {text:?}", ids.len());
+            assert!(text.contains(want), "{var}: {q} -> {text:?}");
+            chat.push_str(&format!("{}<|im_end|>\n", text.trim()));
+        }
+        assert_ne!(store.verdict(), mummu::reuse::Verdict::Rejected, "{var}");
+    }
+}

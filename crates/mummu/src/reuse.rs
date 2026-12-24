@@ -16,7 +16,12 @@
 //!   resumes from the nearest point at or before the common prefix. Those
 //!   points are taken during prefill at an interval chosen from the prompt
 //!   length (at most [`MAX_POINTS`] per entry, on prefill chunk boundaries,
-//!   where a snapshot costs only handle clones).
+//!   where a snapshot costs only handle clones), and one where the next
+//!   request is expected to part from this one. A prompt ends in the words
+//!   that open the reply, and a chat's next request often writes another
+//!   opening there (a reasoning block that history leaves out): how long that
+//!   ending is, a store learns from the first request that replaced it
+//!   ([`Store::learn_tail`]).
 //!
 //! Generic over the decode state ([`SpecCache`]): no model is named here.
 //! Cross-session by construction: every entry of the model's store is a
@@ -25,16 +30,17 @@
 //! quarter of free VRAM on a card), evicting least recently used entries.
 //!
 //! Chosen by auto, not assumed: a store starts out judging. Its first
-//! [`JUDGE_HITS`] hits each run the prompt three ways — a whole prefill
-//! (the reference), a whole prefill with a chunk boundary moved to the
-//! resume point (the floor: the one freedom a resume exercises, which
-//! `prefill_chunk_len` already exercises), and the resume itself — and
-//! serve the whole prefill. A hit passes when the resumed last-position
-//! logits agree with the reference's argmax, their KL to the reference is
-//! no worse than the floor's (plus [`KL_EPS`] of float noise), and the
-//! resume is faster. All hits passing accepts reuse for the store; one
-//! failure rejects it (until the store is cleared). `MUMMU_AUTO=off` turns
-//! reuse off with the rest of auto.
+//! [`JUDGE_HITS`] hits each run the prompt twice more, whole (the reference) and
+//! resumed. A hit passes by the rule every choice that rounds follows: the
+//! resume's perplexity loss (its KL to the reference) is inside
+//! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
+//! quality; one over the budget rejects reuse for the store (until it is
+//! cleared). The request itself is answered by a whole prefill meanwhile. A
+//! resume used to be held to the KL of one other chunking of the same prompt
+//! instead: a coin toss between two draws of rounding noise, lost for good by
+//! any model whose arms change between runs. All hits passing accepts reuse,
+//! for the weights on this machine where the store knows them
+//! ([`Store::of`]). `MUMMU_AUTO=off` turns reuse off with the rest of auto.
 //!
 //! Exactness: resuming at position `p` replays the same forward over the
 //! remaining tokens that a full prefill runs over them (prefill and decode
@@ -44,7 +50,7 @@
 
 use std::any::Any;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use burn::tensor::Device;
@@ -54,10 +60,6 @@ use crate::spec::SpecCache;
 
 /// Hits judged before a store accepts reuse.
 pub const JUDGE_HITS: u32 = 3;
-
-/// KL a resumed prefill may exceed the floor by: f32 summation noise on a
-/// floor that came out exactly 0.
-pub const KL_EPS: f64 = 1e-6;
 
 /// The auto verdict on reuse for one store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,17 @@ pub struct Store {
     flex: bool,
     verdict: Mutex<Verdict>,
     warned: AtomicBool,
+    /// Tokens at a prompt's end that the next request replaces.
+    tail: AtomicUsize,
+    /// What the verdict and the tail are saved under.
+    key: Option<String>,
+}
+
+/// What is saved of a store.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Saved {
+    accepted: bool,
+    tail: usize,
 }
 
 /// Where a prompt's prefill resumes: `cache` holds positions `[0, at)`.
@@ -125,7 +138,56 @@ impl Store {
     }
 
     fn with_flex(flex: bool) -> Self {
-        Self { inner: Mutex::new(None), flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false) }
+        Self { inner: Mutex::new(None), flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false), tail: AtomicUsize::new(0), key: None }
+    }
+
+    /// The store of the weights `id` ([`crate::auto::file_id`]) on `device`:
+    /// starts with what this machine has learned of them.
+    #[must_use]
+    pub fn of(id: &str, device: &Device) -> Self {
+        Self::new(device).saved_as(format!("reuse-v1-{id}-{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint()))
+    }
+
+    fn saved_as(mut self, key: String) -> Self {
+        let was: Saved = crate::persist::read(&key).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if was.accepted {
+            self.verdict = Mutex::new(Verdict::Accepted);
+        }
+        self.tail = AtomicUsize::new(was.tail);
+        self.key = Some(key);
+        self
+    }
+
+    fn save(&self) {
+        let now = Saved { accepted: self.verdict() == Verdict::Accepted, tail: self.tail.load(Ordering::Relaxed) };
+        if let (Some(key), Ok(s)) = (&self.key, serde_json::to_string(&now)) {
+            crate::persist::write(key, &s);
+        }
+    }
+
+    /// A recorder for a prompt of `len` tokens read into `cache` in chunks of
+    /// `chunk`.
+    pub fn recorder<C: SpecCache>(&self, len: usize, chunk: usize, cache: &C) -> Recorder<C> {
+        let truncatable = cache.can_truncate();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let cut = (!truncatable && tail > 0 && tail < len).then(|| len - tail);
+        Recorder { interval: point_interval(len, chunk), truncatable, cut, points: Vec::new() }
+    }
+
+    /// `prompt` parts from a kept one before that one's end: when it ends in
+    /// the same words that the kept one goes on with from there, those words
+    /// only open a reply, and a state is worth keeping in front of them.
+    fn learn_tail<C: SpecCache + Send + 'static>(&self, prompt: &[u32]) {
+        let tail = self.with::<C, _>(|es| {
+            let kept = es.list.iter().max_by_key(|e| (common(&e.tokens, prompt), e.used))?;
+            let rest = &kept.tokens[common(&kept.tokens, prompt)..];
+            (!rest.is_empty() && kept.tokens.len() < prompt.len() && prompt.ends_with(rest)).then_some(rest.len())
+        });
+        if let Some(n) = tail
+            && self.tail.swap(n, Ordering::Relaxed) != n
+        {
+            self.save();
+        }
     }
 
     /// Where auto stands on reuse for this store.
@@ -135,17 +197,20 @@ impl Store {
 
     /// The resume point the request path uses: [`Self::resume`] once auto
     /// has accepted reuse, nothing once it rejected it, and while judging,
-    /// nothing either — the hit is judged ([`Self::judge`]) and the request
+    /// nothing either: the hit is judged ([`Self::judge`]) and the request
     /// prefills in full.
     pub fn resume_for<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], device: &Device) -> Option<Resume<M::Cache>> {
         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
             return None;
         }
+        self.learn_tail::<M::Cache>(prompt);
         match self.verdict() {
             Verdict::Rejected => None,
             Verdict::Accepted => self.resume::<M::Cache>(prompt),
             Verdict::Judging { .. } => {
-                let r = self.lookup::<M::Cache>(prompt, false)?;
+                // Judging runs what is not shared twice: only for a hit that
+                // saves as much, never for two prompts that merely open alike.
+                let r = self.lookup::<M::Cache>(prompt, false).filter(|r| 2 * r.at >= prompt.len())?;
                 self.judge(model, prompt, r, device);
                 None
             }
@@ -156,25 +221,30 @@ impl Store {
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
         let chunk = crate::decode::prefill_chunk_len();
         let t = Instant::now();
-        let full = prefill(model, prompt, 0, model.new_cache(), &[], chunk, device);
+        let full = prefill(model, prompt, 0, model.new_cache(), chunk, device);
         let t_full = t.elapsed();
-        let floor = prefill(model, prompt, 0, model.new_cache(), &[r.at], chunk, device);
         let t = Instant::now();
-        let resumed = prefill(model, prompt, r.at, r.cache, &[], chunk, device);
+        let resumed = prefill(model, prompt, r.at, r.cache, chunk, device);
         let t_resumed = t.elapsed();
-        let (kl_floor, _) = kl(&full, &floor);
         let (kl_r, same) = kl(&full, &resumed);
-        let pass = same && kl_r <= kl_floor + KL_EPS && t_resumed < t_full;
+        let pass = passes(kl_r, t_full.as_secs_f64(), t_resumed.as_secs_f64());
+        // A resume that was right but no faster met a busy machine: it says
+        // nothing about the next.
+        let wrong = kl_r.exp_m1() > crate::auto::QUALITY_BUDGET;
         let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = match (*v, pass) {
             (Verdict::Judging { passed }, true) if passed + 1 >= JUDGE_HITS => Verdict::Accepted,
             (Verdict::Judging { passed }, true) => Verdict::Judging { passed: passed + 1 },
-            (Verdict::Judging { .. }, false) => Verdict::Rejected,
+            (Verdict::Judging { .. }, false) if wrong => Verdict::Rejected,
             (done, _) => done,
         };
         *v = next;
+        drop(v);
+        if next == Verdict::Accepted {
+            self.save();
+        }
         eprintln!(
-            "[mummu] auto: prompt reuse at {} of {}: KL {kl_r:.2e} (floor {kl_floor:.2e}), argmax {}, {:.0} ms vs {:.0} ms full -> {next:?}",
+            "[mummu] auto: prompt reuse at {} of {}: KL {kl_r:.2e}, argmax {}, {:.0} ms vs {:.0} ms full -> {next:?}",
             r.at,
             prompt.len(),
             if same { "agrees" } else { "differs" },
@@ -336,15 +406,19 @@ impl Store {
     }
 }
 
+/// May a resume that moved the last logits by `kl` and took `resumed` seconds
+/// answer for a whole prefill that took `full`?
+fn passes(kl: f64, full: f64, resumed: f64) -> bool {
+    let loss = kl.exp_m1();
+    loss <= crate::auto::QUALITY_BUDGET && crate::auto::take_faster(full / resumed - 1.0, Some(loss), 0.0)
+}
+
 /// Last-position logits of `prompt[start..]` prefilled onto `cache` in
-/// chunks of `chunk`, with extra chunk boundaries at `cuts`.
-fn prefill<M: CausalLm + ?Sized>(model: &M, prompt: &[u32], start: usize, mut cache: M::Cache, cuts: &[usize], chunk: usize, device: &Device) -> Vec<f32> {
+/// chunks of `chunk`.
+fn prefill<M: CausalLm + ?Sized>(model: &M, prompt: &[u32], start: usize, mut cache: M::Cache, chunk: usize, device: &Device) -> Vec<f32> {
     let mut done = start;
     loop {
-        let mut end = done.saturating_add(chunk.max(1)).min(prompt.len());
-        if let Some(&c) = cuts.iter().find(|&&c| c > done && c < end) {
-            end = c;
-        }
+        let end = done.saturating_add(chunk.max(1)).min(prompt.len());
         if end == prompt.len() {
             let t = model.forward(&prompt[done..end], done, &mut cache, device);
             return t.into_data().convert::<f32>().into_vec::<f32>().unwrap_or_default();
@@ -381,21 +455,48 @@ fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
 pub struct Recorder<C> {
     interval: usize,
     truncatable: bool,
+    /// Where the next request is expected to part from this one.
+    cut: Option<usize>,
     pub points: Vec<(usize, C)>,
 }
 
 impl<C: SpecCache> Recorder<C> {
+    /// The chunk of the prompt from `done` to `end` in the pieces it has to
+    /// run in for the points to be where they should: the end of the first.
     #[must_use]
-    pub fn new(len: usize, chunk: usize, cache: &C) -> Self {
-        Self { interval: point_interval(len, chunk), truncatable: cache.can_truncate(), points: Vec::new() }
+    pub fn stop(&self, done: usize, end: usize) -> usize {
+        self.cut.filter(|c| (done + 1..end).contains(c)).unwrap_or(end)
     }
 
     /// The prefill reached `done` (a chunk boundary, `end` the prompt end).
     pub fn at(&mut self, done: usize, end: usize, cache: &C) {
-        if done == end || (!self.truncatable && done.is_multiple_of(self.interval)) {
+        if done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done))) {
             self.points.push((done, cache.snapshot()));
         }
     }
+}
+
+/// For a driver that is handed the prompt a chunk at a time: when `recorder`
+/// wants a state inside the chunk `ids` (which starts at `past` of a prompt of
+/// `len`), the part before it runs here. What is left to run, and from where.
+pub fn first_piece<'a, M: CausalLm + ?Sized>(
+    model: &M,
+    recorder: Option<&mut Recorder<M::Cache>>,
+    ids: &'a [u32],
+    past: usize,
+    len: usize,
+    cache: &mut M::Cache,
+    device: &Device,
+) -> (&'a [u32], usize) {
+    let Some(r) = recorder.filter(|_| past < len) else { return (ids, past) };
+    let stop = r.stop(past, past + ids.len());
+    if stop == past + ids.len() {
+        return (ids, past);
+    }
+    let (first, rest) = ids.split_at(stop - past);
+    model.forward_advance(first, past, cache, device);
+    r.at(stop, len, cache);
+    (rest, stop)
 }
 
 #[cfg(test)]
@@ -480,6 +581,63 @@ mod tests {
         *s.verdict.lock().unwrap() = Verdict::Rejected;
         s.clear();
         assert_eq!(s.verdict(), Verdict::Judging { passed: 0 });
+    }
+
+    /// A chat whose history writes another opening than the one a reply was
+    /// asked for with: the first follow-up teaches the store where to keep a
+    /// state, the next one resumes there.
+    #[test]
+    fn a_recurrent_state_is_kept_in_front_of_the_replys_opening() {
+        let s = store();
+        let toy = |len| Toy { len, trunc: false };
+        // 90 opens a turn; 7 8 opens a reply; history leaves 7 8 out.
+        let first = [1, 2, 90, 7, 8];
+        let second = [1, 2, 90, 40, 41, 3, 90, 7, 8];
+        let third = [1, 2, 90, 40, 41, 3, 90, 50, 51, 52, 90, 7, 8];
+        let read = |p: &[u32]| {
+            let mut r = s.recorder(p.len(), 512, &toy(0));
+            let mut done = 0;
+            while done < p.len() {
+                done = r.stop(done, p.len());
+                r.at(done, p.len(), &toy(done));
+            }
+            let at: Vec<usize> = r.points.iter().map(|p| p.0).collect();
+            s.keep(p, r.points);
+            at
+        };
+        assert_eq!(read(&first), [5], "nothing known yet");
+        s.learn_tail::<Toy>(&second);
+        assert!(s.resume::<Toy>(&second).is_none());
+        assert_eq!(read(&second), [7, 9]);
+        s.learn_tail::<Toy>(&third);
+        assert_eq!(s.resume::<Toy>(&third).expect("in front of the opening").at, 7);
+        // Another chat that only shares its beginning teaches nothing.
+        s.learn_tail::<Toy>(&[1, 2, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71]);
+        assert_eq!(s.tail.load(Ordering::Relaxed), 2);
+        // A state that truncates needs no such point.
+        assert_eq!(s.recorder(9, 512, &Toy { len: 0, trunc: true }).stop(0, 9), 9);
+    }
+
+    #[test]
+    fn what_a_store_learned_outlives_it() {
+        let key = "reuse-test-saved".to_string();
+        let s = store().saved_as(key.clone());
+        assert_eq!(s.verdict(), Verdict::Judging { passed: 0 });
+        *s.verdict.lock().unwrap() = Verdict::Accepted;
+        s.tail.store(4, Ordering::Relaxed);
+        s.save();
+        let again = store().saved_as(key.clone());
+        assert_eq!((again.verdict(), again.tail.load(Ordering::Relaxed)), (Verdict::Accepted, 4));
+        crate::persist::remove(&key);
+    }
+
+    #[test]
+    fn a_resume_is_held_to_the_quality_budget() {
+        assert!(passes(1e-3, 2.0, 0.1), "rounding, and twenty times faster");
+        assert!(!passes(0.05, 2.0, 0.1), "over the budget however fast");
+        assert!(!passes(f64::INFINITY, 2.0, 0.1));
+        assert!(!passes(0.0, 1.0, 1.0), "no faster");
+        assert!(!passes(0.02, 1.015, 1.0), "loses more than it gains");
     }
 
     #[test]
