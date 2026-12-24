@@ -59,10 +59,12 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 /// rows spread each weight tile's unpacking over more products.
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
-/// The same on an accelerator: its cache holds a layer's activations up to
-/// some rows, and every piece costs the host another walk of launches. Raced
-/// up to the pieces the decode drivers feed ([`crate::auto::BatchRace`]).
-pub const DEVICE_BATCH_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+/// The same on an accelerator, where every piece costs the host another walk
+/// of launches. Raced up to the pieces the decode drivers feed
+/// ([`crate::auto::BatchRace`]): wider than the first of these only beside
+/// weights that stayed on the host, so a model wholly on the card has nothing
+/// to race. (512 lost to 1024 on qwen2.5, LFM2.5 and `OLMoE`.)
+pub const DEVICE_BATCH_STEPS: [usize; 3] = [1024, 2048, 4096];
 
 /// The prompt micro-batch before auto has raced one.
 pub const MICRO_BATCH_DEFAULT: usize = 512;

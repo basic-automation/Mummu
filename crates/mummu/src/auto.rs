@@ -2867,9 +2867,9 @@ mod knob_tests {
         BatchRace::drop_beaten(&even, &mut left);
         assert_eq!(left, [0, 1], "noise is not");
         assert_eq!(BatchRace::sizes(true, 1024), [128, 256, 512, 1024]);
-        assert_eq!(BatchRace::sizes(false, 1024), [512, 1024]);
-        assert_eq!(BatchRace::sizes(false, 700), [512, 1024], "1024 holds such a piece whole");
-        assert_eq!(BatchRace::sizes(false, 400), [512], "nothing to race");
+        assert_eq!(BatchRace::sizes(false, 4096), [1024, 2048, 4096]);
+        assert_eq!(BatchRace::sizes(false, 1500), [1024, 2048], "2048 holds such a piece whole");
+        assert_eq!(BatchRace::sizes(false, 1024), [1024], "nothing to race");
     }
 
     /// A fake model: knob setting `s` takes `20 - 4·s` ms (or flat when
