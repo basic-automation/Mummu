@@ -279,9 +279,12 @@ impl State {
     }
 
     /// The card holds what the plan says: what it has beside that from here
-    /// on is requests' memory. Recordings that outlived the move are already.
+    /// on is requests' memory. Recordings that outlived the move are already,
+    /// and so are the pages the allocator kept: the reserve is for all of
+    /// them, and leaving them out kept that room twice.
     fn settled_now(&mut self) {
-        self.settled = card().map_or(0, |c| c.1 + self.held_bytes() + self.recordings.load(Ordering::Relaxed));
+        let pages = crate::backend::transient_memory(&self.device).map_or(0, |m| m.0);
+        self.settled = card().map_or(0, |c| c.1 + self.held_bytes() + self.recordings.load(Ordering::Relaxed) + pages);
     }
 
     /// Bytes the weights may take in all, from the card as it is now.
