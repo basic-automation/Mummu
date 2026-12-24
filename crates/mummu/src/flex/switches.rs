@@ -86,6 +86,7 @@ pub struct Profile {
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
+    ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
 
 impl Default for Profile {
@@ -103,6 +104,7 @@ impl Default for Profile {
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
+            ways: std::sync::Mutex::new(None),
         }
     }
 }
@@ -140,6 +142,17 @@ impl Profile {
     /// Set [`Self::team`] (auto's pick).
     pub fn set_team(&self, on: bool) {
         self.team.store(on, Ordering::Relaxed);
+    }
+    /// The ways decode steps choose among as they run ([`super::ways`]);
+    /// `None`: they run on the graph's pool as [`Self::team`] says.
+    #[must_use]
+    pub fn ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::ways`]: once every pick is made, as a race needs its arms
+    /// to stay what they are.
+    pub fn set_ways(&self, ways: Option<super::ways::Ways>) {
+        *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways.map(Arc::new);
     }
     /// Does the output layer run in two passes?
     #[must_use]
