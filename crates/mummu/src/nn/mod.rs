@@ -17,6 +17,7 @@ pub mod ple;
 pub mod precision;
 pub mod qsa;
 pub mod gdn;
+mod gdn_gpu;
 pub mod lstm;
 mod linear;
 mod mlp;

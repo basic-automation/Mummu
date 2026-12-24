@@ -4,7 +4,7 @@
 //! scope's own time is its kernels'. The waits undo the backend's fusion across scopes: the synced
 //! total is larger than the real one, its shares are what to read.
 //!
-//! `prefill-profile <gguf> <tokens>...`
+//! `prefill-profile <gguf> [tuned] <tokens>...`
 
 use std::time::Instant;
 
@@ -17,7 +17,12 @@ fn main() {
     let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
     let mut m = ob.graph;
     let sample = ob.tokenizer.expect("tokenizer").encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
-    mummu::auto::tune_graph(&mut m, &mummu::auto::file_id(&path), sample, &device).expect("tune");
+    // As a server starts: the picks this machine has saved; `tuned` races the
+    // open ones first (minutes on a model split between host and card).
+    let races = mummu::auto::tune_served(&mut m, &mummu::auto::file_id(&path), sample, &device, || ()).expect("tune");
+    if let Some(knobs) = races.knobs.filter(|_| a.iter().any(|s| s == "tuned")) {
+        knobs.run(&mut m, || false).expect("tune");
+    }
     let prefill = |n: usize| {
         let ids: Vec<u32> = (0..n as u32).map(|i| 100 + (i * 37) % 5000).collect();
         let mut c = m.new_cache();
@@ -27,7 +32,7 @@ fn main() {
         let _ = y.into_data();
         (t.elapsed().as_secs_f64() * 1e3, queued)
     };
-    let sizes: Vec<usize> = a[2..].iter().map(|s| s.parse().expect("tokens")).collect();
+    let sizes: Vec<usize> = a[2..].iter().filter_map(|s| s.parse().ok()).collect();
     for &n in &sizes {
         prefill(n);
         let mut ms: Vec<(f64, f64)> = (0..5).map(|_| prefill(n)).collect();
