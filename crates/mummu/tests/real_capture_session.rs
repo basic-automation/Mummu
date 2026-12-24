@@ -120,6 +120,74 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
 }
 
+/// Between requests experts leave the card, come back and change places, as
+/// the use and the room change; the step recorded in parts is made anew each
+/// time and still decodes what the ordinary step does.
+#[test]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
+fn a_routed_step_in_parts_outlives_moves_between_requests() {
+    use mummu::onboard::{ir::Block, place};
+    let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
+    let dev = mummu::backend::cuda_device();
+    let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
+    let homes = |g: &Graph, mode: u8| {
+        for n in &g.nodes {
+            if let Block::Routed(r) = &n.block {
+                (0..r.n_experts).for_each(|e| r.pool.home(r.layer, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
+            }
+        }
+    };
+    for (i, room) in [3u64 << 30, 5 << 29, 3 << 30, 2 << 30, 7 << 29, 5 << 29].into_iter().enumerate() {
+        // A bank takes its experts as they are at home.
+        homes(&g, mummu::nn::kquant::NATIVE);
+        place::limit(&mut g, room);
+        // Weights leave first; the next look plans anew for the room left.
+        let _ = place::after_request(&mut g);
+        let _ = place::after_request(&mut g);
+        eprintln!("round {i}: {}", place::describe_placement(&g).unwrap_or_default());
+        g.static_on.store(true, Ordering::Relaxed);
+        assert!(!g.static_capturable(&dev) && mummu::capture::StaticDecode::static_in_parts(&g, &dev), "the host has work in the step");
+        g.static_on.store(false, Ordering::Relaxed);
+        // Exact at home: see the test above.
+        homes(&g, mummu::nn::kquant::F32);
+        let prompt: Vec<u32> = (0..12).map(|k| 1000 + u32::try_from(i).unwrap() * 100 + k * 7).collect();
+        let ids = ordinary(&g, &prompt, 40, &dev).0;
+        let mut each = parts_step_by_step(&g, &prompt, &ids, &dev);
+        each.sort_by(f32::total_cmp);
+        eprintln!("round {i}: middle step {:.1e}, 9 of 10 {:.1e}, worst {:.1e}", each[each.len() / 2], each[each.len() * 9 / 10], each[each.len() - 1]);
+        // At a tie of the router's the two may pick different experts, which
+        // moves that one step's logits.
+        assert!(each[each.len() * 9 / 10] < 1e-3 && each[each.len() - 1] < 1e-1, "round {i}: {each:?}");
+        g.static_on.store(true, Ordering::Relaxed);
+        assert_eq!(greedy(&g, &prompt, 40, &dev).len(), 40);
+        g.static_on.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The relative difference of every step's logits, recorded in parts against
+/// ordinary, over `ids` after `prompt`, each step from the ordinary step's
+/// state: one step's tie does not reach the next.
+fn parts_step_by_step(g: &Graph, prompt: &[u32], ids: &[u32], dev: &burn::tensor::Device) -> Vec<f32> {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use mummu::capture::StaticDecode as _;
+    use mummu::models::CausalLm as _;
+    let int = mummu::backend::int_dtype(dev);
+    let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_to_vec::<f32>().expect("logits");
+    let mut cache = g.new_cache();
+    let _ = g.forward(prompt, 0, &mut cache, dev).into_data();
+    let mut st = g.static_state(1, 256, dev);
+    (0..ids.len())
+        .map(|i| {
+            g.seed_static(&mut st, 0, &cache);
+            let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(ids[i]).unwrap()], [1, 1]), (dev, int));
+            let p = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(prompt.len() + i).unwrap()], [1]), (dev, int));
+            let parts = host(g.forward_static(&t, &p, &mut st, 256));
+            let want = host(g.forward(&[ids[i]], prompt.len() + i, &mut cache, dev));
+            apart(&[want], &[parts])
+        })
+        .collect()
+}
+
 /// The largest relative difference of a step's logits, recorded in parts
 /// against ordinary, over `ids` after `prompt`. Both start from one prefill
 /// (which arm a prompt's products run is raced, so two prefills need not
