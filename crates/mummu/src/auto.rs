@@ -538,8 +538,9 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// (they were silently missing on a tuned pool), and a
 /// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
 /// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
-/// main's host prefill arms.
-pub const KNOBS_KEY: &str = "knobs-v22";
+/// main's host prefill arms. v23: that switch has a third setting, the
+/// integer tensor cores.
+pub const KNOBS_KEY: &str = "knobs-v23";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -1473,6 +1474,7 @@ pub fn tune_graph(
     // And on an accelerator, whether decode replays the captured static
     // step (`capture::generate_auto`) or runs the ordinary one.
     if !crate::backend::is_flex(device) {
+        tune_device_batch(graph, id, &prompt, device, true)?;
         crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
     }
     Ok(picks)
@@ -1494,16 +1496,24 @@ fn tune_graph_settings(
     } else if crate::onboard::place::split(graph) {
         tune_graph_threads(graph, &format!("{id}-split"), prompt, device)?;
     }
-    let picks = tune_graph_knobs(graph, id, prompt.to_vec(), device)?;
+    let knobs = graph_knobs(graph, id, device);
+    let graph = &*graph;
+    let book = (Ledger::of(id, device), ledger::KNOBS);
+    let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph)), prompt.to_vec(), device.clone(), knobs, book);
+    let picks = tune_knobs(&mut knobs)?;
     if crate::backend::is_flex(device) {
         // On the knobs as picked: the prefill arms decide what a row costs.
         tune_micro_batch(graph, id, prompt, device)?;
         tune_team(graph, id, prompt, device)?;
+        // On the threads decode runs with.
+        tune_kv_cache(graph, id, prompt, device, (knobs, &picks))?;
+    } else {
+        tune_device_batch(graph, id, prompt, device, false)?;
     }
     // Then speculation's lossy acceptance, on the weights as tuned.
-    crate::spec::tune_acceptance(&*graph, id, prompt, device)?;
+    crate::spec::tune_acceptance(graph, id, prompt, device)?;
     // And whether verification runs the output layer lazily.
-    crate::spec::tune_lazy_head(&*graph, prompt, device)?;
+    crate::spec::tune_lazy_head(graph, prompt, device)?;
     Ok(picks)
 }
 
@@ -1659,6 +1669,149 @@ fn tune_team(
     Ok(())
 }
 
+/// Cache lengths [`tune_kv_cache`] times a decode step at.
+const KV_LENGTHS: [usize; 5] = [128, 512, 1024, 2048, 4096];
+
+/// From how many tokens on the host keeps the key/value cache in f16
+/// ([`crate::flex::switches::Profile::kv_half_from`]). Rounding is judged
+/// once, with every row f16, and has to fit in what the model's other
+/// choices leave of the quality budget ([`crate::ledger::KV_CACHE`]): it is
+/// charged what it adds to the loss of the `knobs` as picked against the
+/// exact model. Not its distance from the picked model, where whatever moves
+/// the last bits moves the rounding of the activations: noise of a millionth
+/// on the cache measured the same 0.8% as f16 (OLMoE, qwen2.5). Speed is timed on decode steps at each of
+/// [`KV_LENGTHS`]: a short cache lies in the processor's caches, where
+/// widening is an extra, a long one is streamed from memory, where half the
+/// bytes are half the time. f16 is taken from the shortest length from which
+/// it is nowhere slower; at the same speed too, for half the memory.
+/// Cached like the thread counts.
+fn tune_kv_cache(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    (mut knobs, picks): (LmKnobs<'_, crate::onboard::Graph>, &[usize]),
+) -> Result<(), String> {
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("kv-cache-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let ledger = Ledger::of(id, device);
+    let busy = machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
+    if let Some(v) = crate::persist::read(&key) {
+        let mut it = v.split_whitespace();
+        if let (Some(from), Some(loss)) = (it.next().and_then(|n| n.parse().ok()), it.next().and_then(|n| n.parse::<f64>().ok()))
+            && (it.next().is_none() || busy)
+            && (from == usize::MAX || ledger.fits(ledger::KV_CACHE, loss))
+        {
+            graph.host.set_kv_half_from(from);
+            ledger.debit(ledger::KV_CACHE, if from == usize::MAX { 0.0 } else { loss });
+            return Ok(());
+        }
+    }
+    let set = |half: bool| graph.host.set_kv_half_from(if half { 0 } else { usize::MAX });
+    set(false);
+    ledger.debit(ledger::KV_CACHE, 0.0);
+    let left = ledger.left(ledger::KV_CACHE);
+    // Speed first, it is the cheaper of the two.
+    let times = time_kv_cache(graph, prompt, device, &set)?;
+    let gains: Vec<(usize, f64)> = times.iter().map(|&(rows, full, half)| (rows, full / half - 1.0)).collect();
+    let mut loss = 0.0;
+    let mut from = half_from(&gains, 0.0);
+    if from < usize::MAX {
+        // Both against exact, so within what the knobs may lose.
+        QUALITY_LEFT.set(ledger.left(ledger::KNOBS));
+        let host = Arc::clone(&graph.host);
+        knobs.knobs.push((
+            Knob { name: "host-kv-half".into(), settings: 2, raced_inside: false },
+            Box::new(move |s| host.set_kv_half_from(if s == 1 { 0 } else { usize::MAX })),
+        ));
+        knobs.set.borrow_mut().push(0);
+        let mut lost = |half: usize| {
+            let picks: Vec<usize> = picks.iter().copied().chain([half]).collect();
+            judge_picks(&mut knobs, &picks).map(|l| l.0)
+        };
+        // One that fails to run is not taken.
+        loss = match (lost(0), lost(1)) {
+            (Ok(full), Ok(half)) if half.is_finite() => (half - full).max(0.0),
+            _ => f64::INFINITY,
+        };
+        from = if ledger::fits(loss, left) { half_from(&gains, loss) } else { usize::MAX };
+    }
+    graph.host.set_kv_half_from(from);
+    if trace_on() {
+        eprintln!("auto: kv cache (tokens, f32 ms, f16 ms a step) {times:.2?}, f16 loses {:.3}% of {:.3}% left -> f16 from {from}", loss * 100.0, left * 100.0);
+    }
+    if from == usize::MAX {
+        loss = 0.0;
+    }
+    ledger.debit(ledger::KV_CACHE, loss);
+    crate::persist::write(&key, &format!("{from} {loss}{}", if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// The tokens to keep a cache in f16 from, given its gain in speed at
+/// several lengths (shortest first) and its quality loss: the first length
+/// from which on every gain pays for the loss or, at a loss of nothing
+/// measurable, is no slowdown. 0 if that is the first of them all.
+fn half_from(gains: &[(usize, f64)], loss: f64) -> usize {
+    let pays = |gain: f64| take_faster(gain, Some(loss), 0.0) || gain > -KNOB_SPEED_MARGIN && loss < KNOB_SPEED_MARGIN;
+    let short = gains.iter().rposition(|&(_, g)| !pays(g)).map_or(0, |i| i + 1);
+    match gains.get(short) {
+        Some(_) if short == 0 => 0,
+        Some(&(rows, _)) => rows,
+        None => usize::MAX,
+    }
+}
+
+/// Milliseconds of a decode step with an f32 and an f16 cache of each of
+/// [`KV_LENGTHS`] the model was trained for and memory has room for.
+fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::tensor::Device, set: &dyn Fn(bool)) -> Result<Vec<(usize, f64, f64)>, String> {
+    use crate::models::CausalLm as _;
+    use crate::spec::SpecCache as _;
+    /// Steps of an arm before the other's turn, and turns.
+    const STEPS: usize = 4;
+    const TURNS: usize = 6;
+    let mut seed = graph.new_cache();
+    host_rows(graph.forward(prompt, 0, &mut seed, device))?;
+    let per_row = seed.bytes() / prompt.len() as u64;
+    let mut times = Vec::new();
+    for rows in KV_LENGTHS {
+        let long = rows + STEPS * TURNS;
+        // Both arms' caches, and as much again while they are made.
+        let fits = mem_available_bytes().is_none_or(|free| 3 * per_row * long as u64 <= free / 2);
+        if !fits || graph.max_positions.is_some_and(|m| long > m) {
+            break;
+        }
+        let mut arms = Vec::new();
+        for half in [false, true] {
+            set(half);
+            let Some(mut cache) = seed.stretched(rows) else { return Ok(Vec::new()) };
+            cache.reserve(long);
+            arms.push((half, cache, f64::MAX));
+        }
+        for turn in 0..TURNS {
+            for (half, cache, best) in &mut arms {
+                set(*half);
+                for i in 0..STEPS {
+                    let at = turn * STEPS + i;
+                    let t = std::time::Instant::now();
+                    host_rows(graph.forward(&prompt[at % prompt.len()..][..1], rows + at, cache, device))?;
+                    // The first step after the other arm's finds that one's
+                    // rows in the processor's caches.
+                    if i > 0 {
+                        *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+            }
+        }
+        set(false);
+        times.push((rows, arms[0].2, arms[1].2));
+    }
+    Ok(times)
+}
+
 /// Race the host prompt micro-batch
 /// ([`crate::flex::switches::MICRO_BATCH_STEPS`]) on a prompt of the widest
 /// step: best of two rounds, a candidate more than [`RACE_CLEAR_GAP`]
@@ -1673,7 +1826,6 @@ fn tune_micro_batch(
     device: &burn::tensor::Device,
 ) -> Result<(), String> {
     use crate::flex::switches::MICRO_BATCH_STEPS as STEPS;
-    use crate::models::CausalLm as _;
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
@@ -1689,7 +1841,45 @@ fn tune_micro_batch(
             return Ok(());
         }
     }
-    let long: Vec<u32> = prompt.iter().copied().cycle().take(STEPS[STEPS.len() - 1]).collect();
+    let i = race_batches(graph, prompt, device, &STEPS, &|n| graph.host.set_micro_batch(n))?;
+    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// The accelerator's prompt micro-batch
+/// ([`crate::flex::switches::DEVICE_BATCH_STEPS`]): the pick this machine has
+/// for the weights, else with `may_race` the race [`tune_micro_batch`] runs.
+/// A model whose weights are not all on the card keeps its placement's piece
+/// size.
+fn tune_device_batch(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    may_race: bool,
+) -> Result<(), String> {
+    use crate::flex::switches::DEVICE_BATCH_STEPS as STEPS;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || crate::onboard::place::split(graph) {
+        return Ok(());
+    }
+    let key = format!("device-batch-v1-{id}-{}", crate::persist::machine_fingerprint());
+    if let Some(n) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| STEPS.contains(n)) {
+        graph.host.set_device_batch(n);
+        return Ok(());
+    }
+    if may_race {
+        let i = race_batches(graph, prompt, device, &STEPS, &|n| graph.host.set_device_batch(n))?;
+        crate::persist::write(&key, &STEPS[i].to_string());
+    }
+    Ok(())
+}
+
+/// Race `steps` as the prompt micro-batch `set` sets, on a prompt of the last
+/// one; the winner is left set.
+fn race_batches(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::tensor::Device, steps: &[usize], set: &dyn Fn(usize)) -> Result<usize, String> {
+    use crate::models::CausalLm as _;
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(*steps.last().expect("steps")).collect();
     let run = |ids: &[u32]| -> Result<f64, String> {
         let t = std::time::Instant::now();
         let mut c = graph.new_cache();
@@ -1697,28 +1887,27 @@ fn tune_micro_batch(
         Ok(t.elapsed().as_secs_f64())
     };
     // Warm: the kernel races each batch size runs on first use.
-    for n in STEPS {
-        graph.host.set_micro_batch(n);
+    for &n in steps {
+        set(n);
         run(&long)?;
     }
-    let mut times = [f64::MAX; STEPS.len()];
+    let mut times = vec![f64::MAX; steps.len()];
     for round in 0..2 {
         let best = times.iter().copied().fold(f64::MAX, f64::min);
-        for (n, t) in STEPS.iter().zip(&mut times) {
+        for (&n, t) in steps.iter().zip(&mut times) {
             if round > 0 && *t > best * (1.0 + RACE_CLEAR_GAP) {
                 continue;
             }
-            graph.host.set_micro_batch(*n);
+            set(n);
             *t = t.min(run(&long)?);
         }
     }
-    let i = (0..STEPS.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
-    graph.host.set_micro_batch(STEPS[i]);
+    let i = (0..steps.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    set(steps[i]);
     if trace_on() {
-        eprintln!("auto: graph prompt micro-batch {:?} -> {}", STEPS.iter().zip(&times).collect::<Vec<_>>(), STEPS[i]);
+        eprintln!("auto: graph prompt micro-batch {:?} -> {}", steps.iter().zip(&times).collect::<Vec<_>>(), steps[i]);
     }
-    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
-    Ok(())
+    Ok(i)
 }
 
 /// Prompt length the prefill pool is raced on.
@@ -1932,18 +2121,6 @@ impl crate::models::CausalLm for Moving<'_> {
 
 /// Drawn texts (of [`JUDGE_CHUNK`] tokens) expert use is first measured on.
 const PLACEMENT_CHUNKS: usize = 4;
-
-fn tune_graph_knobs(
-    graph: &mut crate::onboard::Graph,
-    id: &str,
-    prompt: Vec<u32>,
-    device: &burn::tensor::Device,
-) -> Result<Vec<usize>, String> {
-    let knobs = graph_knobs(graph, id, device);
-    let split = crate::onboard::place::split(graph);
-    let book = (Ledger::of(id, device), ledger::KNOBS);
-    tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs, book))
-}
 
 /// Every setting `graph` is offered, by the blocks and weights it has and
 /// where they are; what they belong to is not asked:
@@ -2414,6 +2591,21 @@ mod knob_tests {
         fn set_knob(&mut self, _: usize, s: usize) {
             self.s = s;
         }
+    }
+
+    #[test]
+    fn a_cache_is_half_from_where_that_stops_costing() {
+        let g = |x: [f64; 4]| [128, 512, 1024, 2048].into_iter().zip(x).collect::<Vec<_>>();
+        // Slower while short, faster once it is streamed.
+        assert_eq!(half_from(&g([-0.04, 0.0, 0.05, 0.1]), 0.0), 512);
+        // Never slower: always. A tie is taken for the memory.
+        assert_eq!(half_from(&g([0.0, -0.005, 0.0, 0.0]), 0.0), 0);
+        // Slower at the longest measured: never.
+        assert_eq!(half_from(&g([0.1, 0.1, 0.1, -0.03]), 0.0), usize::MAX);
+        // A loss is paid for by speed alone.
+        assert_eq!(half_from(&g([0.0, 0.01, 0.05, 0.1]), 0.02), 1024);
+        // Nothing could be timed.
+        assert_eq!(half_from(&[], 0.0), usize::MAX);
     }
 
     #[test]

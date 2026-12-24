@@ -274,9 +274,11 @@ fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
 /// One step of the trunk, in the order the steps run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {
-    /// The trunk part, an index into [`Problem::rows`] (one unit). Its
-    /// [`Rates::host_s`] is the whole step on the host, its pool row's
-    /// experts included; its [`Rates::full_s`] is the part alone.
+    /// The trunk part, an index into [`Problem::rows`] (one unit), priced
+    /// alone on either side. Its row's experts at home cost the same work
+    /// wherever the part is, so they are priced once, by the row's own
+    /// [`Rates::host_s`]: timed twice, the noise between the two decided
+    /// where the part went (Qwen3.6-35B: 82 parts on the card or 60).
     pub part: usize,
     /// The pool row the step routes to, an index into [`Problem::rows`].
     pub row: Option<usize>,
@@ -418,7 +420,8 @@ impl Problem<'_> {
                     }
                 }
                 if stay {
-                    out.push((None, Vec::new(), 0, row_s(part, rates, &[])));
+                    let row = l.row.map_or(0.0, |r| row_s(&self.rows[r], rates, &[]));
+                    out.push((None, Vec::new(), 0, row_s(part, rates, &[]) + row));
                 }
                 out
             })
@@ -460,8 +463,8 @@ impl Problem<'_> {
         for l in self.links {
             let on = held[l.part].is_some();
             s += row_s(&self.rows[l.part], rates, held[l.part].as_ref().map_or(&[], |(_, e)| e));
-            if let Some(i) = l.row.filter(|_| on) {
-                s += row_s(&self.rows[i], rates, held[i].as_ref().map_or(&[], |(_, e)| e));
+            if let Some(i) = l.row {
+                s += row_s(&self.rows[i], rates, held[i].as_ref().filter(|_| on).map_or(&[], |(_, e)| e));
             }
             s += if on == side { 0.0 } else { self.cross_s };
             side = on;
@@ -473,10 +476,29 @@ impl Problem<'_> {
     /// ([`shed`]): a part that leaves takes its row's experts along.
     #[must_use]
     pub fn shed(&self, rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
-        let mut out = shed(self.rows, rates, held, d, need);
-        for l in self.links {
-            if let Some(r) = l.row.filter(|r| out.contains(&l.part) && held[*r].is_some() && !out.contains(r)) {
-                out.push(r);
+        let row_of = |l: usize| self.links.iter().find(|x| x.part == l).and_then(|x| x.row).filter(|r| held[*r].is_some());
+        // What leaves with item `l`, and the seconds a byte of it is worth.
+        let mut on: Vec<(f64, Vec<usize>)> = (0..self.rows.len())
+            .filter(|&l| held[l].as_ref().is_some_and(|(at, _)| *at == d))
+            .map(|l| {
+                let all: Vec<usize> = std::iter::once(l).chain(row_of(l)).collect();
+                let of = |i: usize| (&self.rows[i], held[i].as_ref().map_or(&[][..], |(_, e)| e));
+                let bytes: u64 = all.iter().map(|&i| of(i).0.held(of(i).1)).sum();
+                let s: f64 = if rates.is_empty() { 0.0 } else { all.iter().map(|&i| row_s(of(i).0, rates, &[]) - row_s(of(i).0, rates, of(i).1)).sum() };
+                (s / bytes.max(1) as f64, all)
+            })
+            .collect();
+        on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1[0].cmp(&a.1[0])));
+        let (mut out, mut freed) = (Vec::new(), 0);
+        for l in on.into_iter().map(|x| x.1) {
+            if freed >= need {
+                break;
+            }
+            for i in l {
+                if !out.contains(&i) {
+                    freed += held[i].as_ref().map_or(0, |(_, e)| self.rows[i].held(e));
+                    out.push(i);
+                }
             }
         }
         out
@@ -678,6 +700,13 @@ pub struct Usage {
 /// Tokens after which a count weighs half.
 pub const HALF_LIFE: f64 = 4096.0;
 
+/// Counted tokens that weigh as much as knowing nothing (every expert alike).
+/// The experts a few hundred tokens ran are picked and scored on the same
+/// tokens, and the next request is about something else: Qwen3.6-35B's parts
+/// of rows were planned to catch 59% of the runs after one answer and caught
+/// 39% of the later ones, which cost more than the whole rows they replaced.
+pub const DOUBT: f64 = 512.0;
+
 impl Usage {
     /// Fold in the counts since the last call: `runs[row][expert]` over
     /// `tokens[row]` counted tokens. A row without tokens is untouched.
@@ -698,11 +727,15 @@ impl Usage {
         }
     }
 
-    /// Runs per token of `row`'s experts; `None`: never counted.
+    /// Expected runs per token of `row`'s experts: the counted ones, drawn
+    /// towards every expert alike as far as few tokens were counted
+    /// ([`DOUBT`]); `None`: never counted.
     #[must_use]
     pub fn per_token(&self, row: usize) -> Option<Vec<f64>> {
         let t = self.tokens.get(row).copied().filter(|t| *t > 0.0)?;
-        Some(self.runs[row].iter().map(|r| r / t).collect())
+        let runs = &self.runs[row];
+        let alike = runs.iter().sum::<f64>() / t / runs.len().max(1) as f64;
+        Some(runs.iter().map(|r| (r + DOUBT * alike) / (t + DOUBT)).collect())
     }
 
     /// Does it describe rows of these sizes?
@@ -908,6 +941,64 @@ mod tests {
         assert!((row(16, 4).p(3) - 0.25).abs() < 1e-12, "every expert alike");
     }
 
+    /// How long a row's experts take at home says nothing of where its part
+    /// belongs: whatever they were timed at, the part goes where it is faster.
+    #[test]
+    fn a_rows_price_at_home_does_not_move_its_part() {
+        let part = Row { unit_bytes: MIB, units: 1, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = [part, Row { class: 1, ..row(256, 8) }];
+        let links = [Link { part: 0, row: Some(1) }];
+        for (card, on) in [(0.09e-3, true), (0.4e-3, false)] {
+            for host_s in [0.7e-3, 1.3e-3, 1.9e-3] {
+                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, mixed: [f64::MAX, 0.0, 0.0] }];
+                // Room for the part, none for the row.
+                let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[2 * MIB] };
+                let plan = p.solve(Arm::Mixed, &rates);
+                assert_eq!(plan.rows[0].is_some(), on, "{card} with experts at {host_s}");
+                assert!((plan.predicted_s - card.min(0.3e-3) - host_s).abs() < 1e-9);
+            }
+        }
+    }
+
+    /// A few hundred tokens' favourites do not break up whole rows; the same
+    /// favourites over many tokens do, where a part then costs less. The rates
+    /// are Qwen3.6-35B's: a quarter of a row beats whole rows for its bytes
+    /// from about six of eight runs on.
+    #[test]
+    fn parts_of_rows_take_evidence() {
+        let (units, k) = (256, 8);
+        let r = Rates { full_s: 0.110e-3, host_s: 0.789e-3, mixed: [0.478e-3, 0.0, 0.0622e-3] };
+        // A quarter of the experts take 13 of every 16 runs.
+        let plan = |tokens: u64| {
+            let mut u = Usage::default();
+            let runs = |e: usize| if e < units / 4 { tokens * 13 / 128 } else { tokens / 128 };
+            u.fold(&vec![(0..units).map(runs).collect(); 4], &[tokens; 4]);
+            let rows: Vec<Row> = (0..4).map(|l| Row { uses: u.per_token(l), ..row(units, k) }).collect();
+            let sum: f64 = (0..units).map(|e| rows[0].p(e)).sum();
+            assert!((sum - k as f64).abs() < 1e-9, "still {k} runs a token: {sum}");
+            let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[units as u64 * MIB] }.solve(Arm::Mixed, &[r]);
+            (p.whole(&rows), p.slots(&rows))
+        };
+        assert_eq!(plan(256), (1, 0), "one answer");
+        assert_eq!(plan(1 << 20).0, 0, "a lasting pattern");
+    }
+
+    /// The time this thread has computed for: other work on the machine does
+    /// not count, as it does on a clock.
+    #[cfg(target_os = "linux")]
+    fn thread_time() -> std::time::Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the call only writes the `timespec` it is given.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) }, 0);
+        std::time::Duration::new(t.tv_sec.try_into().expect("not negative"), t.tv_nsec.try_into().expect("below a second"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
+    }
+
     /// Any subset that fits, priced by the same costs, is no better than
     /// what the solver returned; 40 rows solve in milliseconds.
     #[test]
@@ -916,9 +1007,9 @@ mod tests {
         let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
         let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3] };
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[10 << 30] };
-        let t = std::time::Instant::now();
+        let t = thread_time();
         let plan = p.solve(Arm::Mixed, &[r]);
-        let took = t.elapsed();
+        let took = thread_time() - t;
         let used = held_bytes(&plan.rows, &rows, 0);
         assert!(used <= 10 << 30 && used > (10 << 30) - (64 / 16) * unit * 2, "{used}");
         for arm in [Arm::Whole, Arm::Hot, Arm::Host] {

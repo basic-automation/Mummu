@@ -4,10 +4,14 @@
 //! prefill plus one decode step) at 128/512 tokens, first call and settled,
 //! and decode steps (median of 5 passes, and the first pass alone).
 //!
-//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk]` -> the answer on
-//! stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use synthetic token ids
-//! (`talk` stops after the chat answers)
-//! (vocab-safe, repeating 1000..21000 pattern).
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk] [ppl=<text>[:chunks]]`
+//! -> the answer on stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use
+//! synthetic token ids (vocab-safe, repeating 1000..21000 pattern); `talk`
+//! stops after the chat answers. `ppl=` does only this: after a few answers,
+//! so that the placement has settled, the text's perplexity a decode step a
+//! token, by the ordinary step and by the recorded one, as
+//! `llama-perplexity -c 512` counts it (512-token chunks, the second half of
+//! each scored).
 
 use std::time::Instant;
 
@@ -20,6 +24,55 @@ fn status_mib(key: &str) -> f64 {
         .find(|l| l.starts_with(key))
         .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
         .map_or(0.0, |k| k / 1024.0)
+}
+
+/// `-ln p(id)` under a row of logits.
+fn nll(row: burn::tensor::Tensor<2>, id: u32) -> f64 {
+    let v = row.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits");
+    let peak = v.iter().copied().fold(f32::MIN, f32::max);
+    let sum: f64 = v.iter().map(|x| f64::from(x - peak).exp()).sum();
+    sum.ln() - f64::from(v[id as usize] - peak)
+}
+
+/// See the module docs. Both steps start each chunk from one prefill.
+fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, chunks: usize, dev: &burn::tensor::Device) {
+    use burn::tensor::{Int, Tensor, TensorData};
+    use mummu::capture::StaticDecode;
+    const CTX: usize = 512;
+    let ids = tok.encode(text, true).unwrap().get_ids().to_vec();
+    let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
+    let int = mummu::backend::int_dtype(dev);
+    let (mut sums, mut n, mut took) = ([0f64; 2], 0usize, [0f64; 2]);
+    let mut st = g.static_state(1, CTX, dev);
+    for (c, chunk) in ids.chunks_exact(CTX).take(chunks).enumerate() {
+        let mut t = chunk.to_vec();
+        if let Some(b) = bos {
+            t[0] = b;
+        }
+        let half = CTX / 2;
+        let mut cache = g.new_cache();
+        let first = nll(g.forward(&t[..=half], 0, &mut cache, dev), t[half + 1]);
+        g.seed_static(&mut st, 0, &cache);
+        let mut of = [first; 2];
+        for recorded in [true, false] {
+            let at = Instant::now();
+            for i in half + 1..CTX - 1 {
+                of[usize::from(recorded)] += if recorded {
+                    let one = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(t[i]).unwrap()], [1, 1]), (dev, int));
+                    let pos = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(i).unwrap()], [1]), (dev, int));
+                    nll(g.forward_static(&one, &pos, &mut st, CTX), t[i + 1])
+                } else {
+                    nll(g.forward(&t[i..=i], i, &mut cache, dev), t[i + 1])
+                };
+            }
+            took[usize::from(recorded)] += at.elapsed().as_secs_f64();
+        }
+        n += CTX - 1 - half;
+        (0..2).for_each(|i| sums[i] += of[i]);
+        let ppl = sums.map(|s| (s / n as f64).exp());
+        let speed = took.map(|s| n as f64 / s);
+        println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0));
+    }
 }
 
 fn main() {
@@ -80,6 +133,19 @@ fn main() {
             let (ids, all) = run(128);
             talk.push((ids.len() - 1) as f64 / (all - first));
             texts.push(ids);
+            // Where the host's time goes, without waiting for the device at
+            // every scope: beside the card's own busy time (nvidia-smi over
+            // these seconds) it says how far the two overlap.
+            if on && a.iter().any(|s| s == "prof") {
+                let clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                mummu::prof::reset();
+                mummu::prof::set_enabled(true);
+                let from = clock();
+                run(128);
+                let to = clock();
+                mummu::prof::set_enabled(false);
+                eprintln!("[q4exp-bench] host scopes from {from:.2} to {to:.2} (self time, us):\n{}", mummu::prof::folded());
+            }
         }
         m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
         let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
@@ -88,6 +154,15 @@ fn main() {
         eprintln!("[q4exp-bench] then {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
     }
 
+    if let Some(what) = a.iter().find_map(|s| s.strip_prefix("ppl=")) {
+        let (file, chunks) = what.rsplit_once(':').map_or((what, 4), |(f, n)| (f, n.parse().expect("chunks")));
+        let text = std::fs::read_to_string(file).expect("the text");
+        // The answers' own recorded step would take the room of this one's.
+        m.decode_session.clear();
+        mummu::backend::return_memory(&device);
+        perplexity(&m, &tok, &text, chunks, &device);
+        return;
+    }
     if a.iter().any(|s| s == "talk") {
         return;
     }
@@ -121,15 +196,55 @@ fn main() {
     let mut settled: Vec<f64> = (0..5).map(|_| pass(&m)).collect();
     settled.sort_by(f64::total_cmp);
     let (lo, tg, hi) = (settled[0], settled[2], settled[4]);
+    // The same number of tokens greedily decoded by the server's driver, less
+    // the first token's time: by the ordinary step and by the recorded one,
+    // which a server runs a split model's single chat with. `tg` above stays
+    // what it always was, the ordinary step alone. The first pass records.
+    let served = |m: &mummu::onboard::Graph, recorded: bool| {
+        m.static_on.store(recorded, std::sync::atomic::Ordering::Relaxed);
+        let greedy = mummu::decode::SamplerOptions::greedy();
+        let run = |n: usize| {
+            let t = Instant::now();
+            let more = |_| std::ops::ControlFlow::Continue(());
+            let out = pollster::block_on(mummu::capture::generate_auto(m, &p, n, &greedy, &device, more, None)).expect("generate");
+            (out.ids.len(), t.elapsed().as_secs_f64())
+        };
+        let (_, one) = run(1);
+        let (n, all) = run(steps + 1);
+        (n - 1) as f64 / (all - one)
+    };
+    let kinds = [false, true].map(|recorded| {
+        let first = served(&m, recorded);
+        let mut settled: Vec<f64> = (0..5).map(|_| served(&m, recorded)).collect();
+        settled.sort_by(f64::total_cmp);
+        eprintln!("[q4exp-bench] {} step: {:.2} tok/s ({:.2} to {:.2}), first pass {first:.2}", if recorded { "recorded" } else { "ordinary" }, settled[2], settled[0], settled[4]);
+        [settled[2], settled[0], settled[4]]
+    });
+    let ([ordinary, ..], [recorded, rec_lo, rec_hi]) = (kinds[0], kinds[1]);
+    // Two chats at once: a server steps them together, and a split model's
+    // step is not recorded then. Tokens of both a second.
+    let two = {
+        m.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        let q: Vec<u32> = p.iter().rev().copied().collect();
+        let run = |n: usize| {
+            let t = Instant::now();
+            let out = mummu::capture::generate_batch_greedy(&m, &[&p[..], &q[..]], n, &device, mummu::capture::StepMode::Captured).expect("two chats");
+            (out.iter().map(Vec::len).sum::<usize>(), t.elapsed().as_secs_f64())
+        };
+        run(steps + 1);
+        let mut s: Vec<f64> = (0..3)
+            .map(|_| {
+                let ((few, one), (n, all)) = (run(1), run(steps + 1));
+                (n - few) as f64 / (all - one)
+            })
+            .collect();
+        s.sort_by(f64::total_cmp);
+        s[1]
+    };
     if a.iter().any(|s| s == "prof") {
-        #[cfg(feature = "cuda")]
-        if a.get(2).is_some_and(|d| d == "cuda") {
-            mummu::prof::set_sync(|| {
-                let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());
-            });
-        }
+        // Not synced: a recorded step's parts overlap by design.
         mummu::prof::set_enabled(true);
-        let slow = pass(&m);
+        let slow = served(&m, recorded > ordinary);
         mummu::prof::set_enabled(false);
         eprintln!("[q4exp-bench] {steps} steps profiled at {slow:.2} tok/s (self time, us):\n{}", mummu::prof::folded());
     }
@@ -137,7 +252,7 @@ fn main() {
         eprintln!("[q4exp-bench] placement {p}");
     }
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"tg_two_chats\":{two:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&(128, false)],
         ttft[&(128, true)],
         ttft[&(512, false)],

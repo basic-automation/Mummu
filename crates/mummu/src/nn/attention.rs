@@ -238,7 +238,7 @@ fn rope_heads(heads: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
     Tensor::cat(vec![apply_rope(rot, cos, sin), rest], 3)
 }
 
-/// One call's projected heads, before `RoPE`.
+/// One call's projected heads, before `RoPE` unless `turned`.
 struct Projected {
     /// `[b, nh, t, hd]`.
     query: Tensor<4>,
@@ -247,6 +247,8 @@ struct Projected {
     /// `[b, nkv, t, hd]`.
     keys: Tensor<4>,
     values: Tensor<4>,
+    /// `RoPE` is applied already.
+    turned: bool,
 }
 
 impl GqaAttention {
@@ -315,16 +317,16 @@ impl GqaAttention {
             gate,
             keys: k_new,
             values: v_new,
-        } = self.project(x, shape, had);
+            turned,
+        } = self.project(x, shape, had, Some((pos.cos, pos.sin)));
         drop(prof_qkv);
         let prof_rope = crate::prof::scope("fa.rope");
-        let query = rope_heads(query, pos.cos, pos.sin);
-        let k_new = rope_heads(k_new, pos.cos, pos.sin);
+        let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.cos, pos.sin), rope_heads(k_new, pos.cos, pos.sin)) };
         drop(prof_rope);
         let prof_cache = crate::prof::scope("fa.kv");
 
         // Append to (or seed) the cache, then attend over everything so far.
-        // Storage dtype (f16 KV when enabled) is the cache helper's call.
+        // What it is stored in is the cache helper's call.
         let ambient = query.dtype();
         let (k_all, v_all) = kv_append(kv, k_new, v_new);
         let HeadShape {
@@ -336,25 +338,26 @@ impl GqaAttention {
 
         // Diagnostic only (`refarith`, off by default): ggml's CPU flash
         // attention arithmetic over an f16 cache, host-side.
+        // `[b, t, nh, hd]`: the tensor-core kernel writes it so itself.
         let ctx = if super::refarith::enabled() {
             drop(prof_cache);
-            super::refarith::flash_attn_f16(query, k_all, v_all, scale)
+            super::refarith::flash_attn_f16(query, k_all, v_all, scale).swap_dims(1, 2)
         } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask) {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.fused");
             if mma_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
                 super::attn_gpu::attention_mma(query, k_all, v_all, scale, causal).cast(ambient)
             } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
-                super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient)
+                super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient).swap_dims(1, 2)
             } else {
-                materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient)
+                materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient).swap_dims(1, 2)
             }
         } else if let Some(causal) = host_applies(&query, &k_all, pos.mask, pos.causal_mask)
             && host_wins(&query, &k_all, &v_all, pos.mask, scale, causal)
         {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.host");
-            super::attn_host::attention(query, k_all, v_all, scale, causal)
+            super::attn_host::attention(query, k_all, v_all, scale, causal).swap_dims(1, 2)
         } else {
             let group = nh / nkv;
             let keys = repeat_kv(k_all, group);
@@ -370,10 +373,10 @@ impl GqaAttention {
             // reason. Scores + mask + softmax run in f32, the probabilities
             // (all in [0, 1]) return to the ambient dtype for the value
             // matmul. Every cast is a no-op on f32 backends.
-            attend_scaled(query, keys, values, pos.mask, scale, ambient) // [b, nh, t, hd]
+            attend_scaled(query, keys, values, pos.mask, scale, ambient).swap_dims(1, 2)
         };
         let _s = crate::prof::scope("fa.out");
-        self.output(ctx.swap_dims(1, 2), gate, had)
+        self.output(ctx, gate, had)
     }
 
     /// The q/k/v projections of `x` `[b, t, hidden]`, split into heads and
@@ -384,6 +387,7 @@ impl GqaAttention {
         x: Tensor<3>,
         shape: HeadShape,
         had: Option<&LayerHadamard>,
+        rope: Option<(&Tensor<4>, &Tensor<4>)>,
     ) -> Projected {
         let [b, t, h] = x.dims();
         let HeadShape {
@@ -417,6 +421,46 @@ impl GqaAttention {
             pick(folds.has(Fold::V), xr.as_ref(), &x),
         );
         drop(xr);
+        // A prompt on an accelerator: everything between the products and the
+        // attention at once.
+        let gated = self.q_proj.weight.dims()[1] != nh * hd;
+        if let Some((cos, sin)) = rope
+            && b == 1
+            && t > 1
+            && !gated
+            && cos.dims()[3] == hd
+            && x.dtype() == DType::F32
+            && super::heads_gpu::supported(&x.device(), hd)
+            && !super::refarith::enabled()
+        {
+            drop(x);
+            let heads = |lin: &Linear, x: Tensor<3>, norm: Option<&RmsNorm>, heads: usize, rope: bool| {
+                let mut y = super::linear::product2(lin, x.reshape([t, h]));
+                let mut bias = lin.bias.as_ref().map(|b| b.val());
+                let mut norm = norm;
+                // A norm over the whole projection comes before the split.
+                if let Some(n) = norm.take_if(|n| heads > 1 && n.gamma.dims()[0] == heads * hd) {
+                    if let Some(b) = bias.take() {
+                        y = y + b.unsqueeze_dim(0);
+                    }
+                    y = super::kquant_gpu::rms_norm(n, y);
+                }
+                super::heads_gpu::heads(super::heads_gpu::Rows {
+                    y,
+                    bias,
+                    norm: norm.map(|n| (n.gamma.val(), n.epsilon)),
+                    rope: rope.then(|| (cos.clone(), sin.clone())),
+                    heads,
+                })
+            };
+            return Projected {
+                query: heads(&self.q_proj, xq, self.q_norm.as_ref(), nh, true),
+                gate: None,
+                keys: heads(&self.k_proj, xk, self.k_norm.as_ref(), nkv, true),
+                values: heads(&self.v_proj, xv, None, nkv, false),
+                turned: true,
+            };
+        }
         drop(x);
 
         // q/k RMSNorm (when present) applies post-projection, before
@@ -457,6 +501,7 @@ impl GqaAttention {
             gate,
             keys,
             values,
+            turned: false,
         }
     }
 
@@ -583,7 +628,8 @@ impl GqaAttention {
             gate,
             keys: k_new,
             values: v_new,
-        } = self.project(x, shape, had);
+            turned: _,
+        } = self.project(x, shape, had, None);
         // One kernel for RoPE, the KV write and the attention where the
         // accelerator runs it: the same f32 arithmetic as below.
         let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
@@ -661,7 +707,8 @@ impl GqaAttention {
             Some((k, v)) => (k.clone(), v.clone()),
             None => {
                 let (k_new, v_new) = self.project_kv(x, nkv, hd);
-                kv_append(kv, k_new, v_new)
+                // This path casts the whole cache on every step.
+                kv_append_as(kv, k_new, v_new, usize::MAX)
             }
         };
         let group = nh / nkv;
@@ -930,28 +977,29 @@ fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, 
 /// Auto's race, as [`fused_wins`]: quality first against the exact f64
 /// reference on sampled rows (no worse than the materialised path), then
 /// time, interleaved, up to three pairs, once per (head shape, power-of-two
-/// `t` and `kv`, causal, threads). The verdict persists like the k-quant
+/// `t` and `kv`, causal, threads, f32 or f16 cache). The verdict persists like the k-quant
 /// route's (not when the machine was busy), so a later process does not
 /// race at its first prompt of a shape.
 fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    type Key = ([usize; 4], usize, usize, bool, usize);
+    type Key = ([usize; 4], usize, usize, bool, usize, bool);
     static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
     let [b, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
-    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal, rayon::current_num_threads());
+    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal, rayon::current_num_threads(), k_all.dtype() == DType::F16);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return w;
     }
     let ambient = query.dtype();
     let stored = format!(
-        "host-attn-v2-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}",
+        "host-attn-v3-{}-{ambient:?}-b{b}h{nh}k{nkv}d{hd}-t{}-kv{}-c{}-n{}{}",
         MACHINE.get_or_init(crate::persist::cpu_fingerprint),
         key.1,
         key.2,
         u8::from(causal),
-        key.4
+        key.4,
+        if key.5 { "-half" } else { "" }
     );
     let known = crate::persist::read(&stored).and_then(|v| match v.trim() {
         "1" => Some(true),
@@ -966,7 +1014,7 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
     let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
     let (mat_out, host_out) = (mat(), host());
     let (err_h, err_m) = sampled_errors(query, k_all, v_all, &host_out, &mat_out, scale, causal);
-    let w = if err_h <= err_m * 1.05 + 1e-6 {
+    let w = if as_exact(err_h, err_m) {
         let (mut th, mut tm) = (f64::MAX, f64::MAX);
         for _ in 0..3 {
             let t0 = std::time::Instant::now();
@@ -1002,6 +1050,14 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
     }
     // Two calls that raced at once both answer with the first verdict in.
     *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w)
+}
+
+/// Is a host path with sampled error `err` as exact as one with `than`? The
+/// order f32 sums are taken in moves both by a few millionths either way:
+/// told apart there, the tiled kernel lost at random lengths to a path that
+/// took 30 times as long (qwen2.5, 2000 tokens: 2.0e-6 against 9.1e-7).
+fn as_exact(err: f64, than: f64) -> bool {
+    err <= (than * 1.05).max(1e-5)
 }
 
 /// Max-abs error, relative to the exact output's peak, of two attention
@@ -1053,54 +1109,36 @@ fn sampled_errors(
     (ea / peak, eb / peak)
 }
 
-/// Is the half-precision KV cache on? Always off.
+/// Append this step's k/v to a [`LayerKv`] and return the full cached range.
 ///
-/// The cache helpers keep the f16 storage path ([`kv_append_as`], which
-/// tests exercise); turning it on needs a per-session setting judged by
-/// auto. A process-global runtime toggle races other threads' cache
-/// seeding (measured as flaky exact-equality tests), so there is none.
-#[must_use]
-pub const fn kv_f16_enabled() -> bool {
-    false
-}
-
-/// Append this step's k/v to a [`LayerKv`] in the configured storage dtype
-/// and return the full cached range.
-///
-/// The range is in storage dtype — callers cast for compute; both attention
-/// paths already run scores through the f32 island.
-/// With [`kv_f16_enabled`] and f32 inputs, new entries are stored
-/// as f16: at ctx 4096 on the 27B that is 2.1 → 1.05 GiB of persistent KV
-/// (~4 more resident layers), for one f16 rounding on stored keys/values
-/// whose logit effect sits inside the reference's own quantization noise
-/// (SPEC P2.1's error budget: `|delta logit| <= ||q||·||dk|| / sqrt(hd)`).
-/// A cache that started in one dtype stays in it — a mid-generation env
-/// difference cannot mix dtypes inside one cache.
+/// On the host a cache is f16 from as many rows on as auto has set for the
+/// running model ([`crate::flex::switches::kv_half_from`]): half the bytes to
+/// keep and to stream on every step, for one rounding of each key and value.
+/// The range is in the cache's dtype: the host kernel reads f16 where it
+/// lies, every other path casts.
 pub fn kv_append(kv: &mut LayerKv, k_new: Tensor<4>, v_new: Tensor<4>) -> (Tensor<4>, Tensor<4>) {
-    kv_append_as(kv, k_new, v_new, kv_f16_enabled())
+    kv_append_as(kv, k_new, v_new, crate::flex::switches::kv_half_from())
 }
 
-/// [`kv_append`] with the storage choice explicit — the seam tests use to
-/// exercise the f16 cache without a process-global toggle.
-///
-/// `f16` applies
-/// only when seeding a fresh cache from f32 inputs; an existing cache
-/// dictates its own dtype.
-pub fn kv_append_as(
-    kv: &mut LayerKv,
-    k_new: Tensor<4>,
-    v_new: Tensor<4>,
-    f16: bool,
-) -> (Tensor<4>, Tensor<4>) {
-    let store_f16 = k_new.dtype() == DType::F32
-        && match kv {
-            Some((pk, _)) => pk.dtype() == DType::F16,
-            None => f16,
-        };
-    let (k_new, v_new) = if store_f16 {
-        (k_new.cast(DType::F16), v_new.cast(DType::F16))
-    } else {
-        (k_new, v_new)
+/// [`kv_append`] with the rows a host cache becomes f16 at given
+/// (`usize::MAX`: never). One that is f16 stays it, whatever its length.
+pub fn kv_append_as(kv: &mut LayerKv, k_new: Tensor<4>, v_new: Tensor<4>, half_from: usize) -> (Tensor<4>, Tensor<4>) {
+    let (past, dtype) = kv.as_ref().map_or((0, k_new.dtype()), |(k, _)| (k.dims()[2], k.dtype()));
+    let rows = past + k_new.dims()[2];
+    if dtype == DType::F32 && rows >= half_from && crate::backend::is_flex(&k_new.device()) {
+        let half = |x| super::attn_host::halved(x, rows);
+        match kv.take() {
+            Some((k, v)) => *kv = Some((half(k), half(v))),
+            None => {
+                *kv = Some((half(k_new), half(v_new)));
+                return kv.clone().expect("just made");
+            }
+        }
+    }
+    // What the cache holds, its rows are appended in.
+    let (k_new, v_new) = match kv {
+        Some((k, _)) if k.dtype() == DType::F16 => (k_new.cast(DType::F16), v_new.cast(DType::F16)),
+        _ => (k_new, v_new),
     };
     let (k_all, v_all) = match kv.take() {
         // On the host into the room behind the cached rows.
@@ -1245,8 +1283,7 @@ mod tests {
     /// The f16 KV cache: seeding stores half-width tensors, an existing
     /// f16 cache keeps its dtype for later appends (through the model's
     /// own forward), and the attended output tracks the f32 cache within
-    /// f16 rounding. Exercised through `kv_append_as` — no process-global
-    /// toggle, so no race against the exact-equality tests.
+    /// f16 rounding.
     #[test]
     fn f16_kv_stores_half_and_tracks_f32() {
         let device = crate::backend::cpu_device();
@@ -1294,35 +1331,42 @@ mod tests {
         }
     }
 
-    /// `kv_append_as` seeding semantics: f16 requested -> stored f16; an
-    /// f16-ambient input is never touched; and the seeded dtype rules
-    /// later appends regardless of the flag.
+    /// A cache is f16 from the rows asked for on, whether it starts there or
+    /// grows to it, and keeps its values and its dtype.
     #[test]
-    fn kv_append_as_seeds_and_locks_the_dtype() {
+    fn a_cache_turns_half_at_its_length() {
         let device = crate::backend::cpu_device();
-        let kvt = |seed: f32| {
-            Tensor::<1>::from_floats(
-                (0..8u8)
-                    .map(|i| f32::from(i).mul_add(0.1, seed))
-                    .collect::<Vec<_>>()
-                    .as_slice(),
-                &device,
-            )
-            .reshape([1, 2, 1, 4])
+        // Values f16 holds exactly.
+        let new = |t: usize, seed: f32| {
+            let x: Vec<f32> = (0..2 * t * 4).map(|i| f32_from_usize(i).mul_add(0.125, seed)).collect();
+            Tensor::<1>::from_floats(x.as_slice(), &device).reshape([1, 2, t, 4])
         };
-        let mut kv: LayerKv = None;
-        let (k, v) = kv_append_as(&mut kv, kvt(0.0), kvt(1.0), true);
-        assert_eq!(k.dtype(), DType::F16);
-        assert_eq!(v.dtype(), DType::F16);
-        // Appending with the flag OFF keeps the cache's f16.
-        let (k, _) = kv_append_as(&mut kv, kvt(2.0), kvt(3.0), false);
-        assert_eq!(k.dtype(), DType::F16);
-        assert_eq!(k.dims()[2], 2);
-        // And an f32 cache stays f32 even when the flag turns on later.
-        let mut kv32: LayerKv = None;
-        let _ = kv_append_as(&mut kv32, kvt(0.0), kvt(1.0), false);
-        let (k, _) = kv_append_as(&mut kv32, kvt(2.0), kvt(3.0), true);
-        assert_eq!(k.dtype(), DType::F32);
+        let flat = |x: &Tensor<4>| x.clone().cast(DType::F32).into_data().try_into_vec::<f32>().unwrap();
+        for from in [0, 2, 5, usize::MAX] {
+            let (mut kv, mut plain): (LayerKv, LayerKv) = (None, None);
+            let mut rows = 0;
+            for (i, t) in [2, 1, 1, 3, 1].into_iter().enumerate() {
+                rows += t;
+                let seed = f32_from_usize(i);
+                let (k, v) = kv_append_as(&mut kv, new(t, seed), new(t, -seed), from);
+                let (pk, pv) = kv_append_as(&mut plain, new(t, seed), new(t, -seed), usize::MAX);
+                let want = if rows >= from { DType::F16 } else { DType::F32 };
+                assert_eq!((k.dtype(), v.dtype(), pk.dtype()), (want, want, DType::F32), "{rows} rows, from {from}");
+                assert_eq!((flat(&k), flat(&v)), (flat(&pk), flat(&pv)));
+            }
+            // Cut back below the length: still what it was.
+            if from == 5 {
+                kv = kv.map(|(k, v)| (k.narrow(2, 0, 2), v.narrow(2, 0, 2)));
+                let (k, _) = kv_append_as(&mut kv, new(1, 0.0), new(1, 0.0), from);
+                assert_eq!((k.dtype(), k.dims()[2]), (DType::F16, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_does_not_choose_a_path() {
+        assert!(as_exact(1.96e-6, 9.06e-7) && as_exact(1.7e-5, 1.67e-5));
+        assert!(!as_exact(5e-5, 1e-6) && !as_exact(f64::INFINITY, 1e-6) && !as_exact(f64::NAN, 0.0));
     }
 
     /// Causality: changing a future token must not change an earlier output row.

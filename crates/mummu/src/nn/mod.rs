@@ -10,6 +10,8 @@ pub mod attn_host;
 pub mod conv;
 pub mod conv_moe;
 pub mod expand;
+mod cell;
+mod float_row;
 pub mod hyper;
 pub mod ple;
 pub mod precision;
@@ -28,7 +30,7 @@ pub mod static_kv;
 
 pub use attention::{
     GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
-    kv_f16_enabled, repeat_kv,
+    repeat_kv,
 };
 pub use conv::{
     Conv, ConvSpec, ConvState, ConvT, Pad, ShortConv, ShortConvConfig, causal_conv, conv1d, fold_batch_norm,
@@ -50,7 +52,11 @@ pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
 pub mod attn_gpu;
+pub mod heads_gpu;
 pub mod tile_gpu;
+pub mod moe_tiles_gpu;
+#[cfg(feature = "cuda")]
+mod tile_int_gpu;
 pub mod step_gpu;
 pub mod refarith;
 #[cfg(test)]

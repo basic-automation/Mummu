@@ -30,9 +30,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use burn::tensor::{Device, Tensor, TensorData};
+use rayon::prelude::*;
 
 use super::ir::{Block, Graph, RoutedFfn};
 use super::rehome::{self, Away, Copies, Part};
@@ -122,6 +124,10 @@ pub struct State {
     rooms: VecDeque<(Instant, u64)>,
     /// The most the allocator held for a request ([`note_request`]).
     seen: Seen,
+    /// The most a set of recordings of the decode step was seen to take, and
+    /// what the live ones do ([`note_recorded`]).
+    recorded: u64,
+    recordings: Arc<AtomicU64>,
     /// Bytes something else is about to take (a vision tower).
     beside: u64,
     /// Most bytes weights may take, whatever is free ([`limit`]).
@@ -136,6 +142,13 @@ pub struct State {
     upload_bps: f64,
     /// Decode steps since the model was placed ([`follow`]).
     steps: u64,
+    /// How fast they came under the plan held now.
+    pace: Pace,
+    /// The plan before the last move, and how fast it was: where the move
+    /// made tokens slower, it is undone ([`after_request`]).
+    trial: Option<(Held, f64)>,
+    /// After an undone move, the step until which only free room is filled.
+    still: u64,
     /// Auto is timing arms: nothing may move under it, and every arm is
     /// solved for this one room. Read anew for each, two arms that are the
     /// same plan differ by what the allocator held at that moment, and the
@@ -152,6 +165,44 @@ impl Drop for State {
             crate::backend::return_memory(&self.device);
         });
     }
+}
+
+/// Decode steps [`Pace`] looks back on, and the fewest it says anything of.
+const PACED: usize = 128;
+const PACED_LEAST: usize = 32;
+
+/// A plan was worse when its tokens take this many times those of the plan
+/// before: more than two talks under one plan differ by.
+const SLOWER: f64 = 1.05;
+
+/// The seconds from one recorded decode step to the next, as they are served.
+/// Their median: an upload, a recording being made and the time between two
+/// requests are a few among many.
+#[derive(Debug, Default)]
+struct Pace {
+    last: Option<Instant>,
+    s: VecDeque<f64>,
+}
+
+impl Pace {
+    fn step(&mut self, now: Instant) {
+        if let Some(last) = self.last.replace(now) {
+            if self.s.len() == PACED {
+                self.s.pop_front();
+            }
+            self.s.push_back(now.duration_since(last).as_secs_f64());
+        }
+    }
+
+    fn token_s(&self) -> Option<f64> {
+        (self.s.len() >= PACED_LEAST).then(|| median(self.s.iter().copied().collect()))
+    }
+}
+
+/// Does `want` only bring whole items to where `held` has nothing? That needs
+/// no forecast of which experts are asked for.
+fn only_fills(held: &Held, want: &Held, rows: &[Row]) -> bool {
+    held.iter().zip(want).zip(rows).all(|((h, w), r)| h == w || h.is_none() && w.as_ref().is_some_and(|(_, on)| r.units == 1 || on.len() == r.units))
 }
 
 /// What is saved of the timing, and for what.
@@ -264,7 +315,22 @@ impl State {
     fn keep_free(&self) -> Option<u64> {
         let (total, free) = card()?;
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
-        Some(total / GUARD_SHARE + self.beside + (self.reserve + self.extra).saturating_sub(used_since))
+        Some(total / GUARD_SHARE + self.beside + self.reserved().saturating_sub(used_since))
+    }
+
+    /// Bytes requests may need beside the weights, a recorded decode step
+    /// included.
+    fn reserved(&self) -> u64 {
+        self.reserve + self.extra + self.recorded
+    }
+
+    /// The card holds what the plan says: what it has beside that from here
+    /// on is requests' memory. Recordings that outlived the move are already,
+    /// and so are the pages the allocator kept: the reserve is for all of
+    /// them, and leaving them out kept that room twice.
+    fn settled_now(&mut self) {
+        let pages = crate::backend::transient_memory(&self.device).map_or(0, |m| m.0);
+        self.settled = card().map_or(0, |c| c.1 + self.held_bytes() + self.recordings.load(Ordering::Relaxed) + pages);
     }
 
     /// Bytes the weights may take in all, from the card as it is now.
@@ -312,7 +378,7 @@ impl State {
             "[mummu] placement {:?}: on the accelerator {trunk}{experts}{} MiB, {} MiB reserved{}{levels}{}",
             self.arm,
             self.held_bytes() >> 20,
-            (self.reserve + self.extra) >> 20,
+            self.reserved() >> 20,
             if levels.is_empty() { "" } else { ", " },
             if self.predicted_s > 0.0 { format!(", {what} predicted at {:.2} ms", self.predicted_s * 1e3) } else { String::new() }
         );
@@ -553,8 +619,14 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
 }
 
 /// Seconds a token of `r` takes and which experts ran, over `STEPS` inputs
-/// in a row, each waiting for the one before it as layers do.
-fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
+/// in a row, each waiting for the one before it as layers do: as a recorded
+/// step runs it ([`super::pieces`]) where `steps` says the model has one, for
+/// that is the step a split model is served with; else, or where this row
+/// cannot be recorded, as the ordinary one does. Ahead of every timed pass `cold`
+/// empties the host's caches: a token runs every other row between two visits
+/// to this one, but the passes here ask for the same experts again, and the few
+/// a partly resident row leaves at home would all still be there.
+fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, steps: bool, cold: &dyn Fn()) -> (f64, Vec<u64>) {
     const STEPS: usize = 12;
     let mut seed = 0x9e37_79b9u32;
     let xs: Vec<Tensor<3>> = (0..STEPS)
@@ -583,9 +655,43 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
         pass();
     }
     let _ = r.pool.take_uses();
-    let mut s: Vec<f64> = (0..5).map(|_| pass()).collect();
+    let mut s: Vec<f64> = (0..5)
+        .map(|_| {
+            cold();
+            pass()
+        })
+        .collect();
     s.sort_by(f64::total_cmp);
-    (s[s.len() / 2], r.pool.take_uses().0.swap_remove(r.layer))
+    let ordinary = s[s.len() / 2];
+    let runs = r.pool.take_uses().0.swap_remove(r.layer);
+    let recorded = steps.then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::pieces::time_row(r, &xs, cold))).ok().flatten()).flatten();
+    let _ = r.pool.take_uses();
+    if crate::trace::on("place") {
+        let on = |e: usize| r.pool.bank(r.layer).is_some_and(|b| b.slot(e).is_some());
+        let (here, home): (Vec<usize>, Vec<usize>) = (0..runs.len()).filter(|&e| runs[e] > 0).partition(|&e| on(e));
+        eprintln!("[place] row {}: {:.3} ms ordinary, {:?} ms recorded, {} experts ran there and {} at home", r.layer, ordinary * 1e3, recorded.map(|s| s * 1e3), here.len(), home.len());
+    }
+    (recorded.unwrap_or(ordinary), runs)
+}
+
+/// Seconds `r` takes a token inside a part's span as [`Graph::time_span`]
+/// runs one: the ordinary step, one input again and again, waited for at the
+/// end, its experts where they are.
+fn row_in_span(r: &RoutedFfn, hidden: usize, device: &Device) -> f64 {
+    let v: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+    let x = Tensor::<3>::from_data(TensorData::new(v, [1, 1, hidden]), (device, crate::backend::float_dtype(device)));
+    let pass = |n: usize| {
+        let s = std::time::Instant::now();
+        for _ in 0..n {
+            drop(super::run::routed(r, x.clone(), false));
+        }
+        let _ = Device::sync(device);
+        s.elapsed().as_secs_f64() / n as f64
+    };
+    (0..3).for_each(|_| drop(pass(8)));
+    let s = median((0..5).map(|_| pass(16)).collect());
+    let _ = r.pool.take_uses();
+    s
 }
 
 /// Time the classes in `which`: a part at home and on the card, a row at
@@ -630,6 +736,22 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         spans.extend(main.iter().map(|&i| parts[i].1.nodes.clone()));
         let (took, before) = g.time_spans(&spans, &host, 7);
         let skip = usize::from(first > 0);
+        // The parts ran their rows too, at home and a whole token apart: a
+        // row's price is its own, so what it takes that way comes off.
+        let mut of_row: BTreeMap<usize, f64> = BTreeMap::new();
+        if unseen && !hosted {
+            let cold = cold_caches();
+            for r in links.iter().filter_map(|l| l.row) {
+                let class = rows[r].class;
+                if of_row.contains_key(&class) {
+                    continue;
+                }
+                let all: Vec<usize> = (t..rows.len()).filter(|&i| rows[i].class == class).collect();
+                let s: Vec<f64> = spread(&all, ROWS_TIMED).into_iter().filter_map(|i| routed(g).find(|f| f.layer == i - t)).map(|f| time_row(f, g.hidden, &host, false, &cold).0).collect();
+                of_row.insert(class, median(s));
+            }
+        }
+        let its_row = |i: usize| links.iter().find(|l| l.part == i).and_then(|l| l.row).and_then(|r| of_row.get(&rows[r].class)).copied().unwrap_or(0.0);
         entering = before.into_iter().skip(skip).collect();
         for &c in which {
             // The median over the class's parts of each one's median, the
@@ -638,7 +760,13 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                 .iter()
                 .zip(&took[skip..])
                 .filter(|(i, _)| class_at(**i, level) == Some(c))
-                .map(|(_, s)| median(s[2..].to_vec()))
+                .map(|(&i, s)| {
+                    let s = median(s[2..].to_vec());
+                    if crate::trace::on("place") && its_row(i) > 0.0 {
+                        eprintln!("[place] part {i} at home: {:.3} ms, {:.3} of them its row's", s * 1e3, its_row(i) * 1e3);
+                    }
+                    (s - its_row(i)).max(s * 0.02)
+                })
                 .collect();
             // With parts on the device, what they took is not their cost here.
             if !of_class.is_empty() && unseen {
@@ -664,6 +792,10 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     }
     let hidden = g.hidden;
     let mut done = vec![false; rates.len()];
+    // One row's timing decides for a whole class and is off by a quarter now
+    // and then: several, spread over the class, and their medians.
+    let sample: Vec<usize> = which.iter().flat_map(|&c| spread(&(t..rows.len()).filter(|&r| rows[r].class == c).collect::<Vec<_>>(), ROWS_TIMED)).collect();
+    let mut timed_rows: BTreeMap<usize, Vec<RowTimes>> = BTreeMap::new();
     let mut moved_off = Vec::new();
     let mut card = Card::new(g, st, rows, room);
     // One part of each class on the card; a routing part carries the timing
@@ -674,7 +806,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         links.iter().map(|l| (Some(l.part), l.row)).collect()
     };
     for (part, row) in steps {
-        let new_row = row.is_some_and(|r| which.contains(&rows[r].class) && !done[rows[r].class]);
+        let new_row = row.is_some_and(|r| sample.contains(&r));
         // The part at every level not timed yet; at any for its row's sake.
         let mut at: Vec<(u16, usize)> = part.filter(|&p| parts[p].0 == Of::Main).map_or_else(Vec::new, |p| {
             let all: Vec<(u16, usize)> = if rows[p].levels.is_empty() { vec![(0, rows[p].class)] } else { rows[p].open().map(|l| (l.id, l.class)).collect() };
@@ -697,9 +829,10 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
             }
             let there = was_there || part.is_some_and(|p| card.room(0).is_some_and(|r| r >= rows[p].held(&[level])) && card.put(0, p, &[level]).is_ok());
             if let Some(r) = row.filter(|_| new_row && n == 0) {
-                done[rows[r].class] = true;
                 if there {
-                    let timed = time_rows(&mut card, r, t, hidden);
+                    let of_class = timed_rows.entry(rows[r].class).or_default();
+                    of_class.push(time_rows(&mut card, r, t, hidden));
+                    let timed = rates_of(of_class, rows[r].k as f64);
                     let known = &mut rates[rows[r].class];
                     // An older reading beats none.
                     known.host_s = timed.host_s.max(if timed.host_s > 0.0 { 0.0 } else { known.host_s });
@@ -711,7 +844,6 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                     }
                 }
             }
-            let at_home = row.map_or(0.0, |r| rates[rows[r].class].host_s);
             if let Some(p) = part.filter(|_| timed_part) {
                 done[class] = true;
                 if let Some(slots) = main.iter().position(|&i| i == p).and_then(|i| entering.get(i)).filter(|_| there) {
@@ -723,9 +855,18 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                         }
                         median((0..5).map(|_| g.time_span(span, slots, &device, 16)).collect())
                     }));
-                    if let Ok(s) = timed {
-                        // The step's experts ran at home: that is the row's cost.
-                        rates[class].full_s = (s - at_home).max(s * 0.02);
+                    // The step ran the row too, whose price is its own: less
+                    // what it takes the same way, not the planner's rate, which
+                    // is a recorded step's from cold caches.
+                    let of_row = row.map_or(Some(0.0), |r| {
+                        let f = routed(g).find(|f| f.layer == r - t)?;
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row_in_span(f, g.hidden, &device))).ok()
+                    });
+                    if let (Ok(s), Some(of_row)) = (timed, of_row) {
+                        if crate::trace::on("place") {
+                            eprintln!("[place] part {p}: {:.3} ms, {:.3} of them its row's (priced {:.3} at home)", s * 1e3, of_row * 1e3, row.map_or(0.0, |r| rates[rows[r].class].host_s) * 1e3);
+                        }
+                        rates[class].full_s = (s - of_row).max(s * 0.02);
                     }
                 }
             }
@@ -757,10 +898,55 @@ fn median(mut s: Vec<f64>) -> f64 {
     s.get(s.len() / 2).copied().unwrap_or(0.0)
 }
 
+/// Rows of a class that are timed.
+const ROWS_TIMED: usize = 3;
+
+/// At most `n` of `of`, evenly spread, the first and the last included.
+fn spread(of: &[usize], n: usize) -> Vec<usize> {
+    if of.len() <= n || n < 2 {
+        return of[..of.len().min(n)].to_vec();
+    }
+    (0..n).map(|i| of[i * (of.len() - 1) / (n - 1)]).collect()
+}
+
+/// What one row was seen to take: at home, in part `(hits, seconds)`, whole.
+#[derive(Debug, Default)]
+struct RowTimes {
+    host: Option<f64>,
+    part: Vec<(f64, f64)>,
+    full: Option<f64>,
+}
+
+/// The rates of a class of rows running `k` experts from those `timed`: the
+/// medians, and one line through every row's points.
+fn rates_of(timed: &[RowTimes], k: f64) -> Rates {
+    let mid = |s: Vec<f64>| (!s.is_empty()).then(|| median(s));
+    let part: Vec<(f64, f64)> = timed.iter().flat_map(|r| r.part.iter().copied()).collect();
+    Rates {
+        host_s: mid(timed.iter().filter_map(|r| r.host).collect()).unwrap_or(Rates::UNKNOWN.host_s),
+        full_s: mid(timed.iter().filter_map(|r| r.full).collect()).unwrap_or(Rates::UNKNOWN.full_s),
+        // A line needs two points.
+        mixed: if part.len() > 1 { Rates::fit(&part, k) } else { Rates::UNKNOWN.mixed },
+    }
+}
+
+/// What is read to empty the host's caches: more than the last level of any
+/// host an accelerator sits in holds, on each of its core groups.
+const COLD_BYTES: usize = 256 << 20;
+
+/// Empties the host's caches when called.
+fn cold_caches() -> impl Fn() {
+    let other = vec![1u64; COLD_BYTES / 8];
+    move || {
+        std::hint::black_box(other.par_chunks(1 << 13).map(|c| c.iter().fold(0u64, |a, b| a ^ b)).reduce(|| 0, |a, b| a ^ b));
+    }
+}
+
 /// Row item `r` (its router is on the card) at home, in part and whole.
-fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
+fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes {
     let device = card.device.clone();
     let (units, k) = (card.rows[r].units, card.rows[r].k as f64);
+    let cold = cold_caches();
     let probe = |card: &mut Card<'_>, n: usize| -> Option<(f64, f64)> {
         card.release(r).ok()?;
         card.settle();
@@ -770,20 +956,18 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
             return None;
         }
         let f = routed(card.g).find(|f| f.layer == r - t)?;
-        let (s, runs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| time_row(f, hidden, &device))).ok()?;
+        let steps = card.g.static_form_ok(&device);
+        let (s, runs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| time_row(f, hidden, &device, steps, &cold))).ok()?;
         let total: u64 = runs.iter().sum();
         let hits: u64 = runs[..n].iter().sum();
         Some((if total > 0 { k * hits as f64 / total as f64 } else { k }, s))
     };
-    let mut out = Rates::UNKNOWN;
+    let mut out = RowTimes::default();
     if let Some((_, s)) = probe(card, 0) {
-        out.host_s = s;
-        let part: Vec<(f64, f64)> = [units / 4, units / 2, units * 3 / 4].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
-        // A line needs two points.
-        if part.len() > 1 {
-            out.mixed = Rates::fit(&part, k);
-        }
-        out.full_s = probe(card, units).map_or(f64::MAX, |x| x.1);
+        out.host = Some(s);
+        // The busiest experts are what a part holds: most runs hit.
+        out.part = [units / 4, units / 2, units * 3 / 4, units * 7 / 8].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
+        out.full = probe(card, units).map(|x| x.1);
     }
     let _ = card.release(r);
     card.settle();
@@ -791,7 +975,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v3-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v7-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -856,7 +1040,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place4-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place8-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -977,6 +1161,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         slow: [1.0; 2],
         rooms: VecDeque::new(),
         seen,
+        recorded: read(&recorded_key(id, device)).unwrap_or(0),
+        recordings: Arc::default(),
         beside: 0,
         most,
         looked: (0, 0.0),
@@ -995,6 +1181,9 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         upload_bps: 0.0,
         racing: None,
         steps: 0,
+        pace: Pace::default(),
+        trial: None,
+        still: 0,
     };
     st.open_levels();
     if crate::trace::on("place") {
@@ -1154,6 +1343,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     let mut held = std::mem::take(&mut st.held);
     let moves = held != plan.rows;
     if moves {
+        st.pace = Pace::default();
         // Recorded steps and their state are of the weights as they were,
         // unless experts only change places in their banks.
         let swap = |h: &Option<(usize, Vec<u16>)>, w: &Option<(usize, Vec<u16>)>, r: &Row| h == w || matches!((h, w), (Some(h), Some(w)) if r.units > 1 && h.0 == w.0 && h.1.len() == w.1.len());
@@ -1186,7 +1376,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     let now = st.items();
     st.predicted_s = if st.rates.is_empty() { 0.0 } else { st.problem(&now, &[]).predict(&st.costs(), &st.held) };
     st.arm = plan.arm;
-    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    st.settled_now();
     Ok(())
 }
 
@@ -1252,6 +1442,53 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
         st.seen = seen;
         write(&seen_key(&st.id, &st.device), &seen);
     }
+}
+
+/// What a model's recorded decode step takes is saved under.
+fn recorded_key(id: &str, device: &Device) -> String {
+    format!("recorded-memory-v1-{id}-{}", crate::backend::runtime_name(device))
+}
+
+/// The bytes of a set of recordings, counted while this lives.
+pub(super) struct Recordings(Arc<AtomicU64>, u64);
+
+impl Drop for Recordings {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+/// What the next set of recordings is expected to take after one took `took`,
+/// where `before` was expected: more counts at once, up to half of a card of
+/// `total`, less by half the difference each time. A number that could only
+/// grow would keep its room empty for good after one odd reading
+/// ([`Seen::after`]). Nothing measured says nothing.
+fn expected_recording(before: u64, took: u64, total: Option<u64>) -> u64 {
+    let took = total.map_or(took, |t| took.min(t / 2));
+    if took == 0 { before } else { took.max(took + before.saturating_sub(took) / 2) }
+}
+
+/// A set of recordings of `g`'s decode step took `bytes`: the next one will
+/// too, so weights leave it that much from the next plan on.
+pub(super) fn note_recorded(g: &Graph, bytes: u64) -> Option<Recordings> {
+    let mut slot = lock(g);
+    let st = slot.as_mut()?;
+    let expect = expected_recording(st.recorded, bytes, card().map(|c| c.0));
+    if expect != st.recorded {
+        st.recorded = expect;
+        write(&recorded_key(&st.id, &st.device), &expect);
+    }
+    st.recordings.fetch_add(bytes, Ordering::Relaxed);
+    Some(Recordings(Arc::clone(&st.recordings), bytes))
+}
+
+/// Is there room on the card for one more set of recordings beside the ones
+/// there are, with what requests take left free?
+pub(super) fn room_to_record(g: &Graph) -> bool {
+    let slot = lock(g);
+    let (Some(st), Some((total, free))) = (slot.as_ref(), card()) else { return true };
+    let taken = crate::backend::transient_memory(&st.device).map_or(0, |m| m.0);
+    free >= st.recorded + total / GUARD_SHARE + (st.reserve + st.extra).saturating_sub(taken)
 }
 
 /// Attempts in progress ([`attempt`]).
@@ -1327,8 +1564,11 @@ fn send_home(st: &mut State, pool: &ExpertPool, need: u64) -> bool {
         let _ = on_stream(st.stream, || pool.set_resident(l - t, &[], &st.device));
         st.held[l] = None;
     }
+    if !out.is_empty() {
+        (st.trial, st.pace) = (None, Pace::default());
+    }
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
-    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    st.settled_now();
     !out.is_empty()
 }
 
@@ -1435,6 +1675,7 @@ pub fn hold(g: &Graph, on: bool) {
         st.say();
     }
     st.racing = on.then(|| st.room().unwrap_or(0));
+    st.trial = None;
 }
 
 fn fold(pool: Option<&ExpertPool>, st: &mut State) {
@@ -1480,13 +1721,33 @@ pub fn after_request(g: &mut Graph) -> bool {
             }
             return trunk_held(st) != before;
         }
+        // The last move was made on a forecast; this is what came of it.
+        if let Some(now) = st.pace.token_s()
+            && let Some((held, was)) = st.trial.take()
+        {
+            if crate::trace::on("place") {
+                eprintln!("[place] the last move took a token from {:.1} to {:.1} ms", was * 1e3, now * 1e3);
+            }
+            if now > was * SLOWER && plan::held_bytes(&held, &st.rows, 0) <= room {
+                eprintln!("[mummu] placement: tokens went from {:.1} to {:.1} ms, the move is undone", was * 1e3, now * 1e3);
+                served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
+                st.still = st.steps + plan::HORIZON as u64;
+                st.say();
+                return trunk_held(st) != before;
+            }
+        }
         // A card that was too full to time something may have room now.
         served(know_rates(g, st, room));
         let (rooms, costs) = ([room], st.costs());
         let p = st.problem(&rows, &rooms);
         let want = p.solve(st.arm, &costs);
-        if plan::repays(&p, &costs, &st.held, &want.rows, st.upload_bps) {
+        let may = st.steps >= st.still || only_fills(&st.held, &want.rows, &rows);
+        if may && plan::repays(&p, &costs, &st.held, &want.rows, st.upload_bps) {
+            // Of several moves in a row the first one's start is what the
+            // last is held to.
+            let was = st.trial.take().or_else(|| Some((st.held.clone(), st.pace.token_s()?)));
             served(settle(g, st, want, room));
+            st.trial = was;
             st.say();
         }
         trunk_held(st) != before
@@ -1504,6 +1765,7 @@ pub(super) fn follow(g: &Graph) {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut().filter(|s| s.racing.is_none() && !s.rates.is_empty()) else { return };
     st.steps += 1;
+    st.pace.step(Instant::now());
     let every = plan::HALF_LIFE as u64 / 16;
     if !(st.steps >= 16 && st.steps.is_power_of_two() || st.steps.is_multiple_of(every)) || st.upload_bps <= 0.0 {
         return;
@@ -1586,6 +1848,8 @@ fn give_back(g: &mut Graph, st: &mut State, room: u64) {
     }
     let mut want = st.held.clone();
     out.into_iter().for_each(|l| want[l] = None);
+    // The plan before no longer fits: nothing to go back to.
+    st.trial = None;
     served(settle(g, st, Plan { arm: st.arm, rows: want, predicted_s: 0.0 }, room));
     eprintln!("[mummu] placement: the card has less room, weights went home");
     st.say();
@@ -1681,7 +1945,7 @@ pub fn describe_placement(g: &Graph) -> Option<String> {
         st.parts_held(),
         st.parts.len(),
         st.held_bytes() >> 20,
-        st.reserve >> 20,
+        st.reserved() >> 20,
         if st.links.is_empty() { "experts" } else { "token" },
         st.predicted_s * 1e3,
         st.levels()
@@ -1714,6 +1978,77 @@ mod tests {
 
     fn hybrid() -> Graph {
         Toy::delta().graph(&crate::backend::cpu_device())
+    }
+
+    /// A plan's pace is its usual step: not the pause between two requests,
+    /// and nothing before there are enough of them.
+    #[test]
+    fn a_plan_is_judged_by_its_usual_step() {
+        let ms = std::time::Duration::from_millis;
+        let (mut p, mut now) = (Pace::default(), Instant::now());
+        for i in 0..PACED_LEAST {
+            assert_eq!(p.token_s(), None, "after {i} steps");
+            p.step(now);
+            now += if i % 10 == 9 { ms(5000) } else { ms(40) };
+        }
+        p.step(now);
+        assert!((p.token_s().unwrap() - 0.040).abs() < 1e-6);
+        // Older steps are forgotten.
+        for _ in 0..=PACED {
+            now += ms(80);
+            p.step(now);
+        }
+        assert!(p.token_s().unwrap() > 0.040 * SLOWER);
+    }
+
+    /// After an undone move free room is still filled, by whole rows alone.
+    #[test]
+    fn filling_free_room_is_no_forecast() {
+        let rows: Vec<Row> = [1, 4, 4].map(|units| Row { unit_bytes: 1, units, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() }).into();
+        let all = |n: u16| Some((0, (0..n).collect::<Vec<u16>>()));
+        let held = vec![None, all(4), None];
+        assert!(only_fills(&held, &vec![all(1), all(4), all(4)], &rows));
+        assert!(!only_fills(&held, &vec![None, all(4), all(2)], &rows), "part of a row");
+        assert!(!only_fills(&held, &vec![None, None, all(4)], &rows), "another row's place");
+    }
+
+    /// What is taken off a part's span is its row by the same step: no more
+    /// than a span with that row in it.
+    #[test]
+    fn a_row_is_taken_off_its_part_as_the_part_ran_it() {
+        let host = crate::backend::cpu_device();
+        let g = Toy::routed().graph(&host);
+        let r = routed(&g).next().expect("a routed row");
+        let _ = r.pool.take_uses();
+        assert!(row_in_span(r, g.hidden, &host) > 0.0);
+        assert!(r.pool.take_uses().0.iter().flatten().all(|n| *n == 0), "timing is no traffic");
+    }
+
+    /// One row timed beside a hiccup does not price its class.
+    #[test]
+    fn a_class_is_priced_by_several_rows() {
+        assert_eq!(spread(&[3, 4, 5, 6, 7, 8, 9], 3), [3, 6, 9]);
+        assert_eq!(spread(&[3, 4], 3), [3, 4]);
+        assert!(spread(&[], 3).is_empty());
+        let row = |host: f64| RowTimes { host: Some(host), part: vec![(2.0, 0.8), (6.0, 0.6)], full: Some(0.1) };
+        let r = rates_of(&[row(0.8), row(2.2), row(0.79)], 8.0);
+        assert_eq!((r.host_s, r.full_s), (0.8, 0.1));
+        assert!((r.mixed[2] - 0.05).abs() < 1e-9 && (r.mixed[0] - 0.5).abs() < 1e-9, "{r:?}");
+        assert_eq!(rates_of(&[], 8.0), Rates::UNKNOWN);
+    }
+
+    /// Every timed pass over a row starts with the host's caches emptied: the
+    /// passes ask for the same experts, a decode between two visits does not
+    /// (Qwen3.6-35B was given rows in part that cost more than at home).
+    #[test]
+    fn a_row_is_timed_from_cold_caches() {
+        let host = crate::backend::cpu_device();
+        let g = Toy::routed().graph(&host);
+        let r = routed(&g).next().expect("a routed row");
+        let n = std::cell::Cell::new(0);
+        let (s, runs) = time_row(r, g.hidden, &host, true, &|| n.set(n.get() + 1));
+        assert_eq!(n.get(), 5, "once a timed pass; the host records none");
+        assert!(s > 0.0 && runs.iter().sum::<u64>() > 0);
     }
 
     /// Keys and values grow with the context, recurrent state does not, and
@@ -1804,6 +2139,8 @@ mod tests {
             slow,
             rooms: VecDeque::new(),
             seen: Seen::default(),
+            recorded: 0,
+            recordings: Arc::default(),
             beside: 0,
             most: u64::MAX,
             looked: (0, 0.0),
@@ -1811,6 +2148,9 @@ mod tests {
             upload_bps: 0.0,
             racing: None,
             steps: 0,
+            pace: Pace::default(),
+            trial: None,
+            still: 0,
         }
     }
 
@@ -1871,6 +2211,19 @@ mod memory_tests {
         let next = odd.after(gib(1), 1024, Some(gib(16)));
         assert_eq!(next.bytes, gib(1));
         assert_eq!(next.after(gib(2), 16, Some(gib(16))).bytes, gib(2), "more always counts");
+    }
+
+    /// One odd reading of what a recorded step takes does not keep its room
+    /// empty for good, and one that says nothing changes nothing.
+    #[test]
+    fn what_a_recording_is_expected_to_take_comes_down_again() {
+        let gib = |n: u64| n << 30;
+        let odd = expected_recording(0, gib(11), Some(gib(16)));
+        assert_eq!(odd, gib(8), "at most half the card");
+        assert_eq!(expected_recording(odd, 0, Some(gib(16))), odd);
+        let after = (0..8).fold(odd, |e, _| expected_recording(e, gib(1), Some(gib(16))));
+        assert!(after >= gib(1) && after < gib(1) + gib(1) / 16, "{after}");
+        assert_eq!(expected_recording(gib(1), gib(2), None), gib(2), "more counts at once");
     }
 
     /// The reserve follows the allocator: it covers its largest page.

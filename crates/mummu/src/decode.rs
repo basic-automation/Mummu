@@ -863,7 +863,7 @@ where
     let resumed = if mtp.is_some() { None } else { reuse.and_then(|r| r.resume_for(model, prompt_ids, device)) };
     let mut done = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
-    let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(prompt_ids.len(), prefill_chunk_len(), &cache));
+    let mut recorder = reuse.map(|r| r.recorder(prompt_ids.len(), prefill_chunk_len(), &cache));
 
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
@@ -878,6 +878,7 @@ where
                 });
             }
             let end = done.saturating_add(chunk).min(prompt_ids.len());
+            let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
             let ids = &prompt_ids[done..end];
             if end == prompt_ids.len() {
                 last = Some(model.forward(ids, done, &mut cache, device));
@@ -886,6 +887,8 @@ where
             }
             feed(model, &cache, &mut mtp, done, end - done);
             done = end;
+            // Once: later pieces find the room there.
+            cache.reserve(prompt_ids.len());
             if let Some(r) = recorder.as_mut() {
                 r.at(done, prompt_ids.len(), &cache);
             }
@@ -919,6 +922,7 @@ where
     let mut next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
     let key = spec_key(model, vocab, device);
     let auto = mode == Mode::Auto;
+    let watch = auto.then(crate::spec::LoadWatch::start);
     // The online race: one arm per way of drafting — each variant of the
     // model's MTP drafter (its head over the full vocabulary, then over
     // frequency-ranked subsets), then prompt lookup — each with its own
@@ -936,7 +940,7 @@ where
             arms.push(Arm { mtp: Some(v), window: Window::new(mode, auto.then_some(k)) });
         }
     }
-    arms.push(Arm { mtp: None, window: Window::new(mode, auto.then(|| key.clone())) });
+    arms.push(Arm { mtp: None, window: Window::new(mode, auto.then(|| key.clone())).shadowed() });
     // The lazy verify head where auto measured it faster (greedy, exact).
     let lazy_head = (auto || crate::spec::lazy_head_override().is_some()) && picker.greedy() && picker.accept.is_none() && crate::spec::lazy_head_pick(&key);
     let mut steps = 0usize;
@@ -955,6 +959,9 @@ where
 
         let left = max_tokens - out.len();
         steps += 1;
+        for a in arms.iter_mut().filter(|a| a.mtp.is_none()) {
+            a.window.shadow(&history, |n| drafter.propose(&history, n));
+        }
         let arm = match mode {
             Mode::Auto => {
                 // Arms that can draft now (a trimmed head may still be building).
@@ -1155,8 +1162,9 @@ where
         }
         next = follow;
     };
+    let busy = watch.is_none_or(|w| w.busy());
     for a in &arms {
-        a.window.save();
+        a.window.save(busy);
     }
     // Only prefill-computed states are kept, never the decode's: a decode
     // step's kernels (one-row GEMV, its own activation rounding) leave

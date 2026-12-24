@@ -25,7 +25,8 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge.
+//!   through the judge. Setting 2 adds the integer tensor cores (weights as
+//!   their codes, activations as i8 with a scale per 256).
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
@@ -33,7 +34,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use crate::auto::Knob;
 
@@ -58,6 +59,11 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 /// rows spread each weight tile's unpacking over more products.
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
+/// The same on an accelerator: its cache holds a layer's activations up to
+/// some rows, and every piece costs the host another walk of launches.
+/// Longer prompts run in pieces of the last one.
+pub const DEVICE_BATCH_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+
 /// The prompt micro-batch before auto has raced one.
 pub const MICRO_BATCH_DEFAULT: usize = 512;
 
@@ -73,10 +79,13 @@ pub struct Profile {
     sdot: AtomicBool,
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
+    device_batch: AtomicUsize,
     team: AtomicBool,
-    half_prefill: AtomicBool,
+    /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
+    half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
+    kv_half_from: AtomicUsize,
 }
 
 impl Default for Profile {
@@ -88,10 +97,12 @@ impl Default for Profile {
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
+            device_batch: AtomicUsize::new(usize::MAX),
             team: AtomicBool::new(false),
-            half_prefill: AtomicBool::new(false),
+            half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
+            kv_half_from: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -111,6 +122,16 @@ impl Profile {
     pub fn set_micro_batch(&self, n: usize) {
         self.micro_batch.store(n, Ordering::Relaxed);
     }
+    /// Prompt rows one accelerator forward walks the graph with at a time
+    /// (untuned: all of them).
+    #[must_use]
+    pub fn device_batch(&self) -> usize {
+        self.device_batch.load(Ordering::Relaxed).max(1)
+    }
+    /// Set [`Self::device_batch`] (auto's pick).
+    pub fn set_device_batch(&self, n: usize) {
+        self.device_batch.store(n, Ordering::Relaxed);
+    }
     /// Do decode steps run as one [`crate::flex::team`] region?
     #[must_use]
     pub fn team(&self) -> bool {
@@ -124,6 +145,16 @@ impl Profile {
     #[must_use]
     pub fn two_pass_head(&self) -> bool {
         self.two_pass_head.load(Ordering::Relaxed)
+    }
+    /// Rows from which the host's key/value cache is kept in f16
+    /// (`usize::MAX`: never, 0: always).
+    #[must_use]
+    pub fn kv_half_from(&self) -> usize {
+        self.kv_half_from.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::kv_half_from`] (auto's pick).
+    pub fn set_kv_half_from(&self, rows: usize) {
+        self.kv_half_from.store(rows, Ordering::Relaxed);
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {
@@ -173,6 +204,13 @@ pub fn vnni_limit() -> f32 {
     read(Profile::vnni_limit, VNNI_LIMIT_DEFAULT)
 }
 
+/// Rows from which the running model's host cache is f16
+/// ([`Profile::kv_half_from`]).
+#[must_use]
+pub fn kv_half_from() -> usize {
+    read(Profile::kv_half_from, usize::MAX)
+}
+
 /// Does the running model keep the fused host gated-delta-net?
 #[must_use]
 pub fn gdn_on() -> bool {
@@ -197,7 +235,14 @@ pub fn int_prefill_on() -> bool {
 /// tensor-core arm (auto's judged pick; untuned: no, the exact f32 arms)?
 #[must_use]
 pub fn half_prefill_on() -> bool {
-    read(|p| p.half_prefill.load(Ordering::Relaxed), false)
+    lossy_prefill() > 0
+}
+
+/// How far that arm may round: 0 not at all, 1 to f16, 2 activations to i8
+/// too ([`crate::nn::tile_int_gpu`]).
+#[must_use]
+pub fn lossy_prefill() -> u8 {
+    read(|p| p.half_prefill.load(Ordering::Relaxed), 0)
 }
 
 /// May the running model's host prompt products leave rows to a GPU that
@@ -297,11 +342,11 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm.
+/// pick the f16 tensor-core arm, 2 the integer one as well.
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "gpu-prefill-half".into(), settings: 3, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
@@ -440,9 +485,14 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        let read = || usize::from(half_prefill_on());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (1, 1));
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
+        // Three settings, each allowing the arms of the one before: the last
+        // that ties on quality.
+        let read = || usize::from(lossy_prefill());
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
+        // The integer arm is worse, the f16 one is not: f16.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s == 2)), (1, 1));
+        // Both are worse, however fast: exact.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 

@@ -408,9 +408,10 @@ where
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let len = prompt_ids.len();
-    let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(len, crate::decode::prefill_chunk_len(), &cache));
+    let mut recorder = reuse.map(|r| r.recorder(len, crate::decode::prefill_chunk_len(), &cache));
     let out = crate::decode::generate_loop_from(
         |ids, past, need_logits| {
+            let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, len, &mut cache, device);
             let out = if need_logits {
                 Some(model.forward(ids, past, &mut cache, device))
             } else {

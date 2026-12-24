@@ -51,6 +51,31 @@ pub struct GraphCache {
     /// The last forward's [`Block::Tap`] value, `[1, t, d]` (all of its
     /// rows), when the graph has a tap.
     pub tap: Option<Tensor<3>>,
+    /// The picks of the graph it belongs to.
+    host: Arc<crate::flex::switches::Profile>,
+}
+
+impl GraphCache {
+    /// This cache grown to `rows` positions by repeating the ones it has,
+    /// for timing a step at a length without running a prompt of it; `None`
+    /// where some state is not simply longer after more tokens.
+    pub(crate) fn stretched(&self, rows: usize) -> Option<Self> {
+        let mut to = self.snapshot();
+        for s in &mut to.states {
+            match s {
+                NodeState::Kv(Some((k, v))) => {
+                    let grow = |x: &Tensor<4>| {
+                        let have = x.dims()[2];
+                        Tensor::cat(vec![x.clone(); rows.div_ceil(have)], 2).narrow(2, 0, rows)
+                    };
+                    (*k, *v) = (grow(k), grow(v));
+                }
+                NodeState::Kv(None) | NodeState::Index(_) => return None,
+                _ => {}
+            }
+        }
+        Some(to)
+    }
 }
 
 impl SpecCache for GraphCache {
@@ -69,6 +94,23 @@ impl SpecCache for GraphCache {
                 }
                 NodeState::Index(ix) => ix.truncate_tokens(len),
                 _ => {}
+            }
+        }
+    }
+
+    fn reserve(&mut self, rows: usize) {
+        for s in &mut self.states {
+            if let NodeState::Kv(kv) = s
+                && let Some((k, v)) = kv.take()
+            {
+                let host = |x: &Tensor<4>| crate::backend::is_flex(&x.device()) && matches!(x.dtype(), burn::tensor::DType::F32 | burn::tensor::DType::F16);
+                let half = rows >= self.host.kv_half_from();
+                let room = |x: Tensor<4>| match x.dtype() {
+                    _ if !host(&x) => x,
+                    burn::tensor::DType::F32 if half => crate::nn::attn_host::halved(x, rows),
+                    _ => crate::nn::attn_host::reserve(x, rows),
+                };
+                *kv = Some((room(k), room(v)));
             }
         }
     }
@@ -112,6 +154,7 @@ impl SpecCache for GraphCache {
                 })
                 .collect(),
             tap: self.tap.clone(),
+            host: Arc::clone(&self.host),
         }
     }
 }
@@ -196,7 +239,7 @@ impl Graph {
     /// A fresh cache for one generation.
     #[must_use]
     pub fn fresh_cache(&self) -> GraphCache {
-        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None }
+        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None, host: Arc::clone(&self.host) }
     }
 
     fn embed_param(&self) -> Option<burn::module::Param<Tensor<2>>> {
@@ -365,9 +408,11 @@ impl Graph {
     }
 
     /// [`Self::run`] for a caller that reads only the last row (logits) or
-    /// nothing: on the host a long prompt walks the graph in micro-batches
-    /// ([`crate::flex::switches::Profile::micro_batch`], raced by auto), so
-    /// a layer's activations stay in cache between its ops. Exact, like the
+    /// nothing: a long prompt walks the graph in micro-batches
+    /// ([`crate::flex::switches::Profile::micro_batch`] on the host,
+    /// [`crate::flex::switches::Profile::device_batch`] on an accelerator,
+    /// both raced by auto), so a layer's activations stay in cache between
+    /// its ops. Exact, like the
     /// decode driver's own chunking: each batch attends to every cached row.
     fn run_micro(
         &self,
@@ -377,8 +422,9 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        let n = self.host.micro_batch();
-        if ids.len() <= n || !crate::backend::is_flex(device) || crate::models::AllRows::active() {
+        let host = crate::backend::is_flex(device);
+        let n = if host { self.host.micro_batch() } else { self.host.device_batch() };
+        if ids.len() <= n || crate::models::AllRows::active() || !(host || self.advances_in_pieces()) {
             return self.run(ids, past, cache, device, until);
         }
         let last = (ids.len() - 1) / n * n;
@@ -386,6 +432,9 @@ impl Graph {
         for at in (0..last).step_by(n) {
             let _ = self.run(&ids[at..at + n], past + at, cache, device, &Until::Hidden);
             taps.extend(cache.tap.take());
+            if at == 0 {
+                cache.reserve(past + ids.len());
+            }
         }
         let out = self.run(&ids[last..], past + last, cache, device, until);
         if !taps.is_empty() {

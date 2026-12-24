@@ -885,6 +885,9 @@ pub struct ExpertPool {
     grouped: GroupedRace,
     /// See [`Self::moves`].
     pub(super) moves: std::sync::atomic::AtomicU64,
+    /// Per row, the rows its experts got from prompts routed on a card, there,
+    /// and those prompts' tokens: not yet in `hits` and `counted`.
+    pub(super) card_uses: std::sync::Mutex<std::collections::BTreeMap<usize, (Tensor<1, burn::tensor::Int>, u64)>>,
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
@@ -929,6 +932,7 @@ impl ExpertPool {
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
+            card_uses: std::sync::Mutex::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
@@ -2014,7 +2018,7 @@ impl ExpertPool {
     /// `step`: this is one step of a decode, however many sequences `xt`
     /// holds, which nothing may read back from when the choice is the device
     /// ([`Self::routes_on_device`]). Else more than one row is a prompt,
-    /// which stays with `per_expert`.
+    /// which races on its own ([`super::residency::prompt_on_card`]).
     ///
     /// # Panics
     /// A readback failure while racing.
@@ -2031,6 +2035,9 @@ impl ExpertPool {
         use std::sync::atomic::Ordering;
         let verdict = self.grouped.verdict.load(Ordering::Relaxed);
         let [bt, _] = xt.dims();
+        if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
+            return self.run_prompt_on_card(layer, router, &xt, k, norm_topk_prob).unwrap_or_else(|| per_expert(xt));
+        }
         if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
             return per_expert(xt);
         }
@@ -2099,7 +2106,10 @@ impl ExpertPool {
     /// to an OS thread, so one task per expert on a worker pool made every
     /// worker hold its own pool of transient weights, which ran `OLMoE` out
     /// of a 16 GB card, and the device runs them one after another anyway.
-    pub(super) fn run_layer_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Tensor<2> {
+    ///
+    /// Where the experts are one native stack, all of them may run in one
+    /// launch per product instead ([`super::residency::prompt_rows`]).
+    pub(super) fn run_each_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Tensor<2> {
         use burn::tensor::{Int, TensorData};
         let [bt, h] = xt.dims();
         let device = xt.device();
@@ -2130,16 +2140,12 @@ impl ExpertPool {
         };
         let xs = xt.clone().select(0, ints(rows_by_expert));
         let mut from = 0;
-        let ys: Vec<Tensor<2>> = active
-            .iter()
-            .zip(execs)
-            .map(|((_, (rows, _)), exec)| {
-                let x = xs.clone().narrow(0, from, rows.len());
-                from += rows.len();
-                exec.run_tensor_resident(x)
-            })
-            .collect();
-        let y = Tensor::cat(ys, 0).select(0, ints(at)).reshape([bt, k, h]);
+        let ys = execs.iter().zip(active).map(|(x, (_, (rows, _)))| {
+            from += rows.len();
+            x.run_tensor_resident(xs.clone().narrow(0, from - rows.len(), rows.len()))
+        });
+        let ys = Tensor::cat(ys.collect(), 0);
+        let y = ys.select(0, ints(at)).reshape([bt, k, h]);
         let w = Tensor::<3>::from_data(TensorData::new(w, [bt, k, 1]), (&device, y.dtype()));
         y.mul(w).sum_dim(1).reshape([bt, h])
     }
@@ -2179,7 +2185,7 @@ impl ExpertPool {
         let homes: Vec<std::sync::Arc<dyn ExpertExec>> = away.iter().map(|(e, _)| self.home(layer, *e)).collect();
         // Homes on the caller's own accelerator: nothing comes to the host.
         if bank.is_none() && !crate::backend::is_flex(&device) && !experts_only() && homes.iter().all(|e| e.resident_on(&device)) {
-            return Self::run_layer_resident(&xt, &away, &homes);
+            return Self::run_each_resident(&xt, &away, &homes);
         }
         // The input first: the routing was just read back, so the device is
         // idle and this waits for nothing. Read after the residents' launch
@@ -2257,6 +2263,7 @@ impl ExpertPool {
 
     /// [`Self::run_homes`], an expert at a time to each thread.
     fn run_homes_each(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Vec<f32> {
+        let _s = crate::prof::scope("moe.each");
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -2317,19 +2324,25 @@ static HOME_STEP: Quicker = Quicker::new();
 
 /// The faster of two ways to the same bits, by the work itself: each call is
 /// answered by one way and timed, the ways alternate first, then the faster
-/// answers and the other gets one call in [`Self::RETIME`], so the choice
-/// follows the machine's load. Nothing is computed twice.
+/// answers and the other gets a call now and then, so the choice follows the
+/// machine's load. How often depends on what that call costs: the time lost
+/// to it stays under one part in [`Self::SHARE`] of the work (at one call in
+/// 64, a way three times as slow cost OLMoE's decode 4%). Nothing is computed
+/// twice.
 struct Quicker {
     /// Per size (log2, the last one and above): both ways' faded
-    /// nanoseconds, and the calls.
-    sizes: [[std::sync::atomic::AtomicU64; 3]; 5],
+    /// nanoseconds, the calls, and the calls since the slower way's last.
+    sizes: [[std::sync::atomic::AtomicU64; 4]; 5],
 }
 
 impl Quicker {
+    /// Fewest calls between two of the slower way.
     const RETIME: u64 = 64;
+    /// The slower way's calls may cost one part in this many of the time.
+    const SHARE: u64 = 100;
 
     const fn new() -> Self {
-        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 5] }
+        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 5] }
     }
 
     fn pick<R>(&self, size: usize, f: impl FnOnce(usize) -> R) -> R {
@@ -2347,8 +2360,20 @@ impl Quicker {
         use std::sync::atomic::Ordering::Relaxed;
         let cell = &self.sizes[(size.max(1).ilog2() as usize).min(4)];
         let n = cell[2].fetch_add(1, Relaxed);
-        let faster = usize::from(cell[1].load(Relaxed) < cell[0].load(Relaxed));
-        let way = if n < 16 { usize::from(n % 2 == 1) } else if n % Self::RETIME == 0 { 1 - faster } else { faster };
+        let took = [cell[0].load(Relaxed), cell[1].load(Relaxed)];
+        let faster = usize::from(took[1] < took[0]);
+        let way = if n < 16 {
+            usize::from(n % 2 == 1)
+        } else {
+            let since = cell[3].fetch_add(1, Relaxed) + 1;
+            let lost = took[1 - faster] - took[faster];
+            if since >= Self::RETIME && since.saturating_mul(took[faster]) >= lost.saturating_mul(Self::SHARE) {
+                cell[3].store(0, Relaxed);
+                1 - faster
+            } else {
+                faster
+            }
+        };
         let ns = f(way).max(1);
         // The first two calls of a way fault its pages in.
         let old = if n < 4 { 0 } else { cell[way].load(Relaxed) };
@@ -3266,7 +3291,7 @@ mod tests {
                 let active: Vec<_> = r.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
                 let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
                 assert!(execs.iter().all(|e| e.resident_on(&device)));
-                ExpertPool::run_layer_resident(&xt, &active, &execs)
+                ExpertPool::run_each_resident(&xt, &active, &execs)
             };
             let got = vec2(run(&routing));
             for (a, b) in want.iter().zip(&got) {
@@ -3305,6 +3330,9 @@ mod tests {
         assert!(wins([20_000, 400_000], 64) <= 1, "way 0 is faster");
         wins([400_000, 20_000], 128);
         assert!(wins([400_000, 20_000], 64) >= 63, "way 1 became faster");
+        // The slower way is tried again, for a hundredth of the time.
+        let slow = 20_000 - wins([400_000, 20_000], 20_000);
+        assert!((5..=11).contains(&slow), "{slow} calls at 20 times the cost");
     }
 
     /// A row with some experts resident computes what the row at home
