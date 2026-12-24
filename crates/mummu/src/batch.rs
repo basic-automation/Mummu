@@ -318,13 +318,14 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             .and_then(|r| r.resume_for(model, prompt_ids, &self.device));
         let mut done = resumed.as_ref().map_or(0, |r| r.at);
         let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
-        let mut recorder = crate::reuse::Recorder::new(prompt_len, chunk, &cache);
+        let mut recorder = reuse.map(|r| r.recorder(prompt_len, chunk, &cache));
         let mut logits = None;
         while done < prompt_len {
             if abandoned() {
                 return Ok(self.cancelled());
             }
             let end = done.saturating_add(chunk).min(prompt_len);
+            let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
             if end == prompt_len {
                 logits =
                     Some(model.forward(&prompt_ids[done..end], done, &mut cache, &self.device));
@@ -332,12 +333,12 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 model.forward_advance(&prompt_ids[done..end], done, &mut cache, &self.device);
             }
             done = end;
-            if reuse.is_some() {
-                recorder.at(done, prompt_len, &cache);
+            if let Some(r) = recorder.as_mut() {
+                r.at(done, prompt_len, &cache);
             }
         }
-        if let Some(r) = reuse {
-            r.keep(prompt_ids, recorder.points);
+        if let (Some(store), Some(r)) = (reuse, recorder) {
+            store.keep(prompt_ids, r.points);
         }
         let logits = logits.expect("a non-empty prompt");
         let state = Arc::clone(self.state.as_ref().expect("make_room built the state"));

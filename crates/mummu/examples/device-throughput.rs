@@ -916,9 +916,13 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                 .collect();
             let mut took = vec![Vec::new(); shares.len()];
             let mut patience = Duration::from_secs_f64(patience / 4.0);
-            for _ in 0..rounds * 4 {
+            // The order turns: whichever share comes first meets cores that
+            // slept through [`quiet`], and always the same one would pay it.
+            for r in 0..rounds * 4 {
                 quiet(&mut patience);
-                for (p, t) in plans.iter().zip(&mut took) {
+                for at in 0..shares.len() {
+                    let at = (at + r) % shares.len();
+                    let (p, t) = (&plans[at], &mut took[at]);
                     pool.install(|| {
                         mummu::flex::team::scoped(|| {
                             let s = Instant::now();
@@ -939,8 +943,13 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                     });
                 }
             }
-            for (s, t) in shares.iter().zip(took) {
-                println!("  share {s:.3}: {:.2}", median(t));
+            // Against the host alone in the same round: other programs come
+            // and go between rounds.
+            for (s, t) in shares.iter().zip(&took) {
+                let mut of: Vec<f64> = t.iter().zip(&took[0]).map(|(t, alone)| t / alone).collect();
+                of.sort_by(f64::total_cmp);
+                let at = |q: f64| of[((of.len() - 1) as f64 * q).round() as usize];
+                println!("  share {s:.3}: {:.2}, of the host alone in its round {:.2} ({:.2} to {:.2}, middle half)", median(t.clone()), at(0.5), at(0.25), at(0.75));
             }
         }
 
