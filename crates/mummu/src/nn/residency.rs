@@ -332,7 +332,7 @@ impl ExpertPool {
     /// not file blocks, or `device` has no kernels for them.
     fn lend(&self, layer: usize, which: &[usize], device: &Device) -> Option<impl Iterator<Item = RowBank> + '_> {
         let n = self.routed_len(layer);
-        if !super::kquant::supported(device) || which.iter().any(|&e| e >= n) {
+        if !super::kquant_gpu::supported(device) || which.iter().any(|&e| e >= n) {
             return None;
         }
         let homes: Vec<Arc<dyn ExpertExec>> = which.iter().map(|&e| self.home(layer, e)).collect();

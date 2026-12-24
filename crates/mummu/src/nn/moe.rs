@@ -2166,7 +2166,7 @@ impl ExpertPool {
         self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
         let device = xt.device();
         // The rows a prompt has for experts that are not on its card.
-        let away: usize = if bt > 1 && super::kquant::supported(&device) && !experts_only() && !super::refarith::enabled() {
+        let away: usize = if bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled() {
             let bank = self.bank(layer);
             routing.per_expert.iter().enumerate().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).map(|(_, (rows, _))| rows.len()).sum()
         } else {
