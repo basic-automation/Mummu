@@ -2079,7 +2079,7 @@ pub(super) mod tests {
             let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
             let mut want = vec![0f32; hidden];
             for (j, &i) in top.iter().enumerate() {
-                let act = g[i].swiglu(&u[i], x.clone()).unwrap();
+                let act = g[i].swiglu(&u[i], x.clone(), crate::nn::Activation::Silu).unwrap();
                 let yi: Vec<f32> = d[i].gemv(act).into_data().convert::<f32>().try_into_vec().unwrap();
                 for (w, v) in want.iter_mut().zip(&yi) {
                     *w += rv[j] * v;
