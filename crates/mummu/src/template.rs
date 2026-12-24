@@ -209,6 +209,26 @@ impl ImportedTemplate {
         tools: &[serde_json::Value],
         turns: &[Turn],
     ) -> Result<String, TemplateError> {
+        self.render_thinking(tools, turns, None)
+    }
+
+    /// [`Self::render_with_tools_json`], telling the template whether the
+    /// model is to think first (`enable_thinking`, the name the templates
+    /// that ask use); `None` leaves it to the template.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::render_with_tools_json`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::render_with_tools_json`].
+    pub fn render_thinking(
+        &self,
+        tools: &[serde_json::Value],
+        turns: &[Turn],
+        think: Option<bool>,
+    ) -> Result<String, TemplateError> {
         assert!(
             turns.len() <= MAX_TURNS,
             "imported render: {} turns exceeds the {MAX_TURNS} bound",
@@ -223,6 +243,7 @@ impl ImportedTemplate {
             messages: turns.iter().map(message_from).collect(),
             tools: tools.to_vec(),
             add_generation_prompt: true,
+            extra: think.map(|on| ("enable_thinking".to_owned(), on.into())).into_iter().collect(),
             ..RenderInput::default()
         };
         let out = self.inner.render(&input)?;
@@ -264,7 +285,11 @@ fn message_from(turn: &Turn) -> Message {
 
 /// One [`ToolSpec`] in the Hermes wire shape templates expect under `tools`:
 /// `{"type": "function", "function": {name, description, parameters}}`.
-fn tool_json(spec: &ToolSpec) -> Result<serde_json::Value, TemplateError> {
+///
+/// # Errors
+///
+/// [`TemplateError::BadTool`] when its `parameters` do not serialize.
+pub fn tool_json(spec: &ToolSpec) -> Result<serde_json::Value, TemplateError> {
     let function = serde_json::to_value(spec).map_err(|e| TemplateError::BadTool {
         name: spec.name.clone(),
         reason: e.to_string(),
