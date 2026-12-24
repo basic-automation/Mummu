@@ -223,6 +223,21 @@ impl Toy {
         t
     }
 
+    /// The same with bounded scores, no norms on q and k, one rotation, and
+    /// every other layer over the whole text.
+    pub fn capped() -> Self {
+        let mut t = Self { arch: "gemma2", ..Self::windowed() };
+        for (l, layer) in t.x.layers.iter_mut().enumerate() {
+            if let Mixer::Attention(a) = &mut layer.mixer {
+                (a.qk_norm, a.local, a.window) = (None, false, (l % 2 == 0).then_some(WINDOW));
+            }
+        }
+        t.x.caps.scores = Some(1.5);
+        t.x.local = None;
+        t.x.rope.theta = 1e4;
+        t
+    }
+
     /// Layers over learned positions: norms with a bias, plain feed-forward
     /// parts.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
@@ -287,7 +302,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 12] = [
+        let all: [(&str, fn() -> Self); 13] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -300,6 +315,7 @@ impl Toy {
             ("biased", Self::biased),
             ("scaled", Self::scaled),
             ("windowed", Self::windowed),
+            ("capped", Self::capped),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -377,8 +393,9 @@ impl Toy {
             g = g.kv_u32(&k("expert_gating_func"), 2);
         }
         if let Some(w) = x.layers.iter().find_map(|l| if let Mixer::Attention(a) = l.mixer { a.window } else { None }) {
-            // Three in a row, the last of them over the whole text.
-            g = g.kv_u32(&k("attention.sliding_window"), n(w)).kv_u32(&k("attention.sliding_window_pattern"), 3);
+            // The last of so many in a row reads the whole text.
+            let every = x.layers.iter().position(|l| matches!(l.mixer, Mixer::Attention(a) if a.window.is_none())).map_or(0, |i| i + 1);
+            g = g.kv_u32(&k("attention.sliding_window"), n(w)).kv_u32(&k("attention.sliding_window_pattern"), n(every));
         }
         if let Some(cap) = x.caps.scores {
             g = g.kv_f32(&k("attn_logit_softcapping"), cap);

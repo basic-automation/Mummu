@@ -63,6 +63,9 @@ pub struct Facts {
     /// The size with this many layers divides attention scores by the root of
     /// `hidden / heads`, not of a head's width.
     pub scores_by_share: Option<usize>,
+    /// The bounds of its attention scores and of its logits, when the header
+    /// does not say (`attn_logit_softcapping`, `final_logit_softcapping`).
+    pub caps: [Option<f32>; 2],
     /// The epsilon of norms that remove the mean, when the header has none.
     pub layer_eps: Option<f64>,
     /// A file with fewer layers than its header counts runs each more than
@@ -79,7 +82,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, caps: [None; 2], layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
     }
 }
 
@@ -109,7 +112,15 @@ pub fn facts(arch: &str) -> Facts {
             scores_by_share: Some(62),
             ..d
         },
-        "gemma2" => Facts { unsupported: Some("soft caps on its attention scores"), ..d },
+        "gemma2" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            windows: Some(Windows { every: 2, tokens: Some(4096), theta: None }),
+            scores_by_share: Some(46),
+            caps: [Some(50.0), Some(30.0)],
+            ..d
+        },
         // Every feature of it runs, but no file of it has been compared.
         "gemma" => Facts { unsupported: Some("numerics that have not been compared with a real file"), ..d },
         "gemma-embedding" => Facts { unsupported: Some("windows that reach both ways"), ..d },

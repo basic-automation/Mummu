@@ -751,14 +751,15 @@ impl Features {
         };
         #[allow(clippy::cast_precision_loss)]
         let rows = if facts.scaled_rows && m.get("embedding_scale").is_none() { (width as f32).sqrt() } else { scale("embedding_scale")? };
-        let cap = |k: &str| -> Result<Option<f32>, String> {
+        let cap = |k: &str, or: Option<f32>| -> Result<Option<f32>, String> {
             match m.get(k).and_then(GgufValue::as_f32) {
                 Some(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
                 Some(v) if v != 0.0 => Err(format!("the header's {k} is {v}")),
-                _ => Ok(None),
+                Some(_) => Ok(None),
+                None => Ok(or),
             }
         };
-        let caps = Caps { scores: cap("attn_logit_softcapping")?, logits: cap("final_logit_softcapping")? };
+        let caps = Caps { scores: cap("attn_logit_softcapping", facts.caps[0])?, logits: cap("final_logit_softcapping", facts.caps[1])? };
         let scales = Scales { table: rows, part: scale("residual_scale")?, logits: scale("logit_scale")? };
         #[allow(clippy::cast_precision_loss)]
         let score = if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
@@ -1206,14 +1207,26 @@ impl Features {
     }
 }
 
-/// The token ids that end an answer: the tokenizer's, and the one an n-gram
-/// history starts over at.
+/// What ends a turn or a text in the vocabularies that mark it. A header names
+/// one id, and chat models end their turns with another one often enough.
+const ENDS: [&str; 9] =
+    ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|endoftext|>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<eos>"];
+
+/// The token ids that end an answer: the tokenizer's, its control tokens named
+/// in [`ENDS`], and the one an n-gram history starts over at.
 fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
     let id = |v: &GgufValue| uint(v).and_then(|v| u32::try_from(v).ok());
     let mut out: Vec<u32> = match f.get("tokenizer.ggml.eos_token_id") {
         Some(v) => v.as_array().map_or_else(|| id(v).into_iter().collect(), |a| a.iter().filter_map(id).collect()),
         None => Vec::new(),
     };
+    let list = |k: &str| f.get(k).and_then(GgufValue::as_array).unwrap_or(&[]);
+    // Token type 3 is a control token: the same letters in a text are not it.
+    for (i, (t, kind)) in list("tokenizer.ggml.tokens").iter().zip(list("tokenizer.ggml.token_type")).enumerate() {
+        if uint(kind) == Some(3) && t.as_str().is_some_and(|t| ENDS.contains(&t)) {
+            out.extend(u32::try_from(i).ok().filter(|e| !out.contains(e)));
+        }
+    }
     out.extend(m.get("ple.eos_token_id").and_then(id).filter(|e| !out.contains(e)));
     out
 }

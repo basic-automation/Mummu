@@ -312,8 +312,8 @@ fn settings_no_block_honours_are_refused() {
     let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
     assert!(e.contains("128"), "{e}");
     load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
-    let e = refused(Toy { arch: "gemma2", ..t.clone() }.header(), stored(&t));
-    assert!(e.contains("gemma2"), "{e}");
+    let e = refused(Toy { arch: "cohere2", ..t.clone() }.header(), stored(&t));
+    assert!(e.contains("cohere2"), "{e}");
 }
 
 /// The constants a header puts on the table, the parts and the logits,
@@ -770,8 +770,10 @@ impl<'a> ByHand<'a> {
         let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| table[i as usize * hidden..][..hidden].iter().map(|v| v * (hidden as f64).sqrt()).collect()).collect();
         for l in 0..self.t.x.layers.len() {
             let b = |f: &str| format!("blk.{l}.{f}.weight");
-            // The third of three sees everything, at the slower base.
-            let (base, window) = if l % 3 == 2 { (1e6f64, usize::MAX) } else { (1e4, super::toys::WINDOW) };
+            // Of three the third sees everything, at the slower base; of two
+            // the second does, at the same one.
+            let (every, slow) = if self.t.arch == "gemma3" { (3, 1e6f64) } else { (2, 1e4) };
+            let (base, window) = if l % every == every - 1 { (slow, usize::MAX) } else { (1e4, super::toys::WINDOW) };
             let turned = |x: &[f64], at: usize| -> Vec<f64> {
                 let mut y = vec![0.0; D];
                 for k in 0..D / 2 {
@@ -781,18 +783,19 @@ impl<'a> ByHand<'a> {
                 }
                 y
             };
+            let maybe = |p: &str, x: &[f64]| if self.of.contains_key(&b(p)) { self.normed(&b(p), x) } else { x.to_vec() };
             let normed: Vec<_> = xs.iter().map(|x| self.normed(&b("attn_norm"), x)).collect();
             let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|p| normed.iter().map(|x| self.times(&b(p), x)).collect::<Vec<_>>());
             for at in 0..xs.len() {
                 let mut out = Vec::new();
                 for h in 0..2 {
                     let head = |x: &[f64]| x[h * D..][..D].to_vec();
-                    let mine = turned(&self.normed(&b("attn_q_norm"), &head(&q[at])), at);
+                    let mine = turned(&maybe("attn_q_norm", &head(&q[at])), at);
                     let seen: Vec<usize> = (0..=at).filter(|j| at - j < window).collect();
                     let scores: Vec<f64> = seen
                         .iter()
                         .map(|&j| {
-                            let key = turned(&self.normed(&b("attn_k_norm"), &head(&k[j])), j);
+                            let key = turned(&maybe("attn_k_norm", &head(&k[j])), j);
                             let s = mine.iter().zip(&key).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt();
                             self.t.x.caps.scores.map_or(s, |c| f64::from(c) * (s / f64::from(c)).tanh())
                         })
@@ -820,9 +823,7 @@ impl<'a> ByHand<'a> {
 fn a_windowed_model_is_what_its_numbers_say() {
     let _path = steady();
     let d = host();
-    let mut capped = Toy::windowed();
-    capped.x.caps.scores = Some(1.5);
-    for t in [Toy::windowed(), capped] {
+    for t in [Toy::windowed(), Toy::capped()] {
         let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
         let want = ByHand::new(&t).logits(&ids);
         let same = |what: &str, at: usize, got: &[f32]| {
@@ -855,4 +856,17 @@ fn a_windowed_model_is_what_its_numbers_say() {
             }
         }
     }
+}
+
+/// The header's own stop token, and every control token that says it ends a
+/// turn; not the same letters as a plain token.
+#[test]
+fn control_tokens_that_end_a_turn_stop_an_answer() {
+    let t = Toy::plain();
+    let header = t
+        .header()
+        .kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<end_of_turn>", "<start_of_turn>", "<|im_end|>"])
+        .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 3, 1]);
+    let g = load(&write(header, stored(&t), false));
+    assert_eq!(g.eos, [0, 1]);
 }
