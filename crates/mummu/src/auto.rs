@@ -1526,6 +1526,9 @@ fn tune_graph_settings(
         // On the threads decode runs with.
         tune_kv_cache(graph, id, prompt, device, (knobs, &picks))?;
     }
+    // Racing the two-pass output layer, and judging the cache with the picks
+    // played again, made a copy of it.
+    graph.settle_head();
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(graph, id, prompt, device)?;
     // And whether verification runs the output layer lazily.
