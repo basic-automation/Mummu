@@ -6,6 +6,7 @@
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
 
 pub mod redundancy;
+pub mod switching;
 
 /// The GPU feature set this binary was compiled with, as it appears beside
 /// every recorded number.

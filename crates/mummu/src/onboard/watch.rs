@@ -1,7 +1,9 @@
 //! What a routed layer's experts are given: the rows each one served and with
 //! what weight, and the expert's own weights out of the file. For tools that
 //! study experts (`mummu-bench`'s `expert-redundancy`); nothing is kept, and
-//! nothing is computed, outside [`watching`].
+//! nothing is computed, outside [`watching`]. And a dense layer's FFN done by
+//! the tool in the model's place ([`replacing`]), to see what a change to it
+//! does to the model's answers.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -40,6 +42,35 @@ pub fn watching<T>(layers: &[usize], f: impl FnOnce() -> T) -> (T, BTreeMap<usiz
     let _stop = Stop;
     let out = f();
     (out, SEEN.with(|s| s.borrow_mut().take()).unwrap_or_default())
+}
+
+/// What does a dense layer's FFN: the layer, and its input `[rows, width]`.
+type Instead = std::rc::Rc<dyn Fn(usize, &Tensor<2>) -> Option<Tensor<2>>>;
+
+thread_local! {
+    static INSTEAD: RefCell<Option<Instead>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `ffn` asked first for the output of every dense FFN in the
+/// forwards `f` makes on this thread; where it has none the model's own runs.
+/// For layers whole on one device, as on the CPU. Not to be nested.
+pub fn replacing<T>(ffn: impl Fn(usize, &Tensor<2>) -> Option<Tensor<2>> + 'static, f: impl FnOnce() -> T) -> T {
+    /// Gives the model its FFNs back, on unwind too.
+    struct Stop;
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            INSTEAD.with(|s| s.borrow_mut().take());
+        }
+    }
+    INSTEAD.with(|s| *s.borrow_mut() = Some(std::rc::Rc::new(ffn)));
+    let _stop = Stop;
+    f()
+}
+
+/// The output that [`replacing`] has for layer `layer`'s FFN.
+pub(super) fn instead(layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>> {
+    let ffn = INSTEAD.with(|s| s.borrow().clone())?;
+    ffn(layer, xt)
 }
 
 /// Keep `xt [rows, width]` and where `r` sends it, when its layer is watched.
@@ -83,11 +114,25 @@ pub struct ExpertFloats {
 /// # Errors
 /// A bank that is missing, has no such expert, or does not read.
 pub fn expert_floats(f: &GgufFile, layer: usize, expert: usize) -> Result<ExpertFloats, String> {
+    floats(f, |p| {
+        let bank = format!("blk.{layer}.ffn_{p}_exps.weight");
+        if f.tensor(&bank).is_some() { (bank, expert) } else { (format!("blk.{layer}.ffn_{p}_exps.{expert}.weight"), 0) }
+    })
+}
+
+/// The whole dense FFN of layer `layer`, out of `f`.
+///
+/// # Errors
+/// A weight that is missing or does not read.
+pub fn dense_floats(f: &GgufFile, layer: usize) -> Result<ExpertFloats, String> {
+    floats(f, |p| (format!("blk.{layer}.ffn_{p}.weight"), 0))
+}
+
+/// `at` names the tensor of `gate`, `up` or `down`, and the slot in it.
+fn floats(f: &GgufFile, at: impl Fn(&str) -> (String, usize)) -> Result<ExpertFloats, String> {
     // (values, in, out, stored bytes)
     let part = |p: &str| -> Result<(Vec<f32>, usize, usize, usize), String> {
-        let bank = format!("blk.{layer}.ffn_{p}_exps.weight");
-        let own = format!("blk.{layer}.ffn_{p}_exps.{expert}.weight");
-        let (name, slot) = if f.tensor(&bank).is_some() { (bank, expert) } else { (own, 0) };
+        let (name, slot) = at(p);
         let info = f.tensor(&name).ok_or_else(|| format!("the file has no {name}"))?;
         let dims = info.dims.iter().map(|&d| usize::try_from(d).map_err(|e| e.to_string())).collect::<Result<Vec<_>, _>>()?;
         let (inp, out, n) = match *dims.as_slice() {
@@ -111,7 +156,7 @@ pub fn expert_floats(f: &GgufFile, layer: usize, expert: usize) -> Result<Expert
     let (up, w2, n2, b) = part("up")?;
     let (down, n3, w3, c) = part("down")?;
     if (w2, n2, w3, n3) != (width, neurons, width, neurons) {
-        return Err(format!("layer {layer} expert {expert}: gate {width}->{neurons}, up {w2}->{n2}, down {n3}->{w3}"));
+        return Err(format!("{}: gate {width}->{neurons}, up {w2}->{n2}, down {n3}->{w3}", at("gate").0));
     }
     Ok(ExpertFloats { width, neurons, gate, up, down, stored_bytes: a + b + c })
 }
@@ -187,6 +232,35 @@ mod tests {
             let off = apart(&sum, &y);
             assert!(off < near, "blocks {blocks}, the layer: {off}");
         }
+    }
+
+    /// A dense FFN worked out from the file's floats in the model's place gives
+    /// the model's logits; one that gives nothing does not.
+    #[test]
+    fn replacing_a_dense_ffn() {
+        let device = crate::backend::cpu_device();
+        let file = Toy::plain().file(false);
+        let g = onboard_gguf(&file, &device, Options::default()).expect("the toy loads").graph;
+        let f = GgufFile::open_sharded(&file).expect("its header");
+        let ids: Vec<u32> = (1..24).collect();
+        let run = || {
+            let mut cache = g.new_cache();
+            g.forward(&ids, 0, &mut cache, &device).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits")
+        };
+        let plain = run();
+        let layers: Vec<ExpertFloats> = (0..g.ffn_nodes().len()).map(|l| dense_floats(&f, l).expect("its weights")).collect();
+        let same = replacing(
+            move |l, x| {
+                let v = x.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("input");
+                let y: Vec<f32> = v.chunks(x.dims()[1]).flat_map(|x| swiglu(&layers[l], x)).collect();
+                Some(Tensor::from_data(burn::tensor::TensorData::new(y, x.dims()), &x.device()))
+            },
+            run,
+        );
+        assert!(apart(&plain, &same) < 1e-4, "{}", apart(&plain, &same));
+        let none = replacing(|_, x| Some(x.zeros_like()), run);
+        assert!(apart(&plain, &none) > 1e-2, "the FFNs were really replaced");
+        assert_eq!(plain, run(), "and are the model's own again");
     }
 
     #[test]

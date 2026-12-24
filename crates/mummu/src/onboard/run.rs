@@ -839,7 +839,9 @@ impl Graph {
                         p.pool.far_pending(p.layer, &xt)
                     };
                     match pending {
-                    None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
+                    None => super::watch::instead(p.layer, &xt)
+                        .unwrap_or_else(|| p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts"))
+                        .reshape([b, tt, h]),
                     Some(pending) => {
                     let local = p.pool.run_near(p.layer, xt.clone()).expect("a far tier sits beside whole weights");
                     if super::diag::lookahead_verify()
