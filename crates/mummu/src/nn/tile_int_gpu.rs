@@ -43,7 +43,7 @@ fn quantize_kernel<F: Float>(x: &Tensor<Vector<F, Const<4>>>, q: &mut Tensor<Vec
     let steps = usize::cast_from(steps);
     if id < steps * usize::cast_from(rows) {
         let words = usize::cast_from(terms) / 4;
-        let from = id / steps * words + id % steps * comptime!(STEP / 4);
+        let from = id / steps * (x.stride(0) / 4) + id % steps * comptime!(STEP / 4);
         // Words of the block that exist.
         let have = min(words - id % steps * comptime!(STEP / 4), comptime!(STEP / 4));
         let mut peak = 0.0f32;
@@ -492,7 +492,8 @@ fn launch<R: CubeRuntime>(q: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&Cube
 
 type MakeRun = Box<dyn Fn() -> Box<dyn Fn(pick::Config)> + Send>;
 
-/// `x [m, in]` (f16 or f32, contiguous) as the products' i8 records.
+/// `x [m, in]` (f16 or f32; its rows may be pitched) as the products' i8
+/// records.
 pub(super) fn quantize<R: CubeRuntime>(x: &CubeTensor<R>) -> CubeTensor<R> {
     let [m, k] = x.meta.shape().dims::<2>();
     let steps = k.div_ceil(STEP);

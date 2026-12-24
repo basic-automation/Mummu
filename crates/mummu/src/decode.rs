@@ -863,7 +863,7 @@ where
     let resumed = if mtp.is_some() { None } else { reuse.and_then(|r| r.resume_for(model, prompt_ids, device)) };
     let mut done = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
-    let mut recorder = reuse.map(|_| crate::reuse::Recorder::new(prompt_ids.len(), prefill_chunk_len(), &cache));
+    let mut recorder = reuse.map(|r| r.recorder(prompt_ids.len(), prefill_chunk_len(), &cache));
 
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
@@ -878,6 +878,7 @@ where
                 });
             }
             let end = done.saturating_add(chunk).min(prompt_ids.len());
+            let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
             let ids = &prompt_ids[done..end];
             if end == prompt_ids.len() {
                 last = Some(model.forward(ids, done, &mut cache, device));
