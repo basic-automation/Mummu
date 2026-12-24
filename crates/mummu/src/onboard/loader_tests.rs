@@ -483,7 +483,7 @@ fn adjacent_rotary_pairs_are_put_back() {
 /// A toy, and files of its weights stored in a rotated basis as Prism's
 /// converter stores them: one that says so, one that does not. Two
 /// projections are left plain: the contract is per weight.
-pub(super) fn folded() -> (Toy, super::toys::Written, super::toys::Written) {
+pub(super) fn folded() -> (Toy, PathBuf, PathBuf) {
     use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
     let mut t = Toy::delta();
     t.x.output = Output::Head;

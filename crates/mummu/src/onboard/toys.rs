@@ -386,7 +386,7 @@ impl Toy {
     /// Written as a GGUF in a directory of its own. `blocks`: matrices whose
     /// sides allow it are stored in `Q8_0` blocks, which run as stored.
     #[cfg(test)]
-    pub fn file(&self, blocks: bool) -> Written {
+    pub fn file(&self, blocks: bool) -> std::path::PathBuf {
         let made = self.weights(&crate::backend::cpu_device());
         let tensors = self.x.tensors().into_iter().map(|w| {
             let (dims, v) = made.stored(&w.name).expect("a toy's tensor");
@@ -405,32 +405,9 @@ pub fn served(device: &Device) -> Graph {
     g
 }
 
-/// A toy's file. Its directory, and whatever a test put beside the file, goes
-/// with it: the suite writes about a hundred, and where `/tmp` is in memory
-/// they stayed there until the machine ran out of it.
-#[cfg(test)]
-pub struct Written(std::path::PathBuf);
-
-#[cfg(test)]
-impl std::ops::Deref for Written {
-    type Target = std::path::Path;
-    fn deref(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-#[cfg(test)]
-impl Drop for Written {
-    fn drop(&mut self) {
-        if let Some(dir) = self.0.parent() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-}
-
 /// `tensors` behind `header`, in a new directory.
 #[cfg(test)]
-pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterator<Item = (String, Vec<u64>, Vec<f32>)>, blocks: bool) -> Written {
+pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterator<Item = (String, Vec<u64>, Vec<f32>)>, blocks: bool) -> std::path::PathBuf {
     let mut payload: Vec<u8> = Vec::new();
     for (name, dims, v) in tensors {
         payload.resize(payload.len().next_multiple_of(32), 0);
@@ -452,5 +429,5 @@ pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterato
     std::fs::create_dir_all(&dir).expect("a directory for the toy");
     let path = dir.join("toy.gguf");
     std::fs::write(&path, header.build_with_payload(&payload)).expect("the toy is written");
-    Written(path)
+    path
 }

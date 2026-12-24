@@ -275,14 +275,21 @@ fn live(g: &Graph, from: usize) -> Vec<bool> {
     live
 }
 
-/// Settle `f`'s kernels, then record it.
+/// Settle `f`'s kernels, record it and replay it once: recording runs
+/// nothing, so until then its outputs hold whatever their memory held before.
+/// What is made next reads them, and an expert's id read from there is an
+/// address outside the bank (the device then fails for good).
 fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
     for _ in 0..2 {
         let out = f();
         let _ = Device::sync(device);
         drop(out);
     }
-    burn::tensor::capture(device, f)
+    let mut r = burn::tensor::capture(device, f);
+    // SAFETY: everything the closure read a moment ago is still there.
+    unsafe { r.replay() };
+    let _ = Device::sync(device);
+    r
 }
 
 fn record<T: 'static>(under: &Under, device: &Device, f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
