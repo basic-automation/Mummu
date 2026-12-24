@@ -165,12 +165,29 @@ fn main() {
             ttft.insert((n, settled), t.elapsed().as_secs_f64() * 1e3);
         }
     }
-    // One pass: `steps` tokens greedily decoded after a 16-token prompt, by
-    // the same driver the server uses, less the first token's time. Once by
-    // the ordinary step and once by the recorded one, which is what auto
-    // races on a server (`tg`: the faster). The first pass records and tunes.
+    // One pass: a fresh 16-token prompt, one step, then `steps` timed ones.
+    // The first pass meets each sequence length for the first time, which on
+    // an accelerator includes tuning kernels for it; the later ones do not.
     let p = ids(16);
-    let pass = |m: &mummu::onboard::Graph, recorded: bool| {
+    let pass = |m: &mummu::onboard::Graph| {
+        let mut c = m.new_cache();
+        let _ = m.forward(&p, 0, &mut c, &device).into_data();
+        let _ = m.forward(&[p[1]], 16, &mut c, &device).into_data();
+        let t = Instant::now();
+        for i in 0..steps {
+            let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
+        }
+        steps as f64 / t.elapsed().as_secs_f64()
+    };
+    let first = pass(&m);
+    let mut settled: Vec<f64> = (0..5).map(|_| pass(&m)).collect();
+    settled.sort_by(f64::total_cmp);
+    let (lo, tg, hi) = (settled[0], settled[2], settled[4]);
+    // The same number of tokens greedily decoded by the server's driver, less
+    // the first token's time: by the ordinary step and by the recorded one,
+    // which a server runs a split model's single chat with. `tg` above stays
+    // what it always was, the ordinary step alone. The first pass records.
+    let served = |m: &mummu::onboard::Graph, recorded: bool| {
         m.static_on.store(recorded, std::sync::atomic::Ordering::Relaxed);
         let greedy = mummu::decode::SamplerOptions::greedy();
         let run = |n: usize| {
@@ -183,20 +200,18 @@ fn main() {
         let (n, all) = run(steps + 1);
         (n - 1) as f64 / (all - one)
     };
-    let mut kinds = [false, true].map(|recorded| {
-        let first = pass(&m, recorded);
-        let mut settled: Vec<f64> = (0..5).map(|_| pass(&m, recorded)).collect();
+    let kinds = [false, true].map(|recorded| {
+        let first = served(&m, recorded);
+        let mut settled: Vec<f64> = (0..5).map(|_| served(&m, recorded)).collect();
         settled.sort_by(f64::total_cmp);
         eprintln!("[q4exp-bench] {} step: {:.2} tok/s ({:.2} to {:.2}), first pass {first:.2}", if recorded { "recorded" } else { "ordinary" }, settled[2], settled[0], settled[4]);
-        (recorded, settled[0], settled[2], settled[4], first)
+        [settled[2], settled[0], settled[4]]
     });
-    let (ordinary, recorded) = (kinds[0].2, kinds[1].2);
-    kinds.sort_by(|a, b| a.2.total_cmp(&b.2));
-    let (best, lo, tg, hi, first) = kinds[1];
+    let ([ordinary, ..], [recorded, rec_lo, rec_hi]) = (kinds[0], kinds[1]);
     if a.iter().any(|s| s == "prof") {
         // Not synced: a recorded step's parts overlap by design.
         mummu::prof::set_enabled(true);
-        let slow = pass(&m, best);
+        let slow = served(&m, recorded > ordinary);
         mummu::prof::set_enabled(false);
         eprintln!("[q4exp-bench] {steps} steps profiled at {slow:.2} tok/s (self time, us):\n{}", mummu::prof::folded());
     }
@@ -204,7 +219,7 @@ fn main() {
         eprintln!("[q4exp-bench] placement {p}");
     }
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&(128, false)],
         ttft[&(128, true)],
         ttft[&(512, false)],
