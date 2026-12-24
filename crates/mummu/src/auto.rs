@@ -1487,6 +1487,7 @@ fn tune_graph_settings(
     prompt: &[u32],
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    graph.host.set_ways(None);
     // Where the weights run comes first: every later race times the model as
     // it will be served.
     tune_placement(graph, id, prompt, device)?;
@@ -1514,7 +1515,28 @@ fn tune_graph_settings(
     crate::spec::tune_acceptance(graph, id, prompt, device)?;
     // And whether verification runs the output layer lazily.
     crate::spec::tune_lazy_head(graph, prompt, device)?;
+    keep_ways(graph, device)?;
     Ok(picks)
+}
+
+/// From here on the graph's decode steps check the picked threads and team
+/// themselves ([`crate::flex::ways`]).
+fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Result<(), String> {
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    let Some(pool) = graph.pool.read().ok().and_then(|p| p.clone()) else { return Ok(()) };
+    if off || !crate::backend::is_flex(device) || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let n = pool.current_num_threads();
+    let fewer = (n > 2)
+        .then(|| {
+            let cpus = crate::backend::cpus_ranked().into_iter().take(n).collect();
+            crate::backend::pool_on(cpus, n - 1, pool.install(crate::backend::demoted)).map(Arc::new)
+        })
+        .transpose()
+        .map_err(|e| format!("thread pool: {e}"))?;
+    graph.host.set_ways(Some(crate::flex::ways::Ways::around(&pool, graph.host.team(), fewer)));
+    Ok(())
 }
 
 /// [`tune_graph`] for a model about to serve, without holding up its first
