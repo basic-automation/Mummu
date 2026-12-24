@@ -512,20 +512,25 @@ impl Graph {
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            // A decode step as one parallel region, where auto raced it
-            // faster and the machine is as quiet as it was then.
-            let team = rows == 1 && self.host.team() && crate::backend::is_flex(device) && !crate::spec::loaded_now();
+            // A decode step as one parallel region, where that is faster.
+            let step = rows == 1 && crate::backend::is_flex(device);
             // The worker is another thread: the every-row scope of
             // `forward_rows` (a thread-local) goes with the forward.
             // So does the caller's device stream (a split graph has host
             // threads and runs on an accelerator).
             let all = crate::models::AllRows::active();
             let stream = crate::home::current_stream();
-            return p.install(|| {
-                let _rows = crate::models::AllRows::carry(all);
-                let run = || crate::home::on_stream(stream, f);
-                if team { crate::flex::team::scoped(run) } else { run() }
-            });
+            let on = |p: &rayon::ThreadPool, team: bool| {
+                p.install(|| {
+                    let _rows = crate::models::AllRows::carry(all);
+                    let run = || crate::home::on_stream(stream, f);
+                    if team { crate::flex::team::scoped(run) } else { run() }
+                })
+            };
+            return match self.host.ways().filter(|_| step) {
+                Some(ways) => ways.run(on),
+                None => on(&p, step && self.host.team()),
+            };
         }
         f()
     }
