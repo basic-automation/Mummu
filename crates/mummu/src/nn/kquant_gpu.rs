@@ -407,6 +407,11 @@ impl GpuBank {
         (r * c * 4) as u64
     }
 
+    /// [`GpuWeight::parts`] of the stack: the widths are one weight's.
+    pub(super) fn parts(&self) -> (Tensor<2, Int>, u32, usize, usize) {
+        (self.words.clone(), self.code, self.out, self.inp)
+    }
+
     /// Rows per expert.
     #[must_use]
     pub const fn out(&self) -> usize {
