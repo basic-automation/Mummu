@@ -17,7 +17,9 @@ use mummu::chat::{ChatMl, Role, ToolCall, Turn};
 use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
-use mummu::registry::{Architecture, ModelSpec, WeightFormat};
+use mummu::registry::{Architecture, FileFacts, ModelSpec, Task, WeightFormat};
+use mummu::template::{ImportedTemplate, tool_json};
+use mummu::tok_config::ToolCallConvention;
 use mummu_num::f64_from_u64;
 use tokenizers::Tokenizer;
 
@@ -597,6 +599,7 @@ fn load_any(
     // harness's, and it never sets this. `MUMMU_HEAD_BOUND=0` vetoes.
     mummu::flex::head::set_enabled(true);
     let dir = spec.dir(models_root);
+    let mut eot = None;
     let (mut lm, tokenizer, weights) = match &spec.format {
         WeightFormat::Safetensors => {
             let tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
@@ -606,9 +609,14 @@ fn load_any(
         }
         WeightFormat::Gguf { file } => {
             let path = dir.join(file);
-            let f = GgufFile::open(&path).map_err(|e| e.to_string())?;
+            let f = GgufFile::open_sharded(&path).map_err(|e| e.to_string())?;
             let tokenizer = mummu::tokenizer::tokenizer_from_gguf(&f)?;
-            let packed = disk::wants_pack(&f);
+            eot = f
+                .get("tokenizer.ggml.eot_token_id")
+                .and_then(mummu::gguf::GgufValue::as_u64)
+                .and_then(|id| u32::try_from(id).ok());
+            // A pack is made from one file; a split set runs as it is.
+            let packed = f.shard_count() == 1 && disk::wants_pack(&f);
             drop(f);
             let pack = if packed { Some(ensure_pack(&dir, &path, spec)?) } else { None };
             let id = mummu::auto::file_id(&path);
@@ -630,6 +638,12 @@ fn load_any(
             (lm, tokenizer, path)
         }
     };
+    let ends = spec.file.as_ref().and_then(|f| turn_end(f, &tokenizer));
+    for id in eot.into_iter().chain(ends) {
+        if !lm.graph.eos.contains(&id) {
+            lm.graph.eos.push(id);
+        }
+    }
     let prompt = tokenizer
         .encode(mummu::auto::LM_SAMPLE_TEXT, false)
         .map_err(|e| format!("tokenizer: {e}"))?
@@ -662,6 +676,18 @@ fn load_any(
         racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
+}
+
+/// The special token the file's chat template puts after an assistant's
+/// answer: where one ends, also in a file whose EOS is only the end of a text.
+fn turn_end(file: &FileFacts, tok: &Tokenizer) -> Option<u32> {
+    const ANSWER: &str = "zq7";
+    let own = ImportedTemplate::from_config(&file.words).ok()?;
+    let turns = [Turn::user("a"), Turn::assistant(ANSWER), Turn::user("b")];
+    let prompt = own.render_thinking(&[], &turns, Some(false)).ok()?;
+    let rest = prompt.split_once(ANSWER)?.1.trim_start();
+    let added = tok.get_added_tokens_decoder();
+    added.iter().find(|(_, t)| t.special && !t.content.is_empty() && rest.starts_with(&t.content)).map(|(&id, _)| id)
 }
 
 /// The first weights shard of a safetensors checkpoint, whose content
@@ -715,28 +741,37 @@ const LFM: CallSyntax = CallSyntax {
     replay: Turn::assistant_tool_calls_lfm,
 };
 
-/// A family's prompt template, and what it lets a request do.
+/// How a model is spoken to, and what that lets a request do.
 ///
-/// The one place a family is mapped to how it is spoken to. Rendering reads
-/// it, and so does everything that asks what a model can do — `/api/show`'s
-/// capabilities, and each surface's check on a request that carries tools —
-/// so what a model is advertised to do is what a request to it gets.
+/// The one place it is decided. Rendering reads it, and so does everything
+/// that asks what a model can do — `/api/show`'s capabilities, and each
+/// surface's check on a request that carries tools — so what a model is
+/// advertised to do is what a request to it gets.
 struct Template {
-    /// mummu's byte-verified `ChatML` renderer, or `None` for OLMoE-Instruct's
-    /// Tulu template, spelled out in [`render_prompt_with_tools`].
-    chatml: Option<ChatMl>,
-    /// How the model's tool calls are read back. `None` means the family is
+    render: Render,
+    /// How the model's tool calls are read back. `None` means the model is
     /// not offered tools at all: a call nothing reads comes back as prose,
     /// and the client that sent the tools has nothing it can act on.
     calls: Option<CallSyntax>,
-    /// The checkpoints open an answer with `<think>…</think>`, which a
-    /// request's `think` shows or turns off (see [`NO_THINKING`]).
+    /// It opens an answer with `<think>…</think>`, which a request's `think`
+    /// shows or turns off (see [`NO_THINKING`]).
     thinks: bool,
+}
+
+enum Render {
+    /// mummu's byte-verified `ChatML` renderer.
+    ChatMl(ChatMl),
+    /// OLMoE-Instruct's Tulu template, spelled out in [`render_with`].
+    Tulu,
+    /// The chat template in the model's own file.
+    Own(ImportedTemplate),
+    /// The file has no usable one: the text as it is, for completion only.
+    Plain { why: String },
 }
 
 fn template(arch: Architecture) -> Result<Template, String> {
     let chatml = |renderer: ChatMl, calls: Option<CallSyntax>, thinks: bool| Template {
-        chatml: Some(renderer),
+        render: Render::ChatMl(renderer),
         calls,
         thinks,
     };
@@ -747,11 +782,12 @@ fn template(arch: Architecture) -> Result<Template, String> {
         Architecture::Qwen3 | Architecture::Qwen35 => chatml(ChatMl::qwen3(), Some(HERMES), true),
         Architecture::Lfm2 => chatml(ChatMl::lfm2(), Some(LFM), false),
         Architecture::Olmoe => Template {
-            chatml: None,
+            render: Render::Tulu,
             calls: None,
             thinks: false,
         },
-        Architecture::MiniLm | Architecture::Qwen3Embed => {
+        Architecture::Other => return Err("spoken to by the chat template in its own file".into()),
+        Architecture::MiniLm | Architecture::Qwen3Embed | Architecture::Embedder => {
             return Err(
                 "an embedding model — not chat-servable (use /api/embed or /v1/embeddings)".into(),
             );
@@ -778,20 +814,112 @@ pub fn not_chat_servable(spec: &ModelSpec) -> String {
     }
 }
 
-/// The family's tool-call convention, or `None` when it is not offered tools.
-pub fn tool_calls(arch: Architecture) -> Option<CallSyntax> {
-    template(arch).ok()?.calls
+/// How the model `spec` names is spoken to. A manifest entry is its family's
+/// ([`template`]). A model found in the models folder brings its own chat
+/// template, and that is what it is spoken to by; the family's renderer is
+/// used where the two write the same prompt.
+fn voice(spec: &ModelSpec) -> Result<Arc<Template>, String> {
+    /// Compiled once for each file read ([`mummu::discover`] hands out the
+    /// same facts until the file changes).
+    static VOICES: Mutex<Vec<(Arc<FileFacts>, Arc<Template>)>> = Mutex::new(Vec::new());
+    let Some(file) = spec.file.as_ref().filter(|_| spec.task() == Task::Generate) else {
+        return template(spec.architecture).map(Arc::new);
+    };
+    let mut voices = VOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, t)) = voices.iter().find(|(f, _)| Arc::ptr_eq(f, file)) {
+        return Ok(Arc::clone(t));
+    }
+    let t = Arc::new(own_voice(spec.architecture, &spec.name, file));
+    voices.retain(|(f, _)| Arc::strong_count(f) > 1);
+    voices.push((Arc::clone(file), Arc::clone(&t)));
+    Ok(t)
 }
 
-/// May a request offer this family tools? Exactly when its calls can be read
-/// back — the same field [`render_prompt_with_tools`] refuses on.
-pub fn supports_tools(arch: Architecture) -> bool {
-    tool_calls(arch).is_some()
+fn own_voice(arch: Architecture, name: &str, file: &FileFacts) -> Template {
+    let family = template(arch).ok();
+    let own = match ImportedTemplate::from_config(&file.words) {
+        Ok(t) => t,
+        Err(e) => {
+            return family.unwrap_or_else(|| Template {
+                render: Render::Plain { why: e.to_string() },
+                calls: None,
+                thinks: false,
+            });
+        }
+    };
+    let short = [Turn::user("What is 2 + 2?")];
+    let long = [
+        Turn::system("Answer briefly."),
+        Turn::user("What is 2 + 2?"),
+        Turn::assistant("4."),
+        Turn::user("And 3 + 3?"),
+    ];
+    let render = |turns: &[Turn], think| own.render_thinking(&[], turns, Some(think)).ok();
+    if let Some(family) = family {
+        let same = |turns: &[Turn]| render(turns, false) == render_with(&family, name, &[], turns, false).ok();
+        if same(&short) && same(&long) {
+            return family;
+        }
+        eprintln!("[mummu-serve] {name}: its own chat template is not the {arch:?} family's, and is used");
+    }
+    // It thinks when the template can turn that on and off, or opens the
+    // block for it, with the tag the think filter reads.
+    let (on, off) = (render(&short, true), render(&short, false));
+    let opens = |p: &Option<String>| p.as_deref().is_some_and(|p| p.trim_end().ends_with(THINK));
+    let source = file.words.chat_template.as_deref().unwrap_or_default();
+    let thinks = source.contains(THINK) && (on != off || opens(&off));
+    // Tools only in a syntax one of the readers knows, by a template that
+    // does show them to the model. Two write `<tool_call>`: JSON inside it is
+    // read, an XML function is not.
+    let calls = match file.words.tool_call_convention() {
+        Some(ToolCallConvention::Lfm) => Some(LFM),
+        Some(ToolCallConvention::Hermes) if !source.contains("<function=") => Some(HERMES),
+        _ => None,
+    };
+    let mut t = Template { render: Render::Own(own), calls, thinks };
+    let probe = mummu::chat::ToolSpec {
+        name: "probe_tool_name".into(),
+        description: "A probe.".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+    };
+    if calls.is_some() && !render_with(&t, name, &[probe], &short, false).is_ok_and(|p| p.contains("probe_tool_name")) {
+        t.calls = None;
+    }
+    t
 }
 
-/// Does this family reason in a `<think>` block before it answers?
-pub fn thinks(arch: Architecture) -> bool {
-    template(arch).is_ok_and(|t| t.thinks)
+/// The tag that opens a model's thinking.
+const THINK: &str = "<think>";
+
+/// Can `turns` be put to this model? Says why not before anything starts:
+/// its own template may refuse a conversation (no system turn, say).
+pub fn check_prompt(spec: &ModelSpec, turns: &[Turn], think: bool) -> Result<(), String> {
+    let t = voice(spec)?;
+    if matches!(t.render, Render::Own(_)) {
+        render_with(&t, &spec.name, &[], turns, think)?;
+    }
+    Ok(())
+}
+
+/// Can it be chatted with, and not only asked to continue a text?
+pub fn check_chat(spec: &ModelSpec) -> Result<(), String> {
+    match &voice(spec)?.render {
+        Render::Plain { why } => Err(format!(
+            "{} cannot chat: {why}. It can continue a text: POST /api/generate on the Ollama port",
+            spec.name
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The model's tool-call convention, or `None` when it is not offered tools.
+pub fn calls_of(spec: &ModelSpec) -> Option<CallSyntax> {
+    voice(spec).ok()?.calls
+}
+
+/// Does the model reason in a `<think>` block before it answers?
+pub fn thinks_of(spec: &ModelSpec) -> bool {
+    voice(spec).is_ok_and(|t| t.thinks)
 }
 
 /// The special tokens an answer is decoded WITH: the family's call tags,
@@ -802,13 +930,14 @@ pub fn thinks(arch: Architecture) -> bool {
 /// tag CONTROL (the LFM2.5 GGUF does), and skipping specials would then turn
 /// `<|tool_call_start|>[f()]<|tool_call_end|>` into a bare `[f()]` that no
 /// reader recognises as a call — and that the client gets as prose.
-fn preserved_tokens(tok: &Tokenizer, arch: Architecture) -> Vec<u32> {
-    let Some(calls) = tool_calls(arch) else {
-        return Vec::new();
-    };
+fn preserved_tokens(tok: &Tokenizer, t: &Template) -> Vec<u32> {
     let added = tok.get_added_vocabulary();
-    [calls.open, calls.close]
-        .into_iter()
+    // The thinking tags of a model spoken to by its own template: the
+    // families' builds have them as ordinary tokens.
+    let thinking = t.thinks && matches!(t.render, Render::Own(_));
+    let calls = t.calls.iter().flat_map(|c| [c.open, c.close]);
+    calls
+        .chain([THINK, "</think>"].into_iter().filter(|_| thinking))
         .filter(|tag| added.is_special_token(tag))
         .filter_map(|tag| tok.token_to_id(tag))
         .collect()
@@ -855,28 +984,54 @@ const NO_THINKING: &str = "<think>\n\n</think>\n\n";
 /// there is something to put in it. `think` leaves a thinking family's
 /// answer open for its `<think>` block; without it the block is written
 /// closed and empty ([`NO_THINKING`]).
-fn render_prompt_with_tools(
-    arch: Architecture,
+///
+/// A model's own template is told `think` as `enable_thinking`. Where it
+/// opens the block for the model, that is left to the model, as with the
+/// families: the block then arrives whole and the think filter sees it.
+fn render_with(
+    template: &Template,
+    name: &str,
     tools: &[mummu::chat::ToolSpec],
     turns: &[Turn],
     think: bool,
 ) -> Result<String, String> {
-    let template = template(arch)?;
     if !tools.is_empty() && template.calls.is_none() {
         return Err(format!(
-            "{arch:?} models are not offered tools — nothing reads their calls back"
+            "{name} models are not offered tools — nothing reads their calls back"
         ));
     }
-    if let Some(chatml) = template.chatml {
-        let mut prompt = if tools.is_empty() {
-            chatml.render(turns)
-        } else {
-            chatml.render_with_tools(tools, turns)
-        };
-        if template.thinks && !think {
-            prompt.push_str(NO_THINKING);
+    match &template.render {
+        Render::ChatMl(chatml) => {
+            let mut prompt = if tools.is_empty() {
+                chatml.render(turns)
+            } else {
+                chatml.render_with_tools(tools, turns)
+            };
+            if template.thinks && !think {
+                prompt.push_str(NO_THINKING);
+            }
+            return Ok(prompt);
         }
-        return Ok(prompt);
+        Render::Own(own) => {
+            let refused = |e: mummu::template::TemplateError| format!("{name}'s chat template does not take this conversation: {e}");
+            // LFM's templates write a signature bare, the others wrapped.
+            let bare = template.calls.is_some_and(|c| c.open == LFM.open);
+            let tools = tools
+                .iter()
+                .map(|t| if bare { serde_json::to_value(t).map_err(|e| e.to_string()) } else { tool_json(t).map_err(refused) })
+                .collect::<Result<Vec<_>, _>>()?;
+            // A replayed call is already in the model's own syntax.
+            let turns: Vec<Turn> = turns.iter().cloned().map(|t| Turn { tool_calls: Vec::new(), ..t }).collect();
+            let mut prompt = own.render_thinking(&tools, &turns, Some(think)).map_err(refused)?;
+            if let Some(before) = prompt.trim_end().strip_suffix(THINK) {
+                prompt.truncate(before.len());
+            }
+            return Ok(prompt);
+        }
+        Render::Plain { .. } => {
+            return Ok(turns.iter().map(|t| t.content.as_str()).filter(|c| !c.is_empty()).collect::<Vec<_>>().join("\n\n"));
+        }
+        Render::Tulu => {}
     }
     let mut out = String::from("<|endoftext|>");
     for t in turns {
@@ -904,8 +1059,8 @@ fn render_prompt_with_tools(
 /// did not ask never has it here (`generate_on` strips it), and ollama's own
 /// parsers only look for calls once the thinking is over. The block is put
 /// back in front of the prose, in the `</think>\n\n` shape Qwen writes.
-fn lift_tool_calls(arch: Architecture, r: &mut ChatResult) {
-    let Some(syntax) = tool_calls(arch) else {
+fn lift_tool_calls(calls: Option<CallSyntax>, r: &mut ChatResult) {
+    let Some(syntax) = calls else {
         return;
     };
     let mut reasoning = crate::think::Filter::default();
@@ -1000,7 +1155,7 @@ pub async fn run_chat(
     } else {
         0
     });
-    let prompt = render_prompt_with_tools(spec.architecture, &req.tools, req.turns, req.think)?;
+    let prompt = render_with(&*voice(spec)?, &spec.name, &req.tools, req.turns, req.think)?;
     let offered_tools = !req.tools.is_empty();
     // A chat model about to LOAD takes the card back from any retrieval
     // model on it, before the planner measures the card: two models'
@@ -1049,7 +1204,7 @@ pub async fn run_chat(
     result.map(|mut r| {
         r.timings.plan_ms = plan_ms;
         if offered_tools {
-            lift_tool_calls(spec.architecture, &mut r);
+            lift_tool_calls(calls_of(spec), &mut r);
         }
         if r.finish == Finish::Cancelled {
             let t = &r.timings;
@@ -2077,7 +2232,7 @@ fn prepare(
     });
     Ok(Prepared {
         prompt_ids,
-        keep: preserved_tokens(tok, spec.architecture),
+        keep: preserved_tokens(tok, &*voice(spec)?),
         constraint,
     })
 }
@@ -2317,7 +2472,7 @@ async fn generate_on(
     let mut ids: Vec<u32> = Vec::new();
     let mut emitted = crate::detok::Detok::default();
     // The family's call tags, which this build may type special.
-    let keep = preserved_tokens(&m.tokenizer, spec.architecture);
+    let keep = preserved_tokens(&m.tokenizer, &*voice(spec)?);
     // A reasoning model opens with `<think>…</think>`. Unless the request
     // asked for it, the prompt closed the block already (`NO_THINKING`);
     // one the model opens anyway is suppressed here — between the decoder
@@ -2733,15 +2888,33 @@ fn evict_held(m: mummu::cache::SlotGuard<'_, Loaded>, dir: &Path, model: &str) {
 /// Is every artifact of `spec` on disk? (`ModelManager::is_installed` only
 /// knows the safetensors layout; GGUF installs are the single model file.)
 pub fn is_installed(spec: &ModelSpec, models_root: &Path) -> bool {
-    match &spec.format {
-        WeightFormat::Safetensors => {
-            let dir = spec.dir(models_root);
-            let weights = dir.join("model.safetensors").is_file()
-                || dir.join("model.safetensors.index.json").is_file();
-            weights && dir.join("config.json").is_file() && dir.join("tokenizer.json").is_file()
-        }
-        WeightFormat::Gguf { .. } => spec.gguf_path(models_root).is_some_and(|p| p.is_file()),
-    }
+    spec.is_installed(models_root)
+}
+
+/// The family's tool-call convention, or `None` when it is not offered tools.
+#[cfg(test)]
+pub fn tool_calls(arch: Architecture) -> Option<CallSyntax> {
+    template(arch).ok()?.calls
+}
+
+#[cfg(test)]
+fn supports_tools(arch: Architecture) -> bool {
+    tool_calls(arch).is_some()
+}
+
+#[cfg(test)]
+fn thinks(arch: Architecture) -> bool {
+    template(arch).is_ok_and(|t| t.thinks)
+}
+
+#[cfg(test)]
+fn render_prompt_with_tools(
+    arch: Architecture,
+    tools: &[mummu::chat::ToolSpec],
+    turns: &[Turn],
+    think: bool,
+) -> Result<String, String> {
+    render_with(&template(arch)?, &format!("{arch:?}"), tools, turns, think)
 }
 
 #[cfg(test)]
@@ -2768,6 +2941,7 @@ mod plan_fit_tests {
                 file: "missing.gguf".into(),
             },
             disk_bytes_estimate: 0,
+            file: None,
         };
         let root = Path::new("plan-fit-test-root-does-not-exist");
         let _flag = LoadInFlight::set(
@@ -3167,9 +3341,19 @@ mod observability_tests {
 /// the slot and the residency notes, which are otherwise private to it.
 /// (At the end of the file with the other test modules: a test above reads
 /// this file's code up to its first `#[cfg(test)]`.)
-#[cfg(all(test, feature = "fault-injection"))]
+#[cfg(test)]
 pub mod test_support {
     use super::*;
+
+    /// The prompt a request to `spec` is run with.
+    pub fn prompt(spec: &ModelSpec, turns: &[Turn], tools: &[mummu::chat::ToolSpec], think: bool) -> Result<String, String> {
+        render_with(&*voice(spec)?, &spec.name, tools, turns, think)
+    }
+
+    /// Is `spec` spoken to by the template in its own file?
+    pub fn own(spec: &ModelSpec) -> bool {
+        voice(spec).is_ok_and(|t| matches!(t.render, Render::Own(_)))
+    }
 
     /// Nothing resident and nothing noted. (`LOADING` is left alone: its
     /// guard clears it, and a `plan_fit` test that does not hold
@@ -3183,18 +3367,21 @@ pub mod test_support {
         ALLOC_FAILED.store(false, SeqCst);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Was placement told a device ran out of memory
     /// (`placement::note_device_failure`, which has the reload keep more free)?
     pub fn alloc_failed() -> bool {
         ALLOC_FAILED.load(SeqCst)
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Note `dir` resident on `backend`, exactly as `plan_fit`'s GGUF ladder
     /// does when it plans a load.
     pub fn note(backend: BackendChoice, dir: &Path) {
         note_resident(backend, dir.to_path_buf(), 1 << 20);
     }
 
+    #[cfg(feature = "fault-injection")]
     /// Is `dir` noted resident anywhere?
     pub fn noted(dir: &Path) -> bool {
         RESIDENT
@@ -3348,12 +3535,6 @@ pub fn prepare_images(
     if images.is_empty() {
         return Ok(Vec::new());
     }
-    if spec.architecture != Architecture::Qwen35 {
-        return Err(format!(
-            "{} is a text-only architecture ({:?}) and cannot take images",
-            spec.name, spec.architecture
-        ));
-    }
     let path = mmproj_path(spec, models_root).ok_or_else(|| {
         format!(
             "{} has no mmproj-*.gguf beside its weights, so it cannot take images",
@@ -3476,7 +3657,7 @@ mod template_tests {
         let mut r = answered(
             "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
         );
-        lift_tool_calls(Architecture::Qwen3, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Qwen3), &mut r);
         assert_eq!(r.text, "Let me check.");
         assert_eq!(r.tool_calls.len(), 1);
         assert_eq!(r.tool_calls[0].name, "get_weather");
@@ -3487,12 +3668,12 @@ mod template_tests {
 
         let broken = "<tool_call>{not json</tool_call>";
         let mut r = answered(broken);
-        lift_tool_calls(Architecture::Qwen3, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Qwen3), &mut r);
         assert_eq!((r.text.as_str(), r.tool_calls.len()), (broken, 0));
 
         // A family with no reader is never lifted, whatever the text says.
         let mut r = answered("<tool_call>{\"name\": \"x\"}</tool_call>");
-        lift_tool_calls(Architecture::Olmoe, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Olmoe), &mut r);
         assert_eq!(r.tool_calls, [] as [mummu::chat::ToolCall; 0]);
     }
 
@@ -3510,13 +3691,13 @@ mod template_tests {
     #[test]
     fn an_lfm_call_is_lifted_in_lfms_own_convention() {
         let mut r = answered(&format!("Checking.\n{LFM_CALL}"));
-        lift_tool_calls(Architecture::Lfm2, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Lfm2), &mut r);
         assert_eq!(r.text, "Checking.");
         assert_eq!(r.tool_calls, [weather_call()]);
 
         let hermes = "<tool_call>{\"name\": \"get_weather\"}</tool_call>";
         let mut r = answered(hermes);
-        lift_tool_calls(Architecture::Lfm2, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Lfm2), &mut r);
         assert_eq!((r.text.as_str(), r.tool_calls.len()), (hermes, 0));
     }
 
@@ -3594,7 +3775,7 @@ mod template_tests {
                 .expect("encode")
                 .get_ids()
                 .to_vec();
-            let keep = preserved_tokens(&tok, Architecture::Lfm2);
+            let keep = preserved_tokens(&tok, &template(Architecture::Lfm2).unwrap());
             assert_eq!(
                 keep.len(),
                 if tags_special { 2 } else { 0 },
@@ -3608,7 +3789,7 @@ mod template_tests {
                 assert!(want.starts_with(&so_far), "{n}: {so_far:?}");
             }
             let mut r = answered(&want);
-            lift_tool_calls(Architecture::Lfm2, &mut r);
+            lift_tool_calls(tool_calls(Architecture::Lfm2), &mut r);
             assert_eq!(r.tool_calls, [weather_call()], "{tags_special}");
         }
         // What the plain skip-specials pass made of the GGUF build's answer.
@@ -3623,8 +3804,8 @@ mod template_tests {
             "Checking. [get_weather(city=\"Paris\")]"
         );
         // A family whose tags are not these keeps nothing extra.
-        assert_eq!(preserved_tokens(&tok, Architecture::Qwen3), [] as [u32; 0]);
-        assert_eq!(preserved_tokens(&tok, Architecture::Olmoe), [] as [u32; 0]);
+        assert_eq!(preserved_tokens(&tok, &template(Architecture::Qwen3).unwrap()), [] as [u32; 0]);
+        assert_eq!(preserved_tokens(&tok, &template(Architecture::Olmoe).unwrap()), [] as [u32; 0]);
     }
 
     /// A request that asked to see the thinking gets it in `text`, and a
@@ -3639,7 +3820,7 @@ mod template_tests {
             "{drafted}Checking.\n<tool_call>\n{{\"name\": \"get_weather\", \"arguments\": \
              {{\"city\": \"Paris\"}}}}\n</tool_call>"
         ));
-        lift_tool_calls(Architecture::Qwen3, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Qwen3), &mut r);
         assert_eq!(r.tool_calls.len(), 1, "only the answer's call");
         assert_eq!(
             r.tool_calls[0].arguments,
@@ -3650,7 +3831,7 @@ mod template_tests {
         // Drafted and never made: nothing is lifted and the text is untouched.
         let only = format!("{drafted}I'd need a city.");
         let mut r = answered(&only);
-        lift_tool_calls(Architecture::Qwen3, &mut r);
+        lift_tool_calls(tool_calls(Architecture::Qwen3), &mut r);
         assert_eq!(r.tool_calls, [] as [mummu::chat::ToolCall; 0]);
         assert_eq!(r.text, only);
     }
