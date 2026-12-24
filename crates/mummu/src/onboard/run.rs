@@ -1443,6 +1443,7 @@ pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tens
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     let k = r.pool.top_k(r.top_k);
+    super::watch::see(r, &xt, k);
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
