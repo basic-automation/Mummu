@@ -762,14 +762,18 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         st.cross_s = crossing(g.hidden, &device, &host);
     }
     let hidden = g.hidden;
-    let mut done = vec![false; rates.len()];
-    // One row's timing decides for a whole class and is off by a quarter now
-    // and then: several, spread over the class, and their medians.
-    let sample: Vec<usize> = which.iter().flat_map(|&c| spread(&(t..rows.len()).filter(|&r| rows[r].class == c).collect::<Vec<_>>(), ROWS_TIMED)).collect();
+    // One timing decides for a whole class and is off by a quarter now and
+    // then, on a busy machine by far more (one of OLMoE's attention parts:
+    // 0.65 ms on the card for 0.25, and others like it went home): several
+    // parts and rows, spread over the class, and their medians.
+    let of_class = |c: usize| (0..source::RANKS).flat_map(|l| main.iter().copied().filter(move |&i| (l == source::EXACT || !rows[i].levels.is_empty()) && class_at(i, l) == Some(c))).collect::<Vec<_>>();
+    let part_sample: Vec<Vec<usize>> = (0..rates.len()).map(|c| if which.contains(&c) { spread(&of_class(c), TIMED) } else { Vec::new() }).collect();
+    let mut timed_parts: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    let sample: Vec<usize> = which.iter().flat_map(|&c| spread(&(t..rows.len()).filter(|&r| rows[r].class == c).collect::<Vec<_>>(), TIMED)).collect();
     let mut timed_rows: BTreeMap<usize, Vec<RowTimes>> = BTreeMap::new();
     let mut moved_off = Vec::new();
     let mut card = Card::new(g, st, rows, room);
-    // One part of each class on the card; a routing part carries the timing
+    // Some parts of each class on the card; a routing part carries the timing
     // of its row, whose router has to be there.
     let steps: Vec<(Option<usize>, Option<usize>)> = if links.is_empty() {
         (t..rows.len()).map(|r| (None, Some(r))).collect()
@@ -778,10 +782,10 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     };
     for (part, row) in steps {
         let new_row = row.is_some_and(|r| sample.contains(&r));
-        // The part at every level not timed yet; at any for its row's sake.
+        // The part at every level it is timed at; at any for its row's sake.
         let mut at: Vec<(u16, usize)> = part.filter(|&p| parts[p].0 == Of::Main).map_or_else(Vec::new, |p| {
             let all: Vec<(u16, usize)> = if rows[p].levels.is_empty() { vec![(0, rows[p].class)] } else { rows[p].open().map(|l| (l.id, l.class)).collect() };
-            all.into_iter().filter(|(_, c)| which.contains(c) && !done[*c]).collect()
+            all.into_iter().filter(|(_, c)| part_sample[*c].contains(&p)).collect()
         });
         let timed_part = !at.is_empty();
         if !timed_part && !new_row {
@@ -816,7 +820,6 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                 }
             }
             if let Some(p) = part.filter(|_| timed_part) {
-                done[class] = true;
                 if let Some(slots) = main.iter().position(|&i| i == p).and_then(|i| entering.get(i)).filter(|_| there) {
                     let span = &parts[p].1.nodes;
                     let g = &*card.g;
@@ -827,7 +830,9 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                         median((0..5).map(|_| g.time_span(span, slots, &device, 16)).collect())
                     }));
                     if let Ok(s) = timed {
-                        rates[class].full_s = s;
+                        let of_class = timed_parts.entry(class).or_default();
+                        of_class.push(s);
+                        rates[class].full_s = median(of_class.clone());
                     }
                 }
             }
@@ -859,8 +864,8 @@ fn median(mut s: Vec<f64>) -> f64 {
     s.get(s.len() / 2).copied().unwrap_or(0.0)
 }
 
-/// Rows of a class that are timed.
-const ROWS_TIMED: usize = 3;
+/// Parts and rows of a class that are timed.
+const TIMED: usize = 3;
 
 /// At most `n` of `of`, evenly spread, the first and the last included.
 fn spread(of: &[usize], n: usize) -> Vec<usize> {
@@ -936,7 +941,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v8-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v9-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1001,7 +1006,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place9-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place10-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing

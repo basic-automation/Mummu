@@ -161,10 +161,12 @@ fn a_routed_step_in_parts_outlives_moves_between_requests() {
                 (0..r.n_experts).for_each(|e| r.pool.home(r.layer, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
             }
         }
+        // And the trunk's parts there: a plan may leave some home too.
+        if std::env::var_os("TRUNK_AS_TUNED").is_some() { trunk_at_home(g, mummu::nn::kquant::NATIVE) } else { trunk_at_home(g, mode) }
     };
     for (i, room) in [3u64 << 30, 5 << 29, 3 << 30, 2 << 30, 7 << 29, 5 << 29].into_iter().enumerate() {
         // A bank takes its experts as they are at home.
-        homes(&g, mummu::nn::kquant::NATIVE);
+        let _ = homes(&g, mummu::nn::kquant::NATIVE);
         place::limit(&mut g, room);
         // Weights leave first; the next look plans anew for the room left.
         let _ = place::after_request(&mut g);
@@ -174,7 +176,8 @@ fn a_routed_step_in_parts_outlives_moves_between_requests() {
         assert!(!g.static_capturable(&dev) && mummu::capture::StaticDecode::static_in_parts(&g, &dev), "the host has work in the step");
         g.static_on.store(false, Ordering::Relaxed);
         // Exact at home: see the test above.
-        homes(&g, mummu::nn::kquant::F32);
+        let trunk = homes(&g, mummu::nn::kquant::F32);
+        eprintln!("round {i}: {trunk} weights of the trunk at home");
         let prompt: Vec<u32> = (0..12).map(|k| 1000 + u32::try_from(i).unwrap() * 100 + k * 7).collect();
         let ids = ordinary(&g, &prompt, 40, &dev).0;
         let mut each = parts_step_by_step(&g, &prompt, &ids, &dev);
@@ -187,6 +190,32 @@ fn a_routed_step_in_parts_outlives_moves_between_requests() {
         assert_eq!(greedy(&g, &prompt, 40, &dev).len(), 40);
         g.static_on.store(false, Ordering::Relaxed);
     }
+}
+
+/// Set the kernel of every trunk weight stored natively on the host to
+/// `mode`; how many there are.
+fn trunk_at_home(g: &Graph, mode: u8) -> usize {
+    use burn::module::{Module as _, ModuleVisitor, Param};
+    use mummu::onboard::ir::{Block, Head};
+    struct Set(u8, usize);
+    impl ModuleVisitor for Set {
+        fn visit_float<const D: usize>(&mut self, p: &Param<burn::tensor::Tensor<D>>) {
+            if let Some(site) = mummu::nn::kquant::site(&p.id).filter(|_| mummu::backend::is_flex(&p.val().device())) {
+                site.set_mode(self.0);
+                self.1 += 1;
+            }
+        }
+    }
+    let mut v = Set(mode, 0);
+    for n in &g.nodes {
+        match &n.block {
+            Block::Attn { attn, .. } => attn.visit(&mut v),
+            Block::Routed(r) => r.router.visit(&mut v),
+            Block::Head(Head::Linear(m)) => m.visit(&mut v),
+            _ => {}
+        }
+    }
+    v.1
 }
 
 /// The relative difference of every step's logits, recorded in parts against
