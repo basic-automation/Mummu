@@ -138,7 +138,7 @@ pub const SAMPLE_TEXT: [&str; 6] = [
 
 impl Sampled<3> for Kokoro {
     fn weights_id(&self) -> String {
-        format!("kokoro-{}", self.id)
+        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, self.id)
     }
 
     /// Five short assistant-style sentences and one two-word one (short
@@ -261,7 +261,7 @@ impl Kokoro {
 
     /// The weights id [`crate::auto`] tunes `pth` under, without loading it.
     pub(crate) fn weights_id_of(pth: &Path) -> String {
-        format!("kokoro-{}", crate::auto::file_id(pth))
+        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, crate::auto::file_id(pth))
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from

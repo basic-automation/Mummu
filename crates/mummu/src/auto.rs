@@ -48,11 +48,11 @@ pub enum Output {
     /// Several mono clips at `rate` Hz (e.g. one per sentence), each
     /// optionally with the text it should say (`texts` empty or one per
     /// clip). Judged by the worst clip, so a loss confined to a short
-    /// utterance is not averaged away by long ones. A clip with text and a
-    /// Whisper checkpoint ([`crate::eval::asr`]) is judged by
-    /// intelligibility: its word error rate may rise at most
-    /// [`AUDIO_MAX_WER_RISE`] over the full-precision clip's. Without
-    /// Whisper, by log-spectral distance ([`AUDIO_MAX_LSD_DB`]).
+    /// utterance is not averaged away by long ones: every clip has to stay
+    /// within [`AUDIO_MAX_LSD_DB`] of the full-precision one. Where clips
+    /// have text and there is a Whisper checkpoint ([`crate::eval::asr`]),
+    /// their word error rate may also rise by at most
+    /// [`AUDIO_MAX_WER_RISE`] in the mean.
     Clips { clips: Vec<Vec<f32>>, texts: Vec<String>, rate: u32 },
     /// Next-token logits, `vocab` per row: judged by top-1 agreement.
     Logits { rows: Vec<f32>, vocab: usize },
@@ -74,8 +74,15 @@ pub const AUDIO_MAX_WER_RISE: f64 = crate::eval::SPEECH_MAX_WER_RISE;
 /// Largest acceptable drop in correctly answered task probes.
 pub const TASK_MAX_DROP: usize = 1;
 
-/// Largest acceptable log-spectral distance (dB) for audio.
+/// Largest acceptable log-spectral distance (dB) of any one audio clip.
+/// Another seed of a vocoder's noise is 0.8 to 1.0 dB away from the same
+/// sentence, int8 convs 0.4 to 0.6 dB; a frame gate that swallowed the
+/// consonants of one-word sentences 6 to 7 dB (Kokoro, 2026-12-24).
 pub const AUDIO_MAX_LSD_DB: f64 = 2.0;
+
+/// Which judge an audio model's picks were accepted by, for its
+/// [`AutoModel::weights_id`]: picks of an older one are judged again.
+pub const AUDIO_JUDGE: &str = "j2";
 
 impl Output {
     /// Is `self` (optimised) as good as `base` (full precision)?
@@ -291,44 +298,39 @@ pub fn logits_divergence(cand: &[f32], base: &[f32], vocab: usize) -> (f64, f64)
     (kl / n.max(1) as f64, agree as f64 / n.max(1) as f64)
 }
 
-/// Worst normalised distance over `(optimised, full precision, text)`
-/// clips: WER rise when the clip has text and Whisper is available, else
-/// log-spectral distance.
+/// Normalised distance over `(optimised, full precision, text)` clips: the
+/// worst clip's log-spectral distance, or the mean rise in recognition
+/// errors where clips have text and Whisper is available, whichever is
+/// larger. The recogniser alone let damage through: on a one-word sentence
+/// it already mishears the full-precision clip, so nothing rises.
 fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> f64 {
     let trace = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace");
     // Speech scores are judged on their mean (one clip's ASR score is
     // noisy); spectral distance on the worst clip.
-    let (mut speech, mut n_speech, mut worst) = (0.0f64, 0usize, 0.0f64);
+    let (mut speech, mut spectral) = (Vec::new(), Vec::new());
     let mut notes = Vec::new();
     for (a, b, text) in items {
+        let l = log_spectral_distance(a, b, rate);
+        spectral.push(l);
         // Intelligibility (WER, CER and the ASR's surprise at the
         // full-precision transcript, each a margin over full precision).
-        let d = match text.and_then(|t| crate::eval::speech_distance(a, b, rate, t)) {
-            Some(d) => {
-                if trace {
-                    notes.push(format!("speech {d:.2}"));
-                }
-                speech += d;
-                n_speech += 1;
-                continue;
-            }
-            None => {
-                let l = log_spectral_distance(a, b, rate);
-                if trace {
-                    notes.push(format!("LSD {l:.2} dB"));
-                }
-                l / AUDIO_MAX_LSD_DB
-            }
-        };
-        worst = worst.max(d);
+        let d = text.and_then(|t| crate::eval::speech_distance(a, b, rate, t));
+        speech.extend(d);
+        if trace {
+            notes.push(d.map_or_else(|| format!("{l:.2} dB"), |d| format!("{l:.2} dB, speech {d:.2}")));
+        }
     }
     if trace {
-        eprintln!("mummu::auto: audio per clip (optimised/full precision): {}", notes.join(", "));
+        eprintln!("mummu::auto: audio per clip (optimised/full precision): {}", notes.join("; "));
     }
-    if n_speech > 0 {
-        worst = worst.max(speech / n_speech as f64);
-    }
-    worst
+    audio_verdict(&spectral, &speech)
+}
+
+/// [`audio_distance`] from every clip's log-spectral distance (dB) and the
+/// recognition rises there are.
+fn audio_verdict(spectral: &[f64], speech: &[f64]) -> f64 {
+    let worst = spectral.iter().copied().fold(0.0, f64::max) / AUDIO_MAX_LSD_DB;
+    worst.max(speech.iter().sum::<f64>() / speech.len().max(1) as f64)
 }
 
 /// Mean log-spectral distance (dB) over 25 ms frames, 40 log-spaced bands
@@ -2557,6 +2559,19 @@ pub(crate) mod clock {
 #[cfg(test)]
 mod knob_tests {
     use super::*;
+
+    #[test]
+    fn one_damaged_clip_fails_the_audio_judge() {
+        // The recogniser hears no change, the mean distance is small, and one
+        // clip of twelve lost its consonants.
+        let mut spectral = vec![0.5; 12];
+        assert!(audio_verdict(&spectral, &[0.0; 12]) < 1.0);
+        spectral[11] = 6.7;
+        assert!(audio_verdict(&spectral, &[0.0; 12]) > 1.0);
+        assert!(audio_verdict(&spectral, &[]) > 1.0);
+        // Damage the spectrum does not show still counts.
+        assert!(audio_verdict(&[0.5; 2], &[0.0, 5.0]) > 1.0);
+    }
 
     /// A fake model: knob setting `s` takes `20 - 4·s` ms (or flat when
     /// `flat`), and its argmax goes wrong on every row past `bad_from`.
