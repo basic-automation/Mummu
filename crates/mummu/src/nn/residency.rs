@@ -161,11 +161,12 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
     use super::launch::Later;
     type Owned = Vec<(usize, (Vec<i32>, Vec<f32>))>;
     fn run(arm: u32, slots: &[u32], banks: &[Arc<GpuBank>; 3], active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xt: &Tensor<2>) -> Tensor<2> {
-        let grouped = (arm > 0).then(|| {
+        use super::tile_gpu::Cores;
+        let grouped = Cores::of(arm).map(|cores| {
             let _s = crate::prof::scope("moe.tiles");
             let active: Vec<_> = slots.iter().copied().zip(active.iter().map(|a| a.1)).collect();
             let plan = super::moe_tiles_gpu::Plan::of(&active, xt.dims()[0], &xt.device());
-            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], &plan, arm == 2)
+            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], &plan, cores)
         });
         grouped.flatten().unwrap_or_else(|| ExpertPool::run_each_resident(xt, active, execs))
     }
@@ -178,7 +179,7 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
         return run(level, &slots, banks, active, execs, xt);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
-    let shape = prompt_shape("kq-moe-prefill-v2", bank, banks, xt.dims()[0], active.len(), level);
+    let shape = prompt_shape("kq-moe-prefill-v3", bank, banks, xt.dims()[0], active.len(), level);
     let now = |t: &super::launch::Timer<'_>| race_prompt(t, &bank.device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, banks, active, execs, xt));
     let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &now, || {
         // A waiting race keeps no weight alive.
@@ -208,8 +209,8 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
 /// the card is not of that kind, or the route by the host measured faster.
 fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(Tensor<2>, Tensor<1, Int>)> {
     use super::launch::{Later, Timer};
-    /// `int`: on the integer cores.
-    fn card(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool, int: bool) -> Option<(Tensor<2>, Tensor<1, Int>)> {
+    use super::tile_gpu::Cores;
+    fn card(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool, cores: Cores) -> Option<(Tensor<2>, Tensor<1, Int>)> {
         let [g, u, d] = bank.native()?;
         let plan = {
             let _s = crate::prof::scope("moe.route");
@@ -218,7 +219,7 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
             super::moe_tiles_gpu::route_plan(super::kquant_gpu::moe_route(logits, k, norm), n)
         };
         let _s = crate::prof::scope("moe.tiles");
-        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], &plan, int)?, plan.counts()))
+        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], &plan, cores)?, plan.counts()))
     }
     /// The layer as the host routes it.
     fn host(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
@@ -232,7 +233,7 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
     /// Arm 0 routes on the host; the others are the tiles' levels.
     fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(super::launch::Config, f64)> {
         race_prompt(t, &bank.device, arms, "a prompt's experts routed by the host, or on the card by tiles", &|a| {
-            (a > 0).then(|| card(bank, router, xt, k, norm, a == 2)).flatten().map_or_else(|| host(bank, router, xt, k, norm), |y| y.0)
+            Cores::of(a).and_then(|cores| card(bank, router, xt, k, norm, cores)).map_or_else(|| host(bank, router, xt, k, norm), |y| y.0)
         })
     }
     let level = tiles_level(bank);
@@ -242,10 +243,10 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
     let banks = bank.native()?;
     let [tokens, hidden] = xt.dims();
     if crate::flex::switches::half_prefill_forced() {
-        return card(bank, router, xt, k, norm, level == 2);
+        return card(bank, router, xt, k, norm, Cores::of(level)?);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
-    let shape = prompt_shape("moe-prompt-route-v1", bank, banks, tokens, k, level);
+    let shape = prompt_shape("moe-prompt-route-v2", bank, banks, tokens, k, level);
     let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, router, xt, k, norm), || {
         let (bank, router, device, arms) = (Arc::downgrade(bank), router.clone(), bank.device.clone(), arms.clone());
         Later {
@@ -266,7 +267,7 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
             }),
         }
     });
-    if c[0] == 0 { None } else { card(bank, router, xt, k, norm, c[0] == 2) }
+    card(bank, router, xt, k, norm, Cores::of(c[0])?)
 }
 
 /// One routed expert of a layer call: its index and `(rows, weights)`.
