@@ -505,6 +505,10 @@ impl Parts {
     fn make(&self, g: &Graph, i: usize, steps: &Arc<StaticSteps>, device: &Device) -> Part {
         let under = &self.under;
         let leaving = self.leaving(g, i);
+        if crate::trace::on("parts") {
+            let _ = Device::sync(device);
+            eprintln!("[parts] making {i} of {}: {:?}, {:?} MiB free", self.pieces.len(), self.pieces[i], crate::vram::memory().map(|m| m.free >> 20));
+        }
         match self.pieces[i].clone() {
             Piece::Plain(nodes) => {
                 let live = live(g, nodes.start);
