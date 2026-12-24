@@ -542,8 +542,8 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
 /// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
 /// main's host prefill arms. v23: that switch has a third setting, the
-/// integer tensor cores.
-pub const KNOBS_KEY: &str = "knobs-v23";
+/// integer tensor cores. v24: a fourth one before it, sums in f16.
+pub const KNOBS_KEY: &str = "knobs-v24";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -1575,7 +1575,7 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
 /// meanwhile. So are the knobs of a graph split between the host and the card
 /// ([`KnobTuning`]): they weigh both sides' kernels, which only the served
 /// copy has. How a prompt is best walked depends on the knobs, so weights not
-/// tuned yet leave that race until they are ([`KnobTuning::batch`]).
+/// tuned yet leave that race to the load that has them.
 ///
 /// # Errors
 /// The sample fails.
@@ -1589,11 +1589,7 @@ pub fn tune_served(
     let mut left = Races::default();
     if crate::onboard::place::split(graph) {
         let knobs = KnobTuning { id: id.to_string(), prompt: prompt.clone(), device: device.clone() };
-        if knobs.apply(graph) {
-            left.batch = knobs.batch(graph);
-        } else {
-            left.knobs = Some(knobs);
-        }
+        left.knobs = (!knobs.apply(graph)).then_some(knobs);
     } else if knobs_cached(&graph_key(id, false)) {
         tune_graph_settings(graph, id, &prompt, device)?;
         left.batch = BatchRace::start(graph, id, &prompt, device);
@@ -1651,13 +1647,6 @@ impl KnobTuning {
             self.apply(graph);
         }
         done.transpose()
-    }
-
-    /// The race of how `graph`'s prompts are walked, once its knobs are
-    /// settled.
-    #[must_use]
-    pub fn batch(&self, graph: &crate::onboard::Graph) -> Option<BatchRace> {
-        BatchRace::start(graph, &self.id, &self.prompt, &self.device)
     }
 }
 
@@ -1949,8 +1938,6 @@ pub struct BatchRace {
     /// The timed prompt, and the piece of it a driver feeds at once.
     long: Vec<u32>,
     chunk: usize,
-    /// Some of the weights were on the host when it started.
-    split: bool,
     warm: bool,
     /// Seconds of the first piece, size by size.
     first: Vec<f64>,
@@ -1983,17 +1970,16 @@ impl BatchRace {
     pub(crate) fn start_on(graph: &crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device, busy: bool) -> Option<Self> {
         let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
         let host = crate::backend::is_flex(device);
-        if off || prompt.is_empty() || !(host || graph.advances_in_pieces()) {
+        // A model whose weights are not all on the card keeps its placement's
+        // piece size.
+        if off || prompt.is_empty() || !(host || graph.advances_in_pieces()) || (!host && crate::onboard::place::split(graph)) {
             return None;
         }
         let rows = Self::ROWS.min(graph.max_positions.unwrap_or(usize::MAX));
-        let chunk = crate::models::CausalLm::prompt_chunk(graph, device).min(rows);
-        // Beside weights that stayed home a wide piece costs one trip of an
-        // expert where narrow ones cost several.
-        let split = !host && crate::onboard::place::split(graph);
+        let chunk = crate::decode::prefill_chunk_len().min(rows);
         let steps = Self::sizes(host, chunk);
         let machine = if host { crate::persist::cpu_fingerprint() } else { crate::persist::machine_fingerprint().to_string() };
-        let key = format!("prompt-batch-v1-{id}{}-{chunk}-{}-{machine}", if split { "-split" } else { "" }, crate::backend::runtime_name(device));
+        let key = format!("prompt-batch-v1-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
         if let Some((n, was_busy)) = crate::persist::read(&key).as_deref().and_then(|v| Self::saved(v, &steps)) {
             Self::set(graph, host, n);
             if !was_busy || busy {
@@ -2004,7 +1990,7 @@ impl BatchRace {
             return None;
         }
         let long = prompt.iter().copied().cycle().take(rows).collect();
-        let mut race = Self { key, device: device.clone(), steps, long, chunk, split, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy };
+        let mut race = Self { key, device: device.clone(), steps, long, chunk, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy };
         race.restart();
         Some(race)
     }
@@ -2045,12 +2031,12 @@ impl BatchRace {
     /// walks as it did before.
     ///
     /// # Errors
-    /// A forward fails, or the model's weights came together on the card or
-    /// were parted since it started: nothing is cached.
+    /// A forward fails, or the model's weights are no longer together on the
+    /// card and its placement sets the pieces: nothing is cached.
     pub fn advance(&mut self, graph: &crate::onboard::Graph, stop: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
         let host = crate::backend::is_flex(&self.device);
-        if !host && crate::onboard::place::split(graph) != self.split {
-            return Err("the weights went to other devices".into());
+        if !host && crate::onboard::place::split(graph) {
+            return Err("the weights are on two devices now".into());
         }
         let before = if host { graph.host.micro_batch() } else { graph.host.device_batch() };
         let r = self.piece(graph, host, stop);
@@ -2474,11 +2460,25 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
     )
 }
 
+/// How many rows of a prompt batch an expert that is not on the card needs to
+/// be copied there for it: setting 0 runs all of them at home, the others lend
+/// from 64 rows on, 16, 4 and 1. Raced on whole prompts: layer by layer a copy
+/// looked faster than it was, and Qwen4-35B took 2.2 s for 512 tokens instead
+/// of 1.8 s.
+#[must_use]
+pub fn moe_lend_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+    (
+        Knob { name: "moe-lend".into(), settings: 5, raced_inside: false },
+        Box::new(move |s| pool.set_lend((s > 0).then(|| 256 >> (2 * s)))),
+    )
+}
+
 /// Every auto knob a shared expert pool gets — the same set for every
 /// model, offered by what the pool can do:
 ///
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
-///   accelerator, where the routing runs;
+///   accelerator, where the routing runs and whether experts that are not
+///   there are lent to it;
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
 ///
@@ -2495,6 +2495,9 @@ pub fn pool_knobs(
         Some(k) => {
             if !crate::backend::is_flex(device) {
                 knobs.push(moe_route_knob(Arc::clone(pool)));
+                if (0..pool.num_layers()).any(|l| pool.away(l, device)) && crate::nn::kquant_gpu::supported(device) {
+                    knobs.push(moe_lend_knob(Arc::clone(pool)));
+                }
             }
             knobs.push(moe_top_k_knob(Arc::clone(pool), k));
         }
@@ -2889,9 +2892,9 @@ mod knob_tests {
         BatchRace::drop_beaten(&even, &mut left);
         assert_eq!(left, [0, 1], "noise is not");
         assert_eq!(BatchRace::sizes(true, 1024), [128, 256, 512, 1024]);
-        assert_eq!(BatchRace::sizes(false, 1024), [512, 1024]);
-        assert_eq!(BatchRace::sizes(false, 700), [512, 1024], "1024 holds such a piece whole");
-        assert_eq!(BatchRace::sizes(false, 400), [512], "nothing to race");
+        assert_eq!(BatchRace::sizes(false, 4096), [1024, 2048, 4096]);
+        assert_eq!(BatchRace::sizes(false, 1500), [1024, 2048], "2048 holds such a piece whole");
+        assert_eq!(BatchRace::sizes(false, 1024), [1024], "nothing to race");
     }
 
     /// A fake model: knob setting `s` takes `20 - 4·s` ms (or flat when

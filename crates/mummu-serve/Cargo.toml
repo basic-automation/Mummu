@@ -30,7 +30,7 @@ fault-injection = []
 
 [dependencies]
 rayon = { workspace = true }
-mummu = { path = "../mummu", default-features = false, features = ["flamegraph"] }
+mummu = { path = "../mummu", default-features = false, features = ["flamegraph", "jinja-template"] }
 mummu-num = { workspace = true }
 base64 = { workspace = true }
 burn = { workspace = true }

@@ -7,6 +7,8 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::discover::Refused;
+
 /// One cached model directory and its size on disk.
 #[derive(serde::Serialize, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -240,13 +242,58 @@ mod tests {
 pub struct ModelManager {
     root: PathBuf,
     catalog: Vec<crate::registry::ModelSpec>,
+    /// What can be downloaded by name.
+    pullable: Vec<crate::registry::ModelSpec>,
+    refused: Vec<Refused>,
 }
 
 impl ModelManager {
-    /// Manage `root` with the built-in catalog.
+    /// Manage `root` with the built-in catalog and every model found in it
+    /// ([`crate::discover`]). A catalog name whose folder holds other files
+    /// than the catalog's is what those files are.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self::with_catalog(root, crate::registry::catalog())
+        let mut out = Self::with_catalog(root, crate::registry::catalog());
+        let (found, refused) = crate::discover::discover(&out.root, &out.pullable);
+        for spec in found {
+            match out.catalog.iter_mut().find(|s| s.name == spec.name) {
+                Some(entry) => *entry = spec,
+                None => out.catalog.push(spec),
+            }
+        }
+        out.refused = refused;
+        out
+    }
+
+    /// What is in the models folder and cannot be served, and why.
+    #[must_use]
+    pub fn refused(&self) -> &[Refused] {
+        &self.refused
+    }
+
+    /// Why `name`, which is in the models folder, is not served.
+    #[must_use]
+    pub fn refusal(&self, name: &str) -> Option<&str> {
+        let is = |r: &&Refused| r.name == name || r.name.strip_suffix(".gguf") == Some(name);
+        self.refused.iter().find(is).map(|r| r.reason.as_str())
+    }
+
+    /// The catalog entry `name` is downloaded from.
+    ///
+    /// # Errors
+    ///
+    /// A message naming what can be downloaded, and what to do with any
+    /// other model, when `name` is not in the catalog.
+    pub fn pullable(&self, name: &str) -> Result<&crate::registry::ModelSpec, String> {
+        self.pullable.iter().find(|s| s.name == name).ok_or_else(|| {
+            let known: Vec<&str> = self.pullable.iter().map(|s| s.name.as_str()).collect();
+            format!(
+                "{name:?} is not in the catalog, and only catalog models can be pulled: {known:?}. \
+                 For any other model put its GGUF in a folder of its own in the models folder: \
+                 {}/<name>/ — it is then served as <name>",
+                self.root.display()
+            )
+        })
     }
 
     /// Manage `root` with an app-supplied catalog (all specs must validate).
@@ -267,7 +314,7 @@ impl ModelManager {
                 panic!("invalid catalog spec: {e}");
             }
         }
-        Self { root, catalog }
+        Self { root, pullable: catalog.clone(), catalog, refused: Vec::new() }
     }
 
     #[must_use]
@@ -284,17 +331,13 @@ impl ModelManager {
         self.spec(name).map(|s| s.dir(&self.root))
     }
 
-    /// Is every required artifact of `name` on disk? (config + tokenizer +
-    /// single-file weights or a shard index.)
+    /// Are the files of `name` on disk?
     ///
     /// # Errors
     ///
     /// A message listing the catalog when `name` is not in it.
     pub fn is_installed(&self, name: &str) -> Result<bool, String> {
-        let dir = self.model_dir(name)?;
-        let weights = dir.join("model.safetensors").is_file()
-            || dir.join("model.safetensors.index.json").is_file();
-        Ok(weights && dir.join("config.json").is_file() && dir.join("tokenizer.json").is_file())
+        self.spec(name).map(|s| s.is_installed(&self.root))
     }
 
     /// Download `name` from its spec (resumable, cache-first), reporting
@@ -310,7 +353,7 @@ impl ModelManager {
         name: &str,
         on_progress: impl FnMut(crate::hub::Progress<'_>),
     ) -> Result<PathBuf, String> {
-        let spec = self.spec(name)?;
+        let spec = self.pullable(name)?;
         spec.fetch(&self.root, on_progress)
             .map_err(|e| e.to_string())
     }

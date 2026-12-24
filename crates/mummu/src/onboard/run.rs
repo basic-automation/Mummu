@@ -377,28 +377,6 @@ impl Graph {
         MemModel { a0: 0.0, a1: scores * past as f64 + per_token, a2: scores }
     }
 
-    /// The widest prompt piece that takes no more than the reserve keeps for
-    /// one of [`super::place::PIECE`] tokens. The reserve prices attention's
-    /// scores as if they were all written at once; no path does that
-    /// ([`crate::nn::SCORE_BUDGET_BYTES`]), so a wider piece fits
-    /// in the same room. Every expert that is not on the device costs a piece
-    /// the same however many of its rows it gets.
-    pub(super) fn widest_piece(&self) -> usize {
-        use super::place::{IDLE_CTX, PIECE};
-        let kept = self.piece_memory(IDLE_CTX - PIECE, false).peak_bytes(PIECE);
-        std::iter::successors(Some(PIECE), |c| Some(2 * c)).take_while(|&c| c == PIECE || (c <= IDLE_CTX && self.piece_takes(c, IDLE_CTX, false) <= kept)).last().unwrap_or(PIECE)
-    }
-
-    /// What a prompt piece of `c` tokens that ends at `ctx` really takes:
-    /// [`Self::piece_memory`] with the scores of one slice of them.
-    pub(super) fn piece_takes(&self, c: usize, ctx: usize, every_row: bool) -> f64 {
-        let f = mummu_num::f64_from_usize;
-        let m = self.piece_memory(0, every_row);
-        // Scores, probabilities and mask.
-        let slice = 3.0 * f(crate::nn::SCORE_BUDGET_BYTES);
-        f(c).mul_add(m.a1, (m.a2 * f(c) * f(ctx)).min(slice))
-    }
-
     /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
     /// transients (every attention node's scores, softmax and mask over
     /// `t x (past + t)`, and the logits when every row is asked for) would
@@ -411,25 +389,18 @@ impl Graph {
             return t;
         }
         super::place::make_room(self, past + t);
+        let model = self.piece_memory(past, crate::models::AllRows::active());
+        let bytes = |c: usize| model.peak_bytes(c) as u64;
+        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
         // Beside weights that did not all fit, a piece is no larger than the
         // reserve is made for: a larger one takes more, the reserve grows to
         // what it took, and the next one finds that room free and grows too
         // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
-        if super::place::split(self) {
-            let free = crate::vram::available_on(device).map_or(0.0, |m| mummu_num::f64_from_u64(m / 2));
-            let mut c = t.min(self.widest_piece().min(self.host.device_batch()));
-            while c > 64 && self.piece_takes(c, past + t, crate::models::AllRows::active()) > free {
-                c = c.next_power_of_two() / 2;
-            }
-            return c;
-        }
-        let model = self.piece_memory(past, crate::models::AllRows::active());
-        let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
-        if bytes(t) <= free {
+        let most = if super::place::split(self) { super::place::PIECE } else { t };
+        if t <= most && bytes(t) <= free {
             return t;
         }
-        let mut c = t.next_power_of_two() / 2;
+        let mut c = (t.next_power_of_two() / 2).min(most.max(1));
         while c > 64 && bytes(c) > free {
             c /= 2;
         }
@@ -598,8 +569,10 @@ impl Graph {
 
     /// One token through `spans` in order, `reps` times on fresh state: the
     /// seconds each span took per run (each waited for), and the slots as
-    /// they were before each span in the last run. Nodes run where they are.
+    /// they were before each span in the last run. Nodes run where they are,
+    /// routed ones without their experts ([`WithoutExperts`]).
     pub(super) fn time_spans(&self, spans: &[std::ops::Range<usize>], device: &Device, reps: usize) -> (Vec<Vec<f64>>, Vec<Slots>) {
+        let _alone = WithoutExperts::here();
         let mut took = vec![Vec::with_capacity(reps); spans.len()];
         let mut before = Vec::new();
         for _ in 0..reps {
@@ -617,8 +590,10 @@ impl Graph {
     }
 
     /// Seconds `span` takes for one token entering with `slots`, over
-    /// `steps` runs in a row, waited for once at the end.
+    /// `steps` runs in a row, waited for once at the end; routed nodes
+    /// without their experts ([`WithoutExperts`]).
     pub(super) fn time_span(&self, span: &std::ops::Range<usize>, slots: &Slots, device: &Device, steps: usize) -> f64 {
+        let _alone = WithoutExperts::here();
         let t = std::time::Instant::now();
         for i in 0..steps {
             let (mut slots, mut cache) = (slots.clone(), self.fresh_cache());
@@ -1465,11 +1440,6 @@ fn tagged(tag: &super::ir::Tag, y: Tensor<3>) -> Tensor<3> {
 }
 
 impl CausalLm for Graph {
-    fn prompt_chunk(&self, device: &Device) -> usize {
-        let least = crate::decode::prefill_chunk_len();
-        if crate::backend::is_flex(device) || !super::place::split(self) { least } else { least.max(self.widest_piece()) }
-    }
-
     type Cache = GraphCache;
 
     fn new_cache(&self) -> Self::Cache {
@@ -1534,12 +1504,41 @@ impl CausalLm for Graph {
     }
 }
 
+thread_local! {
+    static WITHOUT_EXPERTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, this thread's routed nodes do all but their experts:
+/// router and shared expert run, the experts' sum is the input. The planner
+/// prices a trunk part so, for the experts are priced on their own. Timing
+/// both together and taking the experts off again left the noise of two
+/// milliseconds where the part itself takes a twentieth of one, and 24 parts
+/// of Qwen3.6-35B stayed at home over it (28 to 20 tok/s, 2026-12-24).
+struct WithoutExperts;
+
+impl WithoutExperts {
+    fn here() -> Self {
+        WITHOUT_EXPERTS.set(true);
+        Self
+    }
+}
+
+impl Drop for WithoutExperts {
+    fn drop(&mut self) {
+        WITHOUT_EXPERTS.set(false);
+    }
+}
+
 /// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
 /// the shared expert ([`with_shared`]). `step`: `b` sequences' next tokens,
 /// one each, not a prompt.
 pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
+    if WITHOUT_EXPERTS.get() {
+        drop(crate::nn::linear2(&r.router, xt.clone()));
+        return with_shared(r, xt.clone(), xt).reshape([b, t, e]);
+    }
     let k = r.pool.top_k(r.top_k);
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the

@@ -77,12 +77,14 @@ fn main() {
             let (g, u, d, o) = (weight(kind, f, h), weight(kind, f, h), weight(kind, h, f), weight(kind, h, h));
             for (name, w, x) in [("o", &o, &x), ("gate", &g, &x), ("down", &d, &xf)] {
                 time(&format!("{kind:?} {name} half"), &|| w.half(x.clone()));
-                time(&format!("{kind:?} {name} tiled"), &|| tile_gpu::matmul(x.clone(), w, false));
-                time(&format!("{kind:?} {name} tiled i8"), &|| tile_gpu::matmul(x.clone(), w, true));
+                time(&format!("{kind:?} {name} tiled"), &|| tile_gpu::matmul(x.clone(), w, tile_gpu::Cores::F16));
+                time(&format!("{kind:?} {name} tiled, f16 sums"), &|| tile_gpu::matmul(x.clone(), w, tile_gpu::Cores::F16Sums));
+                time(&format!("{kind:?} {name} tiled i8"), &|| tile_gpu::matmul(x.clone(), w, tile_gpu::Cores::Int));
             }
             time(&format!("{kind:?} swiglu half"), &|| d.half(burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone())));
-            time(&format!("{kind:?} swiglu tiled"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, false).expect("chains"));
-            time(&format!("{kind:?} swiglu tiled i8"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, true).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::F16).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled, f16 sums"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::F16Sums).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled i8"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::Int).expect("chains"));
         }
     }
     let q = Tensor::<4>::random([1, nh, t, hd], Distribution::Default, &dev);
