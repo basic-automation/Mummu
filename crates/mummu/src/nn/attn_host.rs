@@ -62,6 +62,8 @@ pub trait HostAttnOps: Backend {
     fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
     /// [`append`] in f32 or f16.
     fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self>;
+    /// [`reserve`] in f32 or f16.
+    fn host_reserve(past: FloatTensor<Self>, rows: usize) -> FloatTensor<Self>;
 }
 
 mod flex_impl {
@@ -101,47 +103,67 @@ mod flex_impl {
                 _ => append_f32(past, &new),
             }
         }
+
+        fn host_reserve(past: FloatTensor<Self>, rows: usize) -> FloatTensor<Self> {
+            if past.layout().shape()[2] >= rows {
+                return past;
+            }
+            match past.dtype() {
+                DType::F16 => grow_f16(past, rows, roomy(rows)).0,
+                _ => grow_f32(past, rows, roomy(rows)).0,
+            }
+        }
+    }
+
+    /// The rows a cache of `rows` is given room for: a quarter more, so each
+    /// row is copied a few times in all, however long the text gets.
+    fn roomy(rows: usize) -> usize {
+        rows + (rows / 4).max(MIN_ROOM)
     }
 
     macro_rules! append_rows {
-        ($($name:ident: $e:ty),*) => {$(
-            fn $name(mut past: FlexTensor, new: &FlexTensor) -> FlexTensor {
+        ($($append:ident, $grow:ident: $e:ty),*) => {$(
+            fn $append(past: FlexTensor, new: &FlexTensor) -> FlexTensor {
                 let [b, n, rows, hd]: [usize; 4] = past.layout().shape().dims();
                 let t = new.layout().shape()[2];
-                let (heads, all, dtype) = (b * n, rows + t, past.dtype());
+                let all = rows + t;
                 let new = new.to_contiguous();
-                let new = new.storage::<$e>();
-                // Is this a cache made below, nobody else's, with room for the rows?
-                let cap = past.storage::<$e>().len() / (heads * hd).max(1);
-                let layout = |rows: usize, cap: usize| Layout::new([b, n, rows, hd].into(), [n * cap * hd, cap * hd, hd, 1].map(usize::cast_signed).to_vec(), 0);
-                let made_here = past.layout().start_offset() == 0 && past.layout().strides() == layout(rows, cap).strides() && past.storage::<$e>().len() == heads * cap * hd;
-                let write = |to: &mut [$e], cap: usize| {
-                    for (h, src) in new.chunks_exact(t * hd).enumerate() {
-                        to[(h * cap + rows) * hd..][..t * hd].copy_from_slice(src);
-                    }
-                };
-                if made_here
-                    && all <= cap
-                    && let Some(to) = past.try_storage_mut::<$e>()
-                {
-                    write(to, cap);
-                    return past.with_layout(layout(all, cap));
+                let (mut to, cap) = $grow(past, all, roomy(all));
+                let slots = to.try_storage_mut::<$e>().expect("a cache of its own");
+                for (h, src) in new.storage::<$e>().chunks_exact((t * hd).max(1)).enumerate() {
+                    slots[(h * cap + rows) * hd..][..t * hd].copy_from_slice(src);
                 }
-                // A quarter more than is there: each row is copied a few times in
-                // all, however long the text gets.
-                let cap = all + (all / 4).max(MIN_ROOM);
+                to.with_layout(spaced([b, n, all, hd], cap))
+            }
+
+            /// `past` where it is a cache made here, nobody else's, with room
+            /// for `need` rows; else its rows in a new one with room for
+            /// `cap`. With the room there is.
+            fn $grow(mut past: FlexTensor, need: usize, cap: usize) -> (FlexTensor, usize) {
+                let dims @ [b, n, rows, hd]: [usize; 4] = past.layout().shape().dims();
+                let (heads, dtype) = (b * n, past.dtype());
+                let have = past.storage::<$e>().len() / (heads * hd).max(1);
+                let made_here = past.layout().start_offset() == 0 && past.layout().strides() == spaced(dims, have).strides() && past.storage::<$e>().len() == heads * have * hd;
+                if made_here && need <= have && past.try_storage_mut::<$e>().is_some() {
+                    return (past, have);
+                }
                 let mut buf = FlexTensor::zeros([b, n, cap, hd].into(), dtype);
                 let old = past.to_contiguous();
                 let to = buf.try_storage_mut::<$e>().expect("a fresh buffer");
                 for (h, src) in old.storage::<$e>().chunks_exact((rows * hd).max(1)).enumerate() {
                     to[h * cap * hd..][..rows * hd].copy_from_slice(src);
                 }
-                write(to, cap);
-                buf.with_layout(layout(all, cap))
+                (buf.with_layout(spaced(dims, cap)), cap)
             }
         )*};
     }
-    append_rows!(append_f32: f32, append_f16: burn::tensor::f16);
+    append_rows!(append_f32, grow_f32: f32, append_f16, grow_f16: burn::tensor::f16);
+
+    /// `[b, heads, rows, hd]` with each head's rows at the front of room for
+    /// `cap`.
+    fn spaced([b, n, rows, hd]: [usize; 4], cap: usize) -> Layout {
+        Layout::new([b, n, rows, hd].into(), [n * cap * hd, cap * hd, hd, 1].map(usize::cast_signed).to_vec(), 0)
+    }
 }
 
 /// `new [b, heads, t, hd]` after `past [b, heads, rows, hd]`, on the host.
@@ -152,6 +174,13 @@ mod flex_impl {
 /// few thousand tokens as much as the model's products.
 pub fn append(past: Tensor<4>, new: Tensor<4>) -> Tensor<4> {
     Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_append(past.into_dispatch(), new.into_dispatch()))
+}
+
+/// `past` with room for `rows` rows in all. For a prompt read in pieces: a
+/// cache that grows piece by piece leaves its outgrown copies behind, about
+/// as many bytes as it ends with (OLMoE, 4096 tokens: 1 GB).
+pub fn reserve(past: Tensor<4>, rows: usize) -> Tensor<4> {
+    Tensor::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_reserve(past.into_dispatch(), rows))
 }
 
 /// Host body of [`attention`] over row-major slices; `k` and `v` come with
@@ -667,6 +696,8 @@ mod tests {
                 got = append(got, new.swap_dims(1, 2).swap_dims(1, 2));
                 if i == 50 {
                     held = Some((got.clone(), flat(&got)));
+                    // Room made ahead changes no value, the holder's neither.
+                    got = reserve(got, 300);
                 }
                 if i == 120 {
                     (want, got) = (want.narrow(2, 0, 90), got.narrow(2, 0, 90));
