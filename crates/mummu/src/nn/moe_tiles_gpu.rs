@@ -387,7 +387,9 @@ mod tests {
             let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
             let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());
             for int in [false, true] {
-                for launch in 0..8 {
+                // Every shape of both kernels once; the second set of kinds is
+                // about their mix.
+                for launch in 0..if kinds[0] != kinds[1] { 2 } else if int { 8 } else { 4 } {
                     *FORCE.lock().unwrap() = Some(launch);
                     let mut want = vec![0f32; tokens * inp];
                     for (e, (rows, ws)) in by_expert.iter().enumerate() {

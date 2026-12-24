@@ -567,7 +567,8 @@ mod tests {
         pool.set_resident(0, &all, &gpu).unwrap();
         let fill = |r: usize, c: usize, by: usize| Tensor::<2>::from_data(TensorData::new((0..r * c).map(|i| ((i * by % 211) as f32 - 100.0) / 300.0).collect::<Vec<_>>(), [r, c]), (&gpu, DType::F32));
         let router = burn::nn::Linear { weight: burn::module::Param::from_tensor(fill(hidden, n, 53)), bias: None };
-        let xt = fill(tokens, hidden, 37);
+        // Small enough that the random blocks' answers are f16 numbers.
+        let xt = fill(tokens, hidden, 37) / 20.0;
         let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
 
         let routing = crate::nn::moe::softmax_route(&router, xt.clone(), n, k, true);
