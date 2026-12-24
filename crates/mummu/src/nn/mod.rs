@@ -6,7 +6,6 @@
 //! per-model files own only architecture wiring and weight-key remaps.
 
 mod attention;
-pub(crate) use attention::SCORE_BUDGET_BYTES;
 pub mod attn_host;
 pub mod conv;
 pub mod conv_moe;

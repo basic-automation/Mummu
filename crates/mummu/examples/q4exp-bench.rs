@@ -100,9 +100,6 @@ fn main() {
         let t = Instant::now();
         let picks = knobs.run(&mut m, || false).expect("tune");
         eprintln!("[q4exp-bench] kernel settings raced in {:.0} s: {picks:?}", t.elapsed().as_secs_f64());
-        if let Some(mut batch) = knobs.batch(&m) {
-            while batch.advance(&m, &|| false).expect("prompt batch").is_none() {}
-        }
     }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
     for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {
@@ -116,6 +113,7 @@ fn main() {
     // the use between them (as the server lets it).
     let mut talk = Vec::new();
     for q in [
+        // `prompts`: only what prompts take, after one answer.
         "Write a short story about a lighthouse keeper who finds a message in a bottle.",
         "Explain how a bicycle stays upright, for a curious teenager.",
         "Describe the main causes of the French Revolution.",
@@ -160,7 +158,11 @@ fn main() {
         let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
         eprintln!("[q4exp-bench] talk ordinary {:.1} static {:.1} tok/s, same first {same} of {}: {:?}", talk[talk.len() - 2], talk[talk.len() - 1], texts[0].len(), tok.decode(&texts[1], false).unwrap_or_default().chars().take(160).collect::<String>());
         let _ = mummu::onboard::place::after_request(&mut m);
+        let prompts = a.iter().any(|s| s == "prompts");
         eprintln!("[q4exp-bench] then {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
+        if prompts {
+            break;
+        }
     }
 
     if let Some(what) = a.iter().find_map(|s| s.strip_prefix("ppl=")) {
@@ -185,7 +187,11 @@ fn main() {
             let _ = m.forward(&p, 0, &mut c, &device).into_data();
             let _ = m.forward(&[p[0]], n, &mut c, &device).into_data();
             ttft.insert((n, settled), t.elapsed().as_secs_f64() * 1e3);
+            eprintln!("[q4exp-bench] {n} tokens, {}: {:.0} ms, {:?} MiB free", if settled { "again" } else { "first" }, t.elapsed().as_secs_f64() * 1e3, mummu::vram::memory().map(|v| v.free >> 20));
         }
+    }
+    if a.iter().any(|s| s == "prompts") {
+        return;
     }
     // One pass: a fresh 16-token prompt, one step, then `steps` timed ones.
     // The first pass meets each sequence length for the first time, which on
