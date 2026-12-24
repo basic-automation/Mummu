@@ -534,7 +534,9 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                     for (k, v) in &kv {
                         q = softmax(q.matmul(k.clone().swap_dims(1, 2)) * 0.01, 2).matmul(v.clone());
                     }
-                    std::hint::black_box(q.sum().into_data());
+                    // Weights that add up to one over values of one.
+                    let (sum, want) = (q.mean().into_data().convert::<f32>().try_into_vec::<f32>().expect("a float")[0], 1.0);
+                    assert!((sum - want).abs() < 0.05, "attention answered {sum}, not {want}");
                 }
             };
             let steps: Vec<_> = devices.iter().map(|(n, d)| (*n, run(d))).collect();
@@ -980,6 +982,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
         let flex = mummu::backend::cpu_device();
         let profile = std::sync::Arc::new(mummu::flex::switches::Profile::default());
         (mummu::flex::switches::int_prefill_knob(&profile).1)(1);
+        (mummu::flex::switches::gpu_share_knob(&profile).1)(1);
         for (label, pool) in [("host 8", &pools[0]), ("host 16", &pools[1])] {
             let some = products.iter().take(if ar.steps.len() > 1 { EXPERTS * 3 } else { products.len() });
             let weights: Vec<&KQuantWeight> = some.map(|&i| &ar.weights[i]).collect();
