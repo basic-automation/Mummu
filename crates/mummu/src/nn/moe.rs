@@ -885,6 +885,9 @@ pub struct ExpertPool {
     grouped: GroupedRace,
     /// See [`Self::moves`].
     pub(super) moves: std::sync::atomic::AtomicU64,
+    /// Per row, the rows its experts got from prompts routed on a card, there,
+    /// and those prompts' tokens: not yet in `hits` and `counted`.
+    pub(super) card_uses: std::sync::Mutex<std::collections::BTreeMap<usize, (Tensor<1, burn::tensor::Int>, u64)>>,
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
@@ -929,6 +932,7 @@ impl ExpertPool {
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
+            card_uses: std::sync::Mutex::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
@@ -2014,7 +2018,7 @@ impl ExpertPool {
     /// `step`: this is one step of a decode, however many sequences `xt`
     /// holds, which nothing may read back from when the choice is the device
     /// ([`Self::routes_on_device`]). Else more than one row is a prompt,
-    /// which stays with `per_expert`.
+    /// which races on its own ([`super::residency::prompt_on_card`]).
     ///
     /// # Panics
     /// A readback failure while racing.
@@ -2031,6 +2035,9 @@ impl ExpertPool {
         use std::sync::atomic::Ordering;
         let verdict = self.grouped.verdict.load(Ordering::Relaxed);
         let [bt, _] = xt.dims();
+        if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
+            return self.run_prompt_on_card(layer, router, &xt, k, norm_topk_prob).unwrap_or_else(|| per_expert(xt));
+        }
         if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
             return per_expert(xt);
         }
@@ -2100,9 +2107,9 @@ impl ExpertPool {
     /// worker hold its own pool of transient weights, which ran `OLMoE` out
     /// of a 16 GB card, and the device runs them one after another anyway.
     ///
-    /// `bank`: where the experts are one native stack, all of them may run in
-    /// one launch per product ([`super::residency::grouped_rows`]).
-    pub(super) fn run_layer_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>], bank: Option<&super::residency::RowBank>) -> Tensor<2> {
+    /// Where the experts are one native stack, all of them may run in one
+    /// launch per product instead ([`super::residency::prompt_rows`]).
+    pub(super) fn run_each_resident(xt: &Tensor<2>, active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Tensor<2> {
         use burn::tensor::{Int, TensorData};
         let [bt, h] = xt.dims();
         let device = xt.device();
@@ -2132,7 +2139,12 @@ impl ExpertPool {
             Tensor::<1, Int>::from_data(TensorData::new(v, [n]), (&device, crate::backend::int_dtype(&device)))
         };
         let xs = xt.clone().select(0, ints(rows_by_expert));
-        let ys = super::residency::expert_rows(bank, active, execs, xs);
+        let mut from = 0;
+        let ys = execs.iter().zip(active).map(|(x, (_, (rows, _)))| {
+            from += rows.len();
+            x.run_tensor_resident(xs.clone().narrow(0, from - rows.len(), rows.len()))
+        });
+        let ys = Tensor::cat(ys.collect(), 0);
         let y = ys.select(0, ints(at)).reshape([bt, k, h]);
         let w = Tensor::<3>::from_data(TensorData::new(w, [bt, k, 1]), (&device, y.dtype()));
         y.mul(w).sum_dim(1).reshape([bt, h])
@@ -2173,7 +2185,7 @@ impl ExpertPool {
         let homes: Vec<std::sync::Arc<dyn ExpertExec>> = away.iter().map(|(e, _)| self.home(layer, *e)).collect();
         // Homes on the caller's own accelerator: nothing comes to the host.
         if bank.is_none() && !crate::backend::is_flex(&device) && !experts_only() && homes.iter().all(|e| e.resident_on(&device)) {
-            return Self::run_layer_resident(&xt, &away, &homes, None);
+            return Self::run_each_resident(&xt, &away, &homes);
         }
         // The input first: the routing was just read back, so the device is
         // idle and this waits for nothing. Read after the residents' launch
@@ -3279,7 +3291,7 @@ mod tests {
                 let active: Vec<_> = r.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
                 let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
                 assert!(execs.iter().all(|e| e.resident_on(&device)));
-                ExpertPool::run_layer_resident(&xt, &active, &execs, None)
+                ExpertPool::run_each_resident(&xt, &active, &execs)
             };
             let got = vec2(run(&routing));
             for (a, b) in want.iter().zip(&got) {

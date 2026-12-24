@@ -51,6 +51,31 @@ pub struct GraphCache {
     /// The last forward's [`Block::Tap`] value, `[1, t, d]` (all of its
     /// rows), when the graph has a tap.
     pub tap: Option<Tensor<3>>,
+    /// The picks of the graph it belongs to.
+    host: Arc<crate::flex::switches::Profile>,
+}
+
+impl GraphCache {
+    /// This cache grown to `rows` positions by repeating the ones it has,
+    /// for timing a step at a length without running a prompt of it; `None`
+    /// where some state is not simply longer after more tokens.
+    pub(crate) fn stretched(&self, rows: usize) -> Option<Self> {
+        let mut to = self.snapshot();
+        for s in &mut to.states {
+            match s {
+                NodeState::Kv(Some((k, v))) => {
+                    let grow = |x: &Tensor<4>| {
+                        let have = x.dims()[2];
+                        Tensor::cat(vec![x.clone(); rows.div_ceil(have)], 2).narrow(2, 0, rows)
+                    };
+                    (*k, *v) = (grow(k), grow(v));
+                }
+                NodeState::Kv(None) | NodeState::Index(_) => return None,
+                _ => {}
+            }
+        }
+        Some(to)
+    }
 }
 
 impl SpecCache for GraphCache {
@@ -79,7 +104,12 @@ impl SpecCache for GraphCache {
                 && let Some((k, v)) = kv.take()
             {
                 let host = |x: &Tensor<4>| crate::backend::is_flex(&x.device()) && matches!(x.dtype(), burn::tensor::DType::F32 | burn::tensor::DType::F16);
-                let room = |x: Tensor<4>| if host(&x) { crate::nn::attn_host::reserve(x, rows) } else { x };
+                let half = rows >= self.host.kv_half_from();
+                let room = |x: Tensor<4>| match x.dtype() {
+                    _ if !host(&x) => x,
+                    burn::tensor::DType::F32 if half => crate::nn::attn_host::halved(x, rows),
+                    _ => crate::nn::attn_host::reserve(x, rows),
+                };
                 *kv = Some((room(k), room(v)));
             }
         }
@@ -124,6 +154,7 @@ impl SpecCache for GraphCache {
                 })
                 .collect(),
             tap: self.tap.clone(),
+            host: Arc::clone(&self.host),
         }
     }
 }
@@ -208,7 +239,7 @@ impl Graph {
     /// A fresh cache for one generation.
     #[must_use]
     pub fn fresh_cache(&self) -> GraphCache {
-        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None }
+        GraphCache { states: self.state.iter().map(|k| NodeState::fresh(*k)).collect(), tap: None, host: Arc::clone(&self.host) }
     }
 
     fn embed_param(&self) -> Option<burn::module::Param<Tensor<2>>> {
