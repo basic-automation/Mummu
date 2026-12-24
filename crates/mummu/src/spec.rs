@@ -43,6 +43,9 @@ pub trait SpecCache: Sized {
     /// Forget every position at or past `len`. Only called when
     /// [`Self::can_truncate`].
     fn truncate_to(&mut self, len: usize);
+    /// The state is about to reach `rows` positions: make room once, where
+    /// that saves growing piece by piece. Changes no value.
+    fn reserve(&mut self, _rows: usize) {}
     /// A copy to restore after a rejected draft (tensors are shared
     /// handles, so this is cheap for device state).
     fn snapshot(&self) -> Self;
@@ -230,6 +233,15 @@ const MIN_SAMPLES: usize = 4;
 /// Weight of each new observation.
 const EMA: f64 = 0.1;
 
+/// Tokens a shadow draft proposes ([`Window::shadow`]).
+const SHADOW: usize = 4;
+/// Share of the decoding time a shadowed window's probes may lose.
+const PROBE_SHARE: f64 = 0.01;
+
+/// Seconds of plain decoding a shadowed window's next probe may draw on, per
+/// key: requests shorter than a probe is worth add up.
+static CREDIT: std::sync::Mutex<std::collections::BTreeMap<String, f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Window sizes a probe cycles through while speculation is off, so the
 /// cost of more than one pass shape is measured.
 const PROBE_WINDOWS: [usize; 3] = [1, 2, 4];
@@ -274,6 +286,14 @@ pub struct Window {
     /// first measured loss).
     on: bool,
     dirty: bool,
+    /// The drafter costs nothing and this machine's pass costs are known, so
+    /// acceptance is learnt from drafts that are never run
+    /// ([`Self::shadow`]); passes are probed only for their cost.
+    shadowed: bool,
+    /// The outstanding shadow draft and where in the history it starts.
+    draft: Option<(usize, Vec<u32>)>,
+    /// Plain decoding seconds since the last verify pass.
+    credit: f64,
 }
 
 impl Window {
@@ -300,6 +320,9 @@ impl Window {
             samples: 0,
             on: false,
             dirty: false,
+            shadowed: false,
+            draft: None,
+            credit: 0.0,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
             let f: Vec<f64> = v
@@ -325,6 +348,62 @@ impl Window {
             }
         }
         w
+    }
+
+    /// For a drafter that costs nothing to ask (prompt lookup): where the
+    /// cache knows what a pass over a few rows costs, no pass is run to learn
+    /// whether drafts are kept. The start-up test alone cost an OLMoE request
+    /// on the host four passes of two to four steps each, 7% of a 128-token
+    /// answer.
+    #[must_use]
+    pub fn shadowed(mut self) -> Self {
+        self.shadowed = self.mode == Mode::Auto && self.c1.is_some() && self.per_row.is_some();
+        if self.shadowed
+            && let (Some(k), Ok(mut m)) = (&self.key, CREDIT.lock())
+        {
+            self.credit = m.remove(k).unwrap_or(0.0);
+        }
+        self
+    }
+
+    /// While plain decoding runs, holds the last draft of a
+    /// [`Self::shadowed`] window against the tokens that came instead, and
+    /// takes the next one from `propose`. A verify pass would have kept
+    /// exactly the drafts that match, so acceptance is measured for free.
+    pub fn shadow(&mut self, history: &[u32], propose: impl FnOnce(usize) -> Vec<u32>) {
+        if !self.shadowed || self.on {
+            self.draft = None;
+            return;
+        }
+        if let Some((at, draft)) = &self.draft {
+            let came = history.get(*at..).unwrap_or(&[]);
+            let kept = came.iter().zip(draft).take_while(|(a, b)| a == b).count();
+            if kept == came.len() && kept < draft.len() {
+                return;
+            }
+            let drafted = draft.len();
+            self.observe_kept(drafted, kept);
+        }
+        let draft = propose(SHADOW);
+        self.draft = (!draft.is_empty()).then(|| (history.len(), draft));
+    }
+
+    /// `kept` of `drafted` tokens in a row were what decoding gives.
+    fn observe_kept(&mut self, drafted: usize, kept: usize) {
+        let decay = 1.0 - EMA;
+        self.accepted = self.accepted * decay + kept as f64;
+        self.rejected = self.rejected * decay + f64::from(u8::from(kept < drafted));
+        self.samples += 1;
+        self.dirty = true;
+    }
+
+    /// Is what a probe of `t` drafts is expected to lose within its share of
+    /// the plain decoding since the last pass?
+    fn affordable(&self, t: usize) -> bool {
+        let (Some(c1), Some(cost)) = (self.c1, self.cost(t + 1)) else { return true };
+        let a = self.alpha().min(0.999);
+        let tokens = (1.0 - a.powi(i32::try_from(t + 1).unwrap_or(i32::MAX))) / (1.0 - a);
+        cost - c1 * tokens <= PROBE_SHARE * self.credit
     }
 
     /// Auto: speculating now (rather than only probing).
@@ -418,17 +497,18 @@ impl Window {
                     // produce empty drafts (PromptLookup needs context
                     // depth), so the test phase must not burn through
                     // without any real verify measurements.
-                    if !self.tested && self.samples < MIN_SAMPLES {
+                    if !self.tested && !self.shadowed && self.samples < MIN_SAMPLES {
                         self.probes += 1;
                         let w = PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()].min(left);
                         return w;
                     }
                     // Then a cheap probe every `probe_every` steps.
                     self.since_probe += 1;
-                    if self.since_probe >= self.probe_every {
+                    let t = PROBE_WINDOWS[self.probes % PROBE_WINDOWS.len()];
+                    if self.since_probe >= self.probe_every && (!self.shadowed || self.affordable(t)) {
                         self.since_probe = 0;
                         self.probes += 1;
-                        PROBE_WINDOWS[(self.probes - 1) % PROBE_WINDOWS.len()]
+                        t
                     } else {
                         0
                     }
@@ -440,6 +520,7 @@ impl Window {
 
     /// A plain one-step pass over `rows` tokens took `secs`.
     pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        self.credit += secs;
         if rows == 1 {
             self.c1 = Some(self.c1.map_or(secs, |c| c + EMA * (secs - c)));
             self.dirty = true;
@@ -449,7 +530,7 @@ impl Window {
     /// A verify pass over `rows` tokens, `drafted` of them drafts and
     /// `kept` of those accepted, took `secs`.
     pub fn observe_verify(&mut self, rows: usize, drafted: usize, kept: usize, secs: f64) {
-        let decay = 1.0 - EMA;
+        self.credit = 0.0;
         // A probe (speculation off) backs off on a loss, resets on a win.
         if !self.on
             && let Some(c1) = self.c1
@@ -460,9 +541,7 @@ impl Window {
                 PROBE_EVERY
             };
         }
-        self.accepted = self.accepted * decay + kept as f64;
-        self.rejected = self.rejected * decay + f64::from(u8::from(kept < drafted));
-        self.samples += 1;
+        self.observe_kept(drafted, kept);
         // The first measured loss turns speculation off: this pass emitted
         // kept + 1 tokens in `secs`, plain would have cost c1 per token.
         if self.on
@@ -480,10 +559,12 @@ impl Window {
             let pr = (secs - c1) / (rows - 1) as f64;
             self.per_row = Some(self.per_row.map_or(pr, |p| p + EMA * (pr - p)));
         }
+        // A shadowed window's probes are rare: each counts for half, so a cost
+        // cached on a busy machine does not hold for long.
+        let weight = if self.shadowed && !self.on { 0.5 } else { EMA };
         if let Some(c) = self.rows_cost.get_mut(rows) {
-            *c = Some(c.map_or(secs, |c| c + EMA * (secs - c)));
+            *c = Some(c.map_or(secs, |c| c + weight * (secs - c)));
         }
-        self.dirty = true;
     }
 
     /// The drafter spent `secs` proposing `tokens` tokens whose summed
@@ -527,9 +608,17 @@ impl Window {
         chain * c1 >= (b - a).max(0.0) + self.draft_cost.unwrap_or(0.0)
     }
 
-    /// Persist what was measured (best effort; Auto mode only).
-    pub fn save(&self) {
-        if self.mode != Mode::Auto || !self.dirty || machine_busy() {
+    /// Persist what was measured (best effort; Auto mode only), unless the
+    /// machine was `busy` meanwhile. The caller knows that from a
+    /// [`LoadWatch`]: a sample taken here ([`machine_busy`]) would hold up
+    /// every finished answer for its 100 ms.
+    pub fn save(&self, busy: bool) {
+        if self.shadowed
+            && let (Some(k), Ok(mut m)) = (&self.key, CREDIT.lock())
+        {
+            m.insert(k.clone(), self.credit);
+        }
+        if self.mode != Mode::Auto || !self.dirty || busy {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
@@ -676,6 +765,86 @@ mod tests {
             next_w,
             w.tested
         );
+    }
+
+    /// A window whose costs are known: `rows` cost 1 + 0.2 a row over the
+    /// first, in units of 10 ms.
+    fn shadowed_window() -> Window {
+        let mut w = Window::new(Mode::Auto, None);
+        w.observe_plain(1, 0.010);
+        w.observe_verify(2, 1, 0, 0.012);
+        w.observe_verify(3, 2, 0, 0.014);
+        w.observe_verify(5, 4, 0, 0.018);
+        w.samples = 0;
+        let w = w.shadowed();
+        assert!(w.shadowed);
+        w
+    }
+
+    /// Drafts that would be rejected cost no pass; drafts that would be kept
+    /// turn speculation on, and the acceptance is what passes would measure.
+    #[test]
+    fn a_shadowed_window_learns_from_drafts_it_never_runs() {
+        let wrong = |n: usize| vec![u32::MAX; n];
+        let mut w = shadowed_window();
+        let mut history = vec![0u32; 4];
+        for i in 0..200u32 { // short of the first cost probe
+            w.shadow(&history, wrong);
+            assert_eq!(w.next(100), 0, "step {i}");
+            w.observe_plain(1, 0.010);
+            history.push(i);
+        }
+        assert!(w.alpha() < 0.01, "{}", w.alpha());
+        let mut w = shadowed_window();
+        let mut on = None;
+        for i in 0..60u32 {
+            // The next tokens are i, i + 1, ...
+            w.shadow(&history, |n| (i..).take(n).collect());
+            if w.next(100) > 0 {
+                on = Some(i);
+                break;
+            }
+            w.observe_plain(1, 0.010);
+            history.push(i);
+        }
+        assert!(on.is_some_and(|i| i <= 5 * 4), "on after {on:?} tokens");
+        // A draft half right: two kept, one rejection.
+        let mut w = shadowed_window();
+        let before = (w.accepted, w.rejected);
+        w.shadow(&[7], |_| vec![1, 2, 9, 9]);
+        w.shadow(&[7, 1, 2], |_| panic!("the first is not settled"));
+        w.shadow(&[7, 1, 2, 3], |_| Vec::new());
+        assert_eq!((w.accepted, w.rejected), (before.0 * 0.9 + 2.0, before.1 * 0.9 + 1.0));
+    }
+
+    /// The cost of a pass is still probed, for a hundredth of the time.
+    #[test]
+    fn a_shadowed_windows_probes_keep_to_their_share() {
+        let mut w = shadowed_window();
+        let (mut plain, mut lost, mut probes) = (0.0, 0.0, 0);
+        for _ in 0..20_000 {
+            let t = w.next(100);
+            if t > 0 {
+                let secs = 0.010 * (1.0 + 2.0 * t as f64);
+                w.observe_verify(t + 1, t, 0, secs);
+                lost += secs - 0.010;
+                probes += 1;
+            } else {
+                w.observe_plain(1, 0.010);
+                plain += 0.010;
+            }
+        }
+        assert!(probes >= 5, "{probes} probes");
+        assert!(lost < 0.02 * plain, "{lost} s lost in {plain}");
+    }
+
+    /// Asking a watch takes no sample of its own, however short the work was.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_load_watch_does_not_wait() {
+        let t = std::time::Instant::now();
+        assert!(LoadWatch::start().busy(), "too short to tell");
+        assert!(t.elapsed() < std::time::Duration::from_millis(80), "{:?}", t.elapsed());
     }
 
     #[test]
@@ -844,6 +1013,39 @@ mod tests {
 #[must_use]
 pub fn machine_busy() -> bool {
     others_busy().is_some_and(|f| f > 0.9)
+}
+
+/// [`machine_busy`] over a stretch of work rather than a sample of its own:
+/// two readings of the counters, no sleep.
+pub struct LoadWatch {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    start: (std::time::Instant, std::collections::HashMap<usize, (u64, u64)>, u64),
+}
+
+impl LoadWatch {
+    #[must_use]
+    pub fn start() -> Self {
+        Self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            start: (std::time::Instant::now(), cpu_jiffies(), self_jiffies()),
+        }
+    }
+
+    /// Did other work keep these CPUs busy since the start? Also `true` for
+    /// a stretch shorter than the counters resolve: nothing timed in it is
+    /// worth keeping.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (at, cpus, own) = &self.start;
+            at.elapsed() < std::time::Duration::from_millis(100) || busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies())).is_some_and(|f| f > 0.9)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
 }
 
 /// Has other work kept over half of this process's CPUs busy lately (the
