@@ -1262,19 +1262,25 @@ mod general_tests {
     /// (Kokoro crashed on CUDA at 161 frames, 2026-12-24).
     #[test]
     #[ignore = "needs a CUDA device"]
-    fn gpu_conv_runs_every_length_after_the_tuner_picked() {
+    fn gpu_convs_run_every_length_after_the_tuner_picked() {
         let (ci, co, k) = (256, 256, 3);
         let spec = ConvSpec::new(k).with_pad(Pad::Same);
         let w = t3(&rand(co * ci * k, 5), [co, ci, k]);
+        let up = t3(&rand(ci * 64 * 10, 6), [ci, 64, 10]);
         let card = crate::backend::cuda_device();
         let (a, b) = (Conv::new(w.clone(), None, spec), Conv::new(w.to_device(&card), None, spec));
+        let (ua, ub) = (ConvT::new(up.clone(), None, 5, 2, 1, 1), ConvT::new(up.to_device(&card), None, 5, 2, 1, 1));
+        let close = |what: &str, t: usize, p: Tensor<3>, q: Tensor<3>| {
+            assert_eq!(p.dims(), q.dims(), "{what}, {t} steps");
+            for (p, q) in vec3(p).iter().zip(&vec3(q)) {
+                assert!((p - q).abs() < 1e-2, "{what}, {t} steps: {p} against {q}");
+            }
+        };
         for t in [160, 161, 162, 163, 511, 512] {
             let x = t3(&rand(ci * t, t as u64), [1, ci, t]);
-            let (p, q) = (vec3(a.forward(x.clone())), vec3(b.forward(x.to_device(&card))));
-            assert_eq!(p.len(), q.len());
-            for (p, q) in p.iter().zip(&q) {
-                assert!((p - q).abs() < 1e-2, "{t} steps: {p} against {q}");
-            }
+            let y = x.clone().to_device(&card);
+            close("conv", t, a.forward(x.clone()), b.forward(y.clone()));
+            close("transposed conv", t, ua.forward(x), ub.forward(y));
         }
     }
 
