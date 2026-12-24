@@ -1049,6 +1049,10 @@ mod tests {
                 held += w + floats(l.bias.as_ref().unwrap().val().dims()[0]);
             }
             held += rehome::parts(&tower.layers).iter().map(|p| rehome::bytes(&tower.layers, p, &device)).sum::<u64>();
+            // The feed-forward parts are pool units, which a graph's parts do
+            // not count: two matrices of 64 x 128 and their biases a layer.
+            let ffn = if kind == 8 { 64 * 128 / 32 * 36 } else { floats(64 * 128) };
+            held += 2 * (2 * ffn + floats(64 + 128));
             // The second patch kernel is there until it is added to the first.
             let second = floats(4 * 4 * 3 * 64);
             let reserved = VisionTower::device_bytes(&path, &device).unwrap();
