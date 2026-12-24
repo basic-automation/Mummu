@@ -643,8 +643,9 @@ fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<T
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
 /// each waiting for the one before it, in one recording when every expert is
 /// on the card and cut where the host comes in when some are not. The median
-/// of a few passes; `None`: no recorded step of this device holds this row.
-pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>]) -> Option<f64> {
+/// of a few passes, `cold` run before each; `None`: no recorded step of this
+/// device holds this row.
+pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
     let device = xs.first()?.device();
     let bank = r.pool.bank(r.layer);
     let there = r.route.plain().is_some()
@@ -672,6 +673,7 @@ pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>]) -> Option<f64> {
         (0..2).for_each(|_| pass());
         let mut s: Vec<f64> = (0..5)
             .map(|_| {
+                cold();
                 let t = std::time::Instant::now();
                 pass();
                 t.elapsed().as_secs_f64() / n
