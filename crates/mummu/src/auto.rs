@@ -2495,7 +2495,7 @@ pub fn pool_knobs(
         Some(k) => {
             if !crate::backend::is_flex(device) {
                 knobs.push(moe_route_knob(Arc::clone(pool)));
-                if (0..pool.num_layers()).any(|l| pool.away(l)) && crate::nn::kquant_gpu::supported(device) {
+                if (0..pool.num_layers()).any(|l| pool.away(l, device)) && crate::nn::kquant_gpu::supported(device) {
                     knobs.push(moe_lend_knob(Arc::clone(pool)));
                 }
             }

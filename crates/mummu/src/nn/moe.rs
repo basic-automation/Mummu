@@ -2527,9 +2527,10 @@ impl ExpertPool {
         self.lend.store(least.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Are some of layer `layer`'s experts not resident on a card?
-    pub(crate) fn away(&self, layer: usize) -> bool {
-        self.bank(layer).is_none_or(|b| b.experts().len() < self.row_len(layer))
+    /// Are some of layer `layer`'s experts not on `device`?
+    pub(crate) fn away(&self, layer: usize, device: &Device) -> bool {
+        let bank = self.bank(layer);
+        (0..self.row_len(layer)).any(|e| bank.as_ref().is_none_or(|b| b.slot(e).is_none()) && !self.home(layer, e).resident_on(device))
     }
 
     /// Cap the routed top-k (`0` = none).
