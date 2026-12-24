@@ -824,4 +824,23 @@ mod tests {
             assert_eq!(seen, (0..9).collect::<Vec<_>>(), "{ks:?}");
         }
     }
+
+    /// What is made next reads a recording's outputs before its first replay
+    /// (a split layer's residents their experts' ids). The closure gives
+    /// another value at every call, so what a warm-up left in the buffer does
+    /// not pass for the recorded one.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_recordings_outputs_are_written_when_it_is_made() {
+        use std::sync::atomic::AtomicU32;
+        let device = crate::backend::cuda_device();
+        let calls = Arc::new(AtomicU32::new(0));
+        let (n, x) = (Arc::clone(&calls), Tensor::<1>::ones([1024], (&device, burn::tensor::DType::F32)));
+        let r = settled(&device, Box::new(move || x.clone().mul_scalar(n.fetch_add(1, Ordering::Relaxed) + 1)));
+        assert!(r.is_hardware(), "recorded on the card");
+        let last = calls.load(Ordering::Relaxed) as f32;
+        let got = r.output().clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        assert!(got.iter().all(|v| *v == last), "{last} expected, {:?}", &got[..4]);
+    }
 }
