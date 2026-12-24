@@ -161,7 +161,7 @@ fn digest(name: &str) -> String {
 }
 
 fn details(spec: &ModelSpec) -> serde_json::Value {
-    let family = format!("{:?}", spec.architecture).to_lowercase();
+    let family = spec.family();
     json!({
         "parent_model": "",
         "format": match &spec.format {
@@ -216,7 +216,7 @@ const TAGS_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 /// The `/api/tags` body, read from disk (catalog stats + weight sizes).
 fn build_tags() -> serde_json::Value {
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = crate::manager_of(&root);
     let models: Vec<_> = manager
         .catalog()
         .iter()
@@ -228,6 +228,14 @@ fn build_tags() -> serde_json::Value {
         .map(|s| model_entry(s, &root))
         .collect();
     json!({"models": models})
+}
+
+/// The next `/api/tags` reads the disk.
+#[cfg(test)]
+pub fn forget_tags() {
+    *TAGS_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
 fn store_tags(body: serde_json::Value) {
@@ -275,7 +283,7 @@ pub async fn tags_body() -> serde_json::Value {
 async fn ps() -> Response {
     blocking(|| {
         let root = models_root();
-        let manager = ModelManager::new(root.clone());
+        let manager = crate::manager_of(&root);
         let resident = engine::resident_dirs();
         // The retrieval models resident beside the chat model, with what
         // they actually hold and where (`size_vram` 0 on the host, as
@@ -319,7 +327,6 @@ struct NameRequest {
 /// it cannot chat, so "completion" would only invite a chat that fails. A
 /// reranker has no ollama word, so it gets its own.
 fn capabilities(spec: &ModelSpec, root: &Path) -> Vec<&'static str> {
-    let arch = spec.architecture;
     match spec.task() {
         mummu::registry::Task::Embed => return vec!["embedding"],
         mummu::registry::Task::Rerank => return vec!["rerank"],
@@ -329,10 +336,10 @@ fn capabilities(spec: &ModelSpec, root: &Path) -> Vec<&'static str> {
     if engine::supports_vision(spec, root) {
         caps.push("vision");
     }
-    if engine::supports_tools(arch) {
+    if engine::calls_of(spec).is_some() {
         caps.push("tools");
     }
-    if engine::thinks(arch) {
+    if engine::thinks_of(spec) {
         caps.push("thinking");
     }
     caps
@@ -344,9 +351,9 @@ async fn show(body: Bytes) -> Response {
         Err(response) => return *response,
     };
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = crate::manager_of(&root);
     let Some(spec) = resolve(&manager, &parsed.model) else {
-        return not_found(&parsed.model);
+        return not_served(&manager, &parsed.model);
     };
     // Vision is a file beside the weights, and looking for one is a
     // directory read — seconds, on a disk a cold load is saturating — so it
@@ -356,7 +363,7 @@ async fn show(body: Bytes) -> Response {
         (spec, caps)
     })
     .await;
-    let family = format!("{:?}", spec.architecture).to_lowercase();
+    let family = spec.family();
     json_response(
         200,
         &json!({
@@ -376,9 +383,9 @@ async fn delete(body: Bytes) -> Response {
         Err(response) => return *response,
     };
     blocking(move || {
-        let manager = ModelManager::new(models_root());
+        let manager = crate::manager_of(&models_root());
         let Some(spec) = resolve(&manager, &parsed.model) else {
-            return not_found(&parsed.model);
+            return not_served(&manager, &parsed.model);
         };
         // The dir may be the resident model's backing store — refuse rather
         // than delete files out from under a running generation.
@@ -394,6 +401,16 @@ async fn delete(body: Bytes) -> Response {
         }
     })
     .await
+}
+
+/// The answer to a name that is not served: the reason, where a file of that
+/// name is in the models folder.
+fn not_served(manager: &ModelManager, model: &str) -> Response {
+    let bare = model.strip_suffix(":latest").unwrap_or(model);
+    manager.refusal(bare).map_or_else(
+        || not_found(model),
+        |why| json_response(400, &json!({"error": format!("{bare} cannot be served: {why}")})),
+    )
 }
 
 fn not_found(model: &str) -> Response {
@@ -643,7 +660,7 @@ pub fn tool_specs(defs: &[ToolDef]) -> Vec<ToolSpec> {
 /// in the words ollama's own server uses, so a client that recognises that
 /// refusal and retries without tools still can.
 pub fn offer_tools(p: &mut RunPlan, model: &str, tools: Vec<ToolSpec>) -> Result<(), String> {
-    if !tools.is_empty() && !engine::supports_tools(p.spec.architecture) {
+    if !tools.is_empty() && engine::calls_of(&p.spec).is_none() {
         return Err(format!("{model:?} does not support tools"));
     }
     p.tools = tools;
@@ -655,7 +672,7 @@ pub fn offer_tools(p: &mut RunPlan, model: &str, tools: Vec<ToolSpec>) -> Result
 /// [`engine::thinks`], so a client that read it first is never refused.
 /// Asking NOT to see it is never refused, as in ollama.
 fn allow_thinking(p: &RunPlan, model: &str) -> Result<(), String> {
-    if p.think && !engine::thinks(p.spec.architecture) {
+    if p.think && !engine::thinks_of(&p.spec) {
         return Err(format!("{model:?} does not support thinking"));
     }
     Ok(())
@@ -687,9 +704,9 @@ pub fn plan(
     think: bool,
 ) -> Result<RunPlan, Box<Response>> {
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = crate::manager_of(&root);
     let Some(spec) = resolve(&manager, model) else {
-        return Err(Box::new(not_found(model)));
+        return Err(Box::new(not_served(&manager, model)));
     };
     if !engine::is_installed(&spec, &root) {
         return Err(Box::new(not_found(model)));
@@ -717,7 +734,8 @@ pub fn plan(
         Err(e) => return Err(Box::new(json_response(500, &json!({"error": e})))),
     };
     let messages = with_placeholders(messages, &marks);
-    let turns = to_turns(&messages, spec.architecture)
+    let turns = to_turns(&messages, engine::calls_of(&spec))
+        .and_then(|turns| engine::check_prompt(&spec, &turns, think).map(|()| turns))
         .map_err(|e| json_response(400, &json!({"error": e})))?;
     let opts = options
         .sampler()
@@ -933,7 +951,7 @@ async fn run(p: RunPlan, stream: bool, wrap: Wrap, finish: Finish) -> Response {
     let calls = if p.tools.is_empty() {
         None
     } else {
-        engine::tool_calls(p.spec.architecture)
+        engine::calls_of(&p.spec)
     };
     let think = p.think;
     Box::pin(respond(
@@ -1297,7 +1315,7 @@ pub async fn chat(body: Bytes) -> Response {
         Ok(p) => p,
         Err(response) => return *response,
     };
-    if let Err(e) = allow_thinking(&p, &parsed.model) {
+    if let Err(e) = engine::check_chat(&p.spec).and_then(|()| allow_thinking(&p, &parsed.model)) {
         return json_response(400, &json!({"error": e}));
     }
     let tools = tool_specs(parsed.tools.as_deref().unwrap_or_default());
@@ -1415,21 +1433,17 @@ async fn pull(body: Bytes) -> Response {
         Ok(p) => p,
         Err(response) => return *response,
     };
-    let manager = ModelManager::new(models_root());
-    let Some(spec) = resolve(&manager, &parsed.model) else {
-        return json_response(
-            404,
-            &json!({"error": format!(
-                "model {:?} is not in the mummu catalog (the shim can only pull catalog models)",
-                parsed.model
-            )}),
-        );
+    let manager = crate::manager_of(&models_root());
+    let bare = parsed.model.strip_suffix(":latest").unwrap_or(&parsed.model);
+    let spec = match manager.pullable(bare) {
+        Ok(spec) => spec.clone(),
+        Err(e) => return json_response(404, &json!({"error": e})),
     };
     let stream = parsed.stream.unwrap_or(true);
     if !stream {
         let name = spec.name.clone();
         return blocking(move || {
-            let manager = ModelManager::new(models_root());
+            let manager = crate::manager_of(&models_root());
             match manager.install(&name, |_| {}) {
                 Ok(_) => json_response(200, &json!({"status": "success"})),
                 Err(e) => json_response(500, &json!({"error": e})),
@@ -1440,7 +1454,7 @@ async fn pull(body: Bytes) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<serde_json::Value>();
     // The hub downloader is still synchronous, so it gets a blocking thread.
     tokio::task::spawn_blocking(move || {
-        let manager = ModelManager::new(models_root());
+        let manager = crate::manager_of(&models_root());
         let mut last_pct: i64 = -1;
         let mut cancelled = false;
         let result = manager.install(&spec.name, |p| {
@@ -1675,6 +1689,7 @@ mod tests {
                 Architecture::Olmoe => &["completion"],
                 Architecture::MiniLm | Architecture::Qwen3Embed => &["embedding"],
                 Architecture::Qwen3Rerank => &["rerank"],
+                Architecture::Other | Architecture::Embedder => unreachable!("only for found models"),
             };
             assert_eq!(capabilities(&spec, &root), expected, "{}", spec.name);
         }
@@ -1806,7 +1821,7 @@ mod tests {
         assert_eq!(messages[1].tool_calls, [weather_call()]);
         assert_eq!(messages[3].content, "", "null content is empty content");
         assert_eq!(messages[3].tool_calls, [weather_call()]);
-        let turns = to_turns(&messages[..3], Architecture::Qwen3).expect("the loop renders");
+        let turns = to_turns(&messages[..3], engine::tool_calls(Architecture::Qwen3)).expect("the loop renders");
         assert_eq!(turns.len(), 3);
     }
 
@@ -1823,19 +1838,19 @@ mod tests {
             {"role": "tool", "content": "18C, clear"},
         ]))
         .expect("messages parse");
-        let lfm = to_turns(&messages, Architecture::Lfm2).expect("LFM2 replays");
+        let lfm = to_turns(&messages, engine::tool_calls(Architecture::Lfm2)).expect("LFM2 replays");
         assert_eq!(
             lfm[1].content,
             "<|tool_call_start|>[get_weather(city=\"Paris\")]<|tool_call_end|>"
         );
         assert_eq!(lfm[1].tool_calls, [weather_call()]);
-        let qwen = to_turns(&messages, Architecture::Qwen3).expect("Qwen3 replays");
+        let qwen = to_turns(&messages, engine::tool_calls(Architecture::Qwen3)).expect("Qwen3 replays");
         assert_eq!(
             qwen[1].content,
             mummu::chat::Turn::assistant_tool_calls(&[weather_call()]).content
         );
         // No convention of its own: Hermes, which at least reads as a call.
-        let olmoe = to_turns(&messages, Architecture::Olmoe).expect("renders");
+        let olmoe = to_turns(&messages, engine::tool_calls(Architecture::Olmoe)).expect("renders");
         assert_eq!(olmoe[1].content, qwen[1].content);
     }
 
@@ -1889,7 +1904,7 @@ mod tests {
             Architecture::Olmoe,
         ] {
             for (calls, why) in &refused {
-                let e = to_turns(&with_calls(calls.clone()), arch).expect_err(why);
+                let e = to_turns(&with_calls(calls.clone()), engine::tool_calls(arch)).expect_err(why);
                 assert!(e.contains(why), "{arch:?}: {e}");
                 assert!(e.starts_with("message 1: "), "{arch:?}: {e}");
             }
@@ -1898,7 +1913,7 @@ mod tests {
                 {"name": "get_weather", "arguments": null},
                 {"name": "f", "arguments": {"x": at_bound.clone()}},
             ]));
-            let turns = to_turns(&encoded, arch).expect("a JSON-encoded object is read");
+            let turns = to_turns(&encoded, engine::tool_calls(arch)).expect("a JSON-encoded object is read");
             assert_eq!(turns[1].tool_calls[0], weather_call(), "{arch:?}");
             assert_eq!(turns[1].tool_calls.len(), 3, "{arch:?}");
         }

@@ -88,7 +88,7 @@ fn write_tiny_qwen2(dir: &Path) {
     std::fs::write(
         dir.join("config.json"),
         json!({
-            "architectures": ["Qwen2ForCausalLM"],
+            "architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2",
             "vocab_size": vocab, "hidden_size": hidden, "intermediate_size": inter,
             "num_hidden_layers": layers, "num_attention_heads": heads,
             "num_key_value_heads": kv, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
