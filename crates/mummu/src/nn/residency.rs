@@ -583,8 +583,9 @@ mod tests {
             assert!((num / den).sqrt() < 2e-2, "from {least} rows on: {}", (num / den).sqrt());
         }
         assert_eq!(pool.bank(0).unwrap().experts(), [1, 4], "residents stay the residents");
-        // And by the timed choice, whatever it picks.
-        for _ in 0..40 {
+        // And by auto's setting.
+        for least in [Some(16), None] {
+            pool.set_lend(least);
             let got = read(pool.run_layer(0, xt.clone(), &routing));
             let (num, den) = got.iter().zip(&want).fold((0f32, 0f32), |(n, d), (a, b)| (n + (a - b) * (a - b), d + b * b));
             assert!((num / den).sqrt() < 2e-2, "{}", (num / den).sqrt());

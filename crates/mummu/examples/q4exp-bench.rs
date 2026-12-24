@@ -100,9 +100,6 @@ fn main() {
         let t = Instant::now();
         let picks = knobs.run(&mut m, || false).expect("tune");
         eprintln!("[q4exp-bench] kernel settings raced in {:.0} s: {picks:?}", t.elapsed().as_secs_f64());
-        if let Some(mut batch) = knobs.batch(&m) {
-            while batch.advance(&m, &|| false).expect("prompt batch").is_none() {}
-        }
     }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
     for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {
