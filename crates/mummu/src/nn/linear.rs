@@ -34,13 +34,18 @@ pub fn linear2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
     {
         return g.gemv_bias(x, b.val());
     }
-    let y = match site {
-        Some(site) => site.forward(x),
-        None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
-    };
+    let y = product2(lin, x);
     match &lin.bias {
         Some(b) => y + b.val().unsqueeze_dim(0),
         None => y,
+    }
+}
+
+/// [`linear2`] short of the bias.
+pub fn product2(lin: &Linear, x: Tensor<2>) -> Tensor<2> {
+    match super::kquant::site(&lin.weight.id) {
+        Some(site) => site.forward(x),
+        None => project(x, super::precision::converted(&lin.weight.id).unwrap_or_else(|| lin.weight.val())),
     }
 }
 
