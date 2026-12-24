@@ -1,7 +1,7 @@
 //! The one loader: every combination of features found, built and refused as
 //! the header says, whatever the architecture is called.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use burn::tensor::{Device, Tensor};
 
@@ -171,8 +171,8 @@ fn encoders_are_found_and_built_like_any_model() {
 }
 
 /// `tensors` under a checkpoint's own names, in one file.
-fn directory(tensors: Vec<(String, Vec<u64>, Vec<f32>)>, name: impl Fn(&str) -> String, config: &str) -> PathBuf {
-    let dir = write(Toy::plain().header(), [], false).parent().unwrap().to_path_buf();
+fn directory(tensors: Vec<(String, Vec<u64>, Vec<f32>)>, name: impl Fn(&str) -> String, config: &str) -> super::toys::WrittenDir {
+    let dir = write(Toy::plain().header(), [], false).into_dir();
     let (mut header, mut payload) = (serde_json::Map::new(), Vec::<u8>::new());
     for (n, d, v) in tensors {
         let shape: Vec<u64> = d.iter().rev().copied().collect();
@@ -483,7 +483,7 @@ fn adjacent_rotary_pairs_are_put_back() {
 /// A toy, and files of its weights stored in a rotated basis as Prism's
 /// converter stores them: one that says so, one that does not. Two
 /// projections are left plain: the contract is per weight.
-pub(super) fn folded() -> (Toy, PathBuf, PathBuf) {
+pub(super) fn folded() -> (Toy, super::toys::Written, super::toys::Written) {
     use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
     let mut t = Toy::delta();
     t.x.output = Output::Head;
@@ -575,7 +575,7 @@ fn experts_in_tensors_of_their_own_are_the_same_rows() {
 }
 
 /// `t` as a Hugging Face checkpoint in two shards.
-fn checkpoint(t: &Toy, config: &str) -> PathBuf {
+fn checkpoint(t: &Toy, config: &str) -> super::toys::WrittenDir {
     let hf = |n: &str| -> String {
         let n = match n {
             "token_embd.weight" => return "model.embed_tokens.weight".into(),
@@ -601,7 +601,7 @@ fn checkpoint(t: &Toy, config: &str) -> PathBuf {
         }
         n.replace(".ffn_gate_inp.", ".mlp.gate.").replace(".shortconv.conv.", ".conv.conv.").replace(".shortconv.", ".conv.")
     };
-    let dir = write(t.header(), [], false).parent().unwrap().to_path_buf();
+    let dir = write(t.header(), [], false).into_dir();
     let all = unstacked(stored(t));
     let half = all.len() / 2;
     let mut index = serde_json::Map::new();
