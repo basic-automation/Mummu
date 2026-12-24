@@ -254,9 +254,28 @@ pub(super) enum Until {
     Logits,
     /// Up to (not including) the head: the final hidden state.
     Hidden,
+    /// Up to the last node that keeps state: nothing is read, the caches
+    /// advance.
+    State,
 }
 
 impl Graph {
+    /// The first node behind every one that keeps a row for later, when all
+    /// from it on treat each row on its own: only the rows somebody reads
+    /// have to go there. `None`: the graph is not of that kind.
+    pub(super) fn tail(&self) -> Option<usize> {
+        let keeps = |b: &Block| !matches!(b, Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }) && b.state().is_some();
+        let from = self.nodes.iter().rposition(|n| keeps(&n.block))? + 1;
+        let alone = |b: &Block| {
+            matches!(
+                b,
+                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Ffn(_) | Block::Routed(_) | Block::Add | Block::Mul | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
+                    | Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }
+            )
+        };
+        self.nodes[from..].iter().all(|n| alone(&n.block)).then_some(from)
+    }
+
     /// A fresh cache for one generation.
     #[must_use]
     pub fn fresh_cache(&self) -> GraphCache {
@@ -352,7 +371,7 @@ impl Graph {
             Ok(t) => t.dims()[0] == *n,
             Err(t) => t.dims()[1] == *n,
         });
-        if !every {
+        if !every || matches!(until, Until::State) {
             return outs.pop().expect("at least one piece").1;
         }
         let (oks, errs): (Vec<_>, Vec<_>) = outs.into_iter().map(|(_, r)| r).partition(Result::is_ok);
@@ -482,7 +501,7 @@ impl Graph {
         let last = (ids.len() - 1) / n * n;
         let mut taps = Vec::new();
         for at in (0..last).step_by(n) {
-            let _ = self.run(&ids[at..at + n], past + at, cache, device, &Until::Hidden);
+            let _ = self.run(&ids[at..at + n], past + at, cache, device, &Until::State);
             taps.extend(cache.tap.take());
             if at == 0 {
                 cache.reserve(past + ids.len());
@@ -694,8 +713,30 @@ impl Graph {
         // the residual sum before it runs in the sum's own kernel.
         let mut ahead: Option<(usize, Tensor<3>)> = None;
         let end = span.end;
+        // Where the rows nobody reads end, and what of them goes on.
+        let tail = match cx {
+            Exec::Dynamic { ids, side: [], .. } if ids.len() > 1 && !super::teacher::active() && diag.seen.is_none() => match until {
+                Until::State => self.tail(),
+                Until::Logits if !crate::models::AllRows::active() => self.tail(),
+                _ => None,
+            },
+            _ => None,
+        };
         for ni in span {
             crate::init::checkpoint();
+            if tail == Some(ni)
+                && let Exec::Dynamic { ids, past, pos, .. } = &mut *cx
+            {
+                if matches!(until, Until::State) {
+                    return slots[diag.last].take().map(Err);
+                }
+                // The walk goes on as one of the last token.
+                let before = ids.len() - 1;
+                for x in slots.iter_mut().filter_map(Option::as_mut).filter(|x| x.dims()[1] == ids.len()) {
+                    *x = x.clone().narrow(1, before, 1);
+                }
+                (*ids, *past, *pos) = (&ids[before..], *past + before, Positions::none());
+            }
             let n = &self.nodes[ni];
             let _s = crate::prof::scope(n.block.name());
             let nd = n.device.as_ref().unwrap_or(device);
@@ -1157,7 +1198,7 @@ impl Graph {
                 Block::Mul => arg(0).mul(arg(1)),
                 Block::Head(head) => {
                     let x = arg(0);
-                    if matches!(until, Until::Hidden) {
+                    if !matches!(until, Until::Logits) {
                         return Some(Err(x));
                     }
                     let rows = match cx {
@@ -1202,7 +1243,7 @@ impl Graph {
     /// the last row when `need_logits`; otherwise only the caches advance.
     pub fn forward_embeds(&self, x: Tensor<3>, past: usize, cache: &mut GraphCache, device: &Device, need_logits: bool) -> Option<Tensor<2>> {
         let ids = vec![0u32; x.dims()[1]];
-        let until = if need_logits { Until::Logits } else { Until::Hidden };
+        let until = if need_logits { Until::Logits } else { Until::State };
         self.run_from(&ids, Some(x), past, cache, device, &until).ok()
     }
 
@@ -1522,7 +1563,7 @@ impl CausalLm for Graph {
     /// The caches advance; the head (and nothing after the last block's
     /// output) is skipped.
     fn forward_advance(&self, new_ids: &[u32], past: usize, cache: &mut Self::Cache, device: &Device) {
-        let _ = self.run_micro(new_ids, past, cache, device, &Until::Hidden);
+        let _ = self.run_micro(new_ids, past, cache, device, &Until::State);
     }
 
     fn is_eos(&self, id: u32) -> bool {
