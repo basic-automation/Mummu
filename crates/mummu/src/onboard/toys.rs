@@ -428,6 +428,26 @@ impl Drop for Written {
     }
 }
 
+/// The directory of a toy's file, for a test that writes a checkpoint there.
+/// It goes when this does.
+#[cfg(test)]
+pub struct WrittenDir(Written);
+
+#[cfg(test)]
+impl Written {
+    pub fn into_dir(self) -> WrittenDir {
+        WrittenDir(self)
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for WrittenDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        self.0.parent().expect("a toy's file is in a directory")
+    }
+}
+
 /// `tensors` behind `header`, in a new directory.
 #[cfg(test)]
 pub fn write(mut header: crate::gguf::tests::TestGguf, tensors: impl IntoIterator<Item = (String, Vec<u64>, Vec<f32>)>, blocks: bool) -> Written {
