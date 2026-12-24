@@ -574,13 +574,14 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
 }
 
 /// Seconds a token of `r` takes and which experts ran, over `STEPS` inputs
-/// in a row, each waiting for the one before it as layers do: by the ordinary
-/// step or by a recorded one ([`super::pieces`]), whichever is faster, as auto
-/// decides between them for the whole model. Ahead of every timed pass `cold`
+/// in a row, each waiting for the one before it as layers do: as a recorded
+/// step runs it ([`super::pieces`]) where `steps` says the model has one, for
+/// that is the step a split model is served with; else, or where this row
+/// cannot be recorded, as the ordinary one does. Ahead of every timed pass `cold`
 /// empties the host's caches: a token runs every other row between two visits
 /// to this one, but the passes here ask for the same experts again, and the few
 /// a partly resident row leaves at home would all still be there.
-fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, cold: &dyn Fn()) -> (f64, Vec<u64>) {
+fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, steps: bool, cold: &dyn Fn()) -> (f64, Vec<u64>) {
     const STEPS: usize = 12;
     let mut seed = 0x9e37_79b9u32;
     let xs: Vec<Tensor<3>> = (0..STEPS)
@@ -618,14 +619,14 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, cold: &dyn Fn()) -> (
     s.sort_by(f64::total_cmp);
     let ordinary = s[s.len() / 2];
     let runs = r.pool.take_uses().0.swap_remove(r.layer);
-    let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::pieces::time_row(r, &xs, cold))).ok().flatten();
+    let recorded = steps.then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::pieces::time_row(r, &xs, cold))).ok().flatten()).flatten();
     let _ = r.pool.take_uses();
     if crate::trace::on("place") {
         let on = |e: usize| r.pool.bank(r.layer).is_some_and(|b| b.slot(e).is_some());
         let (here, home): (Vec<usize>, Vec<usize>) = (0..runs.len()).filter(|&e| runs[e] > 0).partition(|&e| on(e));
         eprintln!("[place] row {}: {:.3} ms ordinary, {:?} ms recorded, {} experts ran there and {} at home", r.layer, ordinary * 1e3, recorded.map(|s| s * 1e3), here.len(), home.len());
     }
-    (recorded.map_or(ordinary, |s| s.min(ordinary)), runs)
+    (recorded.unwrap_or(ordinary), runs)
 }
 
 /// Time the classes in `which`: a part at home and on the card, a row at
@@ -818,7 +819,8 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
             return None;
         }
         let f = routed(card.g).find(|f| f.layer == r - t)?;
-        let (s, runs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| time_row(f, hidden, &device, &cold))).ok()?;
+        let steps = card.g.static_form_ok(&device);
+        let (s, runs) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| time_row(f, hidden, &device, steps, &cold))).ok()?;
         let total: u64 = runs.iter().sum();
         let hits: u64 = runs[..n].iter().sum();
         Some((if total > 0 { k * hits as f64 / total as f64 } else { k }, s))
@@ -1812,7 +1814,7 @@ mod tests {
         let g = Toy::routed().graph(&host);
         let r = routed(&g).next().expect("a routed row");
         let n = std::cell::Cell::new(0);
-        let (s, runs) = time_row(r, g.hidden, &host, &|| n.set(n.get() + 1));
+        let (s, runs) = time_row(r, g.hidden, &host, true, &|| n.set(n.get() + 1));
         assert_eq!(n.get(), 5, "once a timed pass; the host records none");
         assert!(s > 0.0 && runs.iter().sum::<u64>() > 0);
     }
