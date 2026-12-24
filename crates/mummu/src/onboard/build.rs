@@ -17,7 +17,7 @@ use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
-use crate::nn::{Activation, Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
+use crate::nn::{Activation, Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, LayerInput, LayerRows, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
 
 /// A norm of either kind.
 #[derive(Clone)]
@@ -68,6 +68,9 @@ struct Parts {
     cross: Option<(Norm, GqaAttention)>,
     ffn: Ffn,
     ngram: Option<PleBlock>,
+    /// What it does with its own rows, and the factor on its output.
+    rows: Option<LayerInput>,
+    scale: Option<f32>,
 }
 
 /// Weights by name for the modules that hold them.
@@ -146,11 +149,12 @@ impl Reader<'_> {
     fn projections(&mut self, of: &str, a: &Attention) -> Result<GqaAttention, String> {
         Ok(GqaAttention {
             q_proj: self.biased(&format!("{of}_q"), a.bias)?,
-            k_proj: self.biased(&format!("{of}_k"), a.k_bias)?,
-            v_proj: self.biased(&format!("{of}_v"), a.bias)?,
+            k_proj: a.lender.is_none().then(|| self.biased(&format!("{of}_k"), a.k_bias)).transpose()?,
+            v_proj: a.lender.is_none().then(|| self.biased(&format!("{of}_v"), a.bias)).transpose()?,
             o_proj: self.biased(&format!("{of}_output"), a.out_bias)?,
             q_norm: a.qk_norm.map(|_: QkNorm| self.norm(&format!("{of}_q_norm.weight"))).transpose()?,
-            k_norm: a.qk_norm.map(|_| self.norm(&format!("{of}_k_norm.weight"))).transpose()?,
+            k_norm: a.qk_norm.filter(|_| a.lender.is_none()).map(|_| self.norm(&format!("{of}_k_norm.weight"))).transpose()?,
+            v_norm: (a.normed_values && a.lender.is_none()).then(|| crate::nn::rms_norm(a.shape.head_dim, self.x.eps, &self.host)),
             score_cap: self.x.caps.scores,
         })
     }
@@ -241,7 +245,18 @@ impl Reader<'_> {
                 Ok(PleBlock::from_weights(weights, e, self.x.streams.map_or(1, |s| s.count), n.kernel, n.dilation, self.x.eps))
             })
             .transpose()?;
-        Ok(Parts { around, mix, cross, ffn, ngram })
+        let rows = self
+            .x
+            .layer_rows
+            .map(|r| -> Result<LayerInput, String> {
+                Ok(LayerInput { down: self.linear(&b("inp_gate.weight"))?, up: self.linear(&b("proj.weight"))?, norm: self.norm(&b("post_norm.weight"))?, act: r.act, start: l * r.width })
+            })
+            .transpose()?;
+        let scale = layer
+            .scaled
+            .then(|| self.src.vector(&b("layer_output_scale.weight"))?.into_data().convert::<f32>().try_into_vec::<f32>().map(|v| v[0]).map_err(|e| format!("{e:?}")))
+            .transpose()?;
+        Ok(Parts { around, mix, cross, ffn, ngram, rows, scale })
     }
 }
 
@@ -255,12 +270,18 @@ struct Slots {
     out: Slot,
 }
 
+/// Where every layer's own rows wait for it (a plain residual uses the first
+/// two slots).
+const SIDE: Slot = 2;
+
 /// A graph being written.
 struct Write<'a> {
     x: &'a Features,
     rope: Rope,
     /// Of the layers with a window.
     local: Rope,
+    /// The KV state of each trunk layer with attention.
+    states: Vec<usize>,
     g: Graph,
     s: Slots,
     /// Name nodes for the diagnostics (the trunk's only: the draft layer's
@@ -271,7 +292,7 @@ struct Write<'a> {
 impl<'a> Write<'a> {
     fn new(x: &'a Features, rope: &Rope, modality: Modality) -> Self {
         let s = if x.streams.is_some() { Slots { res: 0, mix: 1, inp: 2, out: 3 } } else { Slots { res: 0, mix: 1, inp: 1, out: 1 } };
-        Self { x, rope: rope.clone(), local: if x.local.is_some() { x.local() } else { rope.clone() }, g: Graph::new(modality, x.hidden, x.vocab, x.eos.clone()), s, named: true }
+        Self { x, rope: rope.clone(), local: if x.local.is_some() { x.local() } else { rope.clone() }, states: Vec::new(), g: Graph::new(modality, x.hidden, x.vocab, x.eos.clone()), s, named: true }
     }
 
     fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, tag: impl FnOnce() -> Tag) {
@@ -340,13 +361,20 @@ impl<'a> Write<'a> {
         let had = self.x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(li)? }));
         let (block, name) = match (p.mix, layer.mixer) {
             (Mix::Attention(attn, indexer), Mixer::Attention(a)) => {
-                let state = if self.x.causal { self.g.new_state(StateKind::Kv) } else { usize::MAX };
+                let state = match a.lender {
+                    Some(l) => self.states[l],
+                    None if self.x.causal => self.g.new_state(StateKind::Kv),
+                    None => usize::MAX,
+                };
+                self.states.resize(li + 1, usize::MAX);
+                self.states[li] = state;
                 if let Some(indexer) = indexer {
                     let state = self.g.new_state(StateKind::Index);
                     self.quiet(Block::Indexer { indexer, state }, &[s.inp], s.inp);
                 }
                 let rope = (self.x.positions.is_none() && !self.x.given).then(|| if a.local { self.local.clone() } else { self.rope.clone() });
                 (Block::Attn { attn, kind: match (self.x.causal, self.x.given) {
+                    (true, _) if a.lender.is_some() => AttnKind::Borrowed,
                     (true, _) => AttnKind::Causal,
                     (false, true) => AttnKind::Turned { cos: 0, sin: 1 },
                     (false, false) => AttnKind::Bidirectional,
@@ -372,6 +400,13 @@ impl<'a> Write<'a> {
         self.enter(&p.around, 1, li);
         self.push(ffn, &[self.read()], s.out, || Tag::new(format!("ffn_out-{li}")));
         self.leave(&p.around, 1, li);
+        if let Some(rows) = p.rows {
+            self.quiet(Block::LayerInput(rows), &[s.res, SIDE], s.out);
+            self.quiet(Block::Add, &[s.res, s.out], s.res);
+        }
+        if let Some(by) = p.scale {
+            self.quiet(Block::Scale(by), &[s.res], s.res);
+        }
     }
 
     /// From the residual to the logits. `tap`: a draft head reads the hidden
@@ -500,6 +535,25 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
         }
         rope.divide = Some(v.into());
     }
+    let layer_rows = x
+        .layer_rows
+        .map(|n| -> Result<LayerRows, String> {
+            // Rows of a table are scaled by the root of their width, like the
+            // tokens', and the sum of the two by the root of a half. The
+            // projection is of unit rows and scaled by the root of theirs,
+            // which only its norm's epsilon sees.
+            #[allow(clippy::cast_precision_loss)]
+            let (d, e) = (n.width as f32, x.hidden as f64);
+            let mut norm = r.norm_at("per_layer_proj_norm.weight", x.eps * e)?;
+            norm.gamma = Param::from_tensor(norm.gamma.val().mul_scalar(std::f32::consts::FRAC_1_SQRT_2));
+            Ok(LayerRows {
+                table: Embedding { weight: r.src.table(crate::nn::ple::PLE_TABLE_TENSOR)? },
+                proj: r.linear("per_layer_model_proj.weight")?,
+                norm,
+                scale: (d / 2.0).sqrt(),
+            })
+        })
+        .transpose()?;
     let head = match x.output {
         Output::Head => Some(Head::Linear(r.linear("output.weight")?)),
         Output::Tied => Some(Head::Tied),
@@ -555,6 +609,9 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let table = x.scales.table / x.scales.part;
     if table.to_bits() != 1f32.to_bits() {
         w.quiet(Block::Scale(table), &[first], first);
+    }
+    if let Some(rows) = layer_rows {
+        w.quiet(Block::LayerRows(rows), &[first], SIDE);
     }
     if let Some(p) = positions {
         w.quiet(p.table, &[first], first);

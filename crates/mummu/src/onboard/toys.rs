@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Caps, Features, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Caps, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -35,11 +35,13 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
         indexer: None,
         window: None,
         local: false,
+        lender: None,
+        normed_values: false,
     }
 }
 
 const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
-    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, ngram: None }
+    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
 }
 
 const DENSE: FeedForward = FeedForward::Dense { width: 128, act: Activation::Silu };
@@ -85,6 +87,7 @@ impl Toy {
             draft: None,
             drafts: 0,
             streams: None,
+            layer_rows: None,
             delta: None,
             output: Output::Head,
             out_norm: Some("output_norm.weight"),
@@ -238,6 +241,26 @@ impl Toy {
         t
     }
 
+    /// Windowed, its last three layers over the keys and values two before
+    /// them made; heads half as wide under a window, values normed, scores
+    /// as they are, stored divisors on the wide heads' rotation, rows of
+    /// their own for every layer, whose output is scaled.
+    pub fn borrowing() -> Self {
+        let mut t = Self { arch: "gemma4", ..Self::windowed() };
+        let far = Attention { shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 }, window: None, local: false, normed_values: true, ..attention(Some(QkNorm::Head)) };
+        let near = Attention { shape: HeadShape { head_dim: 16, ..far.shape }, window: Some(WINDOW), local: true, ..far };
+        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
+        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), ffn) };
+        t.x.layers = vec![of(near, None), of(far, None), of(near, None), of(near, Some(2)), of(far, Some(1)), of(near, Some(2))];
+        #[allow(clippy::cast_precision_loss)]
+        let root = |d: usize| (d as f32).sqrt().sqrt();
+        t.x.rope.stored = true;
+        t.x.rope.gain = root(32);
+        t.x.local = Some(Rotary { theta: 1e4, dim: 16, stored: false, gain: root(16), ..t.x.rope.clone() });
+        t.x.layer_rows = Some(LayerRows { width: 8, act: Activation::GeluTanh });
+        t
+    }
+
     /// Layers over learned positions: norms with a bias, plain feed-forward
     /// parts.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
@@ -302,7 +325,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 13] = [
+        let all: [(&str, fn() -> Self); 14] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -316,6 +339,7 @@ impl Toy {
             ("scaled", Self::scaled),
             ("windowed", Self::windowed),
             ("capped", Self::capped),
+            ("borrowing", Self::borrowing),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -395,7 +419,21 @@ impl Toy {
         if let Some(w) = x.layers.iter().find_map(|l| if let Mixer::Attention(a) = l.mixer { a.window } else { None }) {
             // The last of so many in a row reads the whole text.
             let every = x.layers.iter().position(|l| matches!(l.mixer, Mixer::Attention(a) if a.window.is_none())).map_or(0, |i| i + 1);
-            g = g.kv_u32(&k("attention.sliding_window"), n(w)).kv_u32(&k("attention.sliding_window_pattern"), n(every));
+            g = g.kv_u32(&k("attention.sliding_window"), n(w));
+            let own = |l: &Layer| matches!(l.mixer, Mixer::Attention(Attention { lender: None, .. }));
+            let shared = x.layers.iter().filter(|l| !own(l)).count();
+            g = if shared > 0 {
+                let near: Vec<i32> = x.layers.iter().map(|l| i32::from(matches!(l.mixer, Mixer::Attention(Attention { window: Some(_), .. })))).collect();
+                g.kv_u32(&k("attention.shared_kv_layers"), n(shared)).kv_i32_array(&k("attention.sliding_window_pattern"), &near)
+            } else {
+                g.kv_u32(&k("attention.sliding_window_pattern"), n(every))
+            };
+        }
+        if let Some(l) = x.local.as_ref().filter(|l| l.dim != x.rope.dim) {
+            g = ["attention.key_length_swa", "attention.value_length_swa", "rope.dimension_count_swa"].into_iter().fold(g, |g, f| g.kv_u32(&k(f), n(l.dim)));
+        }
+        if let Some(r) = x.layer_rows {
+            g = g.kv_u32(&k("embedding_length_per_layer_input"), n(r.width));
         }
         if let Some(cap) = x.caps.scores {
             g = g.kv_f32(&k("attn_logit_softcapping"), cap);

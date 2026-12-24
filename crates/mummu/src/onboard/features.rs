@@ -61,6 +61,10 @@ pub struct Attention {
     pub window: Option<usize>,
     /// It turns by [`Features::local`], not [`Features::rope`].
     pub local: bool,
+    /// It reads the keys and values this layer made and has none of its own.
+    pub lender: Option<usize>,
+    /// Values are normed head by head.
+    pub normed_values: bool,
 }
 
 /// How a layer mixes tokens.
@@ -122,6 +126,9 @@ pub struct Layer {
     pub ffn_norm: &'static str,
     /// Each part is normed again before it joins the residual.
     pub twice: bool,
+    /// Its output is multiplied by one number of the file
+    /// (`layer_output_scale.weight`).
+    pub scaled: bool,
     pub ngram: Option<Ngram>,
 }
 
@@ -131,6 +138,15 @@ pub struct Streams {
     pub count: usize,
     /// Rank of the mixers.
     pub rank: usize,
+}
+
+/// Rows of their own for every layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerRows {
+    /// Values a token has for each layer.
+    pub width: usize,
+    /// Of the gate a layer lets them through.
+    pub act: Activation,
 }
 
 /// The norm of every layer and of the output.
@@ -272,6 +288,9 @@ pub struct Features {
     /// Draft layers in the file (the first is used).
     pub drafts: usize,
     pub streams: Option<Streams>,
+    /// Every token has so many values a layer, mixed in behind it
+    /// ([`crate::nn::LayerRows`]).
+    pub layer_rows: Option<LayerRows>,
     /// Shape and numerics of every `DeltaNet` layer.
     pub delta: Option<GatedDeltaNetConfig>,
     pub output: Output,
@@ -340,7 +359,11 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 64] = [
+const UNDERSTOOD: [&str; 68] = [
+    "attention.shared_kv_layers",
+    "attention.key_length_swa",
+    "attention.value_length_swa",
+    "rope.dimension_count_swa",
     "vocab_size",
     "context_length",
     "embedding_length",
@@ -489,6 +512,7 @@ impl Meta<'_> {
         };
         let pattern = "attention.sliding_window_pattern";
         let layers = match self.get(pattern) {
+            None if w.every == 0 && said.is_some() => return Err(format!("the header does not say which layers see {said:?} tokens ({pattern})")),
             None => Pattern::Every(w.every),
             Some(v) => match v.as_array() {
                 Some(a) => Pattern::Listed(a.iter().map(|v| v.as_bool().or_else(|| uint(v).map(|n| n != 0))).collect::<Option<_>>().ok_or_else(|| format!("{pattern} is no list of flags"))?),
@@ -731,12 +755,21 @@ impl Features {
             (rope.divide, rope.gain) = (Some(divide.into()), gain);
         }
         let windows = m.windows(&facts)?;
+        // Heads of the layers with a window may have a width of their own.
+        let near_dim = m.size("attention.key_length_swa").unwrap_or(head_dim);
+        if m.size("attention.value_length_swa").is_some_and(|v| v != near_dim) {
+            return Err("keys and values of different widths are not implemented".into());
+        }
+        if near_dim != head_dim && !windows.local {
+            return Err("heads of two widths under one rotation are not implemented".into());
+        }
         let mut local = windows.local.then(|| -> Result<Rotary, String> {
             let theta = m.get("rope.freq_base_swa").and_then(GgufValue::as_f32).or(facts.windows.and_then(|w| w.theta)).unwrap_or(rope.theta);
             if !(theta.is_finite() && theta > 0.0) {
                 return Err(format!("the header's rope.freq_base_swa is {theta}"));
             }
-            Ok(Rotary { theta, divide: None, stored: false, gain: 1.0, ..rope.clone() })
+            let dim = m.size("rope.dimension_count_swa").unwrap_or_else(|| if near_dim == head_dim { rope.dim } else { near_dim });
+            Ok(Rotary { theta, dim, divide: None, stored: false, gain: 1.0, ..rope.clone() })
         }).transpose()?;
         let mut max_positions = m.size("context_length").or(positions.map(|p| p.rows));
         // Past the trained context such a model also scales its queries by
@@ -764,6 +797,8 @@ impl Features {
         #[allow(clippy::cast_precision_loss)]
         let score = if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
             Some(scale("attention.scale")?)
+        } else if facts.plain_scores {
+            Some(1.0)
         } else if facts.scores_by_share == Some(trunk) {
             Some((heads as f32 / hidden as f32).sqrt())
         } else {
@@ -772,12 +807,12 @@ impl Features {
         if let Some(s) = score {
             // Scores of `s q.k` instead of `q.k / sqrt(d)`: a factor on both
             // rotated vectors, when all of each is rotated.
-            #[allow(clippy::cast_precision_loss)]
-            let by = s * (head_dim as f32).sqrt();
-            if rope.dim != head_dim {
-                return Err("attention.scale with heads rotated in part is not implemented".into());
-            }
-            for r in std::iter::once(&mut rope).chain(&mut local) {
+            for (r, d) in std::iter::once((&mut rope, head_dim)).chain(local.iter_mut().map(|r| (r, near_dim))) {
+                if r.dim != d {
+                    return Err("attention.scale with heads rotated in part is not implemented".into());
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let by = s * (d as f32).sqrt();
                 r.gain *= by.sqrt();
             }
         }
@@ -786,7 +821,8 @@ impl Features {
             return Err(format!("{trunk} layers over the weights of {there}"));
         }
         let (passes, trunk) = (trunk / there, there);
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, facts, windows };
+        let own = trunk.checked_sub(m.size("attention.shared_kv_layers").unwrap_or(0)).filter(|&n| n > 0).ok_or("no layer makes the keys and values the others share")?;
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, facts, windows };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
         let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
@@ -801,6 +837,15 @@ impl Features {
             Output::Tied
         } else {
             Output::Hidden
+        };
+        let layer_rows = if names.has(0, "inp_gate.weight") {
+            let width = m.need("embedding_length_per_layer_input")?;
+            if width == 0 || streams.is_some() || drafts > 0 || passes > 1 || post {
+                return Err("rows for every layer beside residual streams, draft layers or layers that repeat are not implemented".into());
+            }
+            Some(LayerRows { width, act: facts.gate })
+        } else {
+            None
         };
         let windowed = layers.iter().chain(&draft).any(|l| matches!(l.mixer, Mixer::Attention(a) if a.window.is_some() || a.local));
         let mut out = Self {
@@ -823,6 +868,7 @@ impl Features {
             draft,
             drafts,
             streams,
+            layer_rows,
             delta,
             output,
             out_norm,
@@ -915,6 +961,12 @@ impl Features {
                 norm_of(&mut want, "token_embd_norm.weight", row);
             }
         }
+        if let Some(r) = self.layer_rows {
+            let all = r.width * self.layers.len();
+            want(PLE_TABLE_TENSOR.into(), Kind::Table, &[all, self.vocab]);
+            want("per_layer_model_proj.weight".into(), Kind::Matrix, &[e, all]);
+            want("per_layer_proj_norm.weight".into(), Kind::Vector, &[r.width]);
+        }
         if self.output == Output::Head {
             want("output.weight".into(), Kind::Matrix, &[e, self.vocab]);
         }
@@ -964,7 +1016,7 @@ impl Features {
                     let HeadShape { num_heads, num_kv_heads, head_dim } = a.shape;
                     let (q, kv) = (num_heads * head_dim, num_kv_heads * head_dim);
                     let q_out = if a.output_gate { 2 * q } else { q };
-                    for (n, out) in [("q", q_out), ("k", kv), ("v", kv)] {
+                    for (n, out) in [("q", q_out), ("k", kv), ("v", kv)].into_iter().take(if a.lender.is_some() { 1 } else { 3 }) {
                         t(&format!("attn_{n}.weight"), Matrix, &[e, out]);
                         if if n == "k" { a.k_bias } else { a.bias } {
                             t(&format!("attn_{n}.bias"), Vector, &[out]);
@@ -977,7 +1029,9 @@ impl Features {
                     if let Some(n) = a.qk_norm {
                         let [q, k] = if n == QkNorm::Head { [head_dim; 2] } else { [q, kv] };
                         t("attn_q_norm.weight", Vector, &[q]);
-                        t("attn_k_norm.weight", Vector, &[k]);
+                        if a.lender.is_none() {
+                            t("attn_k_norm.weight", Vector, &[k]);
+                        }
                     }
                     if let Some(i) = a.indexer {
                         t("indexer.q_proj.weight", Matrix, &[e, i.heads * i.dim]);
@@ -1003,6 +1057,14 @@ impl Features {
                     t("ssm_norm.weight", Vector, &[d.d_state]);
                     t("ssm_conv1d.weight", Vector, &[d.conv_kernel, d.conv_dim()]);
                 }
+            }
+            if layer.scaled {
+                t("layer_output_scale.weight", Vector, &[1]);
+            }
+            if let Some(r) = self.layer_rows {
+                t("inp_gate.weight", Matrix, &[e, r.width]);
+                t("proj.weight", Matrix, &[r.width, e]);
+                t("post_norm.weight", Vector, &[e]);
             }
             let ffn = |t: &mut dyn FnMut(&str, Kind, &[usize]), suffix: &str, width: usize| {
                 t(&format!("ffn_gate{suffix}.weight"), Matrix, &[e, width]);
@@ -1138,6 +1200,11 @@ impl Features {
         let unknown = names.names.iter().enumerate().find(|(i, name)| {
             !taken.contains(i)
                 && !IMAGE.iter().any(|p| name.starts_with(p))
+                // Trained with, and then read from another layer.
+                && !field(name).is_some_and(|(l, field)| {
+                    ["attn_k.weight", "attn_v.weight", "attn_k_norm.weight"].contains(&field)
+                        && self.layers.get(l).is_some_and(|x| matches!(x.mixer, Mixer::Attention(Attention { lender: Some(_), .. })))
+                })
                 && !field(name).is_some_and(|(l, field)| l > trunk && l < trunk + self.drafts && spare.contains(field))
                     && !(self.output == Output::Hidden && *name == "output.weight")
                 && !(self.draft.is_none() && field(name).is_some_and(|(l, _)| l >= trunk && l < trunk + self.drafts))
@@ -1238,6 +1305,12 @@ struct Look<'a> {
     hidden: usize,
     heads: usize,
     head_dim: usize,
+    /// Of the layers with a window.
+    near_dim: usize,
+    /// The first so many layers of the trunk make keys and values; the ones
+    /// behind read those of the last of them with the same reach.
+    own: usize,
+    trunk: usize,
     facts: arch::Facts,
     windows: Windows,
 }
@@ -1262,6 +1335,7 @@ impl Look<'_> {
         let says = self.m.get("feed_forward.activation").and_then(GgufValue::as_str);
         let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
+            (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
             (true, None) => {
                 let act = says.map_or(Ok(self.facts.gate), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
                 FeedForward::Dense { width, act }
@@ -1305,7 +1379,7 @@ impl Look<'_> {
             return Err(format!("{} norms its parts before and after they run, and no file of it has been compared: what else it does is not known here", self.m.arch));
         }
         let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
-        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     fn fields(&self, l: usize) -> String {
@@ -1315,7 +1389,8 @@ impl Look<'_> {
 
     /// The attention whose tensors start with `of`.
     fn attention(&self, l: usize, of: &str) -> Result<Attention, String> {
-        let (n, d) = (self.heads, self.head_dim);
+        let seen_by = if of == "attn" { self.windows.at(l)? } else { None };
+        let (n, d) = (self.heads, if seen_by.is_some() { self.near_dim } else { self.head_dim });
         // A list has no entry for a draft layer beside the trunk.
         let seen = || self.names.dim(l, &format!("{of}_k.weight"), 1).filter(|k| d > 0 && k.is_multiple_of(d)).map(|k| k / d);
         let kv = self.m.per_layer("attention.head_count_kv", l).filter(|&k| k > 0).or_else(seen).unwrap_or(n);
@@ -1335,7 +1410,17 @@ impl Look<'_> {
                 })
             })
             .transpose()?;
-        let seen_by = if of == "attn" { self.windows.at(l)? } else { None };
+        let mut lender = None;
+        if of == "attn" && (self.own..self.trunk).contains(&l) {
+            for i in 0..self.own {
+                if self.windows.at(i)?.is_some() == seen_by.is_some() {
+                    lender = Some(i);
+                }
+            }
+            if lender.is_none() {
+                return Err(format!("blk.{l} shares keys and values, and no layer before it makes them"));
+            }
+        }
         // One as long as the trained context hides nothing.
         let window = seen_by.filter(|w| self.m.size("context_length").is_none_or(|c| *w < c));
         Ok(Attention {
@@ -1348,6 +1433,8 @@ impl Look<'_> {
             indexer,
             window,
             local: seen_by.is_some() && self.windows.local,
+            lender,
+            normed_values: self.facts.normed_values,
         })
     }
 

@@ -377,9 +377,11 @@ impl Graph {
         let (mut heads, mut kv, mut ffn, mut routed) = (0usize, 0usize, 0u64, 0u64);
         for n in &self.nodes {
             match &n.block {
-                Block::Attn { shape, .. } => {
+                Block::Attn { shape, kind, .. } => {
                     heads = heads.max(shape.num_heads);
-                    kv += 2 * shape.num_kv_heads * shape.head_dim;
+                    if *kind != AttnKind::Borrowed {
+                        kv += 2 * shape.num_kv_heads * shape.head_dim;
+                    }
                 }
                 Block::Ffn(p) => {
                     let width = p.pool.whole_weights(p.layer).map_or(0, |w| w.gate.val().dims()[1]);
@@ -724,24 +726,15 @@ impl Graph {
                 }
                 // Spliced rows are already primal: the table's restore is skipped.
                 Block::Rotate { inverse: true, .. } if spliced && ni > 0 && matches!(self.nodes[ni - 1].block, Block::Embed(_)) => arg(0),
-                Block::Embed(e) => match cx {
-                    Exec::Dynamic { ids, .. } => {
-                        let t = ids.len();
-                        let ids32: Vec<i32> =
-                            ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
-                        let td = e.weight.val().device();
-                        let input = Tensor::<1, Int>::from_data(
-                            TensorData::new(ids32, [t]),
-                            (&td, crate::backend::int_dtype(&td)),
-                        )
-                        .reshape([1, t]);
-                        crate::nn::kquant::embed(e, input)
-                    }
-                    Exec::Static { tokens, .. } => {
-                        let td = e.weight.val().device();
-                        crate::nn::kquant::embed(e, if tokens.device() == td { (*tokens).clone() } else { (*tokens).clone().to_device(&td) })
-                    }
-                },
+                Block::Embed(e) => crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device())),
+                Block::LayerRows(r) => {
+                    let ids = token_ids(cx, &r.table.weight.val().device());
+                    r.forward(arg(0), ids)
+                }
+                Block::LayerInput(l) => {
+                    let x = arg(0);
+                    l.forward(x, arg(1))
+                }
                 Block::PosEmbed { pos, types } => {
                     let x = arg(0);
                     let at = match cx {
@@ -834,6 +827,24 @@ impl Graph {
                             }
                             None => attn.forward_static_folded(arg(0), *shape, step, kv, lh.as_ref()),
                         }
+                    }
+                    (AttnKind::Borrowed, Exec::Dynamic { ids, past, cache, pos, .. }) => {
+                        let r = rope.as_ref().expect("causal attention carries its RoPE");
+                        let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
+                        let mask = pos.mask(ids.len(), *past, *window, device);
+                        let (cos, sin, mask) = if nd == device { (cos, sin, mask) } else { (cos.to_device(nd), sin.to_device(nd), mask.map(|m| m.to_device(nd))) };
+                        let tables = PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: true, window: *window };
+                        let NodeState::Kv(kv) = &cache.states[*state] else { unreachable!("checked by finalize") };
+                        // A span timed on its own has no layer before it.
+                        let alone = (kv.is_none() && WITHOUT_EXPERTS.get()).then(|| {
+                            let none = || Tensor::<4>::zeros([1, shape.num_kv_heads, *past + ids.len(), shape.head_dim], (nd, crate::backend::float_dtype(nd)));
+                            Some((none(), none()))
+                        });
+                        attn.forward_borrowed(arg(0), *shape, &tables, alone.as_ref().unwrap_or(kv))
+                    }
+                    (AttnKind::Borrowed, Exec::Static { steps, st, .. }) => {
+                        let (store, kv) = st.kv_layer(*state);
+                        attn.forward_static_borrowed(arg(0), *shape, &steps.steps[store], kv)
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
                     (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
@@ -1582,6 +1593,19 @@ impl WithoutExperts {
 impl Drop for WithoutExperts {
     fn drop(&mut self) {
         WITHOUT_EXPERTS.set(false);
+    }
+}
+
+/// The run's token ids `[b, t]` on `device`.
+fn token_ids(cx: &Exec<'_>, device: &Device) -> Tensor<2, Int> {
+    match cx {
+        Exec::Dynamic { ids, .. } => {
+            let t = ids.len();
+            let ids: Vec<i32> = ids.iter().map(|&i| i32::try_from(i).expect("token id fits i32")).collect();
+            Tensor::<1, Int>::from_data(TensorData::new(ids, [t]), (device, crate::backend::int_dtype(device))).reshape([1, t])
+        }
+        Exec::Static { tokens, .. } if tokens.device() == *device => (*tokens).clone(),
+        Exec::Static { tokens, .. } => (*tokens).clone().to_device(device),
     }
 }
 

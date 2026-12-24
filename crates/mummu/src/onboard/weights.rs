@@ -347,6 +347,8 @@ impl Made {
             Kind::Vector => {
                 let (mean, spread) = if name.ends_with("ssm_a") {
                     (-1.0, 0.5)
+                } else if name.ends_with("layer_output_scale.weight") {
+                    (0.8, 0.2)
                 } else if name == "rope_freqs.weight" {
                     (2.5, 1.5)
                 } else if name.contains("norm") && !name.ends_with("bias") {

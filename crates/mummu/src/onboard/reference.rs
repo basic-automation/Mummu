@@ -143,6 +143,26 @@ impl Reference<'_> {
                     });
                     crate::nn::linear(&attn.o_proj, Tensor::cat(heads.collect(), 1).reshape([1, t, shape.num_heads * d]))
                 }
+                Block::LayerRows(r) => {
+                    let x = x(0);
+                    let [_, t, _] = x.dims();
+                    let ids = Tensor::<1, Int>::from_data(TensorData::new(ids.iter().map(|&i| i32::try_from(i).unwrap()).collect::<Vec<_>>(), [t]), (device, crate::backend::int_dtype(device)));
+                    let rows = r.table.weight.val().select(0, ids).mul_scalar(r.scale);
+                    let y = crate::nn::linear(&r.proj, x);
+                    let (w, d) = (y.dims()[2], r.norm.gamma.dims()[0]);
+                    r.norm.forward(y.reshape([t, w / d, d])).reshape([1, t, w]).add(rows.reshape([1, t, w]))
+                }
+                Block::LayerInput(l) => {
+                    let gate = l.act.apply(crate::nn::linear(&l.down, x(0)));
+                    let d = gate.dims()[2];
+                    l.norm.forward(crate::nn::linear(&l.up, gate.mul(x(1).narrow(2, l.start, d))))
+                }
+                Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
+                    let (cos, sin) = rope.tables(t, past, device);
+                    let mask = band_mask(t, past, *window, device);
+                    let NodeState::Kv(kv) = &cache.states[*state] else { unreachable!() };
+                    attn.forward_borrowed(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: Some(&mask), causal_mask: false, window: None }, kv)
+                }
                 Block::Attn { attn, shape, rope: Some(rope), state, had, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
                     let sparse = kept.take();

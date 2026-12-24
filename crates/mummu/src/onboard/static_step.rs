@@ -286,9 +286,11 @@ impl Graph {
     pub(super) fn recordable(&self, n: &super::ir::Node, device: &Device) -> bool {
         node_device(n, device) == device
             && !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. } | Block::Attn { kind: AttnKind::Cross { .. }, .. })
+            && !matches!(n.block, Block::Attn { kind: AttnKind::Borrowed, state, .. } if self.state_device(state, device) != *device)
             && n.block.state().is_none_or(|(_, k)| super::pieces::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
+                Block::LayerRows(r) => r.table.weight.val().device() == *device,
                 Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
                 Block::PosSlice(_) | Block::Expand { .. } => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),

@@ -87,7 +87,9 @@ pub fn movable(g: &Graph) -> Result<(), String> {
 /// tied one goes with the head that computes with it.
 #[must_use]
 pub fn parts(g: &Graph) -> Vec<Part> {
-    // A cut is where exactly one slot is read later.
+    // A cut is where exactly one slot is read later. Rows every layer reads
+    // are no part of that: each takes them where they are.
+    let side: Vec<usize> = g.nodes.iter().filter(|n| matches!(n.block, Block::LayerRows(_))).map(|n| n.output).collect();
     let mut live = vec![false; g.num_slots];
     let mut cut = vec![false; g.nodes.len() + 1];
     cut[0] = true;
@@ -98,7 +100,7 @@ pub fn parts(g: &Graph) -> Vec<Part> {
         // Before node `i`: an attention mask made by the node ahead of it
         // travels beside the slots.
         let beside = i > 0 && matches!(g.nodes[i - 1].block, Block::Indexer { .. });
-        cut[i] = i == 0 || (!beside && live.iter().filter(|l| **l).count() == 1);
+        cut[i] = i == 0 || (!beside && live.iter().enumerate().filter(|(s, l)| **l && !side.contains(s)).count() == 1);
     }
     let table = g.nodes.iter().position(|n| matches!(n.block, Block::Embed(_)));
     let tied = tied(g);
@@ -190,6 +192,8 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
         Block::ShortConv { conv, .. } => conv.visit(v),
         Block::HcMix(m) => m.visit(v),
         Block::Ple(p) => p.block.visit(v),
+        Block::LayerRows(m) => m.visit(v),
+        Block::LayerInput(m) => m.visit(v),
         Block::Indexer { indexer, .. } => {
             indexer.q_proj.visit(v);
             indexer.k_proj.visit(v);
@@ -532,6 +536,8 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
         Block::Delta { net, cfg, state, had } => Block::Delta { net: net.clone().map(m), cfg: cfg.clone(), state: *state, had: had.clone() },
         Block::ShortConv { conv, kernel, state } => Block::ShortConv { conv: conv.clone().map(m), kernel: *kernel, state: *state },
         Block::HcMix(h) => Block::HcMix(h.clone().map(m)),
+        Block::LayerRows(r) => Block::LayerRows(r.clone().map(m)),
+        Block::LayerInput(l) => Block::LayerInput(l.clone().map(m)),
         Block::Ple(p) => Block::Ple(PleNode { block: p.block.clone().map(m), input: Arc::clone(&p.input), state: p.state, advance: p.advance }),
         Block::Indexer { indexer, state } => {
             let mut x = (**indexer).clone();
@@ -579,6 +585,8 @@ fn check(b: &Block) -> Result<(), String> {
         Block::Delta { net, .. } => net.visit(&mut c),
         Block::ShortConv { conv, .. } => conv.visit(&mut c),
         Block::HcMix(m) => m.visit(&mut c),
+        Block::LayerRows(m) => m.visit(&mut c),
+        Block::LayerInput(m) => m.visit(&mut c),
         Block::Routed(r) => r.router.visit(&mut c),
         _ => {}
     }

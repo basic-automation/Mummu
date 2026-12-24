@@ -63,6 +63,10 @@ pub struct Facts {
     /// The size with this many layers divides attention scores by the root of
     /// `hidden / heads`, not of a head's width.
     pub scores_by_share: Option<usize>,
+    /// Attention scores are `q.k` as it is.
+    pub plain_scores: bool,
+    /// Values are normed head by head, without a scale of their own.
+    pub normed_values: bool,
     /// The bounds of its attention scores and of its logits, when the header
     /// does not say (`attn_logit_softcapping`, `final_logit_softcapping`).
     pub caps: [Option<f32>; 2],
@@ -82,7 +86,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, caps: [None; 2], layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
     }
 }
 
@@ -124,7 +128,17 @@ pub fn facts(arch: &str) -> Facts {
         // Every feature of it runs, but no file of it has been compared.
         "gemma" => Facts { unsupported: Some("numerics that have not been compared with a real file"), ..d },
         "gemma-embedding" => Facts { unsupported: Some("windows that reach both ways"), ..d },
-        "gemma3n" | "gemma4" => Facts { unsupported: Some("a table of embeddings for every layer and layers that share their keys and values"), ..d },
+        "gemma4" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            // Its header lists the layers.
+            windows: Some(Windows { every: 0, tokens: None, theta: Some(10_000.0) }),
+            plain_scores: true,
+            normed_values: true,
+            ..d
+        },
+        "gemma3n" => Facts { unsupported: Some("several residuals side by side, low-rank paths past its layers and gates that keep the largest activations only"), ..d },
         "smollm3" => Facts { unsupported: Some("layers without rotary positions"), ..d },
         "exaone4" | "cohere2" => Facts { unsupported: Some("attention windows that differ by layer"), ..d },
         _ => d,
