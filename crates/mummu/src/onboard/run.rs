@@ -1184,14 +1184,14 @@ impl Graph {
     }
 
     /// Can the output layer run in two passes ([`crate::nn::kquant::coarse`])?
-    pub(crate) fn coarse_head_fits(&self) -> bool {
+    pub(crate) fn two_pass_head_fits(&self) -> bool {
         self.head().and_then(|h| self.head_param(h)).is_some_and(|p| crate::nn::kquant::coarse::fits(&p))
     }
 
     /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
     fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
         let _s = crate::prof::scope("lm_head");
-        if self.host.coarse_head()
+        if self.host.two_pass_head()
             && let Some(y) = self.head_param(head).and_then(|p| crate::nn::kquant::coarse::head(&p, &rows))
         {
             return y;
