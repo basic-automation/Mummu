@@ -338,25 +338,26 @@ impl GqaAttention {
 
         // Diagnostic only (`refarith`, off by default): ggml's CPU flash
         // attention arithmetic over an f16 cache, host-side.
+        // `[b, t, nh, hd]`: the tensor-core kernel writes it so itself.
         let ctx = if super::refarith::enabled() {
             drop(prof_cache);
-            super::refarith::flash_attn_f16(query, k_all, v_all, scale)
+            super::refarith::flash_attn_f16(query, k_all, v_all, scale).swap_dims(1, 2)
         } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask) {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.fused");
             if mma_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
                 super::attn_gpu::attention_mma(query, k_all, v_all, scale, causal).cast(ambient)
             } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
-                super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient)
+                super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient).swap_dims(1, 2)
             } else {
-                materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient)
+                materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient).swap_dims(1, 2)
             }
         } else if let Some(causal) = host_applies(&query, &k_all, pos.mask, pos.causal_mask)
             && host_wins(&query, &k_all, &v_all, pos.mask, scale, causal)
         {
             drop(prof_cache);
             let _s = crate::prof::scope("fa.host");
-            super::attn_host::attention(query, k_all, v_all, scale, causal)
+            super::attn_host::attention(query, k_all, v_all, scale, causal).swap_dims(1, 2)
         } else {
             let group = nh / nkv;
             let keys = repeat_kv(k_all, group);
@@ -372,10 +373,10 @@ impl GqaAttention {
             // reason. Scores + mask + softmax run in f32, the probabilities
             // (all in [0, 1]) return to the ambient dtype for the value
             // matmul. Every cast is a no-op on f32 backends.
-            attend_scaled(query, keys, values, pos.mask, scale, ambient) // [b, nh, t, hd]
+            attend_scaled(query, keys, values, pos.mask, scale, ambient).swap_dims(1, 2)
         };
         let _s = crate::prof::scope("fa.out");
-        self.output(ctx.swap_dims(1, 2), gate, had)
+        self.output(ctx, gate, had)
     }
 
     /// The q/k/v projections of `x` `[b, t, hidden]`, split into heads and
