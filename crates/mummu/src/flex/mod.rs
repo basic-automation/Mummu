@@ -15,6 +15,7 @@ pub mod kernels;
 pub mod registry;
 pub mod switches;
 pub mod team;
+pub mod ways;
 
 /// Keeps the C allocator from handing a forward's large buffers back to the
 /// kernel after every op. A prompt's activations are tens of megabytes each,

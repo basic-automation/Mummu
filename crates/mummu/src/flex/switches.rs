@@ -59,10 +59,12 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 /// rows spread each weight tile's unpacking over more products.
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
-/// The same on an accelerator: its cache holds a layer's activations up to
-/// some rows, and every piece costs the host another walk of launches. Raced
-/// up to the pieces the decode drivers feed ([`crate::auto::BatchRace`]).
-pub const DEVICE_BATCH_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+/// The same on an accelerator, where every piece costs the host another walk
+/// of launches. Raced up to the pieces the decode drivers feed
+/// ([`crate::auto::BatchRace`]): wider than the first of these only beside
+/// weights that stayed on the host, so a model wholly on the card has nothing
+/// to race. (512 lost to 1024 on qwen2.5, LFM2.5 and `OLMoE`.)
+pub const DEVICE_BATCH_STEPS: [usize; 3] = [1024, 2048, 4096];
 
 /// The prompt micro-batch before auto has raced one.
 pub const MICRO_BATCH_DEFAULT: usize = 512;
@@ -86,6 +88,7 @@ pub struct Profile {
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
+    ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
 
 impl Default for Profile {
@@ -103,6 +106,7 @@ impl Default for Profile {
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
+            ways: std::sync::Mutex::new(None),
         }
     }
 }
@@ -140,6 +144,17 @@ impl Profile {
     /// Set [`Self::team`] (auto's pick).
     pub fn set_team(&self, on: bool) {
         self.team.store(on, Ordering::Relaxed);
+    }
+    /// The ways decode steps choose among as they run ([`super::ways`]);
+    /// `None`: they run on the graph's pool as [`Self::team`] says.
+    #[must_use]
+    pub fn ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::ways`]: once every pick is made, as a race needs its arms
+    /// to stay what they are.
+    pub fn set_ways(&self, ways: Option<super::ways::Ways>) {
+        *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways.map(Arc::new);
     }
     /// Does the output layer run in two passes?
     #[must_use]

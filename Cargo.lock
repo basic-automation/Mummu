@@ -5100,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "mummu"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ash",
  "burn",
@@ -5142,7 +5142,7 @@ dependencies = [
 
 [[package]]
 name = "mummu-app"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "mummu-serve",
  "tauri",
@@ -5152,7 +5152,7 @@ dependencies = [
 
 [[package]]
 name = "mummu-bench"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "burn",
  "criterion",
@@ -5164,7 +5164,7 @@ dependencies = [
 
 [[package]]
 name = "mummu-mix"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "mummu-num",
  "mummu-schedule",
@@ -5172,18 +5172,18 @@ dependencies = [
 
 [[package]]
 name = "mummu-num"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "mummu-schedule"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "mummu-num",
 ]
 
 [[package]]
 name = "mummu-serve"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -5205,7 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "mummu-testkit"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "burn",
  "mummu",
