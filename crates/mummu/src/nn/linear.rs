@@ -126,11 +126,10 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
 /// else the two projections and the elementwise tail.
 pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>, act: super::Activation) -> Tensor<2> {
     if x.dims()[0] == 1
-        && act == super::Activation::Silu
         && !super::refarith::enabled()
         && let (Some(g), Some(u)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id))
         && let (Some(gw), Some(uw)) = (g.gpu_native(), u.gpu_native())
-        && let Some(y) = gw.swiglu(uw, x.clone())
+        && let Some(y) = gw.swiglu(uw, x.clone(), act)
     {
         return y;
     }

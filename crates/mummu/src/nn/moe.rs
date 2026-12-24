@@ -326,8 +326,9 @@ impl SparseMoePerExpert {
         // The loop's activation ops, on the same tensors.
         let acts: Vec<Vec<f32>> = gu
             .chunks(2)
-            .map(|p| {
-                activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
+            .zip(&active)
+            .map(|(p, &(e, _))| {
+                self.experts[e].act.gate(up1(&p[0]), up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
             })
             .collect();
         let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
