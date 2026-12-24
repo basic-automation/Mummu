@@ -14,12 +14,14 @@
 //! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made
 //! both worse: the largest weight of a block is then cut off.
 
-use super::{Acts, KQuantWeight, Kind, Param, QK, Site, Tensor, TensorData, simd, site};
+use super::{Acts, KQuantWeight, Kind, OnceLock, Param, QK, Site, Tensor, TensorData, simd, site};
 
 /// Rows of the second pass per task.
 const ROWS: usize = 16;
 /// Steps the logits between the smallest and the largest are counted in.
-const BINS: usize = 4096;
+const BINS: usize = 1024;
+/// Logits per task of the search for the best ones.
+const SPAN: usize = 1 << 13;
 /// What a code stands for is `code - MID` steps.
 const MID: f32 = 3.5;
 /// The step that rounds normally distributed values of variance 1 to eight
@@ -215,19 +217,55 @@ impl Coarse {
     }
 }
 
+/// `f` of each [`SPAN`] of `y`, in order.
+fn spans<R: Send + Sync>(y: &[f32], f: impl Fn(&[f32]) -> R + Sync) -> impl Iterator<Item = R> {
+    let out: Vec<OnceLock<R>> = (0..y.len().div_ceil(SPAN)).map(|_| OnceLock::new()).collect();
+    crate::flex::team::each(out.len(), |t| {
+        let _ = out[t].set(f(&y[t * SPAN..y.len().min((t + 1) * SPAN)]));
+    });
+    out.into_iter().filter_map(OnceLock::into_inner)
+}
+
+crate::flex::elementwise::simd! {
+    /// Widens `lo..=hi` to the values of `y`.
+    fn range(y: &[f32], lo: &mut f32, hi: &mut f32) {
+        let (mut l, mut h) = ([*lo; 16], [*hi; 16]);
+        let (whole, rest) = y.as_chunks::<16>();
+        for c in whole {
+            for i in 0..16 {
+                l[i] = if c[i] < l[i] { c[i] } else { l[i] };
+                h[i] = if c[i] > h[i] { c[i] } else { h[i] };
+            }
+        }
+        *lo = l.iter().chain(rest).copied().fold(*lo, f32::min);
+        *hi = h.iter().chain(rest).copied().fold(*hi, f32::max);
+    }
+}
+
 /// The value at least `k` of `y` reach, and as few more as [`BINS`] steps
 /// can tell apart.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
 fn threshold(y: &[f32], k: usize) -> f32 {
-    let (lo, hi) = y.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), &v| (l.min(v), h.max(v)));
+    let none = (f32::INFINITY, f32::NEG_INFINITY);
+    let ranges = spans(y, |y| {
+        let (mut lo, mut hi) = none;
+        range(y, &mut lo, &mut hi);
+        (lo, hi)
+    });
+    let (lo, hi) = ranges.fold(none, |a, b| (a.0.min(b.0), a.1.max(b.1)));
     if y.len() <= k || hi <= lo {
         return f32::NEG_INFINITY;
     }
     let step = (hi - lo) / BINS as f32;
     let mut counts = [0u32; BINS + 1];
-    for &v in y {
-        counts[(((hi - v) / step) as usize).min(BINS)] += 1;
-    }
+    let parts = spans(y, |y| {
+        let mut counts = [0u32; BINS + 1];
+        for &v in y {
+            counts[(((hi - v) / step) as usize).min(BINS)] += 1;
+        }
+        counts
+    });
+    parts.for_each(|part| counts.iter_mut().zip(part).for_each(|(a, b)| *a += b));
     let mut seen = 0;
     for (i, &c) in counts.iter().enumerate() {
         seen += c as usize;
@@ -237,6 +275,13 @@ fn threshold(y: &[f32], k: usize) -> f32 {
         }
     }
     f32::NEG_INFINITY
+}
+
+/// The places of the values of `y` that reach [`threshold`], in order.
+fn best(y: &[f32], k: usize) -> Vec<usize> {
+    let from = threshold(y, k);
+    let found = spans(y, |y| y.iter().enumerate().filter(|&(_, &v)| v >= from).map(|(i, _)| i).collect::<Vec<_>>());
+    found.enumerate().flat_map(|(t, at)| at.into_iter().map(move |i| t * SPAN + i)).collect()
 }
 
 impl Site {
@@ -275,8 +320,7 @@ pub(crate) fn head(p: &Param<Tensor<2>>, rows: &Tensor<2>) -> Option<Tensor<2>> 
 
 /// The best rows of `y` again, from `w`.
 fn refine(w: &KQuantWeight, x: &[f32], y: &mut [f32]) {
-    let from = threshold(y, crate::flex::head::head_k());
-    let best: Vec<usize> = (0..y.len()).filter(|&i| y[i] >= from).collect();
+    let best = best(y, crate::flex::head::head_k());
     let a = &Acts::quantize(w.kind, x, 1, w.inp);
     let to = y.as_mut_ptr() as usize;
     crate::flex::team::each(best.len().div_ceil(ROWS), |t| {
@@ -374,6 +418,8 @@ mod tests {
         let y = wave(50_000, 1.0);
         let n = y.iter().filter(|&&v| v >= threshold(&y, 1000)).count();
         assert!((1000..1200).contains(&n), "{n}");
+        let from = threshold(&y, 1000);
+        assert_eq!(best(&y, 1000), (0..y.len()).filter(|&i| y[i] >= from).collect::<Vec<_>>());
         assert_eq!(threshold(&[1.0; 9], 3), f32::NEG_INFINITY);
         assert_eq!(threshold(&[1.0, 2.0], 3), f32::NEG_INFINITY);
     }
