@@ -322,6 +322,7 @@ fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
     g.host.set_micro_batch(before);
     let mut race = BatchRace::start_on(&g, &id, &[3, 1, 4, 1, 5], &device, false).expect("no pick yet");
     assert_eq!(race.steps, [128, 256, 512], "no larger than the model's 512 positions");
+    assert!(race.key.contains(&format!("-{}-", crate::backend::runtime_name(&device))), "{}: a pick is one device's", race.key);
     let (mut looks, mut gave_way) = (0, 0);
     loop {
         looks += 1;
@@ -351,32 +352,18 @@ fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
     crate::persist::remove(&race.key);
 }
 
-/// An accelerator's prompt batch is its own: a pick timed on one device says
-/// nothing about another the same weights are loaded on.
+/// A model wholly on the card is fed pieces its narrowest prompt batch holds
+/// whole: nothing is raced, and a size an earlier version saved is not used.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a CUDA device"]
-fn gpu_prompt_batch_picks_are_per_device() {
-    use crate::auto::BatchRace;
-    let id = format!("batch-per-device-{}", std::process::id());
-    // `busy`: a pick this very run timed beside others is good enough.
-    let start = |device: &burn::tensor::Device, busy: bool| {
-        let mut g = Toy::plain().graph(device);
-        g.max_positions = None;
-        let race = BatchRace::start_on(&g, &id, &[3, 1, 4], device, busy);
-        (g, race)
-    };
-    let (cuda, wgpu) = (crate::backend::cuda_device(), crate::backend::wgpu_device());
-    let (g, race) = start(&cuda, false);
-    let mut race = race.expect("no pick yet");
-    assert_eq!(race.steps, [512, 1024], "what the decode drivers feed at most");
-    while race.advance(&g, &|| false).expect("advance").is_none() {}
-    assert!(race.steps.contains(&g.host.device_batch()));
-    let (next, none) = start(&cuda, true);
-    assert!(none.is_none() && next.host.device_batch() == g.host.device_batch(), "the pick is there for the next load");
-    let (other, still) = start(&wgpu, false);
-    assert!(still.is_some_and(|r| r.key != race.key) && other.host.device_batch() == usize::MAX, "not raced on that device");
-    crate::persist::remove(&race.key);
+fn gpu_a_model_wholly_on_the_card_races_no_prompt_batch() {
+    let id = format!("batch-on-card-{}", std::process::id());
+    let device = crate::backend::cuda_device();
+    let mut g = Toy::plain().graph(&device);
+    g.max_positions = None;
+    assert!(crate::auto::BatchRace::start_on(&g, &id, &[3, 1, 4], &device, false).is_none());
+    assert_eq!(g.host.device_batch(), usize::MAX);
 }
 
 /// Tuning a graph whose output layer could run in two passes leaves the
