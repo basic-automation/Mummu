@@ -29,6 +29,9 @@ const HOPELESS: f64 = 1.5;
 const CHANGED: f64 = 1.3;
 /// Share of the decoding time that trying slower ways may take.
 const SHARE: f64 = 0.01;
+/// The same where the steps have become slower: a machine that is never the
+/// same for long would otherwise compare all the time.
+const SHARE_CHANGED: f64 = 0.1;
 
 /// Which way the next step runs, from the times of the last ones.
 #[derive(Debug)]
@@ -130,8 +133,8 @@ impl Choice {
         let price = self.lost.max(usual);
         let paid = self.since * SHARE >= price;
         // Much slower than before: something changed, and a wrong way can
-        // cost more than a round does. Not back to back, though.
-        let changed = self.then.is_none_or(|t| usual > CHANGED * t) && self.since >= self.lost;
+        // cost more than a round does.
+        let changed = self.then.is_none_or(|t| usual > CHANGED * t) && self.since * SHARE_CHANGED >= self.lost;
         paid || changed
     }
 }
@@ -235,6 +238,16 @@ mod tests {
         assert!(first < 7.0 * cost[0], "{first}");
         let over = play(&mut c, 5000, |_, w| cost[w]) / (5000.0 * cost[0]) - 1.0;
         assert!(c.now == 0 && over < 0.015, "{over}");
+    }
+
+    #[test]
+    fn a_restless_machine_is_not_compared_on_all_the_time() {
+        let mut c = Choice::new(3);
+        // Every 20 steps all ways double or halve their time.
+        let level = |i: usize| if i / 20 % 2 == 0 { 0.050 } else { 0.100 };
+        let took = play(&mut c, 4000, |i, w| level(i) * [1.0, 1.4, 1.45][w]);
+        let least: f64 = (0..4000).map(level).sum();
+        assert!(took < 1.12 * least, "{}", took / least);
     }
 
     #[test]
