@@ -377,6 +377,28 @@ impl Graph {
         MemModel { a0: 0.0, a1: scores * past as f64 + per_token, a2: scores }
     }
 
+    /// The widest prompt piece that takes no more than the reserve keeps for
+    /// one of [`super::place::PIECE`] tokens. The reserve prices attention's
+    /// scores as if they were all written at once; no path does that
+    /// ([`crate::nn::SCORE_BUDGET_BYTES`]), so a wider piece fits
+    /// in the same room. Every expert that is not on the device costs a piece
+    /// the same however many of its rows it gets.
+    pub(super) fn widest_piece(&self) -> usize {
+        use super::place::{IDLE_CTX, PIECE};
+        let kept = self.piece_memory(IDLE_CTX - PIECE, false).peak_bytes(PIECE);
+        std::iter::successors(Some(PIECE), |c| Some(2 * c)).take_while(|&c| c == PIECE || (c <= IDLE_CTX && self.piece_takes(c, IDLE_CTX, false) <= kept)).last().unwrap_or(PIECE)
+    }
+
+    /// What a prompt piece of `c` tokens that ends at `ctx` really takes:
+    /// [`Self::piece_memory`] with the scores of one slice of them.
+    pub(super) fn piece_takes(&self, c: usize, ctx: usize, every_row: bool) -> f64 {
+        let f = mummu_num::f64_from_usize;
+        let m = self.piece_memory(0, every_row);
+        // Scores, probabilities and mask.
+        let slice = 3.0 * f(crate::nn::SCORE_BUDGET_BYTES);
+        f(c).mul_add(m.a1, (m.a2 * f(c) * f(ctx)).min(slice))
+    }
+
     /// Tokens per prefill piece on `device`: all of `t` unless the one-shot
     /// transients (every attention node's scores, softmax and mask over
     /// `t x (past + t)`, and the logits when every row is asked for) would
@@ -389,18 +411,25 @@ impl Graph {
             return t;
         }
         super::place::make_room(self, past + t);
-        let model = self.piece_memory(past, crate::models::AllRows::active());
-        let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
         // Beside weights that did not all fit, a piece is no larger than the
         // reserve is made for: a larger one takes more, the reserve grows to
         // what it took, and the next one finds that room free and grows too
         // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
-        let most = if super::place::split(self) { super::place::PIECE } else { t };
-        if t <= most && bytes(t) <= free {
+        if super::place::split(self) {
+            let free = crate::vram::available_on(device).map_or(0.0, |m| mummu_num::f64_from_u64(m / 2));
+            let mut c = t.min(self.widest_piece().min(self.host.device_batch()));
+            while c > 64 && self.piece_takes(c, past + t, crate::models::AllRows::active()) > free {
+                c = c.next_power_of_two() / 2;
+            }
+            return c;
+        }
+        let model = self.piece_memory(past, crate::models::AllRows::active());
+        let bytes = |c: usize| model.peak_bytes(c) as u64;
+        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
+        if bytes(t) <= free {
             return t;
         }
-        let mut c = (t.next_power_of_two() / 2).min(most.max(1));
+        let mut c = t.next_power_of_two() / 2;
         while c > 64 && bytes(c) > free {
             c /= 2;
         }
@@ -1431,6 +1460,11 @@ fn tagged(tag: &super::ir::Tag, y: Tensor<3>) -> Tensor<3> {
 }
 
 impl CausalLm for Graph {
+    fn prompt_chunk(&self, device: &Device) -> usize {
+        let least = crate::decode::prefill_chunk_len();
+        if crate::backend::is_flex(device) || !super::place::split(self) { least } else { least.max(self.widest_piece()) }
+    }
+
     type Cache = GraphCache;
 
     fn new_cache(&self) -> Self::Cache {

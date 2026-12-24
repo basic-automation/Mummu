@@ -569,7 +569,8 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let resumed = reuse.and_then(|r| r.resume_for(model, prompt_ids, device));
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
-    let mut recorder = reuse.map(|r| r.recorder(prompt_len, crate::decode::prefill_chunk_len(), dynamic.as_ref().expect("set")));
+    let chunk = model.prompt_chunk(device);
+    let mut recorder = reuse.map(|r| r.recorder(prompt_len, chunk, dynamic.as_ref().expect("set")));
     // What the last replay left in the input buffers: its own argmax and
     // the next position ([`feed_forward`]). A step that is asked for just
     // that has nothing to upload.
@@ -678,7 +679,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let out = crate::decode::generate_loop_from(
         step,
         prompt_ids,
-        start,
+        (start, chunk),
         max_tokens,
         opts,
         |id| model.is_eos(id),

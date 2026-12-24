@@ -506,6 +506,25 @@ fn race(m: &mut Loaded) {
             return;
         }
     }
+    // The settings of its kernels next: a run of a prompt takes seconds.
+    if let Some(knobs) = m.racing.knobs.take_if(|_| super::Wanted::nobody_for(QUIET)) {
+        let _work = crate::sysmon::DeviceWork::enter();
+        // What was recorded ran the settings of then.
+        super::decoder::release();
+        let done = mummu::home::HOME.run(|| {
+            m.lm.graph.decode_session.clear();
+            knobs.run(&mut m.lm.graph, super::Wanted::any)
+        });
+        match done {
+            Ok(Some(_)) => {
+                eprintln!("[mummu-serve] kernel settings raced");
+                m.racing.batch = knobs.batch(&m.lm.graph);
+            }
+            Ok(None) => m.racing.knobs = Some(knobs),
+            Err(e) => eprintln!("[mummu-serve] kernel settings not raced: {e}"),
+        }
+        return;
+    }
     // One walk of a wide piece can take a second, more on the host: only
     // on a model left alone since its last answer (a request loads it and
     // wants it until then). A chat that never leaves such a gap still gets

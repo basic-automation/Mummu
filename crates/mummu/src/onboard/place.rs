@@ -1678,6 +1678,17 @@ pub fn hold(g: &Graph, on: bool) {
     st.trial = None;
 }
 
+/// Stop holding still after runs that say nothing of how the model is used:
+/// what they counted is dropped.
+pub(crate) fn release(g: &Graph) {
+    if let Some(pool) = pool_of(g) {
+        drop(pool.take_uses());
+    }
+    if let Some(st) = lock(g).as_mut() {
+        st.racing = None;
+    }
+}
+
 fn fold(pool: Option<&ExpertPool>, st: &mut State) {
     let Some(pool) = pool else { return };
     let (runs, tokens) = pool.take_uses();
@@ -2074,6 +2085,17 @@ mod tests {
         let at = |ctx: usize, piece: usize| transients(&g.piece_memory(ctx - piece, false), piece);
         assert!(at(4400, 256) * 3 < at(4400, 1024));
         assert!(at(16, 16) < at(1024, 1024));
+    }
+
+    /// A wide piece of a prompt stays in the room kept for a narrow one.
+    #[test]
+    fn a_wide_piece_takes_no_more_than_is_reserved() {
+        let g = hybrid();
+        let widest = g.widest_piece();
+        assert!((PIECE..=IDLE_CTX).contains(&widest) && widest.is_power_of_two(), "{widest}");
+        let kept = g.piece_memory(IDLE_CTX - PIECE, false).peak_bytes(PIECE);
+        assert!(widest == PIECE || g.piece_takes(widest, IDLE_CTX, false) <= kept);
+        assert!(g.piece_takes(1024, 4096, true) > g.piece_takes(1024, 4096, false), "every row's logits count");
     }
 
     /// A joiner's prompt is priced as the reserve prices a request: the
