@@ -1,7 +1,7 @@
 //! Where a prompt's time goes on an accelerator: a tuned GGUF model's prefill
-//! timed as it runs, then once more with every profiler scope waiting for the
-//! device ([`mummu::prof::set_sync`]), so that each scope's own time is its
-//! kernels'. The waits undo the backend's fusion across scopes: the synced
+//! timed as it runs, then with the host's time per profiler scope, then with
+//! every scope waiting for the device ([`mummu::prof::set_sync`]), so that each
+//! scope's own time is its kernels'. The waits undo the backend's fusion across scopes: the synced
 //! total is larger than the real one, its shares are what to read.
 //!
 //! `prefill-profile <gguf> <tokens>...`
@@ -34,14 +34,23 @@ fn main() {
         ms.sort_by(|a, b| a.0.total_cmp(&b.0));
         println!("{n} tokens: {:.1} ms (min {:.1}, max {:.1}), {:.0} tok/s, {:.1} ms to queue it", ms[2].0, ms[0].0, ms[4].0, n as f64 / ms[2].0 * 1e3, ms[2].1);
     }
+    // The same scopes without waiting: what the host spends in each to queue it.
+    let profiled = |n: usize| {
+        mummu::prof::reset();
+        mummu::prof::set_enabled(true);
+        let ms = prefill(n);
+        mummu::prof::set_enabled(false);
+        ms
+    };
+    for &n in &sizes {
+        let (ms, queued) = profiled(n);
+        println!("{n} tokens, nothing waited for: {ms:.1} ms, {queued:.1} ms to queue it (the host's self time, us)\n{}", mummu::prof::folded());
+    }
     mummu::prof::set_sync(|| {
         let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());
     });
     for &n in &sizes {
-        mummu::prof::reset();
-        mummu::prof::set_enabled(true);
-        let (ms, _) = prefill(n);
-        mummu::prof::set_enabled(false);
+        let (ms, _) = profiled(n);
         println!("{n} tokens, every scope waited for: {ms:.1} ms (self time, us)\n{}", mummu::prof::folded());
     }
 }

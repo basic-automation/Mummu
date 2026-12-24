@@ -82,7 +82,8 @@ pub fn mma_supported(device: &Device, hd: usize) -> bool {
 
 /// [`attention`] on the tensor cores: q (pre-scaled), K and V rounded to
 /// f16 in shared memory, `q·kᵀ` and `p·v` as 16×16×16 `mma` tiles with f32
-/// accumulation, the online softmax and the output in f32. Same row layout
+/// accumulation, the online softmax and the output in f32. The output is
+/// `[b, t, nh, hd]`, as the output projection reads it. Same row numbering
 /// and causal convention as [`attention`] (any cached past).
 ///
 /// Lossy (f16 operands): only offered where auto's judge accepted the
@@ -349,6 +350,7 @@ mod cube_impl {
         v: &Tensor<f32>,
         out: &mut Tensor<f32>,
         scale: f32,
+        heads: u32,
         group: u32,
         t: u32,
         kv: u32,
@@ -360,6 +362,7 @@ mod cube_impl {
         let br = comptime!((planes * 16) as usize);
         let nchunk = comptime!((hd / 16) as usize);
         let per = comptime!((hd / 2) as usize);
+        let nh = usize::cast_from(heads);
         let group = usize::cast_from(group);
         let t = usize::cast_from(t);
         let kv = usize::cast_from(kv);
@@ -548,7 +551,7 @@ mod cube_impl {
                 if r < rows {
                     let i = r / group;
                     let h = bkv * group + r % group;
-                    out[(h * t + i) * hd_u + c * 16 + col] = o[c * 8 + jj] / l[row];
+                    out[((h / nh * t + i) * nh + h % nh) * hd_u + c * 16 + col] = o[c * 8 + jj] / l[row];
                 }
             }
         }
@@ -654,6 +657,7 @@ mod cube_impl {
         v: &Tensor<Vector<half::f16, Const<4>>>,
         out: &mut Tensor<f32>,
         scale: f32,
+        heads: u32,
         group: u32,
         t: u32,
         kv: u32,
@@ -664,6 +668,7 @@ mod cube_impl {
         #[comptime] causal: bool,
     ) {
         let def = MmaDefinition::<half::f16, half::f16, f32>::new(16usize, 8usize, 16usize);
+        let nh = usize::cast_from(heads);
         let group = usize::cast_from(group);
         let t = usize::cast_from(t);
         let kv = usize::cast_from(kv);
@@ -688,8 +693,10 @@ mod cube_impl {
         let mut ks = Shared::<[Vector<half::f16, Const<4>>]>::new_slice(comptime!(kt * (hd / 4 + 4)));
         let mut vs = Shared::<[Vector<half::f16, Const<4>>]>::new_slice(comptime!(hd * (kt / 4 + 4)));
 
-        // This lane's two rows: their place in the output, the keys they see.
+        // This lane's two rows: where their query is and their output goes, the
+        // keys they see.
         let mut place = Array::<usize>::new(2usize);
+        let mut from = Array::<usize>::new(2usize);
         let mut lim = Array::<usize>::new(2usize);
         let mut live = Array::<bool>::new(2usize);
         let mut m = Array::<f32>::new(2usize);
@@ -700,7 +707,9 @@ mod cube_impl {
             let ok = r < rows;
             let r = select(ok, r, 0usize);
             let i = r / group;
-            place[h] = ((bkv * group + r % group) * t + i) * hd;
+            let head = bkv * group + r % group;
+            from[h] = (head * t + i) * hd;
+            place[h] = ((head / nh * t + i) * nh + head % nh) * hd;
             live[h] = ok;
             let mut see = kv;
             if comptime!(causal) {
@@ -716,7 +725,7 @@ mod cube_impl {
             let mut a = Array::<Vector<half::f16, Const<2>>>::new(4usize);
             #[unroll]
             for h in 0..2usize {
-                let x = q[place[h] / 4 + 4 * c + tl];
+                let x = q[from[h] / 4 + 4 * c + tl];
                 #[unroll]
                 for i in 0..2usize {
                     let mut e = Vector::<half::f16, Const<2>>::empty();
@@ -881,7 +890,7 @@ mod cube_impl {
 
     /// One tensor-core launch. `cfg`: `[planes, keys per tile, 0]` for
     /// [`mma_tiles_kernel`], `[4, 0, 0]` for [`mma_flash_kernel`].
-    fn launch_mma<R: CubeRuntime>(q: &CubeTensor<R>, k: &CubeTensor<R>, v: &CubeTensor<R>, out: &CubeTensor<R>, scale: f32, dims: (usize, usize, usize, usize, usize), causal: bool, cfg: [u32; 3]) {
+    fn launch_mma<R: CubeRuntime>(q: &CubeTensor<R>, k: &CubeTensor<R>, v: &CubeTensor<R>, out: &CubeTensor<R>, scale: f32, heads: usize, dims: (usize, usize, usize, usize, usize), causal: bool, cfg: [u32; 3]) {
         let (bnh, t, bnkv, kv, hd) = dims;
         let (planes, kt) = (cfg[0], cfg[1] as usize);
         let group = bnh / bnkv;
@@ -890,7 +899,7 @@ mod cube_impl {
         let dim = CubeDim::new_2d(32, planes);
         let (q, k, v, out) = (q.clone(), k.clone(), v.clone(), out.clone().into_tensor_arg());
         if kt == 0 {
-            mma_flash_kernel::launch::<R>(&client, count, dim, q.into_tensor_arg(), k.into_tensor_arg(), v.into_tensor_arg(), out, scale, group as u32, t as u32, kv as u32, hd as u32, planes, causal);
+            mma_flash_kernel::launch::<R>(&client, count, dim, q.into_tensor_arg(), k.into_tensor_arg(), v.into_tensor_arg(), out, scale, heads as u32, group as u32, t as u32, kv as u32, hd as u32, planes, causal);
             return;
         }
         let kvp = kv.next_multiple_of(16);
@@ -917,6 +926,7 @@ mod cube_impl {
             v16.into_tensor_arg(),
             out,
             scale,
+            heads as u32,
             group as u32,
             t as u32,
             kv as u32,
@@ -1131,7 +1141,7 @@ mod cube_impl {
             let [b, nh, t, hd] = q.meta.shape().dims::<4>();
             let [_, nkv, kv, _] = k.meta.shape().dims::<4>();
             let client = q.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, nh, t, hd]));
+            let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, t, nh, hd]));
             let dims = (b * nh, t, b * nkv, kv, hd);
             let shape = pick::Shape {
                 kernel: "attention-mma-tiles-v1",
@@ -1147,7 +1157,7 @@ mod cube_impl {
                 }
                 Some(best)
             };
-            let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, dims, causal, c);
+            let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, nh, dims, causal, c);
             #[cfg(test)]
             if let Some(i) = *super::FORCE_MMA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
                 run(MMA_LAUNCHES[i % MMA_LAUNCHES.len()]);
@@ -1162,7 +1172,7 @@ mod cube_impl {
                     long: false,
                     race: Box::new(move |timer| {
                         let [q, k, v, out] = like.each_ref().map(Like::make);
-                        race(&client, timer, &|c| launch_mma(&q, &k, &v, &out, scale, dims, causal, c))
+                        race(&client, timer, &|c| launch_mma(&q, &k, &v, &out, scale, nh, dims, causal, c))
                     }),
                 }
             });
@@ -1216,7 +1226,8 @@ mod fusion_impl {
 
         fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
             let client = q.client.clone();
-            let shape = q.shape.clone();
+            let mut shape = q.shape.clone();
+            shape.swap(1, 2);
             let stream = StreamId::current();
             let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
             let desc = CustomOpIr::new("mummu_fused_attention_mma", &[q.into_ir(), k.into_ir(), v.into_ir()], &[o]);
@@ -1339,7 +1350,7 @@ mod tests {
             let vt = Tensor::<4>::from_data(TensorData::new(vv, [1, nkv, kv, hd]), &device);
             for launch in 0..5 {
                 *FORCE_MMA.lock().unwrap() = Some(launch);
-                let got: Vec<f32> = attention_mma(qt.clone(), kt.clone(), vt.clone(), scale, causal).into_data().convert::<f32>().try_into_vec().unwrap();
+                let got: Vec<f32> = attention_mma(qt.clone(), kt.clone(), vt.clone(), scale, causal).swap_dims(1, 2).into_data().convert::<f32>().try_into_vec().unwrap();
                 *FORCE_MMA.lock().unwrap() = None;
                 let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs()).fold(0f32, f32::max);
                 assert!(worst <= 1e-2, "launch {launch} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd} causal {causal}: worst |d| {worst:e}");

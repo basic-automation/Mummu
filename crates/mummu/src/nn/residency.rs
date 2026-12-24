@@ -121,6 +121,79 @@ fn table_of(slot_of: &[Option<u16>], device: &Device) -> Tensor<2, Int> {
     Tensor::from_data(TensorData::new(v, [1, n]), (device, DType::U32))
 }
 
+/// A prompt's routed rows `xs`, together by expert in `active`'s order, each
+/// through its expert (`execs[i]` is `active[i]`'s): expert by expert, or,
+/// where they are one stack of native blocks, all of them in the same
+/// launches ([`super::tile_gpu::swiglu_stacked`]). Raced per shape and size
+/// of the runs. The grouped arms round as the tiles do that a single expert
+/// may pick, under the same judged switch
+/// ([`crate::flex::switches::lossy_prefill`]).
+pub(super) fn expert_rows(bank: Option<&RowBank>, active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xs: Tensor<2>) -> Tensor<2> {
+    use super::launch::{Config, Later, Shape, Timer};
+    fn each(execs: &[Arc<dyn ExpertExec>], spans: &[[u32; 3]], xs: &Tensor<2>) -> Tensor<2> {
+        let ys = execs.iter().zip(spans).map(|(x, &[_, from, n])| x.run_tensor_resident(xs.clone().narrow(0, from as usize, n as usize)));
+        Tensor::cat(ys.collect(), 0)
+    }
+    fn run(arm: u32, banks: &[Arc<GpuBank>; 3], execs: &[Arc<dyn ExpertExec>], spans: &super::tile_gpu::Spans, xs: &Tensor<2>) -> Tensor<2> {
+        let grouped = (arm > 0).then(|| {
+            let _s = crate::prof::scope("moe.tiles");
+            super::tile_gpu::swiglu_stacked(xs.clone(), [&banks[0], &banks[1], &banks[2]], Arc::clone(spans), arm == 2)
+        });
+        grouped.flatten().unwrap_or_else(|| each(execs, spans, xs))
+    }
+    fn race(level: u32, banks: &[Arc<GpuBank>; 3], execs: &[Arc<dyn ExpertExec>], spans: &super::tile_gpu::Spans, xs: &Tensor<2>, t: &Timer<'_>) -> Option<(Config, f64)> {
+        // Held until after the sync: a fusion backend may drop work whose
+        // result nobody has.
+        let held = std::cell::RefCell::new(None);
+        let best = t.fastest((0..=level).rev().map(|a| [a, 0, 0]), 1, &|c| *held.borrow_mut() = Some(run(c[0], banks, execs, spans, xs)), &|| {
+            let _ = Device::sync(&xs.device());
+        })?;
+        if crate::auto::trace_on() {
+            eprintln!("[mummu] {} rows over {} experts: {} {:.3} ms", xs.dims()[0], spans.len(), ["one by one", "grouped tiles", "grouped integer tiles"][best.0[0] as usize], best.1);
+        }
+        Some(best)
+    }
+    let mut from = 0u32;
+    let spans: Vec<[u32; 3]> = active
+        .iter()
+        .map(|(e, (rows, _))| {
+            let n = u32::try_from(rows.len()).expect("routed rows fit u32");
+            from += n;
+            [bank.and_then(|b| b.slot(*e)).map_or(0, |s| u32::try_from(s).expect("slots fit u32")), from - n, n]
+        })
+        .collect();
+    let level = u32::from(crate::flex::switches::lossy_prefill());
+    let Some((bank, banks)) = bank.and_then(|b| Some((b, b.native()?))).filter(|(b, _)| level > 0 && super::tile_gpu::supported(&b.device)) else {
+        return each(execs, &spans, &xs);
+    };
+    let spans = Arc::new(spans);
+    // The arm that rounds most is what the switch's judge has to see.
+    if crate::flex::switches::half_prefill_forced() {
+        return run(level, banks, execs, &spans, &xs);
+    }
+    let ((_, cg, wide, inp), (_, cu, ..), (_, cd, ..)) = (banks[0].parts(), banks[1].parts(), banks[2].parts());
+    let shape = Shape {
+        kernel: "kq-moe-prefill-v1",
+        device: format!("{:?}", bank.device),
+        dims: [inp, wide, (cg | cu << 4 | cd << 8) as usize, xs.dims()[0].next_power_of_two(), spans.len().next_power_of_two(), level as usize, 0, 0],
+    };
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(level, banks, execs, &spans, &xs, t), || {
+        // A waiting race keeps no weight alive.
+        let weak = (banks.each_ref().map(Arc::downgrade), execs.iter().map(Arc::downgrade).collect::<Vec<_>>());
+        let (spans, device, rows) = (Arc::clone(&spans), bank.device.clone(), xs.dims());
+        Later {
+            bytes: (rows[0] * (3 * wide + 2 * inp) * 4) as u64,
+            long: false,
+            race: Box::new(move |t| {
+                let banks = [weak.0[0].upgrade()?, weak.0[1].upgrade()?, weak.0[2].upgrade()?];
+                let execs = weak.1.iter().map(std::sync::Weak::upgrade).collect::<Option<Vec<_>>>()?;
+                race(level, &banks, &execs, &spans, &Tensor::ones(rows, (&device, crate::backend::float_dtype(&device))), t)
+            }),
+        }
+    });
+    run(c[0], banks, execs, &spans, &xs)
+}
+
 /// One routed expert of a layer call: its index and `(rows, weights)`.
 pub(super) type Routed<'a> = (usize, &'a (Vec<i32>, Vec<f32>));
 
@@ -303,7 +376,7 @@ impl ExpertPool {
         };
         let y = y.unwrap_or_else(|| {
             let execs: Vec<Arc<dyn ExpertExec>> = here.iter().map(|(e, _)| bank.get(*e).expect("resident")).collect();
-            Self::run_layer_resident(&x, &here, &execs)
+            Self::run_layer_resident(&x, &here, &execs, Some(bank))
         });
         // Out of the lazy queue, so the device works while the host does.
         bank.device.flush();
