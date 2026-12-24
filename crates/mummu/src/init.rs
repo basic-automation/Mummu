@@ -10,12 +10,32 @@ pub(crate) type Stop = Arc<AtomicBool>;
 thread_local! {
     /// The one of the tune this thread runs.
     static STOP: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
+    /// What the tune this thread runs on a served model asks
+    /// ([`interruptible`]).
+    static ASK: std::cell::Cell<Option<fn() -> bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Has the tune this thread runs been cancelled ([`cancel`])? `false` on
 /// every thread that runs none.
 pub(crate) fn stopped() -> bool {
-    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)))
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))) || ASK.get().is_some_and(|ask| ask())
+}
+
+/// Run the tune `f` until `stop` says so ([`checkpoint`]); `None`: it was
+/// stopped, wherever it was, and what it borrowed is as it left it.
+pub(crate) fn interruptible<T>(stop: fn() -> bool, f: impl FnOnce() -> T) -> Option<T> {
+    struct Restore(Option<fn() -> bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASK.set(self.0);
+        }
+    }
+    let _restore = Restore(ASK.replace(Some(stop)));
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(t) => Some(t),
+        Err(p) if p.is::<Cancelled>() => None,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 /// What a cancelled tune unwinds with.
@@ -271,6 +291,23 @@ fn slow_pool() -> rayon::ThreadPool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tune_on_a_served_model_ends_when_asked() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static LEFT: AtomicUsize = AtomicUsize::new(3);
+        let stop: fn() -> bool = || LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err();
+        let mut steps = 0;
+        let out = super::interruptible(stop, || {
+            for _ in 0..10 {
+                super::checkpoint();
+                steps += 1;
+            }
+        });
+        assert_eq!((out, steps), (None, 3));
+        assert!(!super::stopped(), "nothing asks afterwards");
+        assert_eq!(super::interruptible(|| false, || 7), Some(7));
+    }
+
     #[test]
     fn nothing_to_tune_is_done_at_once() {
         let h = super::init(None, Vec::new());

@@ -219,7 +219,7 @@ impl Store {
 
     /// Judge one hit (see the module docs) and fold it into the verdict.
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
-        let chunk = crate::decode::prefill_chunk_len();
+        let chunk = model.prompt_chunk(device);
         let t = Instant::now();
         let full = prefill(model, prompt, 0, model.new_cache(), chunk, device);
         let t_full = t.elapsed();
