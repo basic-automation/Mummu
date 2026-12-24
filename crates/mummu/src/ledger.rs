@@ -24,6 +24,8 @@ pub const PLACEMENT: &str = "placement";
 pub const KNOBS: &str = "knobs";
 /// The captured decode step.
 pub const CAPTURED_STEP: &str = "captured-step";
+/// The host's key/value cache in f16.
+pub const KV_CACHE: &str = "kv-cache";
 /// Lossy speculative acceptance.
 pub const ACCEPTANCE: &str = "acceptance";
 
