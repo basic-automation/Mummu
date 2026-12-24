@@ -24,7 +24,7 @@ use crate::ledger::{self, Ledger};
 use std::sync::Arc;
 
 /// A layer that can run in int8 after calibration.
-pub trait QuantSite {
+pub trait QuantSite: Send {
     /// Start recording per-input-channel `max |x|`.
     fn begin_calibration(&mut self);
     /// Stop recording (or install `amax` from a cache) and switch int8 on.
@@ -2459,10 +2459,16 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
         .and_then(|s| serde_json::from_str::<Calib>(&s).ok())
         .filter(|c| c.amax.len() == n && c.on.len() == n)
     {
-        for ((_, s), a) in m.quant_sites().into_iter().zip(c.amax) {
+        // Each site quantises its own weights, once: together on every core.
+        use rayon::prelude::*;
+        let sites: Vec<_> = m.quant_sites().into_iter().zip(c.amax).zip(&c.on).collect();
+        sites.into_par_iter().try_for_each(|(((_, s), a), on)| {
             s.quantise(a)?;
-        }
-        apply(m, &c.on)?;
+            if !on {
+                s.release();
+            }
+            Ok::<_, String>(())
+        })?;
         return Ok((c.on, None));
     }
     m.quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
