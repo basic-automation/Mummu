@@ -30,7 +30,7 @@ use burn::backend::Cuda;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{Device, FloatDType, Tensor};
 
-use super::kquant_gpu::GpuWeight;
+use super::kquant_gpu::{GpuBank, GpuWeight};
 
 /// Can `device` run the tiled products? The register-level `mma` cubecl
 /// emits is that of compute capability 8.0 (Ampere) and later.
@@ -55,18 +55,19 @@ const fn tiles_on_card() -> bool {
     false
 }
 
-/// `x [m, in] · w` → `[m, out]` f32.
+/// `x [m, in] · w` → `[m, out]` f32: `x` rounded to f16, or with `int` to i8
+/// under a scale per 256 terms, on the integer cores ([`super::tile_int_gpu`]).
 #[must_use]
-pub fn matmul(x: Tensor<2>, w: &GpuWeight) -> Tensor<2> {
+pub fn matmul(x: Tensor<2>, w: &GpuWeight, int: bool) -> Tensor<2> {
     let (words, code, out, _) = w.parts();
     let x = x.cast(FloatDType::F32);
-    Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles(x.into_dispatch(), words.into_dispatch(), code, out))
+    Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles(x.into_dispatch(), words.into_dispatch(), code, out, int))
 }
 
 /// `(silu(x · gate) ⊙ (x · up)) · down` → `[m, down.out]` f32: two launches.
 /// `None` when the shapes do not chain.
 #[must_use]
-pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight) -> Option<Tensor<2>> {
+pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight, int: bool) -> Option<Tensor<2>> {
     let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
     if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp {
         return None;
@@ -79,23 +80,53 @@ pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight) 
         d.into_dispatch(),
         [cg, cu, cd],
         [wide, out],
+        None,
+        int,
+    )))
+}
+
+/// Runs `[slot, first row, rows]` of a product's rows, each over its own
+/// weight of a stack.
+pub type Spans = std::sync::Arc<Vec<[u32; 3]>>;
+
+/// [`swiglu`] over a layer of stacked experts: `x`'s rows lie together by
+/// expert, as `spans` says, and all experts run in the same two launches.
+#[must_use]
+pub fn swiglu_stacked(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], spans: Spans, int: bool) -> Option<Tensor<2>> {
+    let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
+    if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp || spans.is_empty() {
+        return None;
+    }
+    let x = x.cast(FloatDType::F32);
+    Some(Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles_swiglu(
+        x.into_dispatch(),
+        g.into_dispatch(),
+        u.into_dispatch(),
+        d.into_dispatch(),
+        [cg, cu, cd],
+        [wide, out],
+        Some(spans),
+        int,
     )))
 }
 
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
+#[allow(clippy::too_many_arguments)]
 /// The tiled k-quant products.
 pub trait TileGpuOps: Backend {
     /// See [`matmul`].
-    fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
-    /// See [`swiglu`]; `outs` = the FFN's width, the output's.
-    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self>;
+    fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self>;
+    /// See [`swiglu`] and, with `spans`, [`swiglu_stacked`]; `outs` = the
+    /// FFN's width, the output's.
+    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
-mod cube_impl {
-    use super::TileGpuOps;
+pub(super) mod cube_impl {
+    use super::{Spans, TileGpuOps};
     use crate::nn::kquant_gpu::{block_values, block_words};
     use crate::nn::launch::{self as pick, Like};
+    use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device_dtype, tensor::CubeTensor};
@@ -255,26 +286,30 @@ mod cube_impl {
     ///
     /// The workgroup is `pw x px` planes: `pw` own rows of the weight, `16 ·
     /// tw` each, `px` own rows of `x`, `8 · tx` each. With `glu` the same rows
-    /// of `w2` are `tw` more tiles of the plane.
+    /// of `w2` are `tw` more tiles of the plane. `grouped`: the weights are
+    /// stacks, and a workgroup's rows of `x` and its weight's place in them
+    /// come from `jobs` ([`jobs_of`]).
     #[cube(launch)]
     #[allow(clippy::too_many_arguments)]
     fn tiles_kernel<O: Float>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
         x: &Tensor<Vector<f16, Const<4>>>,
+        jobs: &Tensor<u32>,
         out: &mut Tensor<O>,
         rows: u32,
         terms: u32,
         #[comptime] code: u32,
         #[comptime] code2: u32,
         #[comptime] glu: bool,
+        #[comptime] grouped: bool,
         #[comptime] pw: usize,
         #[comptime] px: usize,
         #[comptime] tw: usize,
         #[comptime] tx: usize,
     ) {
         let def = MmaDefinition::<f16, f16, f32>::new(16usize, 8usize, 16usize);
-        let rows = usize::cast_from(rows);
+        let mut rows = usize::cast_from(rows);
         let terms = usize::cast_from(terms);
         let n_out = out.shape(1);
         let lane = usize::cast_from(UNIT_POS_X);
@@ -285,7 +320,15 @@ mod cube_impl {
         let t = lane % 4;
         let quad = lane / 4;
         let w0 = (usize::cast_from(CUBE_POS_X) * pw + plane % pw) * comptime!(16 * tw);
-        let x0 = usize::cast_from(CUBE_POS_Y) * comptime!(px * 8 * tx);
+        let mut x0 = usize::cast_from(CUBE_POS_Y) * comptime!(px * 8 * tx);
+        // Where the weight starts in a stack of them.
+        let mut stack = 0usize;
+        if comptime!(grouped) {
+            let job = usize::cast_from(CUBE_POS_Y) * 3;
+            x0 = usize::cast_from(jobs[job]);
+            rows = usize::cast_from(jobs[job + 1]);
+            stack = usize::cast_from(jobs[job + 2]);
+        }
         let xp = (plane / pw) * comptime!(8 * tx);
         let x_pitch = x.stride(0) / 4;
         let n_units = comptime!(pw * px * 32);
@@ -313,7 +356,7 @@ mod cube_impl {
                 #[unroll]
                 for h in 0..2usize {
                     let r = w0 + 16 * a + 8 * h + quad;
-                    let row = select(r < n_out, r, n_out - 1);
+                    let row = stack + select(r < n_out, r, n_out - 1);
                     fetch(w, &mut raw, row, step, t, terms, comptime!((2 * a + h) * raw_words(code)), code);
                     if comptime!(glu) {
                         fetch(w2, &mut raw, row, step, t, terms, comptime!(2 * tw * raw_words(code) + (2 * a + h) * raw_words(code2)), code2);
@@ -435,36 +478,58 @@ mod cube_impl {
         c
     }
 
+    /// The runs `[slot, from, rows]` of a grouped product as one job per
+    /// workgroup of `by` rows, `[first row, end of the run, the slot's first
+    /// weight row]`: its launch count and its table.
+    pub fn jobs_of<R: CubeRuntime>(like: &CubeTensor<R>, spans: &[[u32; 3]], by: usize, n_out: usize) -> (u32, CubeTensor<R>) {
+        let mut jobs = Vec::new();
+        for &[slot, from, len] in spans {
+            jobs.extend((from..from + len).step_by(by).flat_map(|r| [r, from + len, slot * n_out as u32]));
+        }
+        let handle = like.client.create_from_slice(u32::as_bytes(&jobs));
+        let table = CubeTensor::new_contiguous(like.client.clone(), like.device.clone(), Shape::new([jobs.len()]), handle, DType::U32);
+        ((jobs.len() / 3) as u32, table)
+    }
+
+    /// Rows per run, the size of a grouped product's launches.
+    pub fn run_rows(spans: &[[u32; 3]]) -> usize {
+        (spans.iter().map(|s| s[2] as usize).sum::<usize>() / spans.len().max(1)).max(1)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn launch<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, out: &CubeTensor<R>, codes: (u32, u32), c: Config) {
+    fn launch<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&[[u32; 3]]>, out: &CubeTensor<R>, codes: (u32, u32), c: Config) {
         let [m, k] = x.meta.shape().dims::<2>();
         let n_out = out.meta.shape()[1];
         let (pw, px, tw, tx) = ((c[0] & 0xff) as usize, (c[0] >> 8) as usize, c[1] as usize, c[2] as usize);
         let count = |n: usize, by: usize| u32::try_from(n.div_ceil(by)).expect("tiles fit u32");
-        let (count, dim) = (CubeCount::Static(count(n_out, pw * 16 * tw), count(m, px * 8 * tx), 1), CubeDim::new_2d(32, (pw * px) as u32));
+        let (groups, jobs) = spans.map_or_else(|| (count(m, px * 8 * tx), w.clone()), |s| jobs_of(x, s, px * 8 * tx, n_out));
+        let grouped = spans.is_some();
+        let (count, dim) = (CubeCount::Static(count(n_out, pw * 16 * tw), groups, 1), CubeDim::new_2d(32, (pw * px) as u32));
         let args = (w.clone().into_tensor_arg(), w2.unwrap_or(w).clone().into_tensor_arg(), x.clone().into_tensor_arg(), out.clone().into_tensor_arg());
         let (rows, terms, glu) = (m as u32, k as u32, w2.is_some());
         if out.dtype == DType::F16 {
-            tiles_kernel::launch::<f16, R>(&x.client, count, dim, args.0, args.1, args.2, args.3, rows, terms, codes.0, codes.1, glu, pw, px, tw, tx);
+            tiles_kernel::launch::<f16, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, px, tw, tx);
         } else {
-            tiles_kernel::launch::<f32, R>(&x.client, count, dim, args.0, args.1, args.2, args.3, rows, terms, codes.0, codes.1, glu, pw, px, tw, tx);
+            tiles_kernel::launch::<f32, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, px, tw, tx);
         }
     }
 
     type MakeRun = Box<dyn Fn() -> Box<dyn Fn(Config)> + Send>;
 
     /// One product, on the workgroup shape raced for it once per machine.
-    /// `x` f16, contiguous.
-    fn product<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
+    /// `x` f16, contiguous. `spans`: `w` and `w2` are stacks, and each run
+    /// of rows has its own weight of them ([`jobs_of`]).
+    fn product<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&Spans>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
         let [m, k] = x.meta.shape().dims::<2>();
         debug_assert_eq!(k % block_values(codes.0), 0);
         let out = empty_device_dtype(x.client.clone(), x.device.clone(), Shape::new([m, n_out]), to);
         let glu = w2.is_some();
-        let bucket = m.next_power_of_two();
+        // Grouped: the launches are as large as the runs.
+        let bucket = spans.map_or(m, |s| run_rows(s)).next_power_of_two();
         let shape = pick::Shape {
             kernel: "kq-tiles-v1",
             device: format!("{:?}", x.device),
-            dims: [k, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, 0, 0],
+            dims: [k, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, spans.map_or(0, |_| m.next_power_of_two()), 0],
         };
         let client = x.client.clone();
         let race = move |client: &ComputeClient<R>, t: &pick::Timer<'_>, run: &dyn Fn(Config)| {
@@ -477,7 +542,7 @@ mod cube_impl {
             }
             Some(best)
         };
-        let run = |c: Config| launch(x, w, w2, &out, codes, c);
+        let run = |c: Config| launch(x, w, w2, spans.map(|s| s.as_slice()), &out, codes, c);
         #[cfg(test)]
         if let Some(i) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             let all = candidates(bucket, glu);
@@ -487,9 +552,10 @@ mod cube_impl {
         let (c, _) = pick::pick(&shape, || candidates(bucket, glu)[0], &|t| race(&client, t, &run), || {
             let (lx, lw, lw2, lo) = (Like::new(x), Like::new(w), w2.map(Like::new), Like::new(&out));
             let bytes = lx.bytes() + lw.bytes() + lo.bytes() + lw2.as_ref().map_or(0, Like::bytes);
+            let spans = spans.cloned();
             let make: MakeRun = Box::new(move || {
-                let (x, w, w2, out) = (lx.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make());
-                Box::new(move |c| launch(&x, &w, w2.as_ref(), &out, codes, c))
+                let (x, w, w2, out, spans) = (lx.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make(), spans.clone());
+                Box::new(move |c| launch(&x, &w, w2.as_ref(), spans.as_ref().map(|s| s.as_slice()), &out, codes, c))
             });
             let client = client.clone();
             pick::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
@@ -499,22 +565,32 @@ mod cube_impl {
     }
 
     impl<R: CubeRuntime> TileGpuOps for CubeBackend<R> {
-        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self> {
+            if int {
+                let x = into_contiguous(x);
+                let terms = x.meta.shape()[1];
+                return int_tiles::product(&int_tiles::quantize(&x), terms, &w, None, None, (code, code), n_out, DType::F32);
+            }
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
-            product(&x, &w, None, (code, code), n_out, DType::F32)
+            product(&x, &w, None, None, (code, code), n_out, DType::F32)
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self> {
+            if int {
+                let x = into_contiguous(x);
+                let act = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), spans.as_ref(), (codes[0], codes[1]), outs[0], DType::F16);
+                return int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, spans.as_ref(), (codes[2], codes[2]), outs[1], DType::F32);
+            }
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
-            let act = product(&x, &gate, Some(&up), (codes[0], codes[1]), outs[0], DType::F16);
-            product(&act, &down, None, (codes[2], codes[2]), outs[1], DType::F32)
+            let act = product(&x, &gate, Some(&up), spans.as_ref(), (codes[0], codes[1]), outs[0], DType::F16);
+            product(&act, &down, None, spans.as_ref(), (codes[2], codes[2]), outs[1], DType::F32)
         }
     }
 }
 
 #[cfg(all(feature = "fusion", feature = "cuda"))]
 mod fusion_impl {
-    use super::TileGpuOps;
+    use super::{Spans, TileGpuOps};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_fusion::{
@@ -528,6 +604,8 @@ mod fusion_impl {
         desc: CustomOpIr,
         codes: [u32; 3],
         outs: [usize; 2],
+        spans: Option<Spans>,
+        int: bool,
         _b: core::marker::PhantomData<B>,
     }
     impl<B1: FusionBackend + TileGpuOps> Operation<B1::FusionRuntime> for Tiles<B1> {
@@ -537,30 +615,30 @@ mod fusion_impl {
             let w = handles.get_int_tensor::<B1>(&ins[1]);
             let y = if ins.len() == 4 {
                 let (up, down) = (handles.get_int_tensor::<B1>(&ins[2]), handles.get_int_tensor::<B1>(&ins[3]));
-                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs)
+                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs, self.spans.clone(), self.int)
             } else {
-                B1::kq_tiles(x, w, self.codes[0], self.outs[1])
+                B1::kq_tiles(x, w, self.codes[0], self.outs[1], self.int)
             };
             handles.register_float_tensor::<B1>(&self.desc.outputs[0].id, y);
         }
     }
 
     impl<B: FusionBackend + TileGpuOps> TileGpuOps for Fusion<B> {
-        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self> {
+        fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], n_out]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles", &[x.into_ir(), w.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], spans: None, int, _b: core::marker::PhantomData })
                 .output()
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2]) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], outs[1]]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles_swiglu", &[x.into_ir(), gate.into_ir(), up.into_ir(), down.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, spans, int, _b: core::marker::PhantomData })
                 .output()
         }
     }
@@ -568,7 +646,7 @@ mod fusion_impl {
 
 /// Tests pin the launch shape: its place in the raced list.
 #[cfg(all(test, feature = "cuda"))]
-static FORCE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+pub(super) static FORCE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
@@ -601,7 +679,7 @@ mod tests {
                 let xs = activations(m, inp);
                 for launch in 0..4 {
                     *FORCE.lock().unwrap() = Some(launch);
-                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g));
+                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g, false));
                     *FORCE.lock().unwrap() = None;
                     assert_eq!(y.len(), m * out);
                     for r in 0..m {
@@ -633,10 +711,91 @@ mod tests {
             let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
             for launch in 0..4 {
                 *FORCE.lock().unwrap() = Some(launch);
-                let got = host(swiglu(x.clone(), &g, &u, &d).expect("the shapes chain"));
+                let got = host(swiglu(x.clone(), &g, &u, &d, false).expect("the shapes chain"));
                 *FORCE.lock().unwrap() = None;
                 let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(worst <= 4e-3 * peak, "launch {launch}: {worst} of {peak}");
+            }
+        }
+    }
+
+    /// The integer tiles against the exact product: every kind, launch shape
+    /// and ragged size within what i8 activations cost (the bound of the
+    /// host's integer arms, relative RMS 0.02).
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_int_tiles_stay_close_to_exact() {
+        let device = crate::backend::cuda_device();
+        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352)] {
+            let out = 72;
+            let w = random_weight(kind, out, inp, 11);
+            let exact = w.dequantize_out_in();
+            let g = GpuWeight::upload(&w, &device);
+            for m in [2usize, 37, 130] {
+                let xs = activations(m, inp);
+                let want: Vec<f32> = (0..m * out).map(|i| (0..inp).map(|k| xs[i / out * inp + k] * exact[i % out * inp + k]).sum()).collect();
+                let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+                for launch in 0..12 {
+                    *FORCE.lock().unwrap() = Some(launch);
+                    let y = host(matmul(Tensor::from_data(TensorData::new(xs.clone(), [m, inp]), &device), &g, true));
+                    *FORCE.lock().unwrap() = None;
+                    let off = want.iter().zip(&y).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+                    assert!(off <= 0.02 * size, "{kind:?} {inp} m{m} launch {launch}: relative RMS {}", off / size);
+                }
+            }
+        }
+    }
+
+    /// The integer `SwiGLU` layer against the half arm's products.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_int_tiled_swiglu_stays_close_to_the_half_arm() {
+        let device = crate::backend::cuda_device();
+        let (inp, wide, m) = (512usize, 768usize, 67usize);
+        for [g, u, d] in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q4K], [Kind::Q80, Kind::Q80, Kind::Q80]] {
+            let up = |kind, out, inp, seed| GpuWeight::upload(&random_weight(kind, out, inp, seed), &device);
+            let (g, u, d) = (up(g, wide, inp, 1), up(u, wide, inp, 2), up(d, inp, wide, 3));
+            let x = Tensor::<2>::from_data(TensorData::new(activations(m, inp), [m, inp]), &device) * 0.1;
+            let want = host(d.half(burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone())));
+            let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for launch in 0..12 {
+                *FORCE.lock().unwrap() = Some(launch);
+                let got = host(swiglu(x.clone(), &g, &u, &d, true).expect("the shapes chain"));
+                *FORCE.lock().unwrap() = None;
+                let off = want.iter().zip(&got).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
+                assert!(off <= 0.03 * size, "launch {launch}: relative RMS {}", off / size);
+            }
+        }
+    }
+
+    /// A stack's experts in one launch per product answer as each does alone,
+    /// on either cores, whatever the sizes of their runs.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_stacked_tiles_are_the_experts_one_by_one() {
+        let device = crate::backend::cuda_device();
+        let (inp, wide, n) = (512usize, 256usize, 5usize);
+        for kinds in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q80]] {
+            let stack = |p: usize, out, inp| (0..n).map(|e| random_weight(kinds[p], out, inp, (10 * p + e) as u64 + 1)).collect::<Vec<_>>();
+            let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
+            let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());
+            // Slots out of order, one unused, a run of one row.
+            let spans: Spans = std::sync::Arc::new(vec![[3, 0, 70], [0, 70, 1], [4, 71, 9], [1, 80, 130]]);
+            let x = Tensor::<2>::from_data(TensorData::new(activations(210, inp), [210, inp]), &device) * 0.1;
+            for int in [false, true] {
+                for launch in 0..8 {
+                    *FORCE.lock().unwrap() = Some(launch);
+                    let got = host(swiglu_stacked(x.clone(), banks.each_ref().map(|b| &**b), std::sync::Arc::clone(&spans), int).expect("the shapes chain"));
+                    let alone = spans.iter().map(|&[e, from, len]| {
+                        let [g, u, d] = banks.each_ref().map(|b| b.member(e as usize));
+                        swiglu(x.clone().narrow(0, from as usize, len as usize), &g, &u, &d, int).expect("the shapes chain")
+                    });
+                    let want = host(Tensor::cat(alone.collect(), 0));
+                    *FORCE.lock().unwrap() = None;
+                    let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+                    let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+                    assert!(peak > 0.0 && worst <= 1e-5 * peak, "{kinds:?} int {int} launch {launch}: {worst} of {peak}");
+                }
             }
         }
     }

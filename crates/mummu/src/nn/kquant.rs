@@ -1689,8 +1689,9 @@ pub struct Site {
     /// shared by every site of the same shape, block kind and device (an
     /// expert bank's members, a model's repeated layers): the kernels'
     /// cost depends on nothing else, so one race answers for all of them.
-    /// 0..12: the exact arms; 12..24: with the half arm allowed.
-    route: Arc<[AtomicU8; 24]>,
+    /// 0..12: the exact arms; 12..24: with the f16 arms allowed; 24..36: with
+    /// the integer cores too.
+    route: Arc<[AtomicU8; 36]>,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
@@ -1722,17 +1723,17 @@ pub fn supported(device: &Device) -> bool {
 
 /// The prefill route table shared by sites of `w`'s shape and kind on
 /// `device` ([`Site::route`]).
-fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 24]> {
+fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 36]> {
     // Keyed by value (shape, kind) and by device equality — no Debug strings.
     type Key = (usize, usize, Kind);
-    type Row = Vec<(Device, Arc<[AtomicU8; 24]>)>;
+    type Row = Vec<(Device, Arc<[AtomicU8; 36]>)>;
     static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
     let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let row = m.entry((w.inp, w.out, w.kind)).or_default();
     if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
         return Arc::clone(r);
     }
-    let r: Arc<[AtomicU8; 24]> = Arc::default();
+    let r: Arc<[AtomicU8; 36]> = Arc::new([const { AtomicU8::new(0) }; 36]);
     row.push((device.clone(), Arc::clone(&r)));
     r
 }
@@ -1914,37 +1915,39 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
     if !native || g.shape() != u.shape() || d.w.inp != g.w.out || x.dims()[1] != g.w.inp {
         return None;
     }
-    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>) -> Option<Tensor<2>> {
+    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, int: bool) -> Option<Tensor<2>> {
         let _s = crate::prof::scope("kq.tiles.ffn");
-        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?)
+        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, int)
     }
+    // 0 without the integer cores, 1 with.
+    let int = crate::flex::switches::lossy_prefill() - 1;
     if crate::flex::switches::half_prefill_forced() {
-        return fused(&sites, x.clone());
+        return fused(&sites, x.clone(), int > 0);
     }
-    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
+    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, int: u8, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
         let held = std::cell::RefCell::new(None);
         let run = |c: super::launch::Config| {
-            *held.borrow_mut() = if c[0] == 1 {
-                fused(s, x.clone())
+            *held.borrow_mut() = if c[0] > 0 {
+                fused(s, x.clone(), c[0] == 2)
             } else {
                 Some(s[2].forward(burn::tensor::activation::silu(s[0].forward(x.clone())).mul(s[1].forward(x.clone()))))
             };
         };
-        let best = t.fastest([[1, 0, 0], [0, 0, 0]], 1, &run, &|| {
+        let best = t.fastest([[2, 0, 0], [1, 0, 0], [0, 0, 0]].into_iter().filter(|c| c[0] < 2 || int > 0), 1, &run, &|| {
             let _ = burn::tensor::Device::sync(&s[0].device);
         })?;
         if crate::auto::trace_on() {
-            eprintln!("[mummu] k-quant SwiGLU [{} x {}] m={}: {} {:.3} ms", s[0].w.inp, s[0].w.out, x.dims()[0], if best.0[0] == 1 { "one tiled op" } else { "three products" }, best.1);
+            eprintln!("[mummu] k-quant SwiGLU [{} x {}] m={}: {} {:.3} ms", s[0].w.inp, s[0].w.out, x.dims()[0], ["three products", "one tiled op", "one tiled integer op"][best.0[0] as usize], best.1);
         }
         Some(best)
     }
     let kinds = sites.iter().fold(0, |k, s| k * 8 + s.w.kind as usize);
     let shape = Shape {
-        kernel: "kq-swiglu-prefill-v1",
+        kernel: "kq-swiglu-prefill-v2",
         device: format!("{:?}", sites[0].device),
-        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), 0, 0, 0, 0],
+        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), usize::from(int), 0, 0, 0],
     };
-    let (c, _) = super::launch::pick(&shape, || [1, 0, 0], &|t| race(&sites, x, t), || {
+    let (c, _) = super::launch::pick(&shape, || [1 + u32::from(int), 0, 0], &|t| race(&sites, x, int, t), || {
         // A waiting race keeps no weight alive.
         let weak = sites.each_ref().map(Arc::downgrade);
         let rows = x.dims();
@@ -1954,11 +1957,11 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
             race: Box::new(move |t| {
                 let s = [weak[0].upgrade()?, weak[1].upgrade()?, weak[2].upgrade()?];
                 let x = Tensor::ones(rows, (&s[0].device, crate::backend::float_dtype(&s[0].device)));
-                race(&s, &x, t)
+                race(&s, &x, int, t)
             }),
         }
     });
-    if c[0] == 1 { fused(&sites, x.clone()) } else { None }
+    if c[0] > 0 { fused(&sites, x.clone(), c[0] == 2) } else { None }
 }
 
 /// The race key of a host site's prefill route (an accelerator's:
@@ -2067,15 +2070,16 @@ impl Site {
         // its verdicts live in their own route slots (the exact arms'
         // race never sees it).
         let half = self.gpu.is_some() && crate::flex::switches::half_prefill_on() && (self.tiled() || self.half_fits());
-        if half && crate::flex::switches::half_prefill_forced() {
-            return self.on_route(if self.tiled() { 5 } else { 4 }, x);
+        let half = if half { crate::flex::switches::lossy_prefill() } else { 0 };
+        if half > 0 && crate::flex::switches::half_prefill_forced() {
+            return self.on_route(if self.tiled() { 4 + u32::from(half) } else { 4 }, x);
         }
-        let slot = if half { b + 12 } else { b };
+        let slot = b + 12 * usize::from(half);
         match self.route[slot].load(Ordering::Relaxed) {
             1 => self.integer(x),
             2 => self.dequantized(x),
             3 => self.panels(x),
-            r @ (4 | 5) => self.on_route(u32::from(r), x),
+            r @ (4..=6) => self.on_route(u32::from(r), x),
             _ if self.gpu.is_some() => self.accelerator_route(x, b, half),
             _ => {
                 let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
@@ -2151,15 +2155,16 @@ impl Site {
     /// runs the tiled arm where that is allowed (one kernel to compile), else
     /// the integer arm, compiled for the decode step already; the others'
     /// matmul is several kernels to compile and tune.
-    fn accelerator_route(&self, x: Tensor<2>, b: usize, half: bool) -> Tensor<2> {
+    fn accelerator_route(&self, x: Tensor<2>, b: usize, half: u8) -> Tensor<2> {
         use super::launch::{Config, Later, Shape, Timer};
-        fn race(s: &Site, x: &Tensor<2>, half: bool, t: &Timer<'_>) -> Option<(Config, f64)> {
+        fn race(s: &Site, x: &Tensor<2>, half: u8, t: &Timer<'_>) -> Option<(Config, f64)> {
             // Outputs live until after the sync: a fusion backend may drop
             // work whose result is never held.
             let held = std::cell::RefCell::new(None);
-            let arms = [1u32, 2, 4, 5].into_iter().filter(|a| match a {
-                4 => half && s.half_fits(),
-                5 => half && s.tiled(),
+            let arms = [1u32, 2, 4, 5, 6].into_iter().filter(|a| match a {
+                4 => half > 0 && s.half_fits(),
+                5 => half > 0 && s.tiled(),
+                6 => half > 1 && s.tiled(),
                 _ => true,
             });
             let arms = arms.map(|a| [a, 0, 0]);
@@ -2167,7 +2172,7 @@ impl Site {
                 let _ = burn::tensor::Device::sync(&s.device);
             })?;
             if crate::auto::trace_on() {
-                let arm = ["", "integer", "dequantized", "", "half", "tiled half"][best.0[0] as usize];
+                let arm = ["", "integer", "dequantized", "", "half", "tiled half", "tiled integer"][best.0[0] as usize];
                 eprintln!("[mummu] k-quant prefill [{} x {}] m={}: {arm} {:.3} ms", s.w.inp, s.w.out, x.dims()[0], best.1);
             }
             Some(best)
@@ -2177,7 +2182,7 @@ impl Site {
             device: format!("{:?}", self.device),
             dims: [self.w.inp, self.w.out, self.w.kind as usize, b, usize::from(half), 0, 0, 0],
         };
-        let (c, raced) = super::launch::pick(&shape, || [if half && self.tiled() { 5 } else { 1 }, 0, 0], &|t| race(self, &x, half, t), || {
+        let (c, raced) = super::launch::pick(&shape, || [if half > 0 && self.tiled() { 4 + u32::from(half) } else { 1 }, 0, 0], &|t| race(self, &x, half, t), || {
             // A waiting race keeps no weight alive.
             let find = registry().read().ok().and_then(|r| r.iter().find(|(_, s)| std::ptr::eq(&***s, self)).map(|(_, s)| Arc::downgrade(s)));
             let (rows, inp) = (x.dims()[0], self.w.inp);
@@ -2192,7 +2197,7 @@ impl Site {
             }
         });
         if raced {
-            self.route[if half { b + 12 } else { b }].store(u8::try_from(c[0]).unwrap_or(1), Ordering::Relaxed);
+            self.route[b + 12 * usize::from(half)].store(u8::try_from(c[0]).unwrap_or(1), Ordering::Relaxed);
         }
         self.on_route(c[0], x)
     }
@@ -2201,7 +2206,8 @@ impl Site {
         match route {
             2 => self.dequantized(x),
             4 => self.half(x),
-            5 => self.tiles(x),
+            5 => self.tiles(x, false),
+            6 => self.tiles(x, true),
             _ => self.integer(x),
         }
     }
@@ -2344,11 +2350,11 @@ impl Site {
     }
 
     /// The half arm unpacked inside the multiply: the same rounding, and no
-    /// weight-sized transient.
-    fn tiles(&self, x: Tensor<2>) -> Tensor<2> {
-        let _s = crate::prof::scope("kq.tiles");
+    /// weight-sized transient. `int`: on the integer cores, `x` in i8.
+    fn tiles(&self, x: Tensor<2>, int: bool) -> Tensor<2> {
+        let _s = crate::prof::scope(if int { "kq.tiles.int" } else { "kq.tiles" });
         match &self.gpu {
-            Some(g) => super::tile_gpu::matmul(x, g),
+            Some(g) => super::tile_gpu::matmul(x, g, int),
             None => self.dequantized(x),
         }
     }

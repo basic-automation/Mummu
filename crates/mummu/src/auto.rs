@@ -538,8 +538,9 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// (they were silently missing on a tuned pool), and a
 /// non-finite row is infinitely wrong (it scored as no loss). v21: that judge
 /// with `gpu-prefill-half`, whose arm is forced on in every judged run, and
-/// main's host prefill arms.
-pub const KNOBS_KEY: &str = "knobs-v22";
+/// main's host prefill arms. v23: that switch has a third setting, the
+/// integer tensor cores.
+pub const KNOBS_KEY: &str = "knobs-v23";
 
 pub(crate) fn trace_on() -> bool {
     std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "trace")
@@ -1473,6 +1474,7 @@ pub fn tune_graph(
     // And on an accelerator, whether decode replays the captured static
     // step (`capture::generate_auto`) or runs the ordinary one.
     if !crate::backend::is_flex(device) {
+        tune_device_batch(graph, id, &prompt, device, true)?;
         crate::onboard::static_step::tune(graph, id, &prompt, 16, device)?;
     }
     Ok(picks)
@@ -1499,6 +1501,8 @@ fn tune_graph_settings(
         // On the knobs as picked: the prefill arms decide what a row costs.
         tune_micro_batch(graph, id, prompt, device)?;
         tune_team(graph, id, prompt, device)?;
+    } else {
+        tune_device_batch(graph, id, prompt, device, false)?;
     }
     // Then speculation's lossy acceptance, on the weights as tuned.
     crate::spec::tune_acceptance(&*graph, id, prompt, device)?;
@@ -1673,7 +1677,6 @@ fn tune_micro_batch(
     device: &burn::tensor::Device,
 ) -> Result<(), String> {
     use crate::flex::switches::MICRO_BATCH_STEPS as STEPS;
-    use crate::models::CausalLm as _;
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
@@ -1689,7 +1692,45 @@ fn tune_micro_batch(
             return Ok(());
         }
     }
-    let long: Vec<u32> = prompt.iter().copied().cycle().take(STEPS[STEPS.len() - 1]).collect();
+    let i = race_batches(graph, prompt, device, &STEPS, &|n| graph.host.set_micro_batch(n))?;
+    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
+    Ok(())
+}
+
+/// The accelerator's prompt micro-batch
+/// ([`crate::flex::switches::DEVICE_BATCH_STEPS`]): the pick this machine has
+/// for the weights, else with `may_race` the race [`tune_micro_batch`] runs.
+/// A model whose weights are not all on the card keeps its placement's piece
+/// size.
+fn tune_device_batch(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    may_race: bool,
+) -> Result<(), String> {
+    use crate::flex::switches::DEVICE_BATCH_STEPS as STEPS;
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || crate::onboard::place::split(graph) {
+        return Ok(());
+    }
+    let key = format!("device-batch-v1-{id}-{}", crate::persist::machine_fingerprint());
+    if let Some(n) = crate::persist::read(&key).and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| STEPS.contains(n)) {
+        graph.host.set_device_batch(n);
+        return Ok(());
+    }
+    if may_race {
+        let i = race_batches(graph, prompt, device, &STEPS, &|n| graph.host.set_device_batch(n))?;
+        crate::persist::write(&key, &STEPS[i].to_string());
+    }
+    Ok(())
+}
+
+/// Race `steps` as the prompt micro-batch `set` sets, on a prompt of the last
+/// one; the winner is left set.
+fn race_batches(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::tensor::Device, steps: &[usize], set: &dyn Fn(usize)) -> Result<usize, String> {
+    use crate::models::CausalLm as _;
+    let long: Vec<u32> = prompt.iter().copied().cycle().take(*steps.last().expect("steps")).collect();
     let run = |ids: &[u32]| -> Result<f64, String> {
         let t = std::time::Instant::now();
         let mut c = graph.new_cache();
@@ -1697,28 +1738,27 @@ fn tune_micro_batch(
         Ok(t.elapsed().as_secs_f64())
     };
     // Warm: the kernel races each batch size runs on first use.
-    for n in STEPS {
-        graph.host.set_micro_batch(n);
+    for &n in steps {
+        set(n);
         run(&long)?;
     }
-    let mut times = [f64::MAX; STEPS.len()];
+    let mut times = vec![f64::MAX; steps.len()];
     for round in 0..2 {
         let best = times.iter().copied().fold(f64::MAX, f64::min);
-        for (n, t) in STEPS.iter().zip(&mut times) {
+        for (&n, t) in steps.iter().zip(&mut times) {
             if round > 0 && *t > best * (1.0 + RACE_CLEAR_GAP) {
                 continue;
             }
-            graph.host.set_micro_batch(*n);
+            set(n);
             *t = t.min(run(&long)?);
         }
     }
-    let i = (0..STEPS.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
-    graph.host.set_micro_batch(STEPS[i]);
+    let i = (0..steps.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
+    set(steps[i]);
     if trace_on() {
-        eprintln!("auto: graph prompt micro-batch {:?} -> {}", STEPS.iter().zip(&times).collect::<Vec<_>>(), STEPS[i]);
+        eprintln!("auto: graph prompt micro-batch {:?} -> {}", steps.iter().zip(&times).collect::<Vec<_>>(), steps[i]);
     }
-    crate::persist::write(&key, &format!("{}{}", STEPS[i], if busy { " busy" } else { "" }));
-    Ok(())
+    Ok(i)
 }
 
 /// Prompt length the prefill pool is raced on.
