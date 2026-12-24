@@ -942,6 +942,22 @@ mod tests {
         assert_eq!(plan(1 << 20).0, 0, "a lasting pattern");
     }
 
+    /// The time this thread has computed for: other work on the machine does
+    /// not count, as it does on a clock.
+    #[cfg(target_os = "linux")]
+    fn thread_time() -> std::time::Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: the call only writes the `timespec` it is given.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut t) }, 0);
+        std::time::Duration::new(t.tv_sec.try_into().expect("not negative"), t.tv_nsec.try_into().expect("below a second"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn thread_time() -> std::time::Duration {
+        static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
+    }
+
     /// Any subset that fits, priced by the same costs, is no better than
     /// what the solver returned; 40 rows solve in milliseconds.
     #[test]
@@ -950,9 +966,9 @@ mod tests {
         let rows: Vec<Row> = (0..40).map(|l| Row { unit_bytes: unit, ..skewed(64, 8, 20, 0.6, l) }).collect();
         let r = Rates { full_s: 0.3e-3, host_s: 2.5e-3, mixed: [0.5e-3, 0.0, 0.25e-3] };
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[10 << 30] };
-        let t = std::time::Instant::now();
+        let t = thread_time();
         let plan = p.solve(Arm::Mixed, &[r]);
-        let took = t.elapsed();
+        let took = thread_time() - t;
         let used = held_bytes(&plan.rows, &rows, 0);
         assert!(used <= 10 << 30 && used > (10 << 30) - (64 / 16) * unit * 2, "{used}");
         for arm in [Arm::Whole, Arm::Hot, Arm::Host] {
