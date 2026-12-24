@@ -883,6 +883,9 @@ pub struct ExpertPool {
     seq_cost: Vec<[[std::sync::atomic::AtomicU64; 5]; 8]>,
     /// The device-routed race ([`Self::run_routed_device`]).
     grouped: GroupedRace,
+    /// From how many rows on an expert that is not resident is worth a copy
+    /// on the card for the batch.
+    lending: Lending,
     /// See [`Self::moves`].
     pub(super) moves: std::sync::atomic::AtomicU64,
 }
@@ -929,6 +932,7 @@ impl ExpertPool {
             seq_cost: (0..slots.len()).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)))).collect(),
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
+            lending: Lending::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
                 .into_iter()
@@ -2154,21 +2158,58 @@ impl ExpertPool {
     /// [`Self::run_layer`], `host` being `xt`'s values when the caller read
     /// them along with the routing.
     fn run_layer_read(&self, layer: usize, xt: Tensor<2>, routing: &Routing, host: Option<Vec<f32>>) -> Tensor<2> {
-        use super::residency::Routed;
         use std::sync::atomic::Ordering;
+        let [bt, _] = xt.dims();
+        for (e, (rows, _)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
+            self.hits[layer][e].fetch_add(rows.len() as u64, Ordering::Relaxed);
+        }
+        self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
+        let device = xt.device();
+        // The rows a prompt has for experts that are not on its card.
+        let away: usize = if bt > 1 && super::kquant::supported(&device) && !experts_only() && !super::refarith::enabled() {
+            let bank = self.bank(layer);
+            routing.per_expert.iter().enumerate().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).map(|(_, (rows, _))| rows.len()).sum()
+        } else {
+            0
+        };
+        if away == 0 {
+            return self.run_layer_lending(layer, xt, routing, host, None);
+        }
+        self.lending.pick(bt, away, |least, timed| {
+            let y = self.run_layer_lending(layer, xt, routing, host, least);
+            if timed {
+                y.device().flush();
+                let _ = Device::sync(&device);
+            }
+            y
+        })
+    }
+
+    /// [`Self::run_layer_read`] with the experts that are not resident and
+    /// have `least` rows or more on copies lent to the card (`None`: all of
+    /// them where they are).
+    pub(super) fn run_layer_lending(&self, layer: usize, xt: Tensor<2>, routing: &Routing, host: Option<Vec<f32>>, least: Option<usize>) -> Tensor<2> {
+        use super::residency::Routed;
         let [bt, h] = xt.dims();
         let device = xt.device();
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
-        for (e, (rows, _)) in &active {
-            self.hits[layer][*e].fetch_add(rows.len() as u64, Ordering::Relaxed);
-        }
-        self.counted[layer].fetch_add(bt as u64, Ordering::Relaxed);
         let bank = self.bank(layer);
         let away: Vec<Routed<'_>> = active.iter().filter(|(e, _)| bank.as_ref().is_none_or(|b| b.slot(*e).is_none())).copied().collect();
         if away.is_empty()
             && let Some(y) = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active))
         {
             return crate::backend::move_to(y, &device);
+        }
+        let (guests, stay): (Vec<Routed<'_>>, Vec<Routed<'_>>) = away.iter().partition(|(_, (rows, _))| least.is_some_and(|n| rows.len() >= n));
+        // Nothing for the host to do: its copy of the input is not needed.
+        if stay.is_empty()
+            && !guests.is_empty()
+            && let Some(there) = {
+                let here = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active));
+                self.run_lent(layer, &xt, &guests).map(|y| here.into_iter().fold(y, |y, r| y.add(crate::backend::move_to(r, &device))))
+            }
+        {
+            return there;
         }
         let homes: Vec<std::sync::Arc<dyn ExpertExec>> = away.iter().map(|(e, _)| self.home(layer, *e)).collect();
         // Homes on the caller's own accelerator: nothing comes to the host.
@@ -2183,6 +2224,17 @@ impl ExpertPool {
             xt.clone().into_data().convert::<f32>().try_to_vec::<f32>().expect("MoE input read back")
         });
         let on_device = bank.as_ref().and_then(|b| Self::start_residents(b, &xt, &active));
+        let lent = (!guests.is_empty()).then(|| self.run_lent(layer, &xt, &guests)).flatten();
+        let (away, homes) = if lent.is_some() {
+            let homes = stay.iter().map(|(e, _)| self.home(layer, *e)).collect();
+            (stay, homes)
+        } else {
+            (away, homes)
+        };
+        let on_device = match (on_device, lent) {
+            (Some(r), Some(y)) => Some(y.add(crate::backend::move_to(r, &device))),
+            (r, y) => y.or(r),
+        };
         let out = {
             let _s = crate::prof::scope("moe.home");
             Self::run_homes(&host, [bt, h], &away, &homes, &device)
@@ -2350,6 +2402,76 @@ impl Quicker {
     }
 }
 
+/// How many rows of a batch an expert that is not resident needs before its
+/// copy to the card and its run there beat the host's run at home: learned
+/// from the batches themselves, by their size. Every way answers a few of
+/// them, timed to the end; then the fastest does, and one call in
+/// [`Self::RETIME`] times it or a neighbour again, so the choice follows the
+/// machine and the residents.
+#[derive(Default)]
+struct Lending {
+    /// Per log2 of a batch's rows: the calls, and every way's faded
+    /// nanoseconds per row that had to go somewhere.
+    sizes: std::sync::Mutex<std::collections::HashMap<u32, (u64, [f64; Lending::WAYS])>>,
+}
+
+impl Lending {
+    /// Nobody, then those with 64 rows or more, 32, ... 1.
+    const WAYS: usize = 8;
+    /// Calls that go round every way: the first round builds kernels.
+    const ROUNDS: u64 = 3 * Self::WAYS as u64;
+    const RETIME: u64 = 32;
+
+    const fn least(way: usize) -> Option<usize> {
+        if way == 0 { None } else { Some(1 << (Self::WAYS - 1 - way)) }
+    }
+
+    fn fastest(ns: &[f64; Self::WAYS]) -> usize {
+        (0..Self::WAYS).min_by(|&a, &b| ns[a].total_cmp(&ns[b])).unwrap_or(0)
+    }
+
+    /// The way call `n` goes, and whether it is timed.
+    fn way(n: u64, ns: &[f64; Self::WAYS]) -> (usize, bool) {
+        if n < Self::ROUNDS {
+            return (usize::try_from(n).unwrap_or(0) % Self::WAYS, true);
+        }
+        let best = Self::fastest(ns);
+        match (n % Self::RETIME, n / Self::RETIME % 3) {
+            (0, 0) => (best, true),
+            (0, 1) => (best.saturating_sub(1), true),
+            (0, _) => ((best + 1).min(Self::WAYS - 1), true),
+            _ => (best, false),
+        }
+    }
+
+    /// Run a batch of `rows` of which `away` go to experts that are not
+    /// resident by the way the calls before it speak for: `f` is given the
+    /// fewest rows of an expert to lend, and whether to wait for the device.
+    fn pick<R>(&self, rows: usize, away: usize, f: impl FnOnce(Option<usize>, bool) -> R) -> R {
+        let of = || self.sizes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let size = rows.max(1).ilog2();
+        let (n, (way, timed)) = {
+            let mut m = of();
+            let (calls, ns) = m.entry(size).or_insert((0, [f64::INFINITY; Self::WAYS]));
+            *calls += 1;
+            (*calls - 1, Self::way(*calls - 1, ns))
+        };
+        let t = std::time::Instant::now();
+        let y = f(Self::least(way), timed);
+        if timed && n >= Self::WAYS as u64 {
+            let took = t.elapsed().as_nanos() as f64 / away.max(1) as f64;
+            let mut m = of();
+            if let Some((_, ns)) = m.get_mut(&size) {
+                ns[way] = if ns[way].is_finite() { ns[way].mul_add(0.75, took * 0.25) } else { took };
+                if crate::auto::trace_on() && n + 1 == Self::ROUNDS {
+                    eprintln!("[mummu] experts away, batches of {rows}: us a row at home {:.1}, lent from 64 rows on .. from 1 {:.1?} -> {:?}", ns[0] / 1e3, ns[1..].iter().map(|v| v / 1e3).collect::<Vec<_>>(), Self::least(Self::fastest(ns)));
+                }
+            }
+        }
+        y
+    }
+}
+
 /// The pinned CPU pool expert work runs on: one worker per CPU, fastest
 /// first ([`crate::backend::cpus_ranked`]), built once.
 fn expert_cpu_pool() -> &'static rayon::ThreadPool {
@@ -2461,6 +2583,27 @@ mod tests {
     use super::*;
     use burn::tensor::TensorData;
     use mummu_num::f32_from_usize;
+
+    /// Which experts are lent to the card follows the clock: every way is
+    /// tried, the fastest answers, and it changes when the machine does.
+    #[test]
+    fn lending_goes_the_way_that_was_fastest() {
+        let mut ns = [f64::INFINITY; Lending::WAYS];
+        for n in Lending::WAYS as u64..Lending::ROUNDS {
+            let (way, timed) = Lending::way(n, &ns);
+            assert!(timed);
+            ns[way] = if Lending::least(way) == Some(8) { 1.0 } else { 5.0 };
+        }
+        assert!(ns.iter().all(|v| v.is_finite()), "every way had its turn");
+        assert_eq!(Lending::least(Lending::way(Lending::ROUNDS + 1, &ns).0), Some(8));
+        assert!(!Lending::way(Lending::ROUNDS + 1, &ns).1, "no wait once it is known");
+        // Its neighbours are looked at again, and win when they are faster now.
+        let again: std::collections::BTreeSet<usize> = (Lending::ROUNDS..400).map(|n| Lending::way(n, &ns)).filter(|w| w.1).map(|w| w.0).collect();
+        assert_eq!(again.into_iter().map(Lending::least).collect::<Vec<_>>(), [Some(16), Some(8), Some(4)]);
+        ns[Lending::fastest(&ns) + 1] = 0.5;
+        assert_eq!(Lending::least(Lending::way(401, &ns).0), Some(4));
+        assert_eq!((Lending::least(0), Lending::least(Lending::WAYS - 1)), (None, Some(1)));
+    }
 
     /// A host Q8 expert copied onto the GPU (a row bank)
     /// computes what the host computes. Moving the packed Q8 tensor across

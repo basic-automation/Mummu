@@ -327,6 +327,52 @@ impl ExpertPool {
         Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, bytes })
     }
 
+    /// Copies of the experts `which` of `layer` on `device` for one batch of
+    /// rows, as few stacks as the allocator's slices allow. `None`: they are
+    /// not file blocks, or `device` has no kernels for them.
+    fn lend(&self, layer: usize, which: &[usize], device: &Device) -> Option<impl Iterator<Item = RowBank> + '_> {
+        let n = self.routed_len(layer);
+        if !super::kquant::supported(device) || which.iter().any(|&e| e >= n) {
+            return None;
+        }
+        let homes: Vec<Arc<dyn ExpertExec>> = which.iter().map(|&e| self.home(layer, e)).collect();
+        let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>()?;
+        if !sites.iter().flatten().all(|s| s.is_native()) {
+            return None;
+        }
+        let largest = homes.iter().map(|h| h.device_bytes()).max()?.max(1);
+        // A third of an expert's bytes is about one of its three products.
+        let each = crate::backend::largest_slice(device).map_or(which.len(), |s| usize::try_from(3 * s / largest / 2).unwrap_or(usize::MAX)).max(1);
+        let jobs: Vec<_> = which.iter().copied().zip(homes).zip(sites).collect();
+        let (device, mut from) = (device.clone(), 0);
+        Some(std::iter::from_fn(move || {
+            let part = jobs.get(from..(from + each).min(jobs.len())).filter(|p| !p.is_empty())?;
+            from += part.len();
+            let mut guard = SiteGuard::default();
+            let mut put = |p: usize| super::kquant::lent(&part.iter().map(|(_, s)| Arc::clone(&s[p])).collect::<Vec<_>>(), &device, &mut guard).expect("the experts of a row are alike");
+            let ((gb, g), (ub, u), (db, d)) = (put(0), put(1), put(2));
+            let guard = Arc::new(guard);
+            let mut slot_of = vec![None; n];
+            let mut slots = Vec::with_capacity(part.len());
+            for (((((e, h), _), gate), up), down) in part.iter().zip(g).zip(u).zip(d) {
+                slot_of[*e] = u16::try_from(slots.len()).ok();
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down }, device.clone(), h.tier(), h.device_bytes());
+                x.sites = Arc::clone(&guard);
+                slots.push(Arc::new(x) as Arc<dyn ExpertExec>);
+            }
+            let bytes = part.iter().map(|((_, h), _)| h.device_bytes()).sum();
+            Some(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: Some([gb, ub, db]), bytes })
+        }))
+    }
+
+    /// `Σ w·expert(x)` over `away`, experts that are not resident, on copies
+    /// lent to `xt`'s device for this batch. `None`: they cannot be.
+    pub(super) fn run_lent(&self, layer: usize, xt: &Tensor<2>, away: &[Routed<'_>]) -> Option<Tensor<2>> {
+        let _s = crate::prof::scope("moe.lend");
+        let which: Vec<usize> = away.iter().map(|(e, _)| *e).collect();
+        self.lend(layer, &which, &xt.device())?.filter_map(|b| Self::start_residents(&b, xt, away)).reduce(Tensor::add)
+    }
+
     /// Bytes all rows hold on devices.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
@@ -389,6 +435,53 @@ mod tests {
     use super::*;
     use crate::nn::kquant::{Kind, KQuantWeight, bank_params};
     use crate::nn::moe::Routing;
+
+    /// A prompt's rows answer the same whether the experts that are not
+    /// resident run at home or on copies lent to the card, however many rows
+    /// one has to have for that, and nothing stays on the card.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_lent_experts_answer_as_at_home() {
+        let (n, hidden, mid, rows) = (8usize, 512usize, 256usize, 64usize);
+        let host = crate::backend::cpu_device();
+        let gpu = crate::backend::cuda_device();
+        let bank = |kind: Kind, out: usize, inp: usize| {
+            let w = KQuantWeight::new(kind, n * out, inp, crate::nn::kquant::tests::blocks(kind, n * out, inp)).unwrap();
+            bank_params(&w, n, "lend-test")
+        };
+        let (g, u, d) = (bank(Kind::Q5K, mid, hidden), bank(Kind::Q5K, mid, hidden), bank(Kind::Q6K, hidden, mid));
+        let tier = crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 };
+        let row: Vec<Arc<dyn ExpertExec>> = g
+            .into_iter()
+            .zip(u)
+            .zip(d)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .collect();
+        let pool = ExpertPool::new(vec![row]);
+        let x: Vec<f32> = (0..rows * hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        let xt = Tensor::<2>::from_data(TensorData::new(x, [rows, hidden]), (&gpu, DType::F32));
+        // Expert e gets every (e + 1)-th row: many rows here, few there.
+        let mut routing = Routing { tokens: rows, per_expert: vec![(Vec::new(), Vec::new()); n] };
+        for (e, (r, w)) in routing.per_expert.iter_mut().enumerate() {
+            r.extend((0..rows as i32).step_by(e + 1));
+            w.extend((0..r.len()).map(|i| 0.1 + (i % 7) as f32 / 10.0));
+        }
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        pool.set_resident(0, &[1, 4], &gpu).unwrap();
+        let want = read(pool.run_layer_lending(0, xt.clone(), &routing, None, None));
+        for least in [1, 16, 40] {
+            let got = read(pool.run_layer_lending(0, xt.clone(), &routing, None, Some(least)));
+            let (num, den) = got.iter().zip(&want).fold((0f32, 0f32), |(n, d), (a, b)| (n + (a - b) * (a - b), d + b * b));
+            assert!((num / den).sqrt() < 2e-2, "from {least} rows on: {}", (num / den).sqrt());
+        }
+        assert_eq!(pool.bank(0).unwrap().experts(), [1, 4], "residents stay the residents");
+        // And by the timed choice, whatever it picks.
+        for _ in 0..40 {
+            let got = read(pool.run_layer(0, xt.clone(), &routing));
+            let (num, den) = got.iter().zip(&want).fold((0f32, 0f32), |(n, d), (a, b)| (n + (a - b) * (a - b), d + b * b));
+            assert!((num / den).sqrt() < 2e-2, "{}", (num / den).sqrt());
+        }
+    }
 
     /// A row whose residents are exchanged in place answers as it does from
     /// home, by either path, and a reader of the old table sees the new one.
