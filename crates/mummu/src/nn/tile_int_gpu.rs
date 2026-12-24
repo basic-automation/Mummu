@@ -23,8 +23,7 @@ use half::f16;
 
 use super::kquant_gpu::block_words;
 use super::launch::{self as pick, Like};
-use super::tile_gpu::Spans;
-use super::tile_gpu::cube_impl::{jobs_of, run_rows};
+use super::tile_gpu::cube_impl::Group;
 
 /// Terms per step: one block of `x` codes, one k-quant block of a row.
 const STEP: usize = 256;
@@ -218,6 +217,7 @@ fn int_kernel<O: Float>(
     w2: &Tensor<u32>,
     q: &Tensor<Vector<u32, Const<2>>>,
     jobs: &Tensor<u32>,
+    table: &Tensor<u32>,
     out: &mut Tensor<O>,
     rows: u32,
     terms: u32,
@@ -225,6 +225,7 @@ fn int_kernel<O: Float>(
     #[comptime] code2: u32,
     #[comptime] glu: bool,
     #[comptime] grouped: bool,
+    #[comptime] through: bool,
     #[comptime] pw: usize,
     #[comptime] tw: usize,
     #[comptime] tx: usize,
@@ -250,7 +251,12 @@ fn int_kernel<O: Float>(
     }
     let n_units = comptime!(pw * 32);
     let tiles = comptime!(if glu { 2 * tw } else { tw });
-    let steps = terms.div_ceil(STEP);
+    // Records of a row, and the steps of a job (none for one without a run).
+    let recs = terms.div_ceil(STEP);
+    let mut steps = recs;
+    if x0 >= rows {
+        steps = 0;
+    }
     let stage_len = comptime!(8 * tx * REC);
     let mut xs = Shared::<[Vector<u32, Const<2>>]>::new_slice(comptime!(8 * tx * REC));
 
@@ -268,6 +274,17 @@ fn int_kernel<O: Float>(
         part.push(Array::<f32>::new(4usize));
     }
 
+    // The rows of `x` this workgroup stages.
+    let mut from = Shared::<[u32]>::new_slice(comptime!(if through { 8 * tx } else { 1 }));
+    if comptime!(through) {
+        let mut e = unit;
+        while e < comptime!(8 * tx) {
+            if x0 + e < rows {
+                from[e] = table[x0 + e];
+            }
+            e += n_units;
+        }
+    }
     let mut step = 0usize;
     while step < steps {
         let mut raw = Array::<u32>::new(comptime!(2 * tw * (raw_words(code) + if glu { raw_words(code2) } else { 0 })));
@@ -290,7 +307,11 @@ fn int_kernel<O: Float>(
             let r = x0 + e / REC;
             let mut v = Vector::<u32, Const<2>>::new(0u32);
             if r < rows {
-                v = q[(r * steps + step) * REC + e % REC];
+                let mut row = r;
+                if comptime!(through) {
+                    row = usize::cast_from(from[e / REC]);
+                }
+                v = q[(row * recs + step) * REC + e % REC];
             }
             xs[e] = v;
             e += n_units;
@@ -452,19 +473,20 @@ fn candidates(m: usize, glu: bool) -> Vec<pick::Config> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch<R: CubeRuntime>(q: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&[[u32; 3]]>, out: &CubeTensor<R>, terms: usize, codes: (u32, u32), c: pick::Config) {
+fn launch<R: CubeRuntime>(q: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, group: Option<&Group<R>>, out: &CubeTensor<R>, terms: usize, codes: (u32, u32), c: pick::Config) {
     let [m, n_out] = out.meta.shape().dims::<2>();
     let [pw, tw, tx] = c.map(|v| v as usize);
     let count = |n: usize, by: usize| u32::try_from(n.div_ceil(by)).expect("tiles fit u32");
-    let (groups, jobs) = spans.map_or_else(|| (count(m, 8 * tx), w.clone()), |s| jobs_of(q, s, 8 * tx, n_out));
-    let grouped = spans.is_some();
+    let (groups, jobs) = group.map_or_else(|| (count(m, 8 * tx), w.clone()), |g| g.jobs(8 * tx, n_out));
+    let (grouped, through) = (group.is_some(), group.is_some_and(|g| g.through));
+    let table = group.map_or(w, |g| &g.table).clone().into_tensor_arg();
     let (count, dim) = (CubeCount::Static(count(n_out, pw * 16 * tw), groups, 1), CubeDim::new_2d(32, c[0]));
     let args = (w.clone().into_tensor_arg(), w2.unwrap_or(w).clone().into_tensor_arg(), q.clone().into_tensor_arg(), out.clone().into_tensor_arg());
     let (rows, terms, glu) = (m as u32, terms as u32, w2.is_some());
     if out.dtype == DType::F16 {
-        int_kernel::launch::<f16, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, tw, tx);
+        int_kernel::launch::<f16, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, tw, tx);
     } else {
-        int_kernel::launch::<f32, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, tw, tx);
+        int_kernel::launch::<f32, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, tw, tx);
     }
 }
 
@@ -489,15 +511,16 @@ pub(super) fn quantize<R: CubeRuntime>(x: &CubeTensor<R>) -> CubeTensor<R> {
 /// One product of `q` ([`quantize`]d rows of `terms` values), on the
 /// workgroup shape raced for it once per machine.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn product<R: CubeRuntime>(q: &CubeTensor<R>, terms: usize, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&Spans>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
-    let m = q.meta.shape()[0];
+pub(super) fn product<R: CubeRuntime>(q: &CubeTensor<R>, terms: usize, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, group: Option<&Group<R>>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
+    let m = group.map_or(q.meta.shape()[0], |g| g.rows);
     let out = empty_device_dtype(q.client.clone(), q.device.clone(), Shape::new([m, n_out]), to);
     let glu = w2.is_some();
-    let bucket = spans.map_or(m, |s| run_rows(s)).next_power_of_two();
+    let bucket = group.map_or(m, Group::run_rows).next_power_of_two();
+    let [whole, through] = group.map_or([0; 2], Group::dims);
     let shape = pick::Shape {
         kernel: "kq-int-tiles-v1",
         device: format!("{:?}", q.device),
-        dims: [terms, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, spans.map_or(0, |_| m.next_power_of_two()), 0],
+        dims: [terms, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, whole, through],
     };
     let client = q.client.clone();
     let race = move |client: &ComputeClient<R>, t: &pick::Timer<'_>, run: &dyn Fn(pick::Config)| {
@@ -515,7 +538,7 @@ pub(super) fn product<R: CubeRuntime>(q: &CubeTensor<R>, terms: usize, w: &CubeT
         }
         best
     };
-    let run = |c: pick::Config| launch(q, w, w2, spans.map(|s| s.as_slice()), &out, terms, codes, c);
+    let run = |c: pick::Config| launch(q, w, w2, group, &out, terms, codes, c);
     #[cfg(test)]
     if let Some(i) = *super::tile_gpu::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
         let all = candidates(bucket, glu);
@@ -525,10 +548,10 @@ pub(super) fn product<R: CubeRuntime>(q: &CubeTensor<R>, terms: usize, w: &CubeT
     let (c, _) = pick::pick(&shape, || candidates(bucket, glu)[0], &|t| race(&client, t, &run), || {
         let (lq, lw, lw2, lo) = (Like::new(q), Like::new(w), w2.map(Like::new), Like::new(&out));
         let bytes = lq.bytes() + lw.bytes() + lo.bytes() + lw2.as_ref().map_or(0, Like::bytes);
-        let spans = spans.cloned();
+        let group = group.cloned();
         let make: MakeRun = Box::new(move || {
-            let (q, w, w2, out, spans) = (lq.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make(), spans.clone());
-            Box::new(move |c| launch(&q, &w, w2.as_ref(), spans.as_ref().map(|s| s.as_slice()), &out, terms, codes, c))
+            let (q, w, w2, out, group) = (lq.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make(), group.clone());
+            Box::new(move |c| launch(&q, &w, w2.as_ref(), group.as_ref(), &out, terms, codes, c))
         });
         let client = client.clone();
         pick::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }

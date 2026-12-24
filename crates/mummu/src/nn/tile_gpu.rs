@@ -30,7 +30,7 @@ use burn::backend::Cuda;
 use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{Device, FloatDType, Tensor};
 
-use super::kquant_gpu::{GpuBank, GpuWeight};
+use super::kquant_gpu::GpuWeight;
 
 /// Can `device` run the tiled products? The register-level `mma` cubecl
 /// emits is that of compute capability 8.0 (Ampere) and later.
@@ -80,32 +80,6 @@ pub fn swiglu(x: Tensor<2>, gate: &GpuWeight, up: &GpuWeight, down: &GpuWeight, 
         d.into_dispatch(),
         [cg, cu, cd],
         [wide, out],
-        None,
-        int,
-    )))
-}
-
-/// Runs `[slot, first row, rows]` of a product's rows, each over its own
-/// weight of a stack.
-pub type Spans = std::sync::Arc<Vec<[u32; 3]>>;
-
-/// [`swiglu`] over a layer of stacked experts: `x`'s rows lie together by
-/// expert, as `spans` says, and all experts run in the same two launches.
-#[must_use]
-pub fn swiglu_stacked(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], spans: Spans, int: bool) -> Option<Tensor<2>> {
-    let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
-    if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp || spans.is_empty() {
-        return None;
-    }
-    let x = x.cast(FloatDType::F32);
-    Some(Tensor::from_dispatch(<burn::backend::Dispatch as TileGpuOps>::kq_tiles_swiglu(
-        x.into_dispatch(),
-        g.into_dispatch(),
-        u.into_dispatch(),
-        d.into_dispatch(),
-        [cg, cu, cd],
-        [wide, out],
-        Some(spans),
         int,
     )))
 }
@@ -116,14 +90,13 @@ pub fn swiglu_stacked(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], spans: Span
 pub trait TileGpuOps: Backend {
     /// See [`matmul`].
     fn kq_tiles(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, int: bool) -> FloatTensor<Self>;
-    /// See [`swiglu`] and, with `spans`, [`swiglu_stacked`]; `outs` = the
-    /// FFN's width, the output's.
-    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self>;
+    /// See [`swiglu`]; `outs` = the FFN's width, the output's.
+    fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
 pub(super) mod cube_impl {
-    use super::{Spans, TileGpuOps};
+    use super::TileGpuOps;
     use crate::nn::kquant_gpu::{block_values, block_words};
     use crate::nn::launch::{self as pick, Like};
     use crate::nn::tile_int_gpu as int_tiles;
@@ -287,8 +260,9 @@ pub(super) mod cube_impl {
     /// The workgroup is `pw x px` planes: `pw` own rows of the weight, `16 ·
     /// tw` each, `px` own rows of `x`, `8 · tx` each. With `glu` the same rows
     /// of `w2` are `tw` more tiles of the plane. `grouped`: the weights are
-    /// stacks, and a workgroup's rows of `x` and its weight's place in them
-    /// come from `jobs` ([`jobs_of`]).
+    /// stacks, and a workgroup's output rows and its weight's place in them
+    /// come from `jobs` ([`Group::jobs`]). `through`: the row of `x` an output
+    /// row is of stands in `table`.
     #[cube(launch)]
     #[allow(clippy::too_many_arguments)]
     fn tiles_kernel<O: Float>(
@@ -296,6 +270,7 @@ pub(super) mod cube_impl {
         w2: &Tensor<u32>,
         x: &Tensor<Vector<f16, Const<4>>>,
         jobs: &Tensor<u32>,
+        table: &Tensor<u32>,
         out: &mut Tensor<O>,
         rows: u32,
         terms: u32,
@@ -303,6 +278,7 @@ pub(super) mod cube_impl {
         #[comptime] code2: u32,
         #[comptime] glu: bool,
         #[comptime] grouped: bool,
+        #[comptime] through: bool,
         #[comptime] pw: usize,
         #[comptime] px: usize,
         #[comptime] tw: usize,
@@ -347,7 +323,22 @@ pub(super) mod cube_impl {
             acc.push(c);
         }
 
-        let steps = terms.div_ceil(STEP);
+        let mut steps = terms.div_ceil(STEP);
+        if x0 >= rows {
+            // A job there was no run for.
+            steps = 0;
+        }
+        // The rows of `x` this workgroup stages.
+        let mut from = Shared::<[u32]>::new_slice(comptime!(if through { px * 8 * tx } else { 1 }));
+        if comptime!(through) {
+            let mut e = unit;
+            while e < comptime!(px * 8 * tx) {
+                if x0 + e < rows {
+                    from[e] = table[x0 + e];
+                }
+                e += n_units;
+            }
+        }
         let mut step = 0usize;
         while step < steps {
             let mut raw = Array::<u32>::new(comptime!(2 * tw * (raw_words(code) + if glu { raw_words(code2) } else { 0 })));
@@ -371,7 +362,11 @@ pub(super) mod cube_impl {
                 let c = e % ROW;
                 let mut v = Vector::<f16, Const<4>>::new(f16::new(0.0f32));
                 if x0 + r < rows && step * STEP + c * 4 < terms {
-                    v = x[(x0 + r) * x_pitch + step * ROW + c];
+                    let mut row = x0 + r;
+                    if comptime!(through) {
+                        row = usize::cast_from(from[r]);
+                    }
+                    v = x[row * x_pitch + step * ROW + c];
                 }
                 xs[r * ROW_PITCH + c] = v;
                 e += n_units;
@@ -478,58 +473,118 @@ pub(super) mod cube_impl {
         c
     }
 
-    /// The runs `[slot, from, rows]` of a grouped product as one job per
-    /// workgroup of `by` rows, `[first row, end of the run, the slot's first
-    /// weight row]`: its launch count and its table.
-    pub fn jobs_of<R: CubeRuntime>(like: &CubeTensor<R>, spans: &[[u32; 3]], by: usize, n_out: usize) -> (u32, CubeTensor<R>) {
-        let mut jobs = Vec::new();
-        for &[slot, from, len] in spans {
-            jobs.extend((from..from + len).step_by(by).flat_map(|r| [r, from + len, slot * n_out as u32]));
-        }
-        let handle = like.client.create_from_slice(u32::as_bytes(&jobs));
-        let table = CubeTensor::new_contiguous(like.client.clone(), like.device.clone(), Shape::new([jobs.len()]), handle, DType::U32);
-        ((jobs.len() / 3) as u32, table)
+    /// The rows of a product over stacks of weights: a run of them for each
+    /// weight, as [`crate::nn::moe_tiles_gpu::Plan::table`] says.
+    #[derive(Clone)]
+    pub struct Group<R: CubeRuntime> {
+        pub table: CubeTensor<R>,
+        pub runs: usize,
+        /// Rows of all runs, or a bound of them.
+        pub rows: usize,
+        /// Where the runs stand in the table.
+        pub runs_at: usize,
+        /// The product's rows of `x` stand at the table's start, not in
+        /// order.
+        pub through: bool,
     }
 
-    /// Rows per run, the size of a grouped product's launches.
-    pub fn run_rows(spans: &[[u32; 3]]) -> usize {
-        (spans.iter().map(|s| s[2] as usize).sum::<usize>() / spans.len().max(1)).max(1)
+    /// Job `j`: `by` rows of one run, `[first row, end of the run, the slot's
+    /// first weight row]`; past the last one zeros.
+    #[cube(launch)]
+    fn jobs_kernel(table: &Tensor<u32>, jobs: &mut Tensor<u32>, runs_at: u32, runs: u32, by: u32, n_out: u32, count: u32) {
+        let j = ABSOLUTE_POS;
+        if j < usize::cast_from(count) {
+            let mut left = u32::cast_from(j);
+            let mut job = Array::<u32>::new(3usize);
+            #[unroll]
+            for i in 0..3usize {
+                job[i] = 0u32;
+            }
+            let mut found = false;
+            for i in 0..runs {
+                let at = usize::cast_from(runs_at + 3 * i);
+                let (first, rows) = (table[at + 1], table[at + 2]);
+                let n = rows.div_ceil(by);
+                if !found {
+                    if left < n {
+                        job[0] = first + left * by;
+                        job[1] = first + rows;
+                        job[2] = table[at] * n_out;
+                        found = true;
+                    } else {
+                        left -= n;
+                    }
+                }
+            }
+            #[unroll]
+            for i in 0..3usize {
+                jobs[3 * j + i] = job[i];
+            }
+        }
+    }
+
+    impl<R: CubeRuntime> Group<R> {
+        /// One job per workgroup of `by` rows: a bound of their number that
+        /// needs no look at the runs, and their table.
+        pub fn jobs(&self, by: usize, n_out: usize) -> (u32, CubeTensor<R>) {
+            let small = |n: usize| u32::try_from(n).expect("jobs fit u32");
+            let n = self.rows / by + self.runs;
+            let jobs = empty_device_dtype(self.table.client.clone(), self.table.device.clone(), Shape::new([3 * n]), DType::U32);
+            let count = CubeCount::Static(small(n.div_ceil(64)), 1, 1);
+            jobs_kernel::launch::<R>(&self.table.client, count, CubeDim::new_1d(64), self.table.clone().into_tensor_arg(), jobs.clone().into_tensor_arg(), small(self.runs_at), small(self.runs), small(by), small(n_out), small(n));
+            (small(n), jobs)
+        }
+
+        /// Rows per run, the size of a grouped product's launches.
+        pub fn run_rows(&self) -> usize {
+            (self.rows / self.runs.max(1)).max(1)
+        }
+
+        /// What tells its race from others': the size of the whole, and how
+        /// `x` is read.
+        pub fn dims(&self) -> [usize; 2] {
+            [self.rows.next_power_of_two(), 1 + usize::from(self.through)]
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn launch<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&[[u32; 3]]>, out: &CubeTensor<R>, codes: (u32, u32), c: Config) {
-        let [m, k] = x.meta.shape().dims::<2>();
-        let n_out = out.meta.shape()[1];
+    fn launch<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, group: Option<&Group<R>>, out: &CubeTensor<R>, codes: (u32, u32), c: Config) {
+        let k = x.meta.shape()[1];
+        let [m, n_out] = out.meta.shape().dims::<2>();
         let (pw, px, tw, tx) = ((c[0] & 0xff) as usize, (c[0] >> 8) as usize, c[1] as usize, c[2] as usize);
         let count = |n: usize, by: usize| u32::try_from(n.div_ceil(by)).expect("tiles fit u32");
-        let (groups, jobs) = spans.map_or_else(|| (count(m, px * 8 * tx), w.clone()), |s| jobs_of(x, s, px * 8 * tx, n_out));
-        let grouped = spans.is_some();
+        let (groups, jobs) = group.map_or_else(|| (count(m, px * 8 * tx), w.clone()), |g| g.jobs(px * 8 * tx, n_out));
+        let (grouped, through) = (group.is_some(), group.is_some_and(|g| g.through));
+        let table = group.map_or(w, |g| &g.table).clone().into_tensor_arg();
         let (count, dim) = (CubeCount::Static(count(n_out, pw * 16 * tw), groups, 1), CubeDim::new_2d(32, (pw * px) as u32));
         let args = (w.clone().into_tensor_arg(), w2.unwrap_or(w).clone().into_tensor_arg(), x.clone().into_tensor_arg(), out.clone().into_tensor_arg());
         let (rows, terms, glu) = (m as u32, k as u32, w2.is_some());
         if out.dtype == DType::F16 {
-            tiles_kernel::launch::<f16, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, px, tw, tx);
+            tiles_kernel::launch::<f16, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, px, tw, tx);
         } else {
-            tiles_kernel::launch::<f32, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), args.3, rows, terms, codes.0, codes.1, glu, grouped, pw, px, tw, tx);
+            tiles_kernel::launch::<f32, R>(&x.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, px, tw, tx);
         }
     }
 
     type MakeRun = Box<dyn Fn() -> Box<dyn Fn(Config)> + Send>;
 
     /// One product, on the workgroup shape raced for it once per machine.
-    /// `x` f16, contiguous. `spans`: `w` and `w2` are stacks, and each run
-    /// of rows has its own weight of them ([`jobs_of`]).
-    fn product<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, spans: Option<&Spans>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
+    /// `x` f16, contiguous. `group`: `w` and `w2` are stacks, and each run
+    /// of rows has its own weight of them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn product<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&CubeTensor<R>>, group: Option<&Group<R>>, codes: (u32, u32), n_out: usize, to: DType) -> CubeTensor<R> {
         let [m, k] = x.meta.shape().dims::<2>();
+        let m = group.map_or(m, |g| g.rows);
         debug_assert_eq!(k % block_values(codes.0), 0);
         let out = empty_device_dtype(x.client.clone(), x.device.clone(), Shape::new([m, n_out]), to);
         let glu = w2.is_some();
         // Grouped: the launches are as large as the runs.
-        let bucket = spans.map_or(m, |s| run_rows(s)).next_power_of_two();
+        let bucket = group.map_or(m, Group::run_rows).next_power_of_two();
+        let [whole, through] = group.map_or([0; 2], Group::dims);
         let shape = pick::Shape {
             kernel: "kq-tiles-v1",
             device: format!("{:?}", x.device),
-            dims: [k, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, spans.map_or(0, |_| m.next_power_of_two()), 0],
+            dims: [k, n_out, codes.0 as usize, codes.1 as usize, usize::from(glu), bucket, whole, through],
         };
         let client = x.client.clone();
         let race = move |client: &ComputeClient<R>, t: &pick::Timer<'_>, run: &dyn Fn(Config)| {
@@ -542,7 +597,7 @@ pub(super) mod cube_impl {
             }
             Some(best)
         };
-        let run = |c: Config| launch(x, w, w2, spans.map(|s| s.as_slice()), &out, codes, c);
+        let run = |c: Config| launch(x, w, w2, group, &out, codes, c);
         #[cfg(test)]
         if let Some(i) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             let all = candidates(bucket, glu);
@@ -552,10 +607,11 @@ pub(super) mod cube_impl {
         let (c, _) = pick::pick(&shape, || candidates(bucket, glu)[0], &|t| race(&client, t, &run), || {
             let (lx, lw, lw2, lo) = (Like::new(x), Like::new(w), w2.map(Like::new), Like::new(&out));
             let bytes = lx.bytes() + lw.bytes() + lo.bytes() + lw2.as_ref().map_or(0, Like::bytes);
-            let spans = spans.cloned();
+            // Which rows go where is read by the kernel: the real table.
+            let group = group.cloned();
             let make: MakeRun = Box::new(move || {
-                let (x, w, w2, out, spans) = (lx.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make(), spans.clone());
-                Box::new(move |c| launch(&x, &w, w2.as_ref(), spans.as_ref().map(|s| s.as_slice()), &out, codes, c))
+                let (x, w, w2, out, group) = (lx.make(), lw.make(), lw2.as_ref().map(Like::make), lo.make(), group.clone());
+                Box::new(move |c| launch(&x, &w, w2.as_ref(), group.as_ref(), &out, codes, c))
             });
             let client = client.clone();
             pick::Later { bytes, long: false, race: Box::new(move |t| race(&client, t, &*make())) }
@@ -575,22 +631,22 @@ pub(super) mod cube_impl {
             product(&x, &w, None, None, (code, code), n_out, DType::F32)
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self> {
             if int {
                 let x = into_contiguous(x);
-                let act = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), spans.as_ref(), (codes[0], codes[1]), outs[0], DType::F16);
-                return int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, spans.as_ref(), (codes[2], codes[2]), outs[1], DType::F32);
+                let act = int_tiles::product(&int_tiles::quantize(&x), x.meta.shape()[1], &gate, Some(&up), None, (codes[0], codes[1]), outs[0], DType::F16);
+                return int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, None, (codes[2], codes[2]), outs[1], DType::F32);
             }
             let x = burn_cubecl::kernel::cast(into_contiguous(x), DType::F16);
-            let act = product(&x, &gate, Some(&up), spans.as_ref(), (codes[0], codes[1]), outs[0], DType::F16);
-            product(&act, &down, None, spans.as_ref(), (codes[2], codes[2]), outs[1], DType::F32)
+            let act = product(&x, &gate, Some(&up), None, (codes[0], codes[1]), outs[0], DType::F16);
+            product(&act, &down, None, None, (codes[2], codes[2]), outs[1], DType::F32)
         }
     }
 }
 
 #[cfg(all(feature = "fusion", feature = "cuda"))]
 mod fusion_impl {
-    use super::{Spans, TileGpuOps};
+    use super::TileGpuOps;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_fusion::{
@@ -604,7 +660,6 @@ mod fusion_impl {
         desc: CustomOpIr,
         codes: [u32; 3],
         outs: [usize; 2],
-        spans: Option<Spans>,
         int: bool,
         _b: core::marker::PhantomData<B>,
     }
@@ -615,7 +670,7 @@ mod fusion_impl {
             let w = handles.get_int_tensor::<B1>(&ins[1]);
             let y = if ins.len() == 4 {
                 let (up, down) = (handles.get_int_tensor::<B1>(&ins[2]), handles.get_int_tensor::<B1>(&ins[3]));
-                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs, self.spans.clone(), self.int)
+                B1::kq_tiles_swiglu(x, w, up, down, self.codes, self.outs, self.int)
             } else {
                 B1::kq_tiles(x, w, self.codes[0], self.outs[1], self.int)
             };
@@ -629,16 +684,16 @@ mod fusion_impl {
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], n_out]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles", &[x.into_ir(), w.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], spans: None, int, _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes: [code; 3], outs: [n_out; 2], int, _b: core::marker::PhantomData })
                 .output()
         }
 
-        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], spans: Option<Spans>, int: bool) -> FloatTensor<Self> {
+        fn kq_tiles_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], int: bool) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], outs[1]]), DType::F32);
             let desc = CustomOpIr::new("mummu_kq_tiles_swiglu", &[x.into_ir(), gate.into_ir(), up.into_ir(), down.into_ir()], &[o]);
             client
-                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, spans, int, _b: core::marker::PhantomData })
+                .register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, int, _b: core::marker::PhantomData })
                 .output()
         }
     }
@@ -770,38 +825,6 @@ mod tests {
                 *FORCE.lock().unwrap() = None;
                 let off = want.iter().zip(&got).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt();
                 assert!(off <= 0.03 * size, "launch {launch}: relative RMS {}", off / size);
-            }
-        }
-    }
-
-    /// A stack's experts in one launch per product answer as each does alone,
-    /// on either cores, whatever the sizes of their runs.
-    #[test]
-    #[ignore = "needs a CUDA device"]
-    fn gpu_stacked_tiles_are_the_experts_one_by_one() {
-        let device = crate::backend::cuda_device();
-        let (inp, wide, n) = (512usize, 256usize, 5usize);
-        for kinds in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q80]] {
-            let stack = |p: usize, out, inp| (0..n).map(|e| random_weight(kinds[p], out, inp, (10 * p + e) as u64 + 1)).collect::<Vec<_>>();
-            let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
-            let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());
-            // Slots out of order, one unused, a run of one row.
-            let spans: Spans = std::sync::Arc::new(vec![[3, 0, 70], [0, 70, 1], [4, 71, 9], [1, 80, 130]]);
-            let x = Tensor::<2>::from_data(TensorData::new(activations(210, inp), [210, inp]), &device) * 0.1;
-            for int in [false, true] {
-                for launch in 0..8 {
-                    *FORCE.lock().unwrap() = Some(launch);
-                    let got = host(swiglu_stacked(x.clone(), banks.each_ref().map(|b| &**b), std::sync::Arc::clone(&spans), int).expect("the shapes chain"));
-                    let alone = spans.iter().map(|&[e, from, len]| {
-                        let [g, u, d] = banks.each_ref().map(|b| b.member(e as usize));
-                        swiglu(x.clone().narrow(0, from as usize, len as usize), &g, &u, &d, int).expect("the shapes chain")
-                    });
-                    let want = host(Tensor::cat(alone.collect(), 0));
-                    *FORCE.lock().unwrap() = None;
-                    let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
-                    let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-                    assert!(peak > 0.0 && worst <= 1e-5 * peak, "{kinds:?} int {int} launch {launch}: {worst} of {peak}");
-                }
             }
         }
     }

@@ -370,14 +370,9 @@ impl StaticKv {
 }
 
 /// The dtype a static cache stores keys and values in on `device`: the
-/// dynamic cache's rule (`kv_append`) — f16 when the half-precision KV switch
-/// is on over f32 compute, else the compute dtype — so both paths round the
-/// same keys the same way.
+/// compute dtype, as the dynamic cache does on an accelerator.
 fn kv_dtype(device: &Device) -> DType {
-    match crate::backend::float_dtype(device) {
-        DType::F32 if super::kv_f16_enabled() => DType::F16,
-        compute => compute,
-    }
+    crate::backend::float_dtype(device)
 }
 
 /// Bytes per element of a float `dtype`.
