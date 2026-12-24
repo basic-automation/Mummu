@@ -17,7 +17,7 @@ fn main() {
     let id = mummu::auto::file_id(&path);
     let prompt = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
     for r in 0..n {
-        mummu::onboard::static_step::forget(&id);
+        mummu::onboard::static_step::forget(&id, &dev);
         let t = std::time::Instant::now();
         let v = mummu::onboard::static_step::tune(&g, &id, &prompt, 16, &dev).expect("tune");
         println!("STATIC_TUNE rep {r}: on {} tok_s {:?} wall {:.2} s", v.on, v.tok_s, t.elapsed().as_secs_f64());

@@ -10,7 +10,7 @@ use burn::tensor::{Device, Tensor};
 
 use super::arch::RopePairs;
 use super::features::{Features, Kind, Mixer, Places, Want};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, GgufTensorInfo};
 use crate::nn::ExpertExec;
 use crate::nn::kquant::{self, KQuantWeight};
 use crate::nn::ple::{PleHash, PleInput, PleTable};
@@ -87,6 +87,34 @@ pub struct FileWeights<'a> {
     /// The progress state is one a process, and tests run side by side.
     #[cfg(test)]
     turn: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+/// Bytes the matrix `t` takes on `device` in the file's own blocks; `None`
+/// where no native kernel runs them there.
+#[must_use]
+pub fn native_bytes(t: &GgufTensorInfo, device: &Device) -> Option<u64> {
+    let runs = !crate::import::float_load() && t.dims.len() == 2 && kquant::supported(device);
+    let kind = runs.then(|| crate::gguf::kernel_kind(t.dtype)).flatten()?;
+    t.dims[0].is_multiple_of(kind.block() as u64).then(|| crate::nn::kquant_gpu::blocks_bytes(kind, t.element_count()))
+}
+
+/// Bytes `t` takes on `device` as floats, which are as wide as that device
+/// computes in whatever the file stores.
+#[must_use]
+pub fn float_bytes(t: &GgufTensorInfo, device: &Device) -> u64 {
+    t.element_count() * crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64
+}
+
+/// Bytes [`FileWeights`] puts on `device` for `t`, a projection or a vector
+/// of a model loaded with no other level asked for.
+#[must_use]
+pub fn device_bytes(t: &GgufTensorInfo, device: &Device) -> u64 {
+    let n = t.element_count();
+    native_bytes(t, device).unwrap_or_else(|| {
+        let side = |i: usize| usize::try_from(t.dims[i]).unwrap_or(usize::MAX);
+        let packs = t.dtype.block_size() > 1 && t.dims.len() == 2 && !crate::import::float_load() && QuantPolicy::Q8.eligible(&[side(0), side(1)]);
+        if packs { n + n / 8 } else { float_bytes(t, device) }
+    })
 }
 
 impl<'a> FileWeights<'a> {
