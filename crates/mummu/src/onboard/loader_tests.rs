@@ -1,7 +1,7 @@
 //! The one loader: every combination of features found, built and refused as
 //! the header says, whatever the architecture is called.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use burn::tensor::{Device, Tensor};
 
