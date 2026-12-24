@@ -137,12 +137,19 @@ mod tests {
         w.down.chunks(w.neurons).map(|d| dot(d, &fire)).collect()
     }
 
+    /// The length of `a - b`, as a part of `a`'s.
+    fn apart(a: &[f32], b: &[f32]) -> f32 {
+        let off: f32 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
+        (off / a.iter().map(|a| a * a).sum::<f32>()).sqrt()
+    }
+
     /// The rows, routing weights and file weights together give what the layer
     /// computes: every expert's own output, and the sum over the experts.
     #[test]
     fn rows_and_floats_give_back_the_layer() {
         let device = crate::backend::cpu_device();
-        for blocks in [false, true] {
+        // Over blocks the native kernels round what they are given to int8.
+        for (blocks, near) in [(false, 1e-5), (true, 0.03)] {
             let file = Toy::routed().file(blocks);
             let g = onboard_gguf(&file, &device, Options::default()).expect("the toy loads").graph;
             let f = GgufFile::open_sharded(&file).expect("its header");
@@ -170,17 +177,15 @@ mod tests {
                     let x = &rows.x[row * rows.width..][..rows.width];
                     let y = swiglu(&w, x);
                     let ran = r.pool.home(1, e).run(x, 1, rows.width);
-                    for (a, b) in y.iter().zip(&ran) {
-                        assert!((a - b).abs() < 1e-3 * (1.0 + b.abs()), "expert {e} row {row}: {a} vs {b}");
-                    }
+                    let off = apart(&y, &ran);
+                    assert!(off < near, "blocks {blocks}, expert {e} row {row}: {off}");
                     sum[row * rows.width..][..rows.width].iter_mut().zip(&y).for_each(|(s, y)| *s += weight * y);
                 }
             }
             let x = Tensor::<2>::from_data(burn::tensor::TensorData::new(rows.x.clone(), [ids.len(), rows.width]), &device);
             let y = super::super::run::routed(r, x.unsqueeze::<3>(), false).into_data().convert::<f32>().try_into_vec::<f32>().expect("the layer");
-            for (a, b) in sum.iter().zip(&y) {
-                assert!((a - b).abs() < 1e-3 * (1.0 + b.abs()), "layer: {a} vs {b}");
-            }
+            let off = apart(&sum, &y);
+            assert!(off < near, "blocks {blocks}, the layer: {off}");
         }
     }
 
