@@ -139,6 +139,19 @@ fn main() {
             let (ids, all) = run(128);
             talk.push((ids.len() - 1) as f64 / (all - first));
             texts.push(ids);
+            // Where the host's time goes, without waiting for the device at
+            // every scope: beside the card's own busy time (nvidia-smi over
+            // these seconds) it says how far the two overlap.
+            if on && a.iter().any(|s| s == "prof") {
+                let clock = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+                mummu::prof::reset();
+                mummu::prof::set_enabled(true);
+                let from = clock();
+                run(128);
+                let to = clock();
+                mummu::prof::set_enabled(false);
+                eprintln!("[q4exp-bench] host scopes from {from:.2} to {to:.2} (self time, us):\n{}", mummu::prof::folded());
+            }
         }
         m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
         let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
