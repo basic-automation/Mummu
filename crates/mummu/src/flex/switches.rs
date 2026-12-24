@@ -466,9 +466,14 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        let read = || usize::from(half_prefill_on());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (1, 1));
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
+        // Three settings, each allowing the arms of the one before: the last
+        // that ties on quality.
+        let read = || usize::from(lossy_prefill());
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
+        // The integer arm is worse, the f16 one is not: f16.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s == 2)), (1, 1));
+        // Both are worse, however fast: exact.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 
