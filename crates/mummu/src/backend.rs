@@ -1439,6 +1439,18 @@ pub fn transient_memory(device: &burn::tensor::Device) -> Option<(u64, u64)> {
     Some((pools.iter().map(|p| p.page_size * p.pages).sum(), pools.iter().map(|p| p.page_size).sum()))
 }
 
+/// Bytes `device`'s allocator took from the driver for what is there to stay:
+/// weights, and what recordings hold.
+#[must_use]
+pub fn persistent_memory(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        return client.memory_report().ok().map(|r| r.persistent.usage.bytes_reserved);
+    }
+    let _ = device;
+    None
+}
+
 /// Run `f` with `device`'s allocations persistent: each one exact-size and
 /// its own driver allocation, freed only by an explicit cleanup — on the
 /// host, as is.

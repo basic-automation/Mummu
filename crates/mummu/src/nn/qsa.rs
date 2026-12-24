@@ -24,7 +24,7 @@
 //! (`dim` 128, `heads` 4).
 
 use burn::nn::Linear;
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{Device, Tensor, TensorData, Transaction};
 use mummu_num::f32_from_usize;
 
 /// Additive value of a dropped cell (the causal mask's: `exp` of it is 0,
@@ -58,6 +58,10 @@ pub struct QsaIndexer {
 pub struct QsaState {
     pub raw: Vec<f32>,
     pub pooled: Vec<f32>,
+    /// Keys not read back yet, `[1, t, dim]` each and after [`Self::raw`]:
+    /// while attention is dense nobody looks at them, and reading them has
+    /// the host wait for the device in every layer of every step.
+    pending: Vec<Tensor<3>>,
     /// The owning indexer's `(dim, ratio)`, recorded on first use so a
     /// rewind needs no indexer.
     pub shape: Option<(usize, usize)>,
@@ -66,13 +70,25 @@ pub struct QsaState {
 impl QsaState {
     /// Cached tokens.
     #[must_use]
-    pub const fn len(&self, dim: usize) -> usize {
-        self.raw.len() / dim
+    pub fn len(&self, dim: usize) -> usize {
+        self.raw.len() / dim + self.waiting()
+    }
+
+    fn waiting(&self) -> usize {
+        self.pending.iter().map(|k| k.dims()[1]).sum()
     }
 
     /// Drop every token at or past `len` (speculative rewind); a block that
     /// is no longer complete loses its pooled key.
     pub fn truncate(&mut self, len: usize, dim: usize, ratio: usize) {
+        while let Some(k) = self.pending.pop() {
+            let before = self.len(dim);
+            let t = k.dims()[1].min(len.saturating_sub(before));
+            if t > 0 {
+                self.pending.push(k.narrow(1, 0, t));
+                break;
+            }
+        }
         self.raw.truncate(len * dim);
         self.pooled.truncate(len / ratio * dim);
     }
@@ -136,6 +152,17 @@ impl QsaIndexer {
         }
     }
 
+    /// Read the keys that wait on the device, all at once.
+    fn settle(&self, state: &mut QsaState) {
+        let waiting = std::mem::take(&mut state.pending);
+        if waiting.is_empty() {
+            return;
+        }
+        let read = waiting.into_iter().fold(Transaction::default(), Transaction::register).execute();
+        let keys: Vec<f32> = read.into_iter().flat_map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("qsa read back")).collect();
+        self.push_keys(&keys, state);
+    }
+
     /// Host core: given the new tokens' raw queries `q` (`[t, heads·dim]`)
     /// and raw keys `k` (`[t, dim]`) at positions `past..past+t`, update
     /// `state` and return the additive mask `[t, past+t]` — or `None` when
@@ -143,6 +170,7 @@ impl QsaIndexer {
     #[must_use]
     pub fn select_host(&self, q: &[f32], k: &[f32], t: usize, past: usize, state: &mut QsaState) -> Option<Vec<f32>> {
         let (d, h, r) = (self.dim, self.heads, self.ratio);
+        self.settle(state);
         assert_eq!(state.len(d), past, "qsa: indexer cache holds {} tokens, past is {past}", state.len(d));
         self.push_keys(k, state);
         let n_kv = past + t;
@@ -195,13 +223,21 @@ impl QsaIndexer {
         let [b, t, _] = x.dims();
         assert_eq!(b, 1, "qsa: batch 1 only");
         let read = |y: Tensor<3>| y.into_data().convert::<f32>().try_to_vec::<f32>().expect("qsa read back");
-        let k = read(super::linear(&self.k_proj, x.clone()));
+        let k = super::linear(&self.k_proj, x.clone());
         let n_kv = past + t;
         if n_kv <= self.keep() {
-            // Dense is exact: only the keys are needed (for later rows).
-            self.push_keys(&k, state);
+            // Dense is exact: only the keys are needed, and for later rows.
+            // They are read whenever as many wait as are here already, so a
+            // long answer reads a handful of times.
+            assert_eq!(state.len(self.dim), past, "qsa: indexer cache");
+            state.shape = Some((self.dim, self.ratio));
+            state.pending.push(k);
+            if state.waiting() * self.dim >= state.raw.len().max(self.ratio * self.dim) {
+                self.settle(state);
+            }
             return None;
         }
+        let k = read(k);
         let q = read(super::linear(&self.q_proj, x.clone()));
         let m = self.select_host(&q, &k, t, past, state)?;
         let device: Device = x.device();
@@ -342,5 +378,39 @@ mod tests {
         ix.push_keys(&k[..24], &mut b);
         assert_eq!(a.raw, b.raw);
         assert_eq!(a.pooled, b.pooled);
+    }
+
+    /// Keys left on the device while attention is dense are the ones a later
+    /// row is scored against, through a rewind and across the dense limit.
+    #[test]
+    fn keys_read_late_select_what_keys_read_at_once_do() {
+        let mut rng = Rng(0xDEAD_10CC);
+        let ix = indexer(&mut rng, 2, 8, 4, 12);
+        let device = crate::backend::cpu_device();
+        let n = 40;
+        let x = Tensor::<3>::from_data(TensorData::new(rng.vec(n * 8), [1, n, 8]), &device);
+        let host = |l: &Linear, x: &Tensor<3>| crate::nn::linear(l, x.clone()).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let (mut late, mut now) = (QsaState::default(), QsaState::default());
+        let (mut waited, mut sparse) = (0, 0);
+        let mut run = |late: &mut QsaState, now: &mut QsaState, past: usize, t: usize| {
+            let x = x.clone().narrow(1, past, t);
+            let got = ix.select(&x, past, late).map(|m| m.into_data().convert::<f32>().try_into_vec::<f32>().unwrap());
+            waited += usize::from(!late.pending.is_empty());
+            let want = ix.select_host(&host(&ix.q_proj, &x), &host(&ix.k_proj, &x), t, past, now);
+            sparse += usize::from(want.is_some());
+            assert_eq!(got, want, "{t} from {past}");
+            assert_eq!(late.len(8), past + t);
+        };
+        for (past, t) in [(0, 3), (3, 1), (4, 1), (5, 4), (9, 1), (10, 1), (11, 2)] {
+            run(&mut late, &mut now, past, t);
+        }
+        // Into the middle of a waiting pair, then on past the dense limit.
+        assert_eq!(late.pending.last().map(|k| k.dims()[1]), Some(2));
+        late.truncate_tokens(12);
+        now.truncate_tokens(12);
+        for past in 12..n {
+            run(&mut late, &mut now, past, 1);
+        }
+        assert!(waited > 5 && sparse > 20, "{waited} steps left keys waiting, {sparse} were sparse");
     }
 }
