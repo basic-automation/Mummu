@@ -78,7 +78,8 @@ pub const TASK_MAX_DROP: usize = 1;
 /// Another seed of a vocoder's noise is 0.8 to 1.0 dB away from the same
 /// sentence, int8 convs 0.4 to 0.6 dB; a frame gate that swallowed the
 /// consonants of one-word sentences 6 to 7 dB (Kokoro, 2026-12-24).
-pub const AUDIO_MAX_LSD_DB: f64 = 2.0;
+/// So: no further away than another seed.
+pub const AUDIO_MAX_LSD_DB: f64 = 1.0;
 
 /// Which judge an audio model's picks were accepted by, for its
 /// [`AutoModel::weights_id`]: picks of an older one are judged again.
