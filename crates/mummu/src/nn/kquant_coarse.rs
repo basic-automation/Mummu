@@ -1,14 +1,18 @@
-//! The output layer in two passes: every row at 2 bits, then the rows that
+//! The output layer in two passes: every row at 3 bits, then the rows that
 //! can matter again from the file's own blocks.
 //!
 //! A decode step reads the whole output layer, usually the widest blocks of
-//! the file, to find a few candidate tokens. A 2-bit copy of it finds the
-//! same candidates with a third of the bytes; the best
+//! the file, to find a few candidate tokens. A 3-bit copy of it finds the
+//! same candidates with half the bytes; the best
 //! [`crate::flex::head::head_k`] rows and all that tie with them are then
 //! computed as the file defines them, so their logits are the bits of the
-//! one-pass layer. The rest keep their 2-bit values: they only add to the
+//! one-pass layer. The rest keep their 3-bit values: they only add to the
 //! sum of a full softmax. Whether that is worth the copy is auto's to judge
 //! and race ([`crate::flex::switches::two_pass_head_knob`]).
+//!
+//! Why 3 bits: on the logits of real text 2 bits cost 5% perplexity on
+//! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made
+//! both worse: the largest weight of a block is then cut off.
 
 use super::{Acts, KQuantWeight, Kind, Param, QK, Site, Tensor, TensorData, simd, site};
 
@@ -16,25 +20,28 @@ use super::{Acts, KQuantWeight, Kind, Param, QK, Site, Tensor, TensorData, simd,
 const ROWS: usize = 16;
 /// Steps the logits between the smallest and the largest are counted in.
 const BINS: usize = 4096;
+/// What a code stands for is `code - MID` steps.
+const MID: f32 = 3.5;
+/// The step that rounds normally distributed values of variance 1 to eight
+/// evenly spaced levels with the least error.
+const STEP: f32 = 0.586;
 
-/// [`QK`] codes of 2 bits: value `64 k + j` in bits `2 k` of byte `j`, so
-/// that each quarter of a block is one shift and one mask of a cache line.
+/// [`QK`] codes of 3 bits: the low two of value `64 k + j` are bits `2 k` of
+/// `low[j]`, the high one of value `32 k + j` is bit `k` of `high[j]`, so
+/// that 32 codes are two shifts and two masks.
 #[derive(Clone, Copy)]
-#[repr(C, align(64))]
-struct Line([u8; QK / 4]);
+#[repr(C, align(32))]
+struct Block {
+    low: [u8; QK / 4],
+    high: [u8; QK / 8],
+}
 
-/// A weight `[out, inp]` at 2 bits: the levels -3/2, -1/2, 1/2 and 3/2 times
-/// one scale per block, times the size of the column, plus its mean.
-///
-/// Without the columns' own sizes a block has one step for all its columns,
-/// and a column of small weights, which is what a hidden value far above the
-/// others meets, would be all error.
+/// A weight `[out, inp]` at 3 bits: eight evenly spaced levels around zero
+/// times one scale per block.
 pub(super) struct Coarse {
-    mean: Vec<f32>,
-    size: Vec<f32>,
     /// Blocks per output row.
     nb: usize,
-    lines: Vec<Line>,
+    blocks: Vec<Block>,
     scales: Vec<f32>,
 }
 
@@ -43,30 +50,33 @@ crate::flex::elementwise::simd! {
     /// one for normally distributed values; the kept one is the least-squares
     /// fit to the codes it gave.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-    fn encode(x: &[f32], lines: &mut [Line], scales: &mut [f32]) {
-        for ((x, line), scale) in x.as_chunks::<QK>().0.iter().zip(lines).zip(scales) {
+    fn encode(x: &[f32], blocks: &mut [Block], scales: &mut [f32]) {
+        for ((x, block), scale) in x.as_chunks::<QK>().0.iter().zip(blocks).zip(scales) {
             let mut squares = [0f32; 16];
             for c in x.as_chunks::<16>().0 {
                 for (s, v) in squares.iter_mut().zip(c) {
                     *s += v * v;
                 }
             }
-            let step = (squares.iter().sum::<f32>() / QK as f32).sqrt();
+            let step = STEP * (squares.iter().sum::<f32>() / QK as f32).sqrt();
             let inv = if step > 0.0 { 1.0 / step } else { 0.0 };
             let mut codes = [0u8; QK];
             let (mut on, mut size) = ([0f32; 16], [0f32; 16]);
             for (c, codes) in x.as_chunks::<16>().0.iter().zip(codes.as_chunks_mut::<16>().0) {
                 for i in 0..16 {
-                    let code = (c[i] * inv + 2.0).clamp(0.0, 3.0) as i32;
-                    let level = code as f32 - 1.5;
+                    let code = (c[i] * inv + 4.0).clamp(0.0, 7.0) as i32;
+                    let level = code as f32 - MID;
                     on[i] += c[i] * level;
                     size[i] += level * level;
                     codes[i] = code as u8;
                 }
             }
             *scale = on.iter().sum::<f32>() / size.iter().sum::<f32>();
-            for (j, b) in line.0.iter_mut().enumerate() {
-                *b = codes[j] | codes[64 + j] << 2 | codes[128 + j] << 4 | codes[192 + j] << 6;
+            for (j, b) in block.low.iter_mut().enumerate() {
+                *b = (0..4).fold(0, |b, k| b | (codes[64 * k + j] & 3) << (2 * k));
+            }
+            for (j, b) in block.high.iter_mut().enumerate() {
+                *b = (0..8).fold(0, |b, k| b | (codes[32 * k + j] >> 2) << k);
             }
         }
     }
@@ -74,44 +84,57 @@ crate::flex::elementwise::simd! {
 
 /// `Σ code · q` over one block.
 #[inline(always)]
-fn dot(line: &Line, q: &[i8; QK]) -> i32 {
+fn dot(block: &Block, q: &[i8; QK]) -> i32 {
     let mut sum = 0;
-    for (k, q) in q.as_chunks::<64>().0.iter().enumerate() {
-        for (c, q) in line.0.iter().zip(q) {
-            sum += i32::from((c >> (2 * k)) & 3) * i32::from(*q);
+    for (k, q) in q.as_chunks::<32>().0.iter().enumerate() {
+        let low = &block.low.as_chunks::<32>().0[k % 2];
+        for j in 0..32 {
+            let code = (low[j] >> (k / 2 * 2)) & 3 | ((block.high[j] >> k) & 1) << 2;
+            sum += i32::from(code) * i32::from(q[j]);
         }
     }
     sum
 }
 
-/// [`dot`] with `vpmaddubsw`, which the plain loop does not become: a third
-/// of its time. No partial sum passes `4 · 2 · 3 · 128`, so 16 bits hold them.
+/// [`dot`] with `vpmaddubsw`, which the plain loop does not become. No
+/// partial sum passes `8 · 2 · 7 · 128`, so 16 bits hold them.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn dot_avx2(line: &Line, q: &[i8; QK]) -> i32 {
+fn dot_avx2(block: &Block, q: &[i8; QK]) -> i32 {
     #[allow(clippy::wildcard_imports)]
     use std::arch::x86_64::*;
-    let mut sum = _mm256_setzero_si256();
-    for h in 0..2 {
-        // SAFETY: half `h` of 64 bytes.
-        let c = unsafe { _mm256_loadu_si256(line.0.as_ptr().add(32 * h).cast()) };
-        let part = |k: usize, c: __m256i| {
-            // SAFETY: 32 of the 256 values, `k` below 4.
-            let q = unsafe { _mm256_loadu_si256(q.as_ptr().add(64 * k + 32 * h).cast()) };
-            _mm256_maddubs_epi16(_mm256_and_si256(c, _mm256_set1_epi8(3)), q)
-        };
-        let low = _mm256_add_epi16(part(0, c), part(1, _mm256_srli_epi16::<2>(c)));
-        let high = _mm256_add_epi16(part(2, _mm256_srli_epi16::<4>(c)), part(3, _mm256_srli_epi16::<6>(c)));
-        sum = _mm256_add_epi32(sum, _mm256_madd_epi16(_mm256_add_epi16(low, high), _mm256_set1_epi16(1)));
-    }
+    // SAFETY: 32 bytes each: the halves of `low`, and `high`.
+    let (low, high) = unsafe {
+        let low = block.low.as_ptr();
+        ([_mm256_loadu_si256(low.cast()), _mm256_loadu_si256(low.add(32).cast())], _mm256_loadu_si256(block.high.as_ptr().cast()))
+    };
+    let part = |k: usize, low: __m256i, bit: __m256i| {
+        // SAFETY: 32 of the 256 values, `k` below 8.
+        let q = unsafe { _mm256_loadu_si256(q.as_ptr().add(32 * k).cast()) };
+        let code = _mm256_or_si256(_mm256_and_si256(low, _mm256_set1_epi8(3)), _mm256_and_si256(bit, _mm256_set1_epi8(4)));
+        _mm256_maddubs_epi16(code, q)
+    };
+    let sum = [
+        part(0, low[0], _mm256_slli_epi16::<2>(high)),
+        part(1, low[1], _mm256_slli_epi16::<1>(high)),
+        part(2, _mm256_srli_epi16::<2>(low[0]), high),
+        part(3, _mm256_srli_epi16::<2>(low[1]), _mm256_srli_epi16::<1>(high)),
+        part(4, _mm256_srli_epi16::<4>(low[0]), _mm256_srli_epi16::<2>(high)),
+        part(5, _mm256_srli_epi16::<4>(low[1]), _mm256_srli_epi16::<3>(high)),
+        part(6, _mm256_srli_epi16::<6>(low[0]), _mm256_srli_epi16::<4>(high)),
+        part(7, _mm256_srli_epi16::<6>(low[1]), _mm256_srli_epi16::<5>(high)),
+    ]
+    .into_iter()
+    .fold(_mm256_setzero_si256(), |a, b| _mm256_add_epi16(a, b));
+    let sum = _mm256_madd_epi16(sum, _mm256_set1_epi16(1));
     let sum = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
     let sum = _mm_add_epi32(sum, _mm_shuffle_epi32::<0b01_00_11_10>(sum));
     _mm_cvtsi128_si32(_mm_add_epi32(sum, _mm_shuffle_epi32::<0b10_11_00_01>(sum)))
 }
 
 /// One activation row: its blocks, their scales `d`, and `mid`, what the
-/// codes' offset of 3/2 adds to each block.
+/// codes' offset of [`MID`] adds to each block.
 #[derive(Clone, Copy)]
 struct Row<'a> {
     q: &'a [i8],
@@ -122,100 +145,57 @@ struct Row<'a> {
 /// The products of consecutive output rows with `x`.
 #[inline(always)]
 #[allow(clippy::cast_precision_loss)]
-fn rows(lines: &[Line], scales: &[f32], x: Row<'_>, y: &mut [f32], dot: impl Fn(&Line, &[i8; QK]) -> i32) {
+fn rows(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32], dot: impl Fn(&Block, &[i8; QK]) -> i32) {
     let nb = x.d.len();
     let q = x.q.as_chunks::<QK>().0;
-    for ((lines, scales), y) in lines.chunks_exact(nb).zip(scales.chunks_exact(nb)).zip(y) {
-        *y = (0..nb).map(|b| scales[b] * x.d[b].mul_add(dot(&lines[b], &q[b]) as f32, -x.mid[b])).sum();
+    for ((blocks, scales), y) in blocks.chunks_exact(nb).zip(scales.chunks_exact(nb)).zip(y) {
+        *y = (0..nb).map(|b| scales[b] * x.d[b].mul_add(dot(&blocks[b], &q[b]) as f32, -x.mid[b])).sum();
     }
 }
 
 crate::flex::elementwise::simd! {
-    fn plain(lines: &[Line], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
-        rows(lines, scales, x, y, dot);
+    fn plain(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
+        rows(blocks, scales, x, y, dot);
     }
 }
 
 /// [`rows`] with the widest [`dot`] this CPU has.
-fn products(lines: &[Line], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
+fn products(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
         #[target_feature(enable = "avx2,fma")]
-        fn wide(lines: &[Line], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
-            rows(lines, scales, x, y, |l, q| dot_avx2(l, q));
+        fn wide(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
+            rows(blocks, scales, x, y, |l, q| dot_avx2(l, q));
         }
         // SAFETY: the features were detected above.
-        return unsafe { wide(lines, scales, x, y) };
+        return unsafe { wide(blocks, scales, x, y) };
     }
-    plain(lines, scales, x, y);
-}
-
-/// Rows [`columns`] looks at: the error of a size is under 2%.
-const SAMPLE: usize = 1 << 12;
-
-/// The mean and the standard deviation of every column of `w`, from
-/// [`SAMPLE`] rows of it.
-#[allow(clippy::cast_precision_loss)]
-fn columns(w: &KQuantWeight) -> (Vec<f32>, Vec<f32>) {
-    use rayon::prelude::*;
-    let every = (w.out / SAMPLE).max(1);
-    let n = w.out.div_ceil(every) as f32;
-    let zeros = || (vec![0f32; w.inp], vec![0f32; w.inp]);
-    let (mut mean, mut size) = w
-        .raw()
-        .par_chunks(w.row_bytes())
-        .step_by(every)
-        .fold(zeros, |(mut sum, mut squares), row| {
-            let row = crate::gguf::dequantize(w.kind.ggml(), row).expect("whole blocks");
-            for ((v, s), q) in row.iter().zip(&mut sum).zip(&mut squares) {
-                *s += v;
-                *q += v * v;
-            }
-            (sum, squares)
-        })
-        .reduce(zeros, |mut a, b| {
-            a.0.iter_mut().zip(b.0).for_each(|(a, b)| *a += b);
-            a.1.iter_mut().zip(b.1).for_each(|(a, b)| *a += b);
-            a
-        });
-    for (m, s) in mean.iter_mut().zip(&mut size) {
-        *m /= n;
-        *s = m.mul_add(-*m, *s / n).max(0.0).sqrt();
-    }
-    (mean, size)
+    plain(blocks, scales, x, y);
 }
 
 impl Coarse {
     fn of(w: &KQuantWeight) -> Self {
         use rayon::prelude::*;
         let nb = w.inp / QK;
-        let (mean, size) = columns(w);
-        let inverse: Vec<f32> = size.iter().map(|&s| if s > 0.0 { 1.0 / s } else { 0.0 }).collect();
-        let mut lines = vec![Line([0; QK / 4]); w.out * nb];
+        let mut blocks = vec![Block { low: [0; QK / 4], high: [0; QK / 8] }; w.out * nb];
         let mut scales = vec![0f32; w.out * nb];
-        lines.par_chunks_mut(nb).zip(scales.par_chunks_mut(nb)).zip(w.raw().par_chunks(w.row_bytes())).for_each(|((l, s), src)| {
-            let mut row = crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks");
-            for ((v, m), i) in row.iter_mut().zip(&mean).zip(&inverse) {
-                *v = (*v - m) * i;
-            }
-            encode(&row, l, s);
+        blocks.par_chunks_mut(nb).zip(scales.par_chunks_mut(nb)).zip(w.raw().par_chunks(w.row_bytes())).for_each(|((b, s), src)| {
+            encode(&crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks"), b, s);
         });
-        Self { mean, size, nb, lines, scales }
+        Self { nb, blocks, scales }
     }
 
     /// `x [m, inp]` times this → `[m, out]`.
     #[allow(clippy::cast_precision_loss)]
     fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
         let (nb, inp, out) = (self.nb, self.nb * QK, self.scales.len() / self.nb);
-        // What the means add is the same for every output of a row.
-        let base: Vec<f32> = x.chunks_exact(inp).map(|x| x.iter().zip(&self.mean).map(|(x, m)| x * m).sum()).collect();
-        let x: Vec<f32> = x.chunks_exact(inp).flat_map(|x| x.iter().zip(&self.size).map(|(x, s)| x * s)).collect();
-        let a = Acts::quantize(Kind::Q4K, &x, m, inp);
-        let mid: Vec<f32> = a.bsums.chunks_exact(16).zip(&a.d).map(|(s, d)| 1.5 * d * s.iter().sum::<i32>() as f32).collect();
+        // The k-quants' activation blocks, whichever of them it is.
+        let a = Acts::quantize(Kind::Q4K, x, m, inp);
+        let mid: Vec<f32> = a.bsums.chunks_exact(16).zip(&a.d).map(|(s, d)| MID * d * s.iter().sum::<i32>() as f32).collect();
         let mut y = vec![0f32; m * out];
         let to = y.as_mut_ptr() as usize;
         let threads = rayon::current_num_threads();
-        let shape = crate::flex::grain::Shape { out, bytes: self.lines.len() * size_of::<Line>(), rows: m };
+        let shape = crate::flex::grain::Shape { out, bytes: self.blocks.len() * size_of::<Block>(), rows: m };
         crate::flex::grain::raced(shape, threads, |each| {
             let chunk = out.div_ceil(each * threads).next_multiple_of(ROWS);
             crate::flex::team::each(out.div_ceil(chunk), |t| {
@@ -227,8 +207,7 @@ impl Coarse {
                     let y = unsafe { std::slice::from_raw_parts_mut((to as *mut f32).add(r * out + o), n) };
                     let b = r * nb..(r + 1) * nb;
                     let x = Row { q: &a.qs[r * inp..(r + 1) * inp], d: &a.d[b.clone()], mid: &mid[b] };
-                    products(&self.lines[weights.clone()], &self.scales[weights.clone()], x, y);
-                    y.iter_mut().for_each(|y| *y += base[r]);
+                    products(&self.blocks[weights.clone()], &self.scales[weights.clone()], x, y);
                 }
             });
         });
@@ -261,7 +240,7 @@ fn threshold(y: &[f32], k: usize) -> f32 {
 }
 
 impl Site {
-    /// The blocks and their 2-bit copy, made on the first call; `None` where
+    /// The blocks and their 3-bit copy, made on the first call; `None` where
     /// this site does not run natively on the host or has nothing to save.
     fn coarse(&self) -> Option<(&KQuantWeight, &Coarse)> {
         let w = self.host_native().filter(|w| saves(w))?;
@@ -318,22 +297,23 @@ mod tests {
     }
 
     /// The kernel is the sum its codes and scales stand for, and the codes
-    /// are as close as 2 bits come (9 dB for normally distributed values).
+    /// are as close as 3 bits come (14 dB for normally distributed values).
     #[test]
     #[allow(clippy::cast_precision_loss)]
-    fn two_bits_are_what_they_say() {
+    fn three_bits_are_what_they_say() {
         let (out, inp, m) = (40, 512, 3);
         let w = KQuantWeight::new(Kind::Q6K, out, inp, blocks(Kind::Q6K, out, inp)).unwrap();
         let c = Coarse::of(&w);
         let exact = w.dequantize_out_in();
         let at = |o: usize, i: usize| {
-            let code = c.lines[o * 2 + i / QK].0[i % 64] >> (i % QK / 64 * 2) & 3;
-            (c.scales[o * 2 + i / QK] * (f32::from(code) - 1.5)).mul_add(c.size[i], c.mean[i])
+            let (b, i) = (o * 2 + i / QK, i % QK);
+            let code = c.blocks[b].low[i % 64] >> (i / 64 * 2) & 3 | (c.blocks[b].high[i % 32] >> (i / 32) & 1) << 2;
+            c.scales[b] * (f32::from(code) - MID)
         };
         let coarse: Vec<f32> = (0..out * inp).map(|k| at(k / inp, k % inp)).collect();
         let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|v| v * v).sum::<f32>().sqrt();
         let off = norm(&mut coarse.iter().zip(&exact).map(|(a, b)| a - b)) / norm(&mut exact.iter().copied());
-        assert!(off < 0.45, "{off}");
+        assert!(off < 0.25, "{off}");
         let x = wave(m * inp, 0.4);
         let got = c.matmul(&x, m);
         for (r, x) in x.chunks_exact(inp).enumerate() {
@@ -351,14 +331,14 @@ mod tests {
     fn the_kernels_agree() {
         let w = KQuantWeight::new(Kind::Q6K, 9, 2 * QK, blocks(Kind::Q6K, 9, 2 * QK)).unwrap();
         let mut c = Coarse::of(&w);
-        c.lines[0] = Line([255; 64]);
+        c.blocks[0] = Block { low: [255; 64], high: [255; 32] };
         for x in [wave(2 * QK, 0.2), vec![1.0; 2 * QK], vec![-1.0; 2 * QK]] {
             let a = Acts::quantize(Kind::Q4K, &x, 1, 2 * QK);
             let x = Row { q: &a.qs, d: &a.d, mid: &[0.25, -3.0] };
             let (mut got, mut want, mut wide) = ([0f32; 9], [0f32; 9], [0f32; 9]);
-            products(&c.lines, &c.scales, x, &mut got);
-            plain(&c.lines, &c.scales, x, &mut wide);
-            rows(&c.lines, &c.scales, x, &mut want, dot);
+            products(&c.blocks, &c.scales, x, &mut got);
+            plain(&c.blocks, &c.scales, x, &mut wide);
+            rows(&c.blocks, &c.scales, x, &mut want, dot);
             assert_eq!(got, want);
             assert_eq!(wide, want);
         }
@@ -414,11 +394,10 @@ mod tests {
             for (got, want) in got.chunks(out).zip(want.chunks(out)) {
                 let mut order: Vec<usize> = (0..out).collect();
                 order.sort_by(|&a, &b| want[b].total_cmp(&want[a]));
-                eprintln!("{kind:?} first wrong {:?}", order.iter().position(|&i| got[i].to_bits() != want[i].to_bits()));
-                assert!(order[..0].iter().all(|&i| got[i].to_bits() == want[i].to_bits()), "{kind:?}: the best rows");
+                assert!(order[..100].iter().all(|&i| got[i].to_bits() == want[i].to_bits()), "{kind:?}: the best rows");
                 let rms = |v: &mut dyn Iterator<Item = f32>| (v.map(|v| v * v).sum::<f32>() / out as f32).sqrt();
                 let off = rms(&mut got.iter().zip(want).map(|(a, b)| a - b)) / rms(&mut want.iter().copied());
-                assert!(off < 0.45, "{kind:?}: off by {off}");
+                assert!(off < 0.25, "{kind:?}: off by {off}");
             }
         }
         let w = KQuantWeight::new(Kind::Q6K, 32, inp, blocks(Kind::Q6K, 32, inp)).unwrap();
