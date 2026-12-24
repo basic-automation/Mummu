@@ -608,14 +608,17 @@ impl Window {
         chain * c1 >= (b - a).max(0.0) + self.draft_cost.unwrap_or(0.0)
     }
 
-    /// Persist what was measured (best effort; Auto mode only).
-    pub fn save(&self) {
+    /// Persist what was measured (best effort; Auto mode only), unless the
+    /// machine was `busy` meanwhile. The caller knows that from a
+    /// [`LoadWatch`]: a sample taken here ([`machine_busy`]) would hold up
+    /// every finished answer for its 100 ms.
+    pub fn save(&self, busy: bool) {
         if self.shadowed
             && let (Some(k), Ok(mut m)) = (&self.key, CREDIT.lock())
         {
             m.insert(k.clone(), self.credit);
         }
-        if self.mode != Mode::Auto || !self.dirty || machine_busy() {
+        if self.mode != Mode::Auto || !self.dirty || busy {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
@@ -835,6 +838,15 @@ mod tests {
         assert!(lost < 0.02 * plain, "{lost} s lost in {plain}");
     }
 
+    /// Asking a watch takes no sample of its own, however short the work was.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_load_watch_does_not_wait() {
+        let t = std::time::Instant::now();
+        assert!(LoadWatch::start().busy(), "too short to tell");
+        assert!(t.elapsed() < std::time::Duration::from_millis(80), "{:?}", t.elapsed());
+    }
+
     #[test]
     fn probes_back_off_while_they_lose() {
         let mut w = Window::new(Mode::Auto, None);
@@ -1001,6 +1013,39 @@ mod tests {
 #[must_use]
 pub fn machine_busy() -> bool {
     others_busy().is_some_and(|f| f > 0.9)
+}
+
+/// [`machine_busy`] over a stretch of work rather than a sample of its own:
+/// two readings of the counters, no sleep.
+pub struct LoadWatch {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    start: (std::time::Instant, std::collections::HashMap<usize, (u64, u64)>, u64),
+}
+
+impl LoadWatch {
+    #[must_use]
+    pub fn start() -> Self {
+        Self {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            start: (std::time::Instant::now(), cpu_jiffies(), self_jiffies()),
+        }
+    }
+
+    /// Did other work keep these CPUs busy since the start? Also `true` for
+    /// a stretch shorter than the counters resolve: nothing timed in it is
+    /// worth keeping.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (at, cpus, own) = &self.start;
+            at.elapsed() < std::time::Duration::from_millis(100) || busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies())).is_some_and(|f| f > 0.9)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            false
+        }
+    }
 }
 
 /// Has other work kept over half of this process's CPUs busy lately (the

@@ -921,6 +921,7 @@ where
     let mut next = check(picker.pick(logits, None, None, past, &is_eos).await?, past)?;
     let key = spec_key(model, vocab, device);
     let auto = mode == Mode::Auto;
+    let watch = auto.then(crate::spec::LoadWatch::start);
     // The online race: one arm per way of drafting — each variant of the
     // model's MTP drafter (its head over the full vocabulary, then over
     // frequency-ranked subsets), then prompt lookup — each with its own
@@ -1160,8 +1161,9 @@ where
         }
         next = follow;
     };
+    let busy = watch.is_none_or(|w| w.busy());
     for a in &arms {
-        a.window.save();
+        a.window.save(busy);
     }
     // Only prefill-computed states are kept, never the decode's: a decode
     // step's kernels (one-row GEMV, its own activation rounding) leave
