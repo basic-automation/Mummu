@@ -305,6 +305,7 @@ impl ChatCompletionRequest {
         // here; re-dress whatever it says as an OpenAI error.
         let mut p = plan(&self.model, &messages, &options, None, think)
             .map_err(|r| Box::new(reshape(&r)))?;
+        engine::check_chat(&p.spec).map_err(|e| Box::new(bad_request(&e, "unsupported_model")))?;
         p.format = format;
         offer_tools(
             &mut p,
@@ -340,13 +341,12 @@ fn reshape(r: &Response) -> Response {
     } else {
         "invalid_request_error"
     };
-    // The body is already consumed into a Response; rebuild from the status
-    // alone rather than buffering it back, and say the one thing a client
-    // can act on.
     let message = if status == axum::http::StatusCode::NOT_FOUND {
         "the requested model is not installed on this server — GET /v1/models lists what is"
     } else {
-        "the request was rejected by this server"
+        r.extensions()
+            .get::<crate::ErrorText>()
+            .map_or("the request was rejected by this server", |t| t.0.as_str())
     };
     json_response(
         status.as_u16(),
@@ -516,7 +516,7 @@ async fn chat_completions(body: Bytes) -> Response {
     let calls = if p.tools.is_empty() {
         None
     } else {
-        engine::tool_calls(p.spec.architecture)
+        engine::calls_of(&p.spec)
     };
     // The plan moves INTO the generation: a streamed answer runs it on a
     // task of its own, and a padded buffered one hands it to a response

@@ -63,7 +63,6 @@ use axum::response::Response;
 use base64::Engine as _;
 use burn::tensor::Device;
 use mummu::embed::{Embedder, TextKind};
-use mummu::manage::ModelManager;
 use mummu::rag::{self, ChunkOptions, Passage};
 use mummu::registry::{ModelSpec, Task};
 use mummu::rerank::Reranker;
@@ -121,7 +120,8 @@ impl Retrieval for Embedder {
         &EMBEDDER
     }
     fn load(dir: &Path, device: &Device) -> Result<Self, String> {
-        Self::load_from_dir(dir, device).map_err(|e| e.to_string())
+        let loaded = if dir.is_file() { Self::load_from_gguf(dir, device) } else { Self::load_from_dir(dir, device) };
+        loaded.map_err(|e| e.to_string())
     }
 }
 
@@ -359,7 +359,8 @@ async fn acquire<T: Retrieval>(
     } else {
         Some(engine::hold_slot().await)
     };
-    let load_dir = dir.clone();
+    // One file that is the whole model, or a checkpoint directory.
+    let load_dir = spec.gguf_path(root).unwrap_or_else(|| dir.clone());
     let model = crate::blocking(move || {
         let device = engine::device_of(backend);
         let model = T::load(&load_dir, &device);
@@ -517,7 +518,7 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 /// The catalog spec a request names, if it is installed and serves `task`.
 fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = crate::manager_of(&root);
     let bare = name.strip_suffix(":latest").unwrap_or(name);
     let Some(spec) = manager
         .catalog()
@@ -525,10 +526,13 @@ fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
         .find(|s| s.name == name || s.name == bare)
         .cloned()
     else {
-        return Err(Failure {
-            status: 404,
-            message: format!("model {name:?} not found"),
-        });
+        return Err(manager.refusal(bare).map_or_else(
+            || Failure {
+                status: 404,
+                message: format!("model {name:?} not found"),
+            },
+            |why| Failure::bad(format!("{bare} cannot be served: {why}")),
+        ));
     };
     if !engine::is_installed(&spec, &root) {
         return Err(Failure {
@@ -553,7 +557,7 @@ fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
 /// and the 4B is ~5x the 0.6B's (measured: 2.2 s vs 0.41 s per pair).
 fn default_model(task: Task) -> Result<ModelSpec, Failure> {
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = crate::manager_of(&root);
     // The registry lists them best first.
     let installed: Vec<ModelSpec> = manager
         .catalog()

@@ -45,6 +45,8 @@
 /// would be the one part of the release nothing checks.
 #[cfg(test)]
 mod build_sha;
+#[cfg(test)]
+mod found_tests;
 mod engine;
 /// Makes the generation path fail the way the 2026-09-18 incident did, on a
 /// machine with no GPU. Compiled only with the `fault-injection` feature —
@@ -139,6 +141,16 @@ pub(crate) fn models_root() -> PathBuf {
     std::env::var_os("MUMMU_MODELS_DIR").map_or_else(|| PathBuf::from("models"), PathBuf::from)
 }
 
+/// The models under `root`. Looks at the disk, and at a header it has not
+/// seen: said to the runtime where that is an async worker's.
+pub(crate) fn manager_of(root: &std::path::Path) -> ModelManager {
+    let look = || ModelManager::new(root.to_path_buf());
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(look),
+        _ => look(),
+    }
+}
+
 /// What the environment would say, said by a test instead: the models root
 /// and the backend. `std::env::set_var` is `unsafe` in a process whose other
 /// threads read the environment — which is every test binary — so the tests
@@ -159,7 +171,6 @@ pub(crate) mod test_seams {
             .clone()
     }
 
-    #[cfg(feature = "fault-injection")]
     pub fn set_models_root(root: Option<PathBuf>) {
         *MODELS_ROOT
             .lock()
@@ -172,7 +183,6 @@ pub(crate) mod test_seams {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    #[cfg(feature = "fault-injection")]
     pub fn set_backend(backend: Option<crate::engine::BackendChoice>) {
         *BACKEND
             .lock()
@@ -244,6 +254,9 @@ pub(crate) mod test_seams {
 pub fn prepare_models_root() -> std::io::Result<PathBuf> {
     let root = models_root();
     std::fs::create_dir_all(&root)?;
+    // The headers of the models in it are read before a request needs them.
+    let look = root.clone();
+    std::thread::spawn(move || drop(ModelManager::new(look)));
     Ok(root)
 }
 
@@ -486,13 +499,22 @@ where
 pub(crate) fn json_response(status: u16, body: &serde_json::Value) -> Response {
     let status = axum::http::StatusCode::from_u16(status)
         .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
-    (
+    let mut response = (
         status,
         [(header::CONTENT_TYPE, "application/json")],
         body.to_string(),
     )
-        .into_response()
+        .into_response();
+    if let Some(text) = body.get("error").and_then(serde_json::Value::as_str) {
+        response.extensions_mut().insert(ErrorText(text.to_owned()));
+    }
+    response
 }
+
+/// What an error response says, beside its body, for the surface that words
+/// the same refusal in another shape.
+#[derive(Clone)]
+pub(crate) struct ErrorText(pub(crate) String);
 
 /// Whole milliseconds of `d`, saturating at `u64::MAX`: `Duration::as_millis`
 /// is a `u128`, which nothing on the wire or in a trace wants.
@@ -736,12 +758,15 @@ fn health_json(error: Option<&recovery::BackendError>, poisoned: bool) -> serde_
 async fn models() -> Response {
     blocking(|| {
         let root = models_root();
-        let manager = ModelManager::new(root.clone());
+        let manager = manager_of(&root);
         let entry = |s: &mummu::registry::ModelSpec| {
             json!({
                 "name": s.name,
                 "repo": s.repo,
-                "architecture": format!("{:?}", s.architecture),
+                "architecture": match s.architecture {
+                    mummu::registry::Architecture::Other | mummu::registry::Architecture::Embedder => s.family(),
+                    known => format!("{known:?}"),
+                },
                 "task": s.task(),
                 "format": match &s.format {
                     mummu::registry::WeightFormat::Safetensors => "safetensors",
@@ -761,7 +786,13 @@ async fn models() -> Response {
         let retrieval: Vec<_> = retrieval.into_iter().map(entry).collect();
         json_response(
             200,
-            &json!({"models": list, "retrieval": retrieval, "device": engine::device_label()}),
+            &json!({
+                "models": list,
+                "retrieval": retrieval,
+                // In the models folder and not served, with the reason.
+                "refused": manager.refused(),
+                "device": engine::device_label(),
+            }),
         )
     })
     .await
@@ -925,7 +956,7 @@ async fn pull(body: Bytes) -> Response {
     let (tx, rx) = mpsc::unbounded_channel::<serde_json::Value>();
     // The hub downloader is still synchronous, so it gets a blocking thread.
     tokio::task::spawn_blocking(move || {
-        let manager = ModelManager::new(root);
+        let manager = manager_of(&root);
         let mut last_pct: i64 = -1;
         let mut cancelled = false;
         let result = manager.install(&parsed.model, |p| {
@@ -1184,15 +1215,16 @@ impl ChatRequest {
     }
 }
 
-/// A request's messages as `arch`'s renderer takes them.
+/// A request's messages as the renderer of a model that writes `calls` takes
+/// them.
 ///
-/// The family matters for one kind of turn: an assistant turn replaying the
-/// calls the model made is written back in the family's own call syntax
+/// The syntax matters for one kind of turn: an assistant turn replaying the
+/// calls the model made is written back in the model's own call syntax
 /// (see `engine::CallSyntax::replay`) — an LFM model shown Hermes JSON for
 /// its own request is shown a turn it never wrote.
 pub(crate) fn to_turns(
     messages: &[ChatMessage],
-    arch: mummu::registry::Architecture,
+    calls: Option<engine::CallSyntax>,
 ) -> Result<Vec<Turn>, String> {
     if messages.is_empty() {
         return Err("messages must be non-empty".into());
@@ -1203,7 +1235,7 @@ pub(crate) fn to_turns(
     // A family with no call syntax of its own is never offered tools; a
     // history that carries calls anyway gets them in Hermes, which at
     // least reads as what it is.
-    let replay = engine::tool_calls(arch).map_or(
+    let replay = calls.map_or(
         Turn::assistant_tool_calls as fn(&[mummu::chat::ToolCall]) -> Turn,
         |c| c.replay,
     );
@@ -1449,16 +1481,25 @@ fn start_chat(parsed: &ChatRequest) -> Result<ChatStream, Rejection> {
         return Err(reject(503, recovery::restarting_message().to_owned()));
     }
     let root = models_root();
-    let manager = ModelManager::new(root.clone());
+    let manager = manager_of(&root);
     let Some(spec) = manager
         .catalog()
         .iter()
         .find(|s| s.name == parsed.model)
         .cloned()
     else {
-        return Err(reject(404, format!("unknown model {:?}", parsed.model)));
+        return Err(manager.refusal(&parsed.model).map_or_else(
+            || reject(404, format!("unknown model {:?}", parsed.model)),
+            |why| reject(400, format!("{} cannot be served: {why}", parsed.model)),
+        ));
     };
-    let turns = to_turns(&parsed.messages, spec.architecture).map_err(|e| reject(400, e))?;
+    let turns = to_turns(&parsed.messages, engine::calls_of(&spec)).map_err(|e| reject(400, e))?;
+    if spec.task() != mummu::registry::Task::Generate {
+        return Err(reject(400, engine::not_chat_servable(&spec)));
+    }
+    engine::check_chat(&spec)
+        .and_then(|()| engine::check_prompt(&spec, &turns, false))
+        .map_err(|e| reject(400, e))?;
     let opts = sampler_options(&parsed.options).map_err(|e| reject(400, e))?;
     let max_tokens = parsed.max_tokens();
     if !engine::is_installed(&spec, &root) {
