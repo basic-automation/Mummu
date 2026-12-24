@@ -528,7 +528,7 @@ pub async fn generate_loop(
     on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
-    generate_loop_from(step, prompt_ids, 0, max_tokens, opts, is_eos, on_token, constraint).await
+    generate_loop_from(step, prompt_ids, (0, prefill_chunk_len()), max_tokens, opts, is_eos, on_token, constraint).await
 }
 
 /// What a decode step hands [`generate_loop_from`]: the last position's
@@ -547,7 +547,8 @@ impl From<Tensor<2>> for StepOut {
 
 /// [`generate_loop`] over a cache that already holds the prompt's first
 /// `start` positions (a resumed prefill, [`crate::reuse`]): the prefill
-/// runs `prompt_ids[start..]` only. `start < prompt_ids.len()`.
+/// runs `prompt_ids[start..]` only, `chunk` tokens at a time.
+/// `start < prompt_ids.len()`.
 ///
 /// # Errors
 /// As [`generate_loop`].
@@ -558,7 +559,7 @@ impl From<Tensor<2>> for StepOut {
 pub async fn generate_loop_from<S: Into<StepOut>>(
     mut step: impl FnMut(&[u32], usize, bool) -> Option<S>,
     prompt_ids: &[u32],
-    start: usize,
+    (start, chunk): (usize, usize),
     max_tokens: usize,
     opts: &SamplerOptions,
     is_eos: impl Fn(u32) -> bool,
@@ -583,7 +584,6 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
         // calls. Non-final chunks advance with `need_logits = false`, so a
         // model with a skip-head mode never computes their throwaway
         // lm_head projections (the 27B's host head is ~68 ms per chunk).
-        let chunk = prefill_chunk_len();
         let mut done = start;
         let mut last = None;
         while done < prompt_ids.len() {
@@ -863,12 +863,12 @@ where
     let resumed = if mtp.is_some() { None } else { reuse.and_then(|r| r.resume_for(model, prompt_ids, device)) };
     let mut done = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
-    let mut recorder = reuse.map(|r| r.recorder(prompt_ids.len(), prefill_chunk_len(), &cache));
+    let mut recorder = reuse.map(|r| r.recorder(prompt_ids.len(), model.prompt_chunk(device), &cache));
 
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
         let _s = crate::prof::scope("prefill");
-        let chunk = prefill_chunk_len();
+        let chunk = model.prompt_chunk(device);
         let mut last = None;
         while done < prompt_ids.len() {
             if on_token.abandoned() {

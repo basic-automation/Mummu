@@ -124,8 +124,14 @@ pub struct GpuWeight {
 /// Device bytes of `w`'s blocks ([`GpuWeight::upload`]).
 #[must_use]
 pub fn device_bytes(w: &KQuantWeight) -> u64 {
-    let c = code(w.kind);
-    (w.out * w.inp / block_values(c) * block_words(c) * 4) as u64
+    blocks_bytes(w.kind, (w.out * w.inp) as u64)
+}
+
+/// Device bytes of `n` values in blocks of `kind`.
+#[must_use]
+pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
+    let c = code(kind);
+    n / block_values(c) as u64 * block_words(c) as u64 * 4
 }
 
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
@@ -368,6 +374,21 @@ impl GpuBank {
             Ok(_) => Err("the upload did not land on the device".into()),
             Err(_) => Err("the upload failed on the device".into()),
         }
+    }
+
+    /// [`Self::upload`] for one batch of rows: in the memory a prompt works
+    /// in, given back after it, and not read back: a failed one fails the
+    /// batch, as any of its activations would.
+    ///
+    /// # Errors
+    /// Unequal weights.
+    pub fn lend(ws: &[&KQuantWeight], device: &Device) -> Result<std::sync::Arc<Self>, String> {
+        let f = *ws.first().ok_or("an empty bank")?;
+        if ws.iter().any(|w| (w.kind, w.out, w.inp) != (f.kind, f.out, f.inp)) {
+            return Err("experts of one row differ in kind or shape".into());
+        }
+        let (words, row) = layout_words(ws);
+        Ok(std::sync::Arc::new(Self { words: rows_of(words, ws.len() * f.out, row, device), code: code(f.kind), out: f.out, inp: f.inp }))
     }
 
     /// The bank's weights, each a zero-copy row view of it.

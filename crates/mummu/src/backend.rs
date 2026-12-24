@@ -1436,6 +1436,20 @@ pub fn tight_memory(device: &burn::tensor::Device) {
     let _ = device;
 }
 
+/// The largest tensor `device`'s allocator cuts out of pages it keeps
+/// ([`tight_memory`]); a larger one is allocated by the driver, which waits
+/// for the device. `None`: not known here.
+#[must_use]
+pub fn largest_slice(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(now) = cuda_client(device).and_then(|c| c.memory_report().ok()) {
+        use cubecl_runtime::memory_management::MemoryPoolKind;
+        return now.dynamic.iter().filter_map(|p| if let MemoryPoolKind::Sliced { max_slice_size, .. } = p.kind { Some(max_slice_size) } else { None }).max();
+    }
+    let _ = device;
+    None
+}
+
 /// cubecl's client for `device`, when it is a CUDA one.
 #[cfg(feature = "cuda")]
 fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {

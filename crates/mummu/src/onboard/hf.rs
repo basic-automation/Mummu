@@ -316,26 +316,29 @@ fn shard(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
 /// A tensor without a GGUF name, or no float.
 pub fn part(path: &Path, d: &StateDict, metadata: Vec<(String, GgufValue)>, of: &str) -> Result<GgufFile, String> {
     let mut f = GgufFile { path: path.to_path_buf(), version: 3, metadata, tensors: Vec::new(), alignment: 1, data_offset: 0, shards: Vec::new() };
-    let own = StateDict { tensors: d.tensors.iter().filter(|t| t.name.starts_with(of)).cloned().collect(), bytes: Arc::clone(&d.bytes) };
-    held(&mut f, path.to_path_buf(), own).map_err(|e| e.to_string())?;
+    let own = StateDict { tensors: d.tensors.iter().filter(|t| t.name.starts_with(of)).cloned().collect() };
+    held(&mut f, path.to_path_buf(), &own).map_err(|e| e.to_string())?;
     Ok(f)
 }
 
 /// Add the tensors of a `PyTorch` state dict to `f`.
 fn state_dict(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
     let d = StateDict::open(&path).map_err(|reason| ImportError::Parse { file: path.clone(), reason })?;
-    held(f, path, d)
+    held(f, path, &d)
 }
 
-fn held(f: &mut GgufFile, path: PathBuf, d: StateDict) -> Result<(), ImportError> {
+/// The tensors of `d`, read into memory in one piece, as a shard of `f`.
+fn held(f: &mut GgufFile, path: PathBuf, d: &StateDict) -> Result<(), ImportError> {
     let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
     let start = f.tensors.len();
+    let mut bytes = Vec::new();
     for t in d.tensors.iter().filter(|t| !beside(&t.name)) {
         let dtype = t.dtype.ok_or_else(|| bad(format!("'{}' is not a float type", t.name)))?;
         let shape: Vec<u64> = t.shape.iter().map(|&d| d as u64).collect();
-        entry(f, &t.name, &shape, dtype, t.at as u64).map_err(bad)?;
+        entry(f, &t.name, &shape, dtype, bytes.len() as u64).map_err(bad)?;
+        t.append(&mut bytes).map_err(bad)?;
     }
-    f.shards.push(GgufShard { path, data_offset: 0, tensors: start..f.tensors.len(), held: Some(d.bytes) });
+    f.shards.push(GgufShard { path, data_offset: 0, tensors: start..f.tensors.len(), held: Some(Arc::new(bytes)) });
     Ok(())
 }
 

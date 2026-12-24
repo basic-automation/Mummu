@@ -441,9 +441,7 @@ fn weights_moved(m: &mut Loaded) {
     EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     super::decoder::release();
     m.reuse.forget();
-    if let Some(race) = &mut m.racing {
-        race.restart();
-    }
+    m.racing.restart();
 }
 
 /// Whether an idle-time race holds the model slot now.
@@ -470,9 +468,10 @@ fn give_way() -> bool {
 
 /// What the model's requests left to be raced, on the resident model nobody
 /// wants now: first how the kernels it met launch ([`mummu::nn::launch`]),
-/// then a piece of the captured-step race, so that one compares kernels as
-/// they stay. Both give way once somebody wants the model: between two
-/// variants of a kernel, at the next token of a decode.
+/// then how many rows of a prompt it walks at a time, then a piece of the
+/// captured-step race, so that these compare kernels as they stay. All give
+/// way once somebody wants the model: between two variants of a kernel or two
+/// prompts, at the next token of a decode.
 fn race(m: &mut Loaded) {
     struct Done;
     impl Drop for Done {
@@ -481,7 +480,7 @@ fn race(m: &mut Loaded) {
         }
     }
     use mummu::nn::launch;
-    if m.racing.is_none() && !launch::waiting() {
+    if m.racing.is_empty() && !launch::waiting() {
         return;
     }
     RACING.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -507,17 +506,51 @@ fn race(m: &mut Loaded) {
             return;
         }
     }
-    let Some(tuning) = &mut m.racing else { return };
+    // The settings of its kernels next: a run of a prompt takes seconds.
+    if let Some(knobs) = m.racing.knobs.take_if(|_| super::Wanted::nobody_for(QUIET)) {
+        let _work = crate::sysmon::DeviceWork::enter();
+        // What was recorded ran the settings of then.
+        super::decoder::release();
+        let done = mummu::home::HOME.run(|| {
+            m.lm.graph.decode_session.clear();
+            knobs.run(&mut m.lm.graph, super::Wanted::any)
+        });
+        match done {
+            Ok(Some(_)) => {
+                eprintln!("[mummu-serve] kernel settings raced");
+                m.racing.batch = knobs.batch(&m.lm.graph);
+            }
+            Ok(None) => m.racing.knobs = Some(knobs),
+            Err(e) => eprintln!("[mummu-serve] kernel settings not raced: {e}"),
+        }
+        return;
+    }
+    // One walk of a wide piece can take a second, more on the host: only
+    // on a model left alone since its last answer (a request loads it and
+    // wants it until then). A chat that never leaves such a gap still gets
+    // the race below.
+    if let Some(batch) = m.racing.batch.as_mut().filter(|_| super::Wanted::nobody_for(QUIET)) {
+        let _work = (m.backend != BackendChoice::Cpu).then(crate::sysmon::DeviceWork::enter);
+        match mummu::home::HOME.run(|| batch.advance(&m.lm.graph, &super::Wanted::any)) {
+            // Another look first: the kernels it met may have races waiting.
+            Ok(None) => return,
+            Ok(Some(n)) => eprintln!("[mummu-serve] prompts are walked up to {n} rows at a time"),
+            Err(e) => eprintln!("[mummu-serve] prompt batch race dropped: {e}"),
+        }
+        m.racing.batch = None;
+        return;
+    }
+    let Some(tuning) = &mut m.racing.step else { return };
     let _work = crate::sysmon::DeviceWork::enter();
     match mummu::home::HOME.run(|| tuning.advance(&m.lm.graph, &super::Wanted::any)) {
         Ok(None) => {}
         Ok(Some(v)) => {
             eprintln!("[mummu-serve] static decode step {} from the next request on", if v.on { "on" } else { "off" });
-            m.racing = None;
+            m.racing.step = None;
         }
         Err(e) => {
             eprintln!("[mummu-serve] static decode race dropped: {e}");
-            m.racing = None;
+            m.racing.step = None;
         }
     }
 }
@@ -639,6 +672,12 @@ fn tick() {
             return;
         }
         if m.backend == BackendChoice::Cpu {
+            // Nothing moves, but it has races of its own.
+            if !m.racing.is_empty()
+                && let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| race(m)))
+            {
+                failure = Some((key.display().to_string(), m.backend, crate::recovery::payload_text(&*p)));
+            }
             return;
         }
         if place::held(&m.lm.graph).is_none() {

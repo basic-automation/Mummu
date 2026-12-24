@@ -1697,8 +1697,9 @@ pub struct Site {
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
-    /// The 3-bit copy of an output layer ([`coarse`]), once asked for.
-    coarse: OnceLock<coarse::Coarse>,
+    /// The 3-bit copy of an output layer ([`coarse`]), from the first call
+    /// that wants it until [`coarse::release`].
+    coarse: Mutex<Option<Arc<coarse::Coarse>>>,
     /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
     share: shared::Share,
 }
@@ -1818,10 +1819,27 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     Ok((bank, ps))
 }
 
+/// [`resident`] for one batch of rows ([`super::kquant_gpu::GpuBank::lend`]):
+/// the homes serve on, so they keep their pages.
+///
+/// # Errors
+/// Unequal weights.
+pub(crate) fn lent(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGuard) -> Result<(Arc<super::kquant_gpu::GpuBank>, Vec<Param<Tensor<2>>>), String> {
+    let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
+    let bank = super::kquant_gpu::GpuBank::lend(&ws, device)?;
+    let ph = placeholder(ws[0], device);
+    let ps = homes.iter().zip(bank.members()).map(|(h, g)| copy_reader(h, g, &ph, device, guard)).collect();
+    Ok((bank, ps))
+}
+
 /// A param that reads `home`'s blocks from its copy `there`.
 fn reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
     // The upload read the blocks; the device serves them now.
     home.w.release_resident();
+    copy_reader(home, there, ph, device, guard)
+}
+
+fn copy_reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
     let id = ParamId::new();
     insert(id, home.w.clone(), Some(there), device, &home.group, home.mode.load(Ordering::Relaxed));
     guard.0.push(id);
@@ -1871,7 +1889,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         route,
         device: device.clone(),
         group: group.to_string(),
-        coarse: OnceLock::new(),
+        coarse: Mutex::new(None),
         share: shared::Share::default(),
     };
     if let Ok(mut r) = registry().write() {
@@ -2434,6 +2452,9 @@ impl Site {
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {
             *alt = None;
+        }
+        if mode != NATIVE {
+            self.release_coarse(); // read on native blocks only
         }
         self.mode.store(mode, Ordering::Relaxed);
     }
