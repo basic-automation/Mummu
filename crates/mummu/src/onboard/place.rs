@@ -2121,6 +2121,9 @@ mod tests {
             upload_bps: 0.0,
             racing: None,
             steps: 0,
+            pace: Pace::default(),
+            trial: None,
+            still: 0,
         }
     }
 
