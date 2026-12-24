@@ -409,6 +409,22 @@ fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
     Tensor::cat(parts, dim)
 }
 
+/// `x [b, c, t]` → `[b, t, c]`, fit to be multiplied. On an accelerator a
+/// transposed view keeps rows of `t` values in memory, and the backend's
+/// tuner may pick a matrix kernel that copies rows by 16 bytes for one `t`
+/// and run it on the next, where it fails (cubecl 0.11.0-pre.3; Kokoro on
+/// CUDA, 2026-12-24). A `t` that does not fill 16 bytes is laid out anew.
+pub(crate) fn time_major(x: Tensor<3>) -> Tensor<3> {
+    let [b, c, t] = x.dims();
+    let (device, dtype) = (x.device(), x.dtype());
+    let y = x.swap_dims(1, 2);
+    if crate::backend::is_flex(&device) || t * dtype.size() % 16 == 0 {
+        return y;
+    }
+    // A concatenation is the one view-free copy every backend makes.
+    Tensor::cat(vec![y, Tensor::<3>::zeros([b, 1, c], (&device, dtype))], 1).narrow(1, 0, t)
+}
+
 /// The shifted-GEMM conv: `x [b, ci, t]` → `[b, co, n]`, padded `(l, r)`.
 fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l, r): (usize, usize)) -> Tensor<3> {
     let [b, ci, t] = x.dims();
@@ -446,7 +462,7 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
         Taps::Dense { taps, groups } => {
             let cig = ci / groups;
             // Time-major, padded: tap j's rows are a contiguous run.
-            let xp = pad_dim(x.swap_dims(1, 2), 1, l, r + tp - padded);
+            let xp = pad_dim(time_major(x), 1, l, r + tp - padded);
             let ys: Vec<Tensor<3>> = (0..b)
                 .map(|bi| {
                     let xb = xp.clone().narrow(0, bi, 1).reshape([tp / s, s * ci]);
@@ -1237,6 +1253,27 @@ mod general_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Lengths that do not fill 16-byte rows follow one that does, so a
+    /// matrix kernel the tuner picked for the first must also run the rest
+    /// (Kokoro crashed on CUDA at 161 frames, 2026-12-24).
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_conv_runs_every_length_after_the_tuner_picked() {
+        let (ci, co, k) = (256, 256, 3);
+        let spec = ConvSpec::new(k).with_pad(Pad::Same);
+        let w = t3(&rand(co * ci * k, 5), [co, ci, k]);
+        let card = crate::backend::cuda_device();
+        let (a, b) = (Conv::new(w.clone(), None, spec), Conv::new(w.to_device(&card), None, spec));
+        for t in [160, 161, 162, 163, 511, 512] {
+            let x = t3(&rand(ci * t, t as u64), [1, ci, t]);
+            let (p, q) = (vec3(a.forward(x.clone())), vec3(b.forward(x.to_device(&card))));
+            assert_eq!(p.len(), q.len());
+            for (p, q) in p.iter().zip(&q) {
+                assert!((p - q).abs() < 1e-2, "{t} steps: {p} against {q}");
             }
         }
     }
