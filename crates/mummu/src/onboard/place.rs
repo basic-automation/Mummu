@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use burn::tensor::{Device, Tensor, TensorData};
@@ -122,6 +123,10 @@ pub struct State {
     rooms: VecDeque<(Instant, u64)>,
     /// The most the allocator held for a request ([`note_request`]).
     seen: u64,
+    /// The most a set of recordings of the decode step was seen to take, and
+    /// what the live ones do ([`note_recorded`]).
+    recorded: u64,
+    recordings: Arc<AtomicU64>,
     /// Bytes something else is about to take (a vision tower).
     beside: u64,
     /// Most bytes weights may take, whatever is free ([`limit`]).
@@ -264,7 +269,19 @@ impl State {
     fn keep_free(&self) -> Option<u64> {
         let (total, free) = card()?;
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
-        Some(total / GUARD_SHARE + self.beside + (self.reserve + self.extra).saturating_sub(used_since))
+        Some(total / GUARD_SHARE + self.beside + self.reserved().saturating_sub(used_since))
+    }
+
+    /// Bytes requests may need beside the weights, a recorded decode step
+    /// included.
+    fn reserved(&self) -> u64 {
+        self.reserve + self.extra + self.recorded
+    }
+
+    /// The card holds what the plan says: what it has beside that from here
+    /// on is requests' memory. Recordings that outlived the move are already.
+    fn settled_now(&mut self) {
+        self.settled = card().map_or(0, |c| c.1 + self.held_bytes() + self.recordings.load(Ordering::Relaxed));
     }
 
     /// Bytes the weights may take in all, from the card as it is now.
@@ -312,7 +329,7 @@ impl State {
             "[mummu] placement {:?}: on the accelerator {trunk}{experts}{} MiB, {} MiB reserved{}{levels}{}",
             self.arm,
             self.held_bytes() >> 20,
-            (self.reserve + self.extra) >> 20,
+            self.reserved() >> 20,
             if levels.is_empty() { "" } else { ", " },
             if self.predicted_s > 0.0 { format!(", {what} predicted at {:.2} ms", self.predicted_s * 1e3) } else { String::new() }
         );
@@ -985,6 +1002,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         slow: [1.0; 2],
         rooms: VecDeque::new(),
         seen,
+        recorded: read(&recorded_key(id, device)).unwrap_or(0),
+        recordings: Arc::default(),
         beside: 0,
         most,
         looked: (0, 0.0),
@@ -1194,7 +1213,7 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
     let now = st.items();
     st.predicted_s = if st.rates.is_empty() { 0.0 } else { st.problem(&now, &[]).predict(&st.costs(), &st.held) };
     st.arm = plan.arm;
-    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    st.settled_now();
     Ok(())
 }
 
@@ -1237,6 +1256,42 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
         st.reserve = st.reserve.max(held);
         write(&seen_key(&st.id, &st.device), &held);
     }
+}
+
+/// What a model's recorded decode step takes is saved under.
+fn recorded_key(id: &str, device: &Device) -> String {
+    format!("recorded-memory-v1-{id}-{}", crate::backend::runtime_name(device))
+}
+
+/// The bytes of a set of recordings, counted while this lives.
+pub(super) struct Recordings(Arc<AtomicU64>, u64);
+
+impl Drop for Recordings {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
+}
+
+/// A set of recordings of `g`'s decode step took `bytes`: the next one will
+/// too, so weights leave it that much from the next plan on.
+pub(super) fn note_recorded(g: &Graph, bytes: u64) -> Option<Recordings> {
+    let mut slot = lock(g);
+    let st = slot.as_mut()?;
+    if bytes > st.recorded {
+        st.recorded = bytes;
+        write(&recorded_key(&st.id, &st.device), &bytes);
+    }
+    st.recordings.fetch_add(bytes, Ordering::Relaxed);
+    Some(Recordings(Arc::clone(&st.recordings), bytes))
+}
+
+/// Is there room on the card for one more set of recordings beside the ones
+/// there are, with what requests take left free?
+pub(super) fn room_to_record(g: &Graph) -> bool {
+    let slot = lock(g);
+    let (Some(st), Some((total, free))) = (slot.as_ref(), card()) else { return true };
+    let taken = crate::backend::transient_memory(&st.device).map_or(0, |m| m.0);
+    free >= st.recorded + total / GUARD_SHARE + (st.reserve + st.extra).saturating_sub(taken)
 }
 
 /// Attempts in progress ([`attempt`]).
@@ -1313,7 +1368,7 @@ fn send_home(st: &mut State, pool: &ExpertPool, need: u64) -> bool {
         st.held[l] = None;
     }
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
-    st.settled = card().map_or(0, |c| c.1 + st.held_bytes());
+    st.settled_now();
     !out.is_empty()
 }
 
@@ -1666,7 +1721,7 @@ pub fn describe_placement(g: &Graph) -> Option<String> {
         st.parts_held(),
         st.parts.len(),
         st.held_bytes() >> 20,
-        st.reserve >> 20,
+        st.reserved() >> 20,
         if st.links.is_empty() { "experts" } else { "token" },
         st.predicted_s * 1e3,
         st.levels()
@@ -1789,6 +1844,8 @@ mod tests {
             slow,
             rooms: VecDeque::new(),
             seen: 0,
+            recorded: 0,
+            recordings: Arc::default(),
             beside: 0,
             most: u64::MAX,
             looked: (0, 0.0),
