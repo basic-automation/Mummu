@@ -365,9 +365,11 @@ impl Graph {
     }
 
     /// [`Self::run`] for a caller that reads only the last row (logits) or
-    /// nothing: on the host a long prompt walks the graph in micro-batches
-    /// ([`crate::flex::switches::Profile::micro_batch`], raced by auto), so
-    /// a layer's activations stay in cache between its ops. Exact, like the
+    /// nothing: a long prompt walks the graph in micro-batches
+    /// ([`crate::flex::switches::Profile::micro_batch`] on the host,
+    /// [`crate::flex::switches::Profile::device_batch`] on an accelerator,
+    /// both raced by auto), so a layer's activations stay in cache between
+    /// its ops. Exact, like the
     /// decode driver's own chunking: each batch attends to every cached row.
     fn run_micro(
         &self,
@@ -377,8 +379,9 @@ impl Graph {
         device: &Device,
         until: &Until,
     ) -> Result<Tensor<2>, Tensor<3>> {
-        let n = self.host.micro_batch();
-        if ids.len() <= n || !crate::backend::is_flex(device) || crate::models::AllRows::active() {
+        let host = crate::backend::is_flex(device);
+        let n = if host { self.host.micro_batch() } else { self.host.device_batch() };
+        if ids.len() <= n || crate::models::AllRows::active() || !(host || self.advances_in_pieces()) {
             return self.run(ids, past, cache, device, until);
         }
         let last = (ids.len() - 1) / n * n;

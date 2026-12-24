@@ -59,6 +59,11 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 /// rows spread each weight tile's unpacking over more products.
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
+/// The same on an accelerator: its cache holds a layer's activations up to
+/// some rows, and every piece costs the host another walk of launches.
+/// Longer prompts run in pieces of the last one.
+pub const DEVICE_BATCH_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+
 /// The prompt micro-batch before auto has raced one.
 pub const MICRO_BATCH_DEFAULT: usize = 512;
 
@@ -74,6 +79,7 @@ pub struct Profile {
     sdot: AtomicBool,
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
+    device_batch: AtomicUsize,
     team: AtomicBool,
     /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
     half_prefill: AtomicU8,
@@ -90,6 +96,7 @@ impl Default for Profile {
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
+            device_batch: AtomicUsize::new(usize::MAX),
             team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
@@ -112,6 +119,16 @@ impl Profile {
     /// Set the prompt micro-batch (auto's pick).
     pub fn set_micro_batch(&self, n: usize) {
         self.micro_batch.store(n, Ordering::Relaxed);
+    }
+    /// Prompt rows one accelerator forward walks the graph with at a time
+    /// (untuned: all of them).
+    #[must_use]
+    pub fn device_batch(&self) -> usize {
+        self.device_batch.load(Ordering::Relaxed).max(1)
+    }
+    /// Set [`Self::device_batch`] (auto's pick).
+    pub fn set_device_batch(&self, n: usize) {
+        self.device_batch.store(n, Ordering::Relaxed);
     }
     /// Do decode steps run as one [`crate::flex::team`] region?
     #[must_use]

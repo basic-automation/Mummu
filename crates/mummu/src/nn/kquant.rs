@@ -1689,7 +1689,8 @@ pub struct Site {
     /// shared by every site of the same shape, block kind and device (an
     /// expert bank's members, a model's repeated layers): the kernels'
     /// cost depends on nothing else, so one race answers for all of them.
-    /// 0..12: the exact arms; 12..24: with the half arm allowed.
+    /// 0..12: the exact arms; 12..24: with the f16 arms allowed; 24..36: with
+    /// the integer cores too.
     route: Arc<[AtomicU8; 36]>,
     device: Device,
     group: String,
@@ -1722,17 +1723,17 @@ pub fn supported(device: &Device) -> bool {
 
 /// The prefill route table shared by sites of `w`'s shape and kind on
 /// `device` ([`Site::route`]).
-fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 24]> {
+fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 36]> {
     // Keyed by value (shape, kind) and by device equality — no Debug strings.
     type Key = (usize, usize, Kind);
-    type Row = Vec<(Device, Arc<[AtomicU8; 24]>)>;
+    type Row = Vec<(Device, Arc<[AtomicU8; 36]>)>;
     static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
     let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let row = m.entry((w.inp, w.out, w.kind)).or_default();
     if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
         return Arc::clone(r);
     }
-    let r: Arc<[AtomicU8; 24]> = Arc::default();
+    let r: Arc<[AtomicU8; 36]> = Arc::new([const { AtomicU8::new(0) }; 36]);
     row.push((device.clone(), Arc::clone(&r)));
     r
 }

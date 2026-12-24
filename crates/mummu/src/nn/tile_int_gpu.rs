@@ -171,7 +171,7 @@ fn codes(raw: &Array<u32>, #[comptime] at: usize, #[comptime] b: usize, #[compti
         raw[at + 3 * b + 1 + r]
     } else if comptime!(code == 2) {
         if comptime!(r == 1) {
-            0u32
+            u32::new(0)
         } else {
             // Tile `b`: `b % 8` is `p` (low nibbles) or `p + 4` (high ones).
             let p = comptime!(b % 4);
