@@ -806,8 +806,14 @@ mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_int_tiled_swiglu_stays_close_to_the_half_arm() {
         let device = crate::backend::cuda_device();
-        let (inp, wide, m) = (512usize, 768usize, 67usize);
-        for [g, u, d] in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q4K], [Kind::Q80, Kind::Q80, Kind::Q80]] {
+        let (inp, m) = (512usize, 67usize);
+        // 1408: rows of f16 the allocator pads.
+        for ([g, u, d], wide) in [
+            ([Kind::Q4K, Kind::Q4K, Kind::Q6K], 768usize),
+            ([Kind::Q5K, Kind::Q6K, Kind::Q4K], 768),
+            ([Kind::Q80, Kind::Q80, Kind::Q80], 768),
+            ([Kind::Q4K, Kind::Q4K, Kind::Q80], 1408),
+        ] {
             let up = |kind, out, inp, seed| GpuWeight::upload(&random_weight(kind, out, inp, seed), &device);
             let (g, u, d) = (up(g, wide, inp, 1), up(u, wide, inp, 2), up(d, inp, wide, 3));
             let x = Tensor::<2>::from_data(TensorData::new(activations(m, inp), [m, inp]), &device) * 0.1;
