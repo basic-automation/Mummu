@@ -736,6 +736,22 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         spans.extend(main.iter().map(|&i| parts[i].1.nodes.clone()));
         let (took, before) = g.time_spans(&spans, &host, 7);
         let skip = usize::from(first > 0);
+        // The parts ran their rows too, at home and a whole token apart: a
+        // row's price is its own, so what it takes that way comes off.
+        let mut of_row: BTreeMap<usize, f64> = BTreeMap::new();
+        if unseen && !hosted {
+            let cold = cold_caches();
+            for r in links.iter().filter_map(|l| l.row) {
+                let class = rows[r].class;
+                if of_row.contains_key(&class) {
+                    continue;
+                }
+                let all: Vec<usize> = (t..rows.len()).filter(|&i| rows[i].class == class).collect();
+                let s: Vec<f64> = spread(&all, ROWS_TIMED).into_iter().filter_map(|i| routed(g).find(|f| f.layer == i - t)).map(|f| time_row(f, g.hidden, &host, false, &cold).0).collect();
+                of_row.insert(class, median(s));
+            }
+        }
+        let its_row = |i: usize| links.iter().find(|l| l.part == i).and_then(|l| l.row).and_then(|r| of_row.get(&rows[r].class)).copied().unwrap_or(0.0);
         entering = before.into_iter().skip(skip).collect();
         for &c in which {
             // The median over the class's parts of each one's median, the
@@ -744,7 +760,13 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                 .iter()
                 .zip(&took[skip..])
                 .filter(|(i, _)| class_at(**i, level) == Some(c))
-                .map(|(_, s)| median(s[2..].to_vec()))
+                .map(|(&i, s)| {
+                    let s = median(s[2..].to_vec());
+                    if crate::trace::on("place") && its_row(i) > 0.0 {
+                        eprintln!("[place] part {i} at home: {:.3} ms, {:.3} of them its row's", s * 1e3, its_row(i) * 1e3);
+                    }
+                    (s - its_row(i)).max(s * 0.02)
+                })
                 .collect();
             // With parts on the device, what they took is not their cost here.
             if !of_class.is_empty() && unseen {
@@ -912,14 +934,19 @@ fn rates_of(timed: &[RowTimes], k: f64) -> Rates {
 /// host an accelerator sits in holds, on each of its core groups.
 const COLD_BYTES: usize = 256 << 20;
 
+/// Empties the host's caches when called.
+fn cold_caches() -> impl Fn() {
+    let other = vec![1u64; COLD_BYTES / 8];
+    move || {
+        std::hint::black_box(other.par_chunks(1 << 13).map(|c| c.iter().fold(0u64, |a, b| a ^ b)).reduce(|| 0, |a, b| a ^ b));
+    }
+}
+
 /// Row item `r` (its router is on the card) at home, in part and whole.
 fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes {
     let device = card.device.clone();
     let (units, k) = (card.rows[r].units, card.rows[r].k as f64);
-    let other = vec![1u64; COLD_BYTES / 8];
-    let cold = || {
-        std::hint::black_box(other.par_chunks(1 << 13).map(|c| c.iter().fold(0u64, |a, b| a ^ b)).reduce(|| 0, |a, b| a ^ b));
-    };
+    let cold = cold_caches();
     let probe = |card: &mut Card<'_>, n: usize| -> Option<(f64, f64)> {
         card.release(r).ok()?;
         card.settle();
@@ -948,7 +975,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v6-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v7-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1013,7 +1040,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place7-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place8-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing

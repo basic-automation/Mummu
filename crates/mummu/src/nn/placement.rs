@@ -274,9 +274,11 @@ fn row_s(row: &Row, all: &[Rates], on: &[u16]) -> f64 {
 /// One step of the trunk, in the order the steps run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Link {
-    /// The trunk part, an index into [`Problem::rows`] (one unit). Its
-    /// [`Rates::host_s`] is the whole step on the host, its pool row's
-    /// experts included; its [`Rates::full_s`] is the part alone.
+    /// The trunk part, an index into [`Problem::rows`] (one unit), priced
+    /// alone on either side. Its row's experts at home cost the same work
+    /// wherever the part is, so they are priced once, by the row's own
+    /// [`Rates::host_s`]: timed twice, the noise between the two decided
+    /// where the part went (Qwen3.6-35B: 82 parts on the card or 60).
     pub part: usize,
     /// The pool row the step routes to, an index into [`Problem::rows`].
     pub row: Option<usize>,
@@ -418,7 +420,8 @@ impl Problem<'_> {
                     }
                 }
                 if stay {
-                    out.push((None, Vec::new(), 0, row_s(part, rates, &[])));
+                    let row = l.row.map_or(0.0, |r| row_s(&self.rows[r], rates, &[]));
+                    out.push((None, Vec::new(), 0, row_s(part, rates, &[]) + row));
                 }
                 out
             })
@@ -460,8 +463,8 @@ impl Problem<'_> {
         for l in self.links {
             let on = held[l.part].is_some();
             s += row_s(&self.rows[l.part], rates, held[l.part].as_ref().map_or(&[], |(_, e)| e));
-            if let Some(i) = l.row.filter(|_| on) {
-                s += row_s(&self.rows[i], rates, held[i].as_ref().map_or(&[], |(_, e)| e));
+            if let Some(i) = l.row {
+                s += row_s(&self.rows[i], rates, held[i].as_ref().filter(|_| on).map_or(&[], |(_, e)| e));
             }
             s += if on == side { 0.0 } else { self.cross_s };
             side = on;
@@ -473,10 +476,29 @@ impl Problem<'_> {
     /// ([`shed`]): a part that leaves takes its row's experts along.
     #[must_use]
     pub fn shed(&self, rates: &[Rates], held: &Held, d: usize, need: u64) -> Vec<usize> {
-        let mut out = shed(self.rows, rates, held, d, need);
-        for l in self.links {
-            if let Some(r) = l.row.filter(|r| out.contains(&l.part) && held[*r].is_some() && !out.contains(r)) {
-                out.push(r);
+        let row_of = |l: usize| self.links.iter().find(|x| x.part == l).and_then(|x| x.row).filter(|r| held[*r].is_some());
+        // What leaves with item `l`, and the seconds a byte of it is worth.
+        let mut on: Vec<(f64, Vec<usize>)> = (0..self.rows.len())
+            .filter(|&l| held[l].as_ref().is_some_and(|(at, _)| *at == d))
+            .map(|l| {
+                let all: Vec<usize> = std::iter::once(l).chain(row_of(l)).collect();
+                let of = |i: usize| (&self.rows[i], held[i].as_ref().map_or(&[][..], |(_, e)| e));
+                let bytes: u64 = all.iter().map(|&i| of(i).0.held(of(i).1)).sum();
+                let s: f64 = if rates.is_empty() { 0.0 } else { all.iter().map(|&i| row_s(of(i).0, rates, &[]) - row_s(of(i).0, rates, of(i).1)).sum() };
+                (s / bytes.max(1) as f64, all)
+            })
+            .collect();
+        on.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1[0].cmp(&a.1[0])));
+        let (mut out, mut freed) = (Vec::new(), 0);
+        for l in on.into_iter().map(|x| x.1) {
+            if freed >= need {
+                break;
+            }
+            for i in l {
+                if !out.contains(&i) {
+                    freed += held[i].as_ref().map_or(0, |(_, e)| self.rows[i].held(e));
+                    out.push(i);
+                }
             }
         }
         out
@@ -917,6 +939,25 @@ mod tests {
         u.fold(&[vec![0; 4], vec![1; 4]], &[0, 2]);
         assert!(u.per_token(0).is_none() && u.per_token(1).is_some());
         assert!((row(16, 4).p(3) - 0.25).abs() < 1e-12, "every expert alike");
+    }
+
+    /// How long a row's experts take at home says nothing of where its part
+    /// belongs: whatever they were timed at, the part goes where it is faster.
+    #[test]
+    fn a_rows_price_at_home_does_not_move_its_part() {
+        let part = Row { unit_bytes: MIB, units: 1, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = [part, Row { class: 1, ..row(256, 8) }];
+        let links = [Link { part: 0, row: Some(1) }];
+        for (card, on) in [(0.09e-3, true), (0.4e-3, false)] {
+            for host_s in [0.7e-3, 1.3e-3, 1.9e-3] {
+                let rates = [Rates { full_s: card, host_s: 0.3e-3, ..Rates::UNKNOWN }, Rates { full_s: 0.1e-3, host_s, mixed: [f64::MAX, 0.0, 0.0] }];
+                // Room for the part, none for the row.
+                let p = Problem { rows: &rows, links: &links, cross_s: 0.0, rooms: &[2 * MIB] };
+                let plan = p.solve(Arm::Mixed, &rates);
+                assert_eq!(plan.rows[0].is_some(), on, "{card} with experts at {host_s}");
+                assert!((plan.predicted_s - card.min(0.3e-3) - host_s).abs() < 1e-9);
+            }
+        }
     }
 
     /// A few hundred tokens' favourites do not break up whole rows; the same
