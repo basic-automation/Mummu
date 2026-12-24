@@ -124,8 +124,14 @@ pub struct GpuWeight {
 /// Device bytes of `w`'s blocks ([`GpuWeight::upload`]).
 #[must_use]
 pub fn device_bytes(w: &KQuantWeight) -> u64 {
-    let c = code(w.kind);
-    (w.out * w.inp / block_values(c) * block_words(c) * 4) as u64
+    blocks_bytes(w.kind, (w.out * w.inp) as u64)
+}
+
+/// Device bytes of `n` values in blocks of `kind`.
+#[must_use]
+pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
+    let c = code(kind);
+    n / block_values(c) as u64 * block_words(c) as u64 * 4
 }
 
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out

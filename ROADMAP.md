@@ -1674,7 +1674,9 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       aspect ratio, and there was no floor on the patch grid (kept — it makes prefill cost
       predictable regardless of camera resolution).
 
-- [x] **Load the vision tower at f16.** *(2026-09-21, done)* Weights are stored at the checkpoint's
+- [x] **Load the vision tower at f16.** *(2026-09-21, done; undone by the shared loader, which
+      computes F16 matrices as f32. The reserve counts them so since 2026-12-24; keeping them f16 on
+      the card belongs in the shared linear path.)* Weights are stored at the checkpoint's
       own precision and widened to f32 at each use, so the reserve is one mmproj file rather than two:
       the 27B went from 23/64 to 27/64 GPU layers at a 9 GiB budget, and decode measured ~1.4 tok/s
       where the f32 tower had it near 0.43 (not a same-session comparison — see the decode-drift note;

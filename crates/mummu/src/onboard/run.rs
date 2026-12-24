@@ -295,7 +295,7 @@ impl Graph {
     }
 
     /// Can the state advance a piece of a prompt at a time?
-    fn advances_in_pieces(&self) -> bool {
+    pub(crate) fn advances_in_pieces(&self) -> bool {
         !self.state.is_empty() && self.state.iter().all(|k| matches!(k, StateKind::Kv | StateKind::Conv | StateKind::Delta | StateKind::Ple | StateKind::Index))
     }
 
@@ -1264,6 +1264,16 @@ impl Graph {
     /// Can the output layer run in two passes ([`crate::nn::kquant::coarse`])?
     pub(crate) fn two_pass_head_fits(&self) -> bool {
         self.head().and_then(|h| self.head_param(h)).is_some_and(|p| crate::nn::kquant::coarse::fits(&p))
+    }
+
+    /// Free the output layer's 3-bit copy unless auto kept the two passes
+    /// that read it ([`crate::nn::kquant::coarse::release`]).
+    pub(crate) fn settle_head(&self) {
+        if !self.host.two_pass_head()
+            && let Some(p) = self.head().and_then(|h| self.head_param(h))
+        {
+            crate::nn::kquant::coarse::release(&p);
+        }
     }
 
     /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.

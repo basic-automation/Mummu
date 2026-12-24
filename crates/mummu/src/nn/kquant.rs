@@ -1697,8 +1697,9 @@ pub struct Site {
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
-    /// The 3-bit copy of an output layer ([`coarse`]), once asked for.
-    coarse: OnceLock<coarse::Coarse>,
+    /// The 3-bit copy of an output layer ([`coarse`]), from the first call
+    /// that wants it until [`coarse::release`].
+    coarse: Mutex<Option<Arc<coarse::Coarse>>>,
     /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
     share: shared::Share,
 }
@@ -1888,7 +1889,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         route,
         device: device.clone(),
         group: group.to_string(),
-        coarse: OnceLock::new(),
+        coarse: Mutex::new(None),
         share: shared::Share::default(),
     };
     if let Ok(mut r) = registry().write() {
@@ -2451,6 +2452,9 @@ impl Site {
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {
             *alt = None;
+        }
+        if mode != NATIVE {
+            self.release_coarse(); // read on native blocks only
         }
         self.mode.store(mode, Ordering::Relaxed);
     }
