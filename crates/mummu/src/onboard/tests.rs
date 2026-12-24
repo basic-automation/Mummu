@@ -276,7 +276,7 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
     let device = crate::backend::cpu_device();
     let g = Toy::plain().graph(&device);
     let id = format!("race-in-pieces-{}", std::process::id());
-    forget(&id);
+    forget(&id, &device);
     let prompt: Vec<u32> = (1..13).collect();
     let mut race = Tuning::start(&g, &id, &prompt, 4, &device).expect_err("no verdict yet");
     assert!(!g.static_on.load(Relaxed), "the ordinary step serves meanwhile");
@@ -302,7 +302,7 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
         let again = Tuning::start(&g, &id, &prompt, 4, &device).expect("cached");
         assert!(again.cached && again.on == verdict.on);
     }
-    forget(&id);
+    forget(&id, &device);
 }
 
 /// The race of how many prompt rows are walked at a time, on a served model:
