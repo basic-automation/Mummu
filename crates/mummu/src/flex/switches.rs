@@ -25,8 +25,9 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge. Setting 2 adds the integer tensor cores (weights as
-//!   their codes, activations as i8 with a scale per 256).
+//!   through the judge. Setting 2 sums 128 terms at a time in f16, setting 3
+//!   adds the integer tensor cores (weights as their codes, activations as i8
+//!   with a scale per 256).
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
@@ -238,8 +239,8 @@ pub fn half_prefill_on() -> bool {
     lossy_prefill() > 0
 }
 
-/// How far that arm may round: 0 not at all, 1 to f16, 2 activations to i8
-/// too ([`crate::nn::tile_int_gpu`]).
+/// How far that arm may round: 0 not at all, else as
+/// [`crate::nn::tile_gpu::Cores::of`] that level says.
 #[must_use]
 pub fn lossy_prefill() -> u8 {
     read(|p| p.half_prefill.load(Ordering::Relaxed), 0)
@@ -342,11 +343,11 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm, 2 the integer one as well.
+/// pick the f16 tensor-core arm, 2 its f16 sums, 3 the integer one as well.
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 3, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
+    (Knob { name: "gpu-prefill-half".into(), settings: 4, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
@@ -485,14 +486,15 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        // Three settings, each allowing the arms of the one before: the last
+        // Four settings, each allowing the arms of the one before: the last
         // that ties on quality.
         let read = || usize::from(lossy_prefill());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
-        // The integer arm is worse, the f16 one is not: f16.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s == 2)), (1, 1));
-        // Both are worse, however fast: exact.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s > 0)), (0, 0));
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (3, 3));
+        // The integer arm is worse, the f16 sums are not; then only f16 is not.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s == 3)), (2, 2));
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s >= 2)), (1, 1));
+        // All are worse, however fast: exact.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 
