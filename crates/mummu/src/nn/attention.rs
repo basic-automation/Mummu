@@ -934,7 +934,7 @@ fn materialised(
 /// Bytes of f32 scores one materialised pass may hold: above it the query
 /// rows go through in slices (softmax is per row, so slicing is exact),
 /// bounding a long prefill's `[b, nh, t, kv]` scores and probabilities.
-pub(crate) const SCORE_BUDGET_BYTES: usize = 64 << 20;
+const SCORE_BUDGET_BYTES: usize = 64 << 20;
 
 /// f32 scores, mask, softmax, value matmul over `query` row slices of at
 /// most [`SCORE_BUDGET_BYTES`] of scores each.

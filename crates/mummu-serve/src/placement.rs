@@ -516,10 +516,7 @@ fn race(m: &mut Loaded) {
             knobs.run(&mut m.lm.graph, super::Wanted::any)
         });
         match done {
-            Ok(Some(_)) => {
-                eprintln!("[mummu-serve] kernel settings raced");
-                m.racing.batch = knobs.batch(&m.lm.graph);
-            }
+            Ok(Some(_)) => eprintln!("[mummu-serve] kernel settings raced"),
             Ok(None) => m.racing.knobs = Some(knobs),
             Err(e) => eprintln!("[mummu-serve] kernel settings not raced: {e}"),
         }

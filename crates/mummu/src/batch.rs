@@ -310,7 +310,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         self.make_room(model, slot + 1, prompt_len);
         // The prompt, on the ordinary path, in the same chunks as
         // `generate_loop`'s prefill.
-        let chunk = model.prompt_chunk(&self.device);
+        let chunk = prefill_chunk_len();
         // A hit still to be judged runs the prompt three times over: not
         // while other sequences wait on this one.
         let resumed = reuse
