@@ -285,6 +285,18 @@ pub fn pick(shape: &Shape, default: impl FnOnce() -> Config, now: &dyn Fn(&Timer
     process().pick(shape, default, now, later)
 }
 
+/// The pick for `shape`, raced here if need be, whether or not races wait
+/// ([`race_later`]): for a caller that is itself timing what the pick does.
+/// `None`: the race gave way or had nothing to time.
+pub fn pick_now(shape: &Shape, race: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)>) -> Option<Config> {
+    let p = process();
+    p.known(shape).or_else(|| {
+        let (c, _) = race(&Timer::new(p, shape))?;
+        p.record(shape, c);
+        Some(c)
+    })
+}
+
 /// This machine's pick for `shape`, when it has one.
 pub fn known(shape: &Shape) -> Option<Config> {
     process().known(shape)
