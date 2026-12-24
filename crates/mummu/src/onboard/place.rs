@@ -674,24 +674,25 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, steps: bool, cold: &d
     (recorded.unwrap_or(ordinary), runs)
 }
 
-/// Seconds `r` takes a token inside a part's span as [`Graph::time_span`]
-/// runs one: the ordinary step, one input again and again, waited for at the
-/// end, its experts where they are.
-fn row_in_span(r: &RoutedFfn, hidden: usize, device: &Device) -> f64 {
-    let v: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
-    let x = Tensor::<3>::from_data(TensorData::new(v, [1, 1, hidden]), (device, crate::backend::float_dtype(device)));
-    let pass = |n: usize| {
+/// Seconds one value takes between `device` and `host` in a step that is cut
+/// there: the device launches, the host waits for the result, reads it and
+/// writes one back that the next launch takes. Copies between idle sides
+/// alone say less: 5 us on a 4070 Ti, for which the planner cut anywhere.
+fn crossing(hidden: usize, device: &Device, host: &Device) -> f64 {
+    const TRIPS: usize = 16;
+    let pass = || {
+        let mut x = Tensor::<3>::zeros([1, 1, hidden], (device, crate::backend::float_dtype(device)));
         let s = std::time::Instant::now();
-        for _ in 0..n {
-            drop(super::run::routed(r, x.clone(), false));
+        for _ in 0..TRIPS {
+            x = x.add_scalar(1.0).to_device(host).add_scalar(1.0).to_device(device);
         }
-        let _ = Device::sync(device);
-        s.elapsed().as_secs_f64() / n as f64
+        let _ = x.into_data();
+        s.elapsed().as_secs_f64() / (2 * TRIPS) as f64
     };
-    (0..3).for_each(|_| drop(pass(8)));
-    let s = median((0..5).map(|_| pass(16)).collect());
-    let _ = r.pool.take_uses();
-    s
+    for _ in 0..2 {
+        pass();
+    }
+    median((0..7).map(|_| pass()).collect())
 }
 
 /// Time the classes in `which`: a part at home and on the card, a row at
@@ -736,22 +737,6 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         spans.extend(main.iter().map(|&i| parts[i].1.nodes.clone()));
         let (took, before) = g.time_spans(&spans, &host, 7);
         let skip = usize::from(first > 0);
-        // The parts ran their rows too, at home and a whole token apart: a
-        // row's price is its own, so what it takes that way comes off.
-        let mut of_row: BTreeMap<usize, f64> = BTreeMap::new();
-        if unseen && !hosted {
-            let cold = cold_caches();
-            for r in links.iter().filter_map(|l| l.row) {
-                let class = rows[r].class;
-                if of_row.contains_key(&class) {
-                    continue;
-                }
-                let all: Vec<usize> = (t..rows.len()).filter(|&i| rows[i].class == class).collect();
-                let s: Vec<f64> = spread(&all, ROWS_TIMED).into_iter().filter_map(|i| routed(g).find(|f| f.layer == i - t)).map(|f| time_row(f, g.hidden, &host, false, &cold).0).collect();
-                of_row.insert(class, median(s));
-            }
-        }
-        let its_row = |i: usize| links.iter().find(|l| l.part == i).and_then(|l| l.row).and_then(|r| of_row.get(&rows[r].class)).copied().unwrap_or(0.0);
         entering = before.into_iter().skip(skip).collect();
         for &c in which {
             // The median over the class's parts of each one's median, the
@@ -760,13 +745,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                 .iter()
                 .zip(&took[skip..])
                 .filter(|(i, _)| class_at(**i, level) == Some(c))
-                .map(|(&i, s)| {
-                    let s = median(s[2..].to_vec());
-                    if crate::trace::on("place") && its_row(i) > 0.0 {
-                        eprintln!("[place] part {i} at home: {:.3} ms, {:.3} of them its row's", s * 1e3, its_row(i) * 1e3);
-                    }
-                    (s - its_row(i)).max(s * 0.02)
-                })
+                .map(|(_, s)| median(s[2..].to_vec()))
                 .collect();
             // With parts on the device, what they took is not their cost here.
             if !of_class.is_empty() && unseen {
@@ -780,15 +759,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         return Ok(());
     }
     if !entering.is_empty() {
-        let x = Tensor::<3>::zeros([1, 1, g.hidden], (&host, crate::backend::float_dtype(&host)));
-        let trips: Vec<f64> = (0..24)
-            .map(|_| {
-                let s = std::time::Instant::now();
-                let _ = x.clone().to_device(&device).to_device(&host).into_data();
-                s.elapsed().as_secs_f64() / 2.0
-            })
-            .collect();
-        st.cross_s = median(trips[4..].to_vec());
+        st.cross_s = crossing(g.hidden, &device, &host);
     }
     let hidden = g.hidden;
     let mut done = vec![false; rates.len()];
@@ -855,18 +826,8 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
                         }
                         median((0..5).map(|_| g.time_span(span, slots, &device, 16)).collect())
                     }));
-                    // The step ran the row too, whose price is its own: less
-                    // what it takes the same way, not the planner's rate, which
-                    // is a recorded step's from cold caches.
-                    let of_row = row.map_or(Some(0.0), |r| {
-                        let f = routed(g).find(|f| f.layer == r - t)?;
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row_in_span(f, g.hidden, &device))).ok()
-                    });
-                    if let (Ok(s), Some(of_row)) = (timed, of_row) {
-                        if crate::trace::on("place") {
-                            eprintln!("[place] part {p}: {:.3} ms, {:.3} of them its row's (priced {:.3} at home)", s * 1e3, of_row * 1e3, row.map_or(0.0, |r| rates[rows[r].class].host_s) * 1e3);
-                        }
-                        rates[class].full_s = (s - of_row).max(s * 0.02);
+                    if let Ok(s) = timed {
+                        rates[class].full_s = s;
                     }
                 }
             }
@@ -975,7 +936,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v7-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v8-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1040,7 +1001,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place8-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place9-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -2023,16 +1984,23 @@ mod tests {
         assert!(!only_fills(&held, &vec![None, None, all(4)], &rows), "another row's place");
     }
 
-    /// What is taken off a part's span is its row by the same step: no more
-    /// than a span with that row in it.
+    /// A part's own time has no expert in it, and the next step has them all
+    /// again: a part timed with its row and less it was priced at nothing.
     #[test]
-    fn a_row_is_taken_off_its_part_as_the_part_ran_it() {
+    fn a_part_is_timed_without_its_experts() {
         let host = crate::backend::cpu_device();
         let g = Toy::routed().graph(&host);
         let r = routed(&g).next().expect("a routed row");
-        let _ = r.pool.take_uses();
-        assert!(row_in_span(r, g.hidden, &host) > 0.0);
-        assert!(r.pool.take_uses().0.iter().flatten().all(|n| *n == 0), "timing is no traffic");
+        let x = Tensor::<3>::ones([1, 1, g.hidden], (&host, crate::backend::float_dtype(&host)));
+        let runs = || r.pool.take_uses().0.iter().flatten().sum::<u64>();
+        let before = super::super::run::routed(r, x.clone(), false).into_data();
+        assert!(runs() > 0);
+        let all = 0..g.nodes.len();
+        let (took, slots) = g.time_spans(std::slice::from_ref(&all), &host, 2);
+        assert!(took[0].iter().all(|s| *s > 0.0) && g.time_span(&all, &slots[0], &host, 2) > 0.0);
+        assert_eq!(runs(), 0, "no expert ran");
+        assert_eq!(super::super::run::routed(r, x, false).into_data(), before);
+        assert!(runs() > 0);
     }
 
     /// One row timed beside a hiccup does not price its class.

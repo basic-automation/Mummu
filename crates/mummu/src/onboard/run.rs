@@ -593,8 +593,10 @@ impl Graph {
 
     /// One token through `spans` in order, `reps` times on fresh state: the
     /// seconds each span took per run (each waited for), and the slots as
-    /// they were before each span in the last run. Nodes run where they are.
+    /// they were before each span in the last run. Nodes run where they are,
+    /// routed ones without their experts ([`WithoutExperts`]).
     pub(super) fn time_spans(&self, spans: &[std::ops::Range<usize>], device: &Device, reps: usize) -> (Vec<Vec<f64>>, Vec<Slots>) {
+        let _alone = WithoutExperts::here();
         let mut took = vec![Vec::with_capacity(reps); spans.len()];
         let mut before = Vec::new();
         for _ in 0..reps {
@@ -612,8 +614,10 @@ impl Graph {
     }
 
     /// Seconds `span` takes for one token entering with `slots`, over
-    /// `steps` runs in a row, waited for once at the end.
+    /// `steps` runs in a row, waited for once at the end; routed nodes
+    /// without their experts ([`WithoutExperts`]).
     pub(super) fn time_span(&self, span: &std::ops::Range<usize>, slots: &Slots, device: &Device, steps: usize) -> f64 {
+        let _alone = WithoutExperts::here();
         let t = std::time::Instant::now();
         for i in 0..steps {
             let (mut slots, mut cache) = (slots.clone(), self.fresh_cache());
@@ -1529,12 +1533,41 @@ impl CausalLm for Graph {
     }
 }
 
+thread_local! {
+    static WITHOUT_EXPERTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, this thread's routed nodes do all but their experts:
+/// router and shared expert run, the experts' sum is the input. The planner
+/// prices a trunk part so, for the experts are priced on their own. Timing
+/// both together and taking the experts off again left the noise of two
+/// milliseconds where the part itself takes a twentieth of one, and 24 parts
+/// of Qwen3.6-35B stayed at home over it (28 to 20 tok/s, 2026-12-24).
+struct WithoutExperts;
+
+impl WithoutExperts {
+    fn here() -> Self {
+        WITHOUT_EXPERTS.set(true);
+        Self
+    }
+}
+
+impl Drop for WithoutExperts {
+    fn drop(&mut self) {
+        WITHOUT_EXPERTS.set(false);
+    }
+}
+
 /// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
 /// the shared expert ([`with_shared`]). `step`: `b` sequences' next tokens,
 /// one each, not a prompt.
 pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tensor<3> {
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
+    if WITHOUT_EXPERTS.get() {
+        drop(crate::nn::linear2(&r.router, xt.clone()));
+        return with_shared(r, xt.clone(), xt).reshape([b, t, e]);
+    }
     let k = r.pool.top_k(r.top_k);
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
