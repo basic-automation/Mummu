@@ -25,6 +25,11 @@ fn score(w: &mummu::models::whisper::Whisper, of: &str, refs: &[(Vec<f32>, Strin
     for (i, (base, text)) in refs.iter().enumerate() {
         let got = pcm(of, i).unwrap_or_else(|| panic!("{of}/s{i}.pcm.f32"));
         let s = speech_score(w, &got, base, rate, text).expect("score");
+        // One runaway transcript can carry a mean of 40: say which.
+        let own = speech_score(w, base, base, rate, text).expect("score");
+        if (s.wer - own.wer).abs() > 0.1 {
+            eprintln!("{of} s{i}: WER {:.0} % (reference {:.0} %) NLL {:.3} ({:.3})\n    text: {text}\n    here: {}\n    ref:  {}", s.wer * 100.0, own.wer * 100.0, s.nll, own.nll, s.heard, own.heard);
+        }
         (m.wer, m.cer, m.nll) = (m.wer + s.wer / n, m.cer + s.cer / n, m.nll + s.nll / n);
         lsd += mummu::auto::log_spectral_distance(&got, base, rate) / n;
         lengths += usize::from(got.len() != base.len());

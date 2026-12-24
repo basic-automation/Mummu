@@ -28,7 +28,7 @@
 
 using clk = std::chrono::steady_clock;
 static double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
-static int die(const char * what) { fprintf(stderr, "llama-tts-bench: %s\n", what); return 1; }
+static int fail(const char * what) { fprintf(stderr, "llama-tts-bench: %s\n", what); return 1; }
 
 int main(int argc, char ** argv) {
     common_params params;
@@ -48,18 +48,18 @@ int main(int argc, char ** argv) {
     auto init = common_init_from_params(params);
     llama_model * model = init->model();
     llama_context * lctx = init->context();
-    if (!model || !lctx) { return die("cannot load the model"); }
+    if (!model || !lctx) { return fail("cannot load the model"); }
     mtmd_context_params mp = mtmd_context_params_default();
     mp.use_gpu   = params.mmproj_use_gpu;
     mp.device    = params.mmproj_device;
     mp.n_threads = params.cpuparams.n_threads;
     mtmd::context_ptr mctx(mtmd_init_from_file(params.mmproj.path.c_str(), model, mp));
-    if (!mctx) { return die("cannot load the mmproj"); }
+    if (!mctx) { return fail("cannot load the mmproj"); }
     mtmd::bitmap_ptr voice(mtmd_gen_audio_get_voice(mctx.get(), params.tts_voice.c_str()));
-    if (!voice) { return die("no such voice"); }
+    if (!voice) { return fail("no such voice"); }
     mtmd_helper::gen_audio gen;
     gen.init(lctx, mctx.get());
-    if (!gen.valid()) { return die("no audio pipeline"); }
+    if (!gen.valid()) { return fail("no audio pipeline"); }
     const double load = since(t0);
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
@@ -97,14 +97,14 @@ int main(int argc, char ** argv) {
         return s;
     };
 
-    if (lines.size() < 2) { return die("want a warm-up line and at least one sentence"); }
+    if (lines.size() < 2) { return fail("want a warm-up line and at least one sentence"); }
     const double warm = speak(lines[0]);
     std::vector<std::vector<double>> secs(lines.size()), fronts(lines.size());
     std::vector<double> audio(lines.size());
     for (int r = 0; r < reps; r++) {
         for (size_t i = 1; i < lines.size(); i++) {
             const double s = speak(lines[i]);
-            if (s < 0) { return die("synthesis failed"); }
+            if (s < 0) { return fail("synthesis failed"); }
             secs[i].push_back(s); fronts[i].push_back(front);
             audio[i] = (double) pcm.size() / rate;
             if (dir && r == 0) {
