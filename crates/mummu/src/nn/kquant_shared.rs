@@ -11,9 +11,10 @@
 //! both start on the same quantized activations and the product waits for the
 //! slower.
 //!
+//! Whether a model does this at all is auto's to say, by timing the model with
+//! and without it ([`crate::flex::switches::gpu_share_knob`]); off until then.
 //! How many rows, none included, is raced per shape on the machine
-//! ([`crate::nn::launch`]): no device is named here, and a GPU that does not
-//! pay is never given a weight. The arithmetic is the panel GEMM's (integer
+//! ([`crate::nn::launch`]). No device is named here. The arithmetic is the panel GEMM's (integer
 //! sums, then the same floats in the same order), so the quality judge's word
 //! on that one covers this one.
 //!
@@ -376,26 +377,37 @@ impl Share {
     /// `x[m, in] · Wᵀ` by the host and the GPU; `None`: the host alone, which
     /// is what the race says, or what there is until it has run.
     pub(super) fn matmul(&self, w: &KQuantWeight, x: &[f32], m: usize) -> Option<Vec<f32>> {
+        if !crate::flex::switches::gpu_share_on() {
+            // Auto tried it and left it off: the copies go.
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Copied::default();
+            return None;
+        }
         if w.out < 2 * GROUP || !w.has_gemm() {
             return None;
         }
         let threads = rayon::current_num_threads();
         let shape = Shape {
-            kernel: "kq_gemm_shared_v1",
+            kernel: "kq_gemm_shared_v2",
             device: name()?.to_string(),
             dims: [w.kind as usize, w.inp, w.out, m.next_power_of_two(), threads, 0, 0, 0],
         };
-        let (c, _) = launch::pick(&shape, || [0; 3], &|t| race(w, m, t, None), || {
-            let w = w.clone();
-            // It reads host memory only, so it needs no room on a card. Its
-            // threads are pinned like a graph's.
-            let race = Box::new(move |t: &Timer<'_>| {
-                let cpus: Vec<usize> = crate::backend::cpus_ranked().into_iter().take(threads).collect();
-                let pool = crate::backend::pinned_pool(cpus, threads).ok()?;
-                race(&w, m, t, Some(&pool))
-            });
-            Later { race, bytes: 0, long: false }
-        });
+        let now = |t: &Timer<'_>| race(w, m, t, None);
+        let c = if crate::flex::switches::judging() {
+            launch::pick_now(&shape, &now)?
+        } else {
+            let later = || {
+                let w = w.clone();
+                // It reads host memory only, so it needs no room on a card. Its
+                // threads are pinned like a graph's.
+                let race = Box::new(move |t: &Timer<'_>| {
+                    let cpus: Vec<usize> = crate::backend::cpus_ranked().into_iter().take(threads).collect();
+                    let pool = crate::backend::pinned_pool(cpus, threads).ok()?;
+                    race(&w, m, t, Some(&pool))
+                });
+                Later { race, bytes: 0, long: false }
+            };
+            launch::pick(&shape, || [0; 3], &now, later).0
+        };
         let rows = rows_of(w.out, c[0]).min(w.out);
         if rows == 0 {
             return None;
@@ -403,6 +415,21 @@ impl Share {
         let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).at_least(rows, || Held::new(w, rows))?;
         super::panel::gemm(w, x, m, Some((&held, rows)))
     }
+}
+
+/// Bytes of the largest cache any core has; a large one's where the system does
+/// not say.
+fn cache_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let size = |cpu: usize, i: usize| {
+            let s = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cache/index{i}/size")).ok()?;
+            let kib: usize = s.trim().strip_suffix('K')?.parse().ok()?;
+            Some(kib << 10)
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        (0..cpus).flat_map(|c| (0..4).filter_map(move |i| size(c, i))).max().unwrap_or(128 << 20)
+    })
 }
 
 /// The share of `w`'s rows the GPU should compute for `m` activation rows:
@@ -420,14 +447,26 @@ fn race(w: &KQuantWeight, m: usize, t: &Timer<'_>, pool: Option<&rayon::ThreadPo
             (seed >> 8) as f32 / 8_388_608.0 - 1.0
         })
         .collect();
+    // A prompt meets each weight once a pass, so it comes from memory, which
+    // the GPU reads too. Timed again and again on one weight, the host reads
+    // its cache instead and sharing looks free: few rows then went to the GPU
+    // that the host was faster with (qwen2.5, 128 rows: 11% of the prompt).
+    let copies = (cache_bytes() * 3 / 2).div_ceil(w.bytes.len()).max(2);
+    let far = KQuantWeight::new(w.kind, w.out * copies, w.inp, w.bytes.repeat(copies))?;
+    let next = std::cell::Cell::new(0);
     let time = |c: u32, round: u32| {
         let rows = rows_of(w.out, c).min(w.out);
         let held = if rows == 0 { None } else { Held::new(w, rows) };
         if held.is_none() && rows > 0 {
             return Some(f64::INFINITY);
         }
-        let product = || drop(std::hint::black_box(super::panel::gemm(w, &x, m, held.as_ref().map(|h| (h, rows)))));
-        t.time([c, round, 0], 1, &|| pool.map_or_else(product, |p| p.install(product)), &|| {})
+        let run = || {
+            let i = next.replace((next.get() + 1) % copies);
+            let w = far.split_rows(i * w.out..(i + 1) * w.out);
+            let product = || drop(std::hint::black_box(super::panel::gemm(&w, &x, m, held.as_ref().map(|h| (h, rows)))));
+            pool.map_or_else(product, |p| p.install(product));
+        };
+        t.time([c, round, 0], 1, &run, &|| {})
     };
     let alone = time(0, 0)?;
     let mut best = (0, alone);
