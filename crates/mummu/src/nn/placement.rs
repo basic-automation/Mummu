@@ -960,6 +960,22 @@ mod tests {
         }
     }
 
+    /// A part between two on the card stays there when its row's experts are
+    /// at home: that saves less than the two crossings it adds. A run of them
+    /// at the end pays those once. Prices of Qwen3.6-35B, whose routing parts
+    /// were left at home one by one.
+    #[test]
+    fn a_part_alone_at_home_pays_its_crossings() {
+        let part = |class| Row { unit_bytes: MIB, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = [part(0), part(1), part(0), part(1), part(0)];
+        let links: Vec<Link> = (0..rows.len()).map(|part| Link { part, row: None }).collect();
+        let on = |full_s, host_s| Rates { full_s, host_s, ..Rates::UNKNOWN };
+        let rates = [on(0.3e-3, 3e-3), on(0.05e-3, 0.03e-3)];
+        let homes = |cross_s| Problem { rows: &rows, links: &links, cross_s, rooms: &[64 * MIB] }.solve(Arm::Mixed, &rates).rows.iter().filter(|h| h.is_none()).count();
+        assert_eq!(homes(30e-6), 0);
+        assert_eq!(homes(1e-6), 2);
+    }
+
     /// A few hundred tokens' favourites do not break up whole rows; the same
     /// favourites over many tokens do, where a part then costs less. The rates
     /// are Qwen3.6-35B's: a quarter of a row beats whole rows for its bytes
