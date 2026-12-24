@@ -238,7 +238,7 @@ fn rope_heads(heads: Tensor<4>, cos: &Tensor<4>, sin: &Tensor<4>) -> Tensor<4> {
     Tensor::cat(vec![apply_rope(rot, cos, sin), rest], 3)
 }
 
-/// One call's projected heads, before `RoPE`.
+/// One call's projected heads, before `RoPE` unless `turned`.
 struct Projected {
     /// `[b, nh, t, hd]`.
     query: Tensor<4>,
@@ -247,6 +247,8 @@ struct Projected {
     /// `[b, nkv, t, hd]`.
     keys: Tensor<4>,
     values: Tensor<4>,
+    /// `RoPE` is applied already.
+    turned: bool,
 }
 
 impl GqaAttention {
@@ -315,11 +317,11 @@ impl GqaAttention {
             gate,
             keys: k_new,
             values: v_new,
-        } = self.project(x, shape, had);
+            turned,
+        } = self.project(x, shape, had, Some((pos.cos, pos.sin)));
         drop(prof_qkv);
         let prof_rope = crate::prof::scope("fa.rope");
-        let query = rope_heads(query, pos.cos, pos.sin);
-        let k_new = rope_heads(k_new, pos.cos, pos.sin);
+        let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.cos, pos.sin), rope_heads(k_new, pos.cos, pos.sin)) };
         drop(prof_rope);
         let prof_cache = crate::prof::scope("fa.kv");
 
@@ -384,6 +386,7 @@ impl GqaAttention {
         x: Tensor<3>,
         shape: HeadShape,
         had: Option<&LayerHadamard>,
+        rope: Option<(&Tensor<4>, &Tensor<4>)>,
     ) -> Projected {
         let [b, t, h] = x.dims();
         let HeadShape {
@@ -417,6 +420,46 @@ impl GqaAttention {
             pick(folds.has(Fold::V), xr.as_ref(), &x),
         );
         drop(xr);
+        // A prompt on an accelerator: everything between the products and the
+        // attention at once.
+        let gated = self.q_proj.weight.dims()[1] != nh * hd;
+        if let Some((cos, sin)) = rope
+            && b == 1
+            && t > 1
+            && !gated
+            && cos.dims()[3] == hd
+            && x.dtype() == DType::F32
+            && super::heads_gpu::supported(&x.device(), hd)
+            && !super::refarith::enabled()
+        {
+            drop(x);
+            let heads = |lin: &Linear, x: Tensor<3>, norm: Option<&RmsNorm>, heads: usize, rope: bool| {
+                let mut y = super::linear::product2(lin, x.reshape([t, h]));
+                let mut bias = lin.bias.as_ref().map(|b| b.val());
+                let mut norm = norm;
+                // A norm over the whole projection comes before the split.
+                if let Some(n) = norm.take_if(|n| heads > 1 && n.gamma.dims()[0] == heads * hd) {
+                    if let Some(b) = bias.take() {
+                        y = y + b.unsqueeze_dim(0);
+                    }
+                    y = super::kquant_gpu::rms_norm(n, y);
+                }
+                super::heads_gpu::heads(super::heads_gpu::Rows {
+                    y,
+                    bias,
+                    norm: norm.map(|n| (n.gamma.val(), n.epsilon)),
+                    rope: rope.then(|| (cos.clone(), sin.clone())),
+                    heads,
+                })
+            };
+            return Projected {
+                query: heads(&self.q_proj, xq, self.q_norm.as_ref(), nh, true),
+                gate: None,
+                keys: heads(&self.k_proj, xk, self.k_norm.as_ref(), nkv, true),
+                values: heads(&self.v_proj, xv, None, nkv, false),
+                turned: true,
+            };
+        }
         drop(x);
 
         // q/k RMSNorm (when present) applies post-projection, before
@@ -457,6 +500,7 @@ impl GqaAttention {
             gate,
             keys,
             values,
+            turned: false,
         }
     }
 
@@ -583,7 +627,8 @@ impl GqaAttention {
             gate,
             keys: k_new,
             values: v_new,
-        } = self.project(x, shape, had);
+            turned: _,
+        } = self.project(x, shape, had, None);
         // One kernel for RoPE, the KV write and the attention where the
         // accelerator runs it: the same f32 arithmetic as below.
         let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
