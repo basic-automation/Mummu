@@ -563,16 +563,16 @@ pub struct StaticVerdict {
 }
 
 /// `cut`: how the step would be recorded ([`cut_of`]). What was raced as
-/// another kind of step says nothing about this one.
-fn verdict_key(id: &str, cut: &str) -> String {
-    format!("onboard-static-v8-{id}-{cut}{}", crate::persist::machine_fingerprint())
+/// another kind of step, or on another device, says nothing about this one.
+fn verdict_key(id: &str, cut: &str, device: &Device) -> String {
+    format!("onboard-static-v9-{id}-{cut}{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint())
 }
 
-/// Drop the cached static-step verdict for `id`, so the next [`tune`]
-/// races again.
-pub fn forget(id: &str) {
+/// Drop the cached static-step verdict for `id` on `device`, so the next
+/// [`tune`] races again.
+pub fn forget(id: &str, device: &Device) {
     for cut in ["", "routed-", "parts-"] {
-        crate::persist::remove(&verdict_key(id, cut));
+        crate::persist::remove(&verdict_key(id, cut, device));
     }
 }
 
@@ -677,7 +677,7 @@ impl Tuning {
     /// The race still to run.
     #[allow(clippy::result_large_err)]
     pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
-        let key = verdict_key(id, cut_of(g, device));
+        let key = verdict_key(id, cut_of(g, device), device);
         let ledger = Ledger::of(id, device);
         if let Some(on) = saved(&key, &ledger) {
             g.static_on.store(on, Ordering::Relaxed);
@@ -904,6 +904,12 @@ fn saved(key: &str, ledger: &Ledger) -> Option<bool> {
     if v == Some("0") { Some(false) } else { loss.map(|_| true) }
 }
 
+/// Has `a` beaten `b` beyond the noise, by their seconds in rounds both ran?
+pub(crate) fn clearly_faster(a: &[f64], b: &[f64]) -> bool {
+    let r = Race::judge(b, a, 0.01);
+    r.resolved && r.captured_wins()
+}
+
 /// The static-step speed race over alternating pairs of per-token times.
 #[derive(Debug, Clone)]
 struct Race {
@@ -994,7 +1000,7 @@ mod race_tests {
     fn race(name: &str) -> Tuning {
         let device = crate::backend::cpu_device();
         Tuning {
-            key: verdict_key(name, ""),
+            key: verdict_key(name, "", &device),
             ledger: Ledger::of(name, &device),
             prompt: Vec::new(),
             steps: 1,
@@ -1005,6 +1011,18 @@ mod race_tests {
             c: Vec::new(),
             last: Default::default(),
         }
+    }
+
+    /// The same weights on two devices are raced on each.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_static_verdicts_are_per_device() {
+        let [cuda, wgpu] = [crate::backend::cuda_device(), crate::backend::wgpu_device()].map(|d| verdict_key("static-device", "", &d));
+        crate::persist::write(&cuda, "0");
+        let ledger = Ledger::of("static-device", &crate::backend::cpu_device());
+        assert_eq!((saved(&cuda, &ledger), saved(&wgpu, &ledger)), (Some(false), None));
+        crate::persist::remove(&cuda);
     }
 
     /// The race runs long after the others, in idle time: it is judged
