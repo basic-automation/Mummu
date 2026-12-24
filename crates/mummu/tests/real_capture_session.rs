@@ -162,7 +162,7 @@ fn a_routed_step_in_parts_outlives_moves_between_requests() {
             }
         }
         // And the trunk's parts there: a plan may leave some home too.
-        if std::env::var_os("TRUNK_AS_TUNED").is_some() { trunk_at_home(g, mummu::nn::kquant::NATIVE) } else { trunk_at_home(g, mode) }
+        trunk_at_home(g, mode)
     };
     for (i, room) in [3u64 << 30, 5 << 29, 3 << 30, 2 << 30, 7 << 29, 5 << 29].into_iter().enumerate() {
         // A bank takes its experts as they are at home.
