@@ -110,10 +110,14 @@ pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor
 /// Quantized weights take the packed GEMV/GEMM where it applies, otherwise
 /// a matmul against [`matmul_ready`] (native quantized multiply where the
 /// device does it right, dequantize-first where it does not); float
-/// weights a plain matmul. Experts, routers and dense layers all land here.
+/// weights a plain matmul, one host row of them shared by the step's team
+/// ([`super::float_row`]). Experts, routers and dense layers all land here.
 pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     let [w_in, w_out] = weight.dims();
     let x = super::refarith::linear_input2(x, w_in, w_out);
+    if let Some(y) = super::float_row::product(&x, &weight) {
+        return y;
+    }
     super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
 }
 
