@@ -73,6 +73,18 @@ impl SpecCache for GraphCache {
         }
     }
 
+    fn reserve(&mut self, rows: usize) {
+        for s in &mut self.states {
+            if let NodeState::Kv(kv) = s
+                && let Some((k, v)) = kv.take()
+            {
+                let host = |x: &Tensor<4>| crate::backend::is_flex(&x.device()) && matches!(x.dtype(), burn::tensor::DType::F32 | burn::tensor::DType::F16);
+                let room = |x: Tensor<4>| if host(&x) { crate::nn::attn_host::reserve(x, rows) } else { x };
+                *kv = Some((room(k), room(v)));
+            }
+        }
+    }
+
     fn bytes(&self) -> u64 {
         use crate::spec::{kv_bytes, tensor_bytes};
         self.states
@@ -389,6 +401,9 @@ impl Graph {
         for at in (0..last).step_by(n) {
             let _ = self.run(&ids[at..at + n], past + at, cache, device, &Until::Hidden);
             taps.extend(cache.tap.take());
+            if at == 0 {
+                cache.reserve(past + ids.len());
+            }
         }
         let out = self.run(&ids[last..], past + last, cache, device, until);
         if !taps.is_empty() {
