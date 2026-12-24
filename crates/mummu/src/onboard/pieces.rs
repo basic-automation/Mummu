@@ -783,7 +783,11 @@ impl Split {
         let k = r.pool.top_k(r.top_k);
         let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
             let x = sent.x.clone();
-            settled(device, Box::new(move || residents(&bank, &x, &route, k)))
+            // Borrowed: these parts outlive a request, and experts sent home
+            // to make room for the next prompt have to leave the card then,
+            // not at the decode step that finds them gone.
+            let bank = Arc::downgrade(&bank);
+            settled(device, Box::new(move || residents(&bank.upgrade().expect("the pool holds the bank while it is recorded"), &x, &route, k)))
         });
         Self { node, here, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
     }
@@ -799,8 +803,9 @@ impl Split {
         let (route, x) = (read.next().expect("the route"), read.next().expect("its input"));
         // The residents start now and overlap with the host.
         if let Some(h) = &mut self.here {
-            // SAFETY: it reads the routing piece's outputs and the bank, all
-            // owned by these parts.
+            // SAFETY: it reads the routing piece's outputs, owned by these
+            // parts, and the bank, owned by the pool: whoever replays saw to
+            // it that no bank was replaced since ([`identity`], [`time_row`]).
             unsafe { h.replay() };
         }
         let home = r.pool.run_away(r.layer, &x, &route);
