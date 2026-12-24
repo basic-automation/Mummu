@@ -118,6 +118,31 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     assert!(far < 2.0 * rounding, "{far} against {rounding}");
     let first = greedy(&g, &prompt, 24, &dev);
     assert_eq!(greedy(&g, &prompt, 24, &dev), first, "the parts reused");
+
+    // Experts sent home while a state keeps its recorded parts leave the card
+    // at once: that is what a prompt that did not fit waits for.
+    {
+        use burn::tensor::{Int, Tensor, TensorData};
+        use mummu::capture::StaticDecode as _;
+        let int = mummu::backend::int_dtype(&dev);
+        let mut st = g.static_state(1, 256, &dev);
+        let t = Tensor::<2, Int>::from_data(TensorData::new(vec![1000], [1, 1]), (&dev, int));
+        let p = Tensor::<1, Int>::from_data(TensorData::new(vec![0], [1]), (&dev, int));
+        let _ = g.forward_static(&t, &p, &mut st, 256).into_data();
+        mummu::backend::return_memory(&dev);
+        let before = mummu::backend::persistent_memory(&dev).expect("a CUDA card");
+        let (held, banks) = (pool.resident_bytes(), (0..pool.num_layers()).filter_map(|l| pool.bank(l)).map(|b| std::sync::Arc::downgrade(&b)).collect::<Vec<_>>());
+        assert!(held > 0 && !banks.is_empty());
+        (0..pool.num_layers()).for_each(|l| pool.set_resident(l, &[], &dev).expect("sent home"));
+        assert!(banks.iter().all(|b| b.upgrade().is_none()), "a recording owns a bank");
+        mummu::backend::return_memory(&dev);
+        let freed = before.saturating_sub(mummu::backend::persistent_memory(&dev).expect("a CUDA card"));
+        eprintln!("sent home beside kept recordings: {} of {} MiB freed", freed >> 20, held >> 20);
+        assert!(freed >= held / 10 * 9, "{freed} of {held}");
+        // And the state goes on, recorded anew.
+        let p = Tensor::<1, Int>::from_data(TensorData::new(vec![1], [1]), (&dev, int));
+        assert!(g.forward_static(&t, &p, &mut st, 256).into_data().iter::<f32>().all(f32::is_finite));
+    }
 }
 
 /// Between requests experts leave the card, come back and change places, as
