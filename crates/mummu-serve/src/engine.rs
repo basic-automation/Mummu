@@ -66,10 +66,10 @@ pub struct Loaded {
     /// On the host only because another process was using the card's compute:
     /// the placement watch unloads it once the card is free.
     exiled: bool,
-    /// The captured-step race still to be run on this model, in the moments
-    /// nothing wants it (see `placement::tick`); it answers on the ordinary
-    /// step until then.
-    racing: Option<mummu::onboard::static_step::Tuning>,
+    /// The races still to be run on this model, in the moments nothing wants
+    /// it (see `placement::tick`); it answers as it would without them until
+    /// then.
+    racing: mummu::auto::Races,
     /// Last, so that it goes after everything else has.
     _background: placement::Background,
 }
@@ -589,7 +589,7 @@ fn load_any(
     models_root: &Path,
     device: &Device,
     backend: BackendChoice,
-) -> Result<(Stored, Tokenizer, Option<mummu::onboard::static_step::Tuning>, placement::Background), String> {
+) -> Result<(Stored, Tokenizer, mummu::auto::Races, placement::Background), String> {
     // Serve opts into the bounded-exact host lm_head (SPEC P4.3/P4.4):
     // greedy reads the argmax and the sampler consults only its top-k
     // candidates, both of which the bounded head reproduces exactly — the
@@ -652,14 +652,14 @@ fn load_any(
     };
     let mut racing = mummu::auto::tune_served(&mut lm.graph, &id, prompt.clone(), device, queue).unwrap_or_else(|e| {
         eprintln!("[mummu-serve] auto-tune skipped: {e}");
-        None
+        mummu::auto::Races::default()
     });
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
     // weight read, which is where a split model's token goes.
     if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
         lm.graph.static_on.store(true, SeqCst);
-        racing = None;
+        racing = mummu::auto::Races::default();
     }
     Ok((lm, tokenizer, racing, background))
 }
@@ -996,7 +996,7 @@ pub async fn run_chat(
     // every text request, it cost 6 of the 27B's layers.
     let needs_tower = !req.images.is_empty();
     set_vision_reserve(if needs_tower && !tower_resident() {
-        vision_reserve_bytes(spec, models_root)
+        vision_reserve_bytes(spec, models_root, &device_of(backend_choice()))
     } else {
         0
     });
@@ -3289,21 +3289,15 @@ fn takes_images(spec: &ModelSpec, models_root: &Path, hidden: usize) -> bool {
 /// card, the tower went on top, and the first image request took the
 /// backend out with an out-of-device-memory panic — which in this server
 /// means a dropped model and a reload, so it costs text chat too.
-pub fn vision_reserve_bytes(spec: &ModelSpec, models_root: &Path) -> u64 {
+pub fn vision_reserve_bytes(spec: &ModelSpec, models_root: &Path, device: &Device) -> u64 {
     let Some(path) = mmproj_path(spec, models_root) else {
         return 0;
     };
-    // The file, plus slack for the ViT's activations. `VisionTower::load`
-    // keeps the matrices in the file's own blocks (the kernels run them as
-    // they are), so an F16 mmproj occupies about its file size on the card
-    // rather than double it.
-    //
-    // It reserved double until 2026-09-21, on the belief that burn could
-    // only set a float dtype per *device*. `Tensor::cast` has been per
-    // tensor all along; the wide copy was costing 10 of the 27B's 64 layers
-    // and taking decode from ~0.83 to ~2.3 s/token — for text requests too,
-    // since placement is decided once at load.
-    let weights = std::fs::metadata(&path).map_or(0, |m| m.len());
+    // What the loader makes of the file on that device, plus slack for the
+    // ViT's activations. Blocks keep their size, but an F16 tower is computed
+    // in f32 and takes twice its file. A file that cannot be read has no
+    // tower to make room for: its load says why.
+    let weights = mummu::vision::VisionTower::device_bytes(&path, device).unwrap_or(0);
     weights + (512 << 20)
 }
 
