@@ -906,7 +906,20 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
 #[test]
 fn a_windowed_model_is_what_its_numbers_say() {
     let _path = steady();
-    let d = host();
+    what_its_numbers_say(&host(), 2e-4);
+}
+
+/// The same on the accelerators: CUDA's own kernels, and the portable path.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_a_windowed_model_is_what_its_numbers_say() {
+    let _path = steady();
+    #[cfg(feature = "cuda")]
+    what_its_numbers_say(&crate::backend::cuda_device(), 5e-4);
+    what_its_numbers_say(&crate::backend::wgpu_device(), 5e-4);
+}
+
+fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
     for t in [Toy::windowed(), Toy::capped(), Toy::borrowing()] {
         let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
         let hand = ByHand::new(&t);
@@ -914,27 +927,27 @@ fn a_windowed_model_is_what_its_numbers_say() {
         let same = |what: &str, at: usize, got: &[f32]| {
             let worst = got.iter().zip(&want[at]).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max);
             let peak = want[at].iter().fold(0f64, |m, v| m.max(v.abs()));
-            assert!(got.len() == want[at].len() && worst < 2e-4 * peak, "{what}, position {at}: apart by {worst} (peak {peak})");
+            assert!(got.len() == want[at].len() && worst < within * peak, "{what}, position {at}: apart by {worst} (peak {peak})");
         };
-        let g = load(&t.file(false));
+        let g = onboard_gguf(&t.file(false), d, Options::default()).unwrap().graph;
         for cuts in [vec![23], vec![4, 1, 1, 1, 1, 1, 9, 5], vec![1; 23], vec![17, 2, 2, 2]] {
             let (mut c, mut past) = (g.new_cache(), 0);
             for n in &cuts {
-                let y = values(g.forward(&ids[past..past + n], past, &mut c, &d));
+                let y = values(g.forward(&ids[past..past + n], past, &mut c, d));
                 past += n;
                 same(&format!("cut {cuts:?}"), past - 1, &y[y.len() - super::toys::VOCAB..]);
             }
         }
         // Two sequences at different places in one fixed-shape step.
-        let mut st = g.new_static(2, 64, &d);
+        let mut st = g.new_static(2, 64, d);
         for (slot, n) in [(0, 3), (1, 12)] {
             let mut c = g.new_cache();
-            g.forward(&ids[..n], 0, &mut c, &d);
+            g.forward(&ids[..n], 0, &mut c, d);
             g.seed_static_states(&mut st, slot, &c.states);
         }
         for i in 0..8 {
             let at = [3 + i, 12 + i];
-            let int = |v: [usize; 2]| Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.map(|v| i32::try_from(v).unwrap()).to_vec(), [2]), (&d, crate::backend::int_dtype(&d)));
+            let int = |v: [usize; 2]| Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.map(|v| i32::try_from(v).unwrap()).to_vec(), [2]), (d, crate::backend::int_dtype(d)));
             let y = values(g.step_static(&int(at.map(|a| ids[a] as usize)).reshape([2, 1]), &int(at), &mut st, 32));
             for (row, at) in y.chunks(super::toys::VOCAB).zip(at) {
                 same("static", at, row);
