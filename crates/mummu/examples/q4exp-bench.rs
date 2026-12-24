@@ -190,7 +190,7 @@ fn main() {
             let _ = m.forward(&p, 0, &mut c, &device).into_data();
             let _ = m.forward(&[p[0]], n, &mut c, &device).into_data();
             ttft.insert((n, settled), t.elapsed().as_secs_f64() * 1e3);
-            eprintln!("[q4exp-bench] {n} tokens, {}: {:.0} ms", if settled { "again" } else { "first" }, t.elapsed().as_secs_f64() * 1e3);
+            eprintln!("[q4exp-bench] {n} tokens, {}: {:.0} ms, {:?} MiB free", if settled { "again" } else { "first" }, t.elapsed().as_secs_f64() * 1e3, mummu::vram::memory().map(|v| v.free >> 20));
         }
     }
     if a.iter().any(|s| s == "prompts") {

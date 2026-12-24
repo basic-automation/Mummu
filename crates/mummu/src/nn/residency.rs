@@ -417,7 +417,14 @@ impl ExpertPool {
         }
         let largest = homes.iter().map(|h| h.device_bytes()).max()?.max(1);
         // A third of an expert's bytes is about one of its three products.
-        let each = crate::backend::largest_slice(device).map_or(which.len(), |s| usize::try_from(3 * s / largest / 2).unwrap_or(usize::MAX)).max(1);
+        let slice = crate::backend::largest_slice(device).map_or(u64::MAX, |s| 3 * s / largest / 2);
+        // The copies share the room with the batch's own tensors, those of
+        // the copies before them among them: half of what is free now.
+        let room = crate::vram::available_on(device).map_or(u64::MAX, |m| m / 2 / largest);
+        if room == 0 {
+            return None;
+        }
+        let each = usize::try_from(slice.min(room)).unwrap_or(usize::MAX).max(1);
         let jobs: Vec<_> = which.iter().copied().zip(homes).zip(sites).collect();
         let (device, mut from) = (device.clone(), 0);
         Some(std::iter::from_fn(move || {
