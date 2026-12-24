@@ -29,7 +29,7 @@ use burn::tensor::{DType, Device, Int, Tensor};
 
 /// Widest head the attention step takes, and the most query heads per KV
 /// head times floats per lane it keeps in registers.
-const MAX_HEAD_DIM: usize = 128;
+const MAX_HEAD_DIM: usize = 256;
 const MAX_LANE_FLOATS: usize = 32;
 
 fn on(device: &Device) -> bool {
@@ -49,7 +49,8 @@ pub fn attention_supported(device: &Device, hd: usize, group: usize, dtype: DTyp
 /// `cos`/`sin [k, 1, 1, rope]`, `positions [k]`, cache `[slots, nkv, cap,
 /// hd]` → the attended heads `[k, nh·hd]` and the cache with row
 /// `positions[s]` of slot `s` written. `len`: the bucket (no position is at
-/// or past it). All floats f32 (see [`attention_supported`]).
+/// or past it). `window`: the last so many keys only, the new one among them;
+/// `cap`: on the scores ([`super::soft_cap`]). All floats f32 (see [`attention_supported`]).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn attention_step(
@@ -61,6 +62,7 @@ pub fn attention_step(
     positions: &Tensor<1, Int>,
     cache: (Tensor<4>, Tensor<4>),
     len: usize,
+    (window, cap): (Option<usize>, Option<f32>),
 ) -> (Tensor<2>, (Tensor<4>, Tensor<4>)) {
     // What the kernel takes on trust (it binds raw buffers).
     debug_assert_eq!(positions.dtype(), DType::I32, "attention_step: positions are read as i32");
@@ -76,6 +78,9 @@ pub fn attention_step(
         cache.0.into_dispatch(),
         cache.1.into_dispatch(),
         len,
+        // One as long as the bucket hides nothing.
+        window.filter(|w| *w < len),
+        cap,
     );
     (Tensor::from_dispatch(out), (Tensor::from_dispatch(kc), Tensor::from_dispatch(vc)))
 }
@@ -126,6 +131,8 @@ pub trait StepGpuOps: Backend {
         kc: FloatTensor<Self>,
         vc: FloatTensor<Self>,
         len: usize,
+        window: Option<usize>,
+        cap: Option<f32>,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
     /// See [`conv_step`].
     fn conv_step(bcx: FloatTensor<Self>, window: FloatTensor<Self>, taps: FloatTensor<Self>) -> (FloatTensor<Self>, FloatTensor<Self>);
@@ -159,6 +166,21 @@ mod cube_impl {
         y
     }
 
+    /// The first key a new one at `pos` sees.
+    #[cube]
+    fn oldest(pos: usize, window: usize) -> usize {
+        let mut lo = 0usize;
+        if pos + 1 > window {
+            lo = pos + 1 - window;
+        }
+        lo
+    }
+
+    #[cube]
+    fn capped(x: f32, cap: f32) -> f32 {
+        cap * f32::tanh(x / cap)
+    }
+
     /// One KV head of one slot (`CUBE_POS_Y`), one of `splits` interleaved
     /// shares of its cached keys (`CUBE_POS_X`).
     ///
@@ -187,6 +209,10 @@ mod cube_impl {
         rope: u32,
         heads: u32,
         splits: u32,
+        window: u32,
+        cap: f32,
+        #[comptime] banded: bool,
+        #[comptime] caps: bool,
         #[comptime] hd: u32,
         #[comptime] group: u32,
         #[comptime] planes: u32,
@@ -259,12 +285,21 @@ mod cube_impl {
                     part += qr[g * w + i] * kn.extract(i);
                 }
                 m[g] = plane_sum(part);
+                if comptime!(caps) {
+                    m[g] = capped(m[g], cap);
+                }
                 l[g] = 1.0f32;
                 acc[g] = vn;
             }
         }
 
         let mut j = first;
+        if comptime!(banded) {
+            let lo = oldest(pos, usize::cast_from(window));
+            if lo > first {
+                j = first + (lo - first + share - 1) / share * share;
+            }
+        }
         while j < pos {
             // Loads first: `unroll` rows of K and V in flight per lane.
             let mut ks = Array::<Vector<f32, N>>::new(un);
@@ -290,7 +325,10 @@ mod cube_impl {
                     for i in 0..w {
                         part += qr[g * w + i] * ks[u].extract(i);
                     }
-                    let score = plane_sum(part);
+                    let mut score = plane_sum(part);
+                    if comptime!(caps) {
+                        score = capped(score, cap);
+                    }
                     s[u] = select(j + u * share < pos, score, NEG);
                     top = f32::max(top, s[u]);
                 }
@@ -396,6 +434,10 @@ mod cube_impl {
         out: &mut Tensor<f32>,
         scale: f32,
         rope: u32,
+        window: u32,
+        cap: f32,
+        #[comptime] banded: bool,
+        #[comptime] caps: bool,
         #[comptime] hd: u32,
         #[comptime] group: u32,
         #[comptime] len: u32,
@@ -452,7 +494,10 @@ mod cube_impl {
                 for i in 0..w {
                     part += qr[g * w + i] * kn.extract(i);
                 }
-                let score = plane_sum(part);
+                let mut score = plane_sum(part);
+                if comptime!(caps) {
+                    score = capped(score, cap);
+                }
                 if lane == g {
                     weights[g * len_u + pos] = score;
                 }
@@ -460,7 +505,16 @@ mod cube_impl {
         }
         // Four rows in flight per plane; rows from `pos` on are read (they
         // are inside the bucket) but never scored.
+        let mut lo = 0usize;
+        if comptime!(banded) {
+            lo = oldest(pos, usize::cast_from(window));
+        }
         let mut j = plane;
+        if comptime!(banded) {
+            if lo > plane {
+                j = plane + (lo - plane) / 128 * 128;
+            }
+        }
         while j < pos {
             let mut ks = Array::<Vector<f32, N>>::new(4usize);
             #[unroll]
@@ -476,7 +530,10 @@ mod cube_impl {
                     for i in 0..w {
                         part += qr[g * w + i] * ks[u].extract(i);
                     }
-                    let score = plane_sum(part);
+                    let mut score = plane_sum(part);
+                    if comptime!(caps) {
+                        score = capped(score, cap);
+                    }
                     let ju = j + u * 32;
                     if lane == g && ju < pos {
                         weights[g * len_u + ju] = score;
@@ -491,14 +548,21 @@ mod cube_impl {
         if plane < g_n {
             let base = plane * len_u;
             let mut top = f32::new(NEG);
-            let mut j = lane;
+            // Each lane's first key within the window.
+            let mut from = lane;
+            if comptime!(banded) {
+                if lo > lane {
+                    from = lane + (lo - lane + 31) / 32 * 32;
+                }
+            }
+            let mut j = from;
             while j <= pos {
                 top = f32::max(top, weights[base + j]);
                 j += 32;
             }
             let top = plane_max(top);
             let mut sum = 0.0f32;
-            let mut j = lane;
+            let mut j = from;
             while j <= pos {
                 let p = f32::exp(weights[base + j] - top);
                 weights[base + j] = p;
@@ -527,6 +591,11 @@ mod cube_impl {
             }
         }
         let mut j = lane;
+        if comptime!(banded) {
+            if lo > lane {
+                j = lane + (lo - lane) / 128 * 128;
+            }
+        }
         while j < pos {
             let mut vs = Array::<Vector<f32, N>>::new(4usize);
             #[unroll]
@@ -536,7 +605,7 @@ mod cube_impl {
             #[unroll]
             for u in 0..4usize {
                 let ju = j + u * 32;
-                if ju < pos {
+                if ju < pos && ju >= lo {
                     #[unroll]
                     for g in 0..g_n {
                         let p = weights[g * len_u + ju];
@@ -677,7 +746,8 @@ mod cube_impl {
     type Config = (u32, u32, u32);
     const PHASES: Config = (32, 0, 4);
     /// Device, head dim, group, KV heads stepped, bucket.
-    type Key = (String, usize, usize, usize, usize);
+    /// The last: a window, and twice a cap.
+    type Key = (String, usize, usize, usize, usize, usize);
 
     /// The launch shape for `key`, raced once per machine ([`launch`]). The
     /// candidates run on caches of their own with the slots at the bucket's
@@ -688,8 +758,8 @@ mod cube_impl {
         if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
-        let (device, hd, group, heads, len) = key;
-        let shape = launch::Shape { kernel: "attention-step-v1", device, dims: [hd, group, heads, len, 0, 0, 0, 0] };
+        let (device, hd, group, heads, len, sight) = key;
+        let shape = launch::Shape { kernel: "attention-step-v1", device, dims: [hd, group, heads, len, sight, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
             let time = |c: Config| {
                 t.time(c.into(), 16, &|| run(c), &|| {
@@ -750,11 +820,16 @@ mod cube_impl {
         sin: CubeTensor<R>,
         out: CubeTensor<R>,
         len: usize,
+        window: Option<usize>,
+        cap: Option<f32>,
     }
 
     impl<R: CubeRuntime> Step<R> {
         fn launch(&self, (planes, splits, unroll): Config, positions: &CubeTensor<R>, kc: &CubeTensor<R>, vc: &CubeTensor<R>) {
-            let Self { q, k_new, v_new, cos, sin, out, len } = self;
+            let Self { q, k_new, v_new, cos, sin, out, len, window, cap } = self;
+            let (banded, caps) = (window.is_some(), cap.is_some());
+            let window = window.map_or(0, |w| u32::try_from(w).expect("a window fits u32"));
+            let cap = cap.unwrap_or(1.0);
             let len = *len;
             let [k, nh, _, hd] = q.meta.shape().dims::<4>();
             let nkv = kc.meta.shape()[1];
@@ -780,6 +855,10 @@ mod cube_impl {
                     out.clone().into_tensor_arg(),
                     scale,
                     rope as u32,
+                    window,
+                    cap,
+                    banded,
+                    caps,
                     hd as u32,
                     group as u32,
                     len as u32,
@@ -815,6 +894,10 @@ mod cube_impl {
                 rope as u32,
                 heads as u32,
                 splits,
+                window,
+                cap,
+                banded,
+                caps,
                 hd as u32,
                 group as u32,
                 planes,
@@ -857,6 +940,8 @@ mod cube_impl {
             kc: FloatTensor<Self>,
             vc: FloatTensor<Self>,
             len: usize,
+            window: Option<usize>,
+            cap: Option<f32>,
         ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
             let (kc, vc) = (owned(kc), owned(vc));
             let [k, nh, _, hd] = q.meta.shape().dims::<4>();
@@ -866,8 +951,8 @@ mod cube_impl {
             let client = q.client.clone();
             let device = q.device.clone();
             let out = empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([k, nh * hd]));
-            let step = Step { q, k_new, v_new, cos, sin, out, len };
-            let key = (format!("{device:?}"), hd, group, heads, len);
+            let step = Step { q, k_new, v_new, cos, sin, out, len, window, cap };
+            let key = (format!("{device:?}"), hd, group, heads, len, usize::from(window.is_some()) + 2 * usize::from(cap.is_some()));
             // Every slot at the bucket's last position.
             let last = {
                 let (client, device, dtype) = (client.clone(), device.clone(), positions.dtype);
@@ -889,7 +974,7 @@ mod cube_impl {
                 let last = last.clone();
                 let make: MakeRun = Box::new(move || {
                     let [q, k_new, v_new, cos, sin, out, kc, vc] = like.each_ref().map(Like::make);
-                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len }, last());
+                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len, window, cap }, last());
                     Box::new(move |c| step.launch(c, &p, &kc, &vc))
                 });
                 (bytes, make)
@@ -956,7 +1041,7 @@ mod fusion_impl {
     /// Which [`StepGpuOps`] op a stream op re-enters.
     #[derive(Clone, Copy, Debug)]
     enum Kind {
-        Attention { len: usize },
+        Attention { len: usize, window: Option<usize>, cap: Option<f32> },
         Conv,
         AddNorm { eps: f32 },
     }
@@ -971,11 +1056,11 @@ mod fusion_impl {
         fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
             let ins = &self.desc.inputs;
             let outs: Vec<FloatTensor<B1>> = match self.kind {
-                Kind::Attention { len } => {
+                Kind::Attention { len, window, cap } => {
                     let mut f = |i: usize| handles.get_float_tensor::<B1>(&ins[i]);
                     let (q, k, v, cos, sin, kc, vc) = (f(0), f(1), f(2), f(3), f(4), f(5), f(6));
                     let positions = handles.get_int_tensor::<B1>(&ins[7]);
-                    let (y, kc, vc) = B1::attention_step(q, k, v, cos, sin, positions, kc, vc, len);
+                    let (y, kc, vc) = B1::attention_step(q, k, v, cos, sin, positions, kc, vc, len, window, cap);
                     vec![y, kc, vc]
                 }
                 Kind::Conv => {
@@ -1022,11 +1107,13 @@ mod fusion_impl {
             kc: FloatTensor<Self>,
             vc: FloatTensor<Self>,
             len: usize,
+            window: Option<usize>,
+            cap: Option<f32>,
         ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
             let client = q.client.clone();
             let shapes = [Shape::new([q.shape[0], q.shape[1] * q.shape[3]]), kc.shape.clone(), vc.shape.clone()];
             let ins = [q.into_ir(), k_new.into_ir(), v_new.into_ir(), cos.into_ir(), sin.into_ir(), kc.into_ir(), vc.into_ir(), positions.into_ir()];
-            let [y, kc, vc] = register::<B, 3>(&client, "mummu_attention_step", Kind::Attention { len }, &ins, shapes);
+            let [y, kc, vc] = register::<B, 3>(&client, "mummu_attention_step", Kind::Attention { len, window, cap }, &ins, shapes);
             (y, kc, vc)
         }
 
@@ -1078,10 +1165,13 @@ mod tests {
         let device = crate::backend::cuda_device();
         let int = crate::backend::int_dtype(&device);
         let mut seed = 3u64;
-        for &(nh, nkv, hd, rope, cap, len, pos) in &[
-            (12usize, 2usize, 128usize, 128usize, 512usize, 256usize, [37usize, 255usize]),
-            (16, 4, 64, 64, 256, 256, [0, 130]),
-            (4, 4, 32, 16, 300, 256, [1, 99]),
+        for &(nh, nkv, hd, rope, cap, len, pos, window, top) in &[
+            (12usize, 2usize, 128usize, 128usize, 512usize, 256usize, [37usize, 255usize], None, None),
+            (4, 1, 256, 256, 1100, 1024, [40, 1023], Some(512usize), None),
+            (8, 4, 256, 256, 300, 256, [0, 200], Some(64), Some(1.5f32)),
+            (12, 4, 64, 64, 512, 512, [130, 511], Some(129), Some(3.0)),
+            (16, 4, 64, 64, 256, 256, [0, 130], None, None),
+            (4, 4, 32, 16, 300, 256, [1, 99], None, None),
         ] {
             let slots = 2usize;
             let g = nh / nkv;
@@ -1113,8 +1203,8 @@ mod tests {
                     let new_k = rot(&kn[(s * nkv + b) * hd..][..hd], pos[s]);
                     let row = |c: &[f32], j: usize| -> Vec<f64> { c[((s * nkv + b) * cap + j) * hd..][..hd].iter().map(|&x| f64::from(x)).collect() };
                     let new_v: Vec<f64> = vn[(s * nkv + b) * hd..][..hd].iter().map(|&x| f64::from(x)).collect();
-                    let rows: Vec<(Vec<f64>, Vec<f64>)> = (0..=pos[s]).map(|j| if j == pos[s] { (new_k.clone(), new_v.clone()) } else { (row(&kcv, j), row(&vcv, j)) }).collect();
-                    let sc: Vec<f64> = rows.iter().map(|(k, _)| q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt()).collect();
+                    let rows: Vec<(Vec<f64>, Vec<f64>)> = (window.map_or(0, |w| (pos[s] + 1).saturating_sub(w))..=pos[s]).map(|j| if j == pos[s] { (new_k.clone(), new_v.clone()) } else { (row(&kcv, j), row(&vcv, j)) }).collect();
+                    let sc: Vec<f64> = rows.iter().map(|(k, _)| q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt()).map(|x| top.map_or(x, |c| f64::from(c) * (x / f64::from(c)).tanh())).collect();
                     let mx = sc.iter().copied().fold(f64::MIN, f64::max);
                     let z: f64 = sc.iter().map(|x| (x - mx).exp()).sum();
                     for d in 0..hd {
@@ -1129,7 +1219,7 @@ mod tests {
             for shape in [Some((4u32, 1u32, 1u32)), Some((8, 1, 4)), Some((32, 1, 2)), Some((4, 8, 4)), Some((16, 4, 1)), Some((32, 0, 4)), None] {
                 *FORCE.lock().unwrap() = shape;
                 let cache = (t4(&kcv, nkv, cap), t4(&vcv, nkv, cap));
-                let (y, (kc, vc)) = attention_step(t4(&qv, nh, 1), t4(&kn, nkv, 1), t4(&vn, nkv, 1), &c, &s, &positions, cache, len);
+                let (y, (kc, vc)) = attention_step(t4(&qv, nh, 1), t4(&kn, nkv, 1), t4(&vn, nkv, 1), &c, &s, &positions, cache, len, (window, top));
                 let got = host(y);
                 *FORCE.lock().unwrap() = None;
                 for (i, (a, g)) in want.iter().zip(&got).enumerate() {

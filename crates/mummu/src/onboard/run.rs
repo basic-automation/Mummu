@@ -8,7 +8,7 @@ use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
 use crate::models::CausalLm;
-use crate::nn::{ConvState, DeltaState, LayerKv, PositionTables, causal_mask};
+use crate::nn::{ConvState, DeltaState, LayerKv, PositionTables};
 use crate::spec::SpecCache;
 
 /// One stateful node's decode state.
@@ -163,13 +163,34 @@ impl SpecCache for GraphCache {
 #[derive(Clone)]
 pub(super) struct Positions {
     tables: Vec<(super::ir::Rope, (Tensor<4>, Tensor<4>))>,
-    mask: Option<Tensor<4>>,
+    /// The masks made so far, by the keys before the new ones and the window
+    /// they are for ([`crate::nn::in_reach`]).
+    masks: Vec<((usize, Option<usize>), Tensor<4>)>,
     /// A QSA indexer's kept-cell mask for the NEXT attention node (taken
     /// by it, replacing `mask`).
     sparse: Option<Tensor<4>>,
 }
 
 impl Positions {
+    const fn none() -> Self {
+        Self { tables: Vec::new(), masks: Vec::new(), sparse: None }
+    }
+
+    /// The mask of `t` tokens after `past` through `window`. A single-token
+    /// step attends to every key it is given: no mask.
+    fn mask(&mut self, t: usize, past: usize, window: Option<usize>, device: &Device) -> Option<Tensor<4>> {
+        if t < 2 {
+            return None;
+        }
+        let of = crate::nn::in_reach(t, past, window);
+        if let Some((_, m)) = self.masks.iter().find(|(k, _)| *k == of) {
+            return Some(m.clone());
+        }
+        let m = crate::nn::band_mask(t, of.0, of.1, device);
+        self.masks.push((of, m.clone()));
+        Some(m)
+    }
+
     fn get(&mut self, rope: &super::ir::Rope, t: usize, past: usize, device: &Device) -> &(Tensor<4>, Tensor<4>) {
         if let Some(i) = self.tables.iter().position(|(k, _)| k == rope) {
             return &self.tables[i].1;
@@ -563,12 +584,7 @@ impl Graph {
             ids,
             past,
             cache,
-            pos: Positions {
-                tables: Vec::new(),
-                // A single-token step attends to every cached key: no mask.
-                mask: (t > 1).then(|| causal_mask(t, past, device)),
-                sparse: None,
-            },
+            pos: Positions::none(),
             embeds,
             side: &[],
         };
@@ -641,7 +657,7 @@ impl Graph {
     /// Nodes `span` for a one-token prompt; the device its output is on.
     fn one_token_from(&self, span: std::ops::Range<usize>, slots: &mut Slots, cache: &mut GraphCache, device: &Device) -> Option<Device> {
         let last = self.nodes.get(span.end.checked_sub(1)?)?.output;
-        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None, side: &[] };
+        let mut cx = Exec::Dynamic { ids: &[1], past: 0, cache, pos: Positions::none(), embeds: None, side: &[] };
         match self.walk_span(&mut cx, device, &Until::Logits, slots, span, &mut Diag::default()) {
             Some(Ok(y)) => Some(y.device()),
             Some(Err(y)) => Some(y.device()),
@@ -758,9 +774,9 @@ impl Graph {
                     let c = rot.on(&x.device());
                     if *inverse { c.inverse(x) } else { c.forward(x) }
                 }
-                Block::Attn { attn, kind, shape, rope, state, had, .. } => match (kind, &mut *cx) {
-                    (AttnKind::Causal, Exec::Dynamic { cache, pos, .. }) if rope.is_none() => {
-                        let mask = pos.sparse.take().or_else(|| pos.mask.clone()).map(|m| if nd == device { m } else { m.to_device(nd) });
+                Block::Attn { attn, kind, shape, rope, state, had, window, .. } => match (kind, &mut *cx) {
+                    (AttnKind::Causal, Exec::Dynamic { ids, past, cache, pos, .. }) if rope.is_none() => {
+                        let mask = pos.sparse.take().or_else(|| pos.mask(ids.len(), *past, None, device)).map(|m| if nd == device { m } else { m.to_device(nd) });
                         let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         attn.forward_unrotated(arg(0), *shape, mask.as_ref(), kv, None)
                     }
@@ -769,7 +785,7 @@ impl Graph {
                         let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
                         let sparse = pos.sparse.take();
                         let causal_mask = sparse.is_none();
-                        let mask = sparse.or_else(|| pos.mask.clone());
+                        let mask = sparse.or_else(|| pos.mask(ids.len(), *past, *window, device));
                         let (cos, sin, mask) = if nd == device {
                             (cos, sin, mask)
                         } else {
@@ -780,7 +796,7 @@ impl Graph {
                         attn.forward_folded(
                             arg(0),
                             *shape,
-                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask },
+                            &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask, window: *window },
                             kv,
                             lh.as_ref(),
                         )
@@ -808,6 +824,7 @@ impl Graph {
                                     len: step.len,
                                     positions: step.positions.clone(),
                                     causal: false,
+                                    window: None,
                                 };
                                 attn.forward_static_folded(arg(0), *shape, &step, kv, lh.as_ref())
                             }
@@ -818,7 +835,7 @@ impl Graph {
                     (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
                         let table = |k: &usize| side.get(*k).unwrap_or_else(|| panic!("the graph reads input {k} beside the main one")).clone().to_device(nd).unsqueeze::<4>();
                         let (cos, sin) = (table(cos), table(sin));
-                        attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false }, &mut None, None)
+                        attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false, window: None }, &mut None, None)
                     }
                     (AttnKind::Turned { .. }, Exec::Static { .. }) => unreachable!("static_form_ok refuses graphs of several inputs"),
                     (AttnKind::Cross { memory }, Exec::Dynamic { cache, .. }) => {
@@ -1203,7 +1220,7 @@ impl Graph {
             crate::flex::switches::scoped(Some(Arc::clone(&self.host)), || {
                 let mut cache = self.fresh_cache();
                 let mut slots: Slots = vec![None; self.num_slots];
-                let mut cx = Exec::Dynamic { ids, past: 0, cache: &mut cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: features, side };
+                let mut cx = Exec::Dynamic { ids, past: 0, cache: &mut cache, pos: Positions::none(), embeds: features, side };
                 let mut diag = Diag { seen, ..Diag::default() };
                 let end = self.walk_span(&mut cx, device, &Until::Hidden, &mut slots, 0..self.nodes.len(), &mut diag);
                 debug_assert!(end.is_none(), "a head ends a language model");
@@ -1283,6 +1300,10 @@ impl Graph {
 
     /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
     fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
+        crate::nn::soft_cap(self.uncapped(head, rows), self.logit_cap)
+    }
+
+    fn uncapped(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
         let _s = crate::prof::scope("lm_head");
         if self.host.two_pass_head()
             && let Some(y) = self.head_param(head).and_then(|p| crate::nn::kquant::coarse::head(&p, &rows))
@@ -1418,7 +1439,7 @@ impl Graph {
                 _ => None,
             })
             .expect("head_rows: the graph has no head");
-        match head {
+        let logits = match head {
             // burn's Linear stores [d_in, d_out] = [hidden, vocab].
             Head::Linear(l) => hidden.matmul(l.weight.val().select(1, idx)),
             Head::Tied => {
@@ -1427,7 +1448,8 @@ impl Graph {
                 let idx = idx.to_device(&td);
                 hidden.to_device(&td).matmul(table.select(0, idx).swap_dims(0, 1)).to_device(&out)
             }
-        }
+        };
+        crate::nn::soft_cap(logits, self.logit_cap)
     }
 }
 

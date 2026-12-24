@@ -157,6 +157,8 @@ pub enum Block {
         state: usize,
         /// Folded projections, when the checkpoint stores some rotated.
         had: Option<Folds>,
+        /// It sees the last so many tokens only, its own among them.
+        window: Option<usize>,
     },
     Delta {
         net: GatedDeltaNet,
@@ -437,6 +439,8 @@ pub struct Graph {
     pub eos: Vec<u32>,
     /// Trained context length, when the checkpoint says.
     pub max_positions: Option<usize>,
+    /// Logits become `cap * tanh(logit / cap)`.
+    pub logit_cap: Option<f32>,
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
@@ -516,6 +520,7 @@ impl Graph {
             vocab,
             eos,
             max_positions: None,
+            logit_cap: None,
             static_on: Arc::new(AtomicBool::new(false)),
             draft_head: Arc::default(),
             trim_heads: Arc::default(),

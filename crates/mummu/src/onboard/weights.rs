@@ -407,7 +407,7 @@ impl Weights for Made {
                     self.matrix_of(&v[e * len..(e + 1) * len], d)
                 });
                 let bytes = banks.iter().map(|(_, v)| 4 * (v.len() / n) as u64).sum();
-                Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, self.device.clone(), tier, bytes)) as Arc<dyn ExpertExec>
+                Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, self.device.clone(), tier, bytes)) as Arc<dyn ExpertExec>
             };
             out.push((0..n).map(one).collect());
         }

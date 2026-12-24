@@ -63,6 +63,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
         (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.table, x.passes, x.given),
+        (x.local.clone(), x.caps),
     )
 }
 
@@ -80,7 +81,7 @@ fn every_combination_of_features_is_found_and_built() {
         near(t.name, &want, &logits(&load(&path)));
         // A name nobody has heard of, made of the same blocks.
         let plain = super::arch::facts(t.arch);
-        if (plain.delta_gate, plain.renormalize) == (super::arch::Facts::default().delta_gate, true) {
+        if (plain.delta_gate, plain.renormalize, plain.windows.is_none()) == (super::arch::Facts::default().delta_gate, true, true) {
             let renamed = Toy { arch: "somebody", ..t.clone() };
             near(t.name, &want, &logits(&load(&renamed.file(false))));
         }
@@ -736,4 +737,122 @@ fn family_names_appear_in_the_table_only() {
         }
     }
     assert!(seen > 50, "the sources are there");
+}
+
+/// A layer's rows as loops over the numbers of its file, in f64: what
+/// [`Toy::windowed`] says it is, written down apart from every block.
+struct ByHand<'a> {
+    t: &'a Toy,
+    of: std::collections::HashMap<String, Vec<f64>>,
+}
+
+impl<'a> ByHand<'a> {
+    fn new(t: &'a Toy) -> Self {
+        Self { t, of: stored(t).into_iter().map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect())).collect() }
+    }
+
+    fn times(&self, name: &str, x: &[f64]) -> Vec<f64> {
+        self.of[name].chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    }
+
+    fn normed(&self, name: &str, x: &[f64]) -> Vec<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+        x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + 1e-6).sqrt()).collect()
+    }
+
+    /// Logits of every position of `ids`.
+    #[allow(clippy::cast_precision_loss)]
+    fn logits(&self, ids: &[u32]) -> Vec<Vec<f64>> {
+        const D: usize = 32;
+        let hidden = super::toys::HIDDEN;
+        let table = &self.of["token_embd.weight"];
+        let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| table[i as usize * hidden..][..hidden].iter().map(|v| v * (hidden as f64).sqrt()).collect()).collect();
+        for l in 0..self.t.x.layers.len() {
+            let b = |f: &str| format!("blk.{l}.{f}.weight");
+            // The third of three sees everything, at the slower base.
+            let (base, window) = if l % 3 == 2 { (1e6f64, usize::MAX) } else { (1e4, super::toys::WINDOW) };
+            let turned = |x: &[f64], at: usize| -> Vec<f64> {
+                let mut y = vec![0.0; D];
+                for k in 0..D / 2 {
+                    let (s, c) = (at as f64 / base.powf(2.0 * k as f64 / D as f64)).sin_cos();
+                    y[k] = x[k] * c - x[k + D / 2] * s;
+                    y[k + D / 2] = x[k + D / 2] * c + x[k] * s;
+                }
+                y
+            };
+            let normed: Vec<_> = xs.iter().map(|x| self.normed(&b("attn_norm"), x)).collect();
+            let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|p| normed.iter().map(|x| self.times(&b(p), x)).collect::<Vec<_>>());
+            for at in 0..xs.len() {
+                let mut out = Vec::new();
+                for h in 0..2 {
+                    let head = |x: &[f64]| x[h * D..][..D].to_vec();
+                    let mine = turned(&self.normed(&b("attn_q_norm"), &head(&q[at])), at);
+                    let seen: Vec<usize> = (0..=at).filter(|j| at - j < window).collect();
+                    let scores: Vec<f64> = seen
+                        .iter()
+                        .map(|&j| {
+                            let key = turned(&self.normed(&b("attn_k_norm"), &head(&k[j])), j);
+                            let s = mine.iter().zip(&key).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt();
+                            self.t.x.caps.scores.map_or(s, |c| f64::from(c) * (s / f64::from(c)).tanh())
+                        })
+                        .collect();
+                    let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                    out.extend((0..D).map(|d| seen.iter().zip(&scores).map(|(&j, s)| s.exp() / sum * v[j][h * D + d]).sum::<f64>()));
+                }
+                let add = self.normed(&b("post_attention_norm"), &self.times(&b("attn_output"), &out));
+                xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
+                let x = self.normed(&b("ffn_norm"), &xs[at]);
+                let gate = self.times(&b("ffn_gate"), &x).into_iter().map(|g| 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()));
+                let mid: Vec<f64> = gate.zip(self.times(&b("ffn_up"), &x)).map(|(g, u)| g * u).collect();
+                let add = self.normed(&b("post_ffw_norm"), &self.times(&b("ffn_down"), &mid));
+                xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
+            }
+        }
+        xs.iter().map(|x| self.times("token_embd.weight", &self.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
+    }
+}
+
+/// Windows, two rotations, second norms, a GELU gate, scaled rows and capped
+/// logits: a text read whole, in pieces and token by token, on the growing
+/// cache and by the fixed-shape step, against loops over the file's numbers.
+#[test]
+fn a_windowed_model_is_what_its_numbers_say() {
+    let _path = steady();
+    let d = host();
+    let mut capped = Toy::windowed();
+    capped.x.caps.scores = Some(1.5);
+    for t in [Toy::windowed(), capped] {
+        let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+        let want = ByHand::new(&t).logits(&ids);
+        let same = |what: &str, at: usize, got: &[f32]| {
+            let worst = got.iter().zip(&want[at]).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max);
+            let peak = want[at].iter().fold(0f64, |m, v| m.max(v.abs()));
+            assert!(got.len() == want[at].len() && worst < 2e-4 * peak, "{what}, position {at}: apart by {worst} (peak {peak})");
+        };
+        let g = load(&t.file(false));
+        for cuts in [vec![23], vec![4, 1, 1, 1, 1, 1, 9, 5], vec![1; 23], vec![17, 2, 2, 2]] {
+            let (mut c, mut past) = (g.new_cache(), 0);
+            for n in &cuts {
+                let y = values(g.forward(&ids[past..past + n], past, &mut c, &d));
+                past += n;
+                same(&format!("cut {cuts:?}"), past - 1, &y[y.len() - super::toys::VOCAB..]);
+            }
+        }
+        // Two sequences at different places in one fixed-shape step.
+        let mut st = g.new_static(2, 64, &d);
+        for (slot, n) in [(0, 3), (1, 12)] {
+            let mut c = g.new_cache();
+            g.forward(&ids[..n], 0, &mut c, &d);
+            g.seed_static_states(&mut st, slot, &c.states);
+        }
+        for i in 0..8 {
+            let at = [3 + i, 12 + i];
+            let int = |v: [usize; 2]| Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.map(|v| i32::try_from(v).unwrap()).to_vec(), [2]), (&d, crate::backend::int_dtype(&d)));
+            let y = values(g.step_static(&int(at.map(|a| ids[a] as usize)).reshape([2, 1]), &int(at), &mut st, 32));
+            for (row, at) in y.chunks(super::toys::VOCAB).zip(at) {
+                same("static", at, row);
+            }
+        }
+    }
 }

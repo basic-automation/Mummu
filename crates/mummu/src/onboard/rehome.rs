@@ -519,7 +519,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
         Block::RmsNorm(n) => Block::RmsNorm(n.clone().map(m)),
         Block::LayerNorm(n) => Block::LayerNorm(n.clone().map(m)),
         Block::Head(Head::Linear(l)) => Block::Head(Head::Linear(l.clone().map(m))),
-        Block::Attn { attn, kind, shape, rope, output_gate, state, had } => Block::Attn {
+        Block::Attn { attn, kind, shape, rope, output_gate, state, had, window } => Block::Attn {
             attn: attn.clone().map(m),
             kind: *kind,
             shape: *shape,
@@ -527,6 +527,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             output_gate: *output_gate,
             state: *state,
             had: had.clone(),
+            window: *window,
         },
         Block::Delta { net, cfg, state, had } => Block::Delta { net: net.clone().map(m), cfg: cfg.clone(), state: *state, had: had.clone() },
         Block::ShortConv { conv, kernel, state } => Block::ShortConv { conv: conv.clone().map(m), kernel: *kernel, state: *state },

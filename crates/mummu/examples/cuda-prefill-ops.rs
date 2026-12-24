@@ -90,10 +90,10 @@ fn main() {
     let v = Tensor::<4>::random([1, nkv, t, hd], Distribution::Default, &dev);
     let s = 1.0 / (hd as f32).sqrt();
     time("fused attention f32", &|| {
-        mummu::nn::attn_gpu::attention(q.clone(), k.clone(), v.clone(), s, true).flatten::<2>(0, 2)
+        mummu::nn::attn_gpu::attention(q.clone(), k.clone(), v.clone(), s, mummu::nn::Sight::CAUSAL).flatten::<2>(0, 2)
     });
     time("mma attention f16 operands", &|| {
-        mummu::nn::attn_gpu::attention_mma(q.clone(), k.clone(), v.clone(), s, true).flatten::<2>(0, 2)
+        mummu::nn::attn_gpu::attention_mma(q.clone(), k.clone(), v.clone(), s, mummu::nn::Sight::CAUSAL).flatten::<2>(0, 2)
     });
     let g = nh / nkv;
     let rep = |x: &Tensor<4>| x.clone().unsqueeze_dim::<5>(2).repeat_dim(2, g).reshape([1, nh, t, hd]);

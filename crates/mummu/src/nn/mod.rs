@@ -30,7 +30,7 @@ mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, Sight, band_mask, causal_mask, in_reach, kv_append, kv_append_as, soft_cap,
     repeat_kv,
 };
 pub use conv::{
@@ -44,6 +44,7 @@ pub use linear::{linear, linear2, linear_copied_to, linear_from, project_param};
 /// The packed-aware projection, for [`crate::backend::gpu_race`]'s probe.
 pub(crate) use linear::project as project_for_race;
 pub use norm::{layer_norm_from, norm_last};
+pub(crate) use mlp::GELU_TANH;
 pub use mlp::{Activation, SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;

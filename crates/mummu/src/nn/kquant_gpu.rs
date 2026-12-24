@@ -1864,7 +1864,7 @@ pub(super) mod tests {
         let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
         let q = Tensor::<4>::random([1, 6, m, 32], burn::tensor::Distribution::Default, &device);
-        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, true).reshape([6 * m, 32]);
+        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, crate::nn::Sight::CAUSAL).reshape([6 * m, 32]);
         launch::race_later(true);
         let first = (host(site.forward(x.clone())), host(site.forward(x.clone().slice([0..1]))), host(attend()));
         assert!(launch::waiting(), "noted, not raced");

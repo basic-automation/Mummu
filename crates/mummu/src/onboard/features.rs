@@ -57,6 +57,10 @@ pub struct Attention {
     /// The q projection carries a second half that gates the output.
     pub output_gate: bool,
     pub indexer: Option<Indexer>,
+    /// It sees the last so many tokens only.
+    pub window: Option<usize>,
+    /// It turns by [`Features::local`], not [`Features::rope`].
+    pub local: bool,
 }
 
 /// How a layer mixes tokens.
@@ -89,8 +93,8 @@ pub struct Route {
 /// A layer's feed-forward part.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
-    /// `SwiGLU`; becomes expert rows when built.
-    Dense { width: usize },
+    /// Three matrices, `act` on the gate; becomes expert rows when built.
+    Dense { width: usize, act: Activation },
     /// Two matrices and an activation between them.
     Plain { width: usize, act: Activation, bias: bool },
     Routed { width: usize, experts: usize, top_k: usize, route: Route, shared: Option<SharedExpert> },
@@ -116,6 +120,8 @@ pub struct Layer {
     /// (none between residual streams).
     pub attn_norm: &'static str,
     pub ffn_norm: &'static str,
+    /// Each part is normed again before it joins the residual.
+    pub twice: bool,
     pub ngram: Option<Ngram>,
 }
 
@@ -172,6 +178,14 @@ pub struct Rotary {
     pub gain: f32,
 }
 
+impl Rotary {
+    /// The rotation as the header has it.
+    #[must_use]
+    pub fn rope(&self) -> Rope {
+        Rope { dim: self.dim, theta: self.theta, divide: self.divide.clone(), gain: self.gain }
+    }
+}
+
 /// Constants some families train with, on the plain residual.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scales {
@@ -186,6 +200,18 @@ pub struct Scales {
 impl Scales {
     pub const NONE: Self = Self { table: 1.0, part: 1.0, logits: 1.0 };
 }
+
+/// `cap * tanh(x / cap)` in place of a value.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Caps {
+    /// Of every attention's scores, before the softmax.
+    pub scores: Option<f32>,
+    /// Of the logits.
+    pub logits: Option<f32>,
+}
+
+/// The fields of the norms a [`Layer::twice`] layer has behind its parts.
+pub const SECOND_NORMS: [&str; 2] = ["post_attention_norm.weight", "post_ffw_norm.weight"];
 
 /// Weights stored in a rotated basis ([`crate::nn::hadamard`]).
 #[derive(Clone)]
@@ -233,7 +259,11 @@ pub struct Features {
     /// each row's rotation beside them (a grid's, not a sequence's).
     pub given: bool,
     pub rope: Rotary,
+    /// The rotation of the layers that see the last tokens only, where it is
+    /// another.
+    pub local: Option<Rotary>,
     pub scales: Scales,
+    pub caps: Caps,
     pub layers: Vec<Layer>,
     /// How often each layer runs in a row, over the same weights.
     pub passes: usize,
@@ -310,7 +340,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 60] = [
+const UNDERSTOOD: [&str; 64] = [
     "vocab_size",
     "context_length",
     "embedding_length",
@@ -335,6 +365,10 @@ const UNDERSTOOD: [&str; 60] = [
     "attention.value_length",
     "attention.layer_norm_rms_epsilon",
     "attention.sliding_window",
+    "attention.sliding_window_pattern",
+    "rope.freq_base_swa",
+    "attn_logit_softcapping",
+    "final_logit_softcapping",
     "attention.recurrent_layers",
     "attention.compress_ratios",
     "attention.indexer.head_count",
@@ -440,10 +474,55 @@ impl Meta<'_> {
         {
             return Err(format!("rope.dimension_sections {sections:?} do not make up the {dim} rotated dimensions of plain text"));
         }
-        let whose = format!("{} header", self.arch);
-        // The key is written only for architectures that window.
-        let window = crate::attn_config::sliding_window_from_gguf(self.f, self.arch);
-        crate::attn_config::check_sliding_window(window, true, self.size("context_length"), &whose)
+        Ok(())
+    }
+
+    /// Which layers see the last tokens only.
+    fn windows(&self, facts: &arch::Facts) -> Result<Windows, String> {
+        let said = crate::attn_config::sliding_window_from_gguf(self.f, self.arch);
+        let context = self.size("context_length");
+        let Some(w) = facts.windows else {
+            // The key is written only for architectures that window, and
+            // which of their layers do is not in it.
+            crate::attn_config::check_sliding_window(said, true, context, &format!("{} header", self.arch))?;
+            return Ok(Windows { tokens: None, layers: Pattern::Every(1), local: false });
+        };
+        let pattern = "attention.sliding_window_pattern";
+        let layers = match self.get(pattern) {
+            None => Pattern::Every(w.every),
+            Some(v) => match v.as_array() {
+                Some(a) => Pattern::Listed(a.iter().map(|v| v.as_bool().or_else(|| uint(v).map(|n| n != 0))).collect::<Option<_>>().ok_or_else(|| format!("{pattern} is no list of flags"))?),
+                None => Pattern::Every(uint(v).ok_or_else(|| format!("{pattern} is no whole number"))?),
+            },
+        };
+        let tokens = said.or(w.tokens);
+        Ok(Windows { tokens, layers, local: tokens.is_some() && (w.theta.is_some() || self.get("rope.freq_base_swa").is_some()) })
+    }
+}
+
+/// The layers of a model that see the last tokens only.
+struct Windows {
+    tokens: Option<usize>,
+    layers: Pattern,
+    /// They have a rotation of their own.
+    local: bool,
+}
+
+enum Pattern {
+    /// Of so many in a row, all but the last; 0: all.
+    Every(usize),
+    Listed(Vec<bool>),
+}
+
+impl Windows {
+    fn at(&self, l: usize) -> Result<Option<usize>, String> {
+        let Some(tokens) = self.tokens else { return Ok(None) };
+        let on = match &self.layers {
+            Pattern::Every(0) => true,
+            Pattern::Every(n) => l % n < n - 1,
+            Pattern::Listed(all) => *all.get(l).ok_or_else(|| format!("attention.sliding_window_pattern has no entry for layer {l}"))?,
+        };
+        Ok(on.then_some(tokens))
     }
 }
 
@@ -651,6 +730,14 @@ impl Features {
             }
             (rope.divide, rope.gain) = (Some(divide.into()), gain);
         }
+        let windows = m.windows(&facts)?;
+        let mut local = windows.local.then(|| -> Result<Rotary, String> {
+            let theta = m.get("rope.freq_base_swa").and_then(GgufValue::as_f32).or(facts.windows.and_then(|w| w.theta)).unwrap_or(rope.theta);
+            if !(theta.is_finite() && theta > 0.0) {
+                return Err(format!("the header's rope.freq_base_swa is {theta}"));
+            }
+            Ok(Rotary { theta, divide: None, stored: false, gain: 1.0, ..rope.clone() })
+        }).transpose()?;
         let mut max_positions = m.size("context_length").or(positions.map(|p| p.rows));
         // Past the trained context such a model also scales its queries by
         // position, which no block does: it is run up to there.
@@ -662,23 +749,43 @@ impl Features {
             let v = m.get(k).and_then(GgufValue::as_f32).filter(|&v| v != 0.0).unwrap_or(1.0);
             if v.is_finite() && v > 0.0 { Ok(v) } else { Err(format!("the header's {k} is {v}")) }
         };
-        let scales = Scales { table: scale("embedding_scale")?, part: scale("residual_scale")?, logits: scale("logit_scale")? };
-        if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
+        #[allow(clippy::cast_precision_loss)]
+        let rows = if facts.scaled_rows && m.get("embedding_scale").is_none() { (width as f32).sqrt() } else { scale("embedding_scale")? };
+        let cap = |k: &str| -> Result<Option<f32>, String> {
+            match m.get(k).and_then(GgufValue::as_f32) {
+                Some(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
+                Some(v) if v != 0.0 => Err(format!("the header's {k} is {v}")),
+                _ => Ok(None),
+            }
+        };
+        let caps = Caps { scores: cap("attn_logit_softcapping")?, logits: cap("final_logit_softcapping")? };
+        let scales = Scales { table: rows, part: scale("residual_scale")?, logits: scale("logit_scale")? };
+        #[allow(clippy::cast_precision_loss)]
+        let score = if m.get("attention.scale").and_then(GgufValue::as_f32).is_some_and(|s| s != 0.0) {
+            Some(scale("attention.scale")?)
+        } else if facts.scores_by_share == Some(trunk) {
+            Some((heads as f32 / hidden as f32).sqrt())
+        } else {
+            None
+        };
+        if let Some(s) = score {
             // Scores of `s q.k` instead of `q.k / sqrt(d)`: a factor on both
             // rotated vectors, when all of each is rotated.
             #[allow(clippy::cast_precision_loss)]
-            let by = scale("attention.scale")? * (head_dim as f32).sqrt();
+            let by = s * (head_dim as f32).sqrt();
             if rope.dim != head_dim {
                 return Err("attention.scale with heads rotated in part is not implemented".into());
             }
-            rope.gain *= by.sqrt();
+            for r in std::iter::once(&mut rope).chain(&mut local) {
+                r.gain *= by.sqrt();
+            }
         }
         let there = if facts.shares_layers { (0..trunk).take_while(|l| names.names.iter().any(|n| field(n).is_some_and(|(i, _)| i == *l))).count().max(1) } else { trunk };
         if !trunk.is_multiple_of(there) || (there < trunk && drafts > 0) {
             return Err(format!("{trunk} layers over the weights of {there}"));
         }
         let (passes, trunk) = (trunk / there, there);
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, facts };
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, facts, windows };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
         let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
@@ -694,6 +801,7 @@ impl Features {
         } else {
             Output::Hidden
         };
+        let windowed = layers.iter().chain(&draft).any(|l| matches!(l.mixer, Mixer::Attention(a) if a.window.is_some() || a.local));
         let mut out = Self {
             hidden,
             vocab,
@@ -706,7 +814,9 @@ impl Features {
             positions,
             given,
             rope,
+            local,
             scales,
+            caps,
             layers,
             passes,
             draft,
@@ -728,6 +838,15 @@ impl Features {
         if !out.rope().is_plain() && out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(Attention { indexer: Some(_), .. }))) {
             return Err("scaled rotary frequencies under a sparse indexer are not implemented".into());
         }
+        if out.blocks().any(|(_, l)| matches!(l.mixer, Mixer::Attention(a) if a.window.is_some() && a.indexer.is_some())) {
+            return Err("attention windows under a sparse indexer are not implemented".into());
+        }
+        if windowed && (!out.causal || out.positions.is_some() || out.given) {
+            return Err("attention windows without causal rotary attention are not implemented".into());
+        }
+        if out.blocks().any(|(_, l)| l.twice) && (out.streams.is_some() || out.scales.part.to_bits() != 1f32.to_bits()) {
+            return Err("parts normed twice beside residual streams or scaled parts are not implemented".into());
+        }
         out.folded = out.folds(f)?;
         out.places(f)?;
         // The draft graph's forward transforms no input: with weights of its
@@ -741,7 +860,13 @@ impl Features {
     /// The rotation of every attention, as the header has it.
     #[must_use]
     pub fn rope(&self) -> Rope {
-        Rope { dim: self.rope.dim, theta: self.rope.theta, divide: self.rope.divide.clone(), gain: self.rope.gain }
+        self.rope.rope()
+    }
+
+    /// The rotation of the layers with a window.
+    #[must_use]
+    pub fn local(&self) -> Rope {
+        self.local.as_ref().unwrap_or(&self.rope).rope()
     }
 
     /// The same model up to its final norm.
@@ -817,6 +942,9 @@ impl Features {
                 for n in [Some(layer.attn_norm), Some(layer.ffn_norm), layer.cross.map(|_| CROSS_NORM)].into_iter().flatten() {
                     norm(&mut want, &format!("blk.{l}.{n}"));
                 }
+                for n in SECOND_NORMS.iter().filter(|_| layer.twice) {
+                    norm(&mut want, &format!("blk.{l}.{n}"));
+                }
             }
             let mut t = |field: &str, kind: Kind, dims: &[usize]| want(format!("blk.{l}.{field}"), kind, dims);
             use Kind::{Matrix, Vector};
@@ -881,7 +1009,7 @@ impl Features {
                 t(&format!("ffn_down{suffix}.weight"), Matrix, &[width, e]);
             };
             match layer.ffn {
-                FeedForward::Dense { width } => ffn(&mut t, "", width),
+                FeedForward::Dense { width, .. } => ffn(&mut t, "", width),
                 FeedForward::Plain { width, bias, .. } => {
                     for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
                         t(&format!("ffn_{n}.weight"), Matrix, &dims);
@@ -1098,6 +1226,7 @@ struct Look<'a> {
     heads: usize,
     head_dim: usize,
     facts: arch::Facts,
+    windows: Windows,
 }
 
 impl Look<'_> {
@@ -1121,14 +1250,15 @@ impl Look<'_> {
         let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
             (true, None) => {
-                if let Some(other) = says.filter(|a| *a != "silu") {
-                    return Err(format!("feed_forward.activation {other:?} in a gated layer is not implemented (silu)"));
-                }
-                FeedForward::Dense { width }
+                let act = says.map_or(Ok(self.facts.gate), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
+                FeedForward::Dense { width, act }
             }
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
                 let act = says.map_or_else(|| self.facts.activation.ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
                 FeedForward::Plain { width, act, bias: has("ffn_up.bias") }
+            }
+            (false, Some(_)) if says.is_some_and(|a| Activation::named(a) != Some(Activation::Silu)) || self.facts.gate != Activation::Silu => {
+                return Err(format!("blk.{l}'s experts have another gate than silu, which is not implemented"));
             }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
@@ -1157,8 +1287,12 @@ impl Look<'_> {
             (false, true) => ("attn_norm.weight", "ffn_norm.weight"),
             (false, false) => ("attn_norm.weight", "post_attention_norm.weight"),
         };
+        let twice = !after && has("ffn_norm.weight") && SECOND_NORMS.iter().all(|n| has(n));
+        if twice && !self.facts.normed_twice {
+            return Err(format!("{} norms its parts before and after they run, and no file of it has been compared: what else it does is not known here", self.m.arch));
+        }
         let cross = has("cross_attn_q.weight").then(|| self.attention(l, "cross_attn")).transpose()?;
-        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
+        Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
     fn fields(&self, l: usize) -> String {
@@ -1188,6 +1322,9 @@ impl Look<'_> {
                 })
             })
             .transpose()?;
+        let seen_by = if of == "attn" { self.windows.at(l)? } else { None };
+        // One as long as the trained context hides nothing.
+        let window = seen_by.filter(|w| self.m.size("context_length").is_none_or(|c| *w < c));
         Ok(Attention {
             shape: HeadShape { num_heads: n, num_kv_heads: kv, head_dim: d },
             bias: its("q.bias"),
@@ -1196,6 +1333,8 @@ impl Look<'_> {
             qk_norm,
             output_gate: self.names.dim(l, &format!("{of}_q.weight"), 1) == Some(2 * n * d),
             indexer,
+            window,
+            local: seen_by.is_some() && self.windows.local,
         })
     }
 

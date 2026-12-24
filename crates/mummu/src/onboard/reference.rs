@@ -10,12 +10,12 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 use super::ir::{AttnKind, Block, Graph, Head};
 use super::run::{GraphCache, NodeState, PleState};
 use crate::models::CausalLm;
-use crate::nn::{ExpertWeights, PositionTables, causal_mask};
+use crate::nn::{ExpertWeights, PositionTables, band_mask, causal_mask};
 
 /// A graph, run the plain way.
 pub struct Reference<'a>(pub &'a Graph);
 
-/// `down(silu(gate x) · up x)`, each projection on its own.
+/// `down(act(gate x) · up x)`, each projection on its own.
 fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::LayerHadamard>) -> Tensor<2> {
     use crate::nn::hadamard::Fold;
     let folded = |f: Fold, x: Tensor<2>| match had.filter(|h| h.folds.has(f)) {
@@ -23,7 +23,7 @@ fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::Lay
         None => x,
     };
     let mul = |p: &burn::module::Param<Tensor<2>>, x: Tensor<2>| crate::nn::linear2(&Linear { weight: p.clone(), bias: None }, x);
-    let gate = activation::silu(mul(&w.gate, folded(Fold::Gate, x.clone())));
+    let gate = w.act.apply(mul(&w.gate, folded(Fold::Gate, x.clone())));
     let up = mul(&w.up, folded(Fold::Up, x));
     mul(&w.down, folded(Fold::Down, gate.mul(up)))
 }
@@ -143,14 +143,15 @@ impl Reference<'_> {
                     });
                     crate::nn::linear(&attn.o_proj, Tensor::cat(heads.collect(), 1).reshape([1, t, shape.num_heads * d]))
                 }
-                Block::Attn { attn, shape, rope: Some(rope), state, had, .. } => {
+                Block::Attn { attn, shape, rope: Some(rope), state, had, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
                     let sparse = kept.take();
-                    let causal = sparse.is_none();
-                    let mask = sparse.or_else(|| (t > 1).then(|| causal_mask(t, past, device)));
+                    // A window is a mask over the whole cache here.
+                    let causal = sparse.is_none() && window.is_none();
+                    let mask = sparse.or_else(|| (t > 1 || window.is_some()).then(|| band_mask(t, past, *window, device)));
                     let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!() };
                     let had = had.as_ref().map(|h| h.on(device));
-                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: causal }, kv, had.as_ref())
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: causal, window: None }, kv, had.as_ref())
                 }
                 Block::Delta { net, cfg, state, had } => {
                     let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!() };
@@ -224,13 +225,14 @@ impl Reference<'_> {
                 Block::Tap | Block::LogitSpan => x(0),
                 Block::Head(head) => {
                     let last = crate::models::logit_rows(x(0), g.hidden);
-                    return Ok(match head {
+                    let logits = match head {
                         Head::Linear(l) => crate::nn::linear2(l, last),
                         Head::Tied => {
                             let table = g.nodes.iter().find_map(|n| if let Block::Embed(e) = &n.block { Some(e) } else { None }).unwrap();
                             last.matmul(crate::nn::kquant::embed_table(&table.weight).swap_dims(0, 1))
                         }
-                    });
+                    };
+                    return Ok(crate::nn::soft_cap(logits, g.logit_cap));
                 }
                 other => panic!("the plain forward has no {}", other.name()),
             };
