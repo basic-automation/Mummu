@@ -242,6 +242,14 @@ const PROBE_SHARE: f64 = 0.01;
 /// key: requests shorter than a probe is worth add up.
 static CREDIT: std::sync::Mutex<std::collections::BTreeMap<String, f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Pass shapes this process has run, per window key; [`REMEASURED`] once the
+/// key's saved costs were doubted and measured again.
+static SEEN: std::sync::Mutex<std::collections::BTreeSet<(String, usize)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+const REMEASURED: usize = 0;
+/// Verifying `rows` tokens at once does no more than `rows` steps would. A
+/// saved cost this many times that is of something else: a compile.
+const DOUBTED: f64 = 2.0;
+
 /// Window sizes a probe cycles through while speculation is off, so the
 /// cost of more than one pass shape is measured.
 const PROBE_WINDOWS: [usize; 3] = [1, 2, 4];
@@ -294,6 +302,9 @@ pub struct Window {
     draft: Option<(usize, Vec<u32>)>,
     /// Plain decoding seconds since the last verify pass.
     credit: f64,
+    /// The saved costs were [`DOUBTED`]: what is measured now replaces them,
+    /// also on a busy machine.
+    doubted: bool,
 }
 
 impl Window {
@@ -323,6 +334,7 @@ impl Window {
             shadowed: false,
             draft: None,
             credit: 0.0,
+            doubted: false,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
             let f: Vec<f64> = v
@@ -345,9 +357,32 @@ impl Window {
                 // and hold auto off forever on stale numbers. Leaving it
                 // below MIN_SAMPLES lets this session's first steps re-measure;
                 // the hysteresis in `observe_verify` corrects any bad prior.
+                //
+                // A pass that compiled its kernels was once saved as that
+                // shape's cost (1.4 s for three rows where a step takes
+                // 17 ms), and no probe is worth such a price: forget it, and
+                // the start-up test measures afresh, once a process.
+                let doubted = pr > DOUBTED * c1 || w.rows_cost.iter().enumerate().any(|(r, c)| c.is_some_and(|c| c > DOUBTED * r as f64 * c1));
+                if doubted && !w.seen(REMEASURED) {
+                    w.per_row = None;
+                    w.rows_cost = [None; MAX_WINDOW + 2];
+                    w.doubted = true;
+                }
             }
         }
         w
+    }
+
+    /// Has this process noted `shape` under the window's key?
+    fn seen(&self, shape: usize) -> bool {
+        self.key.as_ref().is_some_and(|k| SEEN.lock().is_ok_and(|s| s.contains(&(k.clone(), shape))))
+    }
+
+    /// Notes a pass over `rows` tokens. `true` for the first of its shape in
+    /// this process: it may have compiled its kernels, or raced how they are
+    /// launched, so what it took is not what such a pass costs.
+    fn first_of_shape(&self, rows: usize) -> bool {
+        self.key.as_ref().is_some_and(|k| SEEN.lock().is_ok_and(|mut s| s.insert((k.clone(), rows))))
     }
 
     /// For a drafter that costs nothing to ask (prompt lookup): where the
@@ -520,6 +555,9 @@ impl Window {
 
     /// A plain one-step pass over `rows` tokens took `secs`.
     pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        if self.first_of_shape(rows) {
+            return;
+        }
         self.credit += secs;
         if rows == 1 {
             self.c1 = Some(self.c1.map_or(secs, |c| c + EMA * (secs - c)));
@@ -530,6 +568,20 @@ impl Window {
     /// A verify pass over `rows` tokens, `drafted` of them drafts and
     /// `kept` of those accepted, took `secs`.
     pub fn observe_verify(&mut self, rows: usize, drafted: usize, kept: usize, secs: f64) {
+        if self.first_of_shape(rows) {
+            // What it kept counts, not its time nor as a sample; the next
+            // probe is the same one again.
+            self.observe_kept(drafted, kept);
+            self.samples -= 1;
+            if !self.on {
+                self.probes = self.probes.saturating_sub(1);
+                self.since_probe = self.probe_every;
+            }
+            return;
+        }
+        if self.doubted && let (Some(k), Ok(mut s)) = (&self.key, SEEN.lock()) {
+            s.insert((k.clone(), REMEASURED));
+        }
         self.credit = 0.0;
         // A probe (speculation off) backs off on a loss, resets on a win.
         if !self.on
@@ -618,7 +670,7 @@ impl Window {
         {
             m.insert(k.clone(), self.credit);
         }
-        if self.mode != Mode::Auto || !self.dirty || busy {
+        if self.mode != Mode::Auto || !self.dirty || busy && !self.doubted {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
@@ -836,6 +888,59 @@ mod tests {
         }
         assert!(probes >= 5, "{probes} probes");
         assert!(lost < 0.02 * plain, "{lost} s lost in {plain}");
+    }
+
+    /// Both shapes' first passes compile for a second. The costs learnt, and
+    /// saved, are those of the passes after them.
+    #[test]
+    fn a_first_pass_that_compiles_is_not_its_shapes_cost() {
+        let key = "spec-first-pass".to_owned();
+        let mut w = Window::new(Mode::Auto, Some(key.clone()));
+        w.observe_plain(1, 1.0);
+        assert_eq!(w.c1, None);
+        w.observe_plain(1, 0.010);
+        let mut compiled = std::collections::BTreeSet::new();
+        let mut passes = 0;
+        while w.samples < MIN_SAMPLES {
+            let t = w.next(100);
+            assert!(t > 0, "the start-up test probes until it has its samples");
+            let secs = if compiled.insert(t) { 1.4 } else { 0.010 + 0.001 * t as f64 };
+            w.observe_verify(t + 1, t, 0, secs);
+            passes += 1;
+        }
+        assert_eq!(passes, MIN_SAMPLES + PROBE_WINDOWS.len());
+        for t in PROBE_WINDOWS {
+            assert!(w.rows_cost[t + 1].is_some_and(|c| c < 0.02), "{t}: {:?}", w.rows_cost);
+        }
+        w.save(false);
+        let w = Window::new(Mode::Auto, Some(key));
+        assert!(!w.doubted && w.shadowed().shadowed, "costs worth keeping");
+    }
+
+    /// The costs an RTX 4070 Ti SUPER was left with on 2026-12-24: no probe
+    /// would have been worth taking for minutes of decoding.
+    #[test]
+    fn a_saved_cost_no_pass_can_have_is_measured_again_once() {
+        let key = "spec-doubted".to_owned();
+        let bad = "13.4 7.6 0.0169 0.205 1.436 -1 -1 0.314 -1 -1 -1 -1";
+        crate::persist::write(&key, bad);
+        let open = || Window::new(Mode::Auto, Some(key.clone())).shadowed();
+        let mut w = open();
+        assert!(w.doubted && !w.shadowed, "tested from the start");
+        for _ in 0..2 {
+            let t = w.next(100);
+            assert!(t > 0);
+            w.observe_verify(t + 1, t, t, 0.018);
+        }
+        assert!(w.cost(2).is_some_and(|c| c < 0.02), "{:?}", w.rows_cost);
+        // On a busy machine too: any real pass is nearer than a compile.
+        w.save(true);
+        let w = open();
+        assert!(!w.doubted && w.shadowed);
+        // A shape that does cost this much is not tested in every request.
+        crate::persist::write(&key, bad);
+        let w = open();
+        assert!(!w.doubted && w.shadowed);
     }
 
     /// Asking a watch takes no sample of its own, however short the work was.

@@ -995,13 +995,26 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     if trace {
         eprintln!("mummu::auto: sample {run_s:.2} s, judge {judge_s:.2} s -> {order:?}");
     }
+    // What a tune that was stopped had settled: the search goes on behind it.
+    let partial = format!("{key}-partial");
+    let settled: Vec<(String, usize)> = crate::persist::read(&partial).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut picks = Vec::with_capacity(knobs.len());
     for (i, k) in knobs.iter().enumerate() {
-        let s = search_knob_ordered(m, i, k.settings, &base, order)?;
+        let known = settled.get(i).filter(|(n, s)| *n == k.name && *s < k.settings && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name)).map(|(_, s)| *s);
+        let s = if let Some(s) = known.filter(|s| *s == 0 || m.load_knob(i, *s).is_ok()) {
+            m.set_knob(i, s);
+            s
+        } else {
+            search_knob_ordered(m, i, k.settings, &base, order)?
+        };
         if trace {
             eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
         }
         picks.push(s);
+        let so_far: Vec<(&str, usize)> = knobs.iter().map(|k| k.name.as_str()).zip(picks.iter().copied()).collect();
+        if let Ok(j) = serde_json::to_string(&so_far) {
+            crate::persist::write(&partial, &j);
+        }
     }
     // Each knob was judged with the earlier picks set, but small losses
     // add up and a judged sample is noisy near the bar: the combination
@@ -1028,6 +1041,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss };
     if let Ok(j) = serde_json::to_string(&c) {
         crate::persist::write(&key, &j);
+        crate::persist::remove(&partial);
     }
     debit(loss);
     Ok(picks)
@@ -1505,6 +1519,8 @@ fn tune_graph_settings(
     let book = (Ledger::of(id, device), ledger::KNOBS);
     let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph)), prompt.to_vec(), device.clone(), knobs, book);
     let picks = tune_knobs(&mut knobs)?;
+    // Racing the two-pass output layer made a copy of it.
+    graph.settle_head();
     if crate::backend::is_flex(device) {
         tune_team(graph, id, prompt, device)?;
         // On the threads decode runs with.
@@ -1527,12 +1543,14 @@ fn tune_graph_settings(
 /// `queue` puts the full tune in the background ([`crate::init`]) unless one
 /// is already pending, and `graph` serves exact settings until the next load.
 ///
-/// The races of the served copy itself never run here: on
-/// a busy machine the captured step's held a model's first answer back for
-/// nine minutes. Those without a cached verdict are returned, for the caller
-/// to advance while nothing wants the model; the default walk and the ordinary
-/// step serve meanwhile. How a prompt is best walked depends on the knobs, so
-/// weights not tuned yet leave that race to the load that has them.
+/// The races of the served copy itself never run here: on a busy machine the
+/// captured step's held a model's first answer back for nine minutes. Those
+/// without a cached verdict are returned, for the caller to advance while
+/// nothing wants the model; the default walk and the ordinary step serve
+/// meanwhile. So are the knobs of a graph split between the host and the card
+/// ([`KnobTuning`]): they weigh both sides' kernels, which only the served
+/// copy has. How a prompt is best walked depends on the knobs, so weights not
+/// tuned yet leave that race until they are ([`KnobTuning::batch`]).
 ///
 /// # Errors
 /// The sample fails.
@@ -1543,18 +1561,79 @@ pub fn tune_served(
     device: &burn::tensor::Device,
     queue: impl FnOnce(),
 ) -> Result<Races, String> {
-    let split = crate::onboard::place::split(graph);
-    let mut batch = None;
-    if knobs_cached(&graph_key(id, split)) {
+    let mut left = Races::default();
+    if crate::onboard::place::split(graph) {
+        let knobs = KnobTuning { id: id.to_string(), prompt: prompt.clone(), device: device.clone() };
+        if knobs.apply(graph) {
+            left.batch = knobs.batch(graph);
+        } else {
+            left.knobs = Some(knobs);
+        }
+    } else if knobs_cached(&graph_key(id, false)) {
         tune_graph_settings(graph, id, &prompt, device)?;
-        batch = BatchRace::start(graph, id, &prompt, device);
-    } else if !split && !background_pending(id) {
+        left.batch = BatchRace::start(graph, id, &prompt, device);
+    } else if !background_pending(id) {
         queue();
     }
-    if crate::backend::is_flex(device) {
-        return Ok(Races { batch, step: None });
+    if !crate::backend::is_flex(device) {
+        left.step = crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err();
     }
-    Ok(Races { batch, step: crate::onboard::static_step::Tuning::start(graph, id, &prompt, 16, device).err() })
+    Ok(left)
+}
+
+/// The knobs of a served graph that is split between the host and the card,
+/// not yet raced on this machine. It answers with every knob exact until
+/// they are.
+#[derive(Debug)]
+pub struct KnobTuning {
+    id: String,
+    prompt: Vec<u32>,
+    device: burn::tensor::Device,
+}
+
+impl KnobTuning {
+    /// Put `graph` at the cached picks (a knob without one at exact) without
+    /// timing anything. Whether that is all there is to do.
+    fn apply(&self, graph: &mut crate::onboard::Graph) -> bool {
+        if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
+            return true;
+        }
+        let knobs = graph_knobs(graph, &self.id, &self.device);
+        let key = format!("{KNOBS_KEY}-{}-{}", graph_key(&self.id, true), crate::persist::cpu_fingerprint());
+        let left = Ledger::of(&self.id, &self.device).left(ledger::KNOBS);
+        let cached = crate::persist::read(&key)
+            .and_then(|s| serde_json::from_str::<KnobCache>(&s).ok())
+            .filter(|c| c.picks.iter().all(|(_, s)| *s == 0) || c.loss.is_some_and(|l| ledger::fits(l, left)));
+        let pick = |k: &Knob| cached.as_ref().and_then(|c| c.picks.iter().find(|(n, _)| *n == k.name)).map(|(_, s)| (*s).min(k.settings - 1));
+        for (k, set) in &knobs {
+            set(pick(k).unwrap_or(0));
+        }
+        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+        knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy(all))
+    }
+
+    /// Race them on `graph` itself until `stop` says that something wants the
+    /// model; asked before every part of a run. Nothing moves meanwhile.
+    /// `None`: stopped, to be run again, and the graph as it was.
+    ///
+    /// # Errors
+    /// A sample fails.
+    pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
+        crate::onboard::place::hold(graph, true);
+        let done = crate::init::interruptible(stop, || tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device));
+        crate::onboard::place::release(graph);
+        if !matches!(done, Some(Ok(_))) {
+            self.apply(graph);
+        }
+        done.transpose()
+    }
+
+    /// The race of how `graph`'s prompts are walked, once its knobs are
+    /// settled.
+    #[must_use]
+    pub fn batch(&self, graph: &crate::onboard::Graph) -> Option<BatchRace> {
+        BatchRace::start(graph, &self.id, &self.prompt, &self.device)
+    }
 }
 
 /// The graph's host pools: the fastest of pinned pools over the fastest
@@ -1845,6 +1924,8 @@ pub struct BatchRace {
     /// The timed prompt, and the piece of it a driver feeds at once.
     long: Vec<u32>,
     chunk: usize,
+    /// Some of the weights were on the host when it started.
+    split: bool,
     warm: bool,
     /// Seconds of the first piece, size by size.
     first: Vec<f64>,
@@ -1877,16 +1958,17 @@ impl BatchRace {
     pub(crate) fn start_on(graph: &crate::onboard::Graph, id: &str, prompt: &[u32], device: &burn::tensor::Device, busy: bool) -> Option<Self> {
         let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
         let host = crate::backend::is_flex(device);
-        // A model whose weights are not all on the card keeps its placement's
-        // piece size.
-        if off || prompt.is_empty() || !(host || graph.advances_in_pieces()) || (!host && crate::onboard::place::split(graph)) {
+        if off || prompt.is_empty() || !(host || graph.advances_in_pieces()) {
             return None;
         }
         let rows = Self::ROWS.min(graph.max_positions.unwrap_or(usize::MAX));
-        let chunk = crate::decode::prefill_chunk_len().min(rows);
+        let chunk = crate::models::CausalLm::prompt_chunk(graph, device).min(rows);
+        // Beside weights that stayed home a wide piece costs one trip of an
+        // expert where narrow ones cost several.
+        let split = !host && crate::onboard::place::split(graph);
         let steps = Self::sizes(host, chunk);
         let machine = if host { crate::persist::cpu_fingerprint() } else { crate::persist::machine_fingerprint().to_string() };
-        let key = format!("prompt-batch-v1-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
+        let key = format!("prompt-batch-v1-{id}{}-{chunk}-{}-{machine}", if split { "-split" } else { "" }, crate::backend::runtime_name(device));
         if let Some((n, was_busy)) = crate::persist::read(&key).as_deref().and_then(|v| Self::saved(v, &steps)) {
             Self::set(graph, host, n);
             if !was_busy || busy {
@@ -1897,7 +1979,7 @@ impl BatchRace {
             return None;
         }
         let long = prompt.iter().copied().cycle().take(rows).collect();
-        let mut race = Self { key, device: device.clone(), steps, long, chunk, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy };
+        let mut race = Self { key, device: device.clone(), steps, long, chunk, split, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy };
         race.restart();
         Some(race)
     }
@@ -1938,12 +2020,12 @@ impl BatchRace {
     /// walks as it did before.
     ///
     /// # Errors
-    /// A forward fails, or the model's weights are no longer together on the
-    /// card and its placement sets the pieces: nothing is cached.
+    /// A forward fails, or the model's weights came together on the card or
+    /// were parted since it started: nothing is cached.
     pub fn advance(&mut self, graph: &crate::onboard::Graph, stop: &dyn Fn() -> bool) -> Result<Option<usize>, String> {
         let host = crate::backend::is_flex(&self.device);
-        if !host && crate::onboard::place::split(graph) {
-            return Err("the weights are on two devices now".into());
+        if !host && crate::onboard::place::split(graph) != self.split {
+            return Err("the weights went to other devices".into());
         }
         let before = if host { graph.host.micro_batch() } else { graph.host.device_batch() };
         let r = self.piece(graph, host, stop);
@@ -2053,6 +2135,8 @@ impl BatchRace {
 /// nothing wants it.
 #[derive(Debug, Default)]
 pub struct Races {
+    /// The knobs of a graph split between the host and the card.
+    pub knobs: Option<KnobTuning>,
     /// How many rows of a prompt it walks at a time.
     pub batch: Option<BatchRace>,
     /// Whether decode replays the captured static step.
@@ -2062,7 +2146,7 @@ pub struct Races {
 impl Races {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.batch.is_none() && self.step.is_none()
+        self.knobs.is_none() && self.batch.is_none() && self.step.is_none()
     }
 
     /// Start over: the model's weights moved, so what was timed no longer
@@ -2289,6 +2373,21 @@ impl crate::models::CausalLm for Moving<'_> {
 /// Drawn texts (of [`JUDGE_CHUNK`] tokens) expert use is first measured on.
 const PLACEMENT_CHUNKS: usize = 4;
 
+fn tune_graph_knobs(
+    graph: &mut crate::onboard::Graph,
+    id: &str,
+    prompt: Vec<u32>,
+    device: &burn::tensor::Device,
+) -> Result<Vec<usize>, String> {
+    let knobs = graph_knobs(graph, id, device);
+    let split = crate::onboard::place::split(graph);
+    let book = (Ledger::of(id, device), ledger::KNOBS);
+    let picks = tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs, book));
+    // Racing the two-pass output layer made a copy of it.
+    graph.settle_head();
+    picks
+}
+
 /// Every setting `graph` is offered, by the blocks and weights it has and
 /// where they are; what they belong to is not asked:
 ///
@@ -2309,13 +2408,15 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         graph.register_float_linears(&floats);
     }
     let has_gdn = graph.nodes.iter().any(|n| matches!(n.block, Block::Delta { .. }));
-    // Experts at home on the host run its kernels, whatever the trunk's device.
-    let host_side = if crate::onboard::place::split(graph) { crate::backend::cpu_device() } else { device.clone() };
+    // Experts at home on the host run its kernels and those on the card its
+    // own: a graph in both places is offered the switches of both.
+    let cpu = crate::backend::cpu_device();
+    let sides = if crate::onboard::place::split(graph) && !crate::backend::is_flex(device) { vec![&cpu, device] } else { vec![device] };
     let mut knobs: Vec<(Knob, Box<dyn Fn(usize)>)> = crate::nn::kquant::precision_knob(id)
         .into_iter()
         .chain(crate::nn::precision::precision_knob(&floats))
         .map(|(k, f)| (k, f as Box<dyn Fn(usize)>))
-        .chain(crate::flex::switches::host_knobs(&graph.host, &host_side, has_gdn))
+        .chain(sides.into_iter().flat_map(|side| crate::flex::switches::host_knobs(&graph.host, side, has_gdn)))
         .chain(graph.two_pass_head_fits().then(|| crate::flex::switches::two_pass_head_knob(&graph.host)))
         .collect();
     let routed = graph.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some((Arc::clone(&r.pool), r.top_k)) } else { None });
@@ -3063,6 +3164,51 @@ mod knob_tests {
         }
     }
 
+    /// Three knobs no setting of which is worth it; says which were tried,
+    /// and is stopped when it comes to `stop_at`.
+    struct Stopped {
+        stop_at: Option<usize>,
+        tried: Vec<usize>,
+        on: bool,
+    }
+    impl AutoModel for Stopped {
+        fn weights_id(&self) -> String {
+            format!("stopped-tune-{}", std::process::id())
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            clock::spend(std::time::Duration::from_millis(if self.on { 20 } else { 5 }));
+            Ok(Output::Logits { rows: vec![1.0, 0.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            (0..3).map(|i| Knob { name: format!("k{i}"), settings: 2, raced_inside: false }).collect()
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            assert!(s == 0 || self.stop_at != Some(k), "stopped");
+            self.on = s == 1;
+            if s == 1 && !self.tried.contains(&k) {
+                self.tried.push(k);
+            }
+        }
+    }
+
+    /// A tune that is stopped goes on where it was, so one that is stopped
+    /// often still ends.
+    #[test]
+    fn a_stopped_tune_keeps_what_it_settled() {
+        let mut m = Stopped { stop_at: Some(1), tried: Vec::new(), on: false };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tune_knobs(&mut m)));
+        assert!(stopped.is_err() && m.tried == [0]);
+        let mut m = Stopped { stop_at: None, tried: Vec::new(), on: false };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [0, 0, 0]);
+        assert_eq!(m.tried, [1, 2], "the first is settled");
+        let mut m = Stopped { stop_at: Some(0), tried: Vec::new(), on: false };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [0, 0, 0], "cached");
+    }
+
     #[test]
     fn drawn_texts_are_judged_with_the_half_arm_forced() {
         // Over the budget on the drawn texts only: rejected.
@@ -3335,6 +3481,16 @@ mod knob_tests {
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
+    }
+
+    /// A graph in two places runs both sides' kernels in one prompt.
+    #[test]
+    fn both_sides_have_switches_of_their_own() {
+        let p = std::sync::Arc::default();
+        let of = |d: &burn::tensor::Device| crate::flex::switches::host_knobs(&p, d, false).into_iter().map(|(k, _)| k.name).collect::<Vec<_>>();
+        let host = of(&crate::backend::cpu_device());
+        let card = [crate::flex::switches::half_prefill_knob(&p)].map(|(k, _)| k.name);
+        assert!(card.iter().all(|k| !host.contains(k)), "one name for two switches would share a pick");
     }
 
     /// Where experts live is the placement's to decide: no pool knob moves
