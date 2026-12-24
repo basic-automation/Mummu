@@ -553,7 +553,9 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
 }
 
 /// Seconds a token of `r` takes and which experts ran, over `STEPS` inputs
-/// in a row, each waiting for the one before it as layers do.
+/// in a row, each waiting for the one before it as layers do: by the ordinary
+/// step or by a recorded one ([`super::pieces`]), whichever is faster, as auto
+/// decides between them for the whole model.
 fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
     const STEPS: usize = 12;
     let mut seed = 0x9e37_79b9u32;
@@ -585,7 +587,12 @@ fn time_row(r: &RoutedFfn, hidden: usize, device: &Device) -> (f64, Vec<u64>) {
     let _ = r.pool.take_uses();
     let mut s: Vec<f64> = (0..5).map(|_| pass()).collect();
     s.sort_by(f64::total_cmp);
-    (s[s.len() / 2], r.pool.take_uses().0.swap_remove(r.layer))
+    let ordinary = s[s.len() / 2];
+    let recorded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::pieces::time_row(r, &xs))).ok().flatten();
+    if crate::trace::on("place") {
+        eprintln!("[place] row {}: {:.3} ms ordinary, {:?} ms recorded", r.layer, ordinary * 1e3, recorded.map(|s| s * 1e3));
+    }
+    (recorded.map_or(ordinary, |s| s.min(ordinary)), r.pool.take_uses().0.swap_remove(r.layer))
 }
 
 /// Time the classes in `which`: a part at home and on the card, a row at
@@ -778,7 +785,8 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
     let mut out = Rates::UNKNOWN;
     if let Some((_, s)) = probe(card, 0) {
         out.host_s = s;
-        let part: Vec<(f64, f64)> = [units / 4, units / 2, units * 3 / 4].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
+        // The busiest experts are what a part holds: most runs hit.
+        let part: Vec<(f64, f64)> = [units / 4, units / 2, units * 3 / 4, units * 7 / 8].into_iter().filter(|n| *n > 0).filter_map(|n| probe(card, n)).collect();
         // A line needs two points.
         if part.len() > 1 {
             out.mixed = Rates::fit(&part, k);
@@ -791,7 +799,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> Rates {
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v3-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v4-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -856,7 +864,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place4-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place5-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing

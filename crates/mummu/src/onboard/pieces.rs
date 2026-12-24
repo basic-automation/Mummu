@@ -275,16 +275,27 @@ fn live(g: &Graph, from: usize) -> Vec<bool> {
     live
 }
 
-fn record<T: 'static>(under: &Under, device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
-    // As `capture::capture_rewound`: settle the kernels, record, then put
-    // back the state the runs advanced.
-    let mark = under.with(|_, st| st.mark());
+/// Settle `f`'s kernels, record it and replay it once: recording runs
+/// nothing, so until then its outputs hold whatever their memory held before.
+/// What is made next reads them, and an expert's id read from there is an
+/// address outside the bank (the device then fails for good).
+fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
     for _ in 0..2 {
         let out = f();
         let _ = Device::sync(device);
         drop(out);
     }
-    let r = burn::tensor::capture(device, f);
+    let mut r = burn::tensor::capture(device, f);
+    // SAFETY: everything the closure read a moment ago is still there.
+    unsafe { r.replay() };
+    let _ = Device::sync(device);
+    r
+}
+
+fn record<T: 'static>(under: &Under, device: &Device, f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
+    // As `capture::capture_rewound`: put back the state the runs advanced.
+    let mark = under.with(|_, st| st.mark());
+    let r = settled(device, f);
     under.with(|_, st| st.rewind(mark));
     let _ = Device::sync(device);
     r
@@ -501,6 +512,10 @@ impl Parts {
     fn make(&self, g: &Graph, i: usize, steps: &Arc<StaticSteps>, device: &Device) -> Part {
         let under = &self.under;
         let leaving = self.leaving(g, i);
+        if crate::trace::on("parts") {
+            let _ = Device::sync(device);
+            eprintln!("[parts] making {i} of {}: {:?}, {:?} MiB free", self.pieces.len(), self.pieces[i], crate::vram::memory().map(|m| m.free >> 20));
+        }
         match self.pieces[i].clone() {
             Piece::Plain(nodes) => {
                 let live = live(g, nodes.start);
@@ -545,13 +560,9 @@ impl Parts {
                             if let Some((n, x, here, home)) = &behind {
                                 let node = &g.nodes[*n];
                                 let Block::Routed(r) = &node.block else { unreachable!("a split node routes") };
-                                let home = lock(home).clone();
-                                let sum = match here {
-                                    Some(y) => y.clone().add(home),
-                                    None => home.add_scalar(0.0),
-                                };
-                                let w = sum.dims()[1];
-                                slots[node.output] = Some(super::run::with_shared(r, x.clone(), sum).reshape([1, 1, w]));
+                                let y = joined(r, x, here.as_ref(), home);
+                                let w = y.dims()[1];
+                                slots[node.output] = Some(y.reshape([1, 1, w]));
                             }
                             let (tk, ps) = (lock(&tk).clone(), lock(&ps).clone());
                             let mut cx = Exec::Static { tokens: &tk, positions: &ps, steps: &st_in, st, sparse: None };
@@ -569,19 +580,7 @@ impl Parts {
                 let split = to.map(|node| {
                     let Block::Routed(r) = &g.nodes[node].block else { unreachable!("a split node routes") };
                     let sent = step.output().routed.as_ref().expect("it routed");
-                    let k = r.pool.top_k(r.top_k);
-                    let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
-                        let x = sent.x.clone();
-                        record(
-                            under,
-                            device,
-                            Box::new(move || {
-                                let [g, u, d] = bank.native().expect("checked by `kinds`");
-                                crate::nn::kquant_gpu::moe_swiglu(g, u, d, x.clone(), &route, k).expect("one row's shapes agree")
-                            }),
-                        )
-                    });
-                    Split { node, here, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
+                    Split::new(r, node, sent, device)
                 });
                 Part::Recorded { step, split }
             }
@@ -611,7 +610,12 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
     let Block::Routed(r) = &n.block else { unreachable!("a split node routes") };
     let x = slots[n.inputs[0]].clone().expect("slot written");
     let [b, t, e] = x.dims();
-    let x = x.reshape([b * t, e]);
+    // A buffer of its own: a slot's may be written again by a later piece.
+    sent(r, x.reshape([b * t, e]).add_scalar(0.0), table)
+}
+
+/// `x`, `r`'s input, routed; `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
+fn sent(r: &RoutedFfn, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
     let k = r.pool.top_k(r.top_k);
     let norm_topk_prob = r.route.plain().expect("checked by `kinds`");
     let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.router, x.clone()), k, norm_topk_prob);
@@ -623,11 +627,135 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
         let w = route.clone().slice([0..1, 0..k]).reshape([k]).mul(at.clone().clamp_max(1.0));
         Tensor::cat(vec![w, at.sub_scalar(1.0).clamp_min(0.0)], 0).reshape([1, 2 * k])
     });
-    // A buffer of its own: a slot's may be written again by a later piece.
-    Sent { x: x.add_scalar(0.0), route, here }
+    Sent { x, route, here }
+}
+
+/// A split layer's output from both sums, its shared expert's added.
+fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
+    let home = lock(home).clone();
+    let sum = match here {
+        Some(y) => y.clone().add(home),
+        None => home.add_scalar(0.0),
+    };
+    super::run::with_shared(r, x.clone(), sum)
+}
+
+/// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
+/// each waiting for the one before it, in one recording when every expert is
+/// on the card and cut where the host comes in when some are not. The median
+/// of a few passes; `None`: no recorded step of this device holds this row.
+pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>]) -> Option<f64> {
+    let device = xs.first()?.device();
+    let bank = r.pool.bank(r.layer);
+    let there = r.route.plain().is_some()
+        && !crate::backend::is_flex(&device)
+        && crate::nn::kquant::supported(&device)
+        && r.router.weight.val().device() == device
+        && bank.as_ref().is_none_or(|b| b.native().is_some() && *b.device() == device)
+        && shared_on(r, &device);
+    if !there {
+        return None;
+    }
+    let r = Arc::new(RoutedFfn {
+        router: r.router.clone(),
+        n_experts: r.n_experts,
+        top_k: r.top_k,
+        route: r.route.clone(),
+        pool: Arc::clone(&r.pool),
+        layer: r.layer,
+        shared_gate: r.shared_gate.clone(),
+    });
+    let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
+    let after = |x: &Tensor<2>, y: Tensor<2>| x.clone().add(y.cast(x.dtype()).mul_scalar(1e-12f32));
+    let n = xs.len() as f64;
+    let median = |mut pass: Box<dyn FnMut() + '_>| {
+        (0..2).for_each(|_| pass());
+        let mut s: Vec<f64> = (0..5)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                pass();
+                t.elapsed().as_secs_f64() / n
+            })
+            .collect();
+        s.sort_by(f64::total_cmp);
+        s[s.len() / 2]
+    };
+    if let Some(bank) = bank.as_ref().filter(|b| b.whole()).cloned() {
+        let mut all = settled(
+            &device,
+            Box::new(move || {
+                let mut y = xs[0].clone().zeros_like();
+                for x in &xs {
+                    let s = sent(&r, after(x, y), None);
+                    let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.top_k));
+                    y = super::run::with_shared(&r, s.x, sum);
+                }
+                y
+            }),
+        );
+        // SAFETY: the closure owns what it reads; one stream, one thread.
+        return all.is_hardware().then(|| median(Box::new(|| landed(unsafe { all.replay() }))));
+    }
+    let table = bank.and_then(|b| b.table().cloned());
+    let mut steps: Vec<(Recording<Sent>, Split)> = Vec::new();
+    let behind = |steps: &[(Recording<Sent>, Split)]| {
+        steps.last().map(|(step, s)| (step.output().x.clone(), s.here.as_ref().map(|h| h.output().clone()), Arc::clone(&s.home)))
+    };
+    for x in xs {
+        let (last, r2, table) = (behind(&steps), Arc::clone(&r), table.clone());
+        let step = settled(
+            &device,
+            Box::new(move || {
+                let x = match &last {
+                    Some((at, here, home)) => after(&x, joined(&r2, at, here.as_ref(), home)),
+                    None => x.clone().add_scalar(0.0),
+                };
+                sent(&r2, x, table.as_ref())
+            }),
+        );
+        if !step.is_hardware() {
+            return None;
+        }
+        let split = Split::new(&r, 0, step.output(), &device);
+        steps.push((step, split));
+    }
+    let (at, here, home) = behind(&steps)?;
+    let r2 = Arc::clone(&r);
+    let mut end = settled(&device, Box::new(move || joined(&r2, &at, here.as_ref(), &home)));
+    Some(median(Box::new(|| {
+        for (step, split) in &mut steps {
+            // SAFETY: every recording reads its closure's tensors, outputs of
+            // the ones before it and `split`'s buffers: all alive here.
+            split.middle(&r, unsafe { step.replay() }, &device);
+        }
+        landed(unsafe { end.replay() });
+    })))
+}
+
+/// Wait for `y`: its values are looked at, a read alone may be put off.
+fn landed(y: &Tensor<2>) {
+    let v = y.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("a row's output reads back");
+    std::hint::black_box(v);
+}
+
+/// The experts of `bank` that `route` names, summed.
+fn residents(bank: &crate::nn::residency::RowBank, x: &Tensor<2>, route: &Tensor<2>, k: usize) -> Tensor<2> {
+    let [g, u, d] = bank.native().expect("checked by `kinds`");
+    crate::nn::kquant_gpu::moe_swiglu(g, u, d, x.clone(), route, k).expect("one row's shapes agree")
 }
 
 impl Split {
+    /// The middle of the split layer `node`, behind the recording that made
+    /// `sent`.
+    fn new(r: &RoutedFfn, node: usize, sent: &Sent, device: &Device) -> Self {
+        let k = r.pool.top_k(r.top_k);
+        let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
+            let x = sent.x.clone();
+            settled(device, Box::new(move || residents(&bank, &x, &route, k)))
+        });
+        Self { node, here, home: fixed(&sent.x.clone().cast(burn::tensor::DType::F32), device), home_is_zero: true }
+    }
+
     /// The host's part of a split layer, between the piece that routed and
     /// the one that adds both sums.
     fn middle(&mut self, r: &RoutedFfn, sent: &Sent, device: &Device) {
