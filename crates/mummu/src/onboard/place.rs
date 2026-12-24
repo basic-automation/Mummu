@@ -1803,6 +1803,20 @@ mod tests {
         Toy::delta().graph(&crate::backend::cpu_device())
     }
 
+    /// Every timed pass over a row starts with the host's caches emptied: the
+    /// passes ask for the same experts, a decode between two visits does not
+    /// (Qwen3.6-35B was given rows in part that cost more than at home).
+    #[test]
+    fn a_row_is_timed_from_cold_caches() {
+        let host = crate::backend::cpu_device();
+        let g = Toy::routed().graph(&host);
+        let r = routed(&g).next().expect("a routed row");
+        let n = std::cell::Cell::new(0);
+        let (s, runs) = time_row(r, g.hidden, &host, &|| n.set(n.get() + 1));
+        assert_eq!(n.get(), 5, "once a timed pass; the host records none");
+        assert!(s > 0.0 && runs.iter().sum::<u64>() > 0);
+    }
+
     /// Keys and values grow with the context, recurrent state does not, and
     /// a request's transients grow with it too: a longer one reserves more.
     #[test]
