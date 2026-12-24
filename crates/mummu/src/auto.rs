@@ -995,13 +995,26 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     if trace {
         eprintln!("mummu::auto: sample {run_s:.2} s, judge {judge_s:.2} s -> {order:?}");
     }
+    // What a tune that was stopped had settled: the search goes on behind it.
+    let partial = format!("{key}-partial");
+    let settled: Vec<(String, usize)> = crate::persist::read(&partial).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let mut picks = Vec::with_capacity(knobs.len());
     for (i, k) in knobs.iter().enumerate() {
-        let s = search_knob_ordered(m, i, k.settings, &base, order)?;
+        let known = settled.get(i).filter(|(n, s)| *n == k.name && *s < k.settings && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name)).map(|(_, s)| *s);
+        let s = if let Some(s) = known.filter(|s| *s == 0 || m.load_knob(i, *s).is_ok()) {
+            m.set_knob(i, s);
+            s
+        } else {
+            search_knob_ordered(m, i, k.settings, &base, order)?
+        };
         if trace {
             eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
         }
         picks.push(s);
+        let so_far: Vec<(&str, usize)> = knobs.iter().map(|k| k.name.as_str()).zip(picks.iter().copied()).collect();
+        if let Ok(j) = serde_json::to_string(&so_far) {
+            crate::persist::write(&partial, &j);
+        }
     }
     // Each knob was judged with the earlier picks set, but small losses
     // add up and a judged sample is noisy near the bar: the combination
@@ -1028,6 +1041,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss };
     if let Ok(j) = serde_json::to_string(&c) {
         crate::persist::write(&key, &j);
+        crate::persist::remove(&partial);
     }
     debit(loss);
     Ok(picks)
@@ -2788,6 +2802,51 @@ mod knob_tests {
         fn more_rows(&self, _: usize, _: usize) -> Result<Option<Vec<f64>>, String> {
             Ok(Some(vec![if self.forced() { self.loss } else { 0.0 }; 127]))
         }
+    }
+
+    /// Three knobs no setting of which is worth it; says which were tried,
+    /// and is stopped when it comes to `stop_at`.
+    struct Stopped {
+        stop_at: Option<usize>,
+        tried: Vec<usize>,
+        on: bool,
+    }
+    impl AutoModel for Stopped {
+        fn weights_id(&self) -> String {
+            format!("stopped-tune-{}", std::process::id())
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            clock::spend(std::time::Duration::from_millis(if self.on { 20 } else { 5 }));
+            Ok(Output::Logits { rows: vec![1.0, 0.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            (0..3).map(|i| Knob { name: format!("k{i}"), settings: 2, raced_inside: false }).collect()
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            assert!(s == 0 || self.stop_at != Some(k), "stopped");
+            self.on = s == 1;
+            if s == 1 && !self.tried.contains(&k) {
+                self.tried.push(k);
+            }
+        }
+    }
+
+    /// A tune that is stopped goes on where it was, so one that is stopped
+    /// often still ends.
+    #[test]
+    fn a_stopped_tune_keeps_what_it_settled() {
+        let mut m = Stopped { stop_at: Some(1), tried: Vec::new(), on: false };
+        let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tune_knobs(&mut m)));
+        assert!(stopped.is_err() && m.tried == [0]);
+        let mut m = Stopped { stop_at: None, tried: Vec::new(), on: false };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [0, 0, 0]);
+        assert_eq!(m.tried, [1, 2], "the first is settled");
+        let mut m = Stopped { stop_at: Some(0), tried: Vec::new(), on: false };
+        assert_eq!(tune_knobs(&mut m).unwrap(), [0, 0, 0], "cached");
     }
 
     #[test]
