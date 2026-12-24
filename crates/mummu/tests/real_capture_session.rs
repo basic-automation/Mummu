@@ -145,7 +145,9 @@ fn a_routed_step_in_parts_outlives_moves_between_requests() {
         let _ = place::after_request(&mut g);
         let _ = place::after_request(&mut g);
         eprintln!("round {i}: {}", place::describe_placement(&g).unwrap_or_default());
+        g.static_on.store(true, Ordering::Relaxed);
         assert!(!g.static_capturable(&dev) && mummu::capture::StaticDecode::static_in_parts(&g, &dev), "the host has work in the step");
+        g.static_on.store(false, Ordering::Relaxed);
         // Exact at home: see the test above.
         homes(&g, mummu::nn::kquant::F32);
         let prompt: Vec<u32> = (0..12).map(|k| 1000 + u32::try_from(i).unwrap() * 100 + k * 7).collect();
