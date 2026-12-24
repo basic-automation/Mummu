@@ -181,19 +181,6 @@ fn read(dir: &Path, name: &str, files: &Stamp) -> Result<Option<ModelSpec>, Stri
     Ok(Some(found))
 }
 
-/// The catalogue's word for a language model of `arch`, where it has one.
-/// Nothing depends on there being one: the rest is read off the file.
-fn generates(arch: &str) -> Architecture {
-    match arch {
-        "qwen2" => Architecture::Qwen2,
-        "qwen3" => Architecture::Qwen3,
-        "qwen35" => Architecture::Qwen35,
-        "lfm2" => Architecture::Lfm2,
-        "olmoe" => Architecture::Olmoe,
-        _ => Architecture::Other,
-    }
-}
-
 /// Does this network continue a text, or only encode one?
 fn network(f: &GgufFile) -> Result<bool, String> {
     let x = Features::of(f)?;
@@ -240,7 +227,7 @@ fn gguf(path: &Path) -> Result<(Architecture, FileFacts), String> {
         Some(4) => return Err("a reranker is served from its safetensors checkpoint, not from a GGUF".into()),
         Some(1..) => Architecture::Embedder,
         _ if !generative => Architecture::Embedder,
-        _ => generates(&arch),
+        _ => Architecture::generating(&arch),
     };
     Ok((architecture, FileFacts { arch, words }))
 }
@@ -288,7 +275,7 @@ fn checkpoint(dir: &Path) -> Result<(Architecture, FileFacts), String> {
     } else if sentence || !generative {
         Architecture::Embedder
     } else {
-        generates(&arch)
+        Architecture::generating(&arch)
     };
     Ok((architecture, FileFacts { arch, words }))
 }

@@ -58,6 +58,20 @@ pub enum Task {
 }
 
 impl Architecture {
+    /// The catalogue's word for a language model whose header says `arch`,
+    /// where it has one. Nothing depends on there being one: the rest is
+    /// read off the file.
+    pub(crate) fn generating(arch: &str) -> Self {
+        match arch {
+            "qwen2" => Self::Qwen2,
+            "qwen3" => Self::Qwen3,
+            "qwen35" => Self::Qwen35,
+            "lfm2" => Self::Lfm2,
+            "olmoe" => Self::Olmoe,
+            _ => Self::Other,
+        }
+    }
+
     /// The task every checkpoint of this architecture serves.
     #[must_use]
     pub const fn task(self) -> Task {
