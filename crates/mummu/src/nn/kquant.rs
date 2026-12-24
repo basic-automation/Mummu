@@ -1916,7 +1916,7 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
     Param::initialized(id, ph)
 }
 
-/// `(silu(x · gate) ⊙ (x · up)) · down` over prompt rows with no
+/// `(act(x · gate) ⊙ (x · up)) · down` over prompt rows with no
 /// intermediate in f32 ([`super::tile_gpu::swiglu`]), where all three are
 /// native accelerator sites, the model's judge accepted half-precision
 /// prefill, and it beats the three projections' own routes (raced once per
@@ -1926,7 +1926,7 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
     use super::launch::{Later, Shape, Timer};
     use super::tile_gpu::Cores;
     let [m, _] = x.dims();
-    if m == 1 || act != super::Activation::Silu || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
+    if m == 1 || !matches!(act, super::Activation::Silu | super::Activation::GeluTanh) || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
         return None;
     }
     let sites = [site(&weights[0].id)?, site(&weights[1].id)?, site(&weights[2].id)?];
@@ -1935,21 +1935,21 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
     if !native || g.shape() != u.shape() || d.w.inp != g.w.out || x.dims()[1] != g.w.inp {
         return None;
     }
-    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, cores: Cores) -> Option<Tensor<2>> {
+    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, act: super::Activation, cores: Cores) -> Option<Tensor<2>> {
         let _s = crate::prof::scope("kq.tiles.ffn");
-        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, cores)
+        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, act, cores)
     }
     let level = u32::from(crate::flex::switches::lossy_prefill());
     if crate::flex::switches::half_prefill_forced() {
-        return fused(&sites, x.clone(), Cores::of(level)?);
+        return fused(&sites, x.clone(), act, Cores::of(level)?);
     }
-    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, level: u32, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
+    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, act: super::Activation, level: u32, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
         let held = std::cell::RefCell::new(None);
         let run = |c: super::launch::Config| {
             *held.borrow_mut() = if let Some(cores) = Cores::of(c[0]) {
-                fused(s, x.clone(), cores)
+                fused(s, x.clone(), act, cores)
             } else {
-                Some(s[2].forward(burn::tensor::activation::silu(s[0].forward(x.clone())).mul(s[1].forward(x.clone()))))
+                Some(s[2].forward(act.gate(s[0].forward(x.clone()), s[1].forward(x.clone()))))
             };
         };
         let best = t.fastest((0..=level).rev().map(|a| [a, 0, 0]), 1, &run, &|| {
@@ -1964,9 +1964,9 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
     let shape = Shape {
         kernel: "kq-swiglu-prefill-v3",
         device: format!("{:?}", sites[0].device),
-        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), level as usize, 0, 0, 0],
+        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), level as usize, usize::from(act != super::Activation::Silu), 0, 0],
     };
-    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(&sites, x, level, t), || {
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(&sites, x, act, level, t), || {
         // A waiting race keeps no weight alive.
         let weak = sites.each_ref().map(Arc::downgrade);
         let rows = x.dims();
@@ -1976,11 +1976,11 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
             race: Box::new(move |t| {
                 let s = [weak[0].upgrade()?, weak[1].upgrade()?, weak[2].upgrade()?];
                 let x = Tensor::ones(rows, (&s[0].device, crate::backend::float_dtype(&s[0].device)));
-                race(&s, &x, level, t)
+                race(&s, &x, act, level, t)
             }),
         }
     });
-    fused(&sites, x.clone(), Cores::of(c[0])?)
+    fused(&sites, x.clone(), act, Cores::of(c[0])?)
 }
 
 /// The race key of a host site's prefill route (an accelerator's:
