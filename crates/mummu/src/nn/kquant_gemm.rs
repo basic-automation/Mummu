@@ -189,9 +189,9 @@ impl BlockActs {
 }
 
 /// `x[m, in] · Wᵀ` as `[m, out]` through panels; `None` when this CPU or
-/// `kind` has no GEMM kernel. `there`: the last rows of `w`, for the GPU that
-/// holds them to compute meanwhile.
-pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<&super::shared::Held>) -> Option<Vec<f32>> {
+/// `kind` has no GEMM kernel. `there`: how many of the last rows of `w` the
+/// GPU that holds them computes meanwhile.
+pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<(&super::shared::Held, usize)>) -> Option<Vec<f32>> {
     /// Rows whose activation buffers are worth keeping: the largest
     /// micro-batch a prompt is walked in. A longer all-rows forward gives
     /// its buffers back instead of leaving them resident.
@@ -209,7 +209,7 @@ pub(super) fn gemm(w: &KQuantWeight, x: &[f32], m: usize, there: Option<&super::
     a.fill(w.kind, x, m, w.inp);
     let mut y: Vec<f32> = Vec::with_capacity(m * w.out);
     let yp = y.as_mut_ptr() as usize;
-    let sent = there.and_then(|h| h.start(a, m));
+    let sent = there.and_then(|(h, rows)| h.start(a, m, rows));
     let here = w.out - sent.as_ref().map_or(0, |s| s.rows);
     gemm_acts(k, w, a, m, 0..here, yp);
     let put = |r: usize, row: &[u8]| {

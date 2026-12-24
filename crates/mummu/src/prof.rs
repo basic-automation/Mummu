@@ -282,9 +282,11 @@ mod tests {
             let live = scope("real");
             drop(dead); // must NOT pop "real"
             drop(live);
-            let folded = folded();
-            assert!(!folded.contains("phantom"), "{folded:?}");
-            assert!(folded.lines().count() <= 1, "only 'real': {folded:?}");
+            // By name: the profiler is the process's, and other tests' threads
+            // run code with scopes of its own meanwhile.
+            let totals = TOTALS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(totals.contains_key("real"), "{totals:?}");
+            assert!(!totals.keys().any(|k| k.contains("phantom")), "{totals:?}");
         });
     }
 
