@@ -1530,7 +1530,7 @@ pub fn hold(g: &Graph, on: bool) {
 /// what they counted is dropped.
 pub(crate) fn release(g: &Graph) {
     if let Some(pool) = pool_of(g) {
-        pool.take_uses();
+        drop(pool.take_uses());
     }
     if let Some(st) = lock(g).as_mut() {
         st.racing = None;

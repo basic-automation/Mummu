@@ -295,7 +295,7 @@ mod tests {
     fn a_tune_on_a_served_model_ends_when_asked() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static LEFT: AtomicUsize = AtomicUsize::new(3);
-        let stop: fn() -> bool = || LEFT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err();
+        let stop: fn() -> bool = || LEFT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err();
         let mut steps = 0;
         let out = super::interruptible(stop, || {
             for _ in 0..10 {
