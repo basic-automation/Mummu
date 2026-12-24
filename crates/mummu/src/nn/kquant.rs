@@ -1696,8 +1696,8 @@ pub struct Site {
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
-    /// The 4-bit copy of an output layer ([`coarse`]), once asked for.
-    coarse: OnceLock<Option<KQuantWeight>>,
+    /// The 3-bit copy of an output layer ([`coarse`]), once asked for.
+    coarse: OnceLock<coarse::Coarse>,
     /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
     share: shared::Share,
 }

@@ -121,7 +121,7 @@ pub struct State {
     /// The card's room as [`idle`] saw it, over [`SETTLED`].
     rooms: VecDeque<(Instant, u64)>,
     /// The most the allocator held for a request ([`note_request`]).
-    seen: u64,
+    seen: Seen,
     /// Bytes something else is about to take (a vision tower).
     beside: u64,
     /// Most bytes weights may take, whatever is free ([`limit`]).
@@ -943,8 +943,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         }
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
-    let seen = read::<u64>(&seen_key(id, device)).unwrap_or(0);
-    let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, device, seen) };
+    let seen = read::<Seen>(&seen_key(id, device)).unwrap_or_default();
+    let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, device, seen.bytes) };
     if trunk_at_home {
         let host = crate::backend::cpu_device();
         g.nodes.iter_mut().for_each(|n| n.device = Some(host.clone()));
@@ -1216,7 +1216,28 @@ fn pages(device: &Device) -> u64 {
 
 /// What a model's requests were seen to take is saved under.
 fn seen_key(id: &str, device: &Device) -> String {
-    format!("request-memory-v2-{id}-{}", crate::backend::runtime_name(device))
+    format!("request-memory-v3-{id}-{}", crate::backend::runtime_name(device))
+}
+
+/// The most a request was seen to take, and its context.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Seen {
+    bytes: u64,
+    ctx: usize,
+}
+
+impl Seen {
+    /// What is known after a request of `ctx` tokens for which the allocator
+    /// held `held` bytes. More counts, up to half of a card of `total`: the
+    /// allocator serves the whole process, so another tenant's memory is in
+    /// `held` too. Less counts once the context is as long as the one the
+    /// number is from. A number that could only grow kept 11 GiB of a 16 GiB
+    /// card empty in every later process, after one that had other tensors
+    /// on it (2026-12-23).
+    fn after(self, held: u64, ctx: usize, total: Option<u64>) -> Self {
+        let bytes = total.map_or(held, |t| held.min(t / 2));
+        if bytes > self.bytes || ctx >= self.ctx { Self { bytes, ctx } } else { self }
+    }
 }
 
 /// A prompt of `ctx` tokens just ran: what the allocator holds for it beside
@@ -1232,10 +1253,12 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     if crate::trace::on("place") {
         eprintln!("[place] {ctx} tokens: allocator {} MiB beside the weights, reserve {} MiB, {:?}", held >> 20, st.reserve >> 20, st.device.memory_pool_usage());
     }
-    if held > st.seen {
-        st.seen = held;
-        st.reserve = st.reserve.max(held);
-        write(&seen_key(&st.id, &st.device), &held);
+    let seen = st.seen.after(held, ctx, card().map(|c| c.0));
+    if seen != st.seen {
+        // Less is for the next load: what this one holds is laid out already.
+        st.reserve = st.reserve.max(seen.bytes);
+        st.seen = seen;
+        write(&seen_key(&st.id, &st.device), &seen);
     }
 }
 
@@ -1549,7 +1572,7 @@ pub fn due(g: &mut Graph) -> bool {
             let ctx = st.contexts.iter().copied().fold(IDLE_CTX, usize::max);
             if st.ctx > ctx {
                 st.ctx = ctx;
-                st.reserve = reserve(g, ctx, &st.device, st.seen);
+                st.reserve = reserve(g, ctx, &st.device, st.seen.bytes);
             }
         }
         due
@@ -1600,7 +1623,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
 
 fn grow(g: &Graph, st: &mut State, ctx: usize) {
     if ctx > st.ctx && !st.hosted() {
-        st.reserve = reserve(g, ctx, &st.device, st.seen);
+        st.reserve = reserve(g, ctx, &st.device, st.seen.bytes);
         st.ctx = ctx;
     }
 }
@@ -1788,7 +1811,7 @@ mod tests {
             contexts: VecDeque::new(),
             slow,
             rooms: VecDeque::new(),
-            seen: 0,
+            seen: Seen::default(),
             beside: 0,
             most: u64::MAX,
             looked: (0, 0.0),
@@ -1843,6 +1866,19 @@ mod memory_tests {
         });
         assert!(e.unwrap_err().contains("failed to reserve"));
         assert_eq!(attempt(&host, || 7), Ok(7));
+    }
+
+    /// One request that found the card full of something else does not cost
+    /// every later process its room.
+    #[test]
+    fn what_a_request_was_seen_to_take_comes_down_again() {
+        let gib = |n: u64| n << 30;
+        let odd = Seen::default().after(gib(11), 1024, Some(gib(16)));
+        assert_eq!(odd, Seen { bytes: gib(8), ctx: 1024 }, "at most half the card");
+        assert_eq!(odd.after(gib(1), 16, Some(gib(16))), odd, "a shorter request says nothing about a longer one");
+        let next = odd.after(gib(1), 1024, Some(gib(16)));
+        assert_eq!(next.bytes, gib(1));
+        assert_eq!(next.after(gib(2), 16, Some(gib(16))).bytes, gib(2), "more always counts");
     }
 
     /// The reserve follows the allocator: it covers its largest page.
