@@ -144,6 +144,9 @@ fn main() {
     if let Some(what) = a.iter().find_map(|s| s.strip_prefix("ppl=")) {
         let (file, chunks) = what.rsplit_once(':').map_or((what, 4), |(f, n)| (f, n.parse().expect("chunks")));
         let text = std::fs::read_to_string(file).expect("the text");
+        // The answers' own recorded step would take the room of this one's.
+        m.decode_session.clear();
+        mummu::backend::return_memory(&device);
         perplexity(&m, &tok, &text, chunks, &device);
         return;
     }
@@ -162,33 +165,38 @@ fn main() {
             ttft.insert((n, settled), t.elapsed().as_secs_f64() * 1e3);
         }
     }
-    // One pass: a fresh 16-token prompt, one step, then `steps` timed ones.
-    // The first pass meets each sequence length for the first time, which on
-    // an accelerator includes tuning kernels for it; the later ones do not.
+    // One pass: `steps` tokens greedily decoded after a 16-token prompt, by
+    // the same driver the server uses, less the first token's time. Once by
+    // the ordinary step and once by the recorded one, which is what auto
+    // races on a server (`tg`: the faster). The first pass records and tunes.
     let p = ids(16);
-    let pass = |m: &mummu::onboard::Graph| {
-        let mut c = m.new_cache();
-        let _ = m.forward(&p, 0, &mut c, &device).into_data();
-        let _ = m.forward(&[p[1]], 16, &mut c, &device).into_data();
-        let t = Instant::now();
-        for i in 0..steps {
-            let _ = m.forward(&[p[i % 16]], 17 + i, &mut c, &device).into_data();
-        }
-        steps as f64 / t.elapsed().as_secs_f64()
+    let pass = |m: &mummu::onboard::Graph, recorded: bool| {
+        m.static_on.store(recorded, std::sync::atomic::Ordering::Relaxed);
+        let greedy = mummu::decode::SamplerOptions::greedy();
+        let run = |n: usize| {
+            let t = Instant::now();
+            let more = |_| std::ops::ControlFlow::Continue(());
+            let out = pollster::block_on(mummu::capture::generate_auto(m, &p, n, &greedy, &device, more, None)).expect("generate");
+            (out.ids.len(), t.elapsed().as_secs_f64())
+        };
+        let (_, one) = run(1);
+        let (n, all) = run(steps + 1);
+        (n - 1) as f64 / (all - one)
     };
-    let first = pass(&m);
-    let mut settled: Vec<f64> = (0..5).map(|_| pass(&m)).collect();
-    settled.sort_by(f64::total_cmp);
-    let (lo, tg, hi) = (settled[0], settled[2], settled[4]);
+    let mut kinds = [false, true].map(|recorded| {
+        let first = pass(&m, recorded);
+        let mut settled: Vec<f64> = (0..5).map(|_| pass(&m, recorded)).collect();
+        settled.sort_by(f64::total_cmp);
+        eprintln!("[q4exp-bench] {} step: {:.2} tok/s ({:.2} to {:.2}), first pass {first:.2}", if recorded { "recorded" } else { "ordinary" }, settled[2], settled[0], settled[4]);
+        (recorded, settled[0], settled[2], settled[4], first)
+    });
+    let (ordinary, recorded) = (kinds[0].2, kinds[1].2);
+    kinds.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let (best, lo, tg, hi, first) = kinds[1];
     if a.iter().any(|s| s == "prof") {
-        #[cfg(feature = "cuda")]
-        if a.get(2).is_some_and(|d| d == "cuda") {
-            mummu::prof::set_sync(|| {
-                let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());
-            });
-        }
+        // Not synced: a recorded step's parts overlap by design.
         mummu::prof::set_enabled(true);
-        let slow = pass(&m);
+        let slow = pass(&m, best);
         mummu::prof::set_enabled(false);
         eprintln!("[q4exp-bench] {steps} steps profiled at {slow:.2} tok/s (self time, us):\n{}", mummu::prof::folded());
     }
@@ -196,7 +204,7 @@ fn main() {
         eprintln!("[q4exp-bench] placement {p}");
     }
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&(128, false)],
         ttft[&(128, true)],
         ttft[&(512, false)],
