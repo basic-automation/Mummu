@@ -221,6 +221,26 @@ fn main() {
         [settled[2], settled[0], settled[4]]
     });
     let ([ordinary, ..], [recorded, rec_lo, rec_hi]) = (kinds[0], kinds[1]);
+    // Two chats at once: a server steps them together, and a split model's
+    // step is not recorded then. Tokens of both a second.
+    let two = {
+        m.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        let q: Vec<u32> = p.iter().rev().copied().collect();
+        let run = |n: usize| {
+            let t = Instant::now();
+            let out = mummu::capture::generate_batch_greedy(&m, &[&p[..], &q[..]], n, &device, mummu::capture::StepMode::Captured).expect("two chats");
+            (out.iter().map(Vec::len).sum::<usize>(), t.elapsed().as_secs_f64())
+        };
+        run(steps + 1);
+        let mut s: Vec<f64> = (0..3)
+            .map(|_| {
+                let ((few, one), (n, all)) = (run(1), run(steps + 1));
+                (n - few) as f64 / (all - one)
+            })
+            .collect();
+        s.sort_by(f64::total_cmp);
+        s[1]
+    };
     if a.iter().any(|s| s == "prof") {
         // Not synced: a recorded step's parts overlap by design.
         mummu::prof::set_enabled(true);
@@ -232,7 +252,7 @@ fn main() {
         eprintln!("[q4exp-bench] placement {p}");
     }
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"tg_two_chats\":{two:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         ttft[&(128, false)],
         ttft[&(128, true)],
         ttft[&(512, false)],

@@ -85,6 +85,7 @@ pub struct Profile {
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
+    kv_half_from: AtomicUsize,
 }
 
 impl Default for Profile {
@@ -101,6 +102,7 @@ impl Default for Profile {
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
+            kv_half_from: AtomicUsize::new(usize::MAX),
         }
     }
 }
@@ -143,6 +145,16 @@ impl Profile {
     #[must_use]
     pub fn two_pass_head(&self) -> bool {
         self.two_pass_head.load(Ordering::Relaxed)
+    }
+    /// Rows from which the host's key/value cache is kept in f16
+    /// (`usize::MAX`: never, 0: always).
+    #[must_use]
+    pub fn kv_half_from(&self) -> usize {
+        self.kv_half_from.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::kv_half_from`] (auto's pick).
+    pub fn set_kv_half_from(&self, rows: usize) {
+        self.kv_half_from.store(rows, Ordering::Relaxed);
     }
     /// Set the packed-GEMV quality limit (auto's pick).
     pub fn set_vnni_limit(&self, v: f32) {
@@ -190,6 +202,13 @@ fn read<R>(f: impl FnOnce(&Profile) -> R, d: R) -> R {
 #[must_use]
 pub fn vnni_limit() -> f32 {
     read(Profile::vnni_limit, VNNI_LIMIT_DEFAULT)
+}
+
+/// Rows from which the running model's host cache is f16
+/// ([`Profile::kv_half_from`]).
+#[must_use]
+pub fn kv_half_from() -> usize {
+    read(Profile::kv_half_from, usize::MAX)
 }
 
 /// Does the running model keep the fused host gated-delta-net?
