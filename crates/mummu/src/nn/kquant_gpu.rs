@@ -376,6 +376,21 @@ impl GpuBank {
         }
     }
 
+    /// [`Self::upload`] for one batch of rows: in the memory a prompt works
+    /// in, given back after it, and not read back: a failed one fails the
+    /// batch, as any of its activations would.
+    ///
+    /// # Errors
+    /// Unequal weights.
+    pub fn lend(ws: &[&KQuantWeight], device: &Device) -> Result<std::sync::Arc<Self>, String> {
+        let f = *ws.first().ok_or("an empty bank")?;
+        if ws.iter().any(|w| (w.kind, w.out, w.inp) != (f.kind, f.out, f.inp)) {
+            return Err("experts of one row differ in kind or shape".into());
+        }
+        let (words, row) = layout_words(ws);
+        Ok(std::sync::Arc::new(Self { words: rows_of(words, ws.len() * f.out, row, device), code: code(f.kind), out: f.out, inp: f.inp }))
+    }
+
     /// The bank's weights, each a zero-copy row view of it.
     #[must_use]
     pub fn members(&self) -> Vec<GpuWeight> {

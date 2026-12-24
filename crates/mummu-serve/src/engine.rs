@@ -659,7 +659,7 @@ fn load_any(
     // weight read, which is where a split model's token goes.
     if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
         lm.graph.static_on.store(true, SeqCst);
-        racing = mummu::auto::Races::default();
+        racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
 }

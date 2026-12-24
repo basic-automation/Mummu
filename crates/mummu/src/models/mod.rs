@@ -47,6 +47,13 @@ pub trait CausalLm {
     /// Is `id` an end-of-sequence token for this model?
     fn is_eos(&self, id: u32) -> bool;
 
+    /// The prompt tokens a driver hands over at once: enough for one piece of
+    /// the model's own ([`crate::decode::prefill_chunk_len`] unless it says
+    /// more), so that a caller who hung up is noticed between two.
+    fn prompt_chunk(&self, _device: &Device) -> usize {
+        crate::decode::prefill_chunk_len()
+    }
+
     /// Advance the cache over `new_ids` WITHOUT producing logits — the
     /// non-final chunks of a chunked prefill, where a computed head
     /// projection is pure waste (the 27B's host head costs ~68 ms per
@@ -408,7 +415,8 @@ where
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let len = prompt_ids.len();
-    let mut recorder = reuse.map(|r| r.recorder(len, crate::decode::prefill_chunk_len(), &cache));
+    let chunk = model.prompt_chunk(device);
+    let mut recorder = reuse.map(|r| r.recorder(len, chunk, &cache));
     let out = crate::decode::generate_loop_from(
         |ids, past, need_logits| {
             let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, len, &mut cache, device);
@@ -426,7 +434,7 @@ where
             out
         },
         prompt_ids,
-        start,
+        (start, chunk),
         max_tokens,
         opts,
         |id| model.is_eos(id),
