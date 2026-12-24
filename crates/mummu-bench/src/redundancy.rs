@@ -221,6 +221,13 @@ pub enum Choice {
     /// The spline tree: join the neurons by the shortest tree, drop the one
     /// its neighbours there cover best, then join the rest up again.
     Tree,
+    /// The same tree, but through a neuron runs one cubic for each two of its
+    /// branches, each over two neurons before it and two after: drop the one
+    /// that all its cubics together, each scaled freely, cover best.
+    Cubics,
+    /// The same tree: drop the neuron that all its neighbours together, each
+    /// scaled freely, cover best. No curve.
+    Fork,
     /// Drop the neuron its best single partner covers best.
     Pair,
     /// Any order (by this seed).
@@ -364,13 +371,15 @@ impl Expert {
     }
 
     /// Every neuron, the first to keep first. The first `least` are in no
-    /// order by [`Choice::Tree`] and [`Choice::Pair`], which only drop: read
+    /// order by the choices that only drop (all but QR and random): read
     /// no fewer than that many.
     #[must_use]
     pub fn order(&self, by: Choice, least: usize) -> Vec<usize> {
         match by {
             Choice::Qr => qr_order(&self.scaled()),
             Choice::Tree => drop_order(&self.scaled(), least, tree_drop),
+            Choice::Cubics => drop_order(&self.scaled(), least, cubics_drop),
+            Choice::Fork => drop_order(&self.scaled(), least, fork_drop),
             Choice::Pair => drop_order(&self.scaled(), least, pair_drop),
             Choice::Random(seed) => {
                 let mut order: Vec<usize> = (0..self.n).collect();
@@ -442,20 +451,14 @@ fn least_of(costs: &[f64]) -> usize {
     (0..costs.len()).min_by(|&a, &b| costs[a].total_cmp(&costs[b])).expect("one is alive")
 }
 
-/// The neuron that its neighbours in the shortest tree cover best: a middle
-/// one by the two of them that leave the least of it, each scaled freely, an
-/// end by its only one.
+/// The shortest tree over the neurons `alive`: each one's neighbours.
 ///
 /// Links are as long as what one neuron leaves of the other, `1 - cos²`:
 /// neither strength nor sign keeps two apart, as neither keeps one from
 /// taking over the other's output weights.
-fn tree_drop(t: &Table, alive: &[usize]) -> usize {
+fn shortest_tree(t: &Table, alive: &[usize]) -> Vec<Vec<usize>> {
     let n = alive.len();
-    let g = |a: usize, b: usize| t.at(alive[a], alive[b]);
-    let far = |a: usize, b: usize| {
-        let both = g(a, a) * g(b, b);
-        if both > 0.0 { 1.0 - g(a, b).powi(2) / both } else { 1.0 }
-    };
+    let far = |a: usize, b: usize| 1.0 - cosine(t, alive[a], alive[b]).powi(2);
     let mut near: Vec<(f64, usize)> = (0..n).map(|b| (far(0, b), 0)).collect();
     let mut open = vec![true; n];
     open[0] = false;
@@ -472,6 +475,147 @@ fn tree_drop(t: &Table, alive: &[usize]) -> usize {
             }
         }
     }
+    links
+}
+
+/// The cosine between two neurons' patterns; none with one that never fires.
+fn cosine(t: &Table, i: usize, j: usize) -> f64 {
+    let both = t.at(i, i) * t.at(j, j);
+    if both > 0.0 { t.at(i, j) / both.sqrt() } else { 0.0 }
+}
+
+/// What is left of a pattern of length one after the best mix of others: `h`
+/// holds their products with each other, `v` theirs with the pattern. One that
+/// the others before it already make adds nothing.
+fn left_by(h: &Table, v: &[f64]) -> f64 {
+    let mut rows: Vec<(Vec<f64>, f64)> = Vec::with_capacity(h.n);
+    let mut left = 1.0;
+    for k in 0..h.n {
+        let mut row = h.row(k).to_vec();
+        let mut with = v[k];
+        for (before, b) in &rows {
+            let by = before[k];
+            row.iter_mut().zip(before).for_each(|(r, x)| *r -= by * x);
+            with -= by * b;
+        }
+        if row[k] > 1e-9 * h.at(k, k) {
+            let size = row[k].sqrt();
+            row.iter_mut().for_each(|r| *r /= size);
+            left -= (with / size).powi(2);
+            rows.push((row, with / size));
+        }
+    }
+    left
+}
+
+/// Branches of one neuron that are looked at, the nearest first: a hub of
+/// hundreds would otherwise have tens of thousands of cubics.
+const BRANCHES: usize = 12;
+
+/// `b`'s neighbours in the tree, the nearest first, no more than [`BRANCHES`].
+fn branches(t: &Table, alive: &[usize], links: &[Vec<usize>], b: usize) -> Vec<usize> {
+    let mut ends = links[b].clone();
+    ends.sort_by(|&x, &y| cosine(t, alive[b], alive[y]).abs().total_cmp(&cosine(t, alive[b], alive[x]).abs()));
+    ends.truncate(BRANCHES);
+    ends
+}
+
+/// The neuron that all its neighbours in the tree together cover best.
+fn fork_drop(t: &Table, alive: &[usize]) -> usize {
+    let links = shortest_tree(t, alive);
+    let costs: Vec<f64> = (0..alive.len())
+        .map(|b| {
+            let ends = branches(t, alive, &links, b);
+            let mut h = Table::zeros(ends.len());
+            for (x, &a) in ends.iter().enumerate() {
+                for (y, &c) in ends.iter().enumerate() {
+                    h.v[x * ends.len() + y] = cosine(t, alive[a], alive[c]);
+                }
+            }
+            let v: Vec<f64> = ends.iter().map(|&a| cosine(t, alive[a], alive[b])).collect();
+            t.at(alive[b], alive[b]) * left_by(&h, &v)
+        })
+        .collect();
+    least_of(&costs)
+}
+
+/// The shares of the four neurons around a removed one in the centripetal
+/// Catmull-Rom cubic at its place, from the four steps between the five.
+fn cubic_shares(steps: [f64; 4]) -> [f64; 4] {
+    let mut at = [0.0; 5];
+    for (i, s) in steps.into_iter().enumerate() {
+        at[i + 1] = at[i] + s.max(1e-6).sqrt();
+    }
+    let [t0, t1, t, t2, t3] = at;
+    // Each neuron's share is the curve with that one at 1 and the rest at 0.
+    std::array::from_fn(|k| {
+        let p: [f64; 4] = std::array::from_fn(|i| f64::from(u8::from(i == k)));
+        let mix = |a: f64, b: f64, x: f64, y: f64| (y - t).mul_add(a, (t - x) * b) / (y - x);
+        let (a, b, c) = (mix(p[0], p[1], t0, t1), mix(p[1], p[2], t1, t2), mix(p[2], p[3], t2, t3));
+        mix(mix(a, b, t0, t2), mix(b, c, t1, t3), t1, t2)
+    })
+}
+
+/// The neuron that the cubics through it together cover best, one for each
+/// two of its branches. Past a branch's first neuron a cubic goes to the
+/// nearest next; where there is none, straight on. An end has no cubic, only
+/// its neighbour.
+fn cubics_drop(t: &Table, alive: &[usize]) -> usize {
+    let links = shortest_tree(t, alive);
+    let cos = |a: usize, b: usize| cosine(t, alive[a], alive[b]);
+    // Unit patterns, each turned to its neighbour's side.
+    let step = |a: usize, b: usize| 2.0f64.mul_add(-cos(a, b).abs(), 2.0).max(0.0).sqrt();
+    let side = |a: usize, b: usize| if cos(a, b) < 0.0 { -1.0 } else { 1.0 };
+    let costs: Vec<f64> = (0..alive.len())
+        .map(|b| {
+            let ends = branches(t, alive, &links, b);
+            let next: Vec<Option<usize>> = ends
+                .iter()
+                .map(|&a| links[a].iter().copied().filter(|&c| c != b).max_by(|&x, &y| cos(a, x).abs().total_cmp(&cos(a, y).abs())))
+                .collect();
+            let mut curves: Vec<Vec<(usize, f64)>> = Vec::new();
+            if let [only] = ends[..] {
+                curves.push(vec![(only, 1.0)]);
+            }
+            for (x, &a) in ends.iter().enumerate() {
+                for (y, &c) in ends.iter().enumerate().take(x) {
+                    let past = |end: usize, next: Option<usize>| next.map_or_else(|| step(end, b), |n| step(end, n));
+                    let [a2, a1, c1, c2] = cubic_shares([past(a, next[x]), step(a, b), step(b, c), past(c, next[y])]);
+                    let (sa, sc) = (side(a, b), side(c, b));
+                    let mut curve = vec![(a, a1 * sa), (c, c1 * sc)];
+                    match next[x] {
+                        Some(n) => curve.push((n, a2 * sa * side(a, n))),
+                        None => curve.extend([(a, 2.0 * a2 * sa), (c, -a2 * sc)]),
+                    }
+                    match next[y] {
+                        Some(n) => curve.push((n, c2 * sc * side(c, n))),
+                        None => curve.extend([(c, 2.0 * c2 * sc), (a, -c2 * sa)]),
+                    }
+                    curves.push(curve);
+                }
+            }
+            let mut h = Table::zeros(curves.len());
+            for (x, p) in curves.iter().enumerate() {
+                for (y, q) in curves.iter().enumerate().take(x + 1) {
+                    let dot: f64 = p.iter().flat_map(|&(a, u)| q.iter().map(move |&(c, w)| (a, c, u * w))).map(|(a, c, w)| w * cos(a, c)).sum();
+                    h.v[x * curves.len() + y] = dot;
+                    h.v[y * curves.len() + x] = dot;
+                }
+            }
+            let v: Vec<f64> = curves.iter().map(|p| p.iter().map(|&(a, w)| w * cos(a, b)).sum()).collect();
+            t.at(alive[b], alive[b]) * left_by(&h, &v)
+        })
+        .collect();
+    least_of(&costs)
+}
+
+/// The neuron that its neighbours in the shortest tree cover best: a middle
+/// one by the two of them that leave the least of it, each scaled freely, an
+/// end by its only one.
+fn tree_drop(t: &Table, alive: &[usize]) -> usize {
+    let n = alive.len();
+    let g = |a: usize, b: usize| t.at(alive[a], alive[b]);
+    let links = shortest_tree(t, alive);
     let cost = |b: usize| {
         let ends = &links[b];
         // Left of `b` by one neighbour, and by two.
@@ -625,7 +769,7 @@ mod tests {
         let (x, held) = planted(&unrelated(), 11);
         assert!(x.dimensions(0.995) > 28, "{}", x.dimensions(0.995));
         assert!(x.misses().iter().all(|&(one, all)| one > 0.8 && all > 0.8));
-        for by in [Choice::Qr, Choice::Tree, Choice::Pair, Choice::Random(1)] {
+        for by in [Choice::Qr, Choice::Tree, Choice::Cubics, Choice::Fork, Choice::Pair, Choice::Random(1)] {
             assert!(x.error(&x.order(by, 16)[..16]).1 > 0.2, "{by:?}");
         }
         // Leverage sums to n over the fitted tokens; new ones are alike.
@@ -639,7 +783,7 @@ mod tests {
         let (x, _) = planted(&twins(), 12);
         assert_eq!(x.dimensions(0.9999), 16);
         assert!(x.misses().iter().all(|&(one, all)| one < 1e-6 && all < 1e-4));
-        for by in [Choice::Qr, Choice::Tree, Choice::Pair] {
+        for by in [Choice::Qr, Choice::Tree, Choice::Cubics, Choice::Fork, Choice::Pair] {
             assert!(x.error(&x.order(by, 16)[..16]).1 < 1e-6, "{by:?}");
         }
         assert!(x.floors(&[16])[0] < 1e-6);
@@ -661,7 +805,7 @@ mod tests {
         for mix in [unrelated(), twins(), joint()] {
             let (x, _) = planted(&mix, 14);
             for (k, floor) in [8, 16, 24].into_iter().zip(x.floors(&[8, 16, 24])) {
-                for by in [Choice::Qr, Choice::Tree, Choice::Pair, Choice::Random(2)] {
+                for by in [Choice::Qr, Choice::Tree, Choice::Cubics, Choice::Fork, Choice::Pair, Choice::Random(2)] {
                     let mut order = x.order(by, 8);
                     let e = x.error(&order[..k]).1;
                     assert!(e >= floor - 1e-9, "{by:?} at {k}: {e} below {floor}");
@@ -682,7 +826,29 @@ mod tests {
             })
             .collect();
         let (x, _) = planted(&mix, 15);
-        assert!(x.error(&x.order(Choice::Tree, 6)[..6]).1 < 1e-6);
+        for by in [Choice::Tree, Choice::Cubics, Choice::Fork] {
+            assert!(x.error(&x.order(by, 6)[..6]).1 < 1e-6, "{by:?}");
+        }
+    }
+
+    /// Between even steps the shares are Catmull-Rom's own; whatever the steps,
+    /// they add up to one.
+    #[test]
+    fn shares_of_a_cubic() {
+        // Steps whose square roots are 2, 1, 1, 2: the removed one half way.
+        for (got, want) in cubic_shares([4.0, 1.0, 1.0, 4.0]).iter().zip([-0.0625, 0.5625, 0.5625, -0.0625]) {
+            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        }
+        assert!((cubic_shares([0.3, 1.2, 0.1, 2.0]).iter().sum::<f64>() - 1.0).abs() < 1e-12);
+    }
+
+    /// What is left after a mix, against numbers worked by hand; a repeat
+    /// changes nothing.
+    #[test]
+    fn left_by_a_mix() {
+        let h = Table { n: 3, v: vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0] };
+        assert!((left_by(&h, &[0.6, 0.6, 0.6]) - 0.28).abs() < 1e-12);
+        assert!((left_by(&Table::zeros(0), &[]) - 1.0).abs() < 1e-12);
     }
 
     #[test]

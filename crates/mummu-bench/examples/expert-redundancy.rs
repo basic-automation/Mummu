@@ -129,9 +129,9 @@ fn study(name: &str, w: &ExpertFloats, fit: (&LayerRows, usize), held: (&LayerRo
     println!("3. Leverage of held-out rows: median {:.3}, 99th percentile {:.3} (fitted rows average {:.3})", quantile(lev.clone(), 0.5), quantile(lev, 0.99), f64_from_usize(n) / f64_from_usize(fit_rows.len()));
 
     println!("4. Held-out output error, output weights refitted:\n");
-    println!("| Kept | Floor | Pivoted QR | Spline tree | Pairs | Random |\n|---|---|---|---|---|---|");
+    println!("| Kept | Floor | Pivoted QR | Best pair of branches | All cubics | All neighbours | Pairs | Random |\n|---|---|---|---|---|---|---|---|");
     let keep = [n * 7 / 8, n * 3 / 4, n / 2, n / 4];
-    let orders = [Choice::Qr, Choice::Tree, Choice::Pair, Choice::Random(1)].map(|c| x.order(c, n / 4));
+    let orders = [Choice::Qr, Choice::Tree, Choice::Cubics, Choice::Fork, Choice::Pair, Choice::Random(1)].map(|c| x.order(c, n / 4));
     for (k, floor) in keep.into_iter().zip(x.floors(&keep)) {
         let errors: Vec<String> = orders.iter().map(|o| percent(x.error(&o[..k]).1)).collect();
         println!("| {:.1}% | {} | {} |", 100.0 * f64_from_usize(k) / f64_from_usize(n), percent(floor), errors.join(" | "));
