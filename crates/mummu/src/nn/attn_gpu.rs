@@ -120,7 +120,7 @@ mod cube_impl {
     use crate::nn::launch::{self as pick, Like};
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::Shape;
-    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
+    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::{empty_device, empty_device_contiguous_dtype}, tensor::CubeTensor};
     use cubecl::cmma::{self, MmaDefinition};
     use cubecl::prelude::*;
 
@@ -1109,6 +1109,12 @@ mod cube_impl {
     /// The tensor-core launches worth timing ([`launch_mma`]).
     const MMA_LAUNCHES: [pick::Config; 5] = [[8, 32, 0], [4, 32, 0], [8, 64, 0], [4, 64, 0], [4, 0, 0]];
 
+    /// Room for an answer of `shape`, its rows without padding: the kernels
+    /// write them end to end.
+    fn empty_out<R: CubeRuntime>(q: &CubeTensor<R>, shape: [usize; 4]) -> CubeTensor<R> {
+        empty_device_contiguous_dtype(q.client.clone(), q.device.clone(), Shape::new(shape), burn::tensor::DType::F32)
+    }
+
     impl<R: CubeRuntime> AttnGpuOps for CubeBackend<R> {
         fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
             let q = into_contiguous(q);
@@ -1117,7 +1123,7 @@ mod cube_impl {
             let [b, nh, t, hd] = q.meta.shape().dims::<4>();
             let [_, nkv, kv, _] = k.meta.shape().dims::<4>();
             let client = q.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, nh, t, hd]));
+            let out = empty_out(&q, [b, nh, t, hd]);
             let dims = (b * nh, t, b * nkv, kv, hd);
             let run = |c: Config| launch(&q, &k, &v, &out, scale, dims, causal, c);
             let key = (format!("{:?}", q.device), hd, nh / nkv, bucket(t), bucket(kv), b * nkv, causal);
@@ -1141,7 +1147,7 @@ mod cube_impl {
             let [b, nh, t, hd] = q.meta.shape().dims::<4>();
             let [_, nkv, kv, _] = k.meta.shape().dims::<4>();
             let client = q.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), q.device.clone(), Shape::new([b, t, nh, hd]));
+            let out = empty_out(&q, [b, t, nh, hd]);
             let dims = (b * nh, t, b * nkv, kv, hd);
             let shape = pick::Shape {
                 kernel: "attention-mma-tiles-v1",
@@ -1279,7 +1285,8 @@ mod tests {
     }
 
     /// Prefill (causal, square and with a cached past), decode (one row,
-    /// split keys) and bidirectional, GQA and MHA, two head widths: the
+    /// split keys) and bidirectional, GQA and MHA, head widths with rows the
+    /// allocator pads (96) and does not: the
     /// kernel matches the exact f64 reference to f32 rounding.
     #[test]
     #[ignore = "needs a CUDA device"]
@@ -1300,6 +1307,7 @@ mod tests {
             (2, 4, 1, 1, 777, 64, true),
             (1, 12, 2, 1, 3000, 128, true),
             (1, 6, 3, 17, 17, 32, false),
+            (2, 6, 3, 40, 70, 96, true),
         ] {
             let qv = rnd(b * nh * t * hd);
             let kvv = rnd(b * nkv * kv * hd);
@@ -1339,6 +1347,7 @@ mod tests {
             (32, 8, 129, 129, 64, true),
             (6, 3, 17, 17, 32, false),
             (16, 4, 45, 90, 64, false),
+            (6, 3, 40, 70, 96, true),
         ] {
             let qv = rnd(nh * t * hd);
             let kvv = rnd(nkv * kv * hd);
