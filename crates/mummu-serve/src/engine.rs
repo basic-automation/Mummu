@@ -922,32 +922,6 @@ pub fn thinks_of(spec: &ModelSpec) -> bool {
     voice(spec).is_ok_and(|t| t.thinks)
 }
 
-/// The family's tool-call convention, or `None` when it is not offered tools.
-#[cfg(test)]
-pub fn tool_calls(arch: Architecture) -> Option<CallSyntax> {
-    template(arch).ok()?.calls
-}
-
-#[cfg(test)]
-fn supports_tools(arch: Architecture) -> bool {
-    tool_calls(arch).is_some()
-}
-
-#[cfg(test)]
-fn thinks(arch: Architecture) -> bool {
-    template(arch).is_ok_and(|t| t.thinks)
-}
-
-#[cfg(test)]
-fn render_prompt_with_tools(
-    arch: Architecture,
-    tools: &[mummu::chat::ToolSpec],
-    turns: &[Turn],
-    think: bool,
-) -> Result<String, String> {
-    render_with(&template(arch)?, &format!("{arch:?}"), tools, turns, think)
-}
-
 /// The special tokens an answer is decoded WITH: the family's call tags,
 /// where this tokenizer marks them special. Every other special — the end
 /// of turn, BOS, padding — the decoder still skips.
@@ -2915,6 +2889,32 @@ fn evict_held(m: mummu::cache::SlotGuard<'_, Loaded>, dir: &Path, model: &str) {
 /// knows the safetensors layout; GGUF installs are the single model file.)
 pub fn is_installed(spec: &ModelSpec, models_root: &Path) -> bool {
     spec.is_installed(models_root)
+}
+
+/// The family's tool-call convention, or `None` when it is not offered tools.
+#[cfg(test)]
+pub fn tool_calls(arch: Architecture) -> Option<CallSyntax> {
+    template(arch).ok()?.calls
+}
+
+#[cfg(test)]
+fn supports_tools(arch: Architecture) -> bool {
+    tool_calls(arch).is_some()
+}
+
+#[cfg(test)]
+fn thinks(arch: Architecture) -> bool {
+    template(arch).is_ok_and(|t| t.thinks)
+}
+
+#[cfg(test)]
+fn render_prompt_with_tools(
+    arch: Architecture,
+    tools: &[mummu::chat::ToolSpec],
+    turns: &[Turn],
+    think: bool,
+) -> Result<String, String> {
+    render_with(&template(arch)?, &format!("{arch:?}"), tools, turns, think)
 }
 
 #[cfg(test)]
