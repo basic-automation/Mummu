@@ -2303,6 +2303,7 @@ impl ExpertPool {
 
     /// [`Self::run_homes`], an expert at a time to each thread.
     fn run_homes_each(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Vec<f32> {
+        let _s = crate::prof::scope("moe.each");
         // One pinned rayon pool of the fastest CPUs instead of a thread per
         // expert; when experts are fewer than cores, each host expert's rows
         // are split across threads (a row's result does not depend on its
@@ -2363,19 +2364,25 @@ static HOME_STEP: Quicker = Quicker::new();
 
 /// The faster of two ways to the same bits, by the work itself: each call is
 /// answered by one way and timed, the ways alternate first, then the faster
-/// answers and the other gets one call in [`Self::RETIME`], so the choice
-/// follows the machine's load. Nothing is computed twice.
+/// answers and the other gets a call now and then, so the choice follows the
+/// machine's load. How often depends on what that call costs: the time lost
+/// to it stays under one part in [`Self::SHARE`] of the work (at one call in
+/// 64, a way three times as slow cost OLMoE's decode 4%). Nothing is computed
+/// twice.
 struct Quicker {
     /// Per size (log2, the last one and above): both ways' faded
-    /// nanoseconds, and the calls.
-    sizes: [[std::sync::atomic::AtomicU64; 3]; 5],
+    /// nanoseconds, the calls, and the calls since the slower way's last.
+    sizes: [[std::sync::atomic::AtomicU64; 4]; 5],
 }
 
 impl Quicker {
+    /// Fewest calls between two of the slower way.
     const RETIME: u64 = 64;
+    /// The slower way's calls may cost one part in this many of the time.
+    const SHARE: u64 = 100;
 
     const fn new() -> Self {
-        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 5] }
+        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 5] }
     }
 
     fn pick<R>(&self, size: usize, f: impl FnOnce(usize) -> R) -> R {
@@ -2393,8 +2400,20 @@ impl Quicker {
         use std::sync::atomic::Ordering::Relaxed;
         let cell = &self.sizes[(size.max(1).ilog2() as usize).min(4)];
         let n = cell[2].fetch_add(1, Relaxed);
-        let faster = usize::from(cell[1].load(Relaxed) < cell[0].load(Relaxed));
-        let way = if n < 16 { usize::from(n % 2 == 1) } else if n % Self::RETIME == 0 { 1 - faster } else { faster };
+        let took = [cell[0].load(Relaxed), cell[1].load(Relaxed)];
+        let faster = usize::from(took[1] < took[0]);
+        let way = if n < 16 {
+            usize::from(n % 2 == 1)
+        } else {
+            let since = cell[3].fetch_add(1, Relaxed) + 1;
+            let lost = took[1 - faster] - took[faster];
+            if since >= Self::RETIME && since.saturating_mul(took[faster]) >= lost.saturating_mul(Self::SHARE) {
+                cell[3].store(0, Relaxed);
+                1 - faster
+            } else {
+                faster
+            }
+        };
         let ns = f(way).max(1);
         // The first two calls of a way fault its pages in.
         let old = if n < 4 { 0 } else { cell[way].load(Relaxed) };
@@ -3442,6 +3461,9 @@ mod tests {
         assert!(wins([20_000, 400_000], 64) <= 1, "way 0 is faster");
         wins([400_000, 20_000], 128);
         assert!(wins([400_000, 20_000], 64) >= 63, "way 1 became faster");
+        // The slower way is tried again, for a hundredth of the time.
+        let slow = 20_000 - wins([400_000, 20_000], 20_000);
+        assert!((5..=11).contains(&slow), "{slow} calls at 20 times the cost");
     }
 
     /// A row with some experts resident computes what the row at home
