@@ -34,8 +34,9 @@
 //! resumed. A hit passes by the rule every choice that rounds follows: the
 //! resume's perplexity loss (its KL to the reference) is inside
 //! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
-//! quality. It then answers the request; one that fails is answered by a
-//! whole prefill and rejects reuse for the store (until it is cleared). A
+//! quality. It then answers the request; any other is answered by a whole
+//! prefill, and one over the budget rejects reuse for the store (until it is
+//! cleared). A
 //! resume used to be held to the KL of one other chunking of the same prompt
 //! instead: a coin toss between two draws of rounding noise, lost for good by
 //! any model whose arms change between runs. All hits passing accepts reuse,
@@ -207,7 +208,9 @@ impl Store {
             Verdict::Rejected => None,
             Verdict::Accepted => self.resume::<M::Cache>(prompt),
             Verdict::Judging { .. } => {
-                let r = self.lookup::<M::Cache>(prompt, false)?;
+                // Judging runs what is not shared twice: only for a hit that
+                // saves as much, never for two prompts that merely open alike.
+                let r = self.lookup::<M::Cache>(prompt, false).filter(|r| 2 * r.at >= prompt.len())?;
                 let again = Resume { at: r.at, cache: r.cache.snapshot() };
                 self.judge(model, prompt, r, device).then_some(again)
             }
@@ -226,11 +229,14 @@ impl Store {
         let t_resumed = t.elapsed();
         let (kl_r, same) = kl(&full, &resumed);
         let pass = passes(kl_r, t_full.as_secs_f64(), t_resumed.as_secs_f64());
+        // A resume that was right but no faster met a busy machine: it says
+        // nothing about the next.
+        let wrong = kl_r.exp_m1() > crate::auto::QUALITY_BUDGET;
         let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let next = match (*v, pass) {
             (Verdict::Judging { passed }, true) if passed + 1 >= JUDGE_HITS => Verdict::Accepted,
             (Verdict::Judging { passed }, true) => Verdict::Judging { passed: passed + 1 },
-            (Verdict::Judging { .. }, false) => Verdict::Rejected,
+            (Verdict::Judging { .. }, false) if wrong => Verdict::Rejected,
             (done, _) => done,
         };
         *v = next;
