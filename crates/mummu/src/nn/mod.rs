@@ -54,6 +54,7 @@ pub mod launch;
 pub mod attn_gpu;
 pub mod heads_gpu;
 pub mod tile_gpu;
+pub mod moe_tiles_gpu;
 #[cfg(feature = "cuda")]
 mod tile_int_gpu;
 pub mod step_gpu;
