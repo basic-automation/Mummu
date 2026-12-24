@@ -178,6 +178,8 @@ pub(super) struct Parts {
     /// The positions' tensors, recorded.
     inputs: Option<(Recording<Vec<StepInputs>>, Arc<StaticSteps>)>,
     parts: Vec<Part>,
+    /// What they take on the device, once all are made.
+    bytes: Option<super::place::Recordings>,
 }
 
 /// Parts kept, one per key bucket ([`crate::capture`] keeps as many whole
@@ -337,6 +339,19 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
         st.kept = kept;
         return None;
     }
+    // Every bucket is a set of recordings, each with its own working memory.
+    // Where the card has no room for one more, a longer bucket serves (a step
+    // looks at no key past its position), else one that holds the whole state
+    // replaces them all.
+    let len = if kept.parts.is_empty() || kept.parts.iter().any(|(l, _)| *l == len) || super::place::room_to_record(g) {
+        len
+    } else if let Some(l) = kept.parts.iter().map(|(l, _)| *l).filter(|l| *l > len).min() {
+        l
+    } else {
+        kept.clear();
+        crate::backend::return_memory(&device);
+        st.shape().1.max(len)
+    };
     let at = kept.parts.iter().position(|(l, _)| *l == len).unwrap_or_else(|| {
         if kept.parts.len() == KEPT {
             kept.parts.remove(0);
@@ -352,6 +367,7 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
                 pieces: plan(&kinds(g, &device, kept.sparse)),
                 inputs: None,
                 parts: Vec::new(),
+                bytes: None,
             },
         ));
         kept.parts.len() - 1
@@ -360,7 +376,17 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
         let p = &mut kept.parts[at].1;
         let under = Arc::clone(&p.under);
         let _set = under.set(g, st);
-        p.run(g, tokens, positions, len, &device)
+        let before = p.parts.is_empty().then(|| crate::backend::persistent_memory(&device)).flatten();
+        let ran = p.run(g, tokens, positions, len, &device);
+        if let (Some(before), Ran::Logits(_)) = (before, &ran) {
+            let _ = Device::sync(&device);
+            let took = crate::backend::persistent_memory(&device).map_or(0, |now| now.saturating_sub(before));
+            if crate::trace::on("place") {
+                eprintln!("[place] a decode step recorded in {} parts takes {} MiB", p.parts.len(), took >> 20);
+            }
+            p.bytes = super::place::note_recorded(g, took);
+        }
+        ran
     };
     let out = match run {
         Ran::Logits(y) => Some(y),
@@ -440,7 +466,10 @@ impl Parts {
                     // earlier recordings and buffers `self` owns, the
                     // weights live in `g` and its pool's banks, which
                     // `identity` watches.
-                    let left = unsafe { step.replay() };
+                    let left = {
+                        let _s = crate::prof::scope("step.replay");
+                        unsafe { step.replay() }
+                    };
                     logits = left.logits.clone();
                     if let (Some(s), Some(sent)) = (split.as_mut(), &left.routed) {
                         let Block::Routed(r) = &g.nodes[s.node].block else { unreachable!("a split node routes") };
@@ -448,6 +477,7 @@ impl Parts {
                     }
                 }
                 Part::Plain { nodes, reads, writes } => {
+                    let _s = crate::prof::scope("step.plain");
                     let mut slots = slots_of(reads);
                     let (tk, ps) = (lock(&self.tokens).clone(), lock(&self.positions).clone());
                     let (out, sparse) = under.with(|g, st| {
@@ -775,6 +805,7 @@ impl Split {
         if home.is_none() && self.home_is_zero {
             return;
         }
+        let _s = crate::prof::scope("moe.send");
         self.home_is_zero = home.is_none();
         let w = x.len();
         let y = home.unwrap_or_else(|| vec![0.0; w]);
@@ -823,5 +854,24 @@ mod tests {
             }
             assert_eq!(seen, (0..9).collect::<Vec<_>>(), "{ks:?}");
         }
+    }
+
+    /// What is made next reads a recording's outputs before its first replay
+    /// (a split layer's residents their experts' ids). The closure gives
+    /// another value at every call, so what a warm-up left in the buffer does
+    /// not pass for the recorded one.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_recordings_outputs_are_written_when_it_is_made() {
+        use std::sync::atomic::AtomicU32;
+        let device = crate::backend::cuda_device();
+        let calls = Arc::new(AtomicU32::new(0));
+        let (n, x) = (Arc::clone(&calls), Tensor::<1>::ones([1024], (&device, burn::tensor::DType::F32)));
+        let r = settled(&device, Box::new(move || x.clone().mul_scalar(n.fetch_add(1, Ordering::Relaxed) + 1)));
+        assert!(r.is_hardware(), "recorded on the card");
+        let last = calls.load(Ordering::Relaxed) as f32;
+        let got = r.output().clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        assert!(got.iter().all(|v| *v == last), "{last} expected, {:?}", &got[..4]);
     }
 }
