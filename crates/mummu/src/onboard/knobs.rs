@@ -306,7 +306,13 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
     fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
         match self.beyond(knob) {
             Some((name, last)) if setting == last => self.0.set_beyond(name, true),
-            _ => Ok(()),
+            _ => {
+                // A pool setting drops experts; the convs' are built for it.
+                if setting > 0 && matches!(self.all().get(knob), Some(Which::Pools(..))) {
+                    stacks(&self.0.graphs()).flat_map(|s| &s.stacks).for_each(ResStack::build_experts);
+                }
+                Ok(())
+            }
         }
     }
 
