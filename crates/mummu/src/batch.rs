@@ -311,7 +311,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         // The prompt, on the ordinary path, in the same chunks as
         // `generate_loop`'s prefill.
         let chunk = prefill_chunk_len();
-        // A hit still to be judged runs the prompt once more in full: not
+        // A hit still to be judged runs the prompt three times over: not
         // while other sequences wait on this one.
         let resumed = reuse
             .filter(|r| self.seqs.is_empty() || r.verdict() == crate::reuse::Verdict::Accepted)
