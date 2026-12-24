@@ -689,39 +689,26 @@ mod cube_impl {
             return c;
         }
         let (device, hd, group, heads, len) = key;
-        let shape = launch::Shape { kernel: "attention-step-v1", device, dims: [hd, group, heads, len, 0, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "attention-step-v2", device, dims: [hd, group, heads, len, 0, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
-            let time = |c: Config| {
-                t.time(c.into(), 16, &|| run(c), &|| {
+            let fastest = |cs: Vec<Config>| {
+                t.fastest(cs.into_iter().map(Into::into), 16, &|c| run(c.into()), &|| {
                     let _ = cubecl::future::block_on(client.sync());
                 })
             };
             // One workgroup per head first (each shape is a kernel to
             // compile), then spread the winner's keys over more workgroups (a
-            // launch argument, no new kernel past the first).
-            let mut best = ((0u32, 0u32, 0u32), f64::INFINITY);
-            let phases = if phases_fit(len, group) { Some(time(PHASES)?) } else { None };
-            for planes in [8u32, 16, 32] {
-                for unroll in [1u32, 4] {
-                    let ms = time((planes, 1, unroll))?;
-                    if ms < best.1 {
-                        best = ((planes, 1, unroll), ms);
-                    }
-                }
-            }
-            let (planes, _, unroll) = best.0;
-            for splits in [2u32, 4, 8, 16, 32] {
-                if (planes * splits) as usize > len {
-                    break;
-                }
-                let ms = time((planes, splits, unroll))?;
-                if ms < best.1 {
-                    best = ((planes, splits, unroll), ms);
-                }
-            }
-            if let Some(ms) = phases.filter(|ms| *ms < best.1) {
-                best = (PHASES, ms);
-            }
+            // launch argument, no new kernel past the first). Close ones run
+            // again in turns both times: a stall over one shape's runs cost
+            // the splits of the right one, and 4% of a decode for good.
+            let one: Vec<Config> = [8u32, 16, 32].into_iter().flat_map(|planes| [(planes, 1, 1), (planes, 1, 4)]).collect();
+            let first = fastest(one)?;
+            let (planes, _, unroll) = first.0.into();
+            let mut last = vec![(planes, 1, unroll)];
+            last.extend([2u32, 4, 8, 16, 32].into_iter().filter(|splits| (planes * splits) as usize <= len).map(|splits| (planes, splits, unroll)));
+            last.extend(phases_fit(len, group).then_some(PHASES));
+            let (c, ms) = fastest(last)?;
+            let best: (Config, f64) = (c.into(), ms);
             eprintln!(
                 "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
                 best.0.0, best.0.1, best.0.2, best.1
