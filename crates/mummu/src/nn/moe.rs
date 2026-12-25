@@ -2310,59 +2310,60 @@ impl ExpertPool {
         Self::run_homes_each(host, [bt, h], active, execs)
     }
 
-    /// [`Self::run_homes`], an expert at a time to each thread.
+    /// [`Self::run_homes`], an expert at a time to each thread, or a part of
+    /// one that has more than its share of a batch's rows.
     fn run_homes_each(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>]) -> Vec<f32> {
+        use rayon::prelude::*;
         let _s = crate::prof::scope("moe.each");
         // One pinned rayon pool of the fastest CPUs instead of a thread per
-        // expert; when experts are fewer than cores, each host expert's rows
-        // are split across threads (a row's result does not depend on its
-        // neighbours, so the split is exact).
+        // expert. Rows are routed unevenly: without splitting, a prompt waits
+        // for its most used expert. A row's result does not depend on its
+        // neighbours, so the split is exact.
         let threads = expert_cpu_pool().current_num_threads();
-        let split = threads / active.len().max(1);
+        let all: usize = active.iter().map(|(_, (rows, _))| rows.len()).sum();
+        let share = all.div_ceil(2 * threads).next_multiple_of(8);
+        let jobs: Vec<(usize, std::ops::Range<usize>)> = active
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (_, (rows, _)))| {
+                let per = if execs[i].on_host() { share } else { rows.len().max(1) };
+                (0..rows.len()).step_by(per).map(move |from| (i, from..(from + per).min(rows.len())))
+            })
+            .collect();
+        let row = |r: i32| usize::try_from(r).expect("token row is non-negative");
         // Workers run the experts under the calling model's host picks.
         let prof = crate::flex::switches::current();
-        let run = |i: usize| -> Vec<f32> {
-            use rayon::prelude::*;
+        let run = |(i, part): &(usize, std::ops::Range<usize>)| -> Vec<f32> {
             crate::flex::switches::scoped(prof.clone(), || {
-                let rows = &active[i].1.0;
-                let exec = &execs[i];
-                let gather = |rs: &[i32]| {
-                    let mut x = Vec::with_capacity(rs.len() * h);
-                    for &r in rs {
-                        let r = usize::try_from(r).expect("token row is non-negative");
-                        x.extend_from_slice(&host[r * h..(r + 1) * h]);
-                    }
-                    x
-                };
-                if split > 1 && rows.len() >= 2 * split && exec.on_host() {
-                    let per = rows.len().div_ceil(split);
-                    rows.par_chunks(per)
-                        .map(|rs| crate::flex::switches::scoped(prof.clone(), || exec.run(&gather(rs), rs.len(), h)))
-                        .collect::<Vec<_>>()
-                        .concat()
-                } else {
-                    exec.run(&gather(rows), rows.len(), h)
-                }
+                let rows = &active[*i].1.0[part.clone()];
+                let mut x = Vec::with_capacity(rows.len() * h);
+                rows.iter().map(|&r| row(r) * h).for_each(|at| x.extend_from_slice(&host[at..at + h]));
+                execs[*i].run(&x, rows.len(), h)
             })
         };
-        let outputs: Vec<Vec<f32>> = expert_cpu_pool().install(|| {
-            use rayon::prelude::*;
-            (0..active.len()).into_par_iter().map(run).collect()
-        });
-        let mut out = vec![0f32; bt * h];
-        for ((_, (rows, weights)), y) in active.iter().zip(&outputs) {
-            for (i, &r) in rows.iter().enumerate() {
-                let w = weights[i];
-                let r = usize::try_from(r).expect("token row is non-negative");
-                let dst = &mut out[r * h..(r + 1) * h];
-                for (d, &v) in dst.iter_mut().zip(&y[i * h..(i + 1) * h]) {
-                    // Two roundings on purpose (no fused multiply-add): the
-                    // pooled path must match the local scatter-add.
-                    let scaled = w * v;
-                    *d += scaled;
+        let add = |first: usize, out: &mut [f32], outputs: &[Vec<f32>]| {
+            let last = first + out.len() / h;
+            for ((i, part), y) in jobs.iter().zip(outputs) {
+                let (rows, weights) = active[*i].1;
+                let (rows, weights) = (&rows[part.clone()], &weights[part.clone()]);
+                for (i, r) in rows.iter().map(|&r| row(r)).enumerate().filter(|(_, r)| (first..last).contains(r)) {
+                    let w = weights[i];
+                    for (d, &v) in out[(r - first) * h..(r - first + 1) * h].iter_mut().zip(&y[i * h..(i + 1) * h]) {
+                        // Two roundings on purpose (no fused multiply-add): the
+                        // pooled path must match the local scatter-add.
+                        let scaled = w * v;
+                        *d += scaled;
+                    }
                 }
             }
-        }
+        };
+        let mut out = vec![0f32; bt * h];
+        expert_cpu_pool().install(|| {
+            let outputs: Vec<Vec<f32>> = jobs.par_iter().map(run).collect();
+            // Every thread adds up its own tokens, over the experts in order.
+            let tokens = bt.div_ceil(threads).max(16);
+            out.par_chunks_mut(tokens * h).enumerate().for_each(|(i, out)| add(i * tokens, out, &outputs));
+        });
         out
     }
 }
@@ -2571,7 +2572,7 @@ impl ExpertPool {
     /// (whole ones: layer by layer a copy looked faster than it was). `f`
     /// returns when its work is done. What is learned is saved under `key`.
     pub(crate) fn lend_by_clock<R>(&self, tokens: usize, key: &str, f: impl FnOnce() -> R) -> R {
-        const LEAST: [Option<usize>; 3] = [None, Some(16), Some(1)];
+        const LEAST: [Option<usize>; 3] = [Some(16), None, Some(1)];
         if !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed)
             && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<Vec<u64>>>(&j).ok())
         {
@@ -2586,13 +2587,18 @@ impl ExpertPool {
         let known = self.lending.known();
         if known != before {
             if crate::auto::trace_on() {
-                eprintln!("[mummu] {tokens} tokens, experts away at home, lent from 16 rows on, all lent: {:.0?} ms", known[(tokens / 64).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
+                eprintln!("[mummu] {tokens} tokens, experts lent from 16 rows on, at home, all lent: {:.0?} ms", known[(tokens / 64).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
             }
             if let Ok(j) = serde_json::to_string(&known) {
                 crate::persist::write(key, &j);
             }
         }
         y
+    }
+
+    /// Are experts lent to the card just now?
+    pub(crate) fn lends(&self) -> bool {
+        self.lend.load(std::sync::atomic::Ordering::Relaxed) > 0
     }
 
     /// Copy an expert that is not resident to the card for a prompt batch that

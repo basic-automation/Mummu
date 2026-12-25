@@ -336,8 +336,8 @@ impl Graph {
         if chunk >= ids.len() {
             return self.run_from(ids, None, past, cache, device, until);
         }
-        let away = self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.away(r.layer, device)));
-        if away {
+        // Experts at home gain nothing from more rows at once.
+        if self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.lends() && r.pool.away(r.layer, device))) {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
         // A long prefill whose one-shot transients would not fit the
@@ -361,10 +361,9 @@ impl Graph {
     /// [`Self::run_pieces`] a layer at a time: every piece goes up to the next
     /// routed experts, then the rows of all of them go through those together,
     /// and on. The same math in another order (a node's state still meets the
-    /// tokens in theirs). An expert that is not on the card works at home or
-    /// is copied there for a batch, and its share of a batch grows with it:
-    /// piece after piece, a long prompt would send for the same experts once
-    /// a piece. Between the layers only the pieces' residuals wait.
+    /// tokens in theirs). For experts that are copied to the card for a batch:
+    /// piece after piece, a long prompt would send for the same ones once a
+    /// piece. Between the layers only the pieces' residuals wait.
     fn run_layers(
         &self,
         ids: &[u32],
