@@ -45,6 +45,7 @@ use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::models::CausalLm;
 use crate::nn::MAX_CONTEXT_TOKENS;
 use crate::nn::static_kv::{BUCKET, bucket};
+use crate::onboard::place::{TRIES, attempt, short_of_memory};
 
 /// A causal LM with a fixed-shape decode step (see the module docs).
 pub trait StaticDecode: CausalLm {
@@ -118,6 +119,16 @@ pub trait StaticDecode: CausalLm {
 
     /// Copy a prefilled dynamic cache into `slot` of the static state.
     fn seed_static(&self, state: &mut Self::State, slot: usize, cache: &Self::Cache);
+
+    /// A step found no memory: free some of what the model keeps on its
+    /// device. `false`: there was nothing to free.
+    fn make_room_after_failure(&self) -> bool {
+        false
+    }
+
+    /// Steps over `state` record nothing any more (see
+    /// [`Self::static_in_parts`]).
+    fn stop_recording(&self, _state: &mut Self::State) {}
 }
 
 /// What the driver needs of a static state besides the step itself.
@@ -277,10 +288,12 @@ fn capture_step<'a>(
         // Held across the sync: a lazy backend skips work whose result is
         // dropped before it drains.
         let out = step();
-        let _ = Device::sync(device);
+        crate::onboard::place::landed(device);
         drop(out);
     }
-    burn::tensor::capture(device, step)
+    let graph = burn::tensor::capture(device, step);
+    crate::onboard::place::landed(device);
+    graph
 }
 
 /// [`capture_step`] with the state rewound to before it (see
@@ -297,6 +310,12 @@ pub(crate) fn capture_rewound<'a, S: StaticState>(
     // The rewind is queued work; the replay is not ordered after it.
     let _ = Device::sync(device);
     graph
+}
+
+/// What a step that found no memory did about it.
+pub(crate) fn say_again(sequences: usize, sent: bool, e: &str) {
+    let short: String = e.chars().take(160).collect();
+    eprintln!("[mummu] a decode step did not fit beside the weights ({short}): {}{sequences} sequence(s) read again", if sent { "experts went home, " } else { "" });
 }
 
 /// Drop every graph and hand their memory back to the device.
@@ -575,6 +594,9 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     // that has nothing to upload.
     let mut fed: Option<(u32, usize)> = None;
     let greedy = opts.temperature == 0.0;
+    // The tokens fed since the prompt, and whether the state is to be made
+    // from them again (a step found no memory).
+    let (mut seen, mut again) = (Vec::<u32>::new(), false);
     let step = |ids: &[u32], past: usize, need_logits: bool| -> Option<crate::decode::StepOut> {
         if past < prompt_len {
             let cache = dynamic
@@ -597,83 +619,121 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
             }
             return out.map(Into::into);
         }
-        if let Some(cache) = dynamic.take() {
-            model.seed_static(&mut lock(kv), 0, &cache);
-            // A long prompt may have sent routed experts home: their step
-            // reads back, which nothing can record, and a graph recorded
-            // before reads weights that are gone. (Or it never could be: the
-            // step records its own pieces.)
-            if !model.static_capturable(device) {
-                drop_graphs(graphs, device);
-                mode = StepMode::Static;
-            }
-        }
-        debug_assert_eq!(ids.len(), 1, "decode steps are one token");
-        ensure_room(kv, graphs, max_ctx, past, ceiling, device);
-        let refresh = || {
-            write_all(tokens, vec![index(ids[0])], [1, 1], device);
-            write_all(positions, vec![index(past)], [1], device);
-            // The refreshes are queued writes (fusion is lazy); the replay
-            // below is a direct dispatch that does not wait for the queue.
-            let _ = Device::sync(device);
-        };
-        let len = bucket(past, *max_ctx);
-        if mode == StepMode::Static {
-            refresh();
-            let logits = model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len);
-            let argmax = greedy.then(|| {
-                let id = logits.clone().argmax(1).into_data().convert::<i64>();
-                u32::try_from(id.iter::<i64>().next().expect("one row")).unwrap_or(u32::MAX)
-            });
-            return Some(crate::decode::StepOut { logits, argmax });
-        }
-        // The buffers hold this very input when the pick was the argmax the
-        // last replay fed forward and its position is still in the bucket.
-        if fed.take() != Some((ids[0], past)) {
-            refresh();
-        }
-        // A few graphs at most: each keeps its working set on the card.
-        if !graphs.contains_key(&len) && graphs.len() >= KEPT_GRAPHS {
-            drop_graphs(graphs, device);
-        }
-        let recorded = graphs.contains_key(&len);
-        let graph = graphs.entry(len).or_insert_with(|| {
-            let (kv, tokens, positions) = (Arc::clone(&session_kv), Arc::clone(&session_tokens), Arc::clone(&session_positions));
-            let erased = ModelPtr(std::ptr::from_ref(model).cast::<()>());
-            let record: Step<'static> = Box::new(move || {
-                let logits = forward_erased::<M>(erased, &lock(&tokens), &lock(&positions), &mut lock(&kv), len);
-                feed_forward(&logits, &tokens, &positions, len);
-                logits
-            });
-            let started = std::time::Instant::now();
-            let graph = capture_rewound(&*session_kv, device, record);
-            eprintln!(
-                "[mummu] decode step captured for a {len}-key bucket in {:.0} ms ({})",
-                started.elapsed().as_secs_f64() * 1e3,
-                if graph.is_hardware() {
-                    "replayed as a graph"
-                } else {
-                    "this backend has no graphs: replay re-runs the step"
+for left in (0..TRIES).rev() {
+            let ran = attempt(device, || {
+                // The state the failure left is gone: read what it held again.
+                if again {
+                    lock(kv).grow(initial_ctx(past, ceiling));
+                    *max_ctx = lock(kv).shape().1;
+                    let ids: Vec<u32> = prompt_ids.iter().chain(&seen).copied().collect();
+                    let (mut cache, mut at) = (model.new_cache(), 0);
+                    for part in ids.chunks(crate::decode::prefill_chunk_len()) {
+                        model.forward_advance(part, at, &mut cache, device);
+                        at += part.len();
+                    }
+                    dynamic = Some(cache);
+                    fed = None;
+                    if left == 0 {
+                        mode = StepMode::Static;
+                        model.stop_recording(&mut lock(kv));
+                    }
                 }
-            );
-            graph
-        });
-        if !recorded {
-            // Recording ran the step, which moved its inputs forward.
-            refresh();
+                if let Some(cache) = dynamic.take() {
+                model.seed_static(&mut lock(kv), 0, &cache);
+                // A long prompt may have sent routed experts home: their step
+                // reads back, which nothing can record, and a graph recorded
+                // before reads weights that are gone. (Or it never could be: the
+                // step records its own pieces.)
+                if !model.static_capturable(device) {
+                    drop_graphs(graphs, device);
+                    mode = StepMode::Static;
+                }
+            }
+            debug_assert_eq!(ids.len(), 1, "decode steps are one token");
+            ensure_room(kv, graphs, max_ctx, past, ceiling, device);
+            let refresh = || {
+                write_all(tokens, vec![index(ids[0])], [1, 1], device);
+                write_all(positions, vec![index(past)], [1], device);
+                // The refreshes are queued writes (fusion is lazy); the replay
+                // below is a direct dispatch that does not wait for the queue.
+                let _ = Device::sync(device);
+            };
+            let len = bucket(past, *max_ctx);
+            if mode == StepMode::Static {
+                refresh();
+                let logits = model.forward_static(&lock(tokens), &lock(positions), &mut lock(kv), len);
+                let argmax = greedy.then(|| {
+                    let id = logits.clone().argmax(1).into_data().convert::<i64>();
+                    u32::try_from(id.iter::<i64>().next().expect("one row")).unwrap_or(u32::MAX)
+                });
+                return crate::decode::StepOut { logits, argmax };
+            }
+            // The buffers hold this very input when the pick was the argmax the
+            // last replay fed forward and its position is still in the bucket.
+            if fed.take() != Some((ids[0], past)) {
+                refresh();
+            }
+            // A few graphs at most: each keeps its working set on the card.
+            if !graphs.contains_key(&len) && graphs.len() >= KEPT_GRAPHS {
+                drop_graphs(graphs, device);
+            }
+            let recorded = graphs.contains_key(&len);
+            let graph = graphs.entry(len).or_insert_with(|| {
+                let (kv, tokens, positions) = (Arc::clone(&session_kv), Arc::clone(&session_tokens), Arc::clone(&session_positions));
+                let erased = ModelPtr(std::ptr::from_ref(model).cast::<()>());
+                let record: Step<'static> = Box::new(move || {
+                    let logits = forward_erased::<M>(erased, &lock(&tokens), &lock(&positions), &mut lock(&kv), len);
+                    feed_forward(&logits, &tokens, &positions, len);
+                    logits
+                });
+                let started = std::time::Instant::now();
+                let graph = capture_rewound(&*session_kv, device, record);
+                eprintln!(
+                    "[mummu] decode step captured for a {len}-key bucket in {:.0} ms ({})",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    if graph.is_hardware() {
+                        "replayed as a graph"
+                    } else {
+                        "this backend has no graphs: replay re-runs the step"
+                    }
+                );
+                graph
+            });
+            if !recorded {
+                // Recording ran the step, which moved its inputs forward.
+                refresh();
+            }
+            // SAFETY: every buffer the graph touched is alive for its whole life
+            // (the session owns the state and the two input buffers next to the
+            // graphs, the model owns the session, and `ensure_room` /
+            // `take_session` drop every graph before they replace a buffer);
+            // nothing else uses them concurrently (one sequence, one thread); and
+            // the refreshes above were issued — and synced — on this thread's
+            // stream before the replay. See `burn::tensor::Graph::replay`.
+            let logits = unsafe { graph.replay() }.clone();
+            let argmax = if greedy { Some(read_token(tokens)) } else { None };
+            // `len - 1` is where the fed position stops ([`feed_forward`]).
+            fed = argmax.filter(|_| past + 1 < len).map(|id| (id, past + 1));
+                crate::decode::StepOut { logits, argmax }
+            });
+            let e = match ran {
+                Ok(out) => {
+                    seen.push(ids[0]);
+                    again = false;
+                    return Some(out);
+                }
+                Err(e) => e,
+            };
+            assert!(left > 0 && short_of_memory(&e), "{e}");
+            drop_graphs(graphs, device);
+            dynamic = None;
+            *lock(kv) = model.static_state(1, initial_ctx(1, ceiling), device);
+            let sent = model.make_room_after_failure();
+            crate::backend::return_memory(device);
+            say_again(1, sent, &e);
+            again = true;
         }
-        // SAFETY: every buffer the graph touched is alive for its whole life
-        // (the session owns the state and the two input buffers next to the
-        // graphs, the model owns the session, and `ensure_room` /
-        // `take_session` drop every graph before they replace a buffer);
-        // nothing else uses them concurrently (one sequence, one thread); and
-        // the refreshes above were issued — and synced — on this thread's
-        // stream before the replay. See `burn::tensor::Graph::replay`.
-        let logits = unsafe { graph.replay() }.clone();
-        let argmax = if greedy { Some(read_token(tokens)) } else { None };
-        // `len - 1` is where the fed position stops ([`feed_forward`]).
-        fed = argmax.filter(|_| past + 1 < len).map(|id| (id, past + 1));
-        Some(crate::decode::StepOut { logits, argmax })
+        unreachable!("the last try returns or panics")
     };
     let out = crate::decode::generate_loop_from(
         step,
