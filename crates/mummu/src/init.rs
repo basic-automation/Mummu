@@ -50,6 +50,15 @@ pub(crate) fn checkpoint() {
     }
 }
 
+/// For whoever turns a panic into an error: a cancelled tune is neither, and
+/// unwinds on.
+pub(crate) fn not_cancelled(p: Box<dyn std::any::Any + Send>) -> Box<dyn std::any::Any + Send> {
+    if p.is::<Cancelled>() {
+        std::panic::resume_unwind(p);
+    }
+    p
+}
+
 /// Run `f` with `stop` as this thread's.
 fn stoppable<T>(stop: Option<Stop>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<Stop>);

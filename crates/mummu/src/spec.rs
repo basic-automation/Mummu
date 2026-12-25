@@ -1405,7 +1405,7 @@ pub fn lazy_head_pick(spec_key: &str) -> bool {
     if let Some(v) = LAZY_OVERRIDE.with(std::cell::Cell::get) {
         return v;
     }
-    crate::persist::read(&lazy_key(spec_key)).is_some_and(|v| v.trim() == "1")
+    crate::persist::read(&lazy_key(spec_key)).is_some_and(|v| v.split_whitespace().next() == Some("1"))
 }
 
 /// Auto's choice of the lazy verify head (Lever): the verify pass stops
@@ -1439,15 +1439,25 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
     let mut cache = m.new_cache();
     let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
     let key = lazy_key(&crate::decode::spec_key(m, vocab, device));
-    if let Some(v) = crate::persist::read(&key) {
-        return Ok(v.trim() == "1");
+    if let Some(v) = crate::persist::read(&key)
+        && crate::auto::settled(v.trim().ends_with("busy"))
+    {
+        return Ok(v.split_whitespace().next() == Some("1"));
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
     let opts = crate::decode::SamplerOptions::greedy();
+    // Also when a run is stopped: this thread goes on to serve.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LAZY_OVERRIDE.with(|c| c.set(None));
+        }
+    }
     let run = |lazy: bool| -> Result<(f64, Vec<u32>), String> {
         LAZY_OVERRIDE.with(|c| c.set(Some(lazy)));
+        let _restore = Restore;
         let t = std::time::Instant::now();
         let g = rt.block_on(crate::decode::speculative_loop_with(
             m,
@@ -1459,19 +1469,20 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
             Mode::Fixed(2),
             Some(0),
         ));
-        LAZY_OVERRIDE.with(|c| c.set(None));
         let g = g?;
         Ok((g.ids.len().max(1) as f64 / t.elapsed().as_secs_f64(), g.ids))
     };
     let _ = run(false)?; // warm
     let (mut te, mut tl) = (0f64, 0f64);
     let mut same = true;
+    let mut load = crate::auto::Load::watch();
     for _ in 0..3 {
         let (a, ia) = run(false)?;
         let (b, ib) = run(true)?;
         te = te.max(a);
         tl = tl.max(b);
         same &= ia == ib;
+        load.look();
     }
     let on = same && crate::auto::take_faster(tl / te - 1.0, None, 0.0);
     if trace {
@@ -1480,9 +1491,7 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
             if on { "on" } else { "off" }
         );
     }
-    if !machine_busy() {
-        crate::persist::write(&key, if on { "1" } else { "0" });
-    }
+    crate::persist::write(&key, &format!("{}{}", u8::from(on), load.mark()));
     Ok(on)
 }
 
@@ -1514,16 +1523,21 @@ impl Acceptance {
         Self { ledger: Ledger::of(id, device), key: format!("{drivers}-{id}"), drivers }
     }
 
-    /// The saved setting in effect, if its loss fits beside the model's
-    /// other choices. One saved without a loss (before there was a ledger,
+    /// The saved setting in effect, if it is [`crate::auto::settled`] and
+    /// its loss fits beside the model's other choices. One saved without a loss (before there was a ledger,
     /// or for other weights of this shape) is measured by `loss_of` first.
     /// One that does not fit is taken out of use.
     fn saved(&self, loss_of: impl FnOnce(usize) -> Result<f64, String>) -> Result<Option<usize>, String> {
         let own = crate::persist::read(&self.key).and_then(|v| {
-            let (s, l) = v.trim().split_once(' ')?;
-            Some((s.parse::<usize>().ok()?.min(ACCEPT_STEPS.len() - 1), l.parse::<f64>().ok()?))
+            let mut it = v.split_whitespace();
+            let (s, l) = (it.next()?, it.next()?);
+            Some((s.parse::<usize>().ok()?.min(ACCEPT_STEPS.len() - 1), l.parse::<f64>().ok()?, it.next().is_some()))
         });
-        let (s, loss) = match own {
+        let busy = own.is_some_and(|o| o.2);
+        if !crate::auto::settled(busy) {
+            return Ok(None);
+        }
+        let (s, loss) = match own.map(|(s, l, _)| (s, l)) {
             Some(own) => own,
             None => {
                 let shared = crate::persist::read(&self.drivers).and_then(|v| v.trim().parse::<usize>().ok());
@@ -1534,8 +1548,8 @@ impl Acceptance {
                 (s, if s == 0 { 0.0 } else { loss_of(s)? })
             }
         };
-        if self.ledger.fits(ACCEPTANCE, loss) {
-            self.keep(s, loss);
+        if self.ledger.still_fits(ACCEPTANCE, loss) {
+            self.keep(s, loss, if busy { " busy" } else { "" });
             return Ok(Some(s));
         }
         crate::persist::remove(&self.key);
@@ -1544,9 +1558,10 @@ impl Acceptance {
         Ok(None)
     }
 
-    /// Put setting `s`, measured to lose `loss`, in effect.
-    fn keep(&self, s: usize, loss: f64) {
-        crate::persist::write(&self.key, &format!("{s} {loss}"));
+    /// Put setting `s`, measured to lose `loss`, in effect; `mark`: see
+    /// [`crate::auto::Load::mark`].
+    fn keep(&self, s: usize, loss: f64, mark: &str) {
+        crate::persist::write(&self.key, &format!("{s} {loss}{mark}"));
         crate::persist::write(&self.drivers, &s.to_string());
         self.ledger.debit(ACCEPTANCE, loss);
     }
@@ -1644,13 +1659,16 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
         return Ok(s);
     }
     let _ = run(0)?; // warm
-    let (s, loss) = accept.race(run)?;
+    let load = std::cell::RefCell::new(crate::auto::Load::watch());
+    let (s, loss) = accept.race(|s| {
+        let r = run(s);
+        load.borrow_mut().look();
+        r
+    })?;
     if crate::auto::trace_on() {
         eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[s]);
     }
-    if !machine_busy() {
-        accept.keep(s, loss);
-    }
+    accept.keep(s, loss, load.borrow().mark());
     Ok(s)
 }
 
@@ -1684,7 +1702,7 @@ mod acceptance_tests {
     fn a_saved_setting_that_no_longer_fits_is_not_kept() {
         let measured = |_| -> Result<f64, String> { panic!("its loss is on record") };
         let a = accept("accept-saved");
-        a.keep(2, 0.02);
+        a.keep(2, 0.02, "");
         // Another process: only what is on disk.
         let a = accept("accept-saved");
         assert_eq!(a.saved(measured).unwrap(), Some(2));
