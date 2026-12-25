@@ -2924,8 +2924,20 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
 /// Is the machine too loaded for a timing to be trusted: other processes keep
 /// over half of the CPUs this process may run on busy (measured on those
 /// cores, see [`crate::spec::others_busy`]). False where unknown.
-fn machine_busy() -> bool {
-    load_now() > 0.5
+pub(crate) fn machine_busy() -> bool {
+    load_now() > BUSY
+}
+
+/// The share of the CPUs others may take before a timing is not trusted.
+const BUSY: f64 = 0.5;
+
+/// [`machine_busy`] over the stretch `w` watched.
+pub(crate) fn was_busy(w: &crate::spec::LoadWatch) -> bool {
+    #[cfg(test)]
+    if let Some(l) = LOAD.get() {
+        return l > BUSY;
+    }
+    w.share().is_some_and(|f| f > BUSY)
 }
 
 /// The share of this process's CPUs others keep busy, over the next 100 ms.
