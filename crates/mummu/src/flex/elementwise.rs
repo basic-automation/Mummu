@@ -163,6 +163,26 @@ simd! {
 }
 
 simd! {
+    /// `gelu(g) * u` in its tanh form.
+    pub(crate) fn gelu_mul_row(g: &mut [f32], u: &[f32]) {
+        for (g, &u) in g.iter_mut().zip(u) {
+            let x = *g;
+            let inner = crate::nn::GELU_TANH * (x + 0.044_715 * (x * x * x));
+            *g = 0.5 * x * (1.0 + tanh(inner)) * u;
+        }
+    }
+}
+
+/// The row kernel of `act(g) * u`, where there is one.
+pub(crate) fn gate_row(act: crate::nn::Activation) -> Option<fn(&mut [f32], &[f32])> {
+    match act {
+        crate::nn::Activation::Silu => Some(silu_mul_row),
+        crate::nn::Activation::GeluTanh => Some(gelu_mul_row),
+        _ => None,
+    }
+}
+
+simd! {
     fn add_row(a: &mut [f32], b: &[f32]) {
         for (a, &b) in a.iter_mut().zip(b) {
             *a += b;
@@ -238,11 +258,17 @@ fn rows(y: &mut [f32], w: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
 /// `silu(g) * u`, the `SwiGLU` gate.
 #[must_use]
 pub fn silu_mul<const D: usize>(g: Tensor<D>, u: Tensor<D>) -> Tensor<D> {
+    gate_mul(crate::nn::Activation::Silu, g, u)
+}
+
+/// `act(g) * u`, the gate of a feed-forward part.
+#[must_use]
+pub fn gate_mul<const D: usize>(act: crate::nn::Activation, g: Tensor<D>, u: Tensor<D>) -> Tensor<D> {
     let dims = g.dims();
-    if !host(&g) || !host(&u) || dims != u.dims() {
-        return burn::tensor::activation::silu(g).mul(u);
-    }
-    let _s = crate::prof::scope("el.silu_mul");
+    let Some(row_of) = gate_row(act).filter(|_| host(&g) && host(&u) && dims == u.dims()) else {
+        return act.apply(g).mul(u);
+    };
+    let _s = crate::prof::scope("el.gate_mul");
     let device = g.device();
     let (mut g, u) = (vec(g), vec(u));
     // Split anywhere (nothing couples a row's elements): a decode step's one
@@ -255,7 +281,7 @@ pub fn silu_mul<const D: usize>(g: Tensor<D>, u: Tensor<D>) -> Tensor<D> {
         let len = n.div_ceil(tasks).min(n.saturating_sub(at));
         // SAFETY: tasks own disjoint spans of `g`, which outlives the loop.
         let row = unsafe { std::slice::from_raw_parts_mut((gp as *mut f32).add(at.min(n)), len) };
-        silu_mul_row(row, &u[at.min(n)..][..len]);
+        row_of(row, &u[at.min(n)..][..len]);
     };
     if tasks < 2 { one(0) } else { super::team::each(tasks, one) }
     tensor(g, dims, &device)

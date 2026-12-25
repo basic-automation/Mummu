@@ -354,7 +354,7 @@ impl ExpertPool {
                     w
                 });
                 let (gate, up, down) = (put(0)?, put(1)?, put(2)?);
-                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down }, device.clone(), home.tier(), home.device_bytes());
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), home.tier(), home.device_bytes());
                 x.sites = Arc::new(guard);
                 let mut m = bank.members.write().unwrap_or_else(PoisonError::into_inner);
                 m.slot_of[usize::from(out)] = None;
@@ -403,7 +403,7 @@ impl ExpertPool {
                 .zip(d)
                 .zip(&homes)
                 .map(|(((gate, up), down), h)| {
-                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down }, device.clone(), h.tier(), h.device_bytes());
+                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
                     x.sites = Arc::clone(&guard);
                     Arc::new(x) as Arc<dyn ExpertExec>
                 })
@@ -459,7 +459,7 @@ impl ExpertPool {
             let mut slots = Vec::with_capacity(part.len());
             for (((((e, h), _), gate), up), down) in part.iter().zip(g).zip(u).zip(d) {
                 slot_of[*e] = u16::try_from(slots.len()).ok();
-                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down }, device.clone(), h.tier(), h.device_bytes());
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
                 x.sites = Arc::clone(&guard);
                 slots.push(Arc::new(x) as Arc<dyn ExpertExec>);
             }
@@ -584,7 +584,7 @@ mod tests {
             .into_iter()
             .zip(u)
             .zip(d)
-            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
             .collect();
         let pool = ExpertPool::new(vec![row]);
         let x: Vec<f32> = (0..rows * hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
@@ -631,7 +631,7 @@ mod tests {
             .into_iter()
             .zip(u)
             .zip(d)
-            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
             .collect();
         let pool = ExpertPool::new(vec![row]);
         let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
@@ -682,7 +682,7 @@ mod tests {
             .into_iter()
             .zip(u)
             .zip(d)
-            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
+            .map(|((gate, up), down)| Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>)
             .collect();
         let pool = ExpertPool::new(vec![row]);
         let all: Vec<u16> = (0..n as u16).collect();

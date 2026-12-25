@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Features, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Caps, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -33,14 +33,18 @@ const fn attention(qk_norm: Option<QkNorm>) -> Attention {
         qk_norm,
         output_gate: false,
         indexer: None,
+        window: None,
+        local: false,
+        lender: None,
+        normed_values: false,
     }
 }
 
 const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
-    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", ngram: None }
+    Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
 }
 
-const DENSE: FeedForward = FeedForward::Dense { width: 128 };
+const DENSE: FeedForward = FeedForward::Dense { width: 128, act: Activation::Silu };
 
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
 
@@ -49,6 +53,9 @@ const fn routed(shared: Option<SharedExpert>) -> FeedForward {
 }
 
 const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
+
+/// The tokens a layer of [`Toy::windowed`] sees.
+pub const WINDOW: usize = 5;
 
 /// What [`Toy::scaled`] multiplies attention scores by.
 const SCORES: f32 = 0.125;
@@ -72,12 +79,15 @@ impl Toy {
             positions: None,
             given: false,
             rope: Rotary { theta: 1e4, dim: 32, pairs: RopePairs::Halves, divide: None, stored: false, gain: 1.0 },
+            local: None,
             scales: Scales::NONE,
+            caps: Caps::default(),
             layers,
             passes: 1,
             draft: None,
             drafts: 0,
             streams: None,
+            layer_rows: None,
             delta: None,
             output: Output::Head,
             out_norm: Some("output_norm.weight"),
@@ -197,6 +207,60 @@ impl Toy {
         t
     }
 
+    /// Layers that see the last [`WINDOW`] tokens and turn at a base of their
+    /// own, every third the whole text; parts normed on both sides, a GELU
+    /// gate, scaled rows, capped logits, two key/value heads.
+    pub fn windowed() -> Self {
+        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
+        let mut attn = attention(Some(QkNorm::Head));
+        attn.shape.num_kv_heads = 2;
+        let near = Attention { window: Some(WINDOW), local: true, ..attn };
+        let mut t = Self::new("gemma3", [near, near, attn, near].map(|a| Layer { twice: true, ..layer(Mixer::Attention(a), ffn) }).to_vec());
+        #[allow(clippy::cast_precision_loss)]
+        let rows = (HIDDEN as f32).sqrt();
+        t.x.scales.table = rows;
+        t.x.caps.logits = Some(30.0);
+        t.x.local = Some(t.x.rope.clone());
+        t.x.rope.theta = 1e6;
+        t.x.output = Output::Tied;
+        t
+    }
+
+    /// The same with bounded scores, no norms on q and k, one rotation, and
+    /// every other layer over the whole text.
+    pub fn capped() -> Self {
+        let mut t = Self { arch: "gemma2", ..Self::windowed() };
+        for (l, layer) in t.x.layers.iter_mut().enumerate() {
+            if let Mixer::Attention(a) = &mut layer.mixer {
+                (a.qk_norm, a.local, a.window) = (None, false, (l % 2 == 0).then_some(WINDOW));
+            }
+        }
+        t.x.caps.scores = Some(1.5);
+        t.x.local = None;
+        t.x.rope.theta = 1e4;
+        t
+    }
+
+    /// Windowed, its last three layers over the keys and values two before
+    /// them made; heads half as wide under a window, values normed, scores
+    /// as they are, stored divisors on the wide heads' rotation, rows of
+    /// their own for every layer, whose output is scaled.
+    pub fn borrowing() -> Self {
+        let mut t = Self { arch: "gemma4", ..Self::windowed() };
+        let far = Attention { shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 }, window: None, local: false, normed_values: true, ..attention(Some(QkNorm::Head)) };
+        let near = Attention { shape: HeadShape { head_dim: 16, ..far.shape }, window: Some(WINDOW), local: true, ..far };
+        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
+        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), ffn) };
+        t.x.layers = vec![of(near, None), of(far, None), of(near, None), of(near, Some(2)), of(far, Some(1)), of(near, Some(2))];
+        #[allow(clippy::cast_precision_loss)]
+        let root = |d: usize| (d as f32).sqrt().sqrt();
+        t.x.rope.stored = true;
+        t.x.rope.gain = root(32);
+        t.x.local = Some(Rotary { theta: 1e4, dim: 16, stored: false, gain: root(16), ..t.x.rope.clone() });
+        t.x.layer_rows = Some(LayerRows { width: 8, act: Activation::GeluTanh });
+        t
+    }
+
     /// Layers over learned positions: norms with a bias, plain feed-forward
     /// parts.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
@@ -261,7 +325,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 11] = [
+        let all: [(&str, fn() -> Self); 14] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -273,6 +337,9 @@ impl Toy {
             ("mixture", Self::mixture),
             ("biased", Self::biased),
             ("scaled", Self::scaled),
+            ("windowed", Self::windowed),
+            ("capped", Self::capped),
+            ("borrowing", Self::borrowing),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -291,7 +358,7 @@ impl Toy {
     pub fn wide(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             match &mut l.ffn {
-                FeedForward::Dense { width } | FeedForward::Plain { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
+                FeedForward::Dense { width, .. } | FeedForward::Plain { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
             }
         }
         self
@@ -322,7 +389,7 @@ impl Toy {
             .kv_f32(&k(if x.norm == NormKind::Rms { "attention.layer_norm_rms_epsilon" } else { "attention.layer_norm_epsilon" }), x.eps as f32)
             .kv_f32(&k("rope.freq_base"), x.rope.theta)
             .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
-        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width } = l.ffn { Some(width) } else { None }) {
+        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width, .. } = l.ffn { Some(width) } else { None }) {
             g = g.kv_u32(&k("feed_forward_length"), n(width));
         }
         if let Some(&e) = x.eos.first() {
@@ -331,7 +398,7 @@ impl Toy {
         g = if x.layers.iter().any(|l| matches!(l.mixer, Mixer::ShortConv { .. })) {
             g.kv_i32_array(&k("attention.head_count_kv"), &kv).kv_u32(&k("shortconv.l_cache"), 3)
         } else {
-            g.kv_u32(&k("attention.head_count_kv"), 1)
+            g.kv_u32(&k("attention.head_count_kv"), u32::try_from(kv.iter().copied().max().unwrap_or(1).max(1)).expect("small"))
         };
         if let Some(d) = x.delta {
             for (key, v) in
@@ -349,7 +416,32 @@ impl Toy {
         if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { route: Route { score: Score::Sigmoid, .. }, .. })) {
             g = g.kv_u32(&k("expert_gating_func"), 2);
         }
-        if x.scales != Scales::NONE {
+        if let Some(w) = x.layers.iter().find_map(|l| if let Mixer::Attention(a) = l.mixer { a.window } else { None }) {
+            // The last of so many in a row reads the whole text.
+            let every = x.layers.iter().position(|l| matches!(l.mixer, Mixer::Attention(a) if a.window.is_none())).map_or(0, |i| i + 1);
+            g = g.kv_u32(&k("attention.sliding_window"), n(w));
+            let own = |l: &Layer| matches!(l.mixer, Mixer::Attention(Attention { lender: None, .. }));
+            let shared = x.layers.iter().filter(|l| !own(l)).count();
+            g = if shared > 0 {
+                let near: Vec<i32> = x.layers.iter().map(|l| i32::from(matches!(l.mixer, Mixer::Attention(Attention { window: Some(_), .. })))).collect();
+                g.kv_u32(&k("attention.shared_kv_layers"), n(shared)).kv_i32_array(&k("attention.sliding_window_pattern"), &near)
+            } else {
+                g.kv_u32(&k("attention.sliding_window_pattern"), n(every))
+            };
+        }
+        if let Some(l) = x.local.as_ref().filter(|l| l.dim != x.rope.dim) {
+            g = ["attention.key_length_swa", "attention.value_length_swa", "rope.dimension_count_swa"].into_iter().fold(g, |g, f| g.kv_u32(&k(f), n(l.dim)));
+        }
+        if let Some(r) = x.layer_rows {
+            g = g.kv_u32(&k("embedding_length_per_layer_input"), n(r.width));
+        }
+        if let Some(cap) = x.caps.scores {
+            g = g.kv_f32(&k("attn_logit_softcapping"), cap);
+        }
+        if let Some(cap) = x.caps.logits {
+            g = g.kv_f32(&k("final_logit_softcapping"), cap);
+        }
+        if x.scales.part.to_bits() != 1f32.to_bits() {
             g = g.kv_f32(&k("embedding_scale"), x.scales.table).kv_f32(&k("residual_scale"), x.scales.part).kv_f32(&k("logit_scale"), x.scales.logits);
             g = g.kv_f32(&k("attention.scale"), SCORES);
         }
