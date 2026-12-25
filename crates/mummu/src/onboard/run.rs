@@ -296,24 +296,26 @@ impl Graph {
         // A prompt on a card shared with this model's own weights: when an
         // allocation fails, weights go home and it runs again from the state
         // it started with, in smaller pieces.
-        let before = cache.snapshot();
-        loop {
-            let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
-                Ok(out) => {
-                    super::place::note_request(self, past + ids.len());
-                    return out;
+        super::place::prompt(self, ids.len(), || {
+            let before = cache.snapshot();
+            loop {
+                let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
+                    Ok(out) => {
+                        super::place::note_request(self, past + ids.len());
+                        return out;
+                    }
+                    Err(e) => e,
+                };
+                *cache = before.snapshot();
+                let sent = super::place::make_room_after_failure(self);
+                let smaller = self.advances_in_pieces() && chunk > 64;
+                assert!(sent || smaller, "{e}");
+                if smaller {
+                    chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
                 }
-                Err(e) => e,
-            };
-            *cache = before.snapshot();
-            let sent = super::place::make_room_after_failure(self);
-            let smaller = self.advances_in_pieces() && chunk > 64;
-            assert!(sent || smaller, "{e}");
-            if smaller {
-                chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
+                eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights ({e}): {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
             }
-            eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights ({e}): {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
-        }
+        })
     }
 
     /// Can the state advance a piece of a prompt at a time?

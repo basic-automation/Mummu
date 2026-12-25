@@ -885,6 +885,13 @@ pub struct ExpertPool {
     grouped: GroupedRace,
     /// See [`Self::set_lend`].
     lend: std::sync::atomic::AtomicUsize,
+    /// Which way a prompt's experts that are not on its card go
+    /// ([`Self::lend_by_clock`]).
+    lending: Quicker<3>,
+    /// Was what earlier processes learned read?
+    lending_read: std::sync::atomic::AtomicBool,
+    /// See [`Self::keep_for_prompts`].
+    pub(super) kept: std::sync::atomic::AtomicU64,
     /// See [`Self::moves`].
     pub(super) moves: std::sync::atomic::AtomicU64,
     /// Per row, the rows its experts got from prompts routed on a card, there,
@@ -935,6 +942,9 @@ impl ExpertPool {
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
             lend: std::sync::atomic::AtomicUsize::new(0),
+            lending: Quicker::new(2),
+            lending_read: std::sync::atomic::AtomicBool::new(false),
+            kept: std::sync::atomic::AtomicU64::new(0),
             card_uses: std::sync::Mutex::default(),
             moves: std::sync::atomic::AtomicU64::new(0),
             slots: slots
@@ -2359,29 +2369,45 @@ impl ExpertPool {
 
 /// How a step's experts at home run, per number of them: all in one step
 /// ([`super::kquant::experts_step`]) or one to a thread.
-static HOME_STEP: Quicker = Quicker::new();
+static HOME_STEP: Quicker = Quicker::new(8);
 
-/// The faster of two ways to the same bits, by the work itself: each call is
-/// answered by one way and timed, the ways alternate first, then the faster
-/// answers and the other gets a call now and then, so the choice follows the
-/// machine's load. How often depends on what that call costs: the time lost
-/// to it stays under one part in [`Self::SHARE`] of the work (at one call in
-/// 64, a way three times as slow cost OLMoE's decode 4%). Nothing is computed
-/// twice.
-struct Quicker {
-    /// Per size (log2, the last one and above): both ways' faded
-    /// nanoseconds, the calls, and the calls since the slower way's last.
-    sizes: [[std::sync::atomic::AtomicU64; 4]; 5],
+/// The fastest of some ways to the same answer, by the work itself: each call
+/// is answered by one way and timed, the ways take turns first, then the
+/// fastest answers and the others get a call now and then, so the choice
+/// follows the machine's load. How often depends on what that call costs: the
+/// time lost to it stays under one part in [`Self::SHARE`] of the work (at one
+/// call in 64, a way three times as slow cost OLMoE's decode 4%). Nothing is
+/// computed twice.
+struct Quicker<const WAYS: usize = 2> {
+    sizes: [Timed<WAYS>; 8],
+    /// Rounds of taking turns, at least two: a way's first call faults pages
+    /// in and builds kernels and does not count.
+    rounds: u64,
 }
 
-impl Quicker {
-    /// Fewest calls between two of the slower way.
+/// What a [`Quicker`] knows of calls of one size (log2, the last one and
+/// above).
+struct Timed<const WAYS: usize> {
+    /// The ways' faded nanoseconds, 0: not timed.
+    ns: [std::sync::atomic::AtomicU64; WAYS],
+    calls: std::sync::atomic::AtomicU64,
+    /// Calls since one of a slower way, and how many of those there were.
+    since: std::sync::atomic::AtomicU64,
+    retimed: std::sync::atomic::AtomicU64,
+}
+
+impl<const WAYS: usize> Quicker<WAYS> {
+    /// Fewest calls between two of a slower way.
     const RETIME: u64 = 64;
-    /// The slower way's calls may cost one part in this many of the time.
+    /// The slower ways' calls may cost one part in this many of the time.
     const SHARE: u64 = 100;
 
-    const fn new() -> Self {
-        Self { sizes: [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; 5] }
+    const fn new(rounds: u64) -> Self {
+        use std::sync::atomic::AtomicU64;
+        Self {
+            sizes: [const { Timed { ns: [const { AtomicU64::new(0) }; WAYS], calls: AtomicU64::new(0), since: AtomicU64::new(0), retimed: AtomicU64::new(0) } }; 8],
+            rounds,
+        }
     }
 
     fn pick<R>(&self, size: usize, f: impl FnOnce(usize) -> R) -> R {
@@ -2397,26 +2423,45 @@ impl Quicker {
     /// [`Self::pick`] of a call that says how long it took, in nanoseconds.
     fn pick_timed(&self, size: usize, f: impl FnOnce(usize) -> u64) {
         use std::sync::atomic::Ordering::Relaxed;
-        let cell = &self.sizes[(size.max(1).ilog2() as usize).min(4)];
-        let n = cell[2].fetch_add(1, Relaxed);
-        let took = [cell[0].load(Relaxed), cell[1].load(Relaxed)];
-        let faster = usize::from(took[1] < took[0]);
-        let way = if n < 16 {
-            usize::from(n % 2 == 1)
+        let ways = WAYS as u64;
+        let cell = &self.sizes[(size.max(1).ilog2() as usize).min(self.sizes.len() - 1)];
+        let n = cell.calls.fetch_add(1, Relaxed);
+        let way = if n < self.rounds * ways {
+            usize::try_from(n % ways).unwrap_or(0)
         } else {
-            let since = cell[3].fetch_add(1, Relaxed) + 1;
-            let lost = took[1 - faster] - took[faster];
-            if since >= Self::RETIME && since.saturating_mul(took[faster]) >= lost.saturating_mul(Self::SHARE) {
-                cell[3].store(0, Relaxed);
-                1 - faster
+            let took = |w: usize| cell.ns[w].load(Relaxed);
+            let fastest = (0..WAYS).min_by_key(|&w| took(w)).unwrap_or(0);
+            // The others by turns.
+            let turn = usize::try_from(cell.retimed.load(Relaxed) % (ways - 1)).unwrap_or(0);
+            let other = turn + usize::from(turn >= fastest);
+            let since = cell.since.fetch_add(1, Relaxed) + 1;
+            let lost = took(other) - took(fastest);
+            if since >= Self::RETIME && since.saturating_mul(took(fastest)) >= lost.saturating_mul(Self::SHARE) {
+                cell.since.store(0, Relaxed);
+                cell.retimed.fetch_add(1, Relaxed);
+                other
             } else {
-                faster
+                fastest
             }
         };
         let ns = f(way).max(1);
-        // The first two calls of a way fault its pages in.
-        let old = if n < 4 { 0 } else { cell[way].load(Relaxed) };
-        cell[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
+        let old = if n < 2 * ways { 0 } else { cell.ns[way].load(Relaxed) };
+        cell.ns[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
+    }
+
+    /// What is known of every size; 0 where a way has yet to be timed.
+    fn known(&self) -> Vec<Vec<u64>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.sizes.iter().map(|c| c.ns.iter().map(|v| if c.calls.load(Relaxed) < self.rounds * WAYS as u64 { 0 } else { v.load(Relaxed) }).collect()).collect()
+    }
+
+    /// Go on from what [`Self::known`] said earlier.
+    fn resume(&self, known: &[Vec<u64>]) {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (cell, ns) in self.sizes.iter().zip(known).filter(|(_, ns)| ns.len() == WAYS && !ns.contains(&0)) {
+            cell.ns.iter().zip(ns).for_each(|(c, v)| c.store(*v, Relaxed));
+            cell.calls.store(self.rounds * WAYS as u64, Relaxed);
+        }
     }
 }
 
@@ -2520,9 +2565,39 @@ impl ExpertPool {
         }
     }
 
+    /// Run a prompt of `tokens`, `f`, whose experts that are not on the card
+    /// all work at home, or are copied to it for a batch: those with some rows
+    /// there, or every one. Whichever took the least on prompts of this size
+    /// (whole ones: layer by layer a copy looked faster than it was). `f`
+    /// returns when its work is done. What is learned is saved under `key`.
+    pub(crate) fn lend_by_clock<R>(&self, tokens: usize, key: &str, f: impl FnOnce() -> R) -> R {
+        const LEAST: [Option<usize>; 3] = [None, Some(16), Some(1)];
+        if !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<Vec<u64>>>(&j).ok())
+        {
+            self.lending.resume(&known);
+        }
+        let before = self.lending.known();
+        let y = self.lending.pick(tokens / 64, |way| {
+            self.set_lend(LEAST[way]);
+            f()
+        });
+        self.set_lend(None);
+        let known = self.lending.known();
+        if known != before {
+            if crate::auto::trace_on() {
+                eprintln!("[mummu] {tokens} tokens, experts away at home, lent from 16 rows on, all lent: {:.0?} ms", known[(tokens / 64).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
+            }
+            if let Ok(j) = serde_json::to_string(&known) {
+                crate::persist::write(key, &j);
+            }
+        }
+        y
+    }
+
     /// Copy an expert that is not resident to the card for a prompt batch that
-    /// has `least` rows or more for it; `None`: none is (auto's pick,
-    /// [`crate::auto::moe_lend_knob`]).
+    /// has `least` rows or more for it; `None`: none is
+    /// ([`Self::lend_by_clock`] sets it).
     pub fn set_lend(&self, least: Option<usize>) {
         self.lend.store(least.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
     }
@@ -3367,7 +3442,7 @@ mod tests {
     /// The faster way ends up answering, and still does when they swap.
     #[test]
     fn the_quicker_way_wins_and_can_lose_again() {
-        let q = Quicker::new();
+        let q = Quicker::<2>::new(8);
         let wins = |ns: [u64; 2], calls: usize| -> usize {
             let mut n = 0;
             for _ in 0..calls {
@@ -3385,6 +3460,33 @@ mod tests {
         // The slower way is tried again, for a hundredth of the time.
         let slow = 20_000 - wins([400_000, 20_000], 20_000);
         assert!((5..=11).contains(&slow), "{slow} calls at 20 times the cost");
+    }
+
+    /// With few rounds of turns the first call of a way is not what it is
+    /// judged by, and what was learned lasts.
+    #[test]
+    fn a_quicker_of_three_ways_goes_on_from_what_is_known() {
+        let q = Quicker::<3>::new(2);
+        let run = |q: &Quicker<3>, ns: [u64; 3]| {
+            let mut way = 9;
+            q.pick_timed(9, |w| {
+                way = w;
+                ns[w]
+            });
+            way
+        };
+        let first: Vec<_> = (0..3).map(|_| run(&q, [1, 900_000, 900_000])).collect();
+        assert_eq!(q.known()[3], [0; 3]);
+        let second: Vec<_> = (0..3).map(|_| run(&q, [90_000, 80_000, 20_000])).collect();
+        assert_eq!((first, second), (vec![0, 1, 2], vec![0, 1, 2]));
+        assert_eq!(q.known()[3], [90_000, 80_000, 20_000]);
+        assert_eq!(run(&q, [90_000, 80_000, 20_000]), 2);
+        let later = Quicker::<3>::new(2);
+        later.resume(&q.known());
+        let ways: Vec<_> = (0..2000).map(|_| run(&later, [90_000, 80_000, 20_000])).collect();
+        assert_eq!(ways[0], 2);
+        assert!(ways.contains(&0) && ways.contains(&1), "the others are looked at again");
+        assert!(ways.iter().filter(|w| **w == 2).count() > 1980);
     }
 
     /// A row with some experts resident computes what the row at home

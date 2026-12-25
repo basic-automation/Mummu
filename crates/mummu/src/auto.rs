@@ -2586,25 +2586,11 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
     )
 }
 
-/// How many rows of a prompt batch an expert that is not on the card needs to
-/// be copied there for it: setting 0 runs all of them at home, the others lend
-/// from 64 rows on, 16, 4 and 1. Raced on whole prompts: layer by layer a copy
-/// looked faster than it was, and Qwen4-35B took 2.2 s for 512 tokens instead
-/// of 1.8 s.
-#[must_use]
-pub fn moe_lend_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "moe-lend".into(), settings: 5, raced_inside: false },
-        Box::new(move |s| pool.set_lend((s > 0).then(|| 256 >> (2 * s)))),
-    )
-}
-
 /// Every auto knob a shared expert pool gets — the same set for every
 /// model, offered by what the pool can do:
 ///
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
-///   accelerator, where the routing runs and whether experts that are not
-///   there are lent to it;
+///   accelerator, where the routing runs;
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
 ///
@@ -2621,9 +2607,6 @@ pub fn pool_knobs(
         Some(k) => {
             if !crate::backend::is_flex(device) {
                 knobs.push(moe_route_knob(Arc::clone(pool)));
-                if (0..pool.num_layers()).any(|l| pool.away(l, device)) && crate::nn::kquant_gpu::supported(device) {
-                    knobs.push(moe_lend_knob(Arc::clone(pool)));
-                }
             }
             knobs.push(moe_top_k_knob(Arc::clone(pool), k));
         }
