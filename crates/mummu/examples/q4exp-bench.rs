@@ -177,6 +177,8 @@ fn main() {
     if a.iter().any(|s| s == "talk") {
         return;
     }
+    // Long prompts a layer at a time, which nothing turns on by itself.
+    m.layers_on.store(a.iter().any(|s| s == "layers"), std::sync::atomic::Ordering::Relaxed);
     let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
     let mut ttft = std::collections::BTreeMap::new();
     for n in [128usize, 512, 4096] {
