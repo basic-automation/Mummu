@@ -334,7 +334,7 @@ impl Graph {
         if chunk >= ids.len() {
             return self.run_from(ids, None, past, cache, device, until);
         }
-        let away = self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.away(r.layer, device)));
+        let away = self.layers_on.load(std::sync::atomic::Ordering::Relaxed) && self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.away(r.layer, device)));
         if away {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
@@ -1724,6 +1724,7 @@ mod chunk_tests {
                 continue;
             }
             routed += usize::from(g.nodes.iter().any(|n| matches!(n.block, super::Block::Routed(_))));
+            assert!(!g.layers_on.load(std::sync::atomic::Ordering::Relaxed), "only a measurement turns it on");
             let ids = ids(41);
             let (mut a, mut b) = (g.fresh_cache(), g.fresh_cache());
             for (from, to) in [(0, 23), (23, 40), (40, 41)] {
