@@ -507,7 +507,7 @@ fn race(m: &mut Loaded) {
         }
     }
     // The settings of its kernels next: a run of a prompt takes seconds.
-    if let Some(knobs) = m.racing.knobs.take_if(|_| super::Wanted::nobody_for(QUIET)) {
+    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && k.ready()) {
         let _work = crate::sysmon::DeviceWork::enter();
         // What was recorded ran the settings of then.
         super::decoder::release();
@@ -516,7 +516,11 @@ fn race(m: &mut Loaded) {
             knobs.run(&mut m.lm.graph, super::Wanted::any)
         });
         match done {
-            Ok(Some(_)) => eprintln!("[mummu-serve] kernel settings raced"),
+            Ok(Some(_)) => {
+                // Kept state may be of another layout than new state now.
+                m.reuse.forget();
+                eprintln!("[mummu-serve] kernel settings raced");
+            }
             Ok(None) => m.racing.knobs = Some(knobs),
             Err(e) => eprintln!("[mummu-serve] kernel settings not raced: {e}"),
         }

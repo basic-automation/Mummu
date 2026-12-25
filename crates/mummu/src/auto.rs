@@ -555,6 +555,7 @@ pub(crate) fn trace_on() -> bool {
 fn timed<M: AutoModel>(m: &M) -> Result<(f64, Output), String> {
     let t = clock::now();
     let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.run_sample())).map_err(|p| {
+        let p = crate::init::not_cancelled(p);
         let msg = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string()));
         format!("sample panicked: {}", msg.unwrap_or_default())
     })??;
@@ -593,7 +594,10 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
                 break;
             }
             let more = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| judged(|| m.more_rows(part, chunk))))
-                .map_err(|_| "judging more rows panicked".to_string())??;
+                .map_err(|p| {
+                    drop(crate::init::not_cancelled(p));
+                    "judging more rows panicked".to_string()
+                })??;
             let Some(more) = more else { break };
             if more.is_empty() {
                 break;
@@ -887,7 +891,7 @@ struct KnobCache {
 /// # Errors
 /// The sample fails.
 pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
-    tune_knobs_with(m, None, None, false)
+    tune_knobs_with(m, None, None)
 }
 
 /// [`tune_knobs`]; with `quant` (the int8 groups [`tune`] kept on), the
@@ -896,14 +900,10 @@ pub fn tune_knobs<M: AutoModel>(m: &mut M) -> Result<Vec<usize>, String> {
 /// `reference`: a full-precision sample output already taken this tune
 /// (calibration's), reused as the reference instead of running it again —
 /// the same output, and the judge's memo of its transcripts carries over.
-///
-/// `again`: race what was tuned on a busy machine once more if this one is
-/// quiet. Never at a load.
-fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: Option<Output>, again: bool) -> Result<Vec<usize>, String> {
+fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: Option<Output>) -> Result<Vec<usize>, String> {
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let trace = trace_on();
     let key = format!("{KNOBS_KEY}-{}-{}", m.weights_id(), crate::persist::cpu_fingerprint());
-    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let cached = if off {
         None
     } else {
@@ -927,7 +927,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         return Ok(Vec::new());
     }
     QUALITY_LEFT.set(book.as_ref().map_or(QUALITY_BUDGET, |(l, c)| l.left(c)));
-    let cached = cached.filter(|c| !(again && c.busy) || machine_busy(all));
+    let cached = cached.filter(|c| settled(c.busy));
     // Picks of knobs the cache has, should another one be missing.
     let mut had: Vec<(String, usize)> = cached.as_ref().map(|c| c.picks.clone()).unwrap_or_default();
     if let Some(mut c) = cached {
@@ -1006,7 +1006,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         (None, None) => m.run_sample()?,
     };
     m.prepare_judge()?;
-    let busy = machine_busy(all);
+    let mut load = Load::watch();
     // One sample run's and one judgement's cost decide the check order
     // (the self-judgement also warms the judge's memo of the reference).
     let (run_s, _) = timed(m)?;
@@ -1029,7 +1029,9 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             m.set_knob(i, s);
             s
         } else {
-            search_knob_ordered(m, i, k.settings, &base, order)?
+            let s = search_knob_ordered(m, i, k.settings, &base, order)?;
+            load.look();
+            s
         };
         if trace {
             eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
@@ -1059,6 +1061,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         picks[i] = 0;
         m.set_knob(i, 0);
     }
+    let busy = !load.mark().is_empty();
     if trace {
         eprintln!("mummu::auto: knobs tuned in {:.1} s{}", t0.elapsed().as_secs_f64(), if busy { " (busy: provisional)" } else { "" });
     }
@@ -1532,7 +1535,10 @@ fn tune_graph_settings(
     graph.host.set_ways(None);
     // Where the weights run comes first: every later race times the model as
     // it will be served.
-    tune_placement(graph, id, prompt, device)?;
+    // Not again on a served model: moving its weights is the placement's.
+    let provisional = PROVISIONAL.get();
+    redoing(false, || tune_placement(graph, id, prompt, device))?;
+    PROVISIONAL.set(provisional);
     // Host threads matter to whatever has work on the host.
     if crate::backend::is_flex(device) {
         tune_graph_threads(graph, id, prompt, device)?;
@@ -1609,11 +1615,12 @@ pub fn tune_served(
 ) -> Result<Races, String> {
     let mut left = Races::default();
     if crate::onboard::place::split(graph) {
-        let knobs = KnobTuning { id: id.to_string(), prompt: prompt.clone(), device: device.clone() };
+        let knobs = KnobTuning::new(id, &prompt, device);
         left.knobs = (!knobs.apply(graph)).then_some(knobs);
     } else if knobs_cached(&graph_key(id, false)) {
+        PROVISIONAL.set(false);
         tune_graph_settings(graph, id, &prompt, device)?;
-        left.knobs = KnobTuning::again(id, &prompt, device);
+        left.knobs = PROVISIONAL.take().then(|| KnobTuning { wait: true, ..KnobTuning::new(id, &prompt, device) });
         left.batch = BatchRace::start(graph, id, &prompt, device);
     } else if !background_pending(id) {
         queue();
@@ -1624,25 +1631,39 @@ pub fn tune_served(
     Ok(left)
 }
 
-/// Knobs to race on the served graph itself: those of one split between the
-/// host and the card, not yet raced on this machine (it answers with every
-/// knob exact until they are), or any that were tuned while the machine was
-/// busy (it answers with what they were given then).
+/// What is raced on the served graph itself: the knobs of one split between
+/// the host and the card, not yet raced on this machine (it answers with
+/// every knob exact until they are), or every choice of [`tune_graph`] that
+/// was timed while the machine was busy (it answers with what was chosen
+/// then). Those timed on a quiet one are final.
 #[derive(Debug)]
 pub struct KnobTuning {
     id: String,
     prompt: Vec<u32>,
     device: burn::tensor::Device,
+    /// It has choices to go on with: worth racing on a quiet machine only.
+    wait: bool,
+    /// When [`Self::ready`] last looked at the load.
+    looked: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl KnobTuning {
-    /// The picks of the graph `id` were timed on a busy machine, and this one
-    /// is not now.
-    fn again(id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Option<Self> {
-        let key = format!("{KNOBS_KEY}-{}-{}", graph_key(id, false), crate::persist::cpu_fingerprint());
-        let c: KnobCache = serde_json::from_str(&crate::persist::read(&key)?).ok()?;
-        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        (c.busy && !machine_busy(all)).then(|| Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone() })
+    fn new(id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Self {
+        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), wait: false, looked: std::cell::Cell::new(None) }
+    }
+
+    /// Is this a time for it? What only a quiet machine can improve waits for
+    /// one, looking once a minute.
+    #[must_use]
+    pub fn ready(&self) -> bool {
+        if !self.wait {
+            return true;
+        }
+        if self.looked.get().is_some_and(|t| t.elapsed().as_secs() < 60) {
+            return false;
+        }
+        self.looked.set(Some(std::time::Instant::now()));
+        !machine_busy()
     }
 
     /// Put `graph` at the cached picks (a knob without one at exact) without
@@ -1661,8 +1682,7 @@ impl KnobTuning {
         for (k, set) in &knobs {
             set(pick(k).unwrap_or(0));
         }
-        let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-        knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy(all))
+        knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy())
     }
 
     /// Race them on `graph` itself until `stop` says that something wants the
@@ -1672,17 +1692,19 @@ impl KnobTuning {
     /// # Errors
     /// A sample fails.
     pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
+        let split = crate::onboard::place::split(graph);
         crate::onboard::place::hold(graph, true);
-        // A race needs its arms to stay what they are.
-        let ways = graph.host.ways().is_some();
-        graph.host.set_ways(None);
-        let done = crate::init::interruptible(stop, || tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device));
+        let done = crate::init::interruptible(stop, || {
+            redoing(true, || if split { tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device) } else { tune_graph_settings(graph, &self.id, &self.prompt, &self.device) })
+        });
         crate::onboard::place::release(graph);
         if !matches!(done, Some(Ok(_))) {
-            self.apply(graph);
-        }
-        if ways {
-            keep_ways(graph, &self.device)?;
+            if split {
+                self.apply(graph);
+            } else {
+                // Every choice it was on its way to replace is still saved.
+                tune_graph_settings(graph, &self.id, &self.prompt, &self.device)?;
+            }
         }
         done.transpose()
     }
@@ -1757,6 +1779,7 @@ fn tune_team(
     if let Some(v) = crate::persist::read(&key) {
         let mut it = v.split_whitespace();
         if let Some(n) = it.next().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= all)
+            && settled(it.next().is_some())
         {
             if n > 0 {
                 graph.set_pool(&graph.pool, pool_of(&ranked, n)?);
@@ -1788,11 +1811,13 @@ fn tune_team(
         graph.host.set_team(*n > 0);
     };
     let mut times = vec![f64::MAX; arms.len()];
+    let mut load = Load::watch();
     for _ in 0..3 {
         for (arm, t) in arms.iter().zip(&mut times) {
             set(arm);
             *t = t.min(run()?);
         }
+        load.look();
     }
     let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
     let i = if take_faster(times[0] / times[i] - 1.0, None, 0.0) { i } else { 0 };
@@ -1800,7 +1825,7 @@ fn tune_team(
     if trace_on() {
         eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
     }
-    crate::persist::write(&key, &arms[i].0.to_string());
+    crate::persist::write(&key, &format!("{}{}", arms[i].0, load.mark()));
     Ok(())
 }
 
@@ -1836,6 +1861,7 @@ fn tune_kv_cache(
     if let Some(v) = crate::persist::read(&key) {
         let mut it = v.split_whitespace();
         if let (Some(from), Some(loss)) = (it.next().and_then(|n| n.parse().ok()), it.next().and_then(|n| n.parse::<f64>().ok()))
+            && settled(it.next().is_some())
             && (from == usize::MAX || ledger.still_fits(ledger::KV_CACHE, loss))
         {
             graph.host.set_kv_half_from(from);
@@ -1848,7 +1874,9 @@ fn tune_kv_cache(
     ledger.debit(ledger::KV_CACHE, 0.0);
     let left = ledger.left(ledger::KV_CACHE);
     // Speed first, it is the cheaper of the two.
+    let mut load = Load::watch();
     let times = time_kv_cache(graph, prompt, device, &set)?;
+    load.look();
     let gains: Vec<(usize, f64)> = times.iter().map(|&(rows, full, half)| (rows, full / half - 1.0)).collect();
     let mut loss = 0.0;
     let mut from = half_from(&gains, 0.0);
@@ -1880,7 +1908,8 @@ fn tune_kv_cache(
         loss = 0.0;
     }
     ledger.debit(ledger::KV_CACHE, loss);
-    crate::persist::write(&key, &format!("{from} {loss}"));
+    load.look();
+    crate::persist::write(&key, &format!("{from} {loss}{}", load.mark()));
     Ok(())
 }
 
@@ -1978,7 +2007,7 @@ pub struct BatchRace {
     times: Vec<Vec<f64>>,
     /// Sizes (places in `steps`) still in the race.
     left: Vec<usize>,
-    busy: bool,
+    load: Load,
     /// There is a size from a busy machine to go on with.
     saved: bool,
 }
@@ -1998,7 +2027,7 @@ impl BatchRace {
         if std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
             return None;
         }
-        Self::start_on(graph, id, prompt, device, machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get)))
+        Self::start_on(graph, id, prompt, device, machine_busy())
     }
 
     /// [`Self::start`] on a machine that is `busy`, or not.
@@ -2026,7 +2055,7 @@ impl BatchRace {
             return None;
         }
         let long = prompt.iter().copied().cycle().take(rows).collect();
-        let mut race = Self { key, device: device.clone(), steps, long, chunk, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), busy, saved: had.is_some() };
+        let mut race = Self { key, device: device.clone(), steps, long, chunk, warm: false, first: Vec::new(), times: Vec::new(), left: Vec::new(), load: Load(vec![f64::from(u8::from(busy))]), saved: had.is_some() };
         race.restart();
         Some(race)
     }
@@ -2081,7 +2110,7 @@ impl BatchRace {
             if trace_on() {
                 eprintln!("auto: graph prompt micro-batch {:?}: first piece {:?} s, {} rows {:?} s -> {n}", self.steps, self.first, self.long.len(), self.times);
             }
-            crate::persist::write(&self.key, &format!("{n}{}", if self.busy { " busy" } else { "" }));
+            crate::persist::write(&self.key, &format!("{n}{}", self.load.mark()));
         } else {
             Self::set(graph, host, before);
         }
@@ -2146,11 +2175,11 @@ impl BatchRace {
                     self.times[i].push(t);
                 }
             }
+            self.load.look();
             if round + 1 >= Self::ROUNDS.0 {
                 Self::drop_beaten(&self.times, &mut self.left);
             }
         }
-        self.busy |= machine_busy(std::thread::available_parallelism().map_or(4, std::num::NonZero::get));
         Ok(Some(self.steps[Self::ahead(&self.times, &self.left)]))
     }
 
@@ -2182,8 +2211,8 @@ impl BatchRace {
 /// nothing wants it.
 #[derive(Debug, Default)]
 pub struct Races {
-    /// The knobs of a graph split between the host and the card, or tuned
-    /// while the machine was busy.
+    /// The knobs of a graph split between the host and the card, or whatever
+    /// was tuned while the machine was busy.
     pub knobs: Option<KnobTuning>,
     /// How many rows of a prompt it walks at a time.
     pub batch: Option<BatchRace>,
@@ -2224,14 +2253,15 @@ fn race_threads(
 ) -> Result<(usize, bool), String> {
     let ranked = crate::backend::cpus_ranked();
     let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
-    let busy = machine_busy(all);
     let cached = crate::persist::read(key).and_then(|v| {
         let mut it = v.split_whitespace();
         let n: usize = it.next()?.parse().ok()?;
         let flags: Vec<&str> = it.collect();
-        Some((n, flags.contains(&"normal")))
+        Some((n, flags.contains(&"busy"), flags.contains(&"normal")))
     });
-    if let Some((n, normal)) = cached {
+    if let Some((n, busy, normal)) = cached
+        && settled(busy)
+    {
         return Ok((n, normal));
     }
     let mut cands: Vec<usize> = std::iter::successors(Some(2usize), |n| n.checked_mul(2)).take_while(|n| *n < all).collect();
@@ -2254,7 +2284,8 @@ fn race_threads(
         cands.iter().map(|&n| pool_of(&ranked, n).map(|p| (n, Arc::new(p)))).collect::<Result<_, _>>()?;
     // Each candidate's best time so far, persisted as it lands so a tune
     // killed part-way resumes where it stopped instead of starting over.
-    let partial = format!("{key}-partial{}", if busy { "-busy" } else { "" });
+    let mut load = Load::watch();
+    let partial = format!("{key}-partial{}", if load.busy() { "-busy" } else { "" });
     let mut times = vec![f64::MAX; pools.len()];
     let mut rounds = vec![0u8; pools.len()];
     if let Some(v) = crate::persist::read(&partial) {
@@ -2286,6 +2317,7 @@ fn race_threads(
             times[i] = times[i].min(t.elapsed().as_secs_f64());
             rounds[i] = round;
             save(&rounds, &times);
+            load.look();
         }
     }
     for (i, (n, _)) in pools.iter().enumerate() {
@@ -2319,6 +2351,7 @@ fn race_threads(
         );
     }
     let mut v = best.1.to_string();
+    v.push_str(load.mark());
     if normal {
         v.push_str(" normal");
     }
@@ -2425,7 +2458,7 @@ fn tune_graph_knobs(
     let knobs = graph_knobs(graph, id, device);
     let split = crate::onboard::place::split(graph);
     let book = (Ledger::of(id, device), ledger::KNOBS);
-    let picks = tune_knobs_with(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs, book), None, None, true);
+    let picks = tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split), prompt, device.clone(), knobs, book));
     // Racing the two-pass output layer made a copy of it.
     graph.settle_head();
     picks
@@ -2739,7 +2772,7 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
         let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
         crate::persist::write(&tkey, &format!("{} normal", fast_cluster(&ranked).max(2).min(all)));
     }
-    tune_knobs_with(m, Some(&on), reference, false)?;
+    tune_knobs_with(m, Some(&on), reference)?;
     Ok(Tuned::Done)
 }
 
@@ -2841,11 +2874,91 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
     Ok((on, Some(base)))
 }
 
-/// Is the machine loaded enough to skew timings? True when other work keeps
+/// Is the machine too loaded for a timing to be trusted: other processes keep
 /// over half of the CPUs this process may run on busy (measured on those
 /// cores, see [`crate::spec::others_busy`]). False where unknown.
-fn machine_busy(_cpus: usize) -> bool {
-    crate::spec::others_busy().is_some_and(|f| f > 0.5)
+fn machine_busy() -> bool {
+    load_now() > 0.5
+}
+
+/// The share of this process's CPUs others keep busy, over the next 100 ms.
+fn load_now() -> f64 {
+    #[cfg(test)]
+    if let Some(l) = LOAD.get() {
+        return l;
+    }
+    crate::spec::others_busy().unwrap_or(0.0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The load a test says there is.
+    pub(crate) static LOAD: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Looks at the load spread over a race. The middle one says whether what it
+/// timed is provisional: one look of 100 ms at a blip marked a whole tune,
+/// and the next start repeated it.
+#[derive(Debug, Default)]
+pub(crate) struct Load(Vec<f64>);
+
+impl Load {
+    /// With a first look.
+    pub(crate) fn watch() -> Self {
+        let mut l = Self::default();
+        l.look();
+        l
+    }
+
+    pub(crate) fn look(&mut self) {
+        self.0.push(load_now());
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        let mut l = self.0.clone();
+        l.sort_by(f64::total_cmp);
+        l.get(l.len() / 2).is_some_and(|l| *l > 0.5)
+    }
+
+    /// What a choice timed meanwhile is saved with: a word of its own if it
+    /// is provisional ([`settled`]).
+    pub(crate) fn mark(&self) -> &'static str {
+        if self.busy() {
+            PROVISIONAL.set(true);
+            " busy"
+        } else {
+            ""
+        }
+    }
+}
+
+thread_local! {
+    /// This thread races provisional choices once more ([`KnobTuning::run`]).
+    static REDO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A provisional choice was put to use on this thread.
+    static PROVISIONAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is a saved choice to be used as it is? One timed on a busy machine
+/// (`busy`) is at a load, which never races what it has a choice for, and
+/// not when an idle server goes over them again.
+pub(crate) fn settled(busy: bool) -> bool {
+    if busy && !REDO.get() {
+        PROVISIONAL.set(true);
+    }
+    !busy || !REDO.get()
+}
+
+/// Run `f` with [`REDO`] at `on`.
+fn redoing<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REDO.set(self.0);
+        }
+    }
+    let _restore = Restore(REDO.replace(on));
+    f()
 }
 
 fn pool_of(ranked: &[usize], n: usize) -> Result<rayon::ThreadPool, String> {
@@ -3538,6 +3651,14 @@ mod knob_tests {
             assert_eq!((next.samples.get(), next.s), (0, 1), "tuned on a busy machine: {busy}");
             assert_eq!(crate::persist::read(&first.key()).unwrap(), saved);
         }
+    }
+
+    #[test]
+    fn a_blip_does_not_mark_a_tune() {
+        let busy = |l: &[f64]| Load(l.to_vec()).busy();
+        assert!(!busy(&[]) && !busy(&[0.1]) && busy(&[0.9]));
+        assert!(!busy(&[0.9, 0.0, 0.1]) && !busy(&[0.0, 0.1, 1.0, 0.0, 0.2]));
+        assert!(busy(&[0.9, 0.0, 0.8]) && busy(&[0.9, 0.8, 0.1, 0.7, 0.2]));
     }
 
     #[test]

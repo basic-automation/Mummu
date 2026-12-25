@@ -806,6 +806,11 @@ mod tests {
         }
     }
 
+    fn vocab_of(g: &crate::onboard::Graph, device: &burn::tensor::Device) -> usize {
+        use crate::models::CausalLm as _;
+        g.forward(&[3], 0, &mut g.new_cache(), device).dims()[1]
+    }
+
     /// Whatever the model, serving it queues the full tune once, and the
     /// next load has it applied to the graph it decodes with.
     #[test]
@@ -827,25 +832,45 @@ mod tests {
             crate::auto::tune_served(&mut next.graph, &id, prompt.clone(), &host, || panic!("{arch}: already tuned")).unwrap();
             assert!(next.graph.pool.read().unwrap().is_some(), "{arch}: applied to the served graph");
             // And a load after it races nothing, on whatever load it was
-            // tuned: a race would save its choice without the mark.
+            // tuned: a race on this quiet machine would drop the mark.
+            crate::auto::LOAD.set(Some(0.0));
+            let driver = crate::decode::spec_key(&next.graph, vocab_of(&next.graph, &host), &host);
             let saved = || -> Vec<(String, String)> {
                 let mut all: Vec<_> = std::fs::read_dir(crate::persist::dir())
                     .unwrap()
                     .map(|e| e.unwrap().file_name().into_string().unwrap())
-                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "kv-cache-", "knobs-", "prompt-batch-"].iter().any(|k| n.starts_with(k)))
-                    .map(|n| (n.clone(), crate::persist::read(&n).unwrap()))
+                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "kv-cache-", "knobs-", "prompt-batch-", "specdec-"].iter().any(|k| n.starts_with(k)))
+                    .chain([format!("{driver}-lazyhead")])
+                    .filter_map(|n| Some((n.clone(), crate::persist::read(&n)?)))
                     .collect();
                 all.sort();
                 all
             };
-            for (name, v) in saved() {
-                let v = if v.starts_with('{') { v.replace("\"busy\":false", "\"busy\":true") } else if v.ends_with("busy") { v } else { format!("{v} busy") };
+            let marked = |v: &str| v.contains("\"busy\":true") || v.contains(" busy");
+            for (name, v) in saved().into_iter().filter(|(_, v)| !marked(v)) {
+                let v = if v.starts_with('{') { v.replace("\"busy\":false", "\"busy\":true") } else { format!("{v} busy") };
                 crate::persist::write(&name, &v);
             }
             let before = saved();
-            assert!(before.len() >= 5, "{arch}: {before:?}");
+            assert!(before.len() >= 7, "{arch}: {before:?}");
             crate::auto::tune_graph(&mut load().graph, &id, prompt.clone(), &host).unwrap();
             assert_eq!(saved(), before, "{arch}: nothing is raced twice");
+            // An idle server goes over them; stopped, it is as it was.
+            let mut idle = load();
+            let races = crate::auto::tune_served(&mut idle.graph, &id, prompt.clone(), &host, || panic!("{arch}: tuned")).unwrap();
+            let again = races.knobs.expect("choices from a busy machine");
+            assert!(again.ready());
+            assert!(again.run(&mut idle.graph, || true).unwrap().is_none());
+            assert_eq!(saved(), before, "{arch}: stopped before it settled anything");
+            assert!(idle.graph.pool.read().unwrap().is_some(), "{arch}: serves with what it had");
+            assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
+            let done = saved();
+            // The prompt batch has an idle race of its own.
+            assert!(done.iter().all(|(n, v)| n.starts_with("prompt-batch-") || !marked(v)), "{arch}: {done:?}");
+            let races = crate::auto::tune_served(&mut load().graph, &id, prompt.clone(), &host, || panic!("{arch}: tuned")).unwrap();
+            assert!(races.knobs.is_none(), "{arch}: final");
+            assert_eq!(saved(), done, "{arch}");
+            crate::auto::LOAD.set(None);
         }
     }
 }
