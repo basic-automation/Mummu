@@ -826,6 +826,26 @@ mod tests {
             let mut next = load();
             crate::auto::tune_served(&mut next.graph, &id, prompt.clone(), &host, || panic!("{arch}: already tuned")).unwrap();
             assert!(next.graph.pool.read().unwrap().is_some(), "{arch}: applied to the served graph");
+            // And a load after it races nothing, on whatever load it was
+            // tuned: a race would save its choice without the mark.
+            let saved = || -> Vec<(String, String)> {
+                let mut all: Vec<_> = std::fs::read_dir(crate::persist::dir())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "kv-cache-", "knobs-", "prompt-batch-"].iter().any(|k| n.starts_with(k)))
+                    .map(|n| (n.clone(), crate::persist::read(&n).unwrap()))
+                    .collect();
+                all.sort();
+                all
+            };
+            for (name, v) in saved() {
+                let v = if v.starts_with('{') { v.replace("\"busy\":false", "\"busy\":true") } else if v.ends_with("busy") { v } else { format!("{v} busy") };
+                crate::persist::write(&name, &v);
+            }
+            let before = saved();
+            assert!(before.len() >= 5, "{arch}: {before:?}");
+            crate::auto::tune_graph(&mut load().graph, &id, prompt.clone(), &host).unwrap();
+            assert_eq!(saved(), before, "{arch}: nothing is raced twice");
         }
     }
 }

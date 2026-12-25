@@ -1480,9 +1480,7 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
             if on { "on" } else { "off" }
         );
     }
-    if !machine_busy() {
-        crate::persist::write(&key, if on { "1" } else { "0" });
-    }
+    crate::persist::write(&key, if on { "1" } else { "0" });
     Ok(on)
 }
 
@@ -1534,7 +1532,7 @@ impl Acceptance {
                 (s, if s == 0 { 0.0 } else { loss_of(s)? })
             }
         };
-        if self.ledger.fits(ACCEPTANCE, loss) {
+        if self.ledger.still_fits(ACCEPTANCE, loss) {
             self.keep(s, loss);
             return Ok(Some(s));
         }
@@ -1648,9 +1646,7 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
     if crate::auto::trace_on() {
         eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[s]);
     }
-    if !machine_busy() {
-        accept.keep(s, loss);
-    }
+    accept.keep(s, loss);
     Ok(s)
 }
 
