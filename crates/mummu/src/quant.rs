@@ -75,6 +75,14 @@ impl SchemeExt for QuantPolicy {
 /// [`QuantPolicy::F16`]), which denotes no quantization scheme at all.
 #[must_use]
 pub fn quantize_weight<const D: usize>(policy: QuantPolicy, tensor: Tensor<D>) -> Tensor<D> {
+    // An accelerator's tensors belong to the thread that works on them.
+    if crate::backend::is_flex(&tensor.device()) {
+        return crate::init::leaving(move || quantized(policy, tensor));
+    }
+    quantized(policy, tensor)
+}
+
+fn quantized<const D: usize>(policy: QuantPolicy, tensor: Tensor<D>) -> Tensor<D> {
     let scheme = policy
         .scheme()
         .expect("quantize_weight called with QuantPolicy::Off");

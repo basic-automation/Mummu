@@ -61,6 +61,28 @@ pub(crate) fn checkpoint() {
     }
 }
 
+/// Run `f`, a stretch with no [`checkpoint`] of its own. A tune somebody may
+/// ask to stop ([`interruptible`]) runs it on a thread of its own and leaves
+/// it there once asked: it ends unseen, and what it made is dropped.
+pub(crate) fn leaving<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    if asked().is_none() {
+        return f();
+    }
+    checkpoint();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let made = std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+            Ok(t) => return t,
+            Err(Timeout) => checkpoint(),
+            Err(_) => std::panic::resume_unwind(made.join().expect_err("it sends unless it panics")),
+        }
+    }
+}
+
 /// For whoever turns a panic into an error: a cancelled tune is neither, and
 /// unwinds on.
 pub(crate) fn not_cancelled(p: Box<dyn std::any::Any + Send>) -> Box<dyn std::any::Any + Send> {
@@ -326,6 +348,21 @@ mod tests {
         assert_eq!((out, steps), (None, 3));
         assert!(!super::stopped(), "nothing asks afterwards");
         assert_eq!(super::interruptible(|| false, || 7), Some(7));
+    }
+
+    /// A long stretch does not keep whoever asks waiting; one that nobody
+    /// stops gives its result, or its panic.
+    #[test]
+    fn a_long_stretch_is_left_when_asked() {
+        use std::time::{Duration, Instant};
+        static FROM: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        FROM.set(Instant::now()).unwrap();
+        let out = super::interruptible(|| FROM.get().unwrap().elapsed().as_millis() > 30, || super::leaving(|| std::thread::sleep(Duration::from_secs(5))));
+        assert!(out.is_none() && FROM.get().unwrap().elapsed().as_secs() < 3);
+        assert_eq!(super::interruptible(|| false, || super::leaving(|| 7)), Some(7));
+        assert_eq!(super::leaving(|| 7), 7);
+        let e = std::panic::catch_unwind(|| super::interruptible(|| false, || super::leaving(|| panic!("its own")))).unwrap_err();
+        assert_eq!(e.downcast_ref::<&str>(), Some(&"its own"));
     }
 
     #[test]
