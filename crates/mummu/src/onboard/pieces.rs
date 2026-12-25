@@ -863,6 +863,77 @@ mod tests {
         }
     }
 
+    fn pool(g: &Graph) -> Arc<crate::nn::ExpertPool> {
+        routed_rows(g).next().map(|r| Arc::clone(&r.pool)).expect("a routed toy")
+    }
+
+    /// What a model without saved picks gets: every knob at 0.
+    fn untuned(g: &mut Graph, device: &Device) {
+        crate::auto::graph_knobs(g, "untuned-toy", device).iter().for_each(|(_, set)| set(0));
+    }
+
+    /// Without a saved pick a pool's own race decides where it routes, before
+    /// it is over and after; a pick goes before it, and what was recorded
+    /// under another route is made again.
+    #[test]
+    fn a_pool_without_a_pick_routes_where_its_race_says() {
+        let g = super::super::toys::Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool(&g);
+        let (_, set) = crate::auto::moe_route_knob(Arc::clone(&pool));
+        set(0);
+        assert!(pool.route_undecided(), "nobody has timed it");
+        let before = pool.moves();
+        set(1);
+        assert!(!pool.route_undecided() && pool.moves() == before + 1);
+        set(1);
+        assert_eq!(pool.moves(), before + 1, "nothing changed");
+        set(0);
+        assert!(pool.route_undecided() && pool.moves() == before + 2);
+    }
+
+    /// One row of two is wholly on the card. Routed on the host it cuts the
+    /// recorded step; a model that nothing has tuned races the route over its
+    /// first steps, and routed on the card the step has one part less.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_whole_row_of_an_untuned_split_model_is_recorded() {
+        use burn::tensor::TensorData;
+        let device = crate::backend::cuda_device();
+        let path = super::super::toys::Toy::routed().endless().file(true);
+        let mut g = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads").graph;
+        g.static_on.store(true, Ordering::Relaxed);
+        let pool = pool(&g);
+        pool.set_resident(0, &[0, 1, 2, 3], &device).expect("room for a toy");
+        pool.set_resident(1, &[1, 2], &device).expect("room for a toy");
+        let int = crate::backend::int_dtype(&device);
+        // `n` steps from the start; the parts the last one was recorded in.
+        let parts = |g: &Graph, n: i32| {
+            let mut st = g.static_state(1, 128, &device);
+            let mut cache = crate::models::CausalLm::new_cache(g);
+            let _ = crate::models::CausalLm::forward(g, &[3, 14, 15], 0, &mut cache, &device).into_data();
+            g.seed_static(&mut st, 0, &cache);
+            for i in 0..n {
+                let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i % 30], [1, 1]), (&device, int));
+                let p = Tensor::<1, Int>::from_data(TensorData::new(vec![3 + i], [1]), (&device, int));
+                let y = g.step_static(&t, &p, &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
+                assert!(y.iter().all(|v| v.is_finite()));
+            }
+            st.kept.parts.last().map_or(0, |(_, p)| p.parts.len())
+        };
+        pool.set_device_routed(false);
+        let cut = parts(&g, 2);
+        assert!(cut > 1, "the host has work in the step: {cut} parts");
+        untuned(&mut g, &device);
+        assert!(pool.route_undecided(), "the knobs leave the race to the pool");
+        assert_eq!(parts(&g, 2), 0, "nothing is recorded while it is open");
+        let raced = parts(&g, 60);
+        assert!(!pool.route_undecided(), "the steps ended it");
+        assert_eq!(raced, cut - usize::from(pool.routes_on_device(0, &device)));
+        pool.set_device_routed(true);
+        assert_eq!(parts(&g, 2), cut - 1, "the whole row is recorded with its neighbours");
+    }
+
     /// What is made next reads a recording's outputs before its first replay
     /// (a split layer's residents their experts' ids). The closure gives
     /// another value at every call, so what a warm-up left in the buffer does
