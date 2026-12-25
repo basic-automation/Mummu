@@ -863,6 +863,22 @@ mod tests {
             assert!(again.run(&mut idle.graph, || true).unwrap().is_none());
             assert_eq!(saved(), before, "{arch}: stopped before it settled anything");
             assert!(idle.graph.pool.read().unwrap().is_some(), "{arch}: serves with what it had");
+            // In the middle of it too, wherever that is.
+            static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            for after in [50, 500, 5000] {
+                let found = |g: &crate::onboard::Graph| {
+                    let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
+                    let h = &g.host;
+                    (pool(&g.pool), pool(&g.prefill_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.team(), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
+                };
+                let was = found(&idle.graph);
+                ASKED.store(after, std::sync::atomic::Ordering::SeqCst);
+                let stop = || ASKED.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| Some(n.saturating_sub(1))) == Ok(0);
+                if again.run(&mut idle.graph, stop).unwrap().is_some() {
+                    break;
+                }
+                assert_eq!(found(&idle.graph), was, "{arch}: stopped after {after} looks");
+            }
             assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
             let done = saved();
             // The prompt batch has an idle race of its own.

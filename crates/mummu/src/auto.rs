@@ -1586,7 +1586,7 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
         })
         .transpose()
         .map_err(|e| format!("thread pool: {e}"))?;
-    graph.host.set_ways(Some(crate::flex::ways::Ways::around(&pool, graph.host.team(), fewer)));
+    graph.host.set_ways(Some(Arc::new(crate::flex::ways::Ways::around(&pool, graph.host.team(), fewer))));
     Ok(())
 }
 
@@ -1685,6 +1685,8 @@ impl KnobTuning {
         for (k, set) in &knobs {
             set(pick(k).unwrap_or(0));
         }
+        // A race that was stopped had taken them out.
+        Ledger::of(&self.id, &self.device).debit(ledger::KNOBS, cached.as_ref().and_then(|c| c.loss).unwrap_or(0.0));
         knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy())
     }
 
@@ -1696,20 +1698,54 @@ impl KnobTuning {
     /// A sample fails.
     pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
         let split = crate::onboard::place::split(graph);
+        let before = Before::of(graph);
         crate::onboard::place::hold(graph, true);
         let done = crate::init::interruptible(stop, || {
             redoing(true, || if split { tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device) } else { tune_graph_settings(graph, &self.id, &self.prompt, &self.device) })
         });
         crate::onboard::place::release(graph);
         if !matches!(done, Some(Ok(_))) {
-            if split {
-                self.apply(graph);
-            } else {
-                // Every choice it was on its way to replace is still saved.
-                tune_graph_settings(graph, &self.id, &self.prompt, &self.device)?;
+            // Somebody waits for it: nothing is built or run for this.
+            let t = std::time::Instant::now();
+            before.put_back(graph);
+            self.apply(graph);
+            graph.settle_head();
+            if trace_on() {
+                eprintln!("auto: a redo gave way; as it was in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }
         }
         done.transpose()
+    }
+}
+
+/// What a graph decodes with besides its knobs, as [`KnobTuning::run`]
+/// found it.
+struct Before {
+    pool: Option<Arc<rayon::ThreadPool>>,
+    prefill_pool: Option<Arc<rayon::ThreadPool>>,
+    team: bool,
+    kv_half_from: usize,
+    ways: Option<Arc<crate::flex::ways::Ways>>,
+}
+
+impl Before {
+    fn of(graph: &crate::onboard::Graph) -> Self {
+        let pool = |slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>| slot.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        Self {
+            pool: pool(&graph.pool),
+            prefill_pool: pool(&graph.prefill_pool),
+            team: graph.host.team(),
+            kv_half_from: graph.host.kv_half_from(),
+            ways: graph.host.ways(),
+        }
+    }
+
+    fn put_back(self, graph: &crate::onboard::Graph) {
+        *graph.pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.pool;
+        *graph.prefill_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prefill_pool;
+        graph.host.set_team(self.team);
+        graph.host.set_kv_half_from(self.kv_half_from);
+        graph.host.set_ways(self.ways);
     }
 }
 
@@ -2508,7 +2544,8 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         let width = w.gate.val().dims()[1];
         width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
     };
-    if moe::ffn_pool(graph).is_some_and(|p| p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks))) {
+    // Once: a graph whose knobs are raced again has its clusters.
+    if moe::ffn_pool(graph).is_some_and(|p| p.experts_per_layer() == 1 && p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks))) {
         moe::partition(graph, id, GRAPH_CLUSTERS);
     }
     if let Some(pool) = moe::ffn_pool(graph) {
