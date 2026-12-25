@@ -59,7 +59,7 @@ fn main() {
     // The products in launches of their own, and with their neighbours in them.
     let mut arms = [("apart", state()), ("framed", state())];
     let step = |name: &str, st: &mut mummu::onboard::static_step::GraphStatic| {
-        let run = || g.forward_static(&tokens, &positions, st, len);
+        let mut run = || g.forward_static(&tokens, &positions, st, len);
         if name == "apart" { mummu::nn::framed_gpu::without(run) } else { run() }
     };
     let host = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits");

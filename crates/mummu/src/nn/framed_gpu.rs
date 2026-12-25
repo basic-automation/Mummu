@@ -30,7 +30,7 @@ use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::backend::Cuda;
 use burn::module::Param;
 use burn::nn::{Linear, RmsNorm};
-use burn::tensor::{DType, Device, FloatDType, Int, Tensor};
+use burn::tensor::{DType, Device, FloatDType, Tensor};
 
 use super::kquant_gpu::{GpuBank, GpuWeight};
 
@@ -723,7 +723,8 @@ mod cube_impl {
                     up /= by;
                 }
                 if UNIT_POS_X == 0 {
-                    out[slot * out.stride(0) + row] = y / (1.0f32 + f32::exp(-y)) * up;
+                    let to = slot * out.stride(0) + row;
+                    out[to] = y / (1.0f32 + f32::exp(-y)) * up;
                 }
             } else {
                 let mut y = 0.0f32;
@@ -825,7 +826,7 @@ mod cube_impl {
         sync_cube();
         // Each lane of the first plane owns experts lane, lane + 32, …
         if plane == 0 {
-            let mut m = f32::new(-3.0e38);
+            let mut m = f32::new(-3.0e38f32);
             let mut i = lane;
             while i < ne_u {
                 m = f32::max(m, p[i]);
@@ -851,7 +852,7 @@ mod cube_impl {
             #[unroll]
             for j in 0..kk {
                 // The lane's best (lowest id on ties), then the plane's.
-                let mut bv = f32::new(-2.0);
+                let mut bv = f32::new(-2.0f32);
                 let mut bi = 0usize;
                 let mut i = lane;
                 while i < ne_u {
@@ -864,7 +865,7 @@ mod cube_impl {
                 let best = plane_max(bv);
                 let win = usize::cast_from(plane_min(select(bv == best, u32::cast_from(bi), 0xFFFF_FFFFu32)));
                 if lane == win % 32 {
-                    p[win] = f32::new(-1.0);
+                    p[win] = f32::new(-1.0f32);
                 }
                 picked[j] = best;
                 kept += best;
@@ -1084,11 +1085,11 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v1", 0),
-                Kind::Heads => ("framed-heads-v1", 0),
-                Kind::Conv => ("framed-conv-v1", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v1", k as usize),
-                Kind::Route { k, .. } => ("framed-route-v1", self.w[0].meta.shape()[1] * 1024 + k as usize),
+                Kind::Row => ("framed-row-v2", 0),
+                Kind::Heads => ("framed-heads-v2", 0),
+                Kind::Conv => ("framed-conv-v2", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v2", k as usize),
+                Kind::Route { k, .. } => ("framed-route-v2", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
@@ -1112,9 +1113,7 @@ mod cube_impl {
                 let hows = if route { &[VEC4, VEC4 | APART][..usize::from(parts) + 1] } else { &[0, VEC4, APART, APART | VEC4][..if parts { 4 } else { 2 }] };
                 let all = rows.into_iter().flat_map(|rows| [1u32, 2, 4].map(|un| (rows, un)));
                 let all = all.flat_map(|(rows, un)| hows.iter().map(move |&how| [rows, un, how]));
-                let best = t.fastest(all, 6, &|c| run(c), &|| {
-                    let _ = cubecl::future::block_on(client.sync());
-                })?;
+                let best = t.fastest_queued(client, all, 6, &|c| run(c))?;
                 let [rows, un, how] = best.0;
                 eprintln!(
                     "[mummu] {name} {what:?}: {rows} rows/workgroup x {un} blocks/step, x{} loads, {} at {:.3} ms",
@@ -1469,7 +1468,9 @@ mod tests {
                 GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).expect("lands")
             };
             let (g, u, d) = (bank(inner, inp, Kind::Q4K, 100), bank(inner, inp, Kind::Q6K, 200), bank(inp, inner, Kind::Q5K, 300));
-            let router = crate::nn::linear_from(Tensor::from_data(TensorData::new(row(inp * ne, 21), [inp, ne]), &device), None);
+            // Logits as far apart as a trained router's: at hundreds the
+            // softmax makes the sums' own rounding visible.
+            let router = crate::nn::linear_from(Tensor::from_data(TensorData::new(row(inp * ne, 21).iter().map(|v| v / 16.0).collect::<Vec<_>>(), [inp, ne]), &device), None);
             for n in [Some(&norm), None] {
                 let nx = n.map_or_else(|| x.clone(), |n| rms_norm(n, x.clone()));
                 let route = moe_route(crate::nn::linear2(&router, nx.clone()), k, renorm);
