@@ -1672,8 +1672,18 @@ impl KnobTuning {
     /// Put `graph` at the cached picks (a knob without one at exact) without
     /// timing anything. Whether that is all there is to do.
     fn apply(&self, graph: &mut crate::onboard::Graph) -> bool {
+        match self.put_on(graph) {
+            Some((all, busy)) => all && (!busy || machine_busy()),
+            None => true,
+        }
+    }
+
+    /// [`Self::apply`] without a look at the load, which takes 100 ms: does
+    /// every knob have a pick, and were they timed on a busy machine? `None`:
+    /// auto is off.
+    fn put_on(&self, graph: &mut crate::onboard::Graph) -> Option<(bool, bool)> {
         if std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0") {
-            return true;
+            return None;
         }
         let knobs = graph_knobs(graph, &self.id, &self.device);
         let key = format!("{KNOBS_KEY}-{}-{}", graph_key(&self.id, crate::onboard::place::split(graph)), crate::persist::cpu_fingerprint());
@@ -1687,7 +1697,7 @@ impl KnobTuning {
         }
         // A race that was stopped had taken them out.
         Ledger::of(&self.id, &self.device).debit(ledger::KNOBS, cached.as_ref().and_then(|c| c.loss).unwrap_or(0.0));
-        knobs.iter().all(|(k, _)| pick(k).is_some()) && cached.is_some_and(|c| !c.busy || machine_busy())
+        Some((cached.is_some() && knobs.iter().all(|(k, _)| pick(k).is_some()), cached.as_ref().is_some_and(|c| c.busy)))
     }
 
     /// Race them on `graph` itself until `stop` says that something wants the
@@ -1708,7 +1718,7 @@ impl KnobTuning {
             // Somebody waits for it: nothing is built or run for this.
             let t = std::time::Instant::now();
             before.put_back(graph);
-            self.apply(graph);
+            self.put_on(graph);
             graph.settle_head();
             if trace_on() {
                 eprintln!("auto: a redo gave way; as it was in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
