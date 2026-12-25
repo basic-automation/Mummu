@@ -1279,8 +1279,9 @@ impl Features {
 const ENDS: [&str; 9] =
     ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|endoftext|>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<eos>"];
 
-/// The token ids that end an answer: the tokenizer's, its control tokens named
-/// in [`ENDS`], and the one an n-gram history starts over at.
+/// The token ids that end an answer: the tokenizer's, the tokens named in
+/// [`ENDS`] that no text turns into, and the one an n-gram history starts over
+/// at.
 fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
     let id = |v: &GgufValue| uint(v).and_then(|v| u32::try_from(v).ok());
     let mut out: Vec<u32> = match f.get("tokenizer.ggml.eos_token_id") {
@@ -1288,9 +1289,14 @@ fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
         None => Vec::new(),
     };
     let list = |k: &str| f.get(k).and_then(GgufValue::as_array).unwrap_or(&[]);
-    // Token type 3 is a control token: the same letters in a text are not it.
+    // Control (3) and user-defined (4) tokens are never pieces of a text. Files
+    // mark some of these as plain (1): that is text, unless the file lists its
+    // merges and none makes it.
+    let merges = list("tokenizer.ggml.merges");
+    let made = |t: &str| merges.is_empty() || merges.iter().filter_map(GgufValue::as_str).any(|m| m.len() == t.len() + 1 && m.replacen(' ', "", 1) == t);
     for (i, (t, kind)) in list("tokenizer.ggml.tokens").iter().zip(list("tokenizer.ggml.token_type")).enumerate() {
-        if uint(kind) == Some(3) && t.as_str().is_some_and(|t| ENDS.contains(&t)) {
+        let ends = |t: &str| ENDS.contains(&t) && (matches!(uint(kind), Some(3 | 4)) || uint(kind) == Some(1) && !made(t));
+        if t.as_str().is_some_and(ends) {
             out.extend(u32::try_from(i).ok().filter(|e| !out.contains(e)));
         }
     }

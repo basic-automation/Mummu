@@ -970,4 +970,13 @@ fn control_tokens_that_end_a_turn_stop_an_answer() {
         .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 3, 1]);
     let g = load(&write(header, stored(&t), false));
     assert_eq!(g.eos, [0, 1]);
+    // One a user defined is no text either, nor a plain one that no merge
+    // makes, in a file that lists them.
+    let header = t
+        .header()
+        .kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<turn|>", "<|tool_response>", "<eos>", "<|im_end|>"])
+        .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 4, 1, 1])
+        .kv_str_array("tokenizer.ggml.merges", &["<|im _end|>"]);
+    let g = load(&write(header, stored(&t), false));
+    assert_eq!(g.eos, [0, 1, 2, 3]);
 }
