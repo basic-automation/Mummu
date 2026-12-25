@@ -11,9 +11,9 @@
 //! - [`place`] runs once, when the graph is made. Everything fits: it all
 //!   goes to the device, nothing is measured. Else each class of parts and
 //!   rows is timed for real ([`Rates`]; saved for this model on this
-//!   machine) and the cheapest plan is applied.
-//! - [`arms`] and [`set_arm`] let auto race that plan against the others end
-//!   to end.
+//!   machine) and the cheapest plan of whole rows is applied.
+//! - [`arms`] and [`set_arm`] let auto race that plan against the others,
+//!   those that split rows among them, end to end.
 //! - [`after_request`] follows the traffic: it folds the measured use in and
 //!   moves weights when the saving repays the uploads, or gives them back
 //!   when the card has less room than they take.
@@ -46,8 +46,14 @@ use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, 
 /// Context the idle reserve covers; a longer request makes its own room.
 pub const IDLE_CTX: usize = 4096;
 
-/// The prompt piece the reserve covers.
-pub(super) const PIECE: usize = 512;
+/// The widest prompt piece beside weights that did not all fit. What a graph
+/// is fed is [`State::piece`], and only that: see there.
+const PIECE: usize = 512;
+
+/// The widest piece of all: what the decode drivers feed at once.
+fn widest_piece() -> usize {
+    crate::decode::prefill_chunk_len().clamp(1, IDLE_CTX)
+}
 
 /// Share of the card nothing plans on: other programs' growth and the
 /// allocator's rounding between two readings.
@@ -112,6 +118,10 @@ pub struct State {
     /// for.
     reserve: u64,
     ctx: usize,
+    /// Prompt tokens walked at once: the one number both the reserve is made
+    /// for ([`reserve`]) and prompts are cut by ([`piece`]). The widest while
+    /// everything fits beside a reserve for that, else [`PIECE`].
+    piece: usize,
     /// Bytes the reserve fell short by, learned from running out.
     extra: u64,
     /// Requests since `extra` was last halved.
@@ -1006,7 +1016,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place10-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place11-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -1086,7 +1096,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
     let seen = read::<Seen>(&seen_key(id, device)).unwrap_or_default();
-    let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, device, seen.bytes) };
+    let widest = widest_piece();
+    let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, widest, device, seen.bytes) };
     if trunk_at_home {
         let host = crate::backend::cpu_device();
         g.nodes.iter_mut().for_each(|n| n.device = Some(host.clone()));
@@ -1121,6 +1132,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         parts,
         reserve,
         ctx: IDLE_CTX,
+        piece: widest,
         extra: read(&extra_key(id, device)).unwrap_or(0),
         clean: 0,
         contexts: VecDeque::new(),
@@ -1174,12 +1186,22 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
 /// Weights could not be read.
 fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<(), String> {
     let rows = st.items();
-    let all = st.problem(&rows, &[room]).all().filter(|_| !st.hosted());
+    let mut room = room;
+    let mut all = st.problem(&rows, &[room]).all().filter(|_| !st.hosted());
+    if all.is_none() && !st.hosted() && st.piece > PIECE {
+        // Not beside room for the widest pieces: narrower ones from here on,
+        // and the weights get the difference.
+        let before = st.reserve;
+        st.piece = PIECE;
+        st.reserve = reserve(g, st.ctx, st.piece, &st.device, st.seen.bytes).min(before);
+        room = (room + before - st.reserve).min(st.most);
+        all = st.problem(&rows, &[room]).all();
+    }
     let plan = match all {
         Some(p) => p,
         None if st.undecided() => {
             know_rates(g, st, room)?;
-            let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
+            let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(RACED[0], |s| RACED[s.min(RACED.len() - 1)]);
             st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs())
         }
         None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
@@ -1347,11 +1369,11 @@ fn settle(g: &mut Graph, st: &mut State, mut plan: Plan, room: u64) -> Result<()
 }
 
 /// Bytes a request of `ctx` tokens may need beside the weights: the graph's
-/// state, a prompt piece's [`transients`], and the pages all of it is carved
+/// state, the [`transients`] of a prompt piece of `piece` tokens, and the pages all of it is carved
 /// from ([`pages`]). Never less than requests were seen to take
 /// (`seen`, [`note_request`]).
-fn reserve(g: &Graph, ctx: usize, device: &Device, seen: u64) -> u64 {
-    let transients = transients(&g.piece_memory(ctx.saturating_sub(PIECE), false), PIECE);
+fn reserve(g: &Graph, ctx: usize, piece: usize, device: &Device, seen: u64) -> u64 {
+    let transients = transients(&g.piece_memory(ctx.saturating_sub(piece), false), piece);
     (g.static_bytes(1, ctx, device) + transients + pages(device)).max(seen)
 }
 
@@ -1417,7 +1439,7 @@ pub(super) fn prompt<R>(g: &Graph, tokens: usize, f: impl FnOnce() -> R) -> R {
     let (kept, key, device) = {
         let slot = lock(g);
         let Some(st) = slot.as_ref() else { return f() };
-        (st.reserve, format!("prompt-lending-v1-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
+        (st.reserve, format!("prompt-lending-v3-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
     };
     pool.keep_for_prompts(kept);
     if !crate::nn::kquant_gpu::supported(&device) || !(0..pool.num_layers()).any(|l| pool.away(l, &device)) {
@@ -1486,7 +1508,9 @@ pub fn recovering() -> bool {
 
 /// Run `f` and wait for its work on `device`: `Err` when something of it
 /// failed there. The device works again after: reporting a queue of errors
-/// empties it, and what never got memory is dropped with `f`'s result.
+/// empties it, and what never got memory is dropped with `f`'s result. A tune
+/// that was asked to stop ([`crate::init::checkpoint`]) is no failure: it
+/// unwinds on, once the device is done with what it was given.
 pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
     struct Leave;
     impl Drop for Leave {
@@ -1496,8 +1520,13 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
     }
     RECOVERING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _leave = Leave;
-    let caught = |f: &mut dyn FnMut() -> Result<(), String>| {
+    let mut stop = None;
+    let mut caught = |f: &mut dyn FnMut() -> Result<(), String>| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+            if p.is::<crate::init::Cancelled>() {
+                stop = Some(p);
+                return Err("stopped".into());
+            }
             Err(p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_else(|| "a panic".into()))
         })
     };
@@ -1514,6 +1543,9 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
             drop(out);
             // What was queued behind the first error reports too.
             let _ = (0..4).find(|_| caught(&mut wait).is_ok());
+            if let Some(p) = stop {
+                std::panic::resume_unwind(p);
+            }
             Err(e)
         }
         (Ok(()), None) => Err("nothing ran".into()),
@@ -1819,7 +1851,7 @@ pub fn due(g: &mut Graph) -> bool {
             let ctx = st.contexts.iter().copied().fold(IDLE_CTX, usize::max);
             if st.ctx > ctx {
                 st.ctx = ctx;
-                st.reserve = reserve(g, ctx, &st.device, st.seen.bytes);
+                st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen.bytes);
             }
         }
         due
@@ -1872,7 +1904,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
 
 fn grow(g: &Graph, st: &mut State, ctx: usize) {
     if ctx > st.ctx && !st.hosted() {
-        st.reserve = reserve(g, ctx, &st.device, st.seen.bytes);
+        st.reserve = reserve(g, ctx, st.piece, &st.device, st.seen.bytes);
         st.ctx = ctx;
     }
 }
@@ -1891,6 +1923,12 @@ pub(super) fn make_room(g: &Graph, ctx: usize) {
     send_home(st, &pool, need);
     eprintln!("[mummu] placement: a {ctx}-token context needs the room, experts went home");
     st.say();
+}
+
+/// The most tokens of a prompt `g` may walk at once, and what its reserve is
+/// made for; `None` when it was not placed, and nothing is reserved.
+pub(super) fn piece(g: &Graph) -> Option<usize> {
+    lock(g).as_ref().map(|s| s.piece)
 }
 
 /// Does `g` run on an accelerator with some of its weights on the host?
@@ -1913,7 +1951,7 @@ pub fn held(g: &Graph) -> Option<u64> {
 /// prompt was going to need.
 #[must_use]
 pub fn prompt_bytes(g: &Graph, prompt: usize, device: &Device) -> u64 {
-    let piece = prompt.min(crate::decode::prefill_chunk_len()).max(1);
+    let piece = prompt.min(piece(g).unwrap_or_else(widest_piece)).max(1);
     let extra = lock(g).as_ref().map_or(0, |s| s.extra);
     g.static_bytes(1, prompt.max(1), device) + transients(&g.piece_memory(prompt - piece.min(prompt), false), piece) + extra
 }
@@ -2061,7 +2099,7 @@ mod tests {
         let grown = at(8192) - at(4096);
         assert_eq!(at(4096) - at(2048), grown / 2, "keys and values, per token");
         assert!(at(2048) > grown / 2, "and recurrent state beside them, once");
-        assert!(reserve(&g, 16_384, &host, 0) - at(16_384) > reserve(&g, 4096, &host, 0) - at(4096));
+        assert!(reserve(&g, 16_384, PIECE, &host, 0) - at(16_384) > reserve(&g, 4096, PIECE, &host, 0) - at(4096));
         let only_kv = Toy::plain().graph(&host);
         assert_eq!(only_kv.static_bytes(1, 4096, &host), 2 * only_kv.static_bytes(1, 2048, &host));
     }
@@ -2074,6 +2112,40 @@ mod tests {
         let at = |ctx: usize, piece: usize| transients(&g.piece_memory(ctx - piece, false), piece);
         assert!(at(4400, 256) * 3 < at(4400, 1024));
         assert!(at(16, 16) < at(1024, 1024));
+    }
+
+    /// What a placed graph is fed at once is what its reserve is made for:
+    /// however much is free, no piece is wider, and none takes more than the
+    /// reserve holds. A piece of 1024 beside a reserve for 512 ran the card
+    /// out of memory (Qwen4-35B in the server, 2026-12-24).
+    #[test]
+    fn no_prompt_piece_is_wider_than_the_reserve_is_for() {
+        let host = crate::backend::cpu_device();
+        let mut cut = 0;
+        for t in crate::onboard::toys::Toy::all() {
+            let g = t.graph(&host);
+            if !g.advances_in_pieces() {
+                continue;
+            }
+            for most in [PIECE, widest_piece()] {
+                let reserve = reserve(&g, IDLE_CTX, most, &host, 0);
+                let mut st = state([1.0; 2]);
+                (st.piece, st.reserve) = (most, reserve);
+                *lock(&g) = Some(st);
+                for (len, past) in [(65, 0), (most, 0), (most + 1, 0), (1024, 1024), (IDLE_CTX, 0), (347, 3072)] {
+                    for free in [0, 1 << 24, u64::MAX] {
+                        let fed = g.piece_within(len, past, free);
+                        assert!(fed <= most, "{}: {fed} of {len} tokens at once, {most} reserved for", t.name);
+                        let takes = g.static_bytes(1, past + fed, &host) + transients(&g.piece_memory(past, false), fed);
+                        assert!(takes <= reserve, "{}: {takes} bytes of {reserve}", t.name);
+                        cut += usize::from(fed < len);
+                    }
+                }
+                assert_eq!(prompt_bytes(&g, IDLE_CTX, &host), reserve - pages(&host), "{}: a joiner is priced by the same piece", t.name);
+            }
+            *lock(&g) = None;
+        }
+        assert!(cut > 0, "no prompt was cut");
     }
 
     /// A joiner's prompt is priced as the reserve prices a request: the
@@ -2133,6 +2205,7 @@ mod tests {
             predicted_s: 0.0,
             reserve: 0,
             ctx: IDLE_CTX,
+            piece: PIECE,
             extra: 0,
             clean: 0,
             contexts: VecDeque::new(),
@@ -2186,6 +2259,7 @@ mod tests {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+    use crate::onboard::toys::Toy;
 
     /// A failure is an `Err` with its message, the caller goes on, and only
     /// what runs inside counts as being handled.
@@ -2198,6 +2272,136 @@ mod memory_tests {
         });
         assert!(e.unwrap_err().contains("failed to reserve"));
         assert_eq!(attempt(&host, || 7), Ok(7));
+    }
+
+    /// Who stops a tune is not told that the card is full: the stop goes on
+    /// to where the tune began.
+    #[test]
+    fn a_stopped_attempt_is_no_failed_one() {
+        let host = crate::backend::cpu_device();
+        let out = crate::init::interruptible(|| true, || attempt(&host, crate::init::checkpoint));
+        assert!(out.is_none(), "the stop came back as {out:?}");
+    }
+
+    /// A prompt that is stopped leaves the pool lending nothing, and its way
+    /// has its turn again.
+    #[test]
+    fn a_stopped_prompt_leaves_nothing_lent() {
+        let g = Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool_of(&g).expect("experts");
+        let key = format!("lend-stop-{}", std::process::id());
+        for _ in 0..2 {
+            pool.lend_by_clock(20, &key, || assert!(!pool.lends(), "experts at home go first"));
+        }
+        for _ in 0..4 {
+            let out = crate::init::interruptible(
+                || true,
+                || {
+                    pool.lend_by_clock(20, &key, || {
+                        assert!(pool.lends(), "the next way lends");
+                        crate::init::checkpoint();
+                    });
+                },
+            );
+            assert!(out.is_none() && !pool.lends());
+        }
+    }
+
+    /// Ways to lend are compared by the time a token takes: the slowest one
+    /// does not win because its prompts were the short ones.
+    #[test]
+    fn a_short_prompt_does_not_make_its_way_the_fastest() {
+        let g = Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool_of(&g).expect("experts");
+        let key = format!("lend-clock-{}", std::process::id());
+        // Experts at home: 1.5 ms a token for 17 of them, else 1 ms for 31.
+        let run = |tokens: u32| {
+            pool.lend_by_clock(tokens as usize, &key, || {
+                let home = !pool.lends();
+                std::thread::sleep(std::time::Duration::from_micros(if home { 1500 } else { 1000 }) * tokens);
+                home
+            })
+        };
+        let turns: Vec<bool> = [17, 17, 31, 31, 31, 31].into_iter().map(run).collect();
+        assert_eq!(turns, [true, true, false, false, false, false]);
+        assert!(!run(31), "the slowest way won");
+    }
+
+    /// A process that ends after two prompts leaves its turns behind: the next
+    /// one goes on with the third.
+    #[test]
+    fn a_race_of_lending_goes_on_in_the_next_process() {
+        let host = crate::backend::cpu_device();
+        let key = format!("lend-restart-{}", std::process::id());
+        let process = |prompts: usize| -> Vec<bool> {
+            let g = Toy::routed().graph(&host);
+            let pool = pool_of(&g).expect("experts");
+            (0..prompts)
+                .map(|_| {
+                    pool.lend_by_clock(4096, &key, || {
+                        std::thread::sleep(std::time::Duration::from_millis(if pool.lends() { 60 } else { 10 }));
+                        pool.lends()
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(process(2), [false, false]);
+        assert_eq!(process(3), [false, true, true], "a first prompt tries nothing, then the other two ways");
+        assert_eq!(process(3), [false; 3], "they were far behind");
+    }
+
+    /// A request that stops a tune in the middle of a prompt finds the split
+    /// model as it was: the same experts on the card, no more memory kept
+    /// free, nothing lent.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    #[cfg(feature = "cuda")]
+    fn gpu_a_stopped_prompt_leaves_a_split_model_as_it_was() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        static AFTER: AtomicUsize = AtomicUsize::new(0);
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        let id = format!("stopped-prompt-{}", std::process::id());
+        let path = Toy::routed().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+        let g = &mut stored.graph;
+        place(g, &id, &card).expect("placed");
+        let pool = pool_of(g).expect("experts");
+        // One expert of every layer works at home.
+        with(g, |_, st| {
+            let t = st.parts.len();
+            for l in 0..pool.num_layers() {
+                let on: Vec<u16> = (1..pool.row_len(l)).filter_map(|e| u16::try_from(e).ok()).collect();
+                on_stream(st.stream, || pool.set_resident(l, &on, &st.device)).expect("room for a toy");
+                st.held[t + l] = Some((0, on));
+            }
+        })
+        .expect("placed");
+        assert!(placed(g) && (0..pool.num_layers()).all(|l| pool.away(l, &card)));
+        let state = |g: &Graph| {
+            let slot = lock(g);
+            let st = slot.as_ref().expect("placed");
+            let on: Vec<Vec<bool>> = (0..pool.num_layers()).map(|l| (0..pool.row_len(l)).map(|e| pool.bank(l).is_some_and(|b| b.slot(e).is_some())).collect()).collect();
+            (on, st.held.clone(), st.reserve, pool.lends())
+        };
+        let logits = |g: &Graph| {
+            use crate::models::CausalLm as _;
+            g.forward(&[3, 14, 15, 9, 2, 6], 0, &mut g.new_cache(), &card).into_data().convert::<f32>().try_into_vec::<f32>().expect("read back")
+        };
+        // Every way to lend had a turn: the next prompt lends again.
+        let [_, _, want] = [logits(g), logits(g), logits(g)];
+        let before = state(g);
+        assert!(before.0.iter().flatten().any(|on| *on));
+        // The chat arrives at the first node, or a few further on.
+        for after in [0, 1, 3] {
+            ASKED.store(0, SeqCst);
+            AFTER.store(after, SeqCst);
+            let out = crate::init::interruptible(|| ASKED.fetch_add(1, SeqCst) >= AFTER.load(SeqCst), || logits(g));
+            assert!(out.is_none(), "it was stopped");
+            assert_eq!(state(g), before);
+        }
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(logits(g).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
     }
 
     /// One request that found the card full of something else does not cost
@@ -2233,9 +2437,9 @@ mod memory_tests {
         let Some(gpu) = crate::auto::accelerator(&host) else { return };
         crate::backend::tight_memory(&gpu);
         let Some(pools) = gpu.memory_pool_report() else { return };
-        let g = crate::onboard::toys::Toy::plain().graph(&host);
+        let g = Toy::plain().graph(&host);
         let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);
-        assert!(reserve(&g, IDLE_CTX, &gpu, 0) >= largest);
-        assert_eq!(reserve(&g, IDLE_CTX, &gpu, 1 << 50), 1 << 50, "never less than was seen");
+        assert!(reserve(&g, IDLE_CTX, PIECE, &gpu, 0) >= largest);
+        assert_eq!(reserve(&g, IDLE_CTX, PIECE, &gpu, 1 << 50), 1 << 50, "never less than was seen");
     }
 }

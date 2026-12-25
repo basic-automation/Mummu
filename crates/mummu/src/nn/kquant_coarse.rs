@@ -294,8 +294,15 @@ impl Site {
     /// this site does not run natively on the host or has nothing to save.
     fn coarse(&self) -> Option<(&KQuantWeight, Arc<Coarse>)> {
         let w = self.host_native().filter(|w| saves(w))?;
-        let mut slot = self.coarse.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        Some((w, Arc::clone(slot.get_or_insert_with(|| Arc::new(Coarse::of(w))))))
+        let slot = || self.coarse.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = slot().clone();
+        // Made outside the lock, as [`Site::materialized`] is and why.
+        let c = kept.unwrap_or_else(|| {
+            let c = Arc::new(Coarse::of(w));
+            let mut slot = slot();
+            if self.is_native() { Arc::clone(slot.get_or_insert(c)) } else { c }
+        });
+        Some((w, c))
     }
 
     /// Free the copy; the next [`Self::coarse`] makes it again.

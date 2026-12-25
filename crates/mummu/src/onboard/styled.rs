@@ -424,7 +424,7 @@ fn qconv(c: &MoeLayer<Conv>, w: &[f32], b: Option<&[f32]>, amax: Option<&[f32]>)
 impl ResStack {
     /// The channel experts of pair `j`, if it was calibrated for them.
     fn experts(&self, j: usize) -> Option<&ConvMoe> {
-        self.moe[j].as_ref().map(|m| m.built.get_or_init(|| self.build_moe(j, m.spec.clone())))
+        self.moe[j].as_ref().map(|m| crate::init::once(&m.built, || self.build_moe(j, m.spec.clone())))
     }
 
     /// Build the channel experts now, not in the run that first drops some.
