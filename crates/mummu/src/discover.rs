@@ -4,17 +4,17 @@
 //! What a model is comes from its own header, never from its name: whatever
 //! [`crate::onboard`] takes is found, and what it does not take is kept with
 //! the reason ([`Refused`]). A header is read once and again only when a file
-//! in the folder changed (name, size or time), so looking on every request
+//! in the folder changed (name, size, time, or which file it is), so looking on every request
 //! costs a directory listing.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
 
 use crate::gguf::{GgufFile, GgufValue};
 use crate::onboard::features::{Features, Output};
 use crate::registry::{Architecture, FileFacts, ModelSpec, WeightFormat};
+use crate::source::Stamp;
 use crate::tok_config::{SpecialToken, TokenizerConfig};
 
 /// Something in the models folder that is a model, and cannot be served.
@@ -31,18 +31,19 @@ enum Found {
     Nothing,
 }
 
-/// Every file that says what the folder holds: name, bytes, time.
-type Stamp = Vec<(String, u64, Option<SystemTime>)>;
-type Entry = Arc<Mutex<Option<(Stamp, Found)>>>;
+/// Every file that says what the folder holds: name, bytes, and whether it
+/// is still the same file.
+type Files = Vec<(String, u64, Stamp)>;
+type Entry = Arc<Mutex<Option<(Files, Found)>>>;
 
 static SEEN: Mutex<Option<HashMap<PathBuf, Entry>>> = Mutex::new(None);
 
 /// The files of `dir` that matter, sorted by name. Links are followed;
 /// hidden files (a download's or a copy's) and unfinished ones, which end in
 /// `.part` or `.tmp`, are not here.
-fn stamp(dir: &Path) -> Stamp {
+fn files(dir: &Path) -> Files {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Stamp = entries
+    let mut out: Files = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
@@ -51,7 +52,7 @@ fn stamp(dir: &Path) -> Stamp {
                 return None;
             }
             let m = std::fs::metadata(e.path()).ok().filter(std::fs::Metadata::is_file)?;
-            Some((name, m.len(), m.modified().ok()))
+            Some((name, m.len(), Stamp::of(&m)))
         })
         .collect();
     out.sort();
@@ -97,7 +98,7 @@ fn look(dir: &Path, name: &str) -> Found {
     // Held over the read: whoever asks meanwhile waits for it instead of
     // reading the same header beside it.
     let mut entry = entry.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = stamp(dir);
+    let now = files(dir);
     if let Some((then, found)) = entry.as_ref()
         && *then == now
     {
@@ -133,7 +134,7 @@ pub(crate) fn shard(file: &str) -> Option<(&str, u32)> {
 
 /// The model's GGUF among `files`, and its bytes over all shards; of several
 /// models the largest.
-fn main_gguf(files: &Stamp) -> Result<Option<(String, u64)>, String> {
+fn main_gguf(files: &Files) -> Result<Option<(String, u64)>, String> {
     let mut sets: Vec<(String, Option<String>, u64)> = Vec::new();
     for (file, bytes, _) in files.iter().filter(|(f, ..)| f.ends_with(".gguf") && !is_tower(f)) {
         let (set, first) = shard(file).map_or((file.as_str(), true), |(set, n)| (set, n == 1));
@@ -151,7 +152,7 @@ fn main_gguf(files: &Stamp) -> Result<Option<(String, u64)>, String> {
 }
 
 /// The model in `dir`; `None`: there is none.
-fn read(dir: &Path, name: &str, files: &Stamp) -> Result<Option<ModelSpec>, String> {
+fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, String> {
     let has = |f: &str| files.iter().any(|(n, ..)| n == f);
     let spec = |architecture, format, bytes, file| ModelSpec {
         name: name.to_owned(),
@@ -408,6 +409,20 @@ mod tests {
         assert_eq!(root.find("m").unwrap().family(), "another-name");
         std::fs::remove_dir_all(root.0.join("m")).unwrap();
         assert!(root.find("m").is_none());
+    }
+
+    /// Neither its size nor its time says that a file is another one.
+    #[test]
+    fn a_file_of_the_same_size_and_time_is_seen_to_be_another() {
+        let root = Root::new("twin");
+        let time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        for arch in ["zorblax", "blaxzor"] {
+            root.put("m", "m.part", &file(Toy::plain(), arch, |g| g));
+            let part = root.0.join("m/m.part");
+            std::fs::File::options().write(true).open(&part).unwrap().set_modified(time).unwrap();
+            std::fs::rename(&part, root.0.join("m/m.gguf")).unwrap();
+            assert_eq!(root.find("m").unwrap().family(), arch);
+        }
     }
 
     #[test]
