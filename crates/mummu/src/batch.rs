@@ -338,7 +338,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             }
         }
         if let (Some(store), Some(r)) = (reuse, recorder) {
-            store.keep(prompt_ids, r.points);
+            store.keep(prompt_ids, r.points());
         }
         let logits = logits.expect("a non-empty prompt");
         let state = Arc::clone(self.state.as_ref().expect("make_room built the state"));

@@ -435,7 +435,7 @@ where
     )
     .await;
     if let (Some(store), Some(r)) = (reuse, recorder) {
-        store.keep(prompt_ids, r.points);
+        store.keep(prompt_ids, r.points());
     }
     out
 }

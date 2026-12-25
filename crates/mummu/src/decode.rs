@@ -899,7 +899,7 @@ where
         last.expect("non-empty prompt")
     };
     if let (Some(store), Some(r)) = (reuse, recorder.take()) {
-        store.keep(prompt_ids, r.points);
+        store.keep(prompt_ids, r.points());
     }
     let vocab = logits.dims()[1];
     let accept = match accept {

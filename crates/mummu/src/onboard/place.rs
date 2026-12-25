@@ -323,7 +323,7 @@ impl State {
     /// Bytes that have to stay free beside the weights now: the guard, and
     /// what requests have not taken of their reserve yet.
     fn keep_free(&self) -> Option<u64> {
-        let (total, free) = card()?;
+        let (total, free) = card_without_kept()?;
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
         Some(total / GUARD_SHARE + self.beside + self.reserved().saturating_sub(used_since))
     }
@@ -353,7 +353,7 @@ impl State {
         if self.hosted() {
             return Some(0);
         }
-        Some((card()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
+        Some((card_without_kept()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
     }
 
     /// The room weights may arrive in: the least of the last [`SETTLED`].
@@ -417,6 +417,12 @@ impl State {
 /// (Qwen4-35B). What is to be counted is handed back first ([`crate::backend::return_memory`]).
 fn card() -> Option<(u64, u64)> {
     crate::vram::memory().map(|m| (m.total, m.free))
+}
+
+/// [`card`] were every kept state dropped ([`drop_kept`]). Counted as part of
+/// a request's memory, they ate the reserve and the next long prompt failed.
+fn card_without_kept() -> Option<(u64, u64)> {
+    card().map(|(total, free)| (total, free + crate::reuse::kept_bytes(true)))
 }
 
 /// The run device as [`Devices`].
@@ -1549,10 +1555,35 @@ pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return false };
     let need = pages(&st.device).max(1);
+    let free = || card().map_or(0, |c| c.1);
+    let before = free();
+    if drop_kept(st, true, |_| free() < before + need) && free() >= before + need {
+        return true;
+    }
     st.reserve += need;
     let sent = pool_of(g).is_some_and(|pool| send_home(st, &pool, need));
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
     sent
+}
+
+/// Kept states go before weights do: without one a chat's next prompt is read
+/// again, without an expert every token is slower. They go oldest first while
+/// `short` says so. Whether any went.
+fn drop_kept(st: &State, newest: bool, short: impl Fn(&State) -> bool) -> bool {
+    let mut any = false;
+    while short(st) && crate::reuse::drop_oldest(newest) {
+        any = true;
+        crate::backend::return_memory(&st.device);
+        on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    }
+    any
+}
+
+/// Do the weights and the kept states that can go ([`crate::reuse::kept_bytes`])
+/// hold more than the card has room for?
+fn too_full(st: &State, newest: bool) -> bool {
+    let kept = crate::reuse::kept_bytes(newest);
+    kept > 0 && st.room().is_some_and(|r| st.held_bytes() + kept > r)
 }
 
 /// Drop the device copies of the experts that cost least to lose, `need`
@@ -1883,6 +1914,10 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
         }
         st.clean += 1;
         grow(g, st, ctx);
+        // The state used last stays: this request may go on from it.
+        if st.racing.is_none() {
+            drop_kept(st, false, |st| too_full(st, false));
+        }
         let before = trunk_held(st);
         if let Some(room) = st.room().filter(|r| st.racing.is_none() && st.held_bytes() > *r) {
             give_back(g, st, room);
@@ -1902,12 +1937,13 @@ fn grow(g: &Graph, st: &mut State, ctx: usize) {
 /// [`before_request`] from inside a forward, where only experts can move:
 /// the trunk's state for this request is on its devices already.
 pub(super) fn make_room(g: &Graph, ctx: usize) {
-    if ctx <= IDLE_CTX {
-        return;
-    }
     let mut slot = lock(g);
-    let (Some(st), Some(pool)) = (slot.as_mut(), pool_of(g)) else { return };
+    let Some(st) = slot.as_mut() else { return };
     grow(g, st, ctx);
+    if st.racing.is_none() && drop_kept(st, true, |st| too_full(st, true)) {
+        eprintln!("[mummu] placement: a {ctx}-token context needs the room, kept prompts were dropped");
+    }
+    let Some(pool) = pool_of(g).filter(|_| ctx > IDLE_CTX) else { return };
     let Some(room) = st.room().filter(|r| st.held_bytes() > *r) else { return };
     let need = st.held_bytes() - room;
     send_home(st, &pool, need);
