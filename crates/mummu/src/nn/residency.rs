@@ -281,8 +281,26 @@ impl ExpertPool {
         (0..self.row_len(layer)).take_while(|&e| self.home(layer, e).view_ranges().is_none()).count()
     }
 
+    /// Say how much of a card's memory is kept for prompts (0: all that is
+    /// free).
+    pub(crate) fn keep_for_prompts(&self, bytes: u64) {
+        self.kept.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes a prompt may still take on `device`: of what is kept for it, the
+    /// part it does not use yet. Taking what is free beyond that would be
+    /// measured as what prompts need, and the next plan would keep it empty
+    /// at the cost of weights.
+    fn prompt_room(&self, device: &Device) -> Option<u64> {
+        let free = crate::vram::available_on(device)?;
+        match (self.kept.load(Ordering::Relaxed), crate::backend::transient_in_use(device)) {
+            (0, _) | (_, None) => Some(free),
+            (kept, Some(used)) => Some(free.min(kept.saturating_sub(used))),
+        }
+    }
+
     /// Tokens of a prompt that go through `layer`'s experts at once on
-    /// `device`: what half of the memory free there holds of their routed
+    /// `device`: what half of [`Self::prompt_room`] holds of their routed
     /// rows, `k` a token. Through the tiles those are the experts' f16
     /// activations and answers; expert by expert the rows are gathered too.
     #[must_use]
@@ -291,7 +309,7 @@ impl ExpertPool {
         let row = if crate::flex::switches::lossy_prefill() > 0 { 2 * (wide + hidden) } else { 4 * (3 * wide + 2 * hidden) };
         // The layer's own rows in and out, and the router's logits.
         let token = k * row + 4 * (4 * hidden + self.routed_len(layer));
-        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
+        let free = self.prompt_room(device).map_or(0, |m| m / 2);
         usize::try_from(free / token.max(1) as u64).unwrap_or(usize::MAX)
     }
 
@@ -440,8 +458,8 @@ impl ExpertPool {
         // A third of an expert's bytes is about one of its three products.
         let slice = crate::backend::largest_slice(device).map_or(u64::MAX, |s| 3 * s / largest / 2);
         // The copies share the room with the batch's own tensors, those of
-        // the copies before them among them: half of what is free now.
-        let room = crate::vram::available_on(device).map_or(u64::MAX, |m| m / 2 / largest);
+        // the copies before them among them: half of what it has left.
+        let room = self.prompt_room(device).map_or(u64::MAX, |m| m / 2 / largest);
         if room == 0 {
             return None;
         }
