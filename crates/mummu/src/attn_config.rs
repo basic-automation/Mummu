@@ -177,6 +177,12 @@ impl RopeScaling {
         Ok(Some((divide.into_iter().map(|v| v as f32).collect(), gain as f32)))
     }
 
+    /// Every position divided by `factor`.
+    #[must_use]
+    pub fn linear(factor: f64) -> Self {
+        Self { rope_type: Some("linear".into()), factor: Some(factor), ..Self::default() }
+    }
+
     /// Read `<arch>.rope.scaling.*` out of a GGUF header. `None` when the
     /// header declares no scaling at all — llama.cpp omits the keys for an
     /// unscaled model rather than writing `"none"`.
