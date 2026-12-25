@@ -61,10 +61,9 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
 /// The same on an accelerator, where every piece costs the host another walk
-/// of launches. Raced up to the pieces the decode drivers feed
-/// ([`crate::auto::BatchRace`]): wider than the first of these only beside
-/// weights that stayed on the host, so a model wholly on the card has nothing
-/// to race. (512 lost to 1024 on qwen2.5, LFM2.5 and `OLMoE`.)
+/// of launches. Raced ([`crate::auto::BatchRace`]) up to the widest the free
+/// memory has room for beside a model that is wholly on the card. (512 lost
+/// to 1024 on qwen2.5, LFM2.5 and `OLMoE`.)
 pub const DEVICE_BATCH_STEPS: [usize; 3] = [1024, 2048, 4096];
 
 /// The prompt micro-batch before auto has raced one.
