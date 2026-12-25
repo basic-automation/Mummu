@@ -1266,16 +1266,18 @@ impl LmSample {
         if more.len() <= chunk {
             // Going exact and back can be dear (a precision knob rebuilds
             // every weight): once, for all the chunks a judgement may use.
-            let mut drawn = Err(String::new());
+            let mut drawn = Ok(Err(String::new()));
             // Caught here so `exact` always puts the knobs back.
             exact(&mut || {
                 let rest = more.len()..JUDGE_CHUNKS;
                 drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     rest.map(|c| self.draw_chunk(m, c, device)).collect::<Result<Vec<_>, _>>()
-                }))
-                .unwrap_or_else(|_| Err("drawing a judge chunk panicked".into()));
+                }));
             });
-            more.extend(drawn?);
+            more.extend(drawn.map_err(|p| {
+                drop(crate::init::not_cancelled(p));
+                "drawing a judge chunk panicked".to_string()
+            })??);
         }
         let c = &more[chunk];
         if part == 1 {
