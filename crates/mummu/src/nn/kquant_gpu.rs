@@ -574,7 +574,7 @@ pub trait KQuantGpuOps: Backend {
 }
 
 #[cfg(feature = "cuda")]
-mod cube_impl {
+pub(super) mod cube_impl {
     use super::{KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -592,7 +592,7 @@ mod cube_impl {
     /// `pos[i]` within the block. 8 values for the 256-blocks (lane in
     /// 0..32), 4 for Q8_0 (lane in 0..8).
     #[cube]
-    fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
+    pub(in crate::nn) fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
         if comptime!(code == 0 || code == 1) {
             let d = f32::reinterpret(w[blk]);
             let dmin = f32::reinterpret(w[blk + 1]);
@@ -1294,6 +1294,14 @@ mod cube_impl {
             rows,
             unroll,
         );
+    }
+
+    /// [`launch_gemv3`] for [`crate::nn::framed_gpu`]: `rows` per workgroup,
+    /// `unroll` blocks per step.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::nn) fn launch_heads<R: CubeRuntime>(x: &CubeTensor<R>, w: &[CubeTensor<R>; 6], outs: &[CubeTensor<R>; 3], codes: [u32; 3], has: u32, rows: u32, unroll: u32, vec4: bool) {
+        let config = rows | (unroll << CFG_UNROLL_SHIFT) | if vec4 { CFG_VEC4 } else { 0 };
+        launch_gemv3(x, w, outs, codes[0] | (codes[1] << 4) | (codes[2] << 8), has, config);
     }
 
     /// One [`kq_moe_kernel`] launch.

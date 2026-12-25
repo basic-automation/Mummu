@@ -12,7 +12,7 @@
 //! - [`attention_step`]: `RoPE` on the new q/k, the KV write, and
 //!   `softmax(q·kᵀ·scale)·v` over the keys at or before each slot's
 //!   position. The position is read on the device, so the masked tail of a
-//!   bucket is never visited.
+//!   bucket is never visited. RMS norms of the new q/k go in as well.
 //! - [`conv_step`]: a gated short conv's step: gate, window roll, the taps'
 //!   weighted sum, output gate.
 //! - [`add_norm`]: a residual add and the RMS norm that reads it.
@@ -49,7 +49,9 @@ pub fn attention_supported(device: &Device, hd: usize, group: usize, dtype: DTyp
 /// `cos`/`sin [k, 1, 1, rope]`, `positions [k]`, cache `[slots, nkv, cap,
 /// hd]` → the attended heads `[k, nh·hd]` and the cache with row
 /// `positions[s]` of slot `s` written. `len`: the bucket (no position is at
-/// or past it). All floats f32 (see [`attention_supported`]).
+/// or past it). All floats f32 (see [`attention_supported`]). `norms`: the
+/// q and the k RMS norm still to be done, each over a head or, with a weight
+/// that wide, over all heads of a slot.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn attention_step(
@@ -61,11 +63,21 @@ pub fn attention_step(
     positions: &Tensor<1, Int>,
     cache: (Tensor<4>, Tensor<4>),
     len: usize,
+    norms: Option<[&burn::nn::RmsNorm; 2]>,
 ) -> (Tensor<2>, (Tensor<4>, Tensor<4>)) {
     // What the kernel takes on trust (it binds raw buffers).
     debug_assert_eq!(positions.dtype(), DType::I32, "attention_step: positions are read as i32");
     debug_assert!(len <= cache.0.dims()[2], "attention_step: bucket {len} past the cache {:?}", cache.0.dims());
     debug_assert!(cos.dims() == sin.dims() && cos.dims()[3] <= q.dims()[3], "attention_step: rope {:?} for head {:?}", cos.dims(), q.dims());
+    if let Some(n) = norms {
+        let hd = q.dims()[3];
+        for (n, heads) in n.iter().zip([q.dims()[1], k_new.dims()[1]]) {
+            let width = n.gamma.dims()[0];
+            assert!(width == hd || width == heads * hd, "q/k norm width {width} for {heads} heads of {hd}");
+        }
+    }
+    // Without a norm the kernels never read its weight.
+    let gamma = |i: usize| norms.map_or_else(|| cos.clone().reshape([-1]), |n| n[i].gamma.val().cast(burn::tensor::FloatDType::F32));
     let (out, kc, vc) = <burn::backend::Dispatch as StepGpuOps>::attention_step(
         q.into_dispatch(),
         k_new.into_dispatch(),
@@ -75,6 +87,9 @@ pub fn attention_step(
         positions.clone().into_dispatch(),
         cache.0.into_dispatch(),
         cache.1.into_dispatch(),
+        gamma(0).into_dispatch(),
+        gamma(1).into_dispatch(),
+        norms.map(|n| n.map(|n| n.epsilon as f32)),
         len,
     );
     (Tensor::from_dispatch(out), (Tensor::from_dispatch(kc), Tensor::from_dispatch(vc)))
@@ -125,6 +140,9 @@ pub trait StepGpuOps: Backend {
         positions: IntTensor<Self>,
         kc: FloatTensor<Self>,
         vc: FloatTensor<Self>,
+        gq: FloatTensor<Self>,
+        gk: FloatTensor<Self>,
+        eps: Option<[f32; 2]>,
         len: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
     /// See [`conv_step`].
@@ -134,8 +152,9 @@ pub trait StepGpuOps: Backend {
 }
 
 #[cfg(feature = "cuda")]
-mod cube_impl {
+pub(super) mod cube_impl {
     use super::StepGpuOps;
+    use crate::nn::kquant_gpu::KQuantGpuOps;
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
@@ -145,18 +164,56 @@ mod cube_impl {
     /// Below any score, yet finite: `exp(NEG - m)` is 0, never `0·∞`.
     const NEG: f32 = -1.0e30;
 
-    /// Dim `d` of `x`'s head at `base`, rotated by the slot's `RoPE` row.
+    /// Dim `d` of `x`'s head at `base`, rotated by the slot's `RoPE` row;
+    /// `normed`: times its weight in `gamma` first, where the head starts at
+    /// `gbase`.
     #[cube]
-    fn rotated(x: &Tensor<f32>, cos: &Tensor<f32>, sin: &Tensor<f32>, base: usize, rbase: usize, d: usize, rope: usize) -> f32 {
-        let v = x[base + d];
+    #[allow(clippy::too_many_arguments)]
+    fn rotated(
+        x: &Tensor<f32>,
+        cos: &Tensor<f32>,
+        sin: &Tensor<f32>,
+        gamma: &Tensor<f32>,
+        base: usize,
+        rbase: usize,
+        gbase: usize,
+        d: usize,
+        rope: usize,
+        #[comptime] normed: bool,
+    ) -> f32 {
+        let mut v = x[base + d];
+        if comptime!(normed) {
+            v *= gamma[gbase + d];
+        }
         let half = rope / 2;
         let mut y = v;
-        if d < half {
-            y = v * cos[rbase + d] - x[base + d + half] * sin[rbase + d];
-        } else if d < rope {
-            y = v * cos[rbase + d] + x[base + d - half] * sin[rbase + d];
+        if d < rope {
+            let mut other = d + half;
+            let mut sign = f32::new(-1.0);
+            if d >= half {
+                other = d - half;
+                sign = f32::new(1.0);
+            }
+            let mut o = x[base + other];
+            if comptime!(normed) {
+                o *= gamma[gbase + other];
+            }
+            y = v * cos[rbase + d] + sign * o * sin[rbase + d];
         }
         y
+    }
+
+    /// 1 over the RMS of the `n` values of `x` from `from` on.
+    #[cube]
+    fn per_rms(x: &Tensor<f32>, from: usize, n: usize, eps: f32) -> f32 {
+        let mut sq = 0.0f32;
+        let mut i = usize::cast_from(UNIT_POS_X);
+        while i < n {
+            let v = x[from + i];
+            sq += v * v;
+            i += 32;
+        }
+        1.0f32 / f32::sqrt(plane_sum(sq) / f32::cast_from(n) + eps)
     }
 
     /// One KV head of one slot (`CUBE_POS_Y`), one of `splits` interleaved
@@ -183,12 +240,17 @@ mod cube_impl {
         vc: &mut Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
         ml: &mut Tensor<f32>,
+        gq: &Tensor<f32>,
+        gk: &Tensor<f32>,
+        eps_q: f32,
+        eps_k: f32,
         scale: f32,
         rope: u32,
         heads: u32,
         splits: u32,
         #[comptime] hd: u32,
         #[comptime] group: u32,
+        #[comptime] normed: bool,
         #[comptime] planes: u32,
         #[comptime] whole: bool,
         #[comptime] unroll: u32,
@@ -215,18 +277,34 @@ mod cube_impl {
         #[unroll]
         for g in 0..g_n {
             let base = slot * q.stride(0) + (head * g_n + g) * q.stride(1);
+            let mut gbase = 0usize;
+            let mut by = scale;
+            if comptime!(normed) {
+                // The heads of a slot lie one behind the other.
+                let n = gq.shape(0);
+                let at = (head * g_n + g) * hd_u;
+                gbase = at % n;
+                by *= per_rms(q, base - gbase, n, eps_q);
+            }
             #[unroll]
             for i in 0..w {
-                qr[g * w + i] = rotated(q, cos, sin, base, rbase, d0 + i, rope) * scale;
+                qr[g * w + i] = rotated(q, cos, sin, gq, base, rbase, gbase, d0 + i, rope, normed) * by;
             }
         }
         let kbase = slot * k_new.stride(0) + head * k_new.stride(1);
         let vbase = slot * v_new.stride(0) + head * v_new.stride(1);
         let mut kn = Vector::<f32, N>::empty();
         let mut vn = Vector::<f32, N>::empty();
+        let mut gbase = 0usize;
+        let mut by = 1.0f32;
+        if comptime!(normed) {
+            let n = gk.shape(0);
+            gbase = head * hd_u % n;
+            by = per_rms(k_new, kbase - gbase, n, eps_k);
+        }
         #[unroll]
         for i in 0..w {
-            kn.insert(i, rotated(k_new, cos, sin, kbase, sbase, d0 + i, rope));
+            kn.insert(i, rotated(k_new, cos, sin, gk, kbase, sbase, gbase, d0 + i, rope, normed) * by);
             vn.insert(i, v_new[vbase + d0 + i]);
         }
 
@@ -394,10 +472,15 @@ mod cube_impl {
         kc: &mut Tensor<Vector<f32, N>>,
         vc: &mut Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
+        gq: &Tensor<f32>,
+        gk: &Tensor<f32>,
+        eps_q: f32,
+        eps_k: f32,
         scale: f32,
         rope: u32,
         #[comptime] hd: u32,
         #[comptime] group: u32,
+        #[comptime] normed: bool,
         #[comptime] len: u32,
     ) {
         let hd_u = comptime!(hd as usize);
@@ -422,9 +505,18 @@ mod cube_impl {
         #[unroll]
         for g in 0..g_n {
             let base = slot * q.stride(0) + (head * g_n + g) * q.stride(1);
+            let mut gbase = 0usize;
+            let mut by = scale;
+            if comptime!(normed) {
+                // The heads of a slot lie one behind the other.
+                let n = gq.shape(0);
+                let at = (head * g_n + g) * hd_u;
+                gbase = at % n;
+                by *= per_rms(q, base - gbase, n, eps_q);
+            }
             #[unroll]
             for i in 0..w {
-                qr[g * w + i] = rotated(q, cos, sin, base, rbase, d0 + i, rope) * scale;
+                qr[g * w + i] = rotated(q, cos, sin, gq, base, rbase, gbase, d0 + i, rope, normed) * by;
             }
         }
         let kbase = slot * kc.stride(0) + head * kc.stride(1);
@@ -438,9 +530,16 @@ mod cube_impl {
         if plane == 0 {
             let mut kn = Vector::<f32, N>::empty();
             let mut vn = Vector::<f32, N>::empty();
+            let mut gbase = 0usize;
+            let mut by = 1.0f32;
+            if comptime!(normed) {
+                let n = gk.shape(0);
+                gbase = head * hd_u % n;
+                by = per_rms(k_new, nk - gbase, n, eps_k);
+            }
             #[unroll]
             for i in 0..w {
-                kn.insert(i, rotated(k_new, cos, sin, nk, sbase, d0 + i, rope));
+                kn.insert(i, rotated(k_new, cos, sin, gk, nk, sbase, gbase, d0 + i, rope, normed) * by);
                 vn.insert(i, v_new[nv + d0 + i]);
             }
             kc[(kbase + pos * krow + d0) / w] = kn;
@@ -673,11 +772,14 @@ mod cube_impl {
         }
     }
 
+    /// Added to the unroll: the q/k norms in launches of their own.
+    const APART: u32 = 256;
     /// (planes, splits, unroll); [`PHASES`] for [`attention_phases_kernel`].
     type Config = (u32, u32, u32);
     const PHASES: Config = (32, 0, 4);
-    /// Device, head dim, group, KV heads stepped, bucket.
-    type Key = (String, usize, usize, usize, usize);
+    /// Device, head dim, group, KV heads stepped, bucket, widths of the q/k
+    /// norms (0: none).
+    type Key = (String, usize, usize, usize, usize, [usize; 2]);
 
     /// Positions a race steps through, evenly over those a bucket of `len`
     /// keys serves: a shorter one has served the lower half, but for the
@@ -701,8 +803,8 @@ mod cube_impl {
         if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
-        let (device, hd, group, heads, len) = key;
-        let shape = launch::Shape { kernel: "attention-step-v2", device, dims: [hd, group, heads, len, 0, 0, 0, 0] };
+        let (device, hd, group, heads, len, norms) = key;
+        let shape = launch::Shape { kernel: "attention-step-v2", device, dims: [hd, group, heads, len, norms[0], norms[1], 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
             // Splitting a head's keys over more workgroups is a launch
             // argument, no new kernel past the first. All in one race, in
@@ -713,13 +815,19 @@ mod cube_impl {
             let single = [8u32, 16, 32].into_iter().flat_map(|planes| [1u32, 2, 4, 8, 16, 32].map(|splits| (planes, splits)));
             let spread = single.filter(|&(planes, splits)| splits == 1 || (planes * splits) as usize <= len);
             let all = phases.into_iter().chain(spread.flat_map(|(planes, splits)| [1u32, 4].map(|unroll| (planes, splits, unroll))));
+            let apart = [0, APART].into_iter().take(if norms == [0; 2] { 1 } else { 2 });
+            let all = all.flat_map(|(planes, splits, unroll)| apart.clone().map(move |a| (planes, splits, unroll + a)));
             let (best, ms) = t.fastest(all.map(Into::into), RUNS, &|c| run(c.into()), &|| {
                 let _ = cubecl::future::block_on(client.sync());
             })?;
             let best = (Config::from(best), ms);
             eprintln!(
-                "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
-                best.0.0, best.0.1, best.0.2, best.1
+                "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight{} at {:.3} ms",
+                best.0.0,
+                best.0.1,
+                best.0.2 % APART,
+                if best.0.2 >= APART { ", q/k norms apart" } else { "" },
+                best.1
             );
             Some((best.0.into(), best.1))
         };
@@ -744,13 +852,25 @@ mod cube_impl {
         cos: CubeTensor<R>,
         sin: CubeTensor<R>,
         out: CubeTensor<R>,
+        gq: CubeTensor<R>,
+        gk: CubeTensor<R>,
+        /// The q/k norms' epsilons, where there are norms.
+        eps: Option<[f32; 2]>,
         len: usize,
     }
 
     impl<R: CubeRuntime> Step<R> {
         fn launch(&self, (planes, splits, unroll): Config, positions: &CubeTensor<R>, kc: &CubeTensor<R>, vc: &CubeTensor<R>) {
-            let Self { q, k_new, v_new, cos, sin, out, len } = self;
+            let Self { q, k_new, v_new, cos, sin, out, gq, gk, eps, len } = self;
             let len = *len;
+            let (mut q, mut k_new, mut eps) = (q.clone(), k_new.clone(), *eps);
+            if unroll >= APART {
+                let [a, b] = eps.take().expect("only norms go apart");
+                q = normed(&q, gq, a);
+                k_new = normed(&k_new, gk, b);
+            }
+            let unroll = unroll % APART;
+            let (norms, [eps_q, eps_k]) = (eps.is_some(), eps.unwrap_or([0.0; 2]));
             let [k, nh, _, hd] = q.meta.shape().dims::<4>();
             let nkv = kc.meta.shape()[1];
             let rope = cos.meta.shape()[3];
@@ -773,10 +893,15 @@ mod cube_impl {
                     kc.clone().into_tensor_arg(),
                     vc.clone().into_tensor_arg(),
                     out.clone().into_tensor_arg(),
+                    gq.clone().into_tensor_arg(),
+                    gk.clone().into_tensor_arg(),
+                    eps_q,
+                    eps_k,
                     scale,
                     rope as u32,
                     hd as u32,
                     group as u32,
+                    norms,
                     len as u32,
                 );
                 return;
@@ -806,12 +931,17 @@ mod cube_impl {
                 vc.clone().into_tensor_arg(),
                 part.clone().into_tensor_arg(),
                 ml.clone().into_tensor_arg(),
+                gq.clone().into_tensor_arg(),
+                gk.clone().into_tensor_arg(),
+                eps_q,
+                eps_k,
                 scale,
                 rope as u32,
                 heads as u32,
                 splits,
                 hd as u32,
                 group as u32,
+                norms,
                 planes,
                 splits == 1,
                 unroll,
@@ -832,13 +962,46 @@ mod cube_impl {
         }
     }
 
+    /// `heads [k, n, 1, hd]`, one behind the other, normed `gamma`'s width at
+    /// a time.
+    fn normed<R: CubeRuntime>(heads: &CubeTensor<R>, gamma: &CubeTensor<R>, eps: f32) -> CubeTensor<R> {
+        let shape = heads.meta.shape().clone();
+        let n = gamma.meta.shape()[0];
+        let as_rows = |t: &CubeTensor<R>, shape: Shape| CubeTensor::new_contiguous(t.client.clone(), t.device.clone(), shape, t.handle.clone(), t.dtype);
+        let rows = as_rows(heads, Shape::new([shape.num_elements() / n, n]));
+        let y = into_contiguous(<CubeBackend<R> as KQuantGpuOps>::fused_rms_norm(rows, gamma.clone(), eps));
+        as_rows(&y, shape)
+    }
+
+    /// `t` with every head right behind the one before it.
+    fn packed<R: CubeRuntime>(t: CubeTensor<R>) -> CubeTensor<R> {
+        let [k, n, _, hd] = t.meta.shape().dims::<4>();
+        let s = t.meta.strides();
+        if s[3] == 1 && (n == 1 || s[1] == hd) && (k == 1 || s[0] == n * hd) { t } else { into_contiguous(t) }
+    }
+
     /// `t`, or a copy when somebody else holds its buffer.
-    fn owned<R: CubeRuntime>(t: CubeTensor<R>) -> CubeTensor<R> {
+    pub(in crate::nn) fn owned<R: CubeRuntime>(t: CubeTensor<R>) -> CubeTensor<R> {
         if t.can_mut() && t.is_nonoverlapping() { t } else { t.copy() }
     }
 
     fn cubes(units: usize, per: usize) -> CubeCount {
         CubeCount::Static(u32::try_from(units.div_ceil(per)).expect("units fit u32"), 1, 1)
+    }
+
+    /// One [`conv_step_kernel`] launch, `window` rolled in place.
+    pub(in crate::nn) fn launch_conv_step<R: CubeRuntime>(bcx: &CubeTensor<R>, window: &CubeTensor<R>, taps: &CubeTensor<R>, out: &CubeTensor<R>) {
+        let [k, d] = out.meta.shape().dims::<2>();
+        conv_step_kernel::launch::<R>(
+            &bcx.client,
+            cubes(k * d, 256),
+            CubeDim::new_1d(256),
+            bcx.clone().into_tensor_arg(),
+            window.clone().into_tensor_arg(),
+            taps.clone().into_tensor_arg(),
+            out.clone().into_tensor_arg(),
+            window.meta.shape()[2] as u32,
+        );
     }
 
     impl<R: CubeRuntime> StepGpuOps for CubeBackend<R> {
@@ -851,6 +1014,9 @@ mod cube_impl {
             positions: IntTensor<Self>,
             kc: FloatTensor<Self>,
             vc: FloatTensor<Self>,
+            gq: FloatTensor<Self>,
+            gk: FloatTensor<Self>,
+            eps: Option<[f32; 2]>,
             len: usize,
         ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
             let (kc, vc) = (owned(kc), owned(vc));
@@ -861,8 +1027,11 @@ mod cube_impl {
             let client = q.client.clone();
             let device = q.device.clone();
             let out = empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([k, nh * hd]));
-            let step = Step { q, k_new, v_new, cos, sin, out, len };
-            let key = (format!("{device:?}"), hd, group, heads, len);
+            let (gq, gk) = (into_contiguous(gq), into_contiguous(gk));
+            let (q, k_new) = if eps.is_some() { (packed(q), packed(k_new)) } else { (q, k_new) };
+            let widths = eps.map_or([0; 2], |_| [&gq, &gk].map(|g| g.meta.shape()[0]));
+            let step = Step { q, k_new, v_new, cos, sin, out, gq, gk, eps, len };
+            let key = (format!("{device:?}"), hd, group, heads, len, widths);
             // Every slot at the same position; one tensor a position.
             let raced = {
                 let (client, device, dtype) = (client.clone(), device.clone(), positions.dtype);
@@ -882,12 +1051,12 @@ mod cube_impl {
                 step.launch(c, &p[turn.replace(turn.get() + 1) % RACED], kt, vt);
             };
             let config = config_for(&client, key, &run, || {
-                let like = [&step.q, &step.k_new, &step.v_new, &step.cos, &step.sin, &step.out, &kc, &vc].map(Like::new);
+                let like = [&step.q, &step.k_new, &step.v_new, &step.cos, &step.sin, &step.out, &step.gq, &step.gk, &kc, &vc].map(Like::new);
                 let bytes = like.iter().map(Like::bytes).sum();
                 let raced = raced.clone();
                 let make: MakeRun = Box::new(move || {
-                    let [q, k_new, v_new, cos, sin, out, kc, vc] = like.each_ref().map(Like::make);
-                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len }, raced());
+                    let [q, k_new, v_new, cos, sin, out, gq, gk, kc, vc] = like.each_ref().map(Like::make);
+                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, gq, gk, eps, len }, raced());
                     let turn = std::cell::Cell::new(0);
                     Box::new(move |c| step.launch(c, &p[turn.replace(turn.get() + 1) % RACED], &kc, &vc))
                 });
@@ -900,21 +1069,8 @@ mod cube_impl {
         fn conv_step(bcx: FloatTensor<Self>, window: FloatTensor<Self>, taps: FloatTensor<Self>) -> (FloatTensor<Self>, FloatTensor<Self>) {
             let window = owned(window);
             let [k, d3] = bcx.meta.shape().dims::<2>();
-            let d = d3 / 3;
-            let past = window.meta.shape()[2] as u32;
-            let client = bcx.client.clone();
-            let out = empty_device::<R, f32>(client.clone(), bcx.device.clone(), Shape::new([k, d]));
-            let taps = into_contiguous(taps);
-            conv_step_kernel::launch::<R>(
-                &client,
-                cubes(k * d, 256),
-                CubeDim::new_1d(256),
-                bcx.into_tensor_arg(),
-                window.clone().into_tensor_arg(),
-                taps.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                past,
-            );
+            let out = empty_device::<R, f32>(bcx.client.clone(), bcx.device.clone(), Shape::new([k, d3 / 3]));
+            launch_conv_step(&bcx, &window, &into_contiguous(taps), &out);
             (out, window)
         }
 
@@ -955,7 +1111,7 @@ mod fusion_impl {
     /// Which [`StepGpuOps`] op a stream op re-enters.
     #[derive(Clone, Copy, Debug)]
     enum Kind {
-        Attention { len: usize },
+        Attention { len: usize, eps: Option<[f32; 2]> },
         Conv,
         AddNorm { eps: f32 },
     }
@@ -970,11 +1126,12 @@ mod fusion_impl {
         fn execute(&self, handles: &mut HandleContainer<<B1::FusionRuntime as FusionRuntime>::FusionHandle>) {
             let ins = &self.desc.inputs;
             let outs: Vec<FloatTensor<B1>> = match self.kind {
-                Kind::Attention { len } => {
+                Kind::Attention { len, eps } => {
                     let mut f = |i: usize| handles.get_float_tensor::<B1>(&ins[i]);
                     let (q, k, v, cos, sin, kc, vc) = (f(0), f(1), f(2), f(3), f(4), f(5), f(6));
-                    let positions = handles.get_int_tensor::<B1>(&ins[7]);
-                    let (y, kc, vc) = B1::attention_step(q, k, v, cos, sin, positions, kc, vc, len);
+                    let (gq, gk) = (f(7), f(8));
+                    let positions = handles.get_int_tensor::<B1>(&ins[9]);
+                    let (y, kc, vc) = B1::attention_step(q, k, v, cos, sin, positions, kc, vc, gq, gk, eps, len);
                     vec![y, kc, vc]
                 }
                 Kind::Conv => {
@@ -1020,12 +1177,15 @@ mod fusion_impl {
             positions: IntTensor<Self>,
             kc: FloatTensor<Self>,
             vc: FloatTensor<Self>,
+            gq: FloatTensor<Self>,
+            gk: FloatTensor<Self>,
+            eps: Option<[f32; 2]>,
             len: usize,
         ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
             let client = q.client.clone();
             let shapes = [Shape::new([q.shape[0], q.shape[1] * q.shape[3]]), kc.shape.clone(), vc.shape.clone()];
-            let ins = [q.into_ir(), k_new.into_ir(), v_new.into_ir(), cos.into_ir(), sin.into_ir(), kc.into_ir(), vc.into_ir(), positions.into_ir()];
-            let [y, kc, vc] = register::<B, 3>(&client, "mummu_attention_step", Kind::Attention { len }, &ins, shapes);
+            let ins = [q.into_ir(), k_new.into_ir(), v_new.into_ir(), cos.into_ir(), sin.into_ir(), kc.into_ir(), vc.into_ir(), gq.into_ir(), gk.into_ir(), positions.into_ir()];
+            let [y, kc, vc] = register::<B, 3>(&client, "mummu_attention_step", Kind::Attention { len, eps }, &ins, shapes);
             (y, kc, vc)
         }
 
@@ -1077,16 +1237,38 @@ mod tests {
         let device = crate::backend::cuda_device();
         let int = crate::backend::int_dtype(&device);
         let mut seed = 3u64;
-        for &(nh, nkv, hd, rope, cap, len, pos) in &[
-            (12usize, 2usize, 128usize, 128usize, 512usize, 256usize, [37usize, 255usize]),
-            (16, 4, 64, 64, 256, 256, [0, 130]),
-            (4, 4, 32, 16, 300, 256, [1, 99]),
+        for &(nh, nkv, hd, rope, cap, len, pos, whole) in &[
+            (12usize, 2usize, 128usize, 128usize, 512usize, 256usize, [37usize, 255usize], None),
+            (12, 2, 64, 64, 256, 256, [37, 255], Some(false)),
+            (4, 4, 128, 128, 256, 256, [0, 200], Some(true)),
+            (16, 4, 64, 64, 256, 256, [0, 130], None),
+            (4, 4, 32, 16, 300, 256, [1, 99], Some(false)),
         ] {
             let slots = 2usize;
             let g = nh / nkv;
             let qv = rnd(&mut seed, slots * nh * hd);
             let kn = rnd(&mut seed, slots * nkv * hd);
             let vn = rnd(&mut seed, slots * nkv * hd);
+            // A norm per head, or one over all of a slot's.
+            let norms = whole.map(|whole| {
+                [nh, nkv].map(|n| {
+                    let width = if whole { n * hd } else { hd };
+                    let mut m = crate::nn::rms_norm(width, 1e-3, &device);
+                    let g = rnd(&mut seed, width);
+                    m.gamma = burn::module::Param::from_tensor(Tensor::<1>::from_data(TensorData::new(g.clone(), [width]), &device));
+                    (m, g)
+                })
+            });
+            let normed = |i: usize, x: &[f32]| -> Vec<f32> {
+                let Some(n) = &norms else { return x.to_vec() };
+                let g = &n[i].1;
+                let rows = x.chunks(g.len()).flat_map(|row| {
+                    let rms = (row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / g.len() as f64 + 1e-3).sqrt();
+                    row.iter().zip(g).map(move |(v, g)| (f64::from(*v) / rms * f64::from(*g)) as f32)
+                });
+                rows.collect()
+            };
+            let (qn, knn) = (normed(0, &qv), normed(1, &kn));
             let kcv = rnd(&mut seed, slots * nkv * cap * hd);
             let vcv = rnd(&mut seed, slots * nkv * cap * hd);
             let (cos, sin) = crate::nn::rope_tables(cap, 0, rope, 1e4, &device);
@@ -1108,8 +1290,8 @@ mod tests {
             for s in 0..slots {
                 for h in 0..nh {
                     let b = h / g;
-                    let q = rot(&qv[(s * nh + h) * hd..][..hd], pos[s]);
-                    let new_k = rot(&kn[(s * nkv + b) * hd..][..hd], pos[s]);
+                    let q = rot(&qn[(s * nh + h) * hd..][..hd], pos[s]);
+                    let new_k = rot(&knn[(s * nkv + b) * hd..][..hd], pos[s]);
                     let row = |c: &[f32], j: usize| -> Vec<f64> { c[((s * nkv + b) * cap + j) * hd..][..hd].iter().map(|&x| f64::from(x)).collect() };
                     let new_v: Vec<f64> = vn[(s * nkv + b) * hd..][..hd].iter().map(|&x| f64::from(x)).collect();
                     let rows: Vec<(Vec<f64>, Vec<f64>)> = (0..=pos[s]).map(|j| if j == pos[s] { (new_k.clone(), new_v.clone()) } else { (row(&kcv, j), row(&vcv, j)) }).collect();
@@ -1125,10 +1307,12 @@ mod tests {
             let positions = Tensor::<1, Int>::from_data(TensorData::new(pos.map(|p| p as i32).to_vec(), [slots]), (&device, int));
             let pick = |t: &Tensor<4>| t.clone().reshape([cap, rope]).select(0, positions.clone()).reshape([slots, 1, 1, rope]);
             let (c, s) = (pick(&cos), pick(&sin));
-            for shape in [Some((4u32, 1u32, 1u32)), Some((8, 1, 4)), Some((32, 1, 2)), Some((4, 8, 4)), Some((16, 4, 1)), Some((32, 0, 4)), None] {
+            let shapes = [(4u32, 1u32, 1u32), (8, 1, 4), (32, 1, 2), (4, 8, 4), (16, 4, 1), (32, 0, 4)];
+            let apart = shapes.map(|(p, s, u)| (p, s, u + 256)).into_iter().filter(|_| norms.is_some());
+            for shape in shapes.into_iter().chain(apart).map(Some).chain([None]) {
                 *FORCE.lock().unwrap() = shape;
                 let cache = (t4(&kcv, nkv, cap), t4(&vcv, nkv, cap));
-                let (y, (kc, vc)) = attention_step(t4(&qv, nh, 1), t4(&kn, nkv, 1), t4(&vn, nkv, 1), &c, &s, &positions, cache, len);
+                let (y, (kc, vc)) = attention_step(t4(&qv, nh, 1), t4(&kn, nkv, 1), t4(&vn, nkv, 1), &c, &s, &positions, cache, len, norms.as_ref().map(|n| n.each_ref().map(|n| &n.0)));
                 let got = host(y);
                 *FORCE.lock().unwrap() = None;
                 for (i, (a, g)) in want.iter().zip(&got).enumerate() {
@@ -1138,7 +1322,7 @@ mod tests {
                 let (kc, vc) = (host(kc), host(vc));
                 for s in 0..slots {
                     for b in 0..nkv {
-                        let new_k = rot(&kn[(s * nkv + b) * hd..][..hd], pos[s]);
+                        let new_k = rot(&knn[(s * nkv + b) * hd..][..hd], pos[s]);
                         for j in 0..cap {
                             let at = ((s * nkv + b) * cap + j) * hd;
                             for d in 0..hd {

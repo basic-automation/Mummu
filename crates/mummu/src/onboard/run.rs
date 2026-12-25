@@ -4,6 +4,7 @@
 
 use mummu_schedule::choices::{MemModel, activation_peak_per_token_bytes};
 use std::sync::Arc;
+use burn::nn::RmsNorm;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use super::ir::{AttnKind, Block, Graph, Head, Modality, StateKind};
@@ -646,6 +647,10 @@ impl Graph {
         // The output of the node named here, already computed: a norm over
         // the residual sum before it runs in the sum's own kernel.
         let mut ahead: Option<(usize, Tensor<3>)> = None;
+        // The norm the node named here does itself, on the row it is given.
+        let mut inside: Option<(usize, &RmsNorm)> = None;
+        // The residual sum named here is already in the output before it.
+        let mut summed: Option<usize> = None;
         let end = span.end;
         for ni in span {
             crate::init::checkpoint();
@@ -661,6 +666,21 @@ impl Graph {
                 } else {
                     diag.spec = Some((at, spec));
                 }
+            }
+            let framed = matches!(cx, Exec::Static { .. }) && diag.seen.is_none() && !super::teacher::active() && !super::diag::trace_enabled();
+            // What this node does of its neighbours' work.
+            let mut around = crate::nn::Around { norm: inside.take_if(|(at, _)| *at == ni).map(|i| i.1), plus: None };
+            if framed
+                && self.takes(ni, nd).1
+                && let Some(other) = self.sum_behind(ni, end, device)
+                && let Some(r) = &slots[other]
+                && r.device() == *nd
+                && one_row(r)
+                && slots[n.inputs[0]].as_ref().is_some_and(one_row)
+            {
+                let d = r.dims()[2];
+                around.plus = Some(r.clone().reshape([1, d]));
+                summed = Some(ni + 1);
             }
             let mut arg = |k: usize| -> Tensor<3> {
                 let s = n.inputs[k];
@@ -723,6 +743,10 @@ impl Graph {
                     let x = arg(0);
                     match ahead.take_if(|(at, _)| *at == ni) {
                         Some((_, y)) => y,
+                        None if framed && one_row(&x) && self.norm_waits(ni, end, device) => {
+                            inside = Some((ni + 1, m));
+                            x
+                        }
                         None => crate::nn::kquant_gpu::rms_norm(m, x),
                     }
                 }
@@ -779,14 +803,14 @@ impl Graph {
                                     cos: step.cos.clone(),
                                     sin: step.sin.clone(),
                                     write_rows: step.write_rows.clone(),
-                                    mask: mask.to_device(&step.mask.device()),
+                                    mask: crate::nn::static_kv::Late::Made(mask.to_device(&step.cos.device())),
                                     len: step.len,
                                     positions: step.positions.clone(),
                                     causal: false,
                                 };
-                                attn.forward_static_folded(arg(0), *shape, &step, kv, lh.as_ref())
+                                attn.forward_static_folded(arg(0), *shape, &step, kv, lh.as_ref(), around)
                             }
-                            None => attn.forward_static_folded(arg(0), *shape, step, kv, lh.as_ref()),
+                            None => attn.forward_static_folded(arg(0), *shape, step, kv, lh.as_ref(), around),
                         }
                     }
                     (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
@@ -827,8 +851,14 @@ impl Graph {
                         let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!("checked by finalize") };
                         conv.forward(arg(0), *kernel, c)
                     }
-                    Exec::Static { st, .. } => conv.forward_static(arg(0), *kernel, st.conv(*state)),
+                    Exec::Static { st, .. } => conv.forward_static(arg(0), *kernel, st.conv(*state), around),
                 },
+                Block::Ffn(p) if around.norm.is_some() || around.plus.is_some() => {
+                    let x = arg(0);
+                    let d = x.dims()[2];
+                    let w = p.pool.whole_weights(p.layer).expect("takes: whole weights");
+                    crate::nn::framed_gpu::swiglu([&w.gate, &w.up, &w.down], x.reshape([1, d]), around.norm, around.plus).reshape([1, 1, d])
+                }
                 Block::Ffn(p) => {
                     let x = arg(0);
                     // The residual the FFN adds onto (a remote FFN's second
@@ -1066,6 +1096,11 @@ impl Graph {
                     }
                     x
                 }
+                Block::Routed(r) if around.norm.is_some() || around.plus.is_some() => {
+                    let x = arg(0);
+                    let d = x.dims()[2];
+                    r.pool.run_routed_framed(r.layer, &r.router, x.reshape([1, d]), r.pool.top_k(r.top_k), r.route.plain() == Some(true), around).reshape([1, 1, d])
+                }
                 Block::Routed(r) => routed(r, arg(0), matches!(cx, Exec::Static { .. })),
                 Block::MtpInput(m) => {
                     let x = arg(0);
@@ -1084,10 +1119,19 @@ impl Graph {
                     }
                     x
                 }
+                // The node before added the other input to its output.
+                Block::Add if summed.take_if(|at| *at == ni).is_some() => {
+                    let of = self.nodes[ni - 1].output;
+                    let (a, b) = (arg(0), arg(1));
+                    if n.inputs[0] == of { a } else { b }
+                }
                 Block::Add => {
                     let (a, b) = (arg(0), arg(1));
                     let norm = self.nodes[..end].get(ni + 1).filter(|m| {
-                        !super::teacher::active() && m.inputs[..] == [n.output] && m.device.as_ref().unwrap_or(device) == nd
+                        !super::teacher::active()
+                            && m.inputs[..] == [n.output]
+                            && m.device.as_ref().unwrap_or(device) == nd
+                            && !(framed && one_row(&a) && self.norm_waits(ni + 1, end, device))
                     });
                     match norm.map(|m| &m.block) {
                         Some(Block::RmsNorm(m)) if let Some((sum, normed)) = crate::nn::step_gpu::add_norm(m, &a, &b) => {
@@ -1110,7 +1154,7 @@ impl Graph {
                             x.reshape([k, self.hidden])
                         }
                     };
-                    let logits = self.apply_head(head, rows);
+                    let logits = self.apply_head(head, rows, around.norm);
                     // Teacher compare of the logits (never replaced).
                     if super::teacher::active() && logits.dims()[0] == 1 {
                         let v = logits.dims()[1];
@@ -1133,6 +1177,52 @@ impl Graph {
             diag.last = n.output;
         }
         None
+    }
+
+    /// Which work of its neighbours node `ni` can do on `device`: the norm
+    /// before it, the residual sum behind it ([`crate::nn::framed_gpu`]).
+    fn takes(&self, ni: usize, device: &Device) -> (bool, bool) {
+        use crate::nn::framed_gpu::{all_fit, conv_fits_weight, fits};
+        match &self.nodes[ni].block {
+            Block::Attn { attn, kind: AttnKind::Causal, rope: Some(_), had: None, .. } => {
+                (all_fit(&[&attn.q_proj.weight, &attn.k_proj.weight, &attn.v_proj.weight], device), fits(&attn.o_proj.weight, device))
+            }
+            Block::ShortConv { conv, .. } => (conv_fits_weight(&conv.in_proj, device), fits(&conv.out_proj.weight, device)),
+            Block::Ffn(p) if p.pool.keep_fraction() >= 1.0 && !p.pool.has_far(p.layer) && p.pool.whole_folds(p.layer).is_none() => {
+                p.pool.whole_weights(p.layer).map_or((false, false), |w| (all_fit(&[&w.gate, &w.up], device), fits(&w.down, device)))
+            }
+            Block::Routed(r) => {
+                let here = crate::nn::framed_gpu::on() && r.route.plain().is_some() && r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() && r.pool.routes_on_device(r.layer, device);
+                (here && !WITHOUT_EXPERTS.get(), here && !WITHOUT_EXPERTS.get())
+            }
+            Block::Head(h) => (!self.host.two_pass_head() && self.head_param(h).is_some_and(|p| fits(&p, device)), false),
+            _ => (false, false),
+        }
+    }
+
+    /// Whether the norm `ni` is left to the node behind it: that alone reads
+    /// it, on the same device, before `end`, and [`Self::takes`] it.
+    fn norm_waits(&self, ni: usize, end: usize, device: &Device) -> bool {
+        let n = &self.nodes[ni];
+        let nd = n.device.as_ref().unwrap_or(device);
+        ni + 1 < end
+            && matches!(&n.block, Block::RmsNorm(m) if m.gamma.val().dtype() == burn::tensor::DType::F32)
+            && self.nodes.get(ni + 1).is_some_and(|m| m.inputs[0] == n.output && m.take[0] && !m.inputs[1..].contains(&n.output) && m.device.as_ref().unwrap_or(device) == nd)
+            && self.takes(ni + 1, nd).0
+    }
+
+    /// The other input of the residual sum behind node `ni`, when that sum is
+    /// the only reader of the node's output, on the same device, before
+    /// `end`.
+    fn sum_behind(&self, ni: usize, end: usize, device: &Device) -> Option<usize> {
+        let n = &self.nodes[ni];
+        let add = self.nodes[..end].get(ni + 1)?;
+        if !matches!(add.block, Block::Add) || add.device.as_ref().unwrap_or(device) != n.device.as_ref().unwrap_or(device) {
+            return None;
+        }
+        let at = add.inputs.iter().position(|&s| s == n.output)?;
+        let other = add.inputs[1 - at];
+        (add.take[at] && other != n.output).then_some(other)
     }
 
     /// The final hidden state of every new position, `[1, t, hidden]` (what
@@ -1257,8 +1347,13 @@ impl Graph {
     }
 
     /// The output layer over head-input `rows` `[n, hidden]` → `[n, vocab]`.
-    fn apply_head(&self, head: &Head, rows: Tensor<2>) -> Tensor<2> {
+    /// `norm`: still to be done to the rows.
+    fn apply_head(&self, head: &Head, rows: Tensor<2>, norm: Option<&RmsNorm>) -> Tensor<2> {
         let _s = crate::prof::scope("lm_head");
+        if let Some(n) = norm {
+            let p = self.head_param(head).expect("takes: a head of one weight");
+            return crate::nn::framed_gpu::param(&p, rows, Some(n), None);
+        }
         if self.host.two_pass_head()
             && let Some(y) = self.head_param(head).and_then(|p| crate::nn::kquant::coarse::head(&p, &rows))
         {
@@ -1439,6 +1534,11 @@ fn tagged(tag: &super::ir::Tag, y: Tensor<3>) -> Tensor<3> {
     y
 }
 
+/// One sequence's one token, in f32.
+fn one_row(x: &Tensor<3>) -> bool {
+    x.dims()[..2] == [1, 1] && x.dtype() == burn::tensor::DType::F32
+}
+
 impl CausalLm for Graph {
     type Cache = GraphCache;
 
@@ -1486,7 +1586,7 @@ impl CausalLm for Graph {
     }
 
     fn head_logits(&self, hidden: Tensor<2>) -> Option<Tensor<2>> {
-        Some(self.apply_head(self.head()?, hidden))
+        Some(self.apply_head(self.head()?, hidden, None))
     }
 
     fn spec_tag(&self) -> String {

@@ -1992,6 +1992,15 @@ impl ExpertPool {
             && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
     }
 
+    /// [`Self::run_routed_device`]'s step for one row `x [1, in]` of a layer
+    /// that [`Self::routes_on_device`], with what stands `around` the layer.
+    #[must_use]
+    pub fn run_routed_framed(&self, layer: usize, router: &burn::nn::Linear, x: Tensor<2>, k: usize, norm_topk_prob: bool, around: super::Around<'_>) -> Tensor<2> {
+        let bank = self.bank(layer).expect("routes on the device");
+        let [g, u, d] = bank.native().expect("routes on the device");
+        super::framed_gpu::experts(router, [g, u, d], x, k, norm_topk_prob, around).expect("a bank's shapes fit")
+    }
+
     /// Count `n` routed rows on `(layer, e)` (what a run records).
     pub fn hits_add(&self, layer: usize, e: usize, n: u64) {
         self.hits[layer][e].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
