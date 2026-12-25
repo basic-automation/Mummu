@@ -342,24 +342,26 @@ impl Graph {
         // A prompt on a card shared with this model's own weights: when an
         // allocation fails, weights go home and it runs again from the state
         // it started with, in smaller pieces.
-        let before = cache.snapshot();
-        loop {
-            let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
-                Ok(out) => {
-                    super::place::note_request(self, past + ids.len());
-                    return out;
+        super::place::prompt(self, ids.len(), || {
+            let before = cache.snapshot();
+            loop {
+                let e = match super::place::attempt(device, || self.run_pieces(ids, past, cache, device, until, chunk)) {
+                    Ok(out) => {
+                        super::place::note_request(self, past + ids.len());
+                        return out;
+                    }
+                    Err(e) => e,
+                };
+                *cache = before.snapshot();
+                let sent = super::place::make_room_after_failure(self);
+                let smaller = self.advances_in_pieces() && chunk > 64;
+                assert!(sent || smaller, "{e}");
+                if smaller {
+                    chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
                 }
-                Err(e) => e,
-            };
-            *cache = before.snapshot();
-            let sent = super::place::make_room_after_failure(self);
-            let smaller = self.advances_in_pieces() && chunk > 64;
-            assert!(sent || smaller, "{e}");
-            if smaller {
-                chunk = (chunk.min(ids.len()).next_power_of_two() / 2).max(64);
+                eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights ({e}): {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
             }
-            eprintln!("[mummu] a prompt of {} tokens did not fit beside the weights: {}pieces of {chunk}, again", ids.len(), if sent { "experts went home, " } else { "" });
-        }
+        })
     }
 
     /// Can the state advance a piece of a prompt at a time?
@@ -380,8 +382,10 @@ impl Graph {
         if chunk >= ids.len() {
             return self.run_from(ids, None, past, cache, device, until);
         }
-        let away = self.layers_on.load(std::sync::atomic::Ordering::Relaxed) && self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.away(r.layer, device)));
-        if away {
+        // Experts at home gain nothing from more rows at once: only prompts
+        // that lend them go this way (or a measurement that asks for it).
+        let layers = |p: &crate::nn::ExpertPool| p.lends() || self.layers_on.load(std::sync::atomic::Ordering::Relaxed);
+        if self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if layers(&r.pool) && r.pool.away(r.layer, device))) {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
         // A long prefill whose one-shot transients would not fit the
@@ -408,10 +412,9 @@ impl Graph {
     /// [`Self::run_pieces`] a layer at a time: every piece goes up to the next
     /// routed experts, then the rows of all of them go through those together,
     /// and on. The same math in another order (a node's state still meets the
-    /// tokens in theirs). An expert that is not on the card works at home or
-    /// is copied there for a batch, and its share of a batch grows with it:
-    /// piece after piece, a long prompt would send for the same experts once
-    /// a piece. Between the layers only the pieces' residuals wait.
+    /// tokens in theirs). For experts that are copied to the card for a batch:
+    /// piece after piece, a long prompt would send for the same ones once a
+    /// piece. Between the layers only the pieces' residuals wait.
     fn run_layers(
         &self,
         ids: &[u32],
