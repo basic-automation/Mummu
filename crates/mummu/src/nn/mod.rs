@@ -16,6 +16,8 @@ pub mod hyper;
 pub mod ple;
 pub mod precision;
 pub mod qsa;
+pub mod framed_gpu;
+pub use framed_gpu::Around;
 pub mod gdn;
 mod gdn_gpu;
 pub mod lstm;
