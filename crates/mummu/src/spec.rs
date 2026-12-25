@@ -20,6 +20,11 @@
 //! Exactness: greedy output is the greedy output (the kept prefix is what
 //! argmax would have picked anyway), and sampling uses the standard
 //! speculative acceptance rule, so the output distribution is unchanged.
+//! That is up to rounding: a pass over several rows need not round like the
+//! one-row steps it replaces, so drafting may flip a near tie. The text is as
+//! good, not always the same: on a 1.2B model on the host one pass of 2 to 5
+//! rows moved the gap between two close logits by up to 0.26, where the median
+//! gap between a text's best two was 2.0.
 
 use crate::ledger::{ACCEPTANCE, Ledger};
 use crate::nn::LayerKv;
