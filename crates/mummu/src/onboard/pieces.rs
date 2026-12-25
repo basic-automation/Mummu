@@ -898,6 +898,7 @@ mod tests {
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_a_whole_row_of_an_untuned_split_model_is_recorded() {
+        use crate::capture::StaticDecode as _;
         use burn::tensor::TensorData;
         let device = crate::backend::cuda_device();
         let path = super::super::toys::Toy::routed().endless().file(true);
