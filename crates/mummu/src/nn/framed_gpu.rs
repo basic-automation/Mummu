@@ -1502,10 +1502,14 @@ mod tests {
             let (g, u, d) = (bank(inner, inp, Kind::Q4K, 100), bank(inner, inp, Kind::Q6K, 200), bank(inp, inner, Kind::Q5K, 300));
             // Logits as far apart as a trained router's: at hundreds the
             // softmax makes the sums' own rounding visible.
-            let router = crate::nn::linear_from(Tensor::from_data(TensorData::new(row(inp * ne, 21).iter().map(|v| v / 16.0).collect::<Vec<_>>(), [inp, ne]), &device), None);
+            let rw: Vec<f32> = row(inp * ne, 21).iter().map(|v| v / 16.0).collect();
+            let router = crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [inp, ne]), &device), None);
             for n in [Some(&norm), None] {
                 let nx = n.map_or_else(|| x.clone(), |n| rms_norm(n, x.clone()));
-                let route = moe_route(crate::nn::linear2(&router, nx.clone()), k, renorm);
+                // Summed in f64: a matmul on the card may round to f16.
+                let nh = host(nx.clone());
+                let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
+                let route = moe_route(two(&logits, &device), k, renorm);
                 let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
                 for c in [[1u32, 1u32], [4, 2], [8, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])) {
