@@ -2196,6 +2196,7 @@ mod tests {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+    use crate::onboard::toys::Toy;
 
     /// A failure is an `Err` with its message, the caller goes on, and only
     /// what runs inside counts as being handled.
@@ -2299,7 +2300,7 @@ mod memory_tests {
             g.forward(&[3, 14, 15, 9, 2, 6], 0, &mut g.new_cache(), &card).into_data().convert::<f32>().try_into_vec::<f32>().expect("read back")
         };
         // Every way to lend had a turn: the next prompt lends again.
-        let want = [logits(g), logits(g), logits(g)].pop().expect("three");
+        let [_, _, want] = [logits(g), logits(g), logits(g)];
         let before = state(g);
         assert!(before.0.iter().flatten().any(|on| *on));
         // The chat arrives at the first node, or a few further on.
@@ -2347,7 +2348,7 @@ mod memory_tests {
         let Some(gpu) = crate::auto::accelerator(&host) else { return };
         crate::backend::tight_memory(&gpu);
         let Some(pools) = gpu.memory_pool_report() else { return };
-        let g = crate::onboard::toys::Toy::plain().graph(&host);
+        let g = Toy::plain().graph(&host);
         let largest = pools.iter().map(|p| p.page_size).max().unwrap_or(0);
         assert!(reserve(&g, IDLE_CTX, &gpu, 0) >= largest);
         assert_eq!(reserve(&g, IDLE_CTX, &gpu, 1 << 50), 1 << 50, "never less than was seen");
