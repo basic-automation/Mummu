@@ -2441,23 +2441,39 @@ impl Site {
     /// The weight as `mode`'s tensor, made on first use: a site that never
     /// runs (the home of an expert resident elsewhere) holds nothing extra.
     fn materialized(&self, mode: u8) -> Tensor<2> {
-        let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, t)) = alt.as_ref().filter(|(m, _)| *m == mode) {
-            return t.clone();
+        let made = |alt: &Option<(u8, Tensor<2>)>| alt.as_ref().filter(|(m, _)| *m == mode).map(|(_, t)| t.clone());
+        let alt = || self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut alt = alt();
+            if let Some(t) = made(&alt) {
+                return t;
+            }
+            *alt = None; // drop the other materialization first
         }
-        *alt = None; // drop the other materialization first
+        // Made outside the lock: it is split among the pool's threads, and
+        // one that waits for the others may take up work that needs this very
+        // weight. Two that make it at once waste work, no more.
         let f = self.float();
         let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
             crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
         } else {
             f
         };
-        *alt = Some((mode, t.clone()));
+        let mut alt = alt();
+        if let Some(t) = made(&alt) {
+            return t;
+        }
+        // Not kept for a mode that was left meanwhile.
+        if self.mode.load(Ordering::Relaxed) == mode {
+            *alt = Some((mode, t.clone()));
+        }
         t
     }
 
     #[doc(hidden)]
     pub fn set_mode(&self, mode: u8) {
+        // First, so that what is being made for the old one is not kept.
+        self.mode.store(mode, Ordering::Relaxed);
         if let Ok(mut alt) = self.alt.lock()
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {
@@ -2466,7 +2482,6 @@ impl Site {
         if mode != NATIVE {
             self.release_coarse(); // read on native blocks only
         }
-        self.mode.store(mode, Ordering::Relaxed);
     }
 }
 
