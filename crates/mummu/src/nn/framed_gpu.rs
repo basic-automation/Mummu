@@ -429,7 +429,6 @@ mod cube_impl {
     use cubecl::prelude::*;
 
     #[cfg(test)]
-    #[path = "framed_bench.rs"]
     mod bench;
 
     /// What a product does with `gamma`: nothing, scale `x` by it and sum the
@@ -556,16 +555,16 @@ mod cube_impl {
             for i in 0..4usize {
                 let mut bits = 0u32;
                 if comptime!(code == 0) {
-                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 19) & 0x0078_0000) | ONE;
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 19u32) & 0x0078_0000) | ONE;
                 } else if comptime!(code == 1) {
-                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 18) & 0x003C_0000) | ONE;
-                    bits |= shifted(high, comptime!((8 * i + r) as u32), 22) & 0x0040_0000;
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 18u32) & 0x003C_0000) | ONE;
+                    bits |= shifted(high, comptime!((8 * i + r) as u32), 22u32) & 0x0040_0000;
                 } else if comptime!(code == 2) {
-                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17) & 0x001E_0000) | ONE;
-                    bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21) & 0x0060_0000;
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17u32) & 0x001E_0000) | ONE;
+                    bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21u32) & 0x0060_0000;
                 } else {
                     // `v + 128` in 8 bits.
-                    bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15) & 0x007F_8000) | ONE;
+                    bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15u32) & 0x007F_8000) | ONE;
                 }
                 let v = xs[x_at + 4 * r + i];
                 fx += f32::reinterpret(bits) * v;
