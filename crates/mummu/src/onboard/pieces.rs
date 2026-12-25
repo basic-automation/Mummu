@@ -902,9 +902,10 @@ mod tests {
         use burn::tensor::TensorData;
         let device = crate::backend::cuda_device();
         let path = super::super::toys::Toy::routed().endless().file(true);
-        let mut g = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads").graph;
+        let mut stored = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads");
+        let g = &mut stored.graph;
         g.static_on.store(true, Ordering::Relaxed);
-        let pool = pool(&g);
+        let pool = pool(g);
         pool.set_resident(0, &[0, 1, 2, 3], &device).expect("room for a toy");
         pool.set_resident(1, &[1, 2], &device).expect("room for a toy");
         let int = crate::backend::int_dtype(&device);
@@ -923,16 +924,16 @@ mod tests {
             st.kept.parts.last().map_or(0, |(_, p)| p.parts.len())
         };
         pool.set_device_routed(false);
-        let cut = parts(&g, 2);
+        let cut = parts(g, 2);
         assert!(cut > 1, "the host has work in the step: {cut} parts");
-        untuned(&mut g, &device);
+        untuned(g, &device);
         assert!(pool.route_undecided(), "the knobs leave the race to the pool");
-        assert_eq!(parts(&g, 2), 0, "nothing is recorded while it is open");
-        let raced = parts(&g, 60);
+        assert_eq!(parts(g, 2), 0, "nothing is recorded while it is open");
+        let raced = parts(g, 60);
         assert!(!pool.route_undecided(), "the steps ended it");
         assert_eq!(raced, cut - usize::from(pool.routes_on_device(0, &device)));
         pool.set_device_routed(true);
-        assert_eq!(parts(&g, 2), cut - 1, "the whole row is recorded with its neighbours");
+        assert_eq!(parts(g, 2), cut - 1, "the whole row is recorded with its neighbours");
     }
 
     /// What is made next reads a recording's outputs before its first replay
