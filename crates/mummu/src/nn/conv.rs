@@ -427,10 +427,10 @@ fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
 }
 
 /// `x [b, c, t]` → `[b, t, c]`, fit to be multiplied. On an accelerator a
-/// transposed view keeps rows of `t` values in memory, and the backend's
-/// tuner may pick a matrix kernel that copies rows by 16 bytes for one `t`
-/// and run it on the next, where it fails (cubecl 0.11.0-pre.3; Kokoro on
-/// CUDA, 2026-12-24). A `t` that does not fill 16 bytes is laid out anew.
+/// transposed view keeps rows of `t` values in memory. The backend's tuner
+/// may pick a matrix kernel that copies rows by 16 bytes, which then refuses
+/// rows that do not fill them (cubecl 0.11.0-pre.3; Kokoro on CUDA,
+/// 2026-12-24). A `t` that does not fill 16 bytes is laid out anew.
 pub(crate) fn time_major(x: Tensor<3>) -> Tensor<3> {
     let [b, c, t] = x.dims();
     let (device, dtype) = (x.device(), x.dtype());
@@ -1274,12 +1274,12 @@ mod general_tests {
         }
     }
 
-    /// Lengths that do not fill 16-byte rows follow one that does, so a
-    /// matrix kernel the tuner picked for the first must also run the rest
-    /// (Kokoro crashed on CUDA at 161 frames, 2026-12-24).
+    /// Whatever matrix kernel the tuner picks must run every length, whether
+    /// or not its rows fill 16 bytes (Kokoro crashed on CUDA at 161 frames,
+    /// 2026-12-24).
     #[test]
     #[ignore = "needs a CUDA device"]
-    fn gpu_convs_run_every_length_after_the_tuner_picked() {
+    fn gpu_convs_run_every_length() {
         let (ci, co, k) = (256, 256, 3);
         let spec = ConvSpec::new(k).with_pad(Pad::Same);
         let w = t3(&rand(co * ci * k, 5), [co, ci, k]);
