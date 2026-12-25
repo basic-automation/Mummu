@@ -373,6 +373,21 @@ impl Window {
         w
     }
 
+    /// `MUMMU_AUTO=trace`: why drafting starts or stops.
+    pub(crate) fn note(&self, what: &str, rows: usize, kept: usize, secs: f64) {
+        if crate::auto::trace_on() {
+            let ms = |c: Option<f64>| c.map_or(-1.0, |c| (c * 1e4).round() / 10.0);
+            let costs: Vec<f64> = (1..=MAX_WINDOW + 1).map(|r| ms(self.cost(r))).collect();
+            eprintln!(
+                "mummu::spec: {what} (alpha {:.3}, gain {:.2}, {} samples; pass of {rows} rows kept {kept} in {:.1} ms; ms by rows {costs:?})",
+                self.alpha(),
+                self.score().unwrap_or(0.0),
+                self.samples,
+                secs * 1e3
+            );
+        }
+    }
+
     /// Has this process noted `shape` under the window's key?
     fn seen(&self, shape: usize) -> bool {
         self.key.as_ref().is_some_and(|k| SEEN.lock().is_ok_and(|s| s.contains(&(k.clone(), shape))))
@@ -519,8 +534,10 @@ impl Window {
                 }
                 if !self.on && self.samples >= MIN_SAMPLES && best.0 >= MIN_GAIN {
                     self.on = true;
+                    self.note("on", 0, 0, 0.0);
                 } else if self.on && best.0 < MIN_GAIN {
                     self.on = false;
+                    self.note("off, no gain expected", 0, 0, 0.0);
                 }
                 if self.on {
                     best.1
@@ -601,6 +618,7 @@ impl Window {
             && secs > c1 * (kept + 1) as f64
         {
             self.on = false;
+            self.note("off, a pass lost", rows, kept, secs);
             self.since_probe = 0;
             // Re-learn from fresh probes before turning on again.
             self.samples = 0;

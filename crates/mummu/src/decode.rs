@@ -1164,6 +1164,7 @@ where
     };
     let busy = watch.is_none_or(|w| w.busy());
     for a in &arms {
+        a.window.note(if a.window.is_on() { "ends on" } else { "ends off" }, 0, 0, 0.0);
         a.window.save(busy);
     }
     // Only prefill-computed states are kept, never the decode's: a decode
