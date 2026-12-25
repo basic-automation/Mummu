@@ -9,7 +9,8 @@
 //! synthetic token ids (vocab-safe, repeating 1000..21000 pattern); `talk`
 //! stops after the chat answers. `ppl=` does only this: after a few answers,
 //! so that the placement has settled, the text's perplexity a decode step a
-//! token, by the ordinary step and by the recorded one, as
+//! token, by the ordinary step, by the recorded one and by the recorded one
+//! with every product in launches of its own (`framed_gpu::without`), as
 //! `llama-perplexity -c 512` counts it (512-token chunks, the second half of
 //! each scored).
 
@@ -34,7 +35,7 @@ fn nll(row: burn::tensor::Tensor<2>, id: u32) -> f64 {
     sum.ln() - f64::from(v[id as usize] - peak)
 }
 
-/// See the module docs. Both steps start each chunk from one prefill.
+/// See the module docs. The steps start each chunk from one prefill.
 fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, chunks: usize, dev: &burn::tensor::Device) {
     use burn::tensor::{Int, Tensor, TensorData};
     use mummu::capture::StaticDecode;
@@ -42,7 +43,7 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
     let ids = tok.encode(text, true).unwrap().get_ids().to_vec();
     let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
     let int = mummu::backend::int_dtype(dev);
-    let (mut sums, mut n, mut took) = ([0f64; 2], 0usize, [0f64; 2]);
+    let (mut sums, mut n, mut took) = ([0f64; 3], 0usize, [0f64; 3]);
     let mut st = g.static_state(1, CTX, dev);
     for (c, chunk) in ids.chunks_exact(CTX).take(chunks).enumerate() {
         let mut t = chunk.to_vec();
@@ -52,26 +53,30 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
         let half = CTX / 2;
         let mut cache = g.new_cache();
         let first = nll(g.forward(&t[..=half], 0, &mut cache, dev), t[half + 1]);
-        g.seed_static(&mut st, 0, &cache);
-        let mut of = [first; 2];
-        for recorded in [true, false] {
+        let mut of = [first; 3];
+        // The ordinary step writes the cache the others start from: last.
+        for arm in [2, 1, 0] {
+            if arm > 0 {
+                g.seed_static(&mut st, 0, &cache);
+            }
             let at = Instant::now();
             for i in half + 1..CTX - 1 {
-                of[usize::from(recorded)] += if recorded {
+                of[arm] += if arm > 0 {
                     let one = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(t[i]).unwrap()], [1, 1]), (dev, int));
                     let pos = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(i).unwrap()], [1]), (dev, int));
-                    nll(g.forward_static(&one, &pos, &mut st, CTX), t[i + 1])
+                    let mut step = || g.forward_static(&one, &pos, &mut st, CTX);
+                    nll(if arm == 2 { mummu::nn::framed_gpu::without(step) } else { step() }, t[i + 1])
                 } else {
                     nll(g.forward(&t[i..=i], i, &mut cache, dev), t[i + 1])
                 };
             }
-            took[usize::from(recorded)] += at.elapsed().as_secs_f64();
+            took[arm] += at.elapsed().as_secs_f64();
         }
         n += CTX - 1 - half;
-        (0..2).for_each(|i| sums[i] += of[i]);
+        (0..3).for_each(|i| sums[i] += of[i]);
         let ppl = sums.map(|s| (s / n as f64).exp());
         let speed = took.map(|s| n as f64 / s);
-        println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0));
+        println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%, apart {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0), ppl[2], speed[2], 100.0 * (ppl[2] / ppl[0] - 1.0));
     }
 }
 
