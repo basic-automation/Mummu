@@ -98,6 +98,15 @@ impl<'a> Timer<'a> {
     /// batches of `reps` runs (one stall must not lose a race). `None`:
     /// somebody wants the device, give way; what was timed is kept.
     pub fn time(&self, config: Config, reps: u32, run: &dyn Fn(), sync: &dyn Fn()) -> Option<f64> {
+        let warm = || {
+            run();
+            sync();
+        };
+        self.three(config, &warm, &|| Self::once(reps, run, sync), least)
+    }
+
+    /// What `of` makes of three batches, `once` each, after `warm`.
+    fn three(&self, config: Config, warm: &dyn Fn(), once: &dyn Fn() -> f64, of: fn(&[f64]) -> f64) -> Option<f64> {
         if let Some(ms) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)).map(|t| t.1) {
             return Some(ms);
         }
@@ -105,9 +114,8 @@ impl<'a> Timer<'a> {
             self.gave_way.set(true);
             return None;
         }
-        run();
-        sync();
-        let ms = (0..3).map(|_| Self::once(reps, run, sync)).fold(f64::INFINITY, f64::min);
+        warm();
+        let ms = of(&[once(), once(), once()]);
         self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms));
         Some(ms)
     }
@@ -126,13 +134,42 @@ impl<'a> Timer<'a> {
     /// just then. (`OLMoE`'s expert weights lost their fastest arms that way
     /// for as long as the cache lived: 40% of a 128-token prompt's speed.)
     pub fn fastest(&self, configs: impl IntoIterator<Item = Config>, reps: u32, run: &dyn Fn(Config), sync: &dyn Fn()) -> Option<(Config, f64)> {
+        let warm = |c| {
+            run(c);
+            sync();
+        };
+        self.fastest_by(configs, &warm, &|c| Self::once(reps, &|| run(c), sync), least)
+    }
+
+    /// [`Self::fastest`] for launches that mostly run from a recorded step,
+    /// by what they take on the device alone. Submitting one costs the host
+    /// more than a small kernel runs for, so timed as they are submitted
+    /// all variants of it look alike, and one launch more costs what it
+    /// does not in a recording. Here they queue behind a kernel that keeps
+    /// the device busy until the last of them is submitted. What is left
+    /// after that kernel's own time errs both ways: the median counts.
+    pub(crate) fn fastest_queued<R: burn_cubecl::CubeRuntime>(
+        &self,
+        client: &cubecl::prelude::ComputeClient<R>,
+        configs: impl IntoIterator<Item = Config>,
+        run: &dyn Fn(Config),
+    ) -> Option<(Config, f64)> {
+        let plug = queue::Plug::new(client);
+        let warm = |c| {
+            run(c);
+            plug.sync();
+        };
+        self.fastest_by(configs, &warm, &|c| plug.once(&|| run(c)), median)
+    }
+
+    fn fastest_by(&self, configs: impl IntoIterator<Item = Config>, warm: &dyn Fn(Config), once: &dyn Fn(Config) -> f64, of: fn(&[f64]) -> f64) -> Option<(Config, f64)> {
         let mut times = Vec::new();
         for c in configs {
-            times.push((c, self.time(c, reps, &|| run(c), sync)?));
+            times.push((c, vec![self.three(c, &|| warm(c), &|| once(c), of)?]));
         }
-        let least = |t: &[(Config, f64)]| t.iter().copied().reduce(|a, b| if b.1 < a.1 { b } else { a });
-        let best = least(&times)?.1;
-        times.retain(|t| t.1 <= best * Self::CLOSE);
+        let best = |t: &[(Config, Vec<f64>)]| t.iter().map(|(c, ms)| (*c, of(ms))).reduce(|a, b| if b.1 < a.1 { b } else { a });
+        let close = best(&times)?.1 * Self::CLOSE;
+        times.retain(|t| of(&t.1) <= close);
         if times.len() > 1 {
             for _ in 0..Self::ROUNDS {
                 if self.of.stopped() {
@@ -140,16 +177,100 @@ impl<'a> Timer<'a> {
                     return None;
                 }
                 for (c, ms) in &mut times {
-                    *ms = ms.min(Self::once(reps, &|| run(*c), sync));
+                    ms.push(once(*c));
                 }
             }
         }
-        least(&times)
+        best(&times)
     }
 
     /// Variants up to this many times slower than the fastest are timed again.
     const CLOSE: f64 = 2.0;
     const ROUNDS: usize = 8;
+}
+
+fn least(ms: &[f64]) -> f64 {
+    ms.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn median(ms: &[f64]) -> f64 {
+    let mut ms = ms.to_vec();
+    ms.sort_by(f64::total_cmp);
+    ms[ms.len() / 2]
+}
+
+/// What holds a device while a batch is submitted.
+mod queue {
+    use cubecl::prelude::*;
+    use std::cell::Cell;
+
+    /// One unit busy for `steps` multiplications, each on the last's result.
+    #[cube(launch)]
+    fn busy_kernel(out: &mut [f32], steps: u32) {
+        let mut v = out[0];
+        for _ in 0..steps {
+            v = v * 0.5f32 + 1.0f32;
+        }
+        out[0] = v;
+    }
+
+    pub(super) struct Plug<R: Runtime> {
+        client: ComputeClient<R>,
+        out: cubecl::server::Handle,
+        steps: Cell<u32>,
+        /// Runs in a batch.
+        reps: Cell<u32>,
+    }
+
+    impl<R: Runtime> Plug<R> {
+        const MOST: u32 = 1 << 24;
+
+        pub(super) fn new(client: &ComputeClient<R>) -> Self {
+            let out = client.create_from_slice(f32::as_bytes(&[1.0]));
+            Self { client: client.clone(), out, steps: Cell::new(1 << 15), reps: Cell::new(1) }
+        }
+
+        pub(super) fn sync(&self) {
+            let _ = cubecl::future::block_on(self.client.sync());
+        }
+
+        /// Milliseconds the kernel takes with `runs` of `run` behind it, and
+        /// those until the last of them was submitted.
+        fn behind(&self, runs: u32, run: &dyn Fn()) -> (f64, f64) {
+            let t = std::time::Instant::now();
+            // SAFETY: one float, as created.
+            let out = unsafe { BufferArg::from_raw_parts(self.out.clone(), 1) };
+            busy_kernel::launch::<R>(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(1), out, self.steps.get());
+            (0..runs).for_each(|_| run());
+            // Submitting goes on another thread; this waits for it.
+            let _ = self.client.flush();
+            let submitted = t.elapsed().as_secs_f64() * 1e3;
+            self.sync();
+            (t.elapsed().as_secs_f64() * 1e3, submitted)
+        }
+
+        /// Milliseconds one run takes on the device. Both timings are made
+        /// here, one right after the other: a card changes its clocks.
+        pub(super) fn once(&self, run: &dyn Fn()) -> f64 {
+            loop {
+                let reps = self.reps.get();
+                self.sync();
+                let alone = self.behind(0, run).0;
+                let (all, submitted) = self.behind(reps, run);
+                let runs = all - alone;
+                let most = self.steps.get() >= Self::MOST;
+                if submitted >= alone && !most {
+                    // The device ran dry before the last one came.
+                    self.steps.set(self.steps.get() * 2);
+                } else if runs < alone / 2.0 && !most {
+                    // Too short beside the kernel to be told from its noise.
+                    self.reps.set(reps * 2);
+                } else {
+                    return runs / f64::from(reps);
+                }
+            }
+        }
+    }
 }
 
 /// What [`settle`] did.

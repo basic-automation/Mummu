@@ -574,7 +574,7 @@ pub trait KQuantGpuOps: Backend {
 }
 
 #[cfg(feature = "cuda")]
-mod cube_impl {
+pub(super) mod cube_impl {
     use super::{KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -592,7 +592,7 @@ mod cube_impl {
     /// `pos[i]` within the block. 8 values for the 256-blocks (lane in
     /// 0..32), 4 for Q8_0 (lane in 0..8).
     #[cube]
-    fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
+    pub(in crate::nn) fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
         if comptime!(code == 0 || code == 1) {
             let d = f32::reinterpret(w[blk]);
             let dmin = f32::reinterpret(w[blk + 1]);
@@ -1172,12 +1172,10 @@ mod cube_impl {
             return c;
         }
         let (device, n_out, k_len, kinds, many) = key;
-        let shape = launch::Shape { kernel: "kq-gemv-v1", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "kq-gemv-v3", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(u32)| {
             let configs = [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]);
-            let best = t.fastest(configs.map(|c| [c, 0, 0]), 6, &|c| run(c[0]), &|| {
-                let _ = cubecl::future::block_on(client.sync());
-            })?;
+            let best = t.fastest_queued(client, configs.map(|c| [c, 0, 0]), &|c| run(c[0]))?;
             let c = best.0[0];
             eprintln!(
                 "[mummu] k-quant gemv [{k_len} x {n_out}] kinds {kinds:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
@@ -1294,6 +1292,14 @@ mod cube_impl {
             rows,
             unroll,
         );
+    }
+
+    /// [`launch_gemv3`] for [`crate::nn::framed_gpu`]: `rows` per workgroup,
+    /// `unroll` blocks per step.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::nn) fn launch_heads<R: CubeRuntime>(x: &CubeTensor<R>, w: &[CubeTensor<R>; 6], outs: &[CubeTensor<R>; 3], codes: [u32; 3], has: u32, rows: u32, unroll: u32, vec4: bool) {
+        let config = rows | (unroll << CFG_UNROLL_SHIFT) | if vec4 { CFG_VEC4 } else { 0 };
+        launch_gemv3(x, w, outs, codes[0] | (codes[1] << 4) | (codes[2] << 8), has, config);
     }
 
     /// One [`kq_moe_kernel`] launch.

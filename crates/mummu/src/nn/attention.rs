@@ -318,7 +318,7 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
             turned,
-        } = self.project(x, shape, had, Some((pos.cos, pos.sin)));
+        } = self.project(x, shape, had, Some((pos.cos, pos.sin)), None, false);
         drop(prof_qkv);
         let prof_rope = crate::prof::scope("fa.rope");
         let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.cos, pos.sin), rope_heads(k_new, pos.cos, pos.sin)) };
@@ -376,11 +376,11 @@ impl GqaAttention {
             attend_scaled(query, keys, values, pos.mask, scale, ambient).swap_dims(1, 2)
         };
         let _s = crate::prof::scope("fa.out");
-        self.output(ctx, gate, had)
+        self.output(ctx, gate, had, None)
     }
 
     /// The q/k/v projections of `x` `[b, t, hidden]`, split into heads and
-    /// q/k-normed. Folded projections read the transformed input (once per
+    /// q/k-normed (`raw`: not yet). Folded projections read the transformed input (once per
     /// block).
     fn project(
         &self,
@@ -388,6 +388,8 @@ impl GqaAttention {
         shape: HeadShape,
         had: Option<&LayerHadamard>,
         rope: Option<(&Tensor<4>, &Tensor<4>)>,
+        norm: Option<&RmsNorm>,
+        raw: bool,
     ) -> Projected {
         let [b, t, h] = x.dims();
         let HeadShape {
@@ -403,12 +405,16 @@ impl GqaAttention {
             self.q_norm.is_some() == self.k_norm.is_some(),
             "GQA forward: q_norm and k_norm must be both present or both absent"
         );
-        let xr = had.and_then(|h| h.input_pair(&x));
         let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
-        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f));
-        let together = (one_input && b * t == 1)
-            .then(|| super::linear::linear3([&self.q_proj, &self.k_proj, &self.v_proj], &x.clone().reshape([1, h])))
-            .flatten();
+        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f)) && b * t == 1;
+        let three = [&self.q_proj, &self.k_proj, &self.v_proj];
+        let framed = norm.filter(|_| one_input).and_then(|n| super::framed_gpu::linear3(three, &x.clone().reshape([1, h]), n));
+        let x = match norm.filter(|_| framed.is_none()) {
+            Some(n) => super::kquant_gpu::rms_norm(n, x),
+            None => x,
+        };
+        let xr = had.and_then(|h| h.input_pair(&x));
+        let together = framed.or_else(|| one_input.then(|| super::linear::linear3(three, &x.clone().reshape([1, h]))).flatten());
         let [q_done, k_done, v_done] = together.map_or([None, None, None], |ys| {
             ys.map(|y| {
                 let out = y.dims()[1];
@@ -430,6 +436,7 @@ impl GqaAttention {
             && !gated
             && cos.dims()[3] == hd
             && x.dtype() == DType::F32
+            && !raw
             && super::heads_gpu::supported(&x.device(), hd)
             && !super::refarith::enabled()
         {
@@ -482,14 +489,14 @@ impl GqaAttention {
             (q_all.reshape([b, t, nh, hd]), None)
         };
         let query = match &self.q_norm {
-            Some(norm) => qk_norm_forward(norm, query),
-            None => query,
+            Some(norm) if !raw => qk_norm_forward(norm, query),
+            _ => query,
         }
         .swap_dims(1, 2);
         let keys = k_done.unwrap_or_else(|| super::linear(&self.k_proj, xk)).reshape([b, t, nkv, hd]);
         let keys = match &self.k_norm {
-            Some(norm) => qk_norm_forward(norm, keys),
-            None => keys,
+            Some(norm) if !raw => qk_norm_forward(norm, keys),
+            _ => keys,
         }
         .swap_dims(1, 2);
         let values = v_done
@@ -507,12 +514,13 @@ impl GqaAttention {
 
     /// The attended heads `ctx` `[b, t, nh, hd]` through the output gate
     /// (when present), the folded basis (when `o_proj` is folded) and
-    /// `o_proj`.
+    /// `o_proj`, with `plus` added to the rows.
     fn output(
         &self,
         ctx: Tensor<4>,
         gate: Option<Tensor<4>>,
         had: Option<&LayerHadamard>,
+        plus: Option<Tensor<2>>,
     ) -> Tensor<3> {
         let [b, t, nh, hd] = ctx.dims();
         let ctx = match gate {
@@ -524,7 +532,12 @@ impl GqaAttention {
             Some(h) if h.folds.has(Fold::O) => h.consts.forward(ctx),
             _ => ctx,
         };
-        super::linear(&self.o_proj, ctx)
+        if plus.is_none() {
+            return super::linear(&self.o_proj, ctx);
+        }
+        let y = super::framed_gpu::linear(&self.o_proj, ctx.reshape([b * t, nh * hd]), None, plus);
+        let h = y.dims()[1];
+        y.reshape([b, t, h])
     }
 
     /// Full bidirectional self-attention, no `RoPE` and no cache: the
@@ -599,11 +612,11 @@ impl GqaAttention {
         step: &super::static_kv::StepInputs,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_static_folded(x, shape, step, kv, None)
+        self.forward_static_folded(x, shape, step, kv, None, super::Around::default())
     }
 
     /// [`Self::forward_static`] with the options of
-    /// [`Self::forward_folded`].
+    /// [`Self::forward_folded`], and what stands `around` the layer.
     ///
     /// # Panics
     ///
@@ -615,6 +628,7 @@ impl GqaAttention {
         step: &super::static_kv::StepInputs,
         kv: &mut LayerKv,
         had: Option<&LayerHadamard>,
+        around: super::Around<'_>,
     ) -> Tensor<3> {
         let [b, t, _h] = x.dims();
         assert_eq!(t, 1, "forward_static: one token per slot");
@@ -629,7 +643,7 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
             turned: _,
-        } = self.project(x, shape, had, None);
+        } = self.project(x, shape, had, None, around.norm, true);
         // One kernel for RoPE, the KV write and the attention where the
         // accelerator runs it: the same f32 arithmetic as below.
         let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
@@ -637,16 +651,21 @@ impl GqaAttention {
             && all_f32
             && let Some(cache) = kv.take_if(|(k, _)| super::step_gpu::attention_supported(&k.device(), hd, nh / nkv, k.dtype()))
         {
-            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len);
+            let norms = self.q_norm.as_ref().zip(self.k_norm.as_ref()).map(<[&RmsNorm; 2]>::from);
+            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len, norms);
             *kv = Some(cache);
-            return self.output(ctx.reshape([b, t, nh, hd]), gate, had);
+            return self.output(ctx.reshape([b, t, nh, hd]), gate, had, around.plus);
         }
-        let query = rope_heads(query, &step.cos, &step.sin);
-        let k_new = rope_heads(k_new, &step.cos, &step.sin);
+        let done = |norm: &Option<RmsNorm>, x: Tensor<4>| match norm {
+            Some(n) => qk_norm_forward(n, x.swap_dims(1, 2)).swap_dims(1, 2),
+            None => x,
+        };
+        let query = rope_heads(done(&self.q_norm, query), &step.cos, &step.sin);
+        let k_new = rope_heads(done(&self.k_norm, k_new), &step.cos, &step.sin);
 
         let ambient = query.dtype();
         let (keys, values) =
-            super::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows, step.len);
+            super::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows.get(), step.len);
         // One query token, so each kv head's `group` query heads are the
         // rows of one matmul against that head's keys — no `repeat_kv`.
         // Expanding the cache `group`-fold every step was most of the step's
@@ -664,10 +683,10 @@ impl GqaAttention {
             .cast(DType::F32)
             .matmul(keys.cast(DType::F32).swap_dims(2, 3))
             .mul_scalar(scale)
-            .add(step.mask.clone().cast(DType::F32));
+            .add(step.mask.get().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
         let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh, hd]);
-        self.output(ctx, gate, had)
+        self.output(ctx, gate, had, around.plus)
     }
 }
 
