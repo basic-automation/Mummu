@@ -532,12 +532,18 @@ fn race(m: &mut Loaded) {
     // on a model left alone since its last answer (a request loads it and
     // wants it until then). A chat that never leaves such a gap still gets
     // the race below.
-    if let Some(batch) = m.racing.batch.as_mut().filter(|_| super::Wanted::nobody_for(QUIET)) {
+    if let Some(batch) = m.racing.batch.as_mut().filter(|b| super::Wanted::nobody_for(QUIET) && b.ready()) {
         let _work = (m.backend != BackendChoice::Cpu).then(crate::sysmon::DeviceWork::enter);
         match mummu::home::HOME.run(|| batch.advance(&m.lm.graph, &super::Wanted::any)) {
             // Another look first: the kernels it met may have races waiting.
             Ok(None) => return,
-            Ok(Some(n)) => eprintln!("[mummu-serve] prompts are walked up to {n} rows at a time"),
+            Ok(Some(n)) => {
+                let again = batch.again();
+                eprintln!("[mummu-serve] prompts are walked up to {n} rows at a time{}", if again { ", to be raced again: the machine got busy" } else { "" });
+                if again {
+                    return;
+                }
+            }
             Err(e) => eprintln!("[mummu-serve] prompt batch race dropped: {e}"),
         }
         m.racing.batch = None;
