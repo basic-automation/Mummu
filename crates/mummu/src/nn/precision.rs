@@ -117,14 +117,17 @@ fn extra_bytes(sites: &[Arc<Site>], mode: u8) -> u64 {
 impl Site {
     fn set_mode(&self, mode: u8) {
         let was = self.mode.load(Ordering::Relaxed);
-        let mut packed = self.packed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let packed = || self.packed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if mode == FLOAT {
-            *packed = None;
-        } else if was != mode || packed.is_none() {
-            *packed = None; // drop the other conversion first
+            *packed() = None;
+        } else if was != mode || packed().is_none() {
+            *packed() = None; // drop the other conversion first
+            // Converted outside the lock: the pool's threads share that work,
+            // and one that waits for this lock does none.
             let policy = if mode == Q8 { QuantPolicy::Q8 } else { QuantPolicy::Q4 };
             let f = if self.w.dtype() == DType::F32 { self.w.clone() } else { self.w.clone().cast(DType::F32) };
-            *packed = Some(crate::quant::quantize_weight(policy, f));
+            let q = crate::quant::quantize_weight(policy, f);
+            *packed() = Some(q);
         }
         self.mode.store(mode, Ordering::Relaxed);
         match (was == FLOAT, mode == FLOAT) {

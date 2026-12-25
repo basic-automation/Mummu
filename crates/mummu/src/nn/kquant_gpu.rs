@@ -889,7 +889,7 @@ pub(super) mod cube_impl {
     /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
     /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`); 5: the same
     /// with GELU's tanh form.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     fn kq_gemv_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
@@ -938,7 +938,7 @@ pub(super) mod cube_impl {
     }
 
     /// [`KQuantGpuOps::kq_moe_route`]: one plane per router row.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     fn moe_route_kernel(logits: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] norm: u32) {
         let r = usize::cast_from(CUBE_POS_X);
         let lane = usize::cast_from(UNIT_POS_X);
@@ -1013,14 +1013,16 @@ pub(super) mod cube_impl {
     }
 
     /// [`KQuantGpuOps::kq_moe_gemv`]: one plane per output row,
-    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4.
-    #[cube(launch)]
+    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4. A
+    /// choice made over NaNs is no expert: `last` is the bank's last.
+    #[cube(launch_unchecked)]
     fn kq_moe_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
         route: &Tensor<f32>,
         x: &Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
+        last: u32,
         #[comptime] code: u32,
         #[comptime] code2: u32,
         #[comptime] epi: u32,
@@ -1036,7 +1038,7 @@ pub(super) mod cube_impl {
         if comptime!(epi == 3) {
             let token = cy / kk;
             let slot = cy % kk;
-            let id = usize::cast_from(u32::cast_from(route[token * route.stride(0) + kk + slot]));
+            let id = usize::cast_from(u32::min(u32::cast_from(route[token * route.stride(0) + kk + slot]), last));
             let xrow = token * x.stride(0);
             let mut acc = 0.0f32;
             let mut acc2 = 0.0f32;
@@ -1055,7 +1057,7 @@ pub(super) mod cube_impl {
             let mut total = 0.0f32;
             #[unroll]
             for s in 0..kk {
-                let id = usize::cast_from(u32::cast_from(route[rr + kk + s]));
+                let id = usize::cast_from(u32::min(u32::cast_from(route[rr + kk + s]), last));
                 let wt = route[rr + s];
                 let mut acc = 0.0f32;
                 if row < n_out {
@@ -1072,7 +1074,7 @@ pub(super) mod cube_impl {
 
     /// Three GEMVs over one `x` at once: rows `0..na` are `a`'s, the next
     /// `b`'s, the rest `c`'s, one plane each as in [`kq_gemv_kernel`].
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn kq_gemv3_kernel<N: Size>(
         a: &Tensor<u32>,
@@ -1123,13 +1125,15 @@ pub(super) mod cube_impl {
     }
 
     /// One workgroup (256 units, 8 planes) per row of `x`.
-    #[cube(launch)]
-    fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32) {
-        let d = x.shape(1);
+    #[cube(launch_unchecked)]
+    fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, d: u32, pitch: u32) {
+        // Sizes as arguments: a shape is read from the card's memory, one
+        // more wait before the first load.
+        let d = usize::cast_from(d);
         let r = usize::cast_from(CUBE_POS_X);
         let u = usize::cast_from(UNIT_POS_X);
-        let xr = r * x.stride(0);
-        let or = r * out.stride(0);
+        let xr = r * d;
+        let or = r * usize::cast_from(pitch);
         let mut acc = 0.0f32;
         let mut i = u;
         while i < d {
@@ -1289,7 +1293,7 @@ pub(super) mod cube_impl {
             return c;
         }
         let (device, n_out, k_len, kinds, many) = key;
-        let shape = launch::Shape { kernel: "kq-gemv-v3", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "kq-gemv-v4", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(u32)| {
             let configs = [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]);
             let best = t.fastest_queued(client, configs.map(|c| [c, 0, 0]), &|c| run(c[0]))?;
@@ -1316,6 +1320,22 @@ pub(super) mod cube_impl {
     /// Allocates a launch's buffers and returns the launch over them.
     type MakeRun = Box<dyn Fn() -> Box<dyn Fn(u32)> + Send>;
 
+    /// The kernels here run without bounds checks, a `min` on 64 bits before
+    /// every load. Holds a launch's tensors against what it reads of them:
+    /// `rows` of `w` in blocks of `code` over rows of `x`.
+    fn check<R: CubeRuntime>(w: &CubeTensor<R>, code: u32, rows: usize, x: &CubeTensor<R>) {
+        let [m, inp] = x.meta.shape().dims::<2>();
+        let [have, row] = w.meta.shape().dims::<2>();
+        let (blocks, len) = (block_values(code), block_words(code));
+        assert!(m == 1 || x.meta.strides()[0] == inp, "x is contiguous");
+        assert!(have >= rows && inp % blocks == 0 && row >= inp / blocks * len, "{have} rows of {row} words for {rows} of {inp} values");
+    }
+
+    /// `n` values one behind the other.
+    fn check_row<R: CubeRuntime>(t: &CubeTensor<R>, n: usize) {
+        assert!(t.meta.shape().num_elements() >= n && t.meta.strides().last() == Some(&1), "{:?} for {n} values", t.meta);
+    }
+
     /// One [`kq_gemv_kernel`] launch: `x` contiguous.
     #[allow(clippy::too_many_arguments)]
     fn launch_gemv<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: &CubeTensor<R>, aux: &CubeTensor<R>, out: &CubeTensor<R>, codes: (u32, u32), epi: u32, config: u32) {
@@ -1331,22 +1351,31 @@ pub(super) mod cube_impl {
         debug_assert_eq!(x.meta.strides()[0], k_len, "x is contiguous");
         let vs = if cfg_vec4(config) && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-        kq_gemv_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            w.clone().into_tensor_arg(),
-            w2.clone().into_tensor_arg(),
-            aux.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            codes.0,
-            codes.1,
-            epi,
-            rows,
-            unroll,
-        );
+        check(w, codes.0, n_out, x);
+        match epi {
+            1 => check_row(aux, n_out),
+            2 => check(w2, codes.1, n_out, x),
+            _ => {}
+        }
+        // SAFETY: just checked.
+        unsafe {
+            kq_gemv_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                w.clone().into_tensor_arg(),
+                w2.clone().into_tensor_arg(),
+                aux.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                codes.0,
+                codes.1,
+                epi,
+                rows,
+                unroll,
+            );
+        }
     }
 
     /// One GEMV with epilogue `epi` (see [`kq_gemv_kernel`]); `w2`/`aux`
@@ -1389,26 +1418,36 @@ pub(super) mod cube_impl {
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let [a, b, c, ba, bb, bc] = w;
         let [oa, ob, oc] = outs;
-        kq_gemv3_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            a.clone().into_tensor_arg(),
-            b.clone().into_tensor_arg(),
-            c.clone().into_tensor_arg(),
-            ba.clone().into_tensor_arg(),
-            bb.clone().into_tensor_arg(),
-            bc.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            oa.clone().into_tensor_arg(),
-            ob.clone().into_tensor_arg(),
-            oc.clone().into_tensor_arg(),
-            [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
-            has,
-            rows,
-            unroll,
-        );
+        for (i, (w, code)) in [a, b, c].into_iter().zip([codes & 0xF, (codes >> 4) & 0xF, codes >> 8]).enumerate() {
+            let n = outs[i].meta.shape()[1];
+            check(w, code, n, x);
+            if has & (1 << i) != 0 {
+                check_row([ba, bb, bc][i], n);
+            }
+        }
+        // SAFETY: just checked.
+        unsafe {
+            kq_gemv3_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                a.clone().into_tensor_arg(),
+                b.clone().into_tensor_arg(),
+                c.clone().into_tensor_arg(),
+                ba.clone().into_tensor_arg(),
+                bb.clone().into_tensor_arg(),
+                bc.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                oa.clone().into_tensor_arg(),
+                ob.clone().into_tensor_arg(),
+                oc.clone().into_tensor_arg(),
+                [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
+                has,
+                rows,
+                unroll,
+            );
+        }
     }
 
     /// [`launch_gemv3`] for [`crate::nn::framed_gpu`]: `rows` per workgroup,
@@ -1427,23 +1466,35 @@ pub(super) mod cube_impl {
         let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-        kq_moe_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            w.clone().into_tensor_arg(),
-            w2.clone().into_tensor_arg(),
-            route.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            codes & 0xF,
-            codes >> 4,
-            epi,
-            rows,
-            unroll,
-            u32::try_from(k).expect("k fits u32"),
-        );
+        // Every expert's rows; a choice past the last is read as the last.
+        let banks = if epi == 3 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
+        banks.iter().for_each(|(w, code)| check(w, *code, n_out, x));
+        let last = banks.iter().map(|(w, _)| w.meta.shape()[0] / n_out).min().expect("a bank") - 1;
+        let [tokens, wide] = route.meta.shape().dims::<2>();
+        // `epi` 3 answers a row per choice from one of `x` per token, 4 the reverse.
+        let (routed, xs) = if epi == 3 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
+        assert!(wide >= 2 * k && tokens >= routed && x.meta.shape()[0] >= xs, "{:?} for {rows_out} rows of {k} experts", route.meta);
+        // SAFETY: just checked.
+        unsafe {
+            kq_moe_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                w.clone().into_tensor_arg(),
+                w2.clone().into_tensor_arg(),
+                route.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                u32::try_from(last).expect("experts fit u32"),
+                codes & 0xF,
+                codes >> 4,
+                epi,
+                rows,
+                unroll,
+                u32::try_from(k).expect("k fits u32"),
+            );
+        }
     }
 
     impl<R: CubeRuntime> KQuantGpuOps for CubeBackend<R> {
@@ -1501,15 +1552,21 @@ pub(super) mod cube_impl {
             let [r, d] = x.meta.shape().dims::<2>();
             let client = x.client.clone();
             let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([r, d]));
-            rms_norm_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
-                CubeDim::new_1d(256),
-                x.into_tensor_arg(),
-                gamma.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                eps,
-            );
+            assert_eq!(gamma.meta.shape().num_elements(), d, "a norm as wide as its rows");
+            // SAFETY: `x`, `out` `[r, d]` and `gamma [d]`, all the kernel reads.
+            unsafe {
+                rms_norm_kernel::launch_unchecked::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_1d(256),
+                    x.into_tensor_arg(),
+                    gamma.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    eps,
+                    u32::try_from(d).expect("width fits u32"),
+                    u32::try_from(out.meta.strides()[0]).expect("width fits u32"),
+                );
+            }
             out
         }
 
@@ -1518,16 +1575,20 @@ pub(super) mod cube_impl {
             let [t, e] = logits.meta.shape().dims::<2>();
             let client = logits.client.clone();
             let out = empty_device::<R, f32>(client.clone(), logits.device.clone(), Shape::new([t, 2 * k]));
-            moe_route_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
-                CubeDim::new_1d(32),
-                logits.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                u32::try_from(e).expect("experts fit u32"),
-                u32::try_from(k).expect("k fits u32"),
-                norm,
-            );
+            assert!(k <= e, "{k} of {e} experts");
+            // SAFETY: rows of `e` logits and `2k` answers, all the kernel reads.
+            unsafe {
+                moe_route_kernel::launch_unchecked::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_1d(32),
+                    logits.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    u32::try_from(e).expect("experts fit u32"),
+                    u32::try_from(k).expect("k fits u32"),
+                    norm,
+                );
+            }
             out
         }
 

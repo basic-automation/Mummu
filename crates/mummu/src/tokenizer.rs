@@ -210,6 +210,37 @@ fn flag(f: &GgufFile, key: &str) -> Option<bool> {
     }
 }
 
+/// How many of the file's tokens a model can read and answer with: those with
+/// a row in its table. Some files list more, for what is put in place of a
+/// token (an image's rows); a text never turns into those, so the tokenizer
+/// is built without them and their letters are letters. Every token counts
+/// in a file without a table.
+///
+/// # Errors
+///
+/// When a token past the table is a piece of ordinary text.
+pub(crate) fn tokens_with_rows(f: &GgufFile) -> Result<usize, String> {
+    let list = |key: &str| f.get(key).and_then(GgufValue::as_array).unwrap_or(&[]);
+    let tokens = list("tokenizer.ggml.tokens");
+    let rows = f.tensor("token_embd.weight").and_then(|t| usize::try_from(*t.dims.get(1)?).ok()).unwrap_or(tokens.len());
+    let types = list("tokenizer.ggml.token_type");
+    for (i, token) in tokens.iter().enumerate().skip(rows) {
+        if !matches!(types.get(i).and_then(GgufValue::as_i64), Some(TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED | TOKEN_TYPE_UNUSED)) {
+            return Err(format!("the tokenizer's {} tokens do not fit the table's {rows} rows: token {i} ('{}') is a piece of text", tokens.len(), token.as_str().unwrap_or_default()));
+        }
+    }
+    Ok(tokens.len().min(rows))
+}
+
+/// `tokens`, `token_type` or `scores` of a file, without the entries that have
+/// no row ([`tokens_with_rows`]).
+fn token_array<'a>(f: &'a GgufFile, name: &str) -> Result<&'a [GgufValue], String> {
+    let all = required_array(f, &format!("tokenizer.ggml.{name}"))?;
+    let listed = required_array(f, "tokenizer.ggml.tokens")?.len();
+    // Lengths that differ stay so, for the caller to refuse.
+    Ok(if all.len() == listed { &all[..tokens_with_rows(f)?] } else { all })
+}
+
 /// Build an HF [`Tokenizer`] from a GGUF file's `tokenizer.ggml.*` metadata.
 ///
 /// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
@@ -273,7 +304,7 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             .and_then(GgufValue::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("the tokenizer puts '{key}' around a text, but tokenizer.ggml.{key} is missing"))?;
-        let text = required_array(f, "tokenizer.ggml.tokens")?
+        let text = token_array(f, "tokens")?
             .get(id as usize)
             .and_then(GgufValue::as_str)
             .ok_or_else(|| format!("{key} {id} is out of vocab range"))?;
@@ -306,8 +337,8 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
         return Err(format!("unknown pre-tokenizer id '{pre}'"));
     };
 
-    let tokens = required_array(f, "tokenizer.ggml.tokens")?;
-    let types = required_array(f, "tokenizer.ggml.token_type")?;
+    let tokens = token_array(f, "tokens")?;
+    let types = token_array(f, "token_type")?;
     if tokens.len() != types.len() {
         return Err(format!(
             "tokens ({}) and token_type ({}) lengths differ",
@@ -351,9 +382,9 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
 
 /// The `SentencePiece` kinds: the proto's fields, as a GGUF carries them.
 fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merges>) -> Result<Tokenizer, String> {
-    let tokens = required_array(f, "tokenizer.ggml.tokens")?;
-    let types = required_array(f, "tokenizer.ggml.token_type")?;
-    let scores = required_array(f, "tokenizer.ggml.scores")?;
+    let tokens = token_array(f, "tokens")?;
+    let types = token_array(f, "token_type")?;
+    let scores = token_array(f, "scores")?;
     if tokens.len() != types.len() || tokens.len() != scores.len() {
         return Err(format!("tokens ({}), token_type ({}) and scores ({}) lengths differ", tokens.len(), types.len(), scores.len()));
     }
@@ -394,7 +425,7 @@ fn word_pieces_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
     use tokenizers::normalizers::bert::BertNormalizer;
     use tokenizers::pre_tokenizers::bert::BertPreTokenizer;
 
-    let (stored, added) = gguf_vocab(required_array(f, "tokenizer.ggml.tokens")?, required_array(f, "tokenizer.ggml.token_type")?)?;
+    let (stored, added) = gguf_vocab(token_array(f, "tokens")?, token_array(f, "token_type")?)?;
     let special: std::collections::HashSet<u32> = added.iter().map(|t| t.0).collect();
     let mut vocab = Vocab::default();
     for (text, id) in stored {
