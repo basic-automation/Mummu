@@ -283,9 +283,10 @@ pub(super) enum Until {
 }
 
 impl Graph {
-    /// The first node behind every one that keeps a row for later, when all
-    /// from it on treat each row on its own: only the rows somebody reads
-    /// have to go there. `None`: the graph is not of that kind.
+    /// The first node behind every one that keeps a row for later, when
+    /// layers stand there and all of it treats each row on its own: only the
+    /// rows somebody reads have to go there. `None`: the graph is not of that
+    /// kind.
     pub(super) fn tail(&self) -> Option<usize> {
         let keeps = |b: &Block| !matches!(b, Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }) && b.state().is_some();
         let from = self.nodes.iter().rposition(|n| keeps(&n.block))? + 1;
@@ -296,7 +297,11 @@ impl Graph {
                     | Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }
             )
         };
-        self.nodes[from..].iter().all(|n| alone(&n.block)).then_some(from)
+        // Worth it where whole layers keep nothing. Behind the last keys of
+        // any other model stands one feed-forward part, and one row through
+        // it alone is summed in another order than among the prompt's.
+        let layers = self.nodes[from..].iter().any(|n| matches!(n.block, Block::Attn { kind: AttnKind::Borrowed, .. }));
+        (layers && self.nodes[from..].iter().all(|n| alone(&n.block))).then_some(from)
     }
 
     /// A fresh cache for one generation.

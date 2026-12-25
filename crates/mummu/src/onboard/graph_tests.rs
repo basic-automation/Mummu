@@ -76,6 +76,8 @@ fn rows_nobody_reads_change_nothing() {
         near(t.name, &next[1], &next[0]);
         near(t.name, &next[1], &next[2]);
     }
+    // A model whose every layer keeps something is walked as it always was.
+    assert_eq!(Toy::plain().graph(&d).tail(), None);
     // Three of its six layers keep nothing.
     let g = Toy::borrowing().graph(&d);
     let from = g.tail().expect("each row on its own behind the last keys");
