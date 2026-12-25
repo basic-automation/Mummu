@@ -224,6 +224,28 @@ fn per_slot(x: Tensor<3>, mut f: impl FnMut(usize, Tensor<3>) -> Tensor<3>) -> T
     Tensor::cat((0..k).map(|s| f(s, x.clone().narrow(0, s, 1))).collect(), 0)
 }
 
+/// A walk's end over each piece of a prompt, as one: rows the head or hidden
+/// output kept per piece are put together; a last-row-only output keeps the
+/// final piece's.
+fn joined(mut outs: Vec<(usize, Result<Tensor<2>, Tensor<3>>)>) -> Result<Tensor<2>, Tensor<3>> {
+    let every = outs.iter().all(|(n, r)| match r {
+        Ok(t) => t.dims()[0] == *n,
+        Err(t) => t.dims()[1] == *n,
+    });
+    if !every {
+        return outs.pop().expect("at least one piece").1;
+    }
+    let (oks, errs): (Vec<_>, Vec<_>) = outs.into_iter().map(|(_, r)| r).partition(Result::is_ok);
+    // Every piece stops at the same node (same `until`): a mix would
+    // drop rows.
+    assert!(oks.is_empty() || errs.is_empty(), "prefill pieces stopped at different nodes");
+    if errs.is_empty() {
+        Ok(Tensor::cat(oks.into_iter().map(|r| r.ok().expect("ok")).collect(), 0))
+    } else {
+        Err(Tensor::cat(errs.into_iter().map(|r| r.err().expect("err")).collect(), 1))
+    }
+}
+
 /// A walk's values, by slot.
 pub(super) type Slots = Vec<Option<Tensor<3>>>;
 
@@ -312,6 +334,10 @@ impl Graph {
         if chunk >= ids.len() {
             return self.run_from(ids, None, past, cache, device, until);
         }
+        let away = self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.away(r.layer, device)));
+        if away {
+            return self.run_layers(ids, past, cache, device, until, chunk);
+        }
         // A long prefill whose one-shot transients would not fit the
         // accelerator's free memory runs through the cache a piece at a
         // time (attention `chunk x (past + chunk)`; the same math as one
@@ -327,22 +353,87 @@ impl Graph {
             at += piece.len();
         }
         cache.tap = (!taps.is_empty()).then(|| Tensor::cat(taps, 1));
-        let every = outs.iter().all(|(n, r)| match r {
-            Ok(t) => t.dims()[0] == *n,
-            Err(t) => t.dims()[1] == *n,
-        });
-        if !every {
-            return outs.pop().expect("at least one piece").1;
+        joined(outs)
+    }
+
+    /// [`Self::run_pieces`] a layer at a time: every piece goes up to the next
+    /// routed experts, then the rows of all of them go through those together,
+    /// and on. The same math in another order (a node's state still meets the
+    /// tokens in theirs). An expert that is not on the card works at home or
+    /// is copied there for a batch, and its share of a batch grows with it:
+    /// piece after piece, a long prompt would send for the same experts once
+    /// a piece. Between the layers only the pieces' residuals wait.
+    fn run_layers(
+        &self,
+        ids: &[u32],
+        past: usize,
+        cache: &mut GraphCache,
+        device: &Device,
+        until: &Until,
+        chunk: usize,
+    ) -> Result<Tensor<2>, Tensor<3>> {
+        struct Lane<'a> {
+            ids: &'a [u32],
+            past: usize,
+            pos: Positions,
+            slots: Slots,
+            last: usize,
+            out: Option<Result<Tensor<2>, Tensor<3>>>,
         }
-        let (oks, errs): (Vec<_>, Vec<_>) = outs.into_iter().map(|(_, r)| r).partition(Result::is_ok);
-        // Every piece stops at the same node (same `until`): a mix would
-        // drop rows.
-        assert!(oks.is_empty() || errs.is_empty(), "prefill pieces stopped at different nodes");
-        if errs.is_empty() {
-            Ok(Tensor::cat(oks.into_iter().map(|r| r.ok().expect("ok")).collect(), 0))
-        } else {
-            Err(Tensor::cat(errs.into_iter().map(|r| r.err().expect("err")).collect(), 1))
-        }
+        let scoped = || {
+            let _s = crate::prof::scope("forward");
+            let mut at = past;
+            let mut lanes: Vec<Lane<'_>> = ids
+                .chunks(chunk)
+                .map(|ids| {
+                    let (t, past) = (ids.len(), at);
+                    at += t;
+                    let mask = (t > 1).then(|| causal_mask(t, past, device));
+                    Lane { ids, past, pos: Positions { tables: Vec::new(), mask, sparse: None }, slots: vec![None; self.num_slots], last: 0, out: None }
+                })
+                .collect();
+            let mut taps = Vec::new();
+            let mut from = 0;
+            while from < self.nodes.len() {
+                let routed = self.nodes[from..].iter().position(|n| matches!(n.block, Block::Routed(_))).map(|n| from + n);
+                let to = routed.unwrap_or(self.nodes.len());
+                for l in &mut lanes {
+                    let pos = std::mem::replace(&mut l.pos, Positions { tables: Vec::new(), mask: None, sparse: None });
+                    let mut cx = Exec::Dynamic { ids: l.ids, past: l.past, cache: &mut *cache, pos, embeds: None, side: &[] };
+                    let mut diag = Diag { last: l.last, ..Diag::default() };
+                    let out = self.walk_span(&mut cx, device, until, &mut l.slots, from..to, &mut diag);
+                    if let Exec::Dynamic { pos, .. } = cx {
+                        l.pos = pos;
+                    }
+                    l.last = diag.last;
+                    l.out = l.out.take().or(out);
+                    taps.extend(cache.tap.take());
+                }
+                let Some(ni) = routed else { break };
+                let n = &self.nodes[ni];
+                let Block::Routed(r) = &n.block else { unreachable!("found above") };
+                let batch = r.pool.prompt_batch(r.layer, r.pool.top_k(r.top_k), device).max(chunk);
+                for lanes in lanes.chunks_mut((batch / chunk).max(1)) {
+                    let rows = lanes.iter_mut().map(|l| if n.take[0] { l.slots[n.inputs[0]].take() } else { l.slots[n.inputs[0]].clone() }.expect("slot written")).collect();
+                    let mut slots: Slots = vec![None; self.num_slots];
+                    slots[n.inputs[0]] = Some(Tensor::cat(rows, 1));
+                    let mut cx = Exec::Dynamic { ids: lanes[0].ids, past: lanes[0].past, cache: &mut *cache, pos: Positions { tables: Vec::new(), mask: None, sparse: None }, embeds: None, side: &[] };
+                    let _ = self.walk_span(&mut cx, device, until, &mut slots, ni..ni + 1, &mut Diag::default());
+                    let y = slots[n.output].take().expect("the experts answered");
+                    let mut at = 0;
+                    for l in lanes {
+                        l.slots[n.output] = Some(y.clone().narrow(1, at, l.ids.len()));
+                        l.last = n.output;
+                        at += l.ids.len();
+                    }
+                }
+                from = ni + 1;
+            }
+            cache.tap = (!taps.is_empty()).then(|| Tensor::cat(taps, 1));
+            let outs = lanes.into_iter().map(|mut l| (l.ids.len(), l.out.unwrap_or_else(|| Err(l.slots[l.last].take().expect("graph wrote its last slot")))));
+            joined(outs.collect())
+        };
+        self.on_pool(ids.len(), device, || crate::flex::switches::scoped(Some(Arc::clone(&self.host)), scoped))
     }
 
     /// The device memory a prompt piece of `c` tokens after `past` needs
@@ -1616,6 +1707,35 @@ mod chunk_tests {
             let (d, same) = chunked_vs_one_shot(&g, &ids(23), 4, &device);
             assert!(d < 1e-3 && same, "{}: max|Δ| {d}, argmax same {same}", t.name);
         }
+    }
+
+    /// A prompt a layer at a time, its experts over all pieces' rows together,
+    /// is the prompt piece by piece: the same last logits, and state the next
+    /// steps go on from alike, from an empty cache and from a filled one.
+    #[test]
+    fn a_layer_at_a_time_matches_piece_by_piece() {
+        let device = crate::backend::cpu_device();
+        let mut routed = 0;
+        for t in crate::onboard::toys::Toy::all() {
+            let g = t.graph(&device);
+            if !g.advances_in_pieces() {
+                continue;
+            }
+            routed += usize::from(g.nodes.iter().any(|n| matches!(n.block, super::Block::Routed(_))));
+            let ids = ids(41);
+            let (mut a, mut b) = (g.fresh_cache(), g.fresh_cache());
+            for (from, to) in [(0, 23), (23, 40), (40, 41)] {
+                let run = |c: &mut super::GraphCache, layers: bool| {
+                    let ids = &ids[from..to];
+                    let y = if layers && ids.len() > 1 { g.run_layers(ids, from, c, &device, &Until::Logits, 4) } else { g.run_pieces(ids, from, c, &device, &Until::Logits, 4) };
+                    host(y.ok().expect("logits"))
+                };
+                let (x, y) = (run(&mut a, false), run(&mut b, true));
+                let far = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0f32, f32::max);
+                assert!(x.len() == y.len() && far < 1e-3, "{} {from}..{to}: max|Δ| {far}", t.name);
+            }
+        }
+        assert!(routed > 1, "{routed} toys have routed experts");
     }
 
     /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token

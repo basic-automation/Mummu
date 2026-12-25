@@ -281,6 +281,20 @@ impl ExpertPool {
         (0..self.row_len(layer)).take_while(|&e| self.home(layer, e).view_ranges().is_none()).count()
     }
 
+    /// Tokens of a prompt that go through `layer`'s experts at once on
+    /// `device`: what half of the memory free there holds of their routed
+    /// rows, `k` a token. Through the tiles those are the experts' f16
+    /// activations and answers; expert by expert the rows are gathered too.
+    #[must_use]
+    pub fn prompt_batch(&self, layer: usize, k: usize, device: &Device) -> usize {
+        let (wide, hidden) = self.home(layer, 0).kquant_sites().map_or((0, 0), |s| s[0].shape());
+        let row = if crate::flex::switches::lossy_prefill() > 0 { 2 * (wide + hidden) } else { 4 * (3 * wide + 2 * hidden) };
+        // The layer's own rows in and out, and the router's logits.
+        let token = k * row + 4 * (4 * hidden + self.routed_len(layer));
+        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
+        usize::try_from(free / token.max(1) as u64).unwrap_or(usize::MAX)
+    }
+
     /// `layer`'s resident experts, if any.
     #[must_use]
     pub fn bank(&self, layer: usize) -> Option<Arc<RowBank>> {
@@ -351,8 +365,14 @@ impl ExpertPool {
             done.push(super::kquant_gpu::write_rows(table, new, 0));
             Ok(())
         })();
-        let landed = wrote.is_ok() && matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tensor::cat(done, 0).into_data())), Ok(d) if d.iter::<f32>().all(|v| v == 1.0));
-        if !landed {
+        let landed = wrote.and_then(|()| {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tensor::cat(done, 0).try_into_data()));
+            let d = read.map_err(|_| "the device failed".to_string())?.map_err(|e| format!("{e:?}"))?;
+            let missing = d.iter::<f32>().filter(|v| *v != 1.0).count();
+            if missing == 0 { Ok(()) } else { Err(format!("{missing} writes did not land")) }
+        });
+        if let Err(e) = landed {
+            eprintln!("[mummu] {} experts could not change places in row {layer} ({e}): the row runs at home", arriving.len());
             let _ = self.set_resident(layer, &[], &device);
             return None;
         }
