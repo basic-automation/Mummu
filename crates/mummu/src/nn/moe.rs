@@ -891,7 +891,7 @@ pub struct ExpertPool {
     lend: std::sync::atomic::AtomicUsize,
     /// Which way a prompt's experts that are not on its card go
     /// ([`Self::lend_by_clock`]).
-    lending: Quicker<3>,
+    lending: std::sync::Mutex<LendRace>,
     /// Was what earlier processes learned read?
     lending_read: std::sync::atomic::AtomicBool,
     /// See [`Self::keep_for_prompts`].
@@ -958,7 +958,7 @@ impl ExpertPool {
             banks: (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect(),
             grouped: GroupedRace::default(),
             lend: std::sync::atomic::AtomicUsize::new(0),
-            lending: Quicker::new(2),
+            lending: std::sync::Mutex::default(),
             lending_read: std::sync::atomic::AtomicBool::new(false),
             kept: std::sync::atomic::AtomicU64::new(0),
             card_uses: std::sync::Mutex::default(),
@@ -2486,34 +2486,113 @@ impl<const WAYS: usize> Quicker<WAYS> {
                 fastest
             }
         };
-        // A call that unwinds (a tune asked to stop) says nothing of its way,
-        // which has its turn again.
-        struct Turn<'a>(&'a std::sync::atomic::AtomicU64);
-        impl Drop for Turn<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Relaxed);
-            }
-        }
-        let turn = Turn(&cell.calls);
         let ns = f(way).max(1);
-        std::mem::forget(turn);
         let old = if n < 2 * ways { 0 } else { cell.ns[way].load(Relaxed) };
         cell.ns[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
     }
+}
 
-    /// What is known of every size; 0 where a way has yet to be timed.
-    fn known(&self) -> Vec<Vec<u64>> {
-        use std::sync::atomic::Ordering::Relaxed;
-        self.sizes.iter().map(|c| c.ns.iter().map(|v| if c.calls.load(Relaxed) < self.rounds * WAYS as u64 { 0 } else { v.load(Relaxed) }).collect()).collect()
+/// The ways a prompt's experts that are not on its card go, by the fewest rows
+/// an expert is copied to the card for; `None`: all work at home.
+const LENT_FROM: [Option<usize>; 3] = [None, Some(16), Some(1)];
+
+/// The race of [`LENT_FROM`], on the prompts themselves and by the time a
+/// token takes. A long prompt takes half a minute, so a race costs as few of
+/// them as it can: one way has all its turns first, one that is then far
+/// behind it after a single turn is out, and it is saved after every prompt
+/// ([`ExpertPool::lend_by_clock`]) with the turns it has had. A process's
+/// first prompt, which pays for things no way is to blame for, tries nothing.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct LendRace {
+    /// By log2 of the length in [`Self::SHORT`] tokens, the last one and
+    /// above.
+    sizes: [LendSize; 8],
+}
+
+/// What a [`LendRace`] knows of prompts of one size.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+struct LendSize {
+    /// The ways' faded nanoseconds a token.
+    ns: [u64; LENT_FROM.len()],
+    /// Turns they had, at most [`LendRace::TURNS`].
+    turns: [u64; LENT_FROM.len()],
+    /// Prompts since one went a slower way to look at it again, and how many
+    /// did.
+    since: u64,
+    again: u64,
+}
+
+impl LendSize {
+    /// The fastest of the ways that had `turns` turns.
+    fn fastest(&self, turns: u64) -> Option<usize> {
+        (0..self.ns.len()).filter(|&w| self.turns[w] >= turns).min_by_key(|&w| self.ns[w])
     }
 
-    /// Go on from what [`Self::known`] said earlier.
-    fn resume(&self, known: &[Vec<u64>]) {
-        use std::sync::atomic::Ordering::Relaxed;
-        for (cell, ns) in self.sizes.iter().zip(known).filter(|(_, ns)| ns.len() == WAYS && !ns.contains(&0)) {
-            cell.ns.iter().zip(ns).for_each(|(c, v)| c.store(*v, Relaxed));
-            cell.calls.store(self.rounds * WAYS as u64, Relaxed);
+    /// Does way `w` need no (further) turn?
+    fn done(&self, w: usize) -> bool {
+        self.turns[w] >= LendRace::TURNS
+            || self.turns[w] > 0 && self.fastest(LendRace::TURNS).is_some_and(|f| self.ns[w] > self.ns[f].saturating_mul(LendRace::FAR))
+    }
+
+    fn settled(&self) -> bool {
+        (0..self.ns.len()).all(|w| self.done(w))
+    }
+}
+
+impl LendRace {
+    /// Prompts under twice this are of the first size.
+    const SHORT: usize = 16;
+    /// A way's first turn copies and builds things and is forgotten after its
+    /// second.
+    const TURNS: u64 = 2;
+    /// A way that takes this many times as long as the fastest is out.
+    const FAR: u64 = 2;
+
+    fn size(tokens: usize) -> usize {
+        ((tokens / Self::SHORT).max(1).ilog2() as usize).min(7)
+    }
+
+    /// The way of the next prompt of `tokens`; `first`: this process's first.
+    fn way(&self, tokens: usize, first: bool) -> usize {
+        let at = Self::size(tokens);
+        let s = &self.sizes[at];
+        if s.settled() {
+            let fastest = s.fastest(1).unwrap_or(0);
+            // The others by turns, for a small share of the time.
+            let n = usize::try_from(s.again).unwrap_or(0) % (s.ns.len() - 1);
+            let other = n + usize::from(n >= fastest);
+            let lost = s.ns[other] - s.ns[fastest];
+            let due = s.since >= Quicker::<2>::RETIME && s.since.saturating_mul(s.ns[fastest]) >= lost.saturating_mul(Quicker::<2>::SHARE);
+            return if due && !first { other } else { fastest };
         }
+        // The way that leads: the one that began here, else what is fastest
+        // on prompts of the nearest size.
+        let near = || (0..self.sizes.len()).filter(|&i| self.sizes[i].settled()).min_by_key(|&i| i.abs_diff(at)).and_then(|i| self.sizes[i].fastest(1)).unwrap_or(0);
+        let lead = (0..s.ns.len()).rev().max_by_key(|&w| s.turns[w]).filter(|&w| s.turns[w] > 0).unwrap_or_else(near);
+        if first || s.turns[lead] < Self::TURNS {
+            return lead;
+        }
+        (0..s.ns.len()).filter(|&w| !s.done(w)).min_by_key(|&w| s.turns[w]).unwrap_or(lead)
+    }
+
+    /// A prompt of `tokens` went `way` and took `ns` a token.
+    fn took(&mut self, tokens: usize, first: bool, way: usize, ns: u64) {
+        let s = &mut self.sizes[Self::size(tokens)];
+        if first && s.turns[way] >= Self::TURNS {
+            return;
+        }
+        if s.settled() {
+            if s.fastest(1) == Some(way) {
+                s.since += 1;
+            } else {
+                (s.since, s.again) = (0, s.again + 1);
+            }
+        }
+        let ns = ns.max(1);
+        // A slower way's times are far apart: the last one says the most.
+        let share = if s.fastest(1) == Some(way) { 8 } else { 2 };
+        s.ns[way] = if s.turns[way] < Self::TURNS { ns } else { s.ns[way] - s.ns[way] / share + ns / share };
+        s.turns[way] = (s.turns[way] + 1).min(Self::TURNS);
     }
 }
 
@@ -2624,40 +2703,47 @@ impl ExpertPool {
     /// it was). `f` returns when its work is done; nothing is lent after it,
     /// however it ends. What is learned is saved under `key`.
     pub(crate) fn lend_by_clock<R>(&self, tokens: usize, key: &str, f: impl FnOnce() -> R) -> R {
-        const LEAST: [Option<usize>; 3] = [Some(16), None, Some(1)];
-        /// Prompts under twice this are of the first size.
-        const SHORT: usize = 16;
         struct Back<'a>(&'a ExpertPool);
         impl Drop for Back<'_> {
             fn drop(&mut self) {
                 self.0.set_lend(None);
             }
         }
-        if !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed)
-            && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<Vec<u64>>>(&j).ok())
-        {
-            self.lending.resume(&known);
+        let race = || self.lending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str(&j).ok()) {
+            *race() = known;
         }
-        let before = self.lending.known();
-        let mut y = None;
-        self.lending.pick_timed(tokens / SHORT, |way| {
-            let _back = Back(self);
-            self.set_lend(LEAST[way]);
-            let t = std::time::Instant::now();
-            y = Some(f());
-            // Prompts of one size differ up to twofold in length.
-            u64::try_from(t.elapsed().as_nanos() / tokens.max(1) as u128).unwrap_or(u64::MAX)
-        });
-        let known = self.lending.known();
-        if known != before {
-            if crate::auto::trace_on() {
-                eprintln!("[mummu] {tokens} tokens, experts lent from 16 rows on, at home, all lent: {:.0?} us a token", known[(tokens / SHORT).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e3).collect::<Vec<_>>());
-            }
-            if let Ok(j) = serde_json::to_string(&known) {
-                crate::persist::write(key, &j);
-            }
+        let way = race().way(tokens, first);
+        let back = Back(self);
+        self.set_lend(LENT_FROM[way]);
+        let t = std::time::Instant::now();
+        let y = f();
+        let took = t.elapsed();
+        drop(back);
+        // Prompts of one size differ up to twofold in length.
+        let ns = u64::try_from(took.as_nanos() / tokens.max(1) as u128).unwrap_or(u64::MAX);
+        let known = {
+            let mut race = race();
+            race.took(tokens, first, way, ns);
+            race.clone()
+        };
+        if crate::auto::trace_on() {
+            let s = known.sizes[LendRace::size(tokens)];
+            eprintln!(
+                "[mummu] {tokens} tokens in {:.1} ms, experts lent from {:?} rows on{}; of {:?}: {:?} us a token after {:?} turns",
+                took.as_secs_f64() * 1e3,
+                LENT_FROM[way],
+                if first { " (this process's first)" } else { "" },
+                LENT_FROM,
+                s.ns.map(|v| v / 1000),
+                s.turns
+            );
         }
-        y.expect("one way ran")
+        if let Ok(j) = serde_json::to_string(&known) {
+            crate::persist::write(key, &j);
+        }
+        y
     }
 
     /// Are experts lent to the card just now?
@@ -3537,31 +3623,61 @@ mod tests {
         assert!((5..=11).contains(&slow), "{slow} calls at 20 times the cost");
     }
 
-    /// With few rounds of turns the first call of a way is not what it is
-    /// judged by, and what was learned lasts.
+    /// The ways of `n` prompts of `tokens` that take `ns` a token.
+    fn lend(race: &mut LendRace, tokens: usize, n: usize, ns: [u64; 3]) -> Vec<usize> {
+        (0..n)
+            .map(|_| {
+                let way = race.way(tokens, false);
+                race.took(tokens, false, way, ns[way]);
+                way
+            })
+            .collect()
+    }
+
+    /// Experts at home first, twice; a way far behind gets one turn, one that
+    /// is not gets two, and none is judged by its first turn alone.
     #[test]
-    fn a_quicker_of_three_ways_goes_on_from_what_is_known() {
-        let q = Quicker::<3>::new(2);
-        let run = |q: &Quicker<3>, ns: [u64; 3]| {
-            let mut way = 9;
-            q.pick_timed(9, |w| {
-                way = w;
-                ns[w]
-            });
-            way
-        };
-        let first: Vec<_> = (0..3).map(|_| run(&q, [1, 900_000, 900_000])).collect();
-        assert_eq!(q.known()[3], [0; 3]);
-        let second: Vec<_> = (0..3).map(|_| run(&q, [90_000, 80_000, 20_000])).collect();
-        assert_eq!((first, second), (vec![0, 1, 2], vec![0, 1, 2]));
-        assert_eq!(q.known()[3], [90_000, 80_000, 20_000]);
-        assert_eq!(run(&q, [90_000, 80_000, 20_000]), 2);
-        let later = Quicker::<3>::new(2);
-        later.resume(&q.known());
-        let ways: Vec<_> = (0..2000).map(|_| run(&later, [90_000, 80_000, 20_000])).collect();
-        assert_eq!(ways[0], 2);
-        assert!(ways.contains(&0) && ways.contains(&1), "the others are looked at again");
-        assert!(ways.iter().filter(|w| **w == 2).count() > 1980);
+    fn a_race_of_lending_costs_few_slow_prompts() {
+        let mut far = LendRace::default();
+        assert_eq!(lend(&mut far, 4096, 6, [20_000, 60_000, 90_000]), [0, 0, 1, 2, 0, 0]);
+        let mut near = LendRace::default();
+        assert_eq!(lend(&mut near, 4096, 5, [20_000, 30_000, 90_000]), [0, 0, 1, 2, 1]);
+        assert_eq!(lend(&mut near, 4096, 2, [20_000, 15_000, 90_000]), [0, 0], "its second turn was slower too");
+        let mut cold = LendRace::default();
+        assert_eq!(lend(&mut cold, 4096, 4, [20_000, 30_000, 90_000]), [0, 0, 1, 2]);
+        assert_eq!(lend(&mut cold, 4096, 2, [20_000, 10_000, 90_000]), [1, 1], "the first turn was its copies");
+    }
+
+    /// The slower ways are looked at again for a hundredth of the time, one
+    /// that was out after a single turn too.
+    #[test]
+    fn a_way_to_lend_that_became_faster_wins() {
+        let mut race = LendRace::default();
+        let ways = lend(&mut race, 4096, 4000, [20_000, 60_000, 90_000]);
+        let slow = ways.iter().filter(|w| **w != 0).count();
+        assert!((6..=20).contains(&slow), "{slow} slow prompts of 4000");
+        assert!(lend(&mut race, 4096, 4000, [20_000, 5_000, 90_000]).ends_with(&[1; 60]));
+    }
+
+    /// A size nobody timed begins with what is fastest on its neighbour.
+    #[test]
+    fn a_new_size_begins_with_its_neighbours_way() {
+        let mut race = LendRace::default();
+        assert_eq!(race.way(2048, false), 0);
+        lend(&mut race, 4096, 10, [90_000, 60_000, 20_000]);
+        lend(&mut race, 64, 10, [20_000, 60_000, 90_000]);
+        assert_eq!((race.way(1024, false), race.way(20, false)), (2, 0));
+    }
+
+    /// A process's first prompt goes the way that leads and does not spoil
+    /// what is known of it.
+    #[test]
+    fn a_processs_first_prompt_tries_nothing() {
+        let mut race = LendRace::default();
+        lend(&mut race, 4096, 2, [20_000, 30_000, 90_000]);
+        assert_eq!((race.way(4096, true), race.way(4096, false)), (0, 1));
+        race.took(4096, true, 0, 900_000);
+        assert_eq!(race.sizes[LendRace::size(4096)].ns[0], 20_000);
     }
 
     /// A row with some experts resident computes what the row at home

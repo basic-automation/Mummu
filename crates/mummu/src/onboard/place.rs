@@ -1417,7 +1417,7 @@ pub(super) fn prompt<R>(g: &Graph, tokens: usize, f: impl FnOnce() -> R) -> R {
     let (kept, key, device) = {
         let slot = lock(g);
         let Some(st) = slot.as_ref() else { return f() };
-        (st.reserve, format!("prompt-lending-v2-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
+        (st.reserve, format!("prompt-lending-v3-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
     };
     pool.keep_for_prompts(kept);
     if !crate::nn::kquant_gpu::supported(&device) || !(0..pool.num_layers()).any(|l| pool.away(l, &device)) {
@@ -2227,12 +2227,15 @@ mod memory_tests {
         let g = Toy::routed().graph(&crate::backend::cpu_device());
         let pool = pool_of(&g).expect("experts");
         let key = format!("lend-stop-{}", std::process::id());
+        for _ in 0..2 {
+            pool.lend_by_clock(20, &key, || assert!(!pool.lends(), "experts at home go first"));
+        }
         for _ in 0..4 {
             let out = crate::init::interruptible(
                 || true,
                 || {
                     pool.lend_by_clock(20, &key, || {
-                        assert!(pool.lends(), "the first way lends");
+                        assert!(pool.lends(), "the next way lends");
                         crate::init::checkpoint();
                     });
                 },
@@ -2256,9 +2259,32 @@ mod memory_tests {
                 home
             })
         };
-        let turns: Vec<bool> = [31, 17, 31, 31, 17, 31].into_iter().map(run).collect();
-        assert_eq!(turns, [false, true, false, false, true, false]);
+        let turns: Vec<bool> = [17, 17, 31, 31, 31, 31].into_iter().map(run).collect();
+        assert_eq!(turns, [true, true, false, false, false, false]);
         assert!(!run(31), "the slowest way won");
+    }
+
+    /// A process that ends after two prompts leaves its turns behind: the next
+    /// one goes on with the third.
+    #[test]
+    fn a_race_of_lending_goes_on_in_the_next_process() {
+        let host = crate::backend::cpu_device();
+        let key = format!("lend-restart-{}", std::process::id());
+        let process = |prompts: usize| -> Vec<bool> {
+            let g = Toy::routed().graph(&host);
+            let pool = pool_of(&g).expect("experts");
+            (0..prompts)
+                .map(|_| {
+                    pool.lend_by_clock(4096, &key, || {
+                        std::thread::sleep(std::time::Duration::from_millis(if pool.lends() { 60 } else { 10 }));
+                        pool.lends()
+                    })
+                })
+                .collect()
+        };
+        assert_eq!(process(2), [false, false]);
+        assert_eq!(process(3), [false, true, true], "a first prompt tries nothing, then the other two ways");
+        assert_eq!(process(3), [false; 3], "they were far behind");
     }
 
     /// A request that stops a tune in the middle of a prompt finds the split
