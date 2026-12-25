@@ -941,6 +941,7 @@ mod tests {
         let mut ran = 0;
         for toy in toys {
             let m = toy.graph(device);
+            m.static_on.store(true, Ordering::Relaxed);
             for &mode in modes {
                 if Batcher::new(&m, device, 2, mode).is_none() {
                     continue;
