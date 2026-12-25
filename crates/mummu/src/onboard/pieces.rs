@@ -972,4 +972,60 @@ mod tests {
         let got = r.output().clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         assert!(got.iter().all(|v| *v == last), "{last} expected, {:?}", &got[..4]);
     }
+
+    /// The card's queue kept awake changes no logit of a step that stops at
+    /// the host, and the thread that does it takes no CPU between steps.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_an_awake_queue_changes_nothing_and_sleeps_between_steps() {
+        use super::super::awake::NUDGES;
+        use crate::capture::StaticDecode as _;
+        use burn::tensor::TensorData;
+        let device = crate::backend::cuda_device();
+        let path = super::super::toys::Toy::routed().endless().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads");
+        let g = &mut stored.graph;
+        g.static_on.store(true, Ordering::Relaxed);
+        let pool = pool(g);
+        pool.set_resident(1, &[1, 2], &device).expect("room for a toy");
+        pool.set_device_routed(false);
+        let int = crate::backend::int_dtype(&device);
+        // Greedy tokens and their logits, and the empty tasks meanwhile.
+        let answer = |g: &Graph, awake: bool| {
+            g.host.awake().hold(Some(awake));
+            let mut st = g.static_state(1, 128, &device);
+            let mut cache = crate::models::CausalLm::new_cache(g);
+            let _ = crate::models::CausalLm::forward(g, &[3, 14, 15], 0, &mut cache, &device).into_data();
+            g.seed_static(&mut st, 0, &cache);
+            let (mut next, before) = (9, NUDGES.load(Ordering::Relaxed));
+            let out: Vec<(i32, Vec<f32>)> = (0..64)
+                .map(|i| {
+                    let t = Tensor::<2, Int>::from_data(TensorData::new(vec![next], [1, 1]), (&device, int));
+                    let p = Tensor::<1, Int>::from_data(TensorData::new(vec![3 + i], [1]), (&device, int));
+                    let y = g.step_static(&t, &p, &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
+                    next = (0..y.len()).max_by(|&a, &b| y[a].total_cmp(&y[b])).expect("a vocabulary") as i32;
+                    (next, y)
+                })
+                .collect();
+            assert!(st.kept.parts.last().is_some_and(|(_, p)| p.parts.iter().any(|p| matches!(p, Part::Recorded { split: Some(_), .. }))), "the step stops at the host");
+            (out, NUDGES.load(Ordering::Relaxed) - before)
+        };
+        let (want, none) = answer(g, false);
+        assert_eq!(none, 0, "off is off");
+        let (got, some) = answer(g, true);
+        assert!(some > 0, "the queue was kept awake");
+        assert!(got == want, "the same tokens and logits");
+        g.host.awake().hold(None);
+        // CPU time of the thread so far, ns.
+        let cpu = || {
+            let task = std::fs::read_dir("/proc/self/task").expect("Linux").flatten().map(|t| t.path());
+            let mine = task.into_iter().find(|t| std::fs::read_to_string(t.join("comm")).is_ok_and(|c| c.trim() == "mummu-awake")).expect("the thread lives");
+            std::fs::read_to_string(mine.join("schedstat")).expect("its times").split(' ').next().unwrap().parse::<u64>().unwrap()
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (tasks, before) = (NUDGES.load(Ordering::Relaxed), cpu());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!((NUDGES.load(Ordering::Relaxed), cpu()), (tasks, before), "asleep while no step runs");
+    }
 }

@@ -26,6 +26,10 @@ const GAP: std::time::Duration = std::time::Duration::from_micros(15);
 /// Guards alive.
 static WANTED: AtomicUsize = AtomicUsize::new(0);
 
+/// Empty tasks handed out so far.
+#[cfg(all(test, feature = "cuda"))]
+pub(super) static NUDGES: AtomicUsize = AtomicUsize::new(0);
+
 /// Is `device` fed by threads [`keep`] can keep awake?
 pub(super) fn has_queue(device: &Device) -> bool {
     #[cfg(feature = "cuda")]
@@ -65,6 +69,8 @@ fn work() {
         #[cfg(feature = "cuda")]
         {
             queues::nudge();
+            #[cfg(test)]
+            NUDGES.fetch_add(1, Ordering::Relaxed);
             let t = std::time::Instant::now();
             while t.elapsed() < GAP {
                 std::hint::spin_loop();

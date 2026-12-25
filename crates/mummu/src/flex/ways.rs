@@ -200,19 +200,38 @@ impl Ways {
 /// Whether an accelerator's step runs with or without something beside it:
 /// without, until the other proved faster on the steps themselves.
 #[derive(Debug)]
-pub struct Beside(Mutex<Choice>);
+pub struct Beside {
+    choice: Mutex<Choice>,
+    /// A test's word on it.
+    #[cfg(test)]
+    held: Mutex<Option<bool>>,
+}
 
 impl Default for Beside {
     fn default() -> Self {
-        Self(Mutex::new(Choice::new(2)))
+        Self {
+            choice: Mutex::new(Choice::new(2)),
+            #[cfg(test)]
+            held: Mutex::default(),
+        }
     }
 }
 
 impl Beside {
+    /// Every step runs `with` it or without from here on.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, with: Option<bool>) {
+        *self.held.lock().unwrap() = with;
+    }
+
     /// Runs `step(with)` the way that is fastest now. `what` it is, for the
     /// trace.
     pub fn run<R>(&self, what: &str, step: impl FnOnce(bool) -> R) -> R {
-        let choice = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        if let Some(with) = *self.held.lock().unwrap() {
+            return step(with);
+        }
+        let choice = || self.choice.lock().unwrap_or_else(PoisonError::into_inner);
         let way = choice().next();
         let start = Instant::now();
         let out = step(way == 1);
