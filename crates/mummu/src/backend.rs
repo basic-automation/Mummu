@@ -1474,6 +1474,18 @@ pub fn transient_memory(device: &burn::tensor::Device) -> Option<(u64, u64)> {
     Some((pools.iter().map(|p| p.page_size * p.pages).sum(), pools.iter().map(|p| p.page_size).sum()))
 }
 
+/// The part of [`transient_memory`] that live tensors use. `None`: the
+/// allocator does not say.
+#[must_use]
+pub fn transient_in_use(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        return Some(client.memory_report().ok()?.dynamic.iter().map(|p| p.usage.bytes_in_use).sum());
+    }
+    let _ = device;
+    None
+}
+
 /// Bytes `device`'s allocator took from the driver for what is there to stay:
 /// weights, and what recordings hold.
 #[must_use]
