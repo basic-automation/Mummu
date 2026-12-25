@@ -882,7 +882,7 @@ impl Tuning {
 fn saved(key: &str, ledger: &Ledger) -> Option<bool> {
     let v = crate::persist::read(key);
     let v = v.as_deref().map(str::trim);
-    let loss = v.and_then(|v| v.strip_prefix("1 ")).and_then(|l| l.parse::<f64>().ok()).filter(|&l| ledger.fits(CAPTURED_STEP, l));
+    let loss = v.and_then(|v| v.strip_prefix("1 ")).and_then(|l| l.parse::<f64>().ok()).filter(|&l| ledger.still_fits(CAPTURED_STEP, l));
     ledger.debit(CAPTURED_STEP, loss.unwrap_or(0.0));
     if v == Some("0") { Some(false) } else { loss.map(|_| true) }
 }
