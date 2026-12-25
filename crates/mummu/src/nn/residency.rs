@@ -351,8 +351,14 @@ impl ExpertPool {
             done.push(super::kquant_gpu::write_rows(table, new, 0));
             Ok(())
         })();
-        let landed = wrote.is_ok() && matches!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tensor::cat(done, 0).into_data())), Ok(d) if d.iter::<f32>().all(|v| v == 1.0));
-        if !landed {
+        let landed = wrote.and_then(|()| {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Tensor::cat(done, 0).try_into_data()));
+            let d = read.map_err(|_| "the device failed".to_string())?.map_err(|e| format!("{e:?}"))?;
+            let missing = d.iter::<f32>().filter(|v| *v != 1.0).count();
+            if missing == 0 { Ok(()) } else { Err(format!("{missing} writes did not land")) }
+        });
+        if let Err(e) = landed {
+            eprintln!("[mummu] {} experts could not change places in row {layer} ({e}): the row runs at home", arriving.len());
             let _ = self.set_resident(layer, &[], &device);
             return None;
         }
