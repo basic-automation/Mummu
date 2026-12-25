@@ -101,6 +101,12 @@ fn main() {
         let picks = knobs.run(&mut m, || false).expect("tune");
         eprintln!("[q4exp-bench] kernel settings raced in {:.0} s: {picks:?}", t.elapsed().as_secs_f64());
     }
+    // Rows of experts may be split between the card and the host, which a
+    // plan does by itself only where that won a race.
+    if a.iter().any(|s| s == "split") {
+        let mixed = mummu::nn::placement::RACED.iter().position(|a| *a == mummu::nn::placement::Arm::Mixed).expect("raced");
+        mummu::onboard::place::set_arm(&mut m, mixed);
+    }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
     for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {
         let text = format!("<|im_start|>user\n{q} Answer in one sentence.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
