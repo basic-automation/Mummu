@@ -213,8 +213,8 @@ fn flag(f: &GgufFile, key: &str) -> Option<bool> {
 /// Build an HF [`Tokenizer`] from a GGUF file's `tokenizer.ggml.*` metadata.
 ///
 /// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
-/// known `pre` regex), `llama` (`SentencePiece` BPE), `gemma4` (the same
-/// with the file's own `merges`), `t5` (`SentencePiece`
+/// known `pre` regex), `llama` (`SentencePiece` BPE, by the file's
+/// own `merges` when it lists them), `gemma4` (the same, always listed), `t5` (`SentencePiece`
 /// unigram) or `bert` (`WordPiece`). Token ids are the `tokens` array
 /// indexes; control (type 3) tokens become special added tokens,
 /// user-defined (type 4) become non-special added tokens. Every added
@@ -251,9 +251,13 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             let (tok, start) = byte_level_from_gguf(f)?;
             (tok, start, false)
         }
-        "llama" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, None)?, true, false),
-        // The same pieces, their merges written out instead of scored.
-        "gemma4" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, Some(gguf_merges(f)?))?, true, false),
+        // Merges the file writes out go before the pieces' scores, which may
+        // then say nothing; `gemma4` has to have them.
+        "llama" | "gemma4" => {
+            let listed = f.get("tokenizer.ggml.merges").and_then(GgufValue::as_array).is_some_and(|m| !m.is_empty());
+            let merges = (listed || model == "gemma4").then(|| gguf_merges(f)).transpose()?;
+            (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, merges)?, true, false)
+        }
         "t5" => (sentence_pieces_from_gguf(f, SPM_MODEL_UNIGRAM, None)?, false, true),
         "bert" => (word_pieces_from_gguf(f)?, true, true),
         other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, gemma4, t5 and bert are)")),
@@ -372,7 +376,10 @@ fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merge
         unk_id: unk.unwrap_or(if model_type == SPM_MODEL_BPE { 0 } else { 2 }),
         precompiled_charsmap: charsmap,
         merges,
-        add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or(true),
+        add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or_else(|| {
+            let arch = f.get("general.architecture").and_then(GgufValue::as_str);
+            crate::onboard::arch::facts(arch.unwrap_or_default()).space_before
+        }),
         remove_extra_whitespaces: flag(f, "remove_extra_whitespaces").unwrap_or(false),
         escape_whitespaces: true,
     };
