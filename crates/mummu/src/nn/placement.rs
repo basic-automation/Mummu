@@ -205,9 +205,13 @@ pub enum Arm {
     Host,
 }
 
-/// The arms auto times, in a fixed order (their place is what it saves).
-/// The first allows every option, so it is the best by prediction.
-pub const RACED: [Arm; 5] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Trunk, Arm::Host];
+/// The arms auto times, in a fixed order (their place is what it saves). The
+/// first is what runs until they were: whole rows. A split row is priced by
+/// runs of that row alone, which leaves out what a stop at both places costs
+/// among the layers around it: on Qwen4-35B the plan with split rows was
+/// forecast 2% faster, wrote 4 to 9% slower and took twice as long for a
+/// 4096-token prompt. So split rows have to win end to end.
+pub const RACED: [Arm; 5] = [Arm::Whole, Arm::Mixed, Arm::Hot, Arm::Trunk, Arm::Host];
 
 /// Where every row goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -504,16 +508,16 @@ impl Problem<'_> {
         out
     }
 
-    /// The plans worth timing, the best predicted first ([`RACED`]'s order):
+    /// The plans worth timing in [`RACED`]'s order:
     /// without those that put the same experts in the same places as an
     /// earlier one, and without the host's when it is predicted slower than
-    /// [`HOST_MARGIN`] times the best.
+    /// [`HOST_MARGIN`] times the best of the others.
     #[must_use]
     pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
         let mut out: Vec<Plan> = Vec::new();
         for arm in RACED {
             let p = self.solve(arm, rates);
-            let far = arm == Arm::Host && out.first().is_some_and(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
+            let far = arm == Arm::Host && out.iter().any(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
             if !far && out.iter().all(|q| q.rows != p.rows) {
                 out.push(p);
             }
@@ -858,9 +862,11 @@ mod tests {
         let hot = vec![skewed(16, 4, 8, 0.98, 3); 4];
         let p = Problem { rows: &hot, links: &[], cross_s: 0.0, rooms: &room };
         let c = p.candidates(&[rates()]);
-        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (0, 32), "{:?}", c[0]);
-        assert!(c.iter().any(|x| x.whole(&hot) == 2), "whole rows are raced too");
-        let e = &c[0].rows[0].as_ref().unwrap().1;
+        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (2, 0), "whole rows until split ones were raced: {:?}", c[0]);
+        let split = c.iter().find(|x| x.arm == Arm::Mixed).expect("split rows are raced");
+        assert_eq!((split.whole(&hot), split.slots(&hot)), (0, 32), "{split:?}");
+        assert!(split.predicted_s < c[0].predicted_s, "a better forecast alone does not split rows");
+        let e = &split.rows[0].as_ref().unwrap().1;
         assert_eq!(e, &(3..11).collect::<Vec<u16>>(), "the used ones");
     }
 
@@ -902,11 +908,14 @@ mod tests {
         let room = [16 * MIB];
         let first = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }.candidates(&[rates()])[0].clone();
         assert_eq!(first.whole(&rows), 1);
-        // Counts arrive: the hottest half of both rows beats one whole row.
+        // Counts arrive: the hottest half of both rows beats one whole row,
+        // which is still what runs until split rows won a race.
         usage.fold(&counts(0..8), &[200, 200]);
         let rows = to_rows(&usage);
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room };
-        let then = p.candidates(&[rates()])[0].clone();
+        let c = p.candidates(&[rates()]);
+        assert_eq!((c[0].arm, c[0].whole(&rows)), (Arm::Whole, 1));
+        let then = c.iter().find(|p| p.arm == Arm::Mixed).expect("split rows are raced").clone();
         assert!(then.predicted_s < predict(&rows, &[rates()], &first.rows), "use improves the plan");
         assert_eq!(then.slots(&rows), 16);
         let (mut f, mut held) = (Fake::new(&room, &rows), Vec::new());
