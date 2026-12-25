@@ -2180,9 +2180,8 @@ mod tests {
         assert_eq!(rates_of(&[], 8.0), Rates::UNKNOWN);
     }
 
-    /// By size alone the card is filled, experts first (a token reads few of
-    /// a row's bytes on either side, but all of a part's) or not, whichever
-    /// saves more a byte; a table only looked up in stays home.
+    /// By size alone the card is filled: the trunk first, of which a token
+    /// reads every byte, then experts; a table only looked up in stays home.
     #[test]
     fn a_guessed_plan_fills_the_card() {
         let part = |mib: u64, class| Row { unit_bytes: mib << 20, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
@@ -2194,9 +2193,10 @@ mod tests {
         let links: Vec<Link> = (0..5).map(|i| Link { part: i, row: (i > 0).then_some(i + 4) }).collect();
         let rates = guesses(&rows, &[true, false, false, false, false]);
         assert!(rates.iter().all(|r| r.host_s > 0.0 && r.full_s < r.host_s && r.mixed[0] < f64::MAX));
-        for room in [600u64, 1200, 1800].map(|m| m << 20) {
+        for room in [700u64, 1200, 1700].map(|m| m << 20) {
             let p = Problem { rows: &rows, links: &links, cross_s: GUESSED_CROSS_S, rooms: &[room] };
-            let plan = p.solve(Arm::Mixed, &rates);
+            // The arm a model without a saved race gets.
+            let plan = p.solve(RACED[0], &rates);
             let held = plan::held_bytes(&plan.rows, &rows, 0);
             assert!(held <= room && held * 10 >= room * 8, "{} of {} MiB", held >> 20, room >> 20);
             assert!(plan.rows[1..5].iter().all(Option::is_some), "the whole trunk but the table");
