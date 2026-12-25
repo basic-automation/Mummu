@@ -250,7 +250,8 @@ pub struct ModelManager {
 impl ModelManager {
     /// Manage `root` with the built-in catalog and every model found in it
     /// ([`crate::discover`]). A catalog name whose folder holds other files
-    /// than the catalog's is what those files are.
+    /// than the catalog's is what those files are: another model, or one
+    /// that is [`Self::refused`]. It can still be pulled.
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
         let mut out = Self::with_catalog(root, crate::registry::catalog());
@@ -261,6 +262,7 @@ impl ModelManager {
                 None => out.catalog.push(spec),
             }
         }
+        out.catalog.retain(|s| !refused.iter().any(|r| r.name == s.name));
         out.refused = refused;
         out
     }
