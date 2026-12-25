@@ -1191,10 +1191,10 @@ pub(super) mod cube_impl {
             return c;
         }
         let (device, n_out, k_len, kinds, many) = key;
-        let shape = launch::Shape { kernel: "kq-gemv-v2", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "kq-gemv-v3", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(u32)| {
             let configs = [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]);
-            let best = t.fastest_queued(client, configs.map(|c| [c, 0, 0]), 6, &|c| run(c[0]))?;
+            let best = t.fastest_queued(client, configs.map(|c| [c, 0, 0]), &|c| run(c[0]))?;
             let c = best.0[0];
             eprintln!(
                 "[mummu] k-quant gemv [{k_len} x {n_out}] kinds {kinds:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",

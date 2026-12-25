@@ -860,8 +860,6 @@ pub(super) mod cube_impl {
         std::array::from_fn(|i| from + (len - from) * (2 * i + 1) / (2 * RACED))
     }
     const RACED: usize = 8;
-    /// Runs in one timing: every position as often as the others.
-    const RUNS: u32 = 2 * RACED as u32;
 
     /// The launch shape for `key`, raced once per machine ([`launch`]). The
     /// candidates run on caches of their own with the slots at one after the
@@ -873,7 +871,7 @@ pub(super) mod cube_impl {
             return c;
         }
         let (device, hd, group, heads, len, norms, sight) = key;
-        let shape = launch::Shape { kernel: "attention-step-v4", device, dims: [hd, group, heads, len, sight, norms[0], norms[1], 0] };
+        let shape = launch::Shape { kernel: "attention-step-v5", device, dims: [hd, group, heads, len, sight, norms[0], norms[1], 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
             // Splitting a head's keys over more workgroups is a launch
             // argument, no new kernel past the first. All in one race, in
@@ -886,8 +884,8 @@ pub(super) mod cube_impl {
             let all = phases.into_iter().chain(spread.flat_map(|(planes, splits)| [1u32, 4].map(|unroll| (planes, splits, unroll))));
             let apart = [0, APART].into_iter().take(if norms == [0; 2] { 1 } else { 2 });
             let all = all.flat_map(|(planes, splits, unroll)| apart.clone().map(move |a| (planes, splits, unroll + a)));
-            let (best, ms) = t.fastest_queued(client, all.map(Into::into), RUNS, &|c| run(c.into()))?;
-            let best = (Config::from(best), ms);
+            let (best, ms) = t.fastest_queued(client, all.map(Into::into), &|c| (0..RACED).for_each(|_| run(c.into())))?;
+            let best = (Config::from(best), ms / RACED as f64);
             eprintln!(
                 "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight{} at {:.3} ms",
                 best.0.0,
