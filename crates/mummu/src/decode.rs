@@ -1004,7 +1004,7 @@ where
             let p = pending.len();
             let mut gate = |i: usize, q: f32| {
                 let c = chain * w.calibrated(f64::from(q));
-                if gated && !w.worth(p + i, c) {
+                if gated && !w.worth(p + i, c, t - i - 1) {
                     return false;
                 }
                 chain = c;
@@ -1164,6 +1164,7 @@ where
     };
     let busy = watch.is_none_or(|w| w.busy());
     for a in &arms {
+        a.window.note(if a.window.is_on() { "ends on" } else { "ends off" }, 0, 0, 0.0);
         a.window.save(busy);
     }
     // Only prefill-computed states are kept, never the decode's: a decode
