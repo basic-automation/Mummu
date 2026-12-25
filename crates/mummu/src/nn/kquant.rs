@@ -226,15 +226,21 @@ impl KQuantWeight {
         // Transposed in parallel, a few input columns at a time (a straight
         // double loop misses the cache on every store).
         const COLS: usize = 16;
+        // Chunks between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 32;
         let rows = self.dequantize_out_in();
         let mut t = vec![0f32; rows.len()];
-        t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
-            for (o, row) in rows.chunks_exact(self.inp).enumerate() {
-                for (i, v) in row[b * COLS..].iter().take(COLS).enumerate() {
-                    dst[i * self.out + o] = *v;
+        for (l, t) in t.chunks_mut(self.out * COLS * LOOK).enumerate() {
+            crate::init::checkpoint();
+            t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
+                let from = (l * LOOK + b) * COLS;
+                for (o, row) in rows.chunks_exact(self.inp).enumerate() {
+                    for (i, v) in row[from..].iter().take(COLS).enumerate() {
+                        dst[i * self.out + o] = *v;
+                    }
                 }
-            }
-        });
+            });
+        }
         t
     }
 
@@ -244,13 +250,16 @@ impl KQuantWeight {
     pub fn dequantize_out_in(&self) -> Vec<f32> {
         use rayon::prelude::*;
         let rb = self.row_bytes();
+        // Rows between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 8192;
         let mut v = vec![0f32; self.out * self.inp];
-        v.par_chunks_mut(self.inp)
-            .zip(self.bytes.par_chunks(rb))
-            .for_each(|(dst, src)| {
+        for (v, bytes) in v.chunks_mut(self.inp * LOOK).zip(self.bytes.chunks(rb * LOOK)) {
+            crate::init::checkpoint();
+            v.par_chunks_mut(self.inp).zip(bytes.par_chunks(rb)).for_each(|(dst, src)| {
                 let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
                 dst.copy_from_slice(&row);
             });
+        }
         v
     }
 
