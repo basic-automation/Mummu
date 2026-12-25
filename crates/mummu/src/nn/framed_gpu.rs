@@ -508,7 +508,8 @@ mod cube_impl {
     }
 
     /// `x · w[row]` for the row of `x` at `xrow`, in every lane of the plane
-    /// that sums it.
+    /// that sums it. `inp` values of `x`, `pitch` words from one row of `w`
+    /// to the next.
     #[cube]
     #[allow(clippy::too_many_arguments)]
     fn dot<N: Size>(
@@ -517,6 +518,8 @@ mod cube_impl {
         gamma: &Tensor<Vector<f32, N>>,
         row: usize,
         xrow: usize,
+        inp: u32,
+        pitch: u32,
         sq: &mut Array<f32>,
         #[comptime] code: u32,
         #[comptime] unroll: u32,
@@ -525,9 +528,8 @@ mod cube_impl {
         let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
         let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
         let un = comptime!(unroll as usize);
-        let nb = x.shape(1) / comptime!(block_values(code));
-        // Rows may be pitched (the allocator pads them).
-        let row_w = row * w.stride(0);
+        let nb = usize::cast_from(inp) / comptime!(block_values(code));
+        let row_w = row * usize::cast_from(pitch);
         let mut acc = 0.0f32;
         let mut b = usize::cast_from(UNIT_POS_X) / lpb;
         while b + (un - 1) * bps < nb {
@@ -555,12 +557,12 @@ mod cube_impl {
 
     /// What a sum over the scaled `x` is divided by, from the lanes' squares.
     #[cube]
-    fn rms(sq: &Array<f32>, d: usize, eps: f32) -> f32 {
+    fn rms(sq: &Array<f32>, d: u32, eps: f32) -> f32 {
         f32::sqrt(plane_sum(sq[0]) / f32::cast_from(d) + eps)
     }
 
     /// One plane per row of the output.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn row_kernel<N: Size>(
         w: &Tensor<u32>,
@@ -571,23 +573,27 @@ mod cube_impl {
         plus: &Tensor<f32>,
         out: &mut Tensor<f32>,
         eps: f32,
+        n: u32,
+        inp: u32,
+        pitch: u32,
+        pitch2: u32,
         #[comptime] codes: [u32; 2],
         #[comptime] has: u32,
         #[comptime] rows: u32,
         #[comptime] unroll: u32,
     ) {
         let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
-        if row < out.shape(1) {
+        if row < usize::cast_from(n) {
             let mut sq = Array::<f32>::new(1usize);
             sq[0] = 0.0f32;
-            let mut y = dot::<N>(w, x, gamma, row, 0usize, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
+            let mut y = dot::<N>(w, x, gamma, row, 0usize, inp, pitch, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
             let mut by = 1.0f32;
             if comptime!(has & NORM != 0) {
-                by = rms(&sq, x.shape(1), eps);
+                by = rms(&sq, inp, eps);
                 y /= by;
             }
             if comptime!(has & PAIR != 0) {
-                let mut up = dot::<N>(w2, x, gamma, row, 0usize, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
+                let mut up = dot::<N>(w2, x, gamma, row, 0usize, inp, pitch2, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
                 if comptime!(has & NORM != 0) {
                     up /= by;
                 }
@@ -607,7 +613,7 @@ mod cube_impl {
 
     /// Three products over one normed `x`: rows `0..na` are `a`'s, the next
     /// `b`'s, the rest `c`'s.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn heads_kernel<N: Size>(
         a: &Tensor<u32>,
@@ -622,18 +628,24 @@ mod cube_impl {
         ob: &mut Tensor<f32>,
         oc: &mut Tensor<f32>,
         eps: f32,
+        na: u32,
+        nb: u32,
+        nc: u32,
+        inp: u32,
+        pa: u32,
+        pb: u32,
+        pc: u32,
         #[comptime] codes: [u32; 3],
         #[comptime] has: u32,
         #[comptime] rows: u32,
         #[comptime] unroll: u32,
     ) {
-        let (na, nb, nc) = (oa.shape(1), ob.shape(1), oc.shape(1));
+        let (na, nb, nc) = (usize::cast_from(na), usize::cast_from(nb), usize::cast_from(nc));
         let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
-        let d = x.shape(1);
         let mut sq = Array::<f32>::new(1usize);
         sq[0] = 0.0f32;
         if row < na {
-            let mut y = dot::<N>(a, x, gamma, row, 0usize, &mut sq, comptime!(codes[0]), unroll, SQUARES) / rms(&sq, d, eps);
+            let mut y = dot::<N>(a, x, gamma, row, 0usize, inp, pa, &mut sq, comptime!(codes[0]), unroll, SQUARES) / rms(&sq, inp, eps);
             if comptime!(has & 1 != 0) {
                 y += ba[row];
             }
@@ -642,7 +654,7 @@ mod cube_impl {
             }
         } else if row < na + nb {
             let row = row - na;
-            let mut y = dot::<N>(b, x, gamma, row, 0usize, &mut sq, comptime!(codes[1]), unroll, SQUARES) / rms(&sq, d, eps);
+            let mut y = dot::<N>(b, x, gamma, row, 0usize, inp, pb, &mut sq, comptime!(codes[1]), unroll, SQUARES) / rms(&sq, inp, eps);
             if comptime!(has & 2 != 0) {
                 y += bb[row];
             }
@@ -651,7 +663,7 @@ mod cube_impl {
             }
         } else if row < na + nb + nc {
             let row = row - na - nb;
-            let mut y = dot::<N>(c, x, gamma, row, 0usize, &mut sq, comptime!(codes[2]), unroll, SQUARES) / rms(&sq, d, eps);
+            let mut y = dot::<N>(c, x, gamma, row, 0usize, inp, pc, &mut sq, comptime!(codes[2]), unroll, SQUARES) / rms(&sq, inp, eps);
             if comptime!(has & 4 != 0) {
                 y += bc[row];
             }
@@ -664,7 +676,7 @@ mod cube_impl {
     /// `rows` channels per workgroup, three planes each: rows `d`, `d + n`
     /// and `d + 2n` of the products are the channel's input gate, output
     /// gate and value; then one unit per channel does its step.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn conv_kernel<N: Size>(
         w: &Tensor<u32>,
@@ -674,6 +686,10 @@ mod cube_impl {
         taps: &Tensor<f32>,
         out: &mut Tensor<f32>,
         eps: f32,
+        n: u32,
+        inp: u32,
+        pitch: u32,
+        wide: u32,
         #[comptime] past: u32,
         #[comptime] code: u32,
         #[comptime] has: u32,
@@ -682,15 +698,15 @@ mod cube_impl {
     ) {
         let r = comptime!(rows as usize);
         let plane = usize::cast_from(UNIT_POS_Y);
-        let n = out.shape(1);
+        let n = usize::cast_from(n);
         let d = usize::cast_from(CUBE_POS_X) * r + plane % r;
         let mut parts = Shared::<[f32]>::new_slice(comptime!(3 * rows as usize));
         if d < n {
             let mut sq = Array::<f32>::new(1usize);
             sq[0] = 0.0f32;
-            let mut y = dot::<N>(w, x, gamma, plane / r * n + d, 0usize, &mut sq, code, unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
+            let mut y = dot::<N>(w, x, gamma, plane / r * n + d, 0usize, inp, pitch, &mut sq, code, unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
             if comptime!(has & NORM != 0) {
-                y /= rms(&sq, x.shape(1), eps);
+                y /= rms(&sq, inp, eps);
             }
             if UNIT_POS_X == 0 {
                 parts[plane] = y;
@@ -700,8 +716,8 @@ mod cube_impl {
         if UNIT_POS_X == 0 && plane < r && d < n {
             let p_n = comptime!(past as usize);
             let new = parts[plane] * parts[plane + 2 * r];
-            let wb = d * window.stride(1);
-            let tb = d * taps.stride(0);
+            let wb = d * usize::cast_from(wide);
+            let tb = d * comptime!(past as usize + 1);
             let mut sum = 0.0f32;
             // `window[j]` is read before `window[j + 1]` replaces it.
             #[unroll]
@@ -720,8 +736,9 @@ mod cube_impl {
 
     /// The gates of the routed experts ([`PAIR`]): `CUBE_POS_Y` the slot, one
     /// plane per output. Or their weighted sum in slot order, one plane per
-    /// output over all slots.
-    #[cube(launch)]
+    /// output over all slots. A choice made over NaNs is no expert: `last` is
+    /// the bank's last.
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn experts_kernel<N: Size>(
         w: &Tensor<u32>,
@@ -732,13 +749,19 @@ mod cube_impl {
         plus: &Tensor<f32>,
         out: &mut Tensor<f32>,
         eps: f32,
+        n: u32,
+        inp: u32,
+        pitch: u32,
+        pitch2: u32,
+        last: u32,
+        wide: u32,
         #[comptime] codes: [u32; 2],
         #[comptime] has: u32,
         #[comptime] k: u32,
         #[comptime] rows: u32,
         #[comptime] unroll: u32,
     ) {
-        let n = out.shape(1);
+        let n = usize::cast_from(n);
         let kk = comptime!(k as usize);
         let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
         if row < n {
@@ -746,24 +769,24 @@ mod cube_impl {
             sq[0] = 0.0f32;
             if comptime!(has & PAIR != 0) {
                 let slot = usize::cast_from(CUBE_POS_Y);
-                let at = usize::cast_from(u32::cast_from(route[kk + slot])) * n + row;
-                let mut y = dot::<N>(w, x, gamma, at, 0usize, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
-                let mut up = dot::<N>(w2, x, gamma, at, 0usize, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
+                let at = usize::cast_from(u32::min(u32::cast_from(route[kk + slot]), last)) * n + row;
+                let mut y = dot::<N>(w, x, gamma, at, 0usize, inp, pitch, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
+                let mut up = dot::<N>(w2, x, gamma, at, 0usize, inp, pitch2, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
                 if comptime!(has & NORM != 0) {
-                    let by = rms(&sq, x.shape(1), eps);
+                    let by = rms(&sq, inp, eps);
                     y /= by;
                     up /= by;
                 }
                 if UNIT_POS_X == 0 {
-                    let to = slot * out.stride(0) + row;
+                    let to = slot * usize::cast_from(wide) + row;
                     out[to] = act(y, has) * up;
                 }
             } else {
                 let mut y = 0.0f32;
                 #[unroll]
                 for s in 0..kk {
-                    let at = usize::cast_from(u32::cast_from(route[kk + s])) * n + row;
-                    y += route[s] * dot::<N>(w, x, gamma, at, s * x.stride(0), &mut sq, comptime!(codes[0]), unroll, PLAIN);
+                    let at = usize::cast_from(u32::min(u32::cast_from(route[kk + s]), last)) * n + row;
+                    y += route[s] * dot::<N>(w, x, gamma, at, s * usize::cast_from(inp), inp, pitch, &mut sq, comptime!(codes[0]), unroll, PLAIN);
                 }
                 if comptime!(has & PLUS != 0) {
                     y += plus[row];
@@ -778,7 +801,7 @@ mod cube_impl {
     /// The router and its choice in one workgroup: each plane sums the logits
     /// of its experts, then the first softmaxes them and takes the best `k`
     /// ([`KQuantGpuOps::kq_moe_route`]).
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn route_kernel(
         w: &Tensor<f32>,
@@ -786,6 +809,8 @@ mod cube_impl {
         gamma: &Tensor<f32>,
         out: &mut Tensor<f32>,
         eps: f32,
+        inp: u32,
+        pitch: u32,
         #[comptime] ne: u32,
         #[comptime] k: u32,
         #[comptime] renorm: bool,
@@ -801,8 +826,8 @@ mod cube_impl {
         let un = comptime!(unroll as usize);
         // Experts per plane.
         let own = comptime!((ne as usize).div_ceil(planes as usize));
-        let d = x.shape(1);
-        let pitch = w.stride(0);
+        let d = usize::cast_from(inp);
+        let pitch = usize::cast_from(pitch);
         let mut acc = Array::<f32>::new(own);
         #[unroll]
         for q in 0..own {
@@ -1006,107 +1031,213 @@ mod cube_impl {
             }
         }
 
+        /// The kernels run without bounds checks (a `min` before every load,
+        /// on 64 bits, where a load is all a lane does for eight values), and
+        /// are told the sizes as arguments: a tensor's own shape lies in the
+        /// card's memory, and reading it there is one more wait before the
+        /// first load. So the sizes are held against the tensors here.
+        fn check(&self) {
+            let Self { kind, x, gamma, w, aux, outs, codes, has, .. } = self;
+            let [m, inp] = x.meta.shape().dims::<2>();
+            let long = |t: &CubeTensor<R>, n: usize, what: &str| assert!(t.meta.shape().num_elements() >= n && t.meta.strides().last() == Some(&1), "{what}: {:?} for {n}", t.meta);
+            let words = |i: usize, rows: usize| {
+                let (blocks, len) = (block_values(codes[i]), block_words(codes[i]));
+                let [have, row] = w[i].meta.shape().dims::<2>();
+                assert!(have >= rows && inp % blocks == 0 && row >= inp / blocks * len, "weight {i}: {have} rows of {row} words for {rows} of {inp} values");
+            };
+            let n = outs[0].meta.shape()[1];
+            assert!(m == 1 || x.meta.strides()[0] == inp, "x is contiguous");
+            if self.normed() {
+                long(gamma, inp, "gamma");
+            }
+            match *kind {
+                Kind::Row => {
+                    words(0, n);
+                    if has & PAIR != 0 {
+                        words(1, n);
+                    }
+                    for (bit, t) in [(BIAS, &aux[0]), (PLUS, &aux[1])] {
+                        if has & bit != 0 {
+                            long(t, n, "beside a row");
+                        }
+                    }
+                }
+                Kind::Heads => {
+                    for i in 0..3 {
+                        let n = outs[i].meta.shape()[1];
+                        words(i, n);
+                        if has & (1 << i) != 0 {
+                            long(&aux[i], n, "bias");
+                        }
+                    }
+                }
+                Kind::Conv => {
+                    words(0, 3 * n);
+                    let [_, d, past] = outs[1].meta.shape().dims::<3>();
+                    assert!(d == n && past > 0, "window {:?} for {n} channels", outs[1].meta);
+                    long(&outs[1], n * past, "window");
+                    long(&aux[0], n * (past + 1), "taps");
+                }
+                Kind::Experts { k } => {
+                    // A choice past the last expert is read as the last.
+                    words(0, n);
+                    words(1, n);
+                    long(&aux[0], 2 * k as usize, "route");
+                    if has & PAIR == 0 {
+                        assert!(m >= k as usize, "{m} rows of x for {k} experts");
+                    }
+                    if has & PLUS != 0 {
+                        long(gamma, n, "residual");
+                    }
+                }
+                Kind::Route { k, .. } => {
+                    let [rows, ne] = w[0].meta.shape().dims::<2>();
+                    assert!(rows >= inp && k as usize <= ne && n >= 2 * k as usize, "router {rows} x {ne} for {inp} values and {k} experts");
+                }
+            }
+        }
+
         fn whole(&self, c: Config) {
             let Self { x, gamma, w, aux, outs, eps, codes, has, .. } = self;
             let (client, vs) = (&x.client, width(x, c));
             let arg = |t: &CubeTensor<R>| t.clone().into_tensor_arg();
+            let u = |v: usize| u32::try_from(v).expect("a size fits u32");
+            let (width_of, pitch) = (|t: &CubeTensor<R>| u(t.meta.shape()[1]), |t: &CubeTensor<R>| u(t.meta.strides()[0]));
+            let inp = width_of(x);
+            self.check();
+            // SAFETY, for every launch here: `check` has just held each
+            // tensor against what the kernel reads and writes of it.
             match self.kind {
-                Kind::Row => row_kernel::launch::<R>(
-                    client,
-                    groups(outs[0].meta.shape()[1], c[0]),
-                    CubeDim::new_2d(32, c[0]),
-                    vs,
-                    arg(&w[0]),
-                    arg(&w[1]),
-                    arg(x),
-                    arg(gamma),
-                    arg(&aux[0]),
-                    arg(&aux[1]),
-                    arg(&outs[0]),
-                    *eps,
-                    [codes[0], codes[1]],
-                    *has,
-                    c[0],
-                    c[1],
-                ),
-                Kind::Heads => heads_kernel::launch::<R>(
-                    client,
-                    groups(outs.iter().map(|o| o.meta.shape()[1]).sum(), c[0]),
-                    CubeDim::new_2d(32, c[0]),
-                    vs,
-                    arg(&w[0]),
-                    arg(&w[1]),
-                    arg(&w[2]),
-                    arg(x),
-                    arg(gamma),
-                    arg(&aux[0]),
-                    arg(&aux[1]),
-                    arg(&aux[2]),
-                    arg(&outs[0]),
-                    arg(&outs[1]),
-                    arg(&outs[2]),
-                    *eps,
-                    *codes,
-                    *has,
-                    c[0],
-                    c[1],
-                ),
-                Kind::Conv => conv_kernel::launch::<R>(
-                    client,
-                    groups(outs[0].meta.shape()[1], c[0]),
-                    CubeDim::new_2d(32, 3 * c[0]),
-                    vs,
-                    arg(&w[0]),
-                    arg(x),
-                    arg(gamma),
-                    arg(&outs[1]),
-                    arg(&aux[0]),
-                    arg(&outs[0]),
-                    *eps,
-                    outs[1].meta.shape()[2] as u32,
-                    codes[0],
-                    *has,
-                    c[0],
-                    c[1],
-                ),
-                Kind::Experts { k } => {
-                    let CubeCount::Static(groups, ..) = groups(outs[0].meta.shape()[1], c[0]) else { unreachable!("counted here") };
-                    experts_kernel::launch::<R>(
+                Kind::Row => unsafe {
+                    row_kernel::launch_unchecked::<R>(
                         client,
-                        CubeCount::Static(groups, if has & PAIR != 0 { k } else { 1 }, 1),
+                        groups(outs[0].meta.shape()[1], c[0]),
                         CubeDim::new_2d(32, c[0]),
                         vs,
                         arg(&w[0]),
                         arg(&w[1]),
-                        arg(&aux[0]),
                         arg(x),
                         arg(gamma),
+                        arg(&aux[0]),
+                        arg(&aux[1]),
+                        arg(&outs[0]),
+                        *eps,
+                        width_of(&outs[0]),
+                        inp,
+                        pitch(&w[0]),
+                        pitch(&w[1]),
+                        [codes[0], codes[1]],
+                        *has,
+                        c[0],
+                        c[1],
+                    )
+                },
+                Kind::Heads => unsafe {
+                    heads_kernel::launch_unchecked::<R>(
+                        client,
+                        groups(outs.iter().map(|o| o.meta.shape()[1]).sum(), c[0]),
+                        CubeDim::new_2d(32, c[0]),
+                        vs,
+                        arg(&w[0]),
+                        arg(&w[1]),
+                        arg(&w[2]),
+                        arg(x),
+                        arg(gamma),
+                        arg(&aux[0]),
+                        arg(&aux[1]),
+                        arg(&aux[2]),
+                        arg(&outs[0]),
+                        arg(&outs[1]),
+                        arg(&outs[2]),
+                        *eps,
+                        width_of(&outs[0]),
+                        width_of(&outs[1]),
+                        width_of(&outs[2]),
+                        inp,
+                        pitch(&w[0]),
+                        pitch(&w[1]),
+                        pitch(&w[2]),
+                        *codes,
+                        *has,
+                        c[0],
+                        c[1],
+                    )
+                },
+                Kind::Conv => unsafe {
+                    conv_kernel::launch_unchecked::<R>(
+                        client,
+                        groups(outs[0].meta.shape()[1], c[0]),
+                        CubeDim::new_2d(32, 3 * c[0]),
+                        vs,
+                        arg(&w[0]),
+                        arg(x),
+                        arg(gamma),
+                        arg(&outs[1]),
+                        arg(&aux[0]),
+                        arg(&outs[0]),
+                        *eps,
+                        width_of(&outs[0]),
+                        inp,
+                        pitch(&w[0]),
+                        u(outs[1].meta.strides()[1]),
+                        outs[1].meta.shape()[2] as u32,
+                        codes[0],
+                        *has,
+                        c[0],
+                        c[1],
+                    )
+                },
+                Kind::Experts { k } => {
+                    let CubeCount::Static(groups, ..) = groups(outs[0].meta.shape()[1], c[0]) else { unreachable!("counted here") };
+                    let n = outs[0].meta.shape()[1];
+                    unsafe {
+                        experts_kernel::launch_unchecked::<R>(
+                            client,
+                            CubeCount::Static(groups, if has & PAIR != 0 { k } else { 1 }, 1),
+                            CubeDim::new_2d(32, c[0]),
+                            vs,
+                            arg(&w[0]),
+                            arg(&w[1]),
+                            arg(&aux[0]),
+                            arg(x),
+                            arg(gamma),
+                            arg(gamma),
+                            arg(&outs[0]),
+                            *eps,
+                            u(n),
+                            inp,
+                            pitch(&w[0]),
+                            pitch(&w[1]),
+                            u(w[0].meta.shape()[0].min(w[1].meta.shape()[0]) / n - 1),
+                            pitch(&outs[0]),
+                            [codes[0], codes[1]],
+                            *has,
+                            k,
+                            c[0],
+                            c[1],
+                        );
+                    }
+                }
+                Kind::Route { k, renorm } => unsafe {
+                    route_kernel::launch_unchecked::<R>(
+                        client,
+                        CubeCount::Static(1, 1, 1),
+                        CubeDim::new_2d(32, c[0]),
+                        arg(&w[0]),
+                        arg(x),
                         arg(gamma),
                         arg(&outs[0]),
                         *eps,
-                        [codes[0], codes[1]],
-                        *has,
+                        inp,
+                        pitch(&w[0]),
+                        w[0].meta.shape()[1] as u32,
                         k,
+                        renorm,
+                        *has,
                         c[0],
                         c[1],
-                    );
-                }
-                Kind::Route { k, renorm } => route_kernel::launch::<R>(
-                    client,
-                    CubeCount::Static(1, 1, 1),
-                    CubeDim::new_2d(32, c[0]),
-                    arg(&w[0]),
-                    arg(x),
-                    arg(gamma),
-                    arg(&outs[0]),
-                    *eps,
-                    w[0].meta.shape()[1] as u32,
-                    k,
-                    renorm,
-                    *has,
-                    c[0],
-                    c[1],
-                ),
+                    )
+                },
             }
         }
 
@@ -1117,11 +1248,11 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v3", 0),
-                Kind::Heads => ("framed-heads-v3", 0),
-                Kind::Conv => ("framed-conv-v3", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v3", k as usize),
-                Kind::Route { k, .. } => ("framed-route-v3", self.w[0].meta.shape()[1] * 1024 + k as usize),
+                Kind::Row => ("framed-row-v4", 0),
+                Kind::Heads => ("framed-heads-v4", 0),
+                Kind::Conv => ("framed-conv-v4", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v4", k as usize),
+                Kind::Route { k, .. } => ("framed-route-v4", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
