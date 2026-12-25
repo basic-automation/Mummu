@@ -109,12 +109,17 @@ fn rms_norm(x: &mut [f32], gamma: &[f32], eps: f32) {
     }
 }
 
-/// Neox-layout `RoPE` over the leading `rope_dim` of `x` at `pos`.
-fn rope(x: &mut [f32], pos: usize, rope_dim: usize, theta: f32) {
-    let half = rope_dim / 2;
+/// What the neox-layout `RoPE` over `rope_dim` dims turns each pair by per
+/// position.
+fn turns(rope_dim: usize, theta: f32) -> Vec<f32> {
+    (0..rope_dim / 2).map(|k| 1.0f32 / theta.powf(2.0 * f32_from_usize(k) / f32_from_usize(rope_dim))).collect()
+}
+
+/// That `RoPE` over the leading dims of `x` at `pos`.
+fn rope(x: &mut [f32], pos: usize, turns: &[f32]) {
+    let half = turns.len();
     let p = f32_from_usize(pos);
-    for k in 0..half {
-        let inv = 1.0f32 / theta.powf(2.0 * f32_from_usize(k) / f32_from_usize(rope_dim));
+    for (k, inv) in turns.iter().enumerate() {
         let (s, c) = (p * inv).sin_cos();
         let (a, b) = (x[k], x[k + half]);
         x[k] = a * c - b * s;
@@ -136,6 +141,7 @@ impl QsaIndexer {
         state.shape = Some((d, self.ratio));
         state.raw.extend_from_slice(k);
         let n = state.len(d);
+        let turns = turns(self.rope_dim, self.theta);
         while state.pooled.len() / d < n / self.ratio {
             let b = state.pooled.len() / d;
             let mut m = vec![0f32; d];
@@ -147,7 +153,7 @@ impl QsaIndexer {
             let inv = 1.0 / f32_from_usize(self.ratio);
             m.iter_mut().for_each(|v| *v *= inv);
             rms_norm(&mut m, &self.k_norm, self.eps);
-            rope(&mut m, b * self.ratio, self.rope_dim, self.theta);
+            rope(&mut m, b * self.ratio, &turns);
             state.pooled.extend_from_slice(&m);
         }
     }
@@ -180,22 +186,23 @@ impl QsaIndexer {
         let scale = 1.0 / f32_from_usize(d).sqrt();
         let n_top = self.top_k / r;
         let mut mask = vec![DROPPED; t * n_kv];
-        for i in 0..t {
+        let turns = turns(self.rope_dim, self.theta);
+        let pooled = &state.pooled[..];
+        let select = |(i, row): (usize, &mut [f32])| {
             let p = past + i;
-            let row = &mut mask[i * n_kv..(i + 1) * n_kv];
             if p < self.keep() {
                 row[..=p].fill(0.0);
-                continue;
+                return;
             }
             let mut qh = q[i * h * d..(i + 1) * h * d].to_vec();
             for hq in qh.chunks_mut(d) {
                 rms_norm(hq, &self.q_norm, self.eps);
-                rope(hq, p, self.rope_dim, self.theta);
+                rope(hq, p, &turns);
             }
             let tail = (p + 1) / r * r;
             let mut scores: Vec<(f32, usize)> = (0..tail / r)
                 .map(|b| {
-                    let kb = &state.pooled[b * d..(b + 1) * d];
+                    let kb = &pooled[b * d..(b + 1) * d];
                     let s: f32 = qh
                         .chunks(d)
                         .map(|hq| hq.iter().zip(kb).map(|(a, b)| a * b).sum::<f32>().max(0.0))
@@ -209,6 +216,13 @@ impl QsaIndexer {
                 row[b * r..(b + 1) * r].fill(0.0);
             }
             row[tail..=p].fill(0.0);
+        };
+        // A prompt's rows do not wait for each other.
+        if t == 1 {
+            select((0, &mut mask));
+        } else {
+            use rayon::prelude::*;
+            mask.par_chunks_mut(n_kv).enumerate().for_each(select);
         }
         Some(mask)
     }
@@ -296,7 +310,7 @@ mod tests {
             let mut qh = q[p * h * d..(p + 1) * h * d].to_vec();
             for hq in qh.chunks_mut(d) {
                 rms_norm(hq, &ix.q_norm, ix.eps);
-                rope(hq, p, ix.rope_dim, ix.theta);
+                rope(hq, p, &turns(ix.rope_dim, ix.theta));
             }
             let score_of = |b: usize| -> f32 {
                 let mut m = vec![0f32; d];
@@ -306,7 +320,7 @@ mod tests {
                     }
                 }
                 rms_norm(&mut m, &ix.k_norm, ix.eps);
-                rope(&mut m, b * r, ix.rope_dim, ix.theta);
+                rope(&mut m, b * r, &turns(ix.rope_dim, ix.theta));
                 qh.chunks(d).map(|hq| hq.iter().zip(&m).map(|(a, b)| a * b).sum::<f32>().max(0.0)).sum::<f32>() / f32_from_usize(d).sqrt()
             };
             let mut cells: Vec<(f32, usize)> = (0..=p)

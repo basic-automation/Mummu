@@ -246,9 +246,13 @@ impl GatedDeltaNet {
             g: &decay,
             beta: &beta,
         };
-        let (out_heads, s_new) = match chunk_plan(t) {
-            Some(chunk) => gdn_recurrence_chunked(&inputs, s0, scale, chunk),
-            None => gdn_recurrence_sequential(&inputs, s0, scale),
+        let (out_heads, s_new) = if super::gdn_gpu::supported(&inputs, &s0) {
+            super::gdn_gpu::recurrence(&inputs, s0, scale)
+        } else {
+            match chunk_plan(t) {
+                Some(chunk) => gdn_recurrence_chunked(&inputs, s0, scale, chunk),
+                None => gdn_recurrence_sequential(&inputs, s0, scale),
+            }
         };
         cache.state = Some(s_new); // [b, hv, ds, ds]; out_heads is [b, hv, t, ds]
         drop(prof_recur);
@@ -294,9 +298,21 @@ impl GatedDeltaNet {
             beta: &beta,
         };
         let scale = 1.0 / f32_from_usize(cfg.d_state).sqrt();
-        let (out_heads, s_new) =
-            gdn_recurrence_sequential(&inputs, st.state.clone().narrow(0, 0, k), scale);
-        super::static_kv::overwrite(&mut st.state, s_new);
+        let out_heads = if super::gdn_gpu::supported(&inputs, &st.state) {
+            // One kernel, the memory advanced in place.
+            assert!(st.state.can_mut(), "a static state buffer is shared, so it cannot be written in place");
+            let mut out = None;
+            st.state.inplace(|s| {
+                let (o, s) = super::gdn_gpu::recurrence(&inputs, s, scale);
+                out = Some(o);
+                s
+            });
+            out.expect("the step ran")
+        } else {
+            let (out, s_new) = gdn_recurrence_sequential(&inputs, st.state.clone().narrow(0, 0, k), scale);
+            super::static_kv::overwrite(&mut st.state, s_new);
+            out
+        };
         self.gated_output(out_heads, gate_z, cfg, had)
     }
 

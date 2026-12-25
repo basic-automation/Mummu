@@ -749,49 +749,44 @@ mod cube_impl {
     /// The last: a window, and twice a cap.
     type Key = (String, usize, usize, usize, usize, usize);
 
+    /// Positions a race steps through, evenly over those a bucket of `len`
+    /// keys serves: a shorter one has served the lower half, but for the
+    /// first. What a variant costs grows with the position, each at its own
+    /// rate; at the last one alone the phases kernel tied with kernels that
+    /// decode 5 to 10% faster (qwen2.5, RTX 4070 Ti SUPER).
+    fn raced_positions(len: usize) -> [usize; RACED] {
+        let from = if len > crate::nn::static_kv::BUCKET { len / 2 } else { 0 };
+        std::array::from_fn(|i| from + (len - from) * (2 * i + 1) / (2 * RACED))
+    }
+    const RACED: usize = 8;
+    /// Runs in one timing: every position as often as the others.
+    const RUNS: u32 = 2 * RACED as u32;
+
     /// The launch shape for `key`, raced once per machine ([`launch`]). The
-    /// candidates run on caches of their own with the slots at the bucket's
-    /// last position (its slowest step), so timing never touches the real
-    /// state: `run` on copies of the caller's, `later` on new ones.
+    /// candidates run on caches of their own with the slots at one after the
+    /// other of [`raced_positions`], so timing never touches the real state:
+    /// `run` on copies of the caller's, `later` on new ones.
     fn config_for<R: CubeRuntime>(client: &ComputeClient<R>, key: Key, run: &dyn Fn(Config), later: impl FnOnce() -> (u64, MakeRun)) -> Config {
         #[cfg(test)]
         if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
         let (device, hd, group, heads, len, sight) = key;
-        let shape = launch::Shape { kernel: "attention-step-v1", device, dims: [hd, group, heads, len, sight, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "attention-step-v2", device, dims: [hd, group, heads, len, sight, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
-            let time = |c: Config| {
-                t.time(c.into(), 16, &|| run(c), &|| {
-                    let _ = cubecl::future::block_on(client.sync());
-                })
-            };
-            // One workgroup per head first (each shape is a kernel to
-            // compile), then spread the winner's keys over more workgroups (a
-            // launch argument, no new kernel past the first).
-            let mut best = ((0u32, 0u32, 0u32), f64::INFINITY);
-            let phases = if phases_fit(len, group) { Some(time(PHASES)?) } else { None };
-            for planes in [8u32, 16, 32] {
-                for unroll in [1u32, 4] {
-                    let ms = time((planes, 1, unroll))?;
-                    if ms < best.1 {
-                        best = ((planes, 1, unroll), ms);
-                    }
-                }
-            }
-            let (planes, _, unroll) = best.0;
-            for splits in [2u32, 4, 8, 16, 32] {
-                if (planes * splits) as usize > len {
-                    break;
-                }
-                let ms = time((planes, splits, unroll))?;
-                if ms < best.1 {
-                    best = ((planes, splits, unroll), ms);
-                }
-            }
-            if let Some(ms) = phases.filter(|ms| *ms < best.1) {
-                best = (PHASES, ms);
-            }
+            // Splitting a head's keys over more workgroups is a launch
+            // argument, no new kernel past the first. All in one race, in
+            // turns: raced one stage after the other, best of three runs
+            // each, chance decided among the close ones, and the pick changed from
+            // one tune to the next (qwen2.5's decode by 5 to 10%).
+            let phases = phases_fit(len, group).then_some(PHASES);
+            let single = [8u32, 16, 32].into_iter().flat_map(|planes| [1u32, 2, 4, 8, 16, 32].map(|splits| (planes, splits)));
+            let spread = single.filter(|&(planes, splits)| splits == 1 || (planes * splits) as usize <= len);
+            let all = phases.into_iter().chain(spread.flat_map(|(planes, splits)| [1u32, 4].map(|unroll| (planes, splits, unroll))));
+            let (best, ms) = t.fastest(all.map(Into::into), RUNS, &|c| run(c.into()), &|| {
+                let _ = cubecl::future::block_on(client.sync());
+            })?;
+            let best = (Config::from(best), ms);
             eprintln!(
                 "[mummu] decode attention hd {hd} group {group} x{heads} heads, {len} keys: {} planes, {} splits, {} rows in flight at {:.3} ms",
                 best.0.0, best.0.1, best.0.2, best.1
@@ -953,29 +948,33 @@ mod cube_impl {
             let out = empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([k, nh * hd]));
             let step = Step { q, k_new, v_new, cos, sin, out, len, window, cap };
             let key = (format!("{device:?}"), hd, group, heads, len, usize::from(window.is_some()) + 2 * usize::from(cap.is_some()));
-            // Every slot at the bucket's last position.
-            let last = {
+            // Every slot at the same position; one tensor a position.
+            let raced = {
                 let (client, device, dtype) = (client.clone(), device.clone(), positions.dtype);
                 move || {
-                    let last = vec![i32::try_from(len - 1).expect("bucket fits i32"); k];
-                    let handle = client.create_from_slice(i32::as_bytes(&last));
-                    CubeTensor::new_contiguous(client.clone(), device.clone(), Shape::new([k]), handle, dtype)
+                    raced_positions(len).map(|at| {
+                        let at = vec![i32::try_from(at).expect("bucket fits i32"); k];
+                        let handle = client.create_from_slice(i32::as_bytes(&at));
+                        CubeTensor::new_contiguous(client.clone(), device.clone(), Shape::new([k]), handle, dtype)
+                    })
                 }
             };
             // The copies exist only while a race runs.
             let trial = std::cell::OnceCell::new();
+            let turn = std::cell::Cell::new(0);
             let run = |c| {
-                let (p, kt, vt) = trial.get_or_init(|| (last(), kc.copy(), vc.copy()));
-                step.launch(c, p, kt, vt);
+                let (p, kt, vt) = trial.get_or_init(|| (raced(), kc.copy(), vc.copy()));
+                step.launch(c, &p[turn.replace(turn.get() + 1) % RACED], kt, vt);
             };
             let config = config_for(&client, key, &run, || {
                 let like = [&step.q, &step.k_new, &step.v_new, &step.cos, &step.sin, &step.out, &kc, &vc].map(Like::new);
                 let bytes = like.iter().map(Like::bytes).sum();
-                let last = last.clone();
+                let raced = raced.clone();
                 let make: MakeRun = Box::new(move || {
                     let [q, k_new, v_new, cos, sin, out, kc, vc] = like.each_ref().map(Like::make);
-                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len, window, cap }, last());
-                    Box::new(move |c| step.launch(c, &p, &kc, &vc))
+                    let (step, p) = (Step { q, k_new, v_new, cos, sin, out, len, window, cap }, raced());
+                    let turn = std::cell::Cell::new(0);
+                    Box::new(move |c| step.launch(c, &p[turn.replace(turn.get() + 1) % RACED], &kc, &vc))
                 });
                 (bytes, make)
             });

@@ -914,9 +914,12 @@ fn a_windowed_model_is_what_its_numbers_say() {
 #[ignore = "needs a CUDA device"]
 fn gpu_a_windowed_model_is_what_its_numbers_say() {
     let _path = steady();
-    #[cfg(feature = "cuda")]
-    what_its_numbers_say(&crate::backend::cuda_device(), 5e-4);
     what_its_numbers_say(&crate::backend::wgpu_device(), 5e-4);
+    // CUDA's plain products run in f32 or in TF32, whichever autotune timed
+    // faster in this process: TF32 is off by up to 2^-10 of a product, and
+    // every layer adds its own (the toys have four to six).
+    #[cfg(feature = "cuda")]
+    what_its_numbers_say(&crate::backend::cuda_device(), 4.0 * 2f64.powi(-10));
 }
 
 fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
