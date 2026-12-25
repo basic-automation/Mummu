@@ -49,8 +49,9 @@
 //! which is the same freedom `prefill_chunk_len` already exercises.
 
 use std::any::Any;
-use std::sync::Mutex;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use burn::tensor::Device;
@@ -91,10 +92,82 @@ struct Entries<C> {
     clock: u64,
 }
 
+/// States that can go when something else needs their memory.
+trait Shelf: Any + Send {
+    /// Bytes that can go; without `newest`, all but the state most likely to
+    /// be asked for next.
+    fn bytes(&self, newest: bool) -> u64;
+    /// Drop the oldest of them. `false`: there is none.
+    fn drop_oldest(&mut self, newest: bool) -> bool;
+}
+
+impl<C: Send + 'static> Shelf for Entries<C> {
+    fn bytes(&self, newest: bool) -> u64 {
+        let last = self.list.iter().map(|e| e.used).max();
+        self.list.iter().filter(|e| newest || Some(e.used) != last).map(|e| e.bytes).sum()
+    }
+
+    fn drop_oldest(&mut self, newest: bool) -> bool {
+        if self.list.len() <= usize::from(!newest) {
+            return false;
+        }
+        let oldest = (0..self.list.len()).min_by_key(|&i| self.list[i].used);
+        oldest.map(|i| self.list.swap_remove(i)).is_some()
+    }
+}
+
+/// The points of a prompt still being read. The last is the state it is read
+/// into, which stays whatever is dropped here.
+struct Taken<C>(Vec<(usize, C)>);
+
+impl<C: SpecCache + Send + 'static> Shelf for Taken<C> {
+    fn bytes(&self, _: bool) -> u64 {
+        self.0.iter().rev().skip(1).map(|(_, c)| c.bytes()).sum()
+    }
+
+    fn drop_oldest(&mut self, _: bool) -> bool {
+        let any = self.0.len() > 1;
+        if any {
+            self.0.remove(0);
+        }
+        any
+    }
+}
+
+type Shelved = Mutex<Option<Box<dyn Shelf>>>;
+
+/// Every shelf on an accelerator, stores before the prompts being read.
+static SHELVES: Mutex<Vec<(bool, Weak<Shelved>)>> = Mutex::new(Vec::new());
+
+fn shelve(reading: bool, s: &Arc<Shelved>) {
+    let mut all = SHELVES.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|(_, w)| w.strong_count() > 0);
+    all.push((reading, Arc::downgrade(s)));
+    all.sort_by_key(|x| x.0);
+}
+
+fn shelves() -> Vec<Arc<Shelved>> {
+    SHELVES.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(|(_, w)| w.upgrade()).collect()
+}
+
+/// Bytes of kept states on the accelerator. They are nobody's working
+/// memory: a request that needs the room has it before any weight goes home.
+/// Without `newest`, the state each store used last is left out: the request
+/// about to start may go on from it.
+#[must_use]
+pub fn kept_bytes(newest: bool) -> u64 {
+    shelves().iter().map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map_or(0, |b| b.bytes(newest))).sum()
+}
+
+/// Drop the oldest kept state on the accelerator. `false`: none is left.
+pub fn drop_oldest(newest: bool) -> bool {
+    shelves().iter().any(|s| s.lock().unwrap_or_else(PoisonError::into_inner).as_mut().is_some_and(|b| b.drop_oldest(newest)))
+}
+
 /// One model's reuse store. Holds states of whatever cache type the model
 /// decodes with; a lookup with another type finds nothing.
 pub struct Store {
-    inner: Mutex<Option<Box<dyn Any + Send>>>,
+    inner: Arc<Shelved>,
     flex: bool,
     verdict: Mutex<Verdict>,
     warned: AtomicBool,
@@ -138,7 +211,11 @@ impl Store {
     }
 
     fn with_flex(flex: bool) -> Self {
-        Self { inner: Mutex::new(None), flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false), tail: AtomicUsize::new(0), key: None }
+        let inner: Arc<Shelved> = Arc::default();
+        if !flex {
+            shelve(false, &inner);
+        }
+        Self { inner, flex, verdict: Mutex::new(Verdict::Judging { passed: 0 }), warned: AtomicBool::new(false), tail: AtomicUsize::new(0), key: None }
     }
 
     /// The store of the weights `id` ([`crate::auto::file_id`]) on `device`:
@@ -167,11 +244,18 @@ impl Store {
 
     /// A recorder for a prompt of `len` tokens read into `cache` in chunks of
     /// `chunk`.
-    pub fn recorder<C: SpecCache>(&self, len: usize, chunk: usize, cache: &C) -> Recorder<C> {
+    pub fn recorder<C: SpecCache + Send + 'static>(&self, len: usize, chunk: usize, cache: &C) -> Recorder<C> {
         let truncatable = cache.can_truncate();
+        // Nobody resumes from a store auto rejected: its states would only
+        // take memory from the requests.
+        let off = self.verdict() == Verdict::Rejected;
         let tail = self.tail.load(Ordering::Relaxed);
-        let cut = (!truncatable && tail > 0 && tail < len).then(|| len - tail);
-        Recorder { interval: point_interval(len, chunk), truncatable, cut, points: Vec::new() }
+        let cut = (!off && !truncatable && tail > 0 && tail < len).then(|| len - tail);
+        let points: Arc<Shelved> = Arc::default();
+        if !self.flex && !off && !truncatable {
+            shelve(true, &points);
+        }
+        Recorder { off, interval: point_interval(len, chunk), truncatable, cut, points, of: PhantomData }
     }
 
     /// `prompt` parts from a kept one before that one's end: when it ends in
@@ -192,7 +276,7 @@ impl Store {
 
     /// Where auto stands on reuse for this store.
     pub fn verdict(&self) -> Verdict {
-        *self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.verdict.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The resume point the request path uses: [`Self::resume`] once auto
@@ -231,7 +315,7 @@ impl Store {
         // A resume that was right but no faster met a busy machine: it says
         // nothing about the next.
         let wrong = kl_r.exp_m1() > crate::auto::QUALITY_BUDGET;
-        let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut v = self.verdict.lock().unwrap_or_else(PoisonError::into_inner);
         let next = match (*v, pass) {
             (Verdict::Judging { passed }, true) if passed + 1 >= JUDGE_HITS => Verdict::Accepted,
             (Verdict::Judging { passed }, true) => Verdict::Judging { passed: passed + 1 },
@@ -242,6 +326,9 @@ impl Store {
         drop(v);
         if next == Verdict::Accepted {
             self.save();
+        }
+        if next == Verdict::Rejected {
+            self.forget();
         }
         eprintln!(
             "[mummu] auto: prompt reuse at {} of {}: KL {kl_r:.2e}, argmax {}, {:.0} ms vs {:.0} ms full -> {next:?}",
@@ -262,11 +349,11 @@ impl Store {
     }
 
     fn with<C: SpecCache + Send + 'static, R>(&self, f: impl FnOnce(&mut Entries<C>) -> R) -> R {
-        let mut g = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !g.as_ref().is_some_and(|b| b.is::<Entries<C>>()) {
+        let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !g.as_deref().is_some_and(|b| (b as &dyn Any).is::<Entries<C>>()) {
             *g = Some(Box::new(Entries::<C> { list: Vec::new(), clock: 0 }));
         }
-        let e = g.as_mut().and_then(|b| b.downcast_mut::<Entries<C>>()).expect("just set");
+        let e = g.as_deref_mut().and_then(|b| (b as &mut dyn Any).downcast_mut::<Entries<C>>()).expect("just set");
         f(e)
     }
 
@@ -396,13 +483,13 @@ impl Store {
 
     /// Drop every kept state, keeping auto's verdict.
     pub fn forget(&self) {
-        *self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Forget everything (the model's weights or placement changed).
     pub fn clear(&self) {
-        *self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Verdict::Judging { passed: 0 };
+        *self.inner.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self.verdict.lock().unwrap_or_else(PoisonError::into_inner) = Verdict::Judging { passed: 0 };
     }
 }
 
@@ -453,14 +540,24 @@ fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
 
 /// Snapshots taken during a prefill, for [`Store::keep`].
 pub struct Recorder<C> {
+    /// Keep nothing.
+    off: bool,
     interval: usize,
     truncatable: bool,
     /// Where the next request is expected to part from this one.
     cut: Option<usize>,
-    pub points: Vec<(usize, C)>,
+    points: Arc<Shelved>,
+    of: PhantomData<fn(C)>,
 }
 
-impl<C: SpecCache> Recorder<C> {
+impl<C: SpecCache + Send + 'static> Recorder<C> {
+    /// The points taken, less those dropped for room.
+    #[must_use]
+    pub fn points(self) -> Vec<(usize, C)> {
+        let taken = self.points.lock().unwrap_or_else(PoisonError::into_inner).take();
+        taken.and_then(|b| (b as Box<dyn Any>).downcast::<Taken<C>>().ok()).map_or_else(Vec::new, |t| t.0)
+    }
+
     /// The chunk of the prompt from `done` to `end` in the pieces it has to
     /// run in for the points to be where they should: the end of the first.
     #[must_use]
@@ -470,8 +567,12 @@ impl<C: SpecCache> Recorder<C> {
 
     /// The prefill reached `done` (a chunk boundary, `end` the prompt end).
     pub fn at(&mut self, done: usize, end: usize, cache: &C) {
-        if done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done))) {
-            self.points.push((done, cache.snapshot()));
+        if !self.off && (done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done)))) {
+            let mut g = self.points.lock().unwrap_or_else(PoisonError::into_inner);
+            let b = g.get_or_insert_with(|| Box::new(Taken::<C>(Vec::new())));
+            if let Some(t) = (&mut **b as &mut dyn Any).downcast_mut::<Taken<C>>() {
+                t.0.push((done, cache.snapshot()));
+            }
         }
     }
 }
@@ -583,6 +684,42 @@ mod tests {
         assert_eq!(s.verdict(), Verdict::Judging { passed: 0 });
     }
 
+    /// Once auto rejected reuse, a prompt leaves nothing behind.
+    #[test]
+    fn a_rejected_store_keeps_no_states() {
+        let s = store();
+        let toy = |len| Toy { len, trunc: false };
+        let points = |s: &Store| {
+            let mut r = s.recorder(5, 2, &toy(0));
+            [2, 4, 5].into_iter().for_each(|n| r.at(n, 5, &toy(n)));
+            r.points().len()
+        };
+        assert_eq!(points(&s), 3);
+        *s.verdict.lock().unwrap() = Verdict::Rejected;
+        assert_eq!(points(&s), 0);
+    }
+
+    /// Kept states go oldest first, the newest only when asked for, and a
+    /// prompt being read keeps the state it is read into.
+    #[test]
+    fn kept_states_go_oldest_first() {
+        let toy = |len| Toy { len, trunc: false };
+        let s = store();
+        s.keep(&[1, 2, 3], vec![(3, toy(3))]);
+        s.keep(&[4, 5, 6], vec![(3, toy(3))]);
+        let left = |s: &Store| s.with::<Toy, _>(|es| es.list.iter().map(|e| e.tokens[0]).collect::<Vec<_>>());
+        let go = |s: &Store, newest| s.inner.lock().unwrap().as_mut().unwrap().drop_oldest(newest);
+        assert!(go(&s, false));
+        assert_eq!(left(&s), [4]);
+        assert!(!go(&s, false));
+        assert!(go(&s, true));
+        assert!(!go(&s, true));
+        let mut r = s.recorder(5, 2, &toy(0));
+        [2, 4, 5].into_iter().for_each(|n| r.at(n, 5, &toy(n)));
+        while r.points.lock().unwrap().as_mut().unwrap().drop_oldest(true) {}
+        assert_eq!(r.points(), [(5, toy(5))]);
+    }
+
     /// A chat whose history writes another opening than the one a reply was
     /// asked for with: the first follow-up teaches the store where to keep a
     /// state, the next one resumes there.
@@ -601,8 +738,9 @@ mod tests {
                 done = r.stop(done, p.len());
                 r.at(done, p.len(), &toy(done));
             }
-            let at: Vec<usize> = r.points.iter().map(|p| p.0).collect();
-            s.keep(p, r.points);
+            let points = r.points();
+            let at: Vec<usize> = points.iter().map(|p| p.0).collect();
+            s.keep(p, points);
             at
         };
         assert_eq!(read(&first), [5], "nothing known yet");
