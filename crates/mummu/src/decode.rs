@@ -1004,7 +1004,7 @@ where
             let p = pending.len();
             let mut gate = |i: usize, q: f32| {
                 let c = chain * w.calibrated(f64::from(q));
-                if gated && !w.worth(p + i, c) {
+                if gated && !w.worth(p + i, c, t - i - 1) {
                     return false;
                 }
                 chain = c;
