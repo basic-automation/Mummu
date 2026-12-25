@@ -244,6 +244,10 @@ const FASTER: f64 = 0.3;
 const BLIP: f64 = 2.0;
 /// Plain steps of what drafting has won that it may lose again before it stops.
 const SURPLUS: f64 = 4.0;
+/// Drafts' worth of evidence that saved acceptance counts for. It is another
+/// text's: at its full weight four drafts in a row that this one rejected
+/// still left drafting on.
+const PRIOR: f64 = 2.0;
 
 /// `old` seconds after a pass that took `secs`.
 fn blend(old: Option<f64>, secs: f64, slower: f64) -> f64 {
@@ -287,6 +291,9 @@ pub struct Window {
     per_row: Option<f64>,
     /// Measured seconds of a pass over `rows` tokens, by `rows`.
     rows_cost: [Option<f64>; MAX_WINDOW + 2],
+    /// Which of them this window measured. The others are from another time,
+    /// and only their ratio to `c1` is believed ([`Self::known`]).
+    measured: [bool; MAX_WINDOW + 2],
     since_probe: usize,
     /// The start-up test phase is over (it runs once per window).
     tested: bool,
@@ -335,6 +342,7 @@ impl Window {
             c1: None,
             per_row: None,
             rows_cost: [None; MAX_WINDOW + 2],
+            measured: [false; MAX_WINDOW + 2],
             since_probe: 0,
             tested: false,
             probe_every: PROBE_EVERY,
@@ -357,8 +365,9 @@ impl Window {
                 .filter_map(|x| x.parse().ok())
                 .collect();
             if let [a, r, c1, pr, ref rest @ ..] = f[..] {
-                w.accepted = a;
-                w.rejected = r;
+                let share = (PRIOR / (a + r).max(1e-9)).min(1.0);
+                w.accepted = a * share;
+                w.rejected = r * share;
                 w.c1 = Some(c1);
                 w.per_row = Some(pr);
                 for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
@@ -383,6 +392,9 @@ impl Window {
                     w.rows_cost = [None; MAX_WINDOW + 2];
                     w.doubted = true;
                 }
+                // One row cannot take longer than several: it did on a busier
+                // machine than they did.
+                w.c1 = w.rows_cost.iter().flatten().copied().chain([c1]).reduce(f64::min);
             }
         }
         w
@@ -468,10 +480,6 @@ impl Window {
         let (Some(c1), Some(cost)) = (self.c1, self.cost(t + 1)) else { return true };
         let a = self.alpha().min(0.999);
         let tokens = (1.0 - a.powi(i32::try_from(t + 1).unwrap_or(i32::MAX))) / (1.0 - a);
-        // Rows together hardly cost more than one by one. A cost that says so
-        // is from a busier moment than `c1` is, and only a pass corrects it:
-        // disbelieved until one has lost.
-        let cost = if self.probe_every == PROBE_EVERY { cost.min(c1 * (t + 1) as f64) } else { cost };
         cost - c1 * tokens <= PROBE_SHARE * self.credit
     }
 
@@ -487,6 +495,18 @@ impl Window {
         self.accepted / (self.accepted + self.rejected).max(1e-9)
     }
 
+    /// Seconds a pass over just `rows` tokens was measured to take. One saved
+    /// earlier is held between a single row's and as many single rows': what
+    /// is outside came from two different loads, and only a pass corrects it.
+    fn known(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1?;
+        if rows == 1 {
+            return Some(c1);
+        }
+        let c = self.rows_cost.get(rows).copied().flatten()?;
+        Some(if self.measured[rows] { c } else { c.clamp(c1, c1 * rows as f64) })
+    }
+
     /// Seconds for a pass over `rows` tokens: measured, else interpolated
     /// between the nearest measured shapes, else the linear fallback.
     fn cost(&self, rows: usize) -> Option<f64> {
@@ -494,16 +514,10 @@ impl Window {
         if rows <= 1 {
             return Some(c1);
         }
-        if let Some(c) = self.rows_cost.get(rows).copied().flatten() {
+        if let Some(c) = self.known(rows) {
             return Some(c);
         }
-        let at = |r: usize| {
-            if r == 1 {
-                Some(c1)
-            } else {
-                self.rows_cost.get(r).copied().flatten()
-            }
-        };
+        let at = |r: usize| self.known(r);
         let lo = (1..rows).rev().find_map(|r| Some((r, at(r)?)))?;
         if let Some(hi) = (rows + 1..self.rows_cost.len()).find_map(|r| Some((r, at(r)?))) {
             let f = (rows - lo.0) as f64 / (hi.0 - lo.0) as f64;
@@ -597,7 +611,15 @@ impl Window {
         }
         self.credit += secs;
         if rows == 1 {
-            self.c1 = Some(blend(self.c1, secs, EMA));
+            let c1 = blend(self.c1, secs, EMA);
+            // A machine that got busier or freed since they were saved did so
+            // for every shape.
+            if let Some(was) = self.c1.filter(|&c| c > 0.0) {
+                for (c, _) in self.rows_cost.iter_mut().zip(&self.measured).filter(|(_, m)| !**m) {
+                    *c = c.map(|c| c * c1 / was);
+                }
+            }
+            self.c1 = Some(c1);
             self.dirty = true;
         }
     }
@@ -641,7 +663,10 @@ impl Window {
             && let Some(c1) = self.c1
         {
             let usual = self.rows_cost.get(rows).copied().flatten();
-            let took = usual.map_or(secs, |c| secs.min(BLIP * c));
+            // Every draft kept: slower than usual is the machine's doing, and
+            // the measured cost follows if it lasts.
+            let most = if kept == drafted { 1.0 } else { BLIP };
+            let took = usual.map_or(secs, |c| secs.min(most * c));
             self.won = (self.won + c1 * (kept + 1) as f64 - took).min(SURPLUS * c1);
             if self.won < 0.0 {
                 self.on = false;
@@ -662,6 +687,7 @@ impl Window {
         let weight = if self.shadowed && !self.on { 0.5 } else { EMA };
         if let Some(c) = self.rows_cost.get_mut(rows) {
             *c = Some(blend(*c, secs, weight));
+            self.measured[rows] = true;
         }
     }
 
@@ -681,11 +707,13 @@ impl Window {
     /// Confidence `q` (the drafter's own) mapped onto measured acceptance:
     /// scaled by measured acceptance over mean confidence, so a drafter
     /// that is over- or under-confident on this model is read at its real
-    /// hit rate.
+    /// hit rate. Until it has drafted there is no scale, and the measured
+    /// acceptance stands for it: taken as it is, a low `q` would keep the
+    /// first draft, which measures the scale, from ever running.
     #[must_use]
     pub fn calibrated(&self, q: f64) -> f64 {
         if self.conf_n < 1.0 || self.conf <= 0.0 {
-            return q;
+            return if self.samples > 0 { self.alpha() } else { q };
         }
         let scale = (self.alpha() / (self.conf / self.conf_n)).clamp(0.25, 4.0);
         (q * scale).min(1.0)
@@ -1041,6 +1069,8 @@ mod tests {
     /// busy hour left on record for it (its second request drafted nothing).
     const COSTS: [f64; 9] = [16.0, 19.8, 23.0, 28.9, 34.8, 42.0, 49.3, 56.6, 63.8];
     const BUSY: [f64; 9] = [33.4, 64.0, 76.5, -1.0, 94.9, -1.0, 127.0, -1.0, 161.8];
+    /// The same, its single steps timed at the worst moment.
+    const MIXED: [f64; 9] = [78.1, 62.5, 89.1, 118.2, 147.2, 176.1, 205.0, 229.2, 268.2];
 
     /// Each a process of its own: a key of its own holding `saved`.
     fn opened(name: &str, seed: u64, saved: &[f64; 9]) -> Window {
@@ -1064,7 +1094,7 @@ mod tests {
     #[test]
     fn a_text_that_repeats_is_drafted_in_every_process() {
         let text: Vec<u32> = (0..137).map(|i| i % 13).collect();
-        for (name, saved) in [("quiet", &COSTS), ("busy", &BUSY)] {
+        for (name, saved) in [("quiet", &COSTS), ("busy", &BUSY), ("mixed", &MIXED)] {
             for seed in 0..40 {
                 let mut w = opened(name, seed, saved);
                 let (drafted, took, plain) = decode(&mut w, &text, &COSTS, blips(seed));
@@ -1075,7 +1105,7 @@ mod tests {
 
     #[test]
     fn a_text_that_does_not_repeat_loses_next_to_nothing() {
-        for (name, saved) in [("quiet-no", &COSTS), ("busy-no", &BUSY)] {
+        for (name, saved) in [("quiet-no", &COSTS), ("busy-no", &BUSY), ("mixed-no", &MIXED)] {
             let (mut took, mut plain) = (0.0, 0.0);
             for seed in 0..40 {
                 // Few words: pairs of them recur all the time, what follows does not.
