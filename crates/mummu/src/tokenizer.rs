@@ -213,7 +213,8 @@ fn flag(f: &GgufFile, key: &str) -> Option<bool> {
 /// Build an HF [`Tokenizer`] from a GGUF file's `tokenizer.ggml.*` metadata.
 ///
 /// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
-/// known `pre` regex), `llama` (`SentencePiece` BPE), `t5` (`SentencePiece`
+/// known `pre` regex), `llama` (`SentencePiece` BPE), `gemma4` (the same
+/// with the file's own `merges`), `t5` (`SentencePiece`
 /// unigram) or `bert` (`WordPiece`). Token ids are the `tokens` array
 /// indexes; control (type 3) tokens become special added tokens,
 /// user-defined (type 4) become non-special added tokens. Every added
@@ -250,10 +251,12 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             let (tok, start) = byte_level_from_gguf(f)?;
             (tok, start, false)
         }
-        "llama" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE)?, true, false),
-        "t5" => (sentence_pieces_from_gguf(f, SPM_MODEL_UNIGRAM)?, false, true),
+        "llama" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, None)?, true, false),
+        // The same pieces, their merges written out instead of scored.
+        "gemma4" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, Some(gguf_merges(f)?))?, true, false),
+        "t5" => (sentence_pieces_from_gguf(f, SPM_MODEL_UNIGRAM, None)?, false, true),
         "bert" => (word_pieces_from_gguf(f)?, true, true),
-        other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, t5 and bert are)")),
+        other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, gemma4, t5 and bert are)")),
     };
     // BERT ends a text with its separator.
     let last = if model == "bert" { ("add_sep_token", "seperator_token_id") } else { ("add_eos_token", "eos_token_id") };
@@ -343,7 +346,7 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
 }
 
 /// The `SentencePiece` kinds: the proto's fields, as a GGUF carries them.
-fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64) -> Result<Tokenizer, String> {
+fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merges>) -> Result<Tokenizer, String> {
     let tokens = required_array(f, "tokenizer.ggml.tokens")?;
     let types = required_array(f, "tokenizer.ggml.token_type")?;
     let scores = required_array(f, "tokenizer.ggml.scores")?;
@@ -368,6 +371,7 @@ fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64) -> Result<Tokenizer,
         model_type,
         unk_id: unk.unwrap_or(if model_type == SPM_MODEL_BPE { 0 } else { 2 }),
         precompiled_charsmap: charsmap,
+        merges,
         add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or(true),
         remove_extra_whitespaces: flag(f, "remove_extra_whitespaces").unwrap_or(false),
         escape_whitespaces: true,
@@ -598,6 +602,8 @@ struct SpmProto {
     model_type: i64,
     unk_id: i64,
     precompiled_charsmap: Vec<u8>,
+    /// In order of rank; `None`: read off the pieces' scores.
+    merges: Option<Merges>,
     add_dummy_prefix: bool,
     remove_extra_whitespaces: bool,
     escape_whitespaces: bool,
@@ -728,6 +734,7 @@ fn parse_model_proto(buf: &[u8]) -> Result<SpmProto, String> {
         // The sentencepiece defaults (overridden by every real trainer_spec).
         unk_id: 0,
         precompiled_charsmap: Vec::new(),
+        merges: None,
         add_dummy_prefix: true,
         remove_extra_whitespaces: true,
         escape_whitespaces: true,
@@ -927,7 +934,7 @@ fn assemble_spm_bpe(proto: &SpmProto) -> Result<Tokenizer, String> {
     if vocab.len() != proto.pieces.len() {
         return Err("duplicate piece text in the proto".into());
     }
-    let merges = extract_spm_merges(&proto.pieces, &vocab);
+    let merges = proto.merges.clone().unwrap_or_else(|| extract_spm_merges(&proto.pieces, &vocab));
     let bpe = BPE::builder()
         .vocab_and_merges(vocab, merges)
         .unk_token(proto.pieces[unk].text.clone())
@@ -1115,6 +1122,25 @@ mod tests {
             let ids = tokenizer_from_gguf(&f).expect("builds").encode("ab ab", true).expect("encodes").get_ids().to_vec();
             let want: Vec<u32> = around.0.then_some(1).into_iter().chain([7, 7]).chain(around.1.then_some(2)).collect();
             assert_eq!(ids, want, "{model}");
+        }
+    }
+
+    /// Merges by the file's own rank, not the pieces' scores; spaces kept as
+    /// they are, a character nobody knows as its bytes.
+    #[test]
+    fn toy_gguf_sentence_pieces_merge_by_rank() {
+        let tokens = [("<unk>", 3), ("<s>", 3), ("\u{2581}", 1), ("a", 1), ("b", 1), ("ab", 1), ("\u{2581}a", 1), ("\n", 1), ("\n\n", 1), ("<0xC3>", 6), ("<0xA9>", 6)];
+        let array = |v: &[&str]| GgufValue::Array(v.iter().map(|s| GgufValue::Str((*s).into())).collect());
+        let more = |merges: &[&str]| {
+            let scores = GgufValue::Array(vec![GgufValue::F32(0.0); tokens.len()]);
+            vec![("scores", scores), ("merges", array(merges)), ("add_space_prefix", GgufValue::Bool(false))]
+        };
+        for (merges, want) in [(["a b", "\u{2581} a", "\n \n"], vec![1, 5, 2, 5, 8, 9, 10]), (["\u{2581} a", "a b", "\n \n"], vec![1, 5, 6, 4, 8, 9, 10])] {
+            let f = toy_kind("gemma4", &tokens, more(&merges));
+            let tok = tokenizer_from_gguf(&f).expect("builds");
+            let ids = tok.encode("ab ab\n\n\u{e9}", true).expect("encodes").get_ids().to_vec();
+            assert_eq!(ids, want);
+            assert_eq!(tok.decode(&ids, true).expect("decodes"), "ab ab\n\n\u{e9}");
         }
     }
 

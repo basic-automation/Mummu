@@ -2576,26 +2576,16 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
 }
 
 /// Where a routed pool on an accelerator routes the layers whose experts are
-/// all there: on the host, expert by expert (setting 0), or on the device in
-/// one grouped launch.
+/// all there: where its own race over its first calls says (setting 0, also
+/// what a model without saved picks runs), or on the device in one grouped
+/// launch. Setting 0 once meant the host: a split model that nothing had tuned
+/// then routed there against its own race, and its step was cut at every row
+/// that is wholly on the card.
 #[must_use]
 pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
         Knob { name: "moe-device-route".into(), settings: 2, raced_inside: false },
-        Box::new(move |s| pool.set_device_routed(s == 1)),
-    )
-}
-
-/// How many rows of a prompt batch an expert that is not on the card needs to
-/// be copied there for it: setting 0 runs all of them at home, the others lend
-/// from 64 rows on, 16, 4 and 1. Raced on whole prompts: layer by layer a copy
-/// looked faster than it was, and Qwen4-35B took 2.2 s for 512 tokens instead
-/// of 1.8 s.
-#[must_use]
-pub fn moe_lend_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "moe-lend".into(), settings: 5, raced_inside: false },
-        Box::new(move |s| pool.set_lend((s > 0).then(|| 256 >> (2 * s)))),
+        Box::new(move |s| if s == 1 { pool.set_device_routed(true) } else { pool.race_device_routed() }),
     )
 }
 
@@ -2603,8 +2593,7 @@ pub fn moe_lend_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usiz
 /// model, offered by what the pool can do:
 ///
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
-///   accelerator, where the routing runs and whether experts that are not
-///   there are lent to it;
+///   accelerator, where the routing runs;
 /// - pools with more than one unit per layer on the dense path: the
 ///   router's keep-fraction (lossy);
 ///
@@ -2621,9 +2610,6 @@ pub fn pool_knobs(
         Some(k) => {
             if !crate::backend::is_flex(device) {
                 knobs.push(moe_route_knob(Arc::clone(pool)));
-                if (0..pool.num_layers()).any(|l| pool.away(l, device)) && crate::nn::kquant_gpu::supported(device) {
-                    knobs.push(moe_lend_knob(Arc::clone(pool)));
-                }
             }
             knobs.push(moe_top_k_knob(Arc::clone(pool), k));
         }
@@ -3797,7 +3783,7 @@ mod knob_tests {
         let pool = |second: usize| {
             let unit = |device| {
                 let w = |d| burn::module::Param::from_tensor(burn::tensor::Tensor::<2>::zeros(d, &dev));
-                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]) };
+                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]), act: crate::nn::Activation::Silu };
                 let tier = crate::tier::Tier { device, precision: crate::pack::Precision::F32 };
                 Arc::new(DeviceExpert::new(weights, dev.clone(), tier, 64)) as Arc<dyn ExpertExec>
             };

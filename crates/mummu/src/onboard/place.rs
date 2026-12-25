@@ -1432,6 +1432,22 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
     }
 }
 
+/// Run a prompt of `tokens` through a placed graph: its experts go the way
+/// that was fastest for such prompts, in the memory kept for them.
+pub(super) fn prompt<R>(g: &Graph, tokens: usize, f: impl FnOnce() -> R) -> R {
+    let Some(pool) = pool_of(g) else { return f() };
+    let (kept, key, device) = {
+        let slot = lock(g);
+        let Some(st) = slot.as_ref() else { return f() };
+        (st.reserve, format!("prompt-lending-v1-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
+    };
+    pool.keep_for_prompts(kept);
+    if !crate::nn::kquant_gpu::supported(&device) || !(0..pool.num_layers()).any(|l| pool.away(l, &device)) {
+        return f();
+    }
+    pool.lend_by_clock(tokens, &key, f)
+}
+
 /// What a model's recorded decode step takes is saved under.
 fn recorded_key(id: &str, device: &Device) -> String {
     format!("recorded-memory-v1-{id}-{}", crate::backend::runtime_name(device))
