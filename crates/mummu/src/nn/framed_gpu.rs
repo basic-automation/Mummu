@@ -85,6 +85,15 @@ pub fn without<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Kernels of routed experts launched in this process, those of a recording
+/// once: a benchmark's proof that it ran them.
+#[must_use]
+pub fn experts_launched() -> u64 {
+    EXPERTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Not inside [`without`].
 #[must_use]
 pub fn on() -> bool {
@@ -411,7 +420,7 @@ pub trait FramedGpuOps: Backend {
 mod cube_impl {
     use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, TANH};
     use crate::nn::GELU_TANH;
-    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::decode};
+    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -419,108 +428,319 @@ mod cube_impl {
     use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
     use cubecl::prelude::*;
 
+    #[cfg(test)]
+    #[path = "framed_bench.rs"]
+    mod bench;
+
     /// What a product does with `gamma`: nothing, scale `x` by it and sum the
     /// squares, or scale alone (a second product over the same `x`).
     const PLAIN: u32 = 0;
     const SQUARES: u32 = 1;
     const SCALED: u32 = 2;
 
-    /// This lane's share of `x · w[row]` over `un` steps of blocks from `b`
-    /// on, every load of them (weights, `x`, `gamma`) before the first
-    /// multiply. `N`: floats per load of `x` and `gamma`; every decoded run
-    /// of 4 values starts at a multiple of 4. `tail`: some of them lie past
-    /// the row's `nb` blocks and count nothing; the row's last is read there.
+    /// Words [`fetch`] reads for a lane and block.
+    const RAW: usize = 6;
+
+    /// The words of the block at `blk` that lane `t` of its group needs:
+    /// `d`, `dmin`, scales, minimums, codes, their high bits (what a kind
+    /// does not have stays out).
     #[cube]
-    #[allow(clippy::too_many_arguments)]
-    fn blocks<N: Size>(
-        w: &Tensor<u32>,
-        x: &Tensor<Vector<f32, N>>,
-        gamma: &Tensor<Vector<f32, N>>,
-        row_w: usize,
-        xrow: usize,
-        b: usize,
-        nb: usize,
-        sq: &mut Array<f32>,
-        #[comptime] code: u32,
-        #[comptime] un: u32,
-        #[comptime] norm: u32,
-        #[comptime] tail: bool,
-    ) -> f32 {
-        let bw = comptime!(block_words(code));
-        let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
-        let vs = N::value();
-        let t = usize::cast_from(UNIT_POS_X) % lpb;
-        let all = comptime!(un as usize * if code == 3 { 4usize } else { 8usize });
-        let mut vals = Array::<f32>::new(all);
-        let mut xs = Array::<f32>::new(all);
-        let mut gs = Array::<f32>::new(all);
-        #[unroll]
-        for u in 0..comptime!(un as usize) {
-            let mut bb = b + u * bps;
-            let mut counts = 1.0f32;
-            if comptime!(tail) {
-                counts = select(bb < nb, 1.0f32, 0.0f32);
-                bb = usize::min(bb, nb - 1);
+    fn fetch(w: &Tensor<u32>, blk: usize, t: usize, raw: &mut Array<u32>, at: usize, #[comptime] code: u32) {
+        raw[at] = w[blk];
+        if comptime!(code == 0 || code == 1) {
+            let s = t / 16;
+            raw[at + 1] = w[blk + 1];
+            raw[at + 2] = w[blk + 2 + s];
+            raw[at + 3] = w[blk + 4 + s];
+            if comptime!(code == 0) {
+                raw[at + 4] = w[blk + 6 + t];
+            } else {
+                raw[at + 4] = w[blk + 14 + t];
+                raw[at + 5] = w[blk + 6 + t % 8];
             }
-            let mut v = Array::<f32>::new(nv);
-            let mut pos = Array::<usize>::new(nv);
-            decode(w, row_w + bb * bw, t, &mut v, &mut pos, code);
+        } else if comptime!(code == 2) {
+            let n = t / 16;
+            raw[at + 2] = w[blk + 1 + 2 * n];
+            raw[at + 3] = w[blk + 2 + 2 * n];
+            raw[at + 4] = w[blk + 21 + t];
+            raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
+        } else {
+            raw[at + 4] = w[blk + 1 + t];
+        }
+    }
+
+    /// Where a lane's two runs of 4 values start in a block (`Q8_0`: one).
+    #[cube]
+    fn starts(t: usize, #[comptime] code: u32) -> (usize, usize) {
+        let mut a = 4 * t;
+        let mut b = 0usize;
+        if comptime!(code == 0 || code == 1) {
+            a = 64 * (t / 8) + 4 * (t % 8);
+            b = a + 32;
+        } else if comptime!(code == 2) {
+            a = 128 * (t / 16) + 4 * (t % 16);
+            b = a + 64;
+        }
+        (a, b)
+    }
+
+    /// Whether two kinds hold the same values in the same lanes.
+    const fn alike(a: u32, b: u32) -> bool {
+        a == b || (a < 2 && b < 2)
+    }
+
+    /// Bits `from..` of `q` moved to `to..`.
+    #[cube]
+    fn shifted(q: u32, #[comptime] from: u32, #[comptime] to: u32) -> u32 {
+        if comptime!(to >= from) { q << comptime!(to.saturating_sub(from)) } else { q >> comptime!(from.saturating_sub(to)) }
+    }
+
+    /// The bits of `1.0`: with a code of `b` bits right below the exponent it
+    /// is `1 + code / 2^b`. Two integer operations and no conversion, which a
+    /// card does at a quarter of the rate of the rest.
+    const ONE: u32 = 0x3F80_0000;
+
+    /// `Σ values · xs` over a lane's part of one block, the values as
+    /// [`fetch`] left them, `xs` its runs from `x_at` on.
+    ///
+    /// With `f = 1 + code / 2^b`, `Σ (s · code - m) x` is
+    /// `2^b s Σ f x - (2^b s + m) Σ x`: scale and minimum are applied to the
+    /// run's sums, not to each value.
+    #[cube]
+    fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
+        let d = f32::reinterpret(raw[at]);
+        let q = raw[at + 4];
+        let runs = comptime!(if code == 3 { 1usize } else { 2usize });
+        // Per run: what `Σ f x` and `Σ x` count.
+        let mut by = Array::<f32>::new(2usize);
+        let mut less = Array::<f32>::new(2usize);
+        let mut high = 0u32;
+        if comptime!(code == 0 || code == 1) {
+            let dmin = f32::reinterpret(raw[at + 1]);
+            let j = u32::cast_from(t / 8);
+            let sh = (j & 1) * 16;
+            let (sc, mn) = (raw[at + 2] >> sh, raw[at + 3] >> sh);
+            let levels = comptime!(if code == 0 { 16.0f32 } else { 32.0f32 });
             #[unroll]
-            for g in 0..comptime!(nv / 4) {
-                let at = bb * bv + pos[4 * g];
-                let base = xrow + at;
-                if comptime!(vs == 4) {
-                    let xv = x[base / 4];
-                    #[unroll]
-                    for i in 0..4usize {
-                        xs[u * nv + 4 * g + i] = xv.extract(i);
-                    }
-                    if comptime!(norm != PLAIN) {
-                        let gv = gamma[at / 4];
-                        #[unroll]
-                        for i in 0..4usize {
-                            gs[u * nv + 4 * g + i] = gv.extract(i);
-                        }
-                    }
-                } else {
-                    #[unroll]
-                    for i in 0..4usize {
-                        xs[u * nv + 4 * g + i] = x[base + i].extract(0usize);
-                        if comptime!(norm != PLAIN) {
-                            gs[u * nv + 4 * g + i] = gamma[at + i].extract(0usize);
-                        }
-                    }
-                }
+            for r in 0..2u32 {
+                let s = d * levels * f32::cast_from((sc >> comptime!(8 * r)) & 0xFF);
+                let i = comptime!(r as usize);
+                by[i] = s;
+                less[i] = s + dmin * f32::cast_from((mn >> comptime!(8 * r)) & 0xFF);
             }
+            if comptime!(code == 1) {
+                high = raw[at + 5] >> (2 * j);
+            }
+        } else if comptime!(code == 2) {
+            // Its scales are i8: moved to the top, the sign comes along.
+            let u = u32::cast_from(t % 16);
+            let sh = ((u % 8) / 4 + 2 * (u / 8)) * 8;
             #[unroll]
-            for i in 0..nv {
-                vals[u * nv + i] = v[i];
-                if comptime!(tail) {
-                    xs[u * nv + i] *= counts;
-                }
+            for r in 0..2usize {
+                let sc = i32::reinterpret((raw[at + 2 + r] >> sh) << 24);
+                let s = d * comptime!(64.0f32 / 16_777_216.0f32) * f32::cast_from(sc);
+                by[r] = s;
+                less[r] = 1.5f32 * s;
             }
+            high = raw[at + 5] >> (2 * (u / 8));
+        } else {
+            by[0usize] = d * 256.0f32;
+            less[0usize] = d * 384.0f32;
         }
         let mut acc = 0.0f32;
         #[unroll]
-        for i in 0..all {
-            let mut v = xs[i];
-            if comptime!(norm == SQUARES) {
-                sq[0] += v * v;
+        for r in 0..runs {
+            let mut fx = 0.0f32;
+            let mut sx = 0.0f32;
+            #[unroll]
+            for i in 0..4usize {
+                let mut bits = 0u32;
+                if comptime!(code == 0) {
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 19) & 0x0078_0000) | ONE;
+                } else if comptime!(code == 1) {
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 18) & 0x003C_0000) | ONE;
+                    bits |= shifted(high, comptime!((8 * i + r) as u32), 22) & 0x0040_0000;
+                } else if comptime!(code == 2) {
+                    bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17) & 0x001E_0000) | ONE;
+                    bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21) & 0x0060_0000;
+                } else {
+                    // `v + 128` in 8 bits.
+                    bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15) & 0x007F_8000) | ONE;
+                }
+                let v = xs[x_at + 4 * r + i];
+                fx += f32::reinterpret(bits) * v;
+                sx += v;
             }
-            if comptime!(norm != PLAIN) {
-                v *= gs[i];
-            }
-            acc += vals[i] * v;
+            acc += by[r] * fx - less[r] * sx;
         }
         acc
     }
 
-    /// `x · w[row]` for the row of `x` at `xrow`, in every lane of the plane
-    /// that sums it. `inp` values of `x`, `pitch` words from one row of `w`
-    /// to the next.
+    /// The values of `x` (times `gamma`) a lane needs for blocks from `b` on.
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn load_x<N: Size>(
+        x: &Tensor<Vector<f32, N>>,
+        gamma: &Tensor<Vector<f32, N>>,
+        xrow: usize,
+        at: usize,
+        xs: &mut Array<f32>,
+        gs: &mut Array<f32>,
+        to: usize,
+        #[comptime] norm: u32,
+    ) {
+        let vs = N::value();
+        if comptime!(vs == 4) {
+            let xv = x[(xrow + at) / 4];
+            #[unroll]
+            for i in 0..4usize {
+                xs[to + i] = xv.extract(i);
+            }
+            if comptime!(norm != PLAIN) {
+                let gv = gamma[at / 4];
+                #[unroll]
+                for i in 0..4usize {
+                    gs[to + i] = gv.extract(i);
+                }
+            }
+        } else {
+            #[unroll]
+            for i in 0..4usize {
+                xs[to + i] = x[xrow + at + i].extract(0usize);
+                if comptime!(norm != PLAIN) {
+                    gs[to + i] = gamma[at + i].extract(0usize);
+                }
+            }
+        }
+    }
+
+    /// Adds to `acc` this lane's share of `x · w[row]` over `un` steps of
+    /// blocks from `b` on, and to `acc[1]` that of `w2` (`two`), every load
+    /// of them (weights, `x`, `gamma`) before the first multiply. `N`: floats
+    /// per load of `x` and `gamma`; every run of 4 values starts at a
+    /// multiple of 4. `tail`: some of the blocks lie past the row's `nb` and
+    /// count nothing; the row's last is read there.
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn blocks<N: Size>(
+        w: &Tensor<u32>,
+        w2: &Tensor<u32>,
+        x: &Tensor<Vector<f32, N>>,
+        gamma: &Tensor<Vector<f32, N>>,
+        rows_w: (usize, usize),
+        xrow: usize,
+        b: usize,
+        nb: usize,
+        times: f32,
+        acc: &mut Array<f32>,
+        sq: &mut Array<f32>,
+        #[comptime] codes: [u32; 2],
+        #[comptime] two: bool,
+        #[comptime] un: u32,
+        #[comptime] norm: u32,
+        #[comptime] tail: bool,
+    ) {
+        let bv = comptime!(block_values(codes[0]));
+        let nv = comptime!(if codes[0] == 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let t = usize::cast_from(UNIT_POS_X) % lpb;
+        let steps = comptime!(un as usize);
+        // A second kind with its values elsewhere reads `x` for itself.
+        let sets = comptime!(if two && !alike(codes[0], codes[1]) { 2usize } else { 1usize });
+        let all = comptime!(un as usize * if codes[0] == 3 { 4usize } else { 8usize });
+        let mut raw = Array::<u32>::new(comptime!(2 * un as usize * RAW));
+        let mut xs = Array::<f32>::new(comptime!(sets * all));
+        let mut gs = Array::<f32>::new(comptime!(sets * all));
+        let mut counts = Array::<f32>::new(steps);
+        #[unroll]
+        for u in 0..steps {
+            let mut bb = b + u * bps;
+            counts[u] = times;
+            if comptime!(tail) {
+                counts[u] = select(bb < nb, times, 0.0f32);
+                bb = usize::min(bb, nb - 1);
+            }
+            fetch(w, rows_w.0 + bb * comptime!(block_words(codes[0])), t, &mut raw, comptime!(u * RAW), comptime!(codes[0]));
+            if comptime!(two) {
+                fetch(w2, rows_w.1 + bb * comptime!(block_words(codes[1])), t, &mut raw, comptime!((un as usize + u) * RAW), comptime!(codes[1]));
+            }
+            #[unroll]
+            for s in 0..sets {
+                let (p0, p1) = starts(t, comptime!(codes[s]));
+                load_x::<N>(x, gamma, xrow, bb * bv + p0, &mut xs, &mut gs, comptime!(s * all + u * nv), norm);
+                if comptime!(nv == 8) {
+                    load_x::<N>(x, gamma, xrow, bb * bv + p1, &mut xs, &mut gs, comptime!(s * all + u * nv + 4), norm);
+                }
+            }
+        }
+        #[unroll]
+        for u in 0..steps {
+            #[unroll]
+            for i in 0..comptime!(sets * nv) {
+                let at = comptime!(i / nv * all + u * nv + i % nv);
+                if comptime!(norm == SQUARES && i < nv) {
+                    // A block past the row's end is not part of `x`.
+                    let mut v = xs[at];
+                    if comptime!(tail) {
+                        v = select(counts[u] == 0.0f32, 0.0f32, v);
+                    }
+                    sq[0] += v * v;
+                }
+                if comptime!(norm != PLAIN) {
+                    xs[at] *= gs[at];
+                }
+            }
+            acc[0] += counts[u] * share(&raw, comptime!(u * RAW), t, &xs, comptime!(u * nv), comptime!(codes[0]));
+            if comptime!(two) {
+                acc[1] += counts[u] * share(&raw, comptime!((un as usize + u) * RAW), t, &xs, comptime!((sets - 1) * all + u * nv), comptime!(codes[1]));
+            }
+        }
+    }
+
+    /// Adds `times · x · w[row]` for the row of `x` at `xrow` to `acc[0]`,
+    /// and with `two` that of `w2[row]` to `acc[1]`: each lane its share, the
+    /// caller sums the plane. `inp` values of `x`, `pitch` words from one row
+    /// of the weights to the next.
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn dots<N: Size>(
+        w: &Tensor<u32>,
+        w2: &Tensor<u32>,
+        x: &Tensor<Vector<f32, N>>,
+        gamma: &Tensor<Vector<f32, N>>,
+        row: usize,
+        xrow: usize,
+        inp: u32,
+        pitch: (u32, u32),
+        times: f32,
+        acc: &mut Array<f32>,
+        sq: &mut Array<f32>,
+        #[comptime] codes: [u32; 2],
+        #[comptime] two: bool,
+        #[comptime] unroll: u32,
+        #[comptime] norm: u32,
+    ) {
+        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let un = comptime!(unroll as usize);
+        let nb = usize::cast_from(inp) / comptime!(block_values(codes[0]));
+        let rows_w = (row * usize::cast_from(pitch.0), row * usize::cast_from(pitch.1));
+        let mut b = usize::cast_from(UNIT_POS_X) / lpb;
+        while b + (un - 1) * bps < nb {
+            blocks::<N>(w, w2, x, gamma, rows_w, xrow, b, nb, times, acc, sq, codes, two, unroll, norm, false);
+            b += un * bps;
+        }
+        // What is left in one more step: block by block each would wait for
+        // the card's memory in turn.
+        if comptime!(unroll > 1) {
+            if b < nb {
+                blocks::<N>(w, w2, x, gamma, rows_w, xrow, b, nb, times, acc, sq, codes, two, unroll, norm, true);
+            }
+        }
+    }
+
+    /// `x · w[row]` in every lane of the plane that sums it ([`dots`]).
     #[cube]
     #[allow(clippy::too_many_arguments)]
     fn dot<N: Size>(
@@ -536,25 +756,41 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) -> f32 {
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
-        let un = comptime!(unroll as usize);
-        let nb = usize::cast_from(inp) / comptime!(block_values(code));
-        let row_w = row * usize::cast_from(pitch);
-        let mut acc = 0.0f32;
-        let mut b = usize::cast_from(UNIT_POS_X) / lpb;
-        while b + (un - 1) * bps < nb {
-            acc += blocks::<N>(w, x, gamma, row_w, xrow, b, nb, sq, code, unroll, norm, false);
-            b += un * bps;
+        let mut acc = Array::<f32>::new(1usize);
+        acc[0] = 0.0f32;
+        dots::<N>(w, w, x, gamma, row, xrow, inp, (pitch, pitch), 1.0f32, &mut acc, sq, comptime!([code, code]), false, unroll, norm);
+        plane_sum(acc[0])
+    }
+
+    /// The lanes' shares of `x · w[row]`, and with `two` of `x · w2[row]`:
+    /// in one loop, so that `x` is read and scaled once, where their blocks
+    /// are equally long.
+    #[cube]
+    #[allow(clippy::too_many_arguments)]
+    fn pair<N: Size>(
+        w: &Tensor<u32>,
+        w2: &Tensor<u32>,
+        x: &Tensor<Vector<f32, N>>,
+        gamma: &Tensor<Vector<f32, N>>,
+        row: usize,
+        inp: u32,
+        pitch: (u32, u32),
+        acc: &mut Array<f32>,
+        sq: &mut Array<f32>,
+        #[comptime] codes: [u32; 2],
+        #[comptime] two: bool,
+        #[comptime] unroll: u32,
+        #[comptime] norm: u32,
+    ) {
+        if comptime!(!two || (codes[0] == 3) == (codes[1] == 3)) {
+            dots::<N>(w, w2, x, gamma, row, 0usize, inp, pitch, 1.0f32, acc, sq, codes, two, unroll, norm);
+        } else {
+            let mut other = Array::<f32>::new(1usize);
+            other[0] = 0.0f32;
+            dots::<N>(w, w, x, gamma, row, 0usize, inp, pitch, 1.0f32, acc, sq, comptime!([codes[0], codes[0]]), false, unroll, norm);
+            dots::<N>(w2, w2, x, gamma, row, 0usize, inp, (pitch.1, pitch.1), 1.0f32, &mut other, sq, comptime!([codes[1], codes[1]]), false, unroll, comptime!(if norm == PLAIN { PLAIN } else { SCALED }));
+            acc[1] += other[0];
         }
-        // What is left in one more step: block by block each would wait for
-        // the card's memory in turn.
-        if comptime!(unroll > 1) {
-            if b < nb {
-                acc += blocks::<N>(w, x, gamma, row_w, xrow, b, nb, sq, code, unroll, norm, true);
-            }
-        }
-        plane_sum(acc)
     }
 
     /// The gate's activation.
@@ -600,18 +836,19 @@ mod cube_impl {
         if row < usize::cast_from(n) {
             let mut sq = Array::<f32>::new(1usize);
             sq[0] = 0.0f32;
-            let mut y = dot::<N>(w, x, gamma, row, 0usize, inp, pitch, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
+            let mut acc = Array::<f32>::new(2usize);
+            acc[0] = 0.0f32;
+            acc[1] = 0.0f32;
+            let norm = comptime!(if has & NORM != 0 { SQUARES } else { PLAIN });
+            pair::<N>(w, w2, x, gamma, row, inp, (pitch, pitch2), &mut acc, &mut sq, codes, comptime!(has & PAIR != 0), unroll, norm);
+            let mut y = plane_sum(acc[0]);
             let mut by = 1.0f32;
             if comptime!(has & NORM != 0) {
                 by = rms(&sq, inp, eps);
                 y /= by;
             }
             if comptime!(has & PAIR != 0) {
-                let mut up = dot::<N>(w2, x, gamma, row, 0usize, inp, pitch2, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
-                if comptime!(has & NORM != 0) {
-                    up /= by;
-                }
-                y = act(y, has) * up;
+                y = act(y, has) * (plane_sum(acc[1]) / by);
             }
             if comptime!(has & BIAS != 0) {
                 y += bias[row];
@@ -784,8 +1021,12 @@ mod cube_impl {
             if comptime!(has & PAIR != 0) {
                 let slot = usize::cast_from(CUBE_POS_Y);
                 let at = usize::cast_from(u32::min(u32::cast_from(route[kk + slot]), last)) * n + row;
-                let mut y = dot::<N>(w, x, gamma, at, 0usize, inp, pitch, &mut sq, comptime!(codes[0]), unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
-                let mut up = dot::<N>(w2, x, gamma, at, 0usize, inp, pitch2, &mut sq, comptime!(codes[1]), unroll, comptime!(if has & NORM != 0 { SCALED } else { PLAIN }));
+                let mut acc = Array::<f32>::new(2usize);
+                acc[0] = 0.0f32;
+                acc[1] = 0.0f32;
+                pair::<N>(w, w2, x, gamma, at, inp, (pitch, pitch2), &mut acc, &mut sq, codes, true, unroll, comptime!(if has & NORM != 0 { SQUARES } else { PLAIN }));
+                let mut y = plane_sum(acc[0]);
+                let mut up = plane_sum(acc[1]);
                 if comptime!(has & NORM != 0) {
                     let by = rms(&sq, inp, eps);
                     y /= by;
@@ -796,12 +1037,16 @@ mod cube_impl {
                     out[to] = act(y, has) * up;
                 }
             } else {
-                let mut y = 0.0f32;
+                // The lanes keep their shares until the last slot: one sum
+                // over the plane, not one a slot.
+                let mut acc = Array::<f32>::new(1usize);
+                acc[0] = 0.0f32;
                 #[unroll]
                 for s in 0..kk {
                     let at = usize::cast_from(u32::min(u32::cast_from(route[kk + s]), last)) * n + row;
-                    y += route[s] * dot::<N>(w, x, gamma, at, s * usize::cast_from(inp), inp, pitch, &mut sq, comptime!(codes[0]), unroll, PLAIN);
+                    dots::<N>(w, w, x, gamma, at, s * usize::cast_from(inp), inp, (pitch, pitch), route[s], &mut acc, &mut sq, comptime!([codes[0], codes[0]]), false, unroll, PLAIN);
                 }
+                let mut y = plane_sum(acc[0]);
                 if comptime!(has & PLUS != 0) {
                     y += plus[row];
                 }
@@ -1278,6 +1523,7 @@ mod cube_impl {
                     )
                 },
                 Kind::Experts { k } => {
+                    super::EXPERTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let CubeCount::Static(groups, ..) = groups(outs[0].meta.shape()[1], c[0]) else { unreachable!("counted here") };
                     let n = outs[0].meta.shape()[1];
                     unsafe {
@@ -1356,10 +1602,10 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v5", 0),
-                Kind::Heads => ("framed-heads-v5", 0),
-                Kind::Conv => ("framed-conv-v5", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v5", k as usize),
+                Kind::Row => ("framed-row-v6", 0),
+                Kind::Heads => ("framed-heads-v6", 0),
+                Kind::Conv => ("framed-conv-v6", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v6", k as usize),
                 Kind::Route { k, .. } => ("framed-route-v6", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
