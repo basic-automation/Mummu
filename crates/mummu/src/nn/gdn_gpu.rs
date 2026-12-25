@@ -289,7 +289,10 @@ mod tests {
             let inputs = RecurrenceInputs { q: &q, k: &k, v: &v, g: &g, beta: &beta };
             let state = s0.clone().to_device(&gpu);
             assert!(super::supported(&inputs, &state));
+            // Somebody keeps the state, as a stored prompt does.
+            let kept = state.clone();
             let (og, sg) = super::recurrence(&inputs, state, scale);
+            assert_eq!(host(kept), host(s0.clone()), "a kept state stays what it was");
             let far = |a: Vec<f32>, b: Vec<f32>| a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
             let sg = host(sg);
             let whole = host(s0);

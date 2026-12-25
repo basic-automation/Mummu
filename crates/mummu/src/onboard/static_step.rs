@@ -431,7 +431,11 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
-        if let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
+        // While the route race is open the step runs op by op, which is what
+        // ends it: 48 calls, a few tokens. Recorded, it would be cut at every
+        // row the race is about and never call it.
+        let racing = tokens.dims()[0] == 1 && route_open(self, &tokens.device());
+        if !racing && let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
             return y;
         }
         let steps = StaticSteps {
@@ -572,13 +576,18 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
     }
 }
 
+/// Is it still being raced where a routed layer of `g` routes that has all its
+/// experts on `device`?
+fn route_open(g: &Graph, device: &Device) -> bool {
+    g.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.route.plain().is_some() && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())))
+}
+
 /// Have the race of where `g`'s routed layers route
 /// ([`crate::nn::ExpertPool::run_routed_device`]) over: a step that still
 /// times both arms reads back and cannot be recorded.
 fn settle_routes(g: &Graph, prompt: &[u32], device: &Device) {
     use crate::models::CausalLm as _;
-    let rows: Vec<_> = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).collect();
-    let open = || rows.iter().any(|r| r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole()));
+    let open = || route_open(g, device);
     if let Some(&id) = prompt.first().filter(|_| open()) {
         let mut cache = g.new_cache();
         let _ = g.forward(prompt, 0, &mut cache, device);
@@ -663,6 +672,12 @@ impl Tuning {
         let key = verdict_key(id, cut_of(g, device), device);
         let ledger = Ledger::of(id, device);
         if let Some(on) = saved(&key, &ledger) {
+            // With every expert on the card this takes milliseconds, and the
+            // step can then be recorded whole from the first request on. A
+            // split model's is settled by its first steps.
+            if on && cut_of(g, device) == "routed-" {
+                settle_routes(g, prompt, device);
+            }
             g.static_on.store(on, Ordering::Relaxed);
             return Ok(StaticVerdict { on, tok_s: None, cached: true });
         }
