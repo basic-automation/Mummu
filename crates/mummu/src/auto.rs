@@ -1646,12 +1646,12 @@ pub struct KnobTuning {
     /// It has choices to go on with: worth racing on a quiet machine only.
     wait: bool,
     /// When [`Self::ready`] last looked at the load.
-    looked: std::cell::Cell<Option<std::time::Instant>>,
+    looked: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl KnobTuning {
     fn new(id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Self {
-        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), wait: false, looked: std::cell::Cell::new(None) }
+        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), wait: false, looked: std::sync::Mutex::new(None) }
     }
 
     /// Is this a time for it? What only a quiet machine can improve waits for
@@ -1661,10 +1661,11 @@ impl KnobTuning {
         if !self.wait {
             return true;
         }
-        if self.looked.get().is_some_and(|t| t.elapsed().as_secs() < 60) {
+        let mut looked = self.looked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if looked.is_some_and(|t| t.elapsed().as_secs() < 60) {
             return false;
         }
-        self.looked.set(Some(std::time::Instant::now()));
+        *looked = Some(std::time::Instant::now());
         !machine_busy()
     }
 
