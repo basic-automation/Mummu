@@ -1384,7 +1384,7 @@ mod cube_impl {
                     (_, true) => vec![0, VEC4, APART, APART | VEC4],
                     _ => vec![0, VEC4],
                 };
-                let all = [1u32, 2, 4, 8].into_iter().flat_map(|rows| [1u32, 2, 4, 8].map(|un| (rows, un)));
+                let all = [1u32, 2, 4, 8].into_iter().flat_map(|rows| [1u32, 2, 4].map(|un| (rows, un)));
                 let all = all.flat_map(|(rows, un)| hows.iter().map(move |&how| [rows, un, how]));
                 let best = t.fastest_queued(client, all, &|c| run(c))?;
                 let [rows, un, how] = best.0;
@@ -1754,7 +1754,7 @@ mod tests {
                 let route = moe_route(two(&logits, &device), k, renorm);
                 let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
-                for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 8]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])) {
+                for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])) {
                     *cube_impl::FORCE.lock().unwrap() = Some(c);
                     let got = experts(&router, [&g, &u, &d], x.clone(), k, renorm, Around { norm: n, plus: Some(plus.clone()) }).map(host);
                     *cube_impl::FORCE.lock().unwrap() = None;
@@ -1798,7 +1798,7 @@ mod tests {
             };
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
-        let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 8]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
+        let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
         for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
