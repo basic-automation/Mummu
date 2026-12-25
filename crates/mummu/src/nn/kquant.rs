@@ -2698,6 +2698,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// Experts of one prompt run a part to a thread, and unpacking a weight
+    /// is itself split among the threads: whoever waits for the rest of it
+    /// takes up another part, maybe one that needs the same weight. No lock
+    /// may be held across that (all threads waited for each other, 2026-12-25).
+    #[test]
+    fn a_weight_unpacked_by_threads_that_need_it_does_not_hang() {
+        use rayon::prelude::*;
+        let (done, finished) = std::sync::mpsc::channel();
+        // Not joined: it would never return.
+        std::thread::spawn(move || {
+            let (hidden, mid) = (512, 256);
+            let sites = experts([Kind::Q5K, Kind::Q5K, Kind::Q6K], 4, hidden, mid);
+            let host = crate::backend::cpu_device();
+            let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+            let gate = |i: usize| {
+                let x = Tensor::<2>::from_data(TensorData::new(x.clone(), [1, hidden]), &host);
+                sites[i % sites.len()][0].forward(x).into_data().try_into_vec::<f32>().unwrap()
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+            for mode in [F32, Q8].into_iter().cycle().take(200) {
+                sites.iter().for_each(|s| s[0].set_mode(mode));
+                let y: Vec<Vec<f32>> = pool.install(|| (0..32usize).into_par_iter().map(gate).collect());
+                let want: Vec<Vec<f32>> = (0..sites.len()).map(gate).collect();
+                assert!(y.iter().enumerate().all(|(i, y)| *y == want[i % sites.len()]));
+                sites.iter().for_each(|s| s[0].set_mode(NATIVE));
+                assert!(sites.iter().all(|s| s[0].alt.lock().unwrap().is_none()), "kept after it was let go");
+            }
+            let _ = done.send(());
+        });
+        finished.recv_timeout(std::time::Duration::from_secs(120)).expect("the threads wait for each other, or one failed");
+    }
+
     /// Rough, in process: one step of `n` cold-ish experts (a different set
     /// each time) one to a thread against all in one step.
     #[test]
