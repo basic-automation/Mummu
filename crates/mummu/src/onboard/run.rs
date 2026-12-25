@@ -336,8 +336,10 @@ impl Graph {
         if chunk >= ids.len() {
             return self.run_from(ids, None, past, cache, device, until);
         }
-        // Experts at home gain nothing from more rows at once.
-        if self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.pool.lends() && r.pool.away(r.layer, device))) {
+        // Experts at home gain nothing from more rows at once: only prompts
+        // that lend them go this way (or a measurement that asks for it).
+        let layers = |p: &crate::nn::ExpertPool| p.lends() || self.layers_on.load(std::sync::atomic::Ordering::Relaxed);
+        if self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if layers(&r.pool) && r.pool.away(r.layer, device))) {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
         // A long prefill whose one-shot transients would not fit the
@@ -1725,6 +1727,7 @@ mod chunk_tests {
                 continue;
             }
             routed += usize::from(g.nodes.iter().any(|n| matches!(n.block, super::Block::Routed(_))));
+            assert!(!g.layers_on.load(std::sync::atomic::Ordering::Relaxed), "only a measurement turns it on");
             let ids = ids(41);
             let (mut a, mut b) = (g.fresh_cache(), g.fresh_cache());
             for (from, to) in [(0, 23), (23, 40), (40, 41)] {
