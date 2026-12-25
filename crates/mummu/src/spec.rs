@@ -1322,12 +1322,26 @@ impl LoadWatch {
     pub fn busy(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
-            let (at, cpus, own) = &self.start;
-            at.elapsed() < std::time::Duration::from_millis(100) || busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies())).is_some_and(|f| f > 0.9)
+            self.start.0.elapsed() < std::time::Duration::from_millis(100) || self.share().is_some_and(|f| f > 0.9)
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         {
             false
+        }
+    }
+
+    /// The share of these CPUs other work took since the start; `None` where
+    /// it cannot be read.
+    #[must_use]
+    pub fn share(&self) -> Option<f64> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let (_, cpus, own) = &self.start;
+            busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies()))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            None
         }
     }
 }

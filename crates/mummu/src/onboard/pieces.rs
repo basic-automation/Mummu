@@ -204,6 +204,12 @@ impl Kept {
     pub(super) fn clear(&mut self) {
         self.parts.clear();
     }
+
+    /// Steps run op by op from here on: the card has no room for recordings.
+    pub(super) fn stop(&mut self) {
+        self.clear();
+        self.off = true;
+    }
 }
 
 fn routed_rows(g: &Graph) -> impl Iterator<Item = &RoutedFfn> {
@@ -284,13 +290,15 @@ fn live(g: &Graph, from: usize) -> Vec<bool> {
 fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
     for _ in 0..2 {
         let out = f();
-        let _ = Device::sync(device);
+        super::place::landed(device);
         drop(out);
     }
     let mut r = burn::tensor::capture(device, f);
+    // Nothing is replayed over memory the device could not give.
+    super::place::landed(device);
     // SAFETY: everything the closure read a moment ago is still there.
     unsafe { r.replay() };
-    let _ = Device::sync(device);
+    super::place::landed(device);
     r
 }
 

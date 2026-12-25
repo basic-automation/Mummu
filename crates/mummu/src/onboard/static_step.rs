@@ -538,6 +538,12 @@ impl StaticDecode for Graph {
     fn seed_static(&self, st: &mut GraphStatic, slot: usize, cache: &Self::Cache) {
         self.seed_static_states(st, slot, &cache.states);
     }
+    fn make_room_after_failure(&self) -> bool {
+        super::place::make_room_after_failure(self)
+    }
+    fn stop_recording(&self, st: &mut GraphStatic) {
+        st.kept.stop();
+    }
 }
 
 /// What [`tune`] measured.
