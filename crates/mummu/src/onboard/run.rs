@@ -132,7 +132,8 @@ impl SpecCache for GraphCache {
                 NodeState::Index(ix) => ix.bytes(),
                 NodeState::Ple(p) => p.conv.as_ref().map_or(0, |c| 4 * c.history().len() as u64),
             })
-            .sum()
+            .sum::<u64>()
+            + self.tap.as_ref().map_or(0, tensor_bytes)
     }
 
     fn snapshot(&self) -> Self {
@@ -155,7 +156,9 @@ impl SpecCache for GraphCache {
                     }),
                 })
                 .collect(),
-            tap: self.tap.clone(),
+            // The rows of the forward just run, for a drafter that has read
+            // them: what goes on from here runs a forward of its own first.
+            tap: None,
             host: Arc::clone(&self.host),
         }
     }
@@ -1980,6 +1983,8 @@ mod chunk_tests {
                 let before = used();
                 let mut c = g.fresh_cache();
                 run(&mut c);
+                // As a chat is kept: a snapshot, the cache itself gone.
+                let mut c = c.snapshot();
                 let (held, says) = (used() - before, c.bytes());
                 eprintln!("{} in pieces of {piece}: {held} bytes held, the state is {says}", t.name);
                 let mut last = used();

@@ -204,18 +204,13 @@ pub fn causal_conv(
         let len = combined.dims()[2];
         if len >= kk - 1 {
             let tail = combined.narrow(2, len - (kk - 1), kk - 1);
-            // Copied into a buffer of its own (×1.0 is bit-exact for every
-            // value). A narrow is a view: kept as the state, it pinned the
-            // whole span's `[b, d, t]` input — 42 MB per DeltaNet layer at a
-            // 1024-token chunk, ~2 GiB across the 27B's 48 when every layer
-            // is on the card, from the first prefill chunk until decode
-            // replaced it (measured 2026-10-10). The clone is held across
-            // the multiply on purpose: a sole owner lets the backend compute
-            // in place, into the very buffer to drop.
+            // A narrow is a view: kept as the state, it pinned the whole span's
+            // `[b, d, t]` input — 42 MB per DeltaNet layer at a 1024-token
+            // chunk, ~2 GiB across the 27B's 48 when every layer is on the
+            // card, from the first prefill chunk until decode replaced it
+            // (measured 2026-10-10). Every state a chat is kept in would too.
             if t > 1 {
-                let copy = tail.clone().mul_scalar(1.0);
-                drop(tail);
-                copy
+                super::static_kv::own(tail)
             } else {
                 tail
             }
