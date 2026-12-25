@@ -1947,6 +1947,39 @@ mod chunk_tests {
         assert!(routed > 1, "{routed} toys have routed experts");
     }
 
+    /// What a prompt leaves on the card is its state, not the rows it was
+    /// made from: a state that is a view of a piece's rows holds all of them
+    /// for as long as it is kept.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_kept_state_holds_no_more_than_itself() {
+        use crate::spec::SpecCache as _;
+        let device = crate::backend::cuda_device();
+        let g = crate::onboard::toys::Toy::delta().graph(&device);
+        let used = || {
+            device.sync().expect("the card answers");
+            crate::backend::transient_in_use(&device).expect("the allocator says")
+        };
+        let ids = ids(400);
+        let run = |c: &mut super::GraphCache| drop(host(g.run_pieces(&ids, 0, c, &device, &Until::Logits, 400).ok().expect("logits")));
+        run(&mut g.fresh_cache());
+        let before = used();
+        let mut c = g.fresh_cache();
+        run(&mut c);
+        let (held, says) = (used() - before, c.bytes());
+        let mut last = used();
+        for i in 0..c.states.len() {
+            let kind = g.state[i];
+            c.states[i] = super::NodeState::fresh(kind);
+            let now = used();
+            eprintln!("state {i} {kind:?}: {} bytes", last - now);
+            last = now;
+        }
+        eprintln!("held {held} bytes, the state is {says}");
+        assert!(held < 2 * says, "{held} bytes held for a state of {says}");
+    }
+
     /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token
     /// prefill in 128-token pieces vs one shot.
     #[cfg(feature = "cuda")]

@@ -169,9 +169,12 @@ impl Store {
     /// `chunk`.
     pub fn recorder<C: SpecCache>(&self, len: usize, chunk: usize, cache: &C) -> Recorder<C> {
         let truncatable = cache.can_truncate();
+        // Nobody resumes from a store auto rejected: its states would only
+        // take memory from the requests.
+        let off = self.verdict() == Verdict::Rejected;
         let tail = self.tail.load(Ordering::Relaxed);
-        let cut = (!truncatable && tail > 0 && tail < len).then(|| len - tail);
-        Recorder { interval: point_interval(len, chunk), truncatable, cut, points: Vec::new() }
+        let cut = (!off && !truncatable && tail > 0 && tail < len).then(|| len - tail);
+        Recorder { off, interval: point_interval(len, chunk), truncatable, cut, points: Vec::new() }
     }
 
     /// `prompt` parts from a kept one before that one's end: when it ends in
@@ -242,6 +245,9 @@ impl Store {
         drop(v);
         if next == Verdict::Accepted {
             self.save();
+        }
+        if next == Verdict::Rejected {
+            self.forget();
         }
         eprintln!(
             "[mummu] auto: prompt reuse at {} of {}: KL {kl_r:.2e}, argmax {}, {:.0} ms vs {:.0} ms full -> {next:?}",
@@ -453,6 +459,8 @@ fn kl(p: &[f32], q: &[f32]) -> (f64, bool) {
 
 /// Snapshots taken during a prefill, for [`Store::keep`].
 pub struct Recorder<C> {
+    /// Keep nothing.
+    off: bool,
     interval: usize,
     truncatable: bool,
     /// Where the next request is expected to part from this one.
@@ -470,7 +478,7 @@ impl<C: SpecCache> Recorder<C> {
 
     /// The prefill reached `done` (a chunk boundary, `end` the prompt end).
     pub fn at(&mut self, done: usize, end: usize, cache: &C) {
-        if done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done))) {
+        if !self.off && (done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done)))) {
             self.points.push((done, cache.snapshot()));
         }
     }
@@ -581,6 +589,21 @@ mod tests {
         *s.verdict.lock().unwrap() = Verdict::Rejected;
         s.clear();
         assert_eq!(s.verdict(), Verdict::Judging { passed: 0 });
+    }
+
+    /// Once auto rejected reuse, a prompt leaves nothing behind.
+    #[test]
+    fn a_rejected_store_keeps_no_states() {
+        let s = store();
+        let toy = |len| Toy { len, trunc: false };
+        let points = |s: &Store| {
+            let mut r = s.recorder(5, 2, &toy(0));
+            [2, 4, 5].into_iter().for_each(|n| r.at(n, 5, &toy(n)));
+            r.points.len()
+        };
+        assert_eq!(points(&s), 3);
+        *s.verdict.lock().unwrap() = Verdict::Rejected;
+        assert_eq!(points(&s), 0);
     }
 
     /// A chat whose history writes another opening than the one a reply was
