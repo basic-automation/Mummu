@@ -377,7 +377,17 @@ pub(super) fn step(g: &Graph, tokens: &Tensor<2, Int>, positions: &Tensor<1, Int
         let under = Arc::clone(&p.under);
         let _set = under.set(g, st);
         let before = p.parts.is_empty().then(|| crate::backend::persistent_memory(&device)).flatten();
-        let ran = p.run(g, tokens, positions, len, &device);
+        // A step that is still being recorded is no measure of the next ones.
+        let stops = p.parts.len() == p.pieces.len() && p.parts.iter().any(|p| matches!(p, Part::Recorded { split: Some(_), .. }));
+        let mut run = || p.run(g, tokens, positions, len, &device);
+        let ran = if stops && super::awake::has_queue(&device) {
+            g.host.awake().run("the device's queue kept awake", |on| {
+                let _awake = on.then(super::awake::keep);
+                run()
+            })
+        } else {
+            run()
+        };
         if let (Some(before), Ran::Logits(_)) = (before, &ran) {
             let _ = Device::sync(&device);
             let took = crate::backend::persistent_memory(&device).map_or(0, |now| now.saturating_sub(before));

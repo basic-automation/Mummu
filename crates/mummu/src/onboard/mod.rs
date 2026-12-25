@@ -18,6 +18,7 @@
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
 pub mod arch;
+mod awake;
 pub mod bank;
 pub mod build;
 pub mod diag;

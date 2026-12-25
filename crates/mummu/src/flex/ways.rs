@@ -197,9 +197,56 @@ impl Ways {
     }
 }
 
+/// Whether an accelerator's step runs with or without something beside it:
+/// without, until the other proved faster on the steps themselves.
+#[derive(Debug)]
+pub struct Beside(Mutex<Choice>);
+
+impl Default for Beside {
+    fn default() -> Self {
+        Self(Mutex::new(Choice::new(2)))
+    }
+}
+
+impl Beside {
+    /// Runs `step(with)` the way that is fastest now. `what` it is, for the
+    /// trace.
+    pub fn run<R>(&self, what: &str, step: impl FnOnce(bool) -> R) -> R {
+        let choice = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let way = choice().next();
+        let start = Instant::now();
+        let out = step(way == 1);
+        let secs = start.elapsed().as_secs_f64();
+        let mut choice = choice();
+        let before = choice.now;
+        choice.took(way, secs);
+        if choice.now != before && crate::auto::trace_on() {
+            eprintln!("auto: {what} {}: {:.1} ms a step", if choice.now == 1 { "on" } else { "off" }, median(&choice.recent) * 1e3);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_makes_steps_faster_stays_beside_them_and_nothing_else() {
+        let ran = |on: u64, off: u64| {
+            let b = Beside::default();
+            let mut last = false;
+            for _ in 0..60 {
+                b.run("test", |with| {
+                    last = with;
+                    std::thread::sleep(std::time::Duration::from_micros(if with { on } else { off }));
+                });
+            }
+            last
+        };
+        assert!(ran(500, 2000));
+        assert!(!ran(2000, 500));
+    }
 
     /// Runs `steps` steps of the given cost; the seconds they took and the
     /// way at the end.
