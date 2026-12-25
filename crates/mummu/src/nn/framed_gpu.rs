@@ -32,6 +32,7 @@ use burn::module::Param;
 use burn::nn::{Linear, RmsNorm};
 use burn::tensor::{DType, Device, FloatDType, Tensor};
 
+use super::Activation;
 use super::kquant_gpu::{GpuBank, GpuWeight};
 
 /// What a residual layer does before and behind its block, handed to the
@@ -47,8 +48,25 @@ pub struct Around<'a> {
 const NORM: u32 = 1;
 const BIAS: u32 = 2;
 const PLUS: u32 = 4;
-/// `silu(x · w) ⊙ (x · w2)`.
+/// `act(x · w) ⊙ (x · w2)`, `act` SiLU,
 const PAIR: u32 = 8;
+/// or [`Activation::GeluTanh`].
+const TANH: u32 = 16;
+
+/// What `act` adds to [`PAIR`]; `None`: no kernel here has it.
+const fn gate_bits(act: Activation) -> Option<u32> {
+    match act {
+        Activation::Silu => Some(PAIR),
+        Activation::GeluTanh => Some(PAIR | TANH),
+        _ => None,
+    }
+}
+
+/// Does the gate of a [`swiglu`] with `act` take the norm before it?
+#[must_use]
+pub const fn gated(act: Activation) -> bool {
+    gate_bits(act).is_some()
+}
 
 thread_local! {
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -147,20 +165,21 @@ pub fn param(p: &Param<Tensor<2>>, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
     added(y, plus)
 }
 
-/// `plus + (silu(n · gate) ⊙ (n · up)) · down` over `n = norm(x)`.
+/// `plus + (act(n · gate) ⊙ (n · up)) · down` over `n = norm(x)`.
 #[must_use]
-pub fn swiglu([gate, up, down]: [&Param<Tensor<2>>; 3], x: Tensor<2>, norm: Option<&RmsNorm>, plus: Option<Tensor<2>>) -> Tensor<2> {
+pub fn swiglu([gate, up, down]: [&Param<Tensor<2>>; 3], act: Activation, x: Tensor<2>, norm: Option<&RmsNorm>, plus: Option<Tensor<2>>) -> Tensor<2> {
     if one_f32_row(&x)
         && let device = x.device()
         && all_fit(&[gate, up], &device)
         && fits(down, &device)
         && let (Some(g), Some(u)) = (blocks(gate, &device), blocks(up, &device))
         && g.parts().2 == u.parts().2
+        && let Some(bits) = gate_bits(act)
     {
-        let act = if norm.is_some() { product(&g, Some(&u), x, norm, None, None) } else { super::linear::swiglu_param(x, gate, up) };
-        return param(down, act, None, plus);
+        let mid = if norm.is_some() { product(&g, Some((&u, bits)), x, norm, None, None) } else { super::linear::swiglu_param(x, gate, up, act) };
+        return param(down, mid, None, plus);
     }
-    let y = super::linear::swiglu_layer(normed(norm, x), [gate, up, down]);
+    let y = super::linear::swiglu_layer(normed(norm, x), [gate, up, down], act);
     added(y, plus)
 }
 
@@ -178,12 +197,12 @@ fn added(y: Tensor<2>, plus: Option<Tensor<2>>) -> Tensor<2> {
     }
 }
 
-fn product(w: &GpuWeight, w2: Option<&GpuWeight>, x: Tensor<2>, norm: Option<&RmsNorm>, bias: Option<Tensor<1>>, plus: Option<Tensor<2>>) -> Tensor<2> {
+fn product(w: &GpuWeight, w2: Option<(&GpuWeight, u32)>, x: Tensor<2>, norm: Option<&RmsNorm>, bias: Option<Tensor<1>>, plus: Option<Tensor<2>>) -> Tensor<2> {
     let (words, code, out, inp) = w.parts();
     let (gamma, eps) = gamma_of(norm, inp).unzip();
     let ([gamma, bias, plus], has) = frame(&x, gamma, bias, plus);
-    let (words2, code2) = w2.map_or_else(|| (words.clone(), code), |w| (w.parts().0, w.parts().1));
-    let has = has | if w2.is_some() { PAIR } else { 0 };
+    let (words2, code2) = w2.map_or_else(|| (words.clone(), code), |(w, _)| (w.parts().0, w.parts().1));
+    let has = has | w2.map_or(0, |w| w.1);
     Tensor::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_row(
         x.into_dispatch(),
         words.into_dispatch(),
@@ -390,7 +409,8 @@ pub trait FramedGpuOps: Backend {
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
-    use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS};
+    use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, TANH};
+    use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::decode};
     use crate::nn::launch::{self, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
@@ -521,6 +541,18 @@ mod cube_impl {
         plane_sum(acc)
     }
 
+    /// The gate's activation.
+    #[cube]
+    fn act(y: f32, #[comptime] has: u32) -> f32 {
+        let mut a = 0.0f32;
+        if comptime!(has & TANH != 0) {
+            a = 0.5f32 * y * (1.0f32 + f32::tanh((y + y * y * y * 0.044_715f32) * GELU_TANH));
+        } else {
+            a = y / (1.0f32 + f32::exp(-y));
+        }
+        a
+    }
+
     /// What a sum over the scaled `x` is divided by, from the lanes' squares.
     #[cube]
     fn rms(sq: &Array<f32>, d: usize, eps: f32) -> f32 {
@@ -559,7 +591,7 @@ mod cube_impl {
                 if comptime!(has & NORM != 0) {
                     up /= by;
                 }
-                y = y / (1.0f32 + f32::exp(-y)) * up;
+                y = act(y, has) * up;
             }
             if comptime!(has & BIAS != 0) {
                 y += bias[row];
@@ -724,7 +756,7 @@ mod cube_impl {
                 }
                 if UNIT_POS_X == 0 {
                     let to = slot * out.stride(0) + row;
-                    out[to] = y / (1.0f32 + f32::exp(-y)) * up;
+                    out[to] = act(y, has) * up;
                 }
             } else {
                 let mut y = 0.0f32;
@@ -1564,9 +1596,11 @@ mod tests {
                     let bound: Vec<_> = window.iter().map(|w| (f64::from(*w), 1e2 * f64::from(w.abs()) + 1e3)).collect();
                     near(&what("window"), &host(wt), &bound);
                 }
-                let act: Vec<f64> = (0..out * 32).map(|r| (dot(&gw, &normed, r).0, dot(&uw, &normed, r).0)).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-                let want: Vec<_> = (0..out).map(|r| dot(&dw, &act, r)).zip(&plus).map(|((y, m), p)| (y + f64::from(*p), 20.0 * m)).collect();
-                near(&what("swiglu"), &host(swiglu([&g.weight, &u.weight, &dn.weight], two(&x, &device), Some(&norm), Some(two(&plus, &device)))), &want);
+                let act = if i % 2 == 0 { Activation::Silu } else { Activation::GeluTanh };
+                let gate = |g: f64| if act == Activation::Silu { g / (1.0 + (-g).exp()) } else { 0.5 * g * (1.0 + (f64::from(crate::nn::GELU_TANH) * (g + 0.044_715 * g * g * g)).tanh()) };
+                let mid: Vec<f64> = (0..out * 32).map(|r| gate(dot(&gw, &normed, r).0) * dot(&uw, &normed, r).0).collect();
+                let want: Vec<_> = (0..out).map(|r| dot(&dw, &mid, r)).zip(&plus).map(|((y, m), p)| (y + f64::from(*p), 20.0 * m)).collect();
+                near(&what("swiglu"), &host(swiglu([&g.weight, &u.weight, &dn.weight], act, two(&x, &device), Some(&norm), Some(two(&plus, &device)))), &want);
 
                 let got = linear3([&q, &k, &v], &two(&x, &device), &norm).expect("all three fit").map(host);
                 for (y, (w, b)) in got.iter().zip([(&qw, &qb), (&kw, &kb), (&vw, &vb)]) {

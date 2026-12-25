@@ -3,7 +3,7 @@
 //! and replayed ([`crate::capture`], [`crate::batch`]). The step is the same
 //! node walk as the dynamic forward, and EVERY node has a static form:
 //!
-//! - attention KV: one [`StaticKv`] per device that holds attention nodes;
+//! - attention KV: a [`StaticKv`] per device and kind of attention;
 //! - device `DeltaNet`: a [`DeltaStatic`]; the fused host step: a
 //!   [`DeltaHost`] (host memory: steppable, not capturable);
 //! - short conv, PLE, cross-attention memory, QSA indexer: the dynamic
@@ -226,35 +226,23 @@ fn host_delta(device: &Device) -> bool {
 }
 
 impl Graph {
-    /// The shared KV shape: every causal attention node must agree on heads
-    /// and `RoPE` (one [`StaticKvConfig`] per store). `None` when they
-    /// disagree; `Some(None)` when there is no attention.
-    fn static_kv_shape(&self) -> Option<Option<(usize, usize, super::ir::Rope)>> {
-        let mut shape = None;
+    /// The KV stores: per device and kind of attention (heads, `RoPE`,
+    /// window), with the graph states (layers) each holds.
+    fn kv_stores(&self, slots: usize, max_ctx: usize, device: &Device) -> Vec<(Device, StaticKvConfig, Vec<usize>)> {
+        let mut stores: Vec<(Device, StaticKvConfig, Vec<usize>)> = Vec::new();
         for n in &self.nodes {
-            if let Block::Attn { kind: AttnKind::Causal, shape: s, rope: Some(r), .. } = &n.block {
-                let this = (s.num_kv_heads, s.head_dim, r.clone());
-                match &shape {
-                    None => shape = Some(this),
-                    Some(prev) if *prev != this => return None,
-                    Some(_) => {}
-                }
+            if let Block::Attn { kind: AttnKind::Causal, state, rope: Some(rope), shape, window, .. } = &n.block {
+                let d = node_device(n, device).clone();
+                let cfg = StaticKvConfig { slots, max_ctx, layers: 0, kv_heads: shape.num_kv_heads, head_dim: shape.head_dim, rope: rope.clone(), window: *window };
+                let at = stores.iter().position(|(sd, c, _)| *sd == d && *c == cfg).unwrap_or_else(|| {
+                    stores.push((d, cfg, Vec::new()));
+                    stores.len() - 1
+                });
+                stores[at].2.push(*state);
             }
         }
-        Some(shape)
-    }
-
-    /// Per KV store: its device and the graph states (layers) it holds.
-    fn kv_stores(&self, device: &Device) -> Vec<(Device, Vec<usize>)> {
-        let mut stores: Vec<(Device, Vec<usize>)> = Vec::new();
-        for n in &self.nodes {
-            if let Block::Attn { kind: AttnKind::Causal, state, rope: Some(_), .. } = &n.block {
-                let d = node_device(n, device).clone();
-                match stores.iter_mut().find(|(sd, _)| *sd == d) {
-                    Some((_, v)) => v.push(*state),
-                    None => stores.push((d, vec![*state])),
-                }
-            }
+        for (_, cfg, layers) in &mut stores {
+            cfg.layers = layers.len();
         }
         stores
     }
@@ -269,12 +257,11 @@ impl Graph {
 
     /// Does this graph have a static form on `device`? Every node does; a
     /// graph does when it decodes token ids (a causal LM fed features has
-    /// no token step) and its attention shares one KV shape.
+    /// no token step).
     #[must_use]
     pub fn static_form_ok(&self, _device: &Device) -> bool {
         self.modality == Modality::CausalLm
             && !crate::nn::refarith::enabled()
-            && self.static_kv_shape().is_some()
             && !self.nodes.iter().any(|n| matches!(n.block, Block::Features | Block::Side(_)))
     }
 
@@ -299,9 +286,11 @@ impl Graph {
     pub(super) fn recordable(&self, n: &super::ir::Node, device: &Device) -> bool {
         node_device(n, device) == device
             && !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. } | Block::Attn { kind: AttnKind::Cross { .. }, .. })
+            && !matches!(n.block, Block::Attn { kind: AttnKind::Borrowed, state, .. } if self.state_device(state, device) != *device)
             && n.block.state().is_none_or(|(_, k)| super::pieces::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
+                Block::LayerRows(r) => r.table.weight.val().device() == *device,
                 Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
                 Block::PosSlice(_) | Block::Expand { .. } => false,
                 Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
@@ -315,11 +304,6 @@ impl Graph {
     pub fn static_bounded_head(&self) -> bool {
         crate::flex::head::enabled()
             && self.nodes.iter().any(|n| matches!(&n.block, Block::Head(super::ir::Head::Linear(l)) if crate::backend::is_flex(&l.weight.val().device())))
-    }
-
-    fn kv_config(&self, slots: usize, max_ctx: usize, layers: usize) -> Option<StaticKvConfig> {
-        let (kv_heads, head_dim, rope) = self.static_kv_shape()??;
-        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope })
     }
 
     /// Per graph state: a short conv's `(d, K-1)` window, `(0, 0)` else.
@@ -348,10 +332,10 @@ impl Graph {
     #[must_use]
     pub fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
         let kv: u64 = self
-            .kv_stores(device)
-            .iter()
-            .filter(|(d, _)| d == device)
-            .filter_map(|(d, layers)| Some(StaticKv::bytes(self.kv_config(slots, max_ctx, layers.len())?, d)))
+            .kv_stores(slots, max_ctx, device)
+            .into_iter()
+            .filter(|(d, ..)| d == device)
+            .map(|(d, cfg, _)| StaticKv::bytes(cfg, &d))
             .sum();
         let dims = self.delta_dims();
         let delta: u64 = self
@@ -382,14 +366,13 @@ impl Graph {
     /// A zeroed static state for `slots` sequences of `max_ctx` positions.
     #[must_use]
     pub fn new_static(&self, slots: usize, max_ctx: usize, device: &Device) -> GraphStatic {
-        let stores = self.kv_stores(device);
+        let stores = self.kv_stores(slots, max_ctx, device);
         let mut index = vec![Idx::PerSlot(usize::MAX); self.state.len()];
         let mut kv = Vec::new();
-        for (si, (d, layers)) in stores.into_iter().enumerate() {
+        for (si, (d, cfg, layers)) in stores.into_iter().enumerate() {
             for (at, &s) in layers.iter().enumerate() {
                 index[s] = Idx::Kv { store: si, at };
             }
-            let cfg = self.kv_config(slots, max_ctx, layers.len()).expect("static_form_ok: one KV shape");
             kv.push((d.clone(), StaticKv::new(cfg, &d)));
         }
         let dims = self.delta_dims();

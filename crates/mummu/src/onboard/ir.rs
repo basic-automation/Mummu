@@ -45,6 +45,9 @@ pub use crate::nn::{Gate, Rope};
 pub enum AttnKind {
     /// Causal self-attention with a KV cache (decoders).
     Causal,
+    /// The same over the keys and values the attention that owns the state
+    /// made of this call's rows: it has no projection for either.
+    Borrowed,
     /// Full bidirectional, no cache, no `RoPE` (encoders).
     Bidirectional,
     /// The same with every row's q and k rotated by the cosines and sines of
@@ -157,6 +160,8 @@ pub enum Block {
         state: usize,
         /// Folded projections, when the checkpoint stores some rotated.
         had: Option<Folds>,
+        /// It sees the last so many tokens only, its own among them.
+        window: Option<usize>,
     },
     Delta {
         net: GatedDeltaNet,
@@ -252,6 +257,10 @@ pub enum Block {
     LogitSpan,
     /// The per-layer n-gram embedding.
     Ple(PleNode),
+    /// Token ids and the first layer's input → every layer's own rows.
+    LayerRows(crate::nn::LayerRows),
+    /// `(x, rows)` → what a layer adds to its output from its own.
+    LayerInput(crate::nn::LayerInput),
     /// The sparse-attention (QSA) indexer ahead of an attention node
     /// ([`crate::nn::qsa`]): caches its raw keys in state `state`, and
     /// when a query would keep fewer than every visible cell, hands the
@@ -327,6 +336,8 @@ impl Block {
             Self::Narrow { .. } => "narrow",
             Self::LogitSpan => "logit_span",
             Self::Ple(_) => "ple",
+            Self::LayerRows(_) => "layer_rows",
+            Self::LayerInput(_) => "layer_input",
             Self::Indexer { .. } => "indexer",
             Self::Routed(_) => "routed_moe",
             Self::MtpInput(_) => "mtp_input",
@@ -338,7 +349,7 @@ impl Block {
     #[must_use]
     pub const fn state(&self) -> Option<(usize, StateKind)> {
         match self {
-            Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
+            Self::Attn { kind: AttnKind::Causal | AttnKind::Borrowed, state, .. } => Some((*state, StateKind::Kv)),
             Self::Attn { kind: AttnKind::Cross { memory }, .. } => Some((*memory, StateKind::Memory)),
             Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
             Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
@@ -437,6 +448,8 @@ pub struct Graph {
     pub eos: Vec<u32>,
     /// Trained context length, when the checkpoint says.
     pub max_positions: Option<usize>,
+    /// Logits become `cap * tanh(logit / cap)`.
+    pub logit_cap: Option<f32>,
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
@@ -520,6 +533,7 @@ impl Graph {
             vocab,
             eos,
             max_positions: None,
+            logit_cap: None,
             static_on: Arc::new(AtomicBool::new(false)),
             layers_on: Arc::new(AtomicBool::new(false)),
             draft_head: Arc::default(),

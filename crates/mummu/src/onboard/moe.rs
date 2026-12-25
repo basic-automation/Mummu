@@ -75,7 +75,7 @@ impl ClusterView {
     /// through the layer's own (possibly packed) blocks — the same kernel
     /// and terms the pool's grouped path uses for these columns.
     fn gate_act(&self, x: Tensor<2>) -> Tensor<2> {
-        burn::tensor::activation::silu(crate::nn::project_ranges_param(x, &self.whole.gate, &self.ranges, false))
+        self.whole.act.apply(crate::nn::project_ranges_param(x, &self.whole.gate, &self.ranges, false))
     }
 }
 
@@ -121,7 +121,7 @@ impl ExpertExec for ClusterView {
         // router reads it (same columns, same order, same scale).
         let probe = crate::nn::moe::probe_ranges(&self.ranges, self.stride.load(std::sync::atomic::Ordering::Relaxed));
         let scale = crate::nn::moe::probe_scale(&self.ranges, &probe);
-        let g = burn::tensor::activation::silu(crate::nn::project_ranges_param(xt, &self.whole.gate, &probe, false));
+        let g = self.whole.act.apply(crate::nn::project_ranges_param(xt, &self.whole.gate, &probe, false));
         let g = g.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
         let w = g.len() / rows.max(1);
         (0..rows).map(|r| g[r * w..(r + 1) * w].iter().map(|x| x * x).sum::<f32>() * scale).collect()
@@ -133,6 +133,7 @@ fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
         gate: m.gate_proj.weight.clone(),
         up: m.up_proj.weight.clone(),
         down: m.down_proj.weight.clone(),
+        act: m.act,
     }
 }
 
@@ -402,7 +403,7 @@ mod tests {
             let t = Tensor::<2>::random([a, b], Distribution::Uniform(-0.5, 0.5), dev);
             Param::from_tensor(if q4 { crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, t) } else { t })
         };
-        ExpertWeights { gate: w(hidden, inter), up: w(hidden, inter), down: w(inter, hidden) }
+        ExpertWeights { gate: w(hidden, inter), up: w(hidden, inter), down: w(inter, hidden), act: crate::nn::Activation::Silu }
     }
 
     /// A far tier (clusters held elsewhere) joins the FFN's own row: at
@@ -417,11 +418,11 @@ mod tests {
         let (hidden, inter, near) = (64, 256, 128);
         let full = mlp(hidden, inter, false, &dev);
         let cols = |p: &Param<Tensor<2>>, r: std::ops::Range<usize>, dim: usize| Param::from_tensor(p.val().narrow(dim, r.start, r.len()));
-        let local = ExpertWeights { gate: cols(&full.gate, 0..near, 1), up: cols(&full.up, 0..near, 1), down: cols(&full.down, 0..near, 0) };
+        let local = ExpertWeights { gate: cols(&full.gate, 0..near, 1), up: cols(&full.up, 0..near, 1), down: cols(&full.down, 0..near, 0), act: crate::nn::Activation::Silu };
         let far: Vec<Arc<dyn ExpertExec>> = [near..near + 64, near + 64..inter]
             .into_iter()
             .map(|r| {
-                let w = ExpertWeights { gate: cols(&full.gate, r.clone(), 1), up: cols(&full.up, r.clone(), 1), down: cols(&full.down, r, 0) };
+                let w = ExpertWeights { gate: cols(&full.gate, r.clone(), 1), up: cols(&full.up, r.clone(), 1), down: cols(&full.down, r, 0), act: crate::nn::Activation::Silu };
                 Arc::new(crate::nn::DeviceExpert::new(w, dev.clone(), crate::tier::Tier { device: 1, precision: crate::pack::Precision::F32 }, 0)) as Arc<dyn ExpertExec>
             })
             .collect();
