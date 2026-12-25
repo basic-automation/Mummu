@@ -178,12 +178,17 @@ fn products(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
 impl Coarse {
     fn of(w: &KQuantWeight) -> Self {
         use rayon::prelude::*;
+        // Rows between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 8192;
         let nb = w.inp / QK;
         let mut blocks = vec![Block { low: [0; QK / 4], high: [0; QK / 8] }; w.out * nb];
         let mut scales = vec![0f32; w.out * nb];
-        blocks.par_chunks_mut(nb).zip(scales.par_chunks_mut(nb)).zip(w.raw().par_chunks(w.row_bytes())).for_each(|((b, s), src)| {
-            encode(&crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks"), b, s);
-        });
+        for ((b, s), src) in blocks.chunks_mut(nb * LOOK).zip(scales.chunks_mut(nb * LOOK)).zip(w.raw().chunks(w.row_bytes() * LOOK)) {
+            crate::init::checkpoint();
+            b.par_chunks_mut(nb).zip(s.par_chunks_mut(nb)).zip(src.par_chunks(w.row_bytes())).for_each(|((b, s), src)| {
+                encode(&crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks"), b, s);
+            });
+        }
         Self { nb, blocks, scales }
     }
 
