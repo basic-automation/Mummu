@@ -147,14 +147,18 @@ impl Reader<'_> {
 
     /// The projections named `{of}_q`, `{of}_k`, ...
     fn projections(&mut self, of: &str, a: &Attention) -> Result<GqaAttention, String> {
+        let q_proj = self.biased(&format!("{of}_q"), a.bias)?;
+        // No file has weights for it: it is made where the others are.
+        let normed = a.normed_values && a.lender.is_none();
+        let v_norm = normed.then(|| crate::nn::rms_norm(a.shape.head_dim, self.x.eps, &q_proj.weight.val().device()));
         Ok(GqaAttention {
-            q_proj: self.biased(&format!("{of}_q"), a.bias)?,
+            q_proj,
             k_proj: a.lender.is_none().then(|| self.biased(&format!("{of}_k"), a.k_bias)).transpose()?,
             v_proj: a.lender.is_none().then(|| self.biased(&format!("{of}_v"), a.bias)).transpose()?,
             o_proj: self.biased(&format!("{of}_output"), a.out_bias)?,
             q_norm: a.qk_norm.map(|_: QkNorm| self.norm(&format!("{of}_q_norm.weight"))).transpose()?,
             k_norm: a.qk_norm.filter(|_| a.lender.is_none()).map(|_| self.norm(&format!("{of}_k_norm.weight"))).transpose()?,
-            v_norm: (a.normed_values && a.lender.is_none()).then(|| crate::nn::rms_norm(a.shape.head_dim, self.x.eps, &self.host)),
+            v_norm,
             score_cap: self.x.caps.scores,
         })
     }
