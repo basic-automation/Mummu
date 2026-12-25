@@ -745,11 +745,14 @@ pub fn spec_key<M: crate::models::CausalLm + ?Sized>(model: &M, vocab: usize, de
 /// tokens and the model verifies them in one
 /// [`crate::models::CausalLm::forward_rows`] pass. Greedy keeps the
 /// longest prefix that matches the per-row argmax plus the argmax after it,
-/// so the output is token-for-token the plain greedy output. Sampling keeps
+/// so the output is the plain greedy output up to near ties: a pass over
+/// several rows may round differently from one-row steps, and where two
+/// tokens are about equally likely the other one can come out. Sampling keeps
 /// draft `d` with probability `p(d)` under the sampler's exact (temperature,
 /// top-k, top-p) distribution and on rejection samples `p` without `d`
 /// renormalised — the standard speculative rule for a deterministic
-/// drafter, which leaves the output distribution unchanged.
+/// drafter, which leaves the output distribution unchanged but for the same
+/// rounding.
 ///
 /// Rejected positions are rewound with [`crate::spec::SpecCache`]: a KV
 /// cache is truncated; a recurrent state is restored from a snapshot and the
@@ -1208,7 +1211,8 @@ impl Picker {
     /// sequence therefore samples the same tokens whichever way it is
     /// decoded — alone or in a batch, with speculative drafts verified or
     /// one token at a time (a verify draws exactly what the plain step at
-    /// that position would).
+    /// that position would), but where a wider pass rounds a near tie the
+    /// other way.
     fn rng_at(&self, at: usize) -> Pcg32 {
         Pcg32::new(self.opts.seed ^ (at as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
