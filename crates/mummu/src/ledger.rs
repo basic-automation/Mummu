@@ -54,6 +54,12 @@ impl Ledger {
         crate::persist::read(&self.key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     }
 
+    /// What `choice` is entered at (0: not at all).
+    #[must_use]
+    pub fn entry(&self, choice: &str) -> f64 {
+        self.entries().get(choice).copied().unwrap_or(0.0)
+    }
+
     /// What `choice` may lose: the budget less every other entry. Ratios of
     /// perplexity multiply (each choice is measured against the ones before
     /// it), so the entries do too.
