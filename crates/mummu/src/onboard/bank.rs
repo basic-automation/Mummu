@@ -125,7 +125,7 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, policy: QuantPolicy) -> Result
     Ok((0..n)
         .map(|_| {
             let next = |b: &mut std::vec::IntoIter<Param<Tensor<2>>>| b.next().expect("one weight per expert");
-            let weights = ExpertWeights { gate: next(&mut gate), up: next(&mut up), down: next(&mut down) };
+            let weights = ExpertWeights { gate: next(&mut gate), up: next(&mut up), down: next(&mut down), act: crate::nn::Activation::Silu };
             let tier = crate::tier::Tier { device: 0, precision: kquant::precision_of(&weights.gate) };
             Arc::new(DeviceExpert::new(weights, device.clone(), tier, bytes / n as u64)) as Arc<dyn ExpertExec>
         })

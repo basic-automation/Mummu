@@ -398,7 +398,7 @@ mod tests {
                     let mut want = vec![0f32; tokens * inp];
                     for (e, (rows, ws)) in by_expert.iter().enumerate() {
                         let [g, u, d] = banks.each_ref().map(|b| b.member(e));
-                        let y = host(swiglu(x.clone(), &g, &u, &d, cores).expect("the shapes chain"));
+                        let y = host(swiglu(x.clone(), &g, &u, &d, crate::nn::Activation::Silu, cores).expect("the shapes chain"));
                         for (&t, &w) in rows.iter().zip(ws) {
                             let t = t as usize * inp;
                             (0..inp).for_each(|i| want[t + i] += w * y[t + i]);
