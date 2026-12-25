@@ -82,9 +82,9 @@ fn main() {
                 time(&format!("{kind:?} {name} tiled i8"), &|| tile_gpu::matmul(x.clone(), w, tile_gpu::Cores::Int));
             }
             time(&format!("{kind:?} swiglu half"), &|| d.half(burn::tensor::activation::silu(g.half(x.clone())) * u.half(x.clone())));
-            time(&format!("{kind:?} swiglu tiled"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::F16).expect("chains"));
-            time(&format!("{kind:?} swiglu tiled, f16 sums"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::F16Sums).expect("chains"));
-            time(&format!("{kind:?} swiglu tiled i8"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, tile_gpu::Cores::Int).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, mummu::nn::Activation::Silu, tile_gpu::Cores::F16).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled, f16 sums"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, mummu::nn::Activation::Silu, tile_gpu::Cores::F16Sums).expect("chains"));
+            time(&format!("{kind:?} swiglu tiled i8"), &|| tile_gpu::swiglu(x.clone(), &g, &u, &d, mummu::nn::Activation::Silu, tile_gpu::Cores::Int).expect("chains"));
         }
     }
     let q = Tensor::<4>::random([1, nh, t, hd], Distribution::Default, &dev);
@@ -92,10 +92,10 @@ fn main() {
     let v = Tensor::<4>::random([1, nkv, t, hd], Distribution::Default, &dev);
     let s = 1.0 / (hd as f32).sqrt();
     time("fused attention f32", &|| {
-        mummu::nn::attn_gpu::attention(q.clone(), k.clone(), v.clone(), s, true).flatten::<2>(0, 2)
+        mummu::nn::attn_gpu::attention(q.clone(), k.clone(), v.clone(), s, mummu::nn::Sight::CAUSAL).flatten::<2>(0, 2)
     });
     time("mma attention f16 operands", &|| {
-        mummu::nn::attn_gpu::attention_mma(q.clone(), k.clone(), v.clone(), s, true).flatten::<2>(0, 2)
+        mummu::nn::attn_gpu::attention_mma(q.clone(), k.clone(), v.clone(), s, mummu::nn::Sight::CAUSAL).flatten::<2>(0, 2)
     });
     let g = nh / nkv;
     let rep = |x: &Tensor<4>| x.clone().unsqueeze_dim::<5>(2).repeat_dim(2, g).reshape([1, nh, t, hd]);

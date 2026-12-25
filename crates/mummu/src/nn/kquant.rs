@@ -1605,7 +1605,8 @@ mod simd {
 /// `None`: a site does not run its file blocks on the host, or the shapes
 /// differ.
 #[must_use]
-pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32]) -> Option<Vec<f32>> {
+pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32], act: super::Activation) -> Option<Vec<f32>> {
+    let gate_row = crate::flex::elementwise::gate_row(act)?;
     let (hidden, mid, out) = (x.len(), sites.first()?[0].w.out, sites[0][2].w.out);
     let native = |s: &Site| s.gpu.is_none() && s.is_native();
     if !sites.iter().all(|[g, u, d]| native(g) && native(u) && native(d) && g.shape() == (mid, hidden) && u.shape() == (mid, hidden) && d.shape() == (out, mid)) {
@@ -1638,7 +1639,7 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32])
             let mut u = vec![0f32; n];
             simd::span(&gate.w, acts(gate.w.kind), o0, n, &mut |_, o, v| g[o - o0] = v);
             simd::span(&up.w, acts(up.w.kind), o0, n, &mut |_, o, v| u[o - o0] = v);
-            crate::flex::elementwise::silu_mul_row(g, &u);
+            gate_row(g, &u);
         });
     };
     crate::flex::grain::raced(shape(mid, 0..2), threads, first);
@@ -1915,17 +1916,17 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
     Param::initialized(id, ph)
 }
 
-/// `(silu(x · gate) ⊙ (x · up)) · down` over prompt rows with no
+/// `(act(x · gate) ⊙ (x · up)) · down` over prompt rows with no
 /// intermediate in f32 ([`super::tile_gpu::swiglu`]), where all three are
 /// native accelerator sites, the model's judge accepted half-precision
 /// prefill, and it beats the three projections' own routes (raced once per
 /// machine and shape). `None`: run them apart.
 #[must_use]
-pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Tensor<2>> {
+pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::Activation) -> Option<Tensor<2>> {
     use super::launch::{Later, Shape, Timer};
     use super::tile_gpu::Cores;
     let [m, _] = x.dims();
-    if m == 1 || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
+    if m == 1 || !matches!(act, super::Activation::Silu | super::Activation::GeluTanh) || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
         return None;
     }
     let sites = [site(&weights[0].id)?, site(&weights[1].id)?, site(&weights[2].id)?];
@@ -1934,21 +1935,21 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
     if !native || g.shape() != u.shape() || d.w.inp != g.w.out || x.dims()[1] != g.w.inp {
         return None;
     }
-    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, cores: Cores) -> Option<Tensor<2>> {
+    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, act: super::Activation, cores: Cores) -> Option<Tensor<2>> {
         let _s = crate::prof::scope("kq.tiles.ffn");
-        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, cores)
+        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, act, cores)
     }
     let level = u32::from(crate::flex::switches::lossy_prefill());
     if crate::flex::switches::half_prefill_forced() {
-        return fused(&sites, x.clone(), Cores::of(level)?);
+        return fused(&sites, x.clone(), act, Cores::of(level)?);
     }
-    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, level: u32, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
+    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, act: super::Activation, level: u32, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
         let held = std::cell::RefCell::new(None);
         let run = |c: super::launch::Config| {
             *held.borrow_mut() = if let Some(cores) = Cores::of(c[0]) {
-                fused(s, x.clone(), cores)
+                fused(s, x.clone(), act, cores)
             } else {
-                Some(s[2].forward(burn::tensor::activation::silu(s[0].forward(x.clone())).mul(s[1].forward(x.clone()))))
+                Some(s[2].forward(act.gate(s[0].forward(x.clone()), s[1].forward(x.clone()))))
             };
         };
         let best = t.fastest((0..=level).rev().map(|a| [a, 0, 0]), 1, &run, &|| {
@@ -1963,9 +1964,9 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
     let shape = Shape {
         kernel: "kq-swiglu-prefill-v3",
         device: format!("{:?}", sites[0].device),
-        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), level as usize, 0, 0, 0],
+        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), level as usize, usize::from(act != super::Activation::Silu), 0, 0],
     };
-    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(&sites, x, level, t), || {
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(&sites, x, act, level, t), || {
         // A waiting race keeps no weight alive.
         let weak = sites.each_ref().map(Arc::downgrade);
         let rows = x.dims();
@@ -1975,11 +1976,11 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
             race: Box::new(move |t| {
                 let s = [weak[0].upgrade()?, weak[1].upgrade()?, weak[2].upgrade()?];
                 let x = Tensor::ones(rows, (&s[0].device, crate::backend::float_dtype(&s[0].device)));
-                race(&s, &x, level, t)
+                race(&s, &x, act, level, t)
             }),
         }
     });
-    fused(&sites, x.clone(), Cores::of(c[0])?)
+    fused(&sites, x.clone(), act, Cores::of(c[0])?)
 }
 
 /// The race key of a host site's prefill route (an accelerator's:
@@ -2678,12 +2679,12 @@ pub(crate) mod tests {
                 let s = experts(kinds, n, hidden, mid);
                 let w: Vec<f32> = (0..n).map(|i| 1.0 / (i + 2) as f32).collect();
                 let want = one_by_one(&s, &w, &x);
-                assert_eq!(experts_step(&s, &w, &x).expect("native on the host"), want, "{kinds:?}, {n} experts");
+                assert_eq!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).expect("native on the host"), want, "{kinds:?}, {n} experts");
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x)));
+                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x, crate::nn::Activation::Silu)));
                 assert_eq!(teamed.unwrap(), want, "on a team");
                 s[0][1].set_mode(F32);
-                assert!(experts_step(&s, &w, &x).is_none());
+                assert!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).is_none());
             }
         }
     }
@@ -2704,7 +2705,7 @@ pub(crate) mod tests {
                 let w = vec![0.125f32; n];
                 let t = std::time::Instant::now();
                 if r % 2 == 0 {
-                    std::hint::black_box(experts_step(&set, &w, &x));
+                    std::hint::black_box(experts_step(&set, &w, &x, crate::nn::Activation::Silu));
                 } else {
                     std::hint::black_box(set.par_iter().map(|s| one_by_one(std::slice::from_ref(s), &w[..1], &x)).collect::<Vec<_>>());
                 }
