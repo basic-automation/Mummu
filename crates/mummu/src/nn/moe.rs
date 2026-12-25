@@ -2486,7 +2486,17 @@ impl<const WAYS: usize> Quicker<WAYS> {
                 fastest
             }
         };
+        // A call that unwinds (a tune asked to stop) says nothing of its way,
+        // which has its turn again.
+        struct Turn<'a>(&'a std::sync::atomic::AtomicU64);
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Relaxed);
+            }
+        }
+        let turn = Turn(&cell.calls);
         let ns = f(way).max(1);
+        std::mem::forget(turn);
         let old = if n < 2 * ways { 0 } else { cell.ns[way].load(Relaxed) };
         cell.ns[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
     }
@@ -2609,32 +2619,45 @@ impl ExpertPool {
 
     /// Run a prompt of `tokens`, `f`, whose experts that are not on the card
     /// all work at home, or are copied to it for a batch: those with some rows
-    /// there, or every one. Whichever took the least on prompts of this size
-    /// (whole ones: layer by layer a copy looked faster than it was). `f`
-    /// returns when its work is done. What is learned is saved under `key`.
+    /// there, or every one. Whichever took the least a token on prompts of
+    /// about this size (whole ones: layer by layer a copy looked faster than
+    /// it was). `f` returns when its work is done; nothing is lent after it,
+    /// however it ends. What is learned is saved under `key`.
     pub(crate) fn lend_by_clock<R>(&self, tokens: usize, key: &str, f: impl FnOnce() -> R) -> R {
         const LEAST: [Option<usize>; 3] = [Some(16), None, Some(1)];
+        /// Prompts under twice this are of the first size.
+        const SHORT: usize = 16;
+        struct Back<'a>(&'a ExpertPool);
+        impl Drop for Back<'_> {
+            fn drop(&mut self) {
+                self.0.set_lend(None);
+            }
+        }
         if !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed)
             && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<Vec<u64>>>(&j).ok())
         {
             self.lending.resume(&known);
         }
         let before = self.lending.known();
-        let y = self.lending.pick(tokens / 64, |way| {
+        let mut y = None;
+        self.lending.pick_timed(tokens / SHORT, |way| {
+            let _back = Back(self);
             self.set_lend(LEAST[way]);
-            f()
+            let t = std::time::Instant::now();
+            y = Some(f());
+            // Prompts of one size differ up to twofold in length.
+            u64::try_from(t.elapsed().as_nanos() / tokens.max(1) as u128).unwrap_or(u64::MAX)
         });
-        self.set_lend(None);
         let known = self.lending.known();
         if known != before {
             if crate::auto::trace_on() {
-                eprintln!("[mummu] {tokens} tokens, experts lent from 16 rows on, at home, all lent: {:.0?} ms", known[(tokens / 64).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
+                eprintln!("[mummu] {tokens} tokens, experts lent from 16 rows on, at home, all lent: {:.0?} us a token", known[(tokens / SHORT).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e3).collect::<Vec<_>>());
             }
             if let Ok(j) = serde_json::to_string(&known) {
                 crate::persist::write(key, &j);
             }
         }
-        y
+        y.expect("one way ran")
     }
 
     /// Are experts lent to the card just now?
