@@ -124,7 +124,7 @@ fn is_tower(file: &str) -> bool {
 }
 
 /// The set and the number of a split file: `<set>-00001-of-00003.gguf`.
-fn shard(file: &str) -> Option<(&str, u32)> {
+pub(crate) fn shard(file: &str) -> Option<(&str, u32)> {
     let (rest, count) = file.strip_suffix(".gguf")?.rsplit_once("-of-")?;
     let (set, number) = rest.rsplit_once('-')?;
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());

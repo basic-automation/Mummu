@@ -69,6 +69,7 @@ pub mod onboard;
 /// cycle ratio, and the T* period floor (SPEC 2).
 ///
 pub mod sdf;
+pub mod source;
 pub mod spec;
 /// Scheduler B — per-tensor precision placement (crate `mummu-mix`).
 pub use mummu_mix as mix;
