@@ -6,7 +6,7 @@
 use std::ops::ControlFlow;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,7 @@ use mummu::disk::{self, Stored};
 use mummu::decode::{Cancel, Cancellable, Finish, Generated, SamplerOptions};
 use mummu::gguf::GgufFile;
 use mummu::registry::{Architecture, FileFacts, ModelSpec, Task, WeightFormat};
+use mummu::source::SourceId;
 use mummu::template::{ImportedTemplate, tool_json};
 use mummu::tok_config::ToolCallConvention;
 use mummu_num::f64_from_u64;
@@ -49,6 +50,9 @@ pub struct Loaded {
     /// Shared with the decode thread's sessions (see `decoder`), which hand
     /// it to every request that joins them.
     pub tokenizer: Arc<Tokenizer>,
+    /// The files it was loaded from. A request is for the files that are in
+    /// the folder now, and gets this model only if they are the same.
+    source: SourceId,
     /// This load's number in the process: a batcher the decode thread keeps
     /// between sessions is for one load of one model.
     load_id: u64,
@@ -1163,10 +1167,11 @@ pub async fn run_chat(
     // paying for, and a 0.6B embedder reloads in seconds (on the host, now
     // that the card is the chat model's).
     let dir = spec.dir(models_root);
+    let source = source_of(spec, models_root);
     // Busy reads as "may load": the request queues behind whatever holds the
     // slot, and the model that comes out of it may not be this one.
     let already = SLOT
-        .try_inspect(|m| m.is_some_and(|(key, _)| key == dir))
+        .try_inspect(|m| m.is_some_and(|(key, m)| key == dir && m.source == source))
         .unwrap_or(false);
     if !already {
         crate::retrieval::evict_from_accelerator();
@@ -1199,7 +1204,7 @@ pub async fn run_chat(
         // queue, the load and the generation all count as ours.
         let _work = crate::sysmon::DeviceWork::enter();
         // One slot, one device value: the plan picks *where*, not *which type*.
-        drive(&SLOT, req, &prompt, plan, on_delta).await
+        drive(&SLOT, req, &source, &prompt, plan, on_delta).await
     };
     result.map(|mut r| {
         r.timings.plan_ms = plan_ms;
@@ -1216,6 +1221,15 @@ pub async fn run_chat(
         }
         r
     })
+}
+
+/// The identity of `spec`'s files as they are now. Reads them when they
+/// changed: said to the runtime, as for the fit plan in [`run_chat`].
+pub(crate) fn source_of(spec: &ModelSpec, models_root: &Path) -> SourceId {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| spec.source(models_root)),
+        _ => spec.source(models_root),
+    }
 }
 
 /// The answer to a request whose client hung up before its generation began
@@ -1407,16 +1421,17 @@ fn residency_suspect_line(planned: u64, observed: u64, label: &str) -> String {
 /// The `.mummu` pack beside a GGUF (`<model dir>/pack`, under Mummu's
 /// managed models dir), importing it on first use. Mummu manages it: every
 /// level is stored (q2 only for a ternary source) so placement can pick any.
+/// A pack made from another file, one that was in the folder before, is not
+/// this one's and is set aside ([`mummu::pack::find`]).
 /// Errors if the import fails.
 fn ensure_pack(
     model_dir: &Path,
     gguf_path: &Path,
     spec: &ModelSpec,
 ) -> Result<std::path::PathBuf, String> {
-    use mummu::pack::{Pack, Precision};
-    let pack_dir = model_dir.join("pack");
+    use mummu::pack::Precision;
     let precisions = Precision::ALL.to_vec();
-    if Pack::is_pack(&pack_dir) {
+    if let Some(pack_dir) = mummu::pack::find(model_dir, gguf_path)? {
         // A ternary model's pack imported before the native level existed
         // gains it in place, once (~6.5 GB appended for the 27B, instead of
         // a 44 GB re-import). `add_ternary_level` decides from the pack's
@@ -1440,9 +1455,9 @@ fn ensure_pack(
         return Ok(pack_dir);
     }
     eprintln!(
-        "[mummu-serve] importing {} to a .mummu pack ({precisions:?}) at {} — one-time",
+        "[mummu-serve] importing {} to a .mummu pack ({precisions:?}) in {} — one-time",
         spec.name,
-        pack_dir.display()
+        model_dir.display()
     );
     let started = Instant::now();
     let header = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
@@ -1497,7 +1512,7 @@ fn ensure_pack(
     // n-1 of n. Complete the count rather than leaving the bar one tensor
     // short of a phase that is over.
     mummu::progress::advance(import_bytes.len() as u64, import_total);
-    std::fs::rename(&tmp, &pack_dir).map_err(|e| format!("finalize pack: {e}"))?;
+    let pack_dir = mummu::pack::make_current(&tmp, model_dir)?;
     eprintln!(
         "[mummu-serve] pack ready in {:.0}s: {}",
         started.elapsed().as_secs_f32(),
@@ -1777,9 +1792,22 @@ fn plan_fresh(spec: &ModelSpec, models_root: &Path) -> Result<FitPlan, String> {
     Ok(plan(whole, base_policy))
 }
 
+/// Why a request found no model to run on in the slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// Nothing, or another folder's.
+    NotThere,
+    /// Loaded before a device failure ([`Loaded::fault_epoch`]).
+    Stale,
+    /// Loaded from files that are not in the folder any more
+    /// ([`Loaded::source`]).
+    Replaced,
+}
+
 async fn drive(
     slot: &'static ModelSlot<Loaded>,
     req: &GenerationRequest<'_>,
+    source: &SourceId,
     prompt: &str,
     plan: FitPlan,
     mut on_delta: impl FnMut(&str) -> ControlFlow<()>,
@@ -1796,7 +1824,7 @@ async fn drive(
     // so does one that starts while this request waits for the slot below.
     let mut sessions = decoder::subscribe();
     sessions.mark_unchanged();
-    if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
+    if let Some(r) = join_session(&key, source, req, prompt, waiting, &mut on_delta).await {
         return r;
     }
     // The progress guard covers the load AND the first forward, because to the
@@ -1833,13 +1861,14 @@ async fn drive(
         dir: key.clone(),
         loaded: false,
     };
-    // A resident model is a hit only if no device failure has happened since
-    // its load began. Decided under the slot lock, in the same breath as the
+    // A resident model is a hit only if it was loaded from the files this
+    // request is for, and no device failure has happened since its load
+    // began. Decided under the slot lock, in the same breath as the
     // key comparison: a model the device failed under must not be handed to
-    // anyone, not even in the instant before something evicts it. Whether it
-    // was found stale is recorded for the load's own log line.
-    let stale = AtomicBool::new(false);
-    let found_stale = &stale;
+    // anyone, not even in the instant before something evicts it. Why it was
+    // turned down is recorded for the load's own log line.
+    let refused = Mutex::new(Miss::NotThere);
+    let miss = &refused;
     // `acquire_valid` both waits for the slot and, on a miss, loads into it.
     // Timing the load closure separately is what splits "stuck behind
     // another request" from "loading weights" — the two look identical from
@@ -1850,22 +1879,20 @@ async fn drive(
         let acquire = slot.acquire_valid(
             &key,
             |resident| {
-                let valid = resident.fault_epoch == recovery::fault_epoch();
-                if !valid {
-                    found_stale.store(true, SeqCst);
-                }
-                valid
+                let why = if resident.condemned() {
+                    Miss::Stale
+                } else if resident.source != *source {
+                    Miss::Replaced
+                } else {
+                    return true;
+                };
+                *miss.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = why;
+                false
             },
             move |_| {
                 let t = Instant::now();
-                let r = load_for_slot(
-                    spec,
-                    models_root,
-                    plan,
-                    arming,
-                    flag_key,
-                    found_stale.load(SeqCst),
-                );
+                let miss = *miss.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let r = load_for_slot(spec, models_root, source, plan, arming, flag_key, miss);
                 load_ms_ref.store(crate::millis(t.elapsed()), SeqCst);
                 r
             },
@@ -1885,7 +1912,7 @@ async fn drive(
                     if changed.is_err() {
                         break (&mut acquire).await?;
                     }
-                    if let Some(r) = join_session(&key, req, prompt, waiting, &mut on_delta).await {
+                    if let Some(r) = join_session(&key, source, req, prompt, waiting, &mut on_delta).await {
                         return r;
                     }
                 }
@@ -2124,22 +2151,24 @@ fn device_failure_or_resume(
 /// the fallback searches.
 const CONSTRAINED_HEAD_K: usize = 256;
 
-/// Decoded token bytes per model, built once and shared.
+/// Decoded token bytes of the model loaded from these files, built once and
+/// shared.
 ///
 /// Building one walks the whole vocabulary through the tokenizer's decoder.
 /// That is cheap next to a generation but not next to a *token*, so it must
 /// not happen per request — it would land entirely on the first token's
 /// latency, which is the one users feel.
-static TOKEN_BYTES: Mutex<Option<(String, Arc<mummu::constrain::TokenBytes>)>> = Mutex::new(None);
+static TOKEN_BYTES: Mutex<Option<(SourceId, Arc<mummu::constrain::TokenBytes>)>> = Mutex::new(None);
 
-/// The table for `model`, building it if the cached one is for another
-/// model. One slot, because one model is resident at a time.
-fn token_bytes_for(model: &str, tok: &Tokenizer) -> Arc<mummu::constrain::TokenBytes> {
+/// The table for `tok`, which was loaded from `source`, building it if the
+/// cached one is another model's. One slot, because one model is resident at
+/// a time.
+fn token_bytes_for(source: &SourceId, model: &str, tok: &Tokenizer) -> Arc<mummu::constrain::TokenBytes> {
     let mut slot = TOKEN_BYTES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((cached, table)) = slot.as_ref()
-        && cached == model
+        && cached == source
     {
         return Arc::clone(table);
     }
@@ -2150,7 +2179,7 @@ fn token_bytes_for(model: &str, tok: &Tokenizer) -> Arc<mummu::constrain::TokenB
         table.len(),
         started.elapsed()
     );
-    *slot = Some((model.to_string(), Arc::clone(&table)));
+    *slot = Some((source.clone(), Arc::clone(&table)));
     table
 }
 
@@ -2220,6 +2249,7 @@ struct Prepared {
 
 fn prepare(
     tok: &Tokenizer,
+    source: &SourceId,
     req: &GenerationRequest<'_>,
     prompt: &str,
 ) -> Result<Prepared, ChatError> {
@@ -2227,7 +2257,7 @@ fn prepare(
     let prompt_ids = encode_prompt(tok, prompt)?;
     let constraint = req.format.map(|f| match f {
         crate::OutputFormat::Json => Box::new(mummu::constrain::JsonConstraint::new(
-            token_bytes_for(&spec.name, tok),
+            token_bytes_for(source, &spec.name, tok),
         )) as Box<dyn mummu::constrain::Constraint>,
     });
     Ok(Prepared {
@@ -2247,7 +2277,7 @@ fn prepare_batched(
     if !req.images.is_empty() || mummu::capture::step_mode() == mummu::capture::StepMode::Dynamic {
         return Ok(None);
     }
-    let prepared = prepare(&m.tokenizer, req, prompt)?;
+    let prepared = prepare(&m.tokenizer, &m.source, req, prompt)?;
     Ok(decoder::applies(m, prepared.prompt_ids.len(), req.max_tokens, false).then_some(prepared))
 }
 
@@ -2357,14 +2387,15 @@ async fn generate_batched(
     })
 }
 
-/// Join the decode session running on model `key`, when there is one and
-/// this request can take it: decoded in its batch, never queueing for the
-/// slot. `None` when the request should take the ordinary path.
+/// Join the decode session running on model `key`, loaded from `source`,
+/// when there is one and this request can take it: decoded in its batch,
+/// never queueing for the slot. `None` when the request should take the ordinary path.
 ///
 /// `waiting` is `drive`'s queue clock: a request that joins after waiting
 /// for the slot was queued until it joined, and its trace says so.
 async fn join_session(
     key: &Path,
+    source: &SourceId,
     req: &GenerationRequest<'_>,
     prompt: &str,
     waiting: Instant,
@@ -2373,8 +2404,8 @@ async fn join_session(
     if !req.images.is_empty() {
         return None;
     }
-    let info = decoder::session(key)?;
-    let prepared = match prepare(&info.tokenizer, req, prompt) {
+    let info = decoder::session(key, source)?;
+    let prepared = match prepare(&info.tokenizer, &info.source, req, prompt) {
         Ok(p) => p,
         Err(e) => return Some(Err(e)),
     };
@@ -2401,7 +2432,7 @@ async fn join_session(
     // The queue ends where the prefill begins (`generate_batched` times the
     // admission from `started`).
     let queue_ms = crate::millis(started.duration_since(waiting));
-    decoder::join(key, job).ok()?;
+    decoder::join(key, source, job).ok()?;
     let mut rx = rx;
     // The thread answers the admission first: a bounce sends the request
     // back to the slot queue, anything else is its generation. That answer
@@ -2487,7 +2518,7 @@ async fn generate_on(
     // borrow the decode loop takes on it.
     let mut constraint = req.format.map(|f| match f {
         crate::OutputFormat::Json => {
-            mummu::constrain::JsonConstraint::new(token_bytes_for(&spec.name, &m.tokenizer))
+            mummu::constrain::JsonConstraint::new(token_bytes_for(&m.source, &spec.name, &m.tokenizer))
         }
     });
     let vision_started = Instant::now();
@@ -2732,10 +2763,11 @@ fn conclude(
 fn load_for_slot(
     spec: &ModelSpec,
     models_root: &Path,
+    source: &SourceId,
     planned: FitPlan,
     arming: &LoadProgress,
     flag_key: std::path::PathBuf,
-    found_stale: bool,
+    miss: Miss,
 ) -> Result<Loaded, ChatError> {
     // The process is on its way out to restart the GPU backend. The decision
     // was latched under this same lock by the request that made it, so a
@@ -2743,6 +2775,15 @@ fn load_for_slot(
     // point it would touch the device.
     if recovery::restarting() {
         return Err(ChatError::restarting());
+    }
+    // The prompt was written for the files that were there when the request
+    // came. It may have queued since; what is there now is another model,
+    // and is not to be kept under the old one's id either.
+    if source_of(spec, models_root) != *source {
+        return Err(ChatError::request(format!(
+            "the files of {} were replaced while this request waited: send it again",
+            spec.name
+        )));
     }
     // Whatever the decode thread kept on the card is of the model this load
     // replaces.
@@ -2757,10 +2798,10 @@ fn load_for_slot(
              afresh",
             spec.name,
             label_of(planned.backend),
-            if found_stale {
-                "the resident copy was loaded before a GPU failure"
-            } else {
-                "it is no longer in the slot"
+            match miss {
+                Miss::Stale => "the resident copy was loaded before a GPU failure",
+                Miss::Replaced => "its files were replaced since",
+                Miss::NotThere => "it is no longer in the slot",
             }
         );
         plan_fresh(spec, models_root)?
@@ -2772,7 +2813,7 @@ fn load_for_slot(
         backend: plan.backend,
         policy: plan.policy,
         from_resident: plan.from_resident,
-        found_stale,
+        found_stale: miss == Miss::Stale,
     });
     arming.begin(&spec.name);
     // One bar for the whole load: a profiled COLD request would
@@ -2840,6 +2881,7 @@ fn load_for_slot(
     Ok(Loaded {
         lm,
         tokenizer: Arc::new(tokenizer),
+        source: source.clone(),
         load_id: LOAD_IDS.fetch_add(1, SeqCst),
         fault_epoch: mark.global(),
         backend: plan.backend,
@@ -3355,6 +3397,11 @@ pub mod test_support {
         voice(spec).is_ok_and(|t| matches!(t.render, Render::Own(_)))
     }
 
+    /// How many loads have landed in the slot.
+    pub fn loads() -> u64 {
+        LOAD_IDS.load(SeqCst)
+    }
+
     /// Nothing resident and nothing noted. (`LOADING` is left alone: its
     /// guard clears it, and a `plan_fit` test that does not hold
     /// `progress_serial` relies on it while it runs.)
@@ -3402,8 +3449,7 @@ pub mod test_support {
 /// majority of requests never carry an image. A text-only deployment should
 /// not pay for it, and a model without an `mmproj` beside it must still
 /// serve text — which is how the 27B ran for weeks before this existed.
-static TOWER: Mutex<Option<(std::path::PathBuf, Arc<mummu::vision::VisionTower>)>> =
-    Mutex::new(None);
+static TOWER: Mutex<Option<(SourceId, Arc<mummu::vision::VisionTower>)>> = Mutex::new(None);
 
 /// Is a vision tower resident? Its bytes are then already in our pool's
 /// in-use count, so a request that needs it needs no room made.
@@ -3502,11 +3548,12 @@ fn tower_for(
         )
     })?;
     placement::note_tower_use();
+    let source = SourceId::of(std::slice::from_ref(&path));
     let mut slot = TOWER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some((cached, tower)) = slot.as_ref()
-        && cached == &path
+        && *cached == source
     {
         return Ok(Arc::clone(tower));
     }
@@ -3517,7 +3564,7 @@ fn tower_for(
         path.display(),
         started.elapsed()
     );
-    *slot = Some((path, Arc::clone(&tower)));
+    *slot = Some((source, Arc::clone(&tower)));
     drop(slot);
     Ok(tower)
 }

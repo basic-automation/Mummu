@@ -66,6 +66,7 @@ use mummu::embed::{Embedder, TextKind};
 use mummu::rag::{self, ChunkOptions, Passage};
 use mummu::registry::{ModelSpec, Task};
 use mummu::rerank::Reranker;
+use mummu::source::SourceId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -87,6 +88,8 @@ const WORKING_BYTES: u64 = 3 << 29;
 
 struct Resident<T> {
     dir: PathBuf,
+    /// The files it was loaded from.
+    source: SourceId,
     name: String,
     model: Arc<T>,
     backend: BackendChoice,
@@ -97,6 +100,13 @@ struct Resident<T> {
     /// never initialized — the chat model's rule (`engine::Loaded`), and the
     /// same answer: never served again, reloaded instead.
     epoch: u64,
+}
+
+impl<T> Resident<T> {
+    /// Is this the model in `dir`, whose files are `source` now?
+    fn is(&self, dir: &Path, source: &SourceId) -> bool {
+        self.dir == dir && self.source == *source
+    }
 }
 
 /// One retrieval model kind: how it loads and which slot it lives in.
@@ -308,21 +318,21 @@ fn gib(bytes: u64) -> f64 {
 /// Where `spec` would run if it were loaded now, without loading it — what
 /// the default-model choice ranks on.
 fn would_place(spec: &ModelSpec, root: &Path) -> Option<BackendChoice> {
-    let slot_backend = |dir: &Path| -> Option<BackendChoice> {
+    let (dir, source) = (spec.dir(root), engine::source_of(spec, root));
+    let slot_backend = || -> Option<BackendChoice> {
         match spec.task() {
             Task::Embed => lock(&EMBEDDER)
                 .as_ref()
-                .filter(|r| r.dir == dir)
+                .filter(|r| r.is(&dir, &source))
                 .map(|r| r.backend),
             Task::Rerank => lock(&RERANKER)
                 .as_ref()
-                .filter(|r| r.dir == dir)
+                .filter(|r| r.is(&dir, &source))
                 .map(|r| r.backend),
             Task::Generate => None,
         }
     };
-    let dir = spec.dir(root);
-    slot_backend(&dir).or_else(|| place(resident_bytes(spec, root) + WORKING_BYTES).ok())
+    slot_backend().or_else(|| place(resident_bytes(spec, root) + WORKING_BYTES).ok())
 }
 
 /// The model, loaded (or found resident) for `spec`, and where it runs.
@@ -331,18 +341,19 @@ async fn acquire<T: Retrieval>(
     spec: &ModelSpec,
     root: &Path,
 ) -> Result<(Arc<T>, BackendChoice, Duration), String> {
-    let dir = spec.dir(root);
+    let (dir, source) = (spec.dir(root), engine::source_of(spec, root));
     {
         let mut slot = lock(T::slot());
         if let Some(r) = slot.as_mut()
-            && r.dir == dir
+            && r.is(&dir, &source)
             && r.epoch == recovery::fault_epoch()
         {
             r.used = Instant::now();
             return Ok((Arc::clone(&r.model), r.backend, Duration::ZERO));
         }
-        // A different model of the same kind: it goes first, so the two
-        // never hold memory at once.
+        // A different model of the same kind, or another file under the
+        // same name: the resident one goes first, so the two never hold
+        // memory at once.
         if let Some(old) = slot.take() {
             drop(slot);
             release(old);
@@ -359,6 +370,8 @@ async fn acquire<T: Retrieval>(
     } else {
         Some(engine::hold_slot().await)
     };
+    // What is loaded is what is there after the wait.
+    let source = engine::source_of(spec, root);
     // One file that is the whole model, or a checkpoint directory.
     let load_dir = spec.gguf_path(root).unwrap_or_else(|| dir.clone());
     let model = crate::blocking(move || {
@@ -384,6 +397,7 @@ async fn acquire<T: Retrieval>(
     let model = Arc::new(model);
     *lock(T::slot()) = Some(Resident {
         dir,
+        source,
         name: spec.name.clone(),
         model: Arc::clone(&model),
         backend,

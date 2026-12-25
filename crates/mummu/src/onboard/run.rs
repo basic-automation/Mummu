@@ -867,7 +867,13 @@ impl Graph {
                 }
                 // Spliced rows are already primal: the table's restore is skipped.
                 Block::Rotate { inverse: true, .. } if spliced && ni > 0 && matches!(self.nodes[ni - 1].block, Block::Embed(_)) => arg(0),
-                Block::Embed(e) => crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device())),
+                Block::Embed(e) => {
+                    if let (Exec::Dynamic { ids, .. }, Modality::CausalLm) = (&*cx, self.modality) {
+                        let far = ids.iter().find(|&&i| usize::try_from(i).map_or(true, |i| i >= self.vocab));
+                        assert!(far.is_none(), "token {} has no row in a table of {}", far.unwrap_or(&0), self.vocab);
+                    }
+                    crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device()))
+                }
                 Block::LayerRows(r) => {
                     let ids = token_ids(cx, &r.table.weight.val().device());
                     r.forward(arg(0), ids)
@@ -1489,17 +1495,16 @@ impl Graph {
     /// trunk verifies exactly anyway. Made once per graph, on the host
     /// only (`None` elsewhere, or for a tied or already-quantized head).
     pub fn draft_head(&self) -> Option<Tensor<2>> {
-        self.draft_head
-            .get_or_init(|| {
-                let w = self.nodes.iter().find_map(|n| match &n.block {
-                    // A native k-quant head is already the small form.
-                    Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
-                    _ => None,
-                })?;
-                (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
-                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
-            })
-            .clone()
+        crate::init::once(&self.draft_head, || {
+            let w = self.nodes.iter().find_map(|n| match &n.block {
+                // A native k-quant head is already the small form.
+                Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
+                _ => None,
+            })?;
+            (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
+                .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
+        })
+        .clone()
     }
 
     /// The whole of `head` as one weight.
