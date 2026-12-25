@@ -1085,11 +1085,11 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v2", 0),
-                Kind::Heads => ("framed-heads-v2", 0),
-                Kind::Conv => ("framed-conv-v2", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v2", k as usize),
-                Kind::Route { k, .. } => ("framed-route-v2", self.w[0].meta.shape()[1] * 1024 + k as usize),
+                Kind::Row => ("framed-row-v3", 0),
+                Kind::Heads => ("framed-heads-v3", 0),
+                Kind::Conv => ("framed-conv-v3", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v3", k as usize),
+                Kind::Route { k, .. } => ("framed-route-v3", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
@@ -1113,7 +1113,7 @@ mod cube_impl {
                 let hows = if route { &[VEC4, VEC4 | APART][..usize::from(parts) + 1] } else { &[0, VEC4, APART, APART | VEC4][..if parts { 4 } else { 2 }] };
                 let all = rows.into_iter().flat_map(|rows| [1u32, 2, 4].map(|un| (rows, un)));
                 let all = all.flat_map(|(rows, un)| hows.iter().map(move |&how| [rows, un, how]));
-                let best = t.fastest_queued(client, all, 6, &|c| run(c))?;
+                let best = t.fastest_queued(client, all, &|c| run(c))?;
                 let [rows, un, how] = best.0;
                 eprintln!(
                     "[mummu] {name} {what:?}: {rows} rows/workgroup x {un} blocks/step, x{} loads, {} at {:.3} ms",
