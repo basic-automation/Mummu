@@ -77,39 +77,42 @@ fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Q4_K/Q5_K's 6-bit scale and min of sub-block `j`.
-fn scale_min_k4(s: &[u8], j: usize) -> (u8, u8) {
-    if j < 4 {
-        (s[j] & 63, s[j + 4] & 63)
-    } else {
-        ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+/// Little-endian words of `b` into `to`, one for every four bytes.
+fn words_into(b: &[u8], to: &mut [u32]) {
+    debug_assert_eq!(b.len(), to.len() * 4);
+    for (w, b) in to.iter_mut().zip(b.as_chunks::<4>().0) {
+        *w = u32::from_le_bytes(*b);
     }
 }
 
-/// The device words of one file block.
-fn push_block(code: u32, b: &[u8], out: &mut Vec<u32>) {
+/// The device words of one file block, all of `to`. A model's upload and
+/// every expert that moves goes through here, so it is copies and a few
+/// operations on whole words.
+fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
     match code {
         0 | 1 => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.push(f16_bits_to_f32_bits(&b[2..4]));
-            let (mut sc, mut mn) = ([0u8; 8], [0u8; 8]);
-            for j in 0..8 {
-                (sc[j], mn[j]) = scale_min_k4(&b[4..16], j);
-            }
-            out.extend(sc.chunks(4).map(word));
-            out.extend(mn.chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            to[1] = f16_bits_to_f32_bits(&b[2..4]);
+            // Eight 6-bit scales and mins: four bytes' low bits each, the
+            // other halves' low 4 bits in the third word and their high 2 in
+            // the first two words' top bits.
+            let (a, m, low) = (word(&b[4..8]), word(&b[8..12]), word(&b[12..16]));
+            to[2] = a & 0x3F3F_3F3F;
+            to[3] = (low & 0x0F0F_0F0F) | ((a >> 2) & 0x3030_3030);
+            to[4] = m & 0x3F3F_3F3F;
+            to[5] = ((low >> 4) & 0x0F0F_0F0F) | ((m >> 2) & 0x3030_3030);
             // Q5_K: qh[32] then qs[128]; Q4_K: qs[128].
-            out.extend(b[16..].chunks(4).map(word));
+            words_into(&b[16..], &mut to[6..]);
         }
         2 => {
-            out.push(f16_bits_to_f32_bits(&b[208..210]));
-            out.extend(b[192..208].chunks(4).map(word)); // scales (i8 x16)
-            out.extend(b[128..192].chunks(4).map(word)); // qh
-            out.extend(b[0..128].chunks(4).map(word)); // ql
+            to[0] = f16_bits_to_f32_bits(&b[208..210]);
+            words_into(&b[192..208], &mut to[1..5]); // scales (i8 x16)
+            words_into(&b[128..192], &mut to[5..21]); // qh
+            words_into(&b[0..128], &mut to[21..]); // ql
         }
         _ => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.extend(b[2..34].chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            words_into(&b[2..34], &mut to[1..]);
         }
     }
 }
@@ -179,9 +182,8 @@ fn layout_into(ws: &[&KQuantWeight], words: &mut [u32]) {
     assert_eq!(words.len(), ws.len() * w.out * row, "room for the weights");
     words.par_chunks_mut(w.out * row).zip(ws.par_iter()).for_each(|(dst, w)| {
         dst.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
-            let mut v = Vec::with_capacity(dst.len());
-            src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
-            dst.copy_from_slice(&v);
+            let blocks = src.chunks_exact(w.kind.block_bytes());
+            dst.chunks_exact_mut(block_words(code)).zip(blocks).for_each(|(to, b)| lay_block(code, b, to));
         });
     });
 }
@@ -2129,10 +2131,7 @@ pub(super) mod tests {
             let host = w.dequantize_out_in();
             let g = GpuWeight::upload(&w, &device);
             let back: Vec<u32> = g.w().into_data().convert::<u32>().try_into_vec().unwrap();
-            let mut want_words = Vec::new();
-            for b in w.raw().chunks(kind.block_bytes()) {
-                push_block(code(kind), b, &mut want_words);
-            }
+            let (want_words, _) = layout_words(&[&w]);
             // The device rows may be pitched: compare row by row.
             let rw = want_words.len() / out;
             let pitch = back.len() / out;
@@ -2326,6 +2325,62 @@ mod upload_tests {
             laid.copy_into(&mut there);
             assert!(there[..] == want[..], "{kind:?}: laid out on the way");
             assert!(laid[..] == want[..], "{kind:?}: read where they are");
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A sub-block's scale and min, byte by byte as the file format has them.
+    fn scale_min(s: &[u8], j: usize) -> (u8, u8) {
+        if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4)) }
+    }
+
+    #[test]
+    fn a_block_is_laid_out_as_the_kernels_read_it() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let code = code(kind);
+            let mut seed = 7u32;
+            let b: Vec<u8> = (0..kind.block_bytes())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let words = |b: &[u8]| b.chunks(4).map(word).collect::<Vec<_>>();
+            let f = f16_bits_to_f32_bits;
+            let want: Vec<u32> = match code {
+                0 | 1 => {
+                    let (sc, mn): (Vec<u8>, Vec<u8>) = (0..8).map(|j| scale_min(&b[4..16], j)).unzip();
+                    [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
+                }
+                2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
+                _ => [vec![f(&b[0..2])], words(&b[2..34])].concat(),
+            };
+            let mut got = vec![0; block_words(code)];
+            lay_block(code, &b, &mut got);
+            assert_eq!(got, want, "{kind:?}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture how_fast_a_block`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_fast_a_block_is_laid_out() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (code, n) = (code(kind), 4096);
+            let b = vec![0x35u8; n * kind.block_bytes()];
+            let mut to = vec![0u32; n * block_words(code)];
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let t = std::time::Instant::now();
+                to.chunks_exact_mut(block_words(code)).zip(b.chunks_exact(kind.block_bytes())).for_each(|(to, b)| lay_block(code, b, to));
+                best = best.min(t.elapsed().as_secs_f64());
+                std::hint::black_box(&mut to);
+            }
+            println!("{kind:?}: {:.1} GB/s on one thread", b.len() as f64 / best / 1e9);
         }
     }
 }
