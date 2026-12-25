@@ -95,33 +95,50 @@ impl ShortConv {
     /// window (the static decode): `x` is `[k, 1, d]`. The window is written
     /// in place, so a captured step reads and rolls the same buffer on every
     /// replay. The same weighted sum as [`causal_conv`]'s decode branch.
-    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>) -> Tensor<3> {
+    /// `around`: what stands around the layer.
+    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>, around: super::Around<'_>) -> Tensor<3> {
         let [k, t, d] = x.dims();
         assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
         let kk = kernel_len;
+        let taps = self.conv.weight.val();
+        let out = |y: Tensor<2>, plus| super::framed_gpu::linear(&self.out_proj, y, None, plus).reshape([k, 1, d]);
+        if k == 1 && [x.dtype(), taps.dtype()] == [burn::tensor::DType::F32; 2] && super::framed_gpu::conv_fits(&self.in_proj, window) {
+            // From the norm to the gated sum in one launch.
+            let mut y = None;
+            window.inplace(|w| {
+                let (out, rolled) = super::framed_gpu::conv(&self.in_proj, x.reshape([1, d]), around.norm, w, taps);
+                y = Some(out);
+                rolled
+            });
+            return out(y.expect("the step ran"), around.plus);
+        }
+        let x = match around.norm {
+            Some(n) => super::kquant_gpu::rms_norm(n, x),
+            None => x,
+        };
         let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
         if bcx.dtype() == burn::tensor::DType::F32
-            && self.conv.weight.val().dtype() == burn::tensor::DType::F32
+            && taps.dtype() == burn::tensor::DType::F32
             && super::step_gpu::conv_supported(&window.device(), window.dtype())
         {
             // The same sum in one kernel, the window rolled in place.
             let mut y = None;
             window.inplace(|w| {
-                let (out, rolled) = super::step_gpu::conv_step(bcx.reshape([k, 3 * d]), w, self.conv.weight.val());
+                let (out, rolled) = super::step_gpu::conv_step(bcx.reshape([k, 3 * d]), w, taps);
                 y = Some(out);
                 rolled
             });
-            return super::linear(&self.out_proj, y.expect("the step ran").reshape([k, 1, d]));
+            return out(y.expect("the step ran"), around.plus);
         }
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
         let bx = bb.mul(xx).swap_dims(1, 2); // [k, d, 1]
         let full = Tensor::cat(vec![window.clone().narrow(0, 0, k).cast(bx.dtype()), bx], 2); // [k, d, K]
-        let taps = self.conv.weight.val().reshape([1, d, kk]);
+        let taps = taps.reshape([1, d, kk]);
         let conv_out = full.clone().mul(taps).sum_dim(2); // [k, d, 1]
         super::static_kv::overwrite(window, full.narrow(2, 1, kk - 1));
-        super::linear(&self.out_proj, cc.mul(conv_out.swap_dims(1, 2)))
+        out(cc.mul(conv_out.swap_dims(1, 2)).reshape([k, d]), around.plus)
     }
 }
 

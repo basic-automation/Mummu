@@ -84,23 +84,23 @@ fn host_row(x: &Tensor<2>) -> Option<Vec<f32>> {
 /// an accelerator where it wins the tiled layer
 /// ([`super::kquant::swiglu_tiled`]), else
 /// [`swiglu_param`] and [`project_param`].
-pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3]) -> Tensor<2> {
+pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3], act: super::Activation) -> Tensor<2> {
     if !super::refarith::enabled()
         && x.dims()[0] == 1
         && crate::backend::is_flex(&x.device())
         && let (Some(g), Some(u), Some(d)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id), super::kquant::site(&down.id))
         && let Some(row) = host_row(&x)
-        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row)
+        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row, act)
     {
         let n = y.len();
         return Tensor::from_data(TensorData::new(y, [1, n]), (&x.device(), DType::F32));
     }
-    if let Some(y) = super::kquant::swiglu_tiled(&x, [gate, up, down]) {
+    if let Some(y) = super::kquant::swiglu_tiled(&x, [gate, up, down], act) {
         return y;
     }
     let acts = {
         let _s = crate::prof::scope("ffn.gate_up");
-        swiglu_param(x, gate, up)
+        swiglu_param(x, gate, up, act)
     };
     let _s = crate::prof::scope("ffn.down");
     project_param(acts, down)
@@ -121,19 +121,19 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
 }
 
-/// `silu(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
+/// `act(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
 /// accelerator k-quant sites at native precision and `x` is a decode row,
 /// else the two projections and the elementwise tail.
-pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
+pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>, act: super::Activation) -> Tensor<2> {
     if x.dims()[0] == 1
         && !super::refarith::enabled()
         && let (Some(g), Some(u)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id))
         && let (Some(gw), Some(uw)) = (g.gpu_native(), u.gpu_native())
-        && let Some(y) = gw.swiglu(uw, x.clone())
+        && let Some(y) = gw.swiglu(uw, x.clone(), act)
     {
         return y;
     }
-    crate::flex::elementwise::silu_mul(project_param(x.clone(), gate), project_param(x, up))
+    act.gate(project_param(x.clone(), gate), project_param(x, up))
 }
 
 /// [`project`] against a `Param`: a native k-quant site

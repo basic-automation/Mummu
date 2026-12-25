@@ -18,7 +18,9 @@
 //! scored position, so this run scores Mummu on exactly the same tokens:
 //! chunk i is `tokens[i*ctx..(i+1)*ctx]`, its first token replaced by BOS when
 //! the vocab adds one, positions `ctx/2..ctx-2` scored against the next token
-//! — llama-perplexity's convention, byte for byte.
+//! — llama-perplexity's convention, byte for byte. The file cuts each row at
+//! 16 below its best log-prob; Mummu's rows are cut there too, so both PPLs
+//! read a little lower than the ones llama-perplexity prints.
 //!
 //! Mummu runs a prefill of the first `ctx/2 + 1` tokens then single-token
 //! decode steps (the real decode path). Reports Mummu PPL, llama.cpp PPL on
@@ -104,11 +106,13 @@ fn main() {
         let l = &l[..n_vocab];
         let (imax, &mx) = l.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap();
         let lse = (mx as f64) + l.iter().map(|&x| ((x - mx) as f64).exp()).sum::<f64>().ln();
-        arm.nll.push(lse - l[target] as f64);
         // llama.cpp quantised base log-probs for this row.
         let o = lp0 + 2 * nv * ((c * per_chunk) + k);
         let scale = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
         let minlp = f32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap());
+        // The file holds nothing under `minlp` (16 below the row's best), so a
+        // token less likely than that counts as that much in both engines.
+        arm.nll.push((lse - l[target] as f64).min(-f64::from(minlp)));
         let q = |i: usize| u16::from_le_bytes(raw[o + 8 + 2 * i..o + 10 + 2 * i].try_into().unwrap());
         let base = |i: usize| (scale * f32::from(q(i)) + minlp) as f64;
         let (mut s, mut ib, mut bmax) = (0f64, 0usize, f64::NEG_INFINITY);

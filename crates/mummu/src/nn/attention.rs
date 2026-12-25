@@ -28,6 +28,17 @@ pub type LayerKv = Option<(Tensor<4>, Tensor<4>)>;
 /// Panics if `t == 0` or `past + t` exceeds [`MAX_CONTEXT_TOKENS`].
 #[must_use]
 pub fn causal_mask(t: usize, past: usize, device: &Device) -> Tensor<4> {
+    band_mask(t, past, None, device)
+}
+
+/// [`causal_mask`] where a row sees the last `window` keys only, its own
+/// position's among them.
+///
+/// # Panics
+///
+/// As [`causal_mask`].
+#[must_use]
+pub fn band_mask(t: usize, past: usize, window: Option<usize>, device: &Device) -> Tensor<4> {
     assert!(t >= 1, "causal_mask: need at least one query row, got t=0");
     assert!(
         past + t <= MAX_CONTEXT_TOKENS,
@@ -37,9 +48,9 @@ pub fn causal_mask(t: usize, past: usize, device: &Device) -> Tensor<4> {
     let mut m = vec![0f32; t * kcols];
     for i in 0..t {
         let qpos = past + i;
-        for j in (qpos + 1)..kcols {
-            m[i * kcols + j] = -1e4;
-        }
+        let first = window.map_or(0, |w| (qpos + 1).saturating_sub(w));
+        m[i * kcols..][..first].fill(-1e4);
+        m[i * kcols + qpos + 1..][..kcols - qpos - 1].fill(-1e4);
     }
     // The float dtype comes from the DEVICE — burn 0.22 keeps the element
     // type there as a runtime setting, not on a backend type. Creation sites
@@ -47,6 +58,48 @@ pub fn causal_mask(t: usize, past: usize, device: &Device) -> Tensor<4> {
     let dtype = crate::backend::float_dtype(device);
     Tensor::<2>::from_data(TensorData::new(m, [t, kcols]), (device, dtype))
         .reshape([1, 1, t, kcols])
+}
+
+/// Which keys a row of queries sees, and what is done to its scores.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sight {
+    /// Row `i` of `t` over `kv` keys sees none past `kv - t + i`; else every
+    /// row sees every key.
+    pub causal: bool,
+    /// Of those, the last so many only (causal rows).
+    pub window: Option<usize>,
+    /// Scores become `cap * tanh(score / cap)`.
+    pub cap: Option<f32>,
+}
+
+impl Sight {
+    /// Every key, scores as they are.
+    pub const ALL: Self = Self { causal: false, window: None, cap: None };
+    /// No key past the row's own.
+    pub const CAUSAL: Self = Self { causal: true, window: None, cap: None };
+
+    /// The keys the row at position `at` of `kv` sees.
+    #[must_use]
+    pub fn keys(&self, at: usize, kv: usize) -> std::ops::Range<usize> {
+        if !self.causal {
+            return 0..kv;
+        }
+        self.window.map_or(0, |w| (at + 1).saturating_sub(w))..(at + 1).min(kv)
+    }
+
+    /// What tells two races apart: 0 and 1 for all and causal.
+    pub(crate) fn code(self) -> usize {
+        usize::from(self.causal) + 2 * usize::from(self.window.is_some()) + 4 * usize::from(self.cap.is_some())
+    }
+}
+
+/// `cap * tanh(x / cap)`.
+#[must_use]
+pub fn soft_cap<const D: usize>(x: Tensor<D>, cap: Option<f32>) -> Tensor<D> {
+    match cap {
+        Some(c) => x.div_scalar(c).tanh().mul_scalar(c),
+        None => x,
+    }
 }
 
 /// GQA expand: `[b, nkv, s, hd]` → `[b, nkv*group, s, hd]`, each KV head
@@ -77,14 +130,21 @@ pub fn repeat_kv(x: Tensor<4>, group: usize) -> Tensor<4> {
 #[derive(Module, Debug)]
 pub struct GqaAttention {
     pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
+    /// `None`, like [`Self::v_proj`]: it reads the keys and values another
+    /// layer made ([`Self::forward_borrowed`]).
+    pub k_proj: Option<Linear>,
+    pub v_proj: Option<Linear>,
     pub o_proj: Linear,
     /// Per-head `RMSNorm` on q, applied post-projection at `[b, t, nh, hd]`
     /// (LFM2-style). `None` for architectures without it (Qwen2).
     pub q_norm: Option<RmsNorm>,
     /// Per-head `RMSNorm` on k — present iff `q_norm` is.
     pub k_norm: Option<RmsNorm>,
+    /// Per-head norm on the values.
+    pub v_norm: Option<RmsNorm>,
+    /// Scores are soft-capped at this before the softmax ([`soft_cap`]).
+    #[module(skip)]
+    pub score_cap: Option<f32>,
 }
 
 /// Shape/behavior config for [`GqaAttention`].
@@ -125,6 +185,9 @@ pub struct PositionTables<'a> {
     /// kernel may then apply causality itself. False for any other mask
     /// (sparse, padding, segment), which keeps the materialised path.
     pub causal_mask: bool,
+    /// Every row sees the last so many keys only, its own among them. `mask`
+    /// is then [`band_mask`] over the keys any row sees ([`in_reach`]).
+    pub window: Option<usize>,
 }
 
 /// The head geometry one [`GqaAttention::forward`] call runs at: how many
@@ -184,17 +247,19 @@ impl GqaAttentionConfig {
             q_proj: LinearConfig::new(self.hidden_size, q_out)
                 .with_bias(self.bias)
                 .init(device),
-            k_proj: LinearConfig::new(self.hidden_size, kv_dim)
+            k_proj: Some(LinearConfig::new(self.hidden_size, kv_dim)
                 .with_bias(self.bias)
-                .init(device),
-            v_proj: LinearConfig::new(self.hidden_size, kv_dim)
+                .init(device)),
+            v_proj: Some(LinearConfig::new(self.hidden_size, kv_dim)
                 .with_bias(self.bias)
-                .init(device),
+                .init(device)),
             o_proj: LinearConfig::new(q_dim, self.hidden_size)
                 .with_bias(self.out_bias)
                 .init(device),
             q_norm: self.qk_norm_eps.map(|eps| norm(eps, q_norm_dim)),
             k_norm: self.qk_norm_eps.map(|eps| norm(eps, k_norm_dim)),
+            v_norm: None,
+            score_cap: None,
         }
     }
 }
@@ -273,7 +338,7 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: false }, kv, None)
+        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: false, window: None }, kv, None)
     }
 
     /// [`Self::forward`] where `mask` is exactly [`causal_mask`] of this call
@@ -292,7 +357,7 @@ impl GqaAttention {
         mask: Option<&Tensor<4>>,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: true }, kv, None)
+        self.forward_folded(x, shape, &PositionTables { cos, sin, mask, causal_mask: true, window: None }, kv, None)
     }
 
     /// [`Self::forward`] with every option of the one attention path:
@@ -318,7 +383,7 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
             turned,
-        } = self.project(x, shape, had, Some((pos.cos, pos.sin)));
+        } = self.project(x, shape, had, Some((pos.cos, pos.sin)), None, false);
         drop(prof_qkv);
         let prof_rope = crate::prof::scope("fa.rope");
         let (query, k_new) = if turned { (query, k_new) } else { (rope_heads(query, pos.cos, pos.sin), rope_heads(k_new, pos.cos, pos.sin)) };
@@ -327,8 +392,78 @@ impl GqaAttention {
 
         // Append to (or seed) the cache, then attend over everything so far.
         // What it is stored in is the cache helper's call.
-        let ambient = query.dtype();
         let (k_all, v_all) = kv_append(kv, k_new, v_new);
+        drop(prof_cache);
+        let ctx = self.attend_all(query, k_all, v_all, shape, pos);
+        let _s = crate::prof::scope("fa.out");
+        self.output(ctx, gate, had, None)
+    }
+
+    /// Attention over the keys and values another layer made: `kv` is that
+    /// layer's cache with this call's rows in it already, `pos` the rotation
+    /// they were made with. It runs where they are.
+    ///
+    /// # Panics
+    /// An empty cache.
+    #[must_use]
+    pub fn forward_borrowed(&self, x: Tensor<3>, shape: HeadShape, pos: &PositionTables<'_>, kv: &LayerKv) -> Tensor<3> {
+        let query = rope_heads(self.queries(&x, shape), pos.cos, pos.sin);
+        let (k_all, v_all) = kv.clone().expect("the layer that makes the keys runs first");
+        let (here, there) = (x.device(), k_all.device());
+        if here == there {
+            return self.output(self.attend_all(query, k_all, v_all, shape, pos), None, None, None);
+        }
+        let mask = pos.mask.map(|m| m.clone().to_device(&there));
+        let ctx = self.attend_all(query.to_device(&there), k_all, v_all, shape, &PositionTables { mask: mask.as_ref(), ..*pos });
+        self.output(ctx.to_device(&here), None, None, None)
+    }
+
+    /// The fixed-shape step of [`Self::forward_borrowed`]: `step` is that of
+    /// the cache `kv`, which holds this step's rows already.
+    ///
+    /// # Panics
+    /// An empty cache.
+    #[must_use]
+    pub fn forward_static_borrowed(&self, x: Tensor<3>, shape: HeadShape, step: &super::static_kv::StepInputs, kv: &LayerKv) -> Tensor<3> {
+        let (k, v) = kv.as_ref().expect("the layer that makes the keys runs first");
+        let slots = x.dims()[0];
+        let view = |c: &Tensor<4>| c.clone().narrow(0, 0, slots).narrow(2, 0, step.len);
+        let (here, there) = (x.device(), k.device());
+        let query = self.queries(&x, shape);
+        let query = if here == there { query } else { query.to_device(&there) };
+        let ctx = self.attend_step(rope_heads(query, &step.cos, &step.sin), view(k), view(v), shape, step);
+        self.output(if here == there { ctx } else { ctx.to_device(&here) }, None, None, None)
+    }
+
+    /// The normed queries `[b, nh, t, hd]` of `x`, not turned yet.
+    fn queries(&self, x: &Tensor<3>, shape: HeadShape) -> Tensor<4> {
+        let [b, t, _] = x.dims();
+        let q = super::linear(&self.q_proj, x.clone()).reshape([b, t, shape.num_heads, shape.head_dim]);
+        match &self.q_norm {
+            Some(norm) => qk_norm_forward(norm, q),
+            None => q,
+        }
+        .swap_dims(1, 2)
+    }
+
+    fn k(&self) -> &Linear {
+        self.k_proj.as_ref().expect("a layer with keys of its own")
+    }
+
+    fn v(&self) -> &Linear {
+        self.v_proj.as_ref().expect("a layer with values of its own")
+    }
+
+    /// Turned queries over every cached key `pos` lets them see:
+    /// `[b, t, nh, hd]`.
+    fn attend_all(&self, query: Tensor<4>, k_all: Tensor<4>, v_all: Tensor<4>, shape: HeadShape, pos: &PositionTables<'_>) -> Tensor<4> {
+        let ambient = query.dtype();
+        // Keys no row's window reaches are not scored.
+        let (t, have) = (query.dims()[2], k_all.dims()[2]);
+        let reach = in_reach(t, have - t, pos.window);
+        let near = |x: Tensor<4>| if reach.0 + t < have { x.narrow(2, have - t - reach.0, reach.0 + t) } else { x };
+        let (k_all, v_all) = (near(k_all), near(v_all));
+        let sight = |causal| Sight { causal, window: reach.1.filter(|_| causal), cap: self.score_cap };
         let HeadShape {
             num_heads: nh,
             num_kv_heads: nkv,
@@ -339,32 +474,28 @@ impl GqaAttention {
         // Diagnostic only (`refarith`, off by default): ggml's CPU flash
         // attention arithmetic over an f16 cache, host-side.
         // `[b, t, nh, hd]`: the tensor-core kernel writes it so itself.
-        let ctx = if super::refarith::enabled() {
-            drop(prof_cache);
+        if super::refarith::enabled() {
             super::refarith::flash_attn_f16(query, k_all, v_all, scale).swap_dims(1, 2)
-        } else if let Some(causal) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask) {
-            drop(prof_cache);
+        } else if let Some(sight) = fused_applies(&query, &k_all, pos.mask, pos.causal_mask).map(sight) {
             let _s = crate::prof::scope("fa.fused");
-            if mma_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
-                super::attn_gpu::attention_mma(query, k_all, v_all, scale, causal).cast(ambient)
-            } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, causal) {
-                super::attn_gpu::attention(query, k_all, v_all, scale, causal).cast(ambient).swap_dims(1, 2)
+            if mma_wins(&query, &k_all, &v_all, pos.mask, scale, sight) {
+                super::attn_gpu::attention_mma(query, k_all, v_all, scale, sight).cast(ambient)
+            } else if fused_wins(&query, &k_all, &v_all, pos.mask, scale, sight) {
+                super::attn_gpu::attention(query, k_all, v_all, scale, sight).cast(ambient).swap_dims(1, 2)
             } else {
-                materialised(query, k_all, v_all, pos.mask, scale, nh / nkv, ambient).swap_dims(1, 2)
+                materialised(query, k_all, v_all, pos.mask, scale, sight.cap, nh / nkv, ambient).swap_dims(1, 2)
             }
-        } else if let Some(causal) = host_applies(&query, &k_all, pos.mask, pos.causal_mask)
-            && host_wins(&query, &k_all, &v_all, pos.mask, scale, causal)
+        } else if let Some(sight) = host_applies(&query, &k_all, pos.mask, pos.causal_mask).map(sight)
+            && host_wins(&query, &k_all, &v_all, pos.mask, scale, sight)
         {
-            drop(prof_cache);
             let _s = crate::prof::scope("fa.host");
-            super::attn_host::attention(query, k_all, v_all, scale, causal).swap_dims(1, 2)
+            super::attn_host::attention(query, k_all, v_all, scale, sight).swap_dims(1, 2)
         } else {
             let group = nh / nkv;
             let keys = repeat_kv(k_all, group);
             // The value path computes in the ambient dtype — a no-op cast
             // unless the cache stores f16 (see [`kv_append`]).
             let values = repeat_kv(v_all, group).cast(ambient);
-            drop(prof_cache);
             let _s = crate::prof::scope("fa.scores");
 
             // f32 island: Qwen-class attention logits overflow f16 (max
@@ -373,14 +504,12 @@ impl GqaAttention {
             // reason. Scores + mask + softmax run in f32, the probabilities
             // (all in [0, 1]) return to the ambient dtype for the value
             // matmul. Every cast is a no-op on f32 backends.
-            attend_scaled(query, keys, values, pos.mask, scale, ambient).swap_dims(1, 2)
-        };
-        let _s = crate::prof::scope("fa.out");
-        self.output(ctx, gate, had)
+            attend_scaled(query, keys, values, pos.mask, scale, self.score_cap, ambient).swap_dims(1, 2)
+        }
     }
 
     /// The q/k/v projections of `x` `[b, t, hidden]`, split into heads and
-    /// q/k-normed. Folded projections read the transformed input (once per
+    /// q/k-normed (`raw`: not yet). Folded projections read the transformed input (once per
     /// block).
     fn project(
         &self,
@@ -388,6 +517,8 @@ impl GqaAttention {
         shape: HeadShape,
         had: Option<&LayerHadamard>,
         rope: Option<(&Tensor<4>, &Tensor<4>)>,
+        norm: Option<&RmsNorm>,
+        raw: bool,
     ) -> Projected {
         let [b, t, h] = x.dims();
         let HeadShape {
@@ -403,12 +534,16 @@ impl GqaAttention {
             self.q_norm.is_some() == self.k_norm.is_some(),
             "GQA forward: q_norm and k_norm must be both present or both absent"
         );
-        let xr = had.and_then(|h| h.input_pair(&x));
         let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
-        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f));
-        let together = (one_input && b * t == 1)
-            .then(|| super::linear::linear3([&self.q_proj, &self.k_proj, &self.v_proj], &x.clone().reshape([1, h])))
-            .flatten();
+        let one_input = ![Fold::Q, Fold::K, Fold::V].into_iter().any(|f| folds.has(f)) && b * t == 1;
+        let three = [&self.q_proj, self.k(), self.v()];
+        let framed = norm.filter(|_| one_input).and_then(|n| super::framed_gpu::linear3(three, &x.clone().reshape([1, h]), n));
+        let x = match norm.filter(|_| framed.is_none()) {
+            Some(n) => super::kquant_gpu::rms_norm(n, x),
+            None => x,
+        };
+        let xr = had.and_then(|h| h.input_pair(&x));
+        let together = framed.or_else(|| one_input.then(|| super::linear::linear3(three, &x.clone().reshape([1, h]))).flatten());
         let [q_done, k_done, v_done] = together.map_or([None, None, None], |ys| {
             ys.map(|y| {
                 let out = y.dims()[1];
@@ -430,6 +565,7 @@ impl GqaAttention {
             && !gated
             && cos.dims()[3] == hd
             && x.dtype() == DType::F32
+            && !raw
             && super::heads_gpu::supported(&x.device(), hd)
             && !super::refarith::enabled()
         {
@@ -456,8 +592,8 @@ impl GqaAttention {
             return Projected {
                 query: heads(&self.q_proj, xq, self.q_norm.as_ref(), nh, true),
                 gate: None,
-                keys: heads(&self.k_proj, xk, self.k_norm.as_ref(), nkv, true),
-                values: heads(&self.v_proj, xv, None, nkv, false),
+                keys: heads(self.k(), xk, self.k_norm.as_ref(), nkv, true),
+                values: heads(self.v(), xv, self.v_norm.as_ref(), nkv, false),
                 turned: true,
             };
         }
@@ -482,20 +618,22 @@ impl GqaAttention {
             (q_all.reshape([b, t, nh, hd]), None)
         };
         let query = match &self.q_norm {
-            Some(norm) => qk_norm_forward(norm, query),
-            None => query,
+            Some(norm) if !raw => qk_norm_forward(norm, query),
+            _ => query,
         }
         .swap_dims(1, 2);
-        let keys = k_done.unwrap_or_else(|| super::linear(&self.k_proj, xk)).reshape([b, t, nkv, hd]);
+        let keys = k_done.unwrap_or_else(|| super::linear(self.k(), xk)).reshape([b, t, nkv, hd]);
         let keys = match &self.k_norm {
-            Some(norm) => qk_norm_forward(norm, keys),
-            None => keys,
+            Some(norm) if !raw => qk_norm_forward(norm, keys),
+            _ => keys,
         }
         .swap_dims(1, 2);
-        let values = v_done
-            .unwrap_or_else(|| super::linear(&self.v_proj, xv))
-            .reshape([b, t, nkv, hd])
-            .swap_dims(1, 2);
+        let values = v_done.unwrap_or_else(|| super::linear(self.v(), xv)).reshape([b, t, nkv, hd]);
+        let values = match &self.v_norm {
+            Some(norm) => qk_norm_forward(norm, values),
+            None => values,
+        }
+        .swap_dims(1, 2);
         Projected {
             query,
             gate,
@@ -507,12 +645,13 @@ impl GqaAttention {
 
     /// The attended heads `ctx` `[b, t, nh, hd]` through the output gate
     /// (when present), the folded basis (when `o_proj` is folded) and
-    /// `o_proj`.
+    /// `o_proj`, with `plus` added to the rows.
     fn output(
         &self,
         ctx: Tensor<4>,
         gate: Option<Tensor<4>>,
         had: Option<&LayerHadamard>,
+        plus: Option<Tensor<2>>,
     ) -> Tensor<3> {
         let [b, t, nh, hd] = ctx.dims();
         let ctx = match gate {
@@ -524,7 +663,12 @@ impl GqaAttention {
             Some(h) if h.folds.has(Fold::O) => h.consts.forward(ctx),
             _ => ctx,
         };
-        super::linear(&self.o_proj, ctx)
+        if plus.is_none() {
+            return super::linear(&self.o_proj, ctx);
+        }
+        let y = super::framed_gpu::linear(&self.o_proj, ctx.reshape([b * t, nh * hd]), None, plus);
+        let h = y.dims()[1];
+        y.reshape([b, t, h])
     }
 
     /// Full bidirectional self-attention, no `RoPE` and no cache: the
@@ -558,14 +702,14 @@ impl GqaAttention {
             None => query,
         }
         .swap_dims(1, 2);
-        let keys = super::linear(&self.k_proj, x.clone());
+        let keys = super::linear(self.k(), x.clone());
         let keys = keys.reshape([b, t, nkv, hd]);
         let keys = match &self.k_norm {
             Some(norm) => qk_norm_forward(norm, keys),
             None => keys,
         }
         .swap_dims(1, 2);
-        let values = super::linear(&self.v_proj, x)
+        let values = super::linear(self.v(), x)
             .reshape([b, t, nkv, hd])
             .swap_dims(1, 2);
         let ambient = query.dtype();
@@ -575,6 +719,7 @@ impl GqaAttention {
             repeat_kv(keys, group),
             repeat_kv(values, group),
             mask,
+            self.score_cap,
             ambient,
         );
         super::linear(&self.o_proj, ctx.swap_dims(1, 2).reshape([b, t, nh * hd]))
@@ -599,11 +744,11 @@ impl GqaAttention {
         step: &super::static_kv::StepInputs,
         kv: &mut LayerKv,
     ) -> Tensor<3> {
-        self.forward_static_folded(x, shape, step, kv, None)
+        self.forward_static_folded(x, shape, step, kv, None, super::Around::default())
     }
 
     /// [`Self::forward_static`] with the options of
-    /// [`Self::forward_folded`].
+    /// [`Self::forward_folded`], and what stands `around` the layer.
     ///
     /// # Panics
     ///
@@ -615,6 +760,7 @@ impl GqaAttention {
         step: &super::static_kv::StepInputs,
         kv: &mut LayerKv,
         had: Option<&LayerHadamard>,
+        around: super::Around<'_>,
     ) -> Tensor<3> {
         let [b, t, _h] = x.dims();
         assert_eq!(t, 1, "forward_static: one token per slot");
@@ -629,7 +775,7 @@ impl GqaAttention {
             keys: k_new,
             values: v_new,
             turned: _,
-        } = self.project(x, shape, had, None);
+        } = self.project(x, shape, had, None, around.norm, true);
         // One kernel for RoPE, the KV write and the attention where the
         // accelerator runs it: the same f32 arithmetic as below.
         let all_f32 = [query.dtype(), k_new.dtype(), v_new.dtype(), step.cos.dtype()] == [DType::F32; 4];
@@ -637,16 +783,29 @@ impl GqaAttention {
             && all_f32
             && let Some(cache) = kv.take_if(|(k, _)| super::step_gpu::attention_supported(&k.device(), hd, nh / nkv, k.dtype()))
         {
-            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len);
+            let norms = self.q_norm.as_ref().zip(self.k_norm.as_ref()).map(<[&RmsNorm; 2]>::from);
+            let (ctx, cache) = super::step_gpu::attention_step(query, k_new, v_new, &step.cos, &step.sin, &step.positions, cache, step.len, norms, (step.window, self.score_cap));
             *kv = Some(cache);
-            return self.output(ctx.reshape([b, t, nh, hd]), gate, had);
+            return self.output(ctx.reshape([b, t, nh, hd]), gate, had, around.plus);
         }
-        let query = rope_heads(query, &step.cos, &step.sin);
-        let k_new = rope_heads(k_new, &step.cos, &step.sin);
+        let done = |norm: &Option<RmsNorm>, x: Tensor<4>| match norm {
+            Some(n) => qk_norm_forward(n, x.swap_dims(1, 2)).swap_dims(1, 2),
+            None => x,
+        };
+        let query = rope_heads(done(&self.q_norm, query), &step.cos, &step.sin);
+        let k_new = rope_heads(done(&self.k_norm, k_new), &step.cos, &step.sin);
 
-        let ambient = query.dtype();
         let (keys, values) =
-            super::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows, step.len);
+            super::static_kv::write_and_view(kv, k_new, v_new, &step.write_rows.get(), step.len);
+        let ctx = self.attend_step(query, keys, values, shape, step);
+        self.output(ctx, gate, had, around.plus)
+    }
+
+    /// One turned query a slot, `[b, nh, 1, hd]`, over its step's keys:
+    /// `[b, 1, nh, hd]`.
+    fn attend_step(&self, query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, shape: HeadShape, step: &super::static_kv::StepInputs) -> Tensor<4> {
+        let HeadShape { num_heads: nh, num_kv_heads: nkv, head_dim: hd } = shape;
+        let (b, ambient) = (query.dims()[0], query.dtype());
         // One query token, so each kv head's `group` query heads are the
         // rows of one matmul against that head's keys — no `repeat_kv`.
         // Expanding the cache `group`-fold every step was most of the step's
@@ -663,11 +822,10 @@ impl GqaAttention {
         let scores = query
             .cast(DType::F32)
             .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale)
-            .add(step.mask.clone().cast(DType::F32));
+            .mul_scalar(scale);
+        let scores = soft_cap(scores, self.score_cap).add(step.mask.get().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs.matmul(values.cast(ambient)).reshape([b, t, nh, hd]);
-        self.output(ctx, gate, had)
+        probs.matmul(values.cast(ambient)).reshape([b, 1, nh, hd])
     }
 }
 
@@ -719,6 +877,7 @@ impl GqaAttention {
             .cast(DType::F32)
             .matmul(keys.cast(DType::F32).swap_dims(2, 3))
             .mul_scalar(scale);
+        scores = soft_cap(scores, self.score_cap);
         if let Some(mask) = mask {
             scores = scores.add(mask.clone().cast(DType::F32));
         }
@@ -735,13 +894,23 @@ impl GqaAttention {
     /// [`Self::forward_unrotated`].
     pub fn project_kv(&self, x: Tensor<3>, nkv: usize, hd: usize) -> (Tensor<4>, Tensor<4>) {
         let [b, s, _] = x.dims();
-        let k = super::linear(&self.k_proj, x.clone())
+        let k = super::linear(self.k(), x.clone())
             .reshape([b, s, nkv, hd])
             .swap_dims(1, 2);
-        let v = super::linear(&self.v_proj, x)
+        let v = super::linear(self.v(), x)
             .reshape([b, s, nkv, hd])
             .swap_dims(1, 2);
         (k, v)
+    }
+}
+
+/// How many of `past` cached keys some row of `t` new ones sees through
+/// `window`, and the window where it hides one of those from a row.
+#[must_use]
+pub fn in_reach(t: usize, past: usize, window: Option<usize>) -> (usize, Option<usize>) {
+    match window {
+        Some(w) if past + t > w => (past.min(w.max(1) - 1), (t > 1).then_some(w)),
+        _ => (past, None),
     }
 }
 
@@ -772,12 +941,13 @@ fn materialised(
     v_all: Tensor<4>,
     mask: Option<&Tensor<4>>,
     scale: f32,
+    cap: Option<f32>,
     group: usize,
     ambient: DType,
 ) -> Tensor<4> {
     let keys = repeat_kv(k_all, group);
     let values = repeat_kv(v_all, group).cast(ambient);
-    attend_scaled(query, keys, values, mask, scale, ambient)
+    attend_scaled(query, keys, values, mask, scale, cap, ambient)
 }
 
 /// Bytes of f32 scores one materialised pass may hold: above it the query
@@ -787,9 +957,9 @@ const SCORE_BUDGET_BYTES: usize = 64 << 20;
 
 /// f32 scores, mask, softmax, value matmul over `query` row slices of at
 /// most [`SCORE_BUDGET_BYTES`] of scores each.
-fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, ambient: DType) -> Tensor<4> {
+fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, cap: Option<f32>, ambient: DType) -> Tensor<4> {
     let one = |q: Tensor<4>, m: Option<Tensor<4>>| {
-        let mut scores = q.cast(DType::F32).matmul(keys.clone().cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale);
+        let mut scores = soft_cap(q.cast(DType::F32).matmul(keys.clone().cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale), cap);
         if let Some(m) = m {
             scores = scores.add(m.cast(DType::F32));
         }
@@ -826,21 +996,21 @@ struct Call {
     values: Tensor<4>,
     mask: Option<Tensor<4>>,
     scale: f32,
-    causal: bool,
+    sight: Sight,
 }
 
 impl Call {
     fn fused(&self) -> Tensor<4> {
-        super::attn_gpu::attention(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.causal)
+        super::attn_gpu::attention(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.sight)
     }
 
     fn mma(&self) -> Tensor<4> {
-        super::attn_gpu::attention_mma(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.causal)
+        super::attn_gpu::attention_mma(self.query.clone(), self.keys.clone(), self.values.clone(), self.scale, self.sight)
     }
 
     fn materialised(&self) -> Tensor<4> {
         let group = self.query.dims()[1] / self.keys.dims()[1];
-        materialised(self.query.clone(), self.keys.clone(), self.values.clone(), self.mask.as_ref(), self.scale, group, self.query.dtype())
+        materialised(self.query.clone(), self.keys.clone(), self.values.clone(), self.mask.as_ref(), self.scale, self.sight.cap, group, self.query.dtype())
     }
 
     /// Milliseconds of `f` as `config` (see [`Timer::time`]).
@@ -857,10 +1027,10 @@ impl Call {
 
 /// What a race between attention paths depends on: the head shape, and `t`
 /// and `kv` rounded up to a power of two.
-fn path_shape(kernel: &'static str, query: &Tensor<4>, k_all: &Tensor<4>, masked: bool, causal: bool) -> Shape {
+fn path_shape(kernel: &'static str, query: &Tensor<4>, k_all: &Tensor<4>, masked: bool, sight: Sight) -> Shape {
     let [b, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
-    let dims = [b, nh, nkv, hd, t.next_power_of_two(), kv.next_power_of_two(), usize::from(causal), usize::from(masked)];
+    let dims = [b, nh, nkv, hd, t.next_power_of_two(), kv.next_power_of_two(), sight.code(), usize::from(masked)];
     Shape { kernel, device: format!("{:?}", query.device()), dims }
 }
 
@@ -869,14 +1039,14 @@ fn path_shape(kernel: &'static str, query: &Tensor<4>, k_all: &Tensor<4>, masked
 fn path_wins(
     shape: &Shape,
     (query, k_all, v_all, mask): (&Tensor<4>, &Tensor<4>, &Tensor<4>, Option<&Tensor<4>>),
-    (scale, causal): (f32, bool),
+    (scale, sight): (f32, Sight),
     default: bool,
     race: fn(&Call, &Timer<'_>) -> Option<(Config, f64)>,
 ) -> bool {
     if let Some(c) = super::launch::known(shape) {
         return c[0] == 1;
     }
-    let call = Call { query: query.clone(), keys: k_all.clone(), values: v_all.clone(), mask: mask.cloned(), scale, causal };
+    let call = Call { query: query.clone(), keys: k_all.clone(), values: v_all.clone(), mask: mask.cloned(), scale, sight };
     let (c, _) = super::launch::pick(shape, || [u32::from(default), 0, 0], &|t| race(&call, t), || {
         let [b, nh, t, _] = query.dims();
         // Scores and probabilities, and as much again to compute them.
@@ -893,7 +1063,7 @@ fn path_wins(
 /// (prefill) calls of a model whose judge accepted `gpu-prefill-half`.
 /// Raced once per machine and (device, head shape, power-of-two `t` and `kv`),
 /// best of three; a non-finite output never wins. The f32 path until then.
-fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
+fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
     let [_, _, t, hd] = query.dims();
     if t < 16 || !super::attn_gpu::mma_supported(&query.device(), hd) || !crate::flex::switches::half_prefill_on() {
         return false;
@@ -902,9 +1072,9 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
     if crate::flex::switches::half_prefill_forced() {
         return true;
     }
-    let shape = path_shape("attention-mma-v2", query, k_all, mask.is_some(), causal);
-    path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), false, |c, t| {
-        let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.causal);
+    let shape = path_shape("attention-mma-v2", query, k_all, mask.is_some(), sight);
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), false, |c, t| {
+        let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.sight);
         // NaN or overflow anywhere makes the f32 sum non-finite.
         let finite = c.mma().abs().sum().into_data().convert::<f32>().try_into_vec::<f32>().is_ok_and(|v| v.first().is_some_and(|x| x.is_finite()));
         if !finite {
@@ -913,7 +1083,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
         let tm = c.time(t, [1, 0, 0], || c.mma())?;
         let tf = c.time(t, [0, 0, 0], || if exact_fused { c.fused() } else { c.materialised() })?;
         if crate::auto::trace_on() {
-            let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.causal).dims;
+            let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.sight).dims;
             eprintln!("auto: attention t~{} kv~{} hd {} group {}: mma {tm:.3} ms vs {} f32 {tf:.3} ms", d[4], d[5], d[3], d[1] / d[2], if exact_fused { "fused" } else { "materialised" });
         }
         Some(([u32::from(tm < tf), 0, 0], tm.min(tf)))
@@ -925,17 +1095,17 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
 /// of three each. The fused kernel until then: it computes the same f32
 /// attention, and it is one kernel to compile where the other path is several
 /// matmuls to tune.
-fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    let shape = path_shape("attention-path-v1", query, k_all, mask.is_some(), causal);
-    path_wins(&shape, (query, k_all, v_all, mask), (scale, causal), true, |c, t| {
+fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
+    let shape = path_shape("attention-path-v1", query, k_all, mask.is_some(), sight);
+    path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, |c, t| {
         // Quality first, judged against an exact (f64, host) reference on
         // sampled rows: the fused path races only if it is as good as or
         // better than the materialised path on those rows. (The materialised
         // path is not the reference: its CUDA matmuls may run TF32, which on
         // large attention logits moves outputs by percent.)
         let (mat_out, fused_out) = (c.materialised(), c.fused().cast(c.query.dtype()));
-        let (err_f, err_m) = sampled_errors(&c.query, &c.keys, &c.values, &fused_out, &mat_out, c.scale, c.causal);
-        let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.causal).dims;
+        let (err_f, err_m) = sampled_errors(&c.query, &c.keys, &c.values, &fused_out, &mat_out, c.scale, c.sight);
+        let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.sight).dims;
         if !(err_f <= err_m * 1.05 + 1e-6) {
             if crate::auto::trace_on() {
                 eprintln!("auto: attention t~{} kv~{}: fused rejected, sampled rel err {err_f:.2e} vs materialised {err_m:.2e}", d[4], d[5]);
@@ -980,13 +1150,13 @@ fn host_applies(query: &Tensor<4>, k_all: &Tensor<4>, mask: Option<&Tensor<4>>, 
 /// `t` and `kv`, causal, threads, f32 or f16 cache). The verdict persists like the k-quant
 /// route's (not when the machine was busy), so a later process does not
 /// race at its first prompt of a shape.
-fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, causal: bool) -> bool {
-    type Key = ([usize; 4], usize, usize, bool, usize, bool);
+fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
+    type Key = ([usize; 4], usize, usize, usize, usize, bool);
     static MACHINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<Key, bool>>> = std::sync::OnceLock::new();
     let [b, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
-    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), causal, rayon::current_num_threads(), k_all.dtype() == DType::F16);
+    let key: Key = ([b, nh, nkv, hd], t.next_power_of_two(), kv.next_power_of_two(), sight.code(), rayon::current_num_threads(), k_all.dtype() == DType::F16);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(&w) = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return w;
@@ -997,7 +1167,7 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
         MACHINE.get_or_init(crate::persist::cpu_fingerprint),
         key.1,
         key.2,
-        u8::from(causal),
+        key.3,
         key.4,
         if key.5 { "-half" } else { "" }
     );
@@ -1010,10 +1180,10 @@ fn host_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Opti
         return *cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(key).or_insert(w);
     }
     let group = nh / nkv;
-    let mat = || materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, group, ambient);
-    let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, causal);
+    let mat = || materialised(query.clone(), k_all.clone(), v_all.clone(), mask, scale, sight.cap, group, ambient);
+    let host = || super::attn_host::attention(query.clone(), k_all.clone(), v_all.clone(), scale, sight);
     let (mat_out, host_out) = (mat(), host());
-    let (err_h, err_m) = sampled_errors(query, k_all, v_all, &host_out, &mat_out, scale, causal);
+    let (err_h, err_m) = sampled_errors(query, k_all, v_all, &host_out, &mat_out, scale, sight);
     let w = if as_exact(err_h, err_m) {
         let (mut th, mut tm) = (f64::MAX, f64::MAX);
         for _ in 0..3 {
@@ -1070,7 +1240,7 @@ fn sampled_errors(
     a: &Tensor<4>,
     b: &Tensor<4>,
     scale: f32,
-    causal: bool,
+    sight: Sight,
 ) -> (f64, f64) {
     let [_, nh, t, hd] = query.dims();
     let [_, nkv, kv, _] = k_all.dims();
@@ -1087,19 +1257,21 @@ fn sampled_errors(
         let h = (s * 7 + s / nh) % nh;
         let i = if t == 1 { 0 } else { (s * (t - 1)) / (n - 1).max(1) };
         let kh = h / group;
-        let visible = if causal { past + i + 1 } else { kv };
+        let visible = sight.keys(past + i, kv);
+        let first = visible.start;
         let qrow = &q[(h * t + i) * hd..][..hd];
-        let scores: Vec<f64> = (0..visible)
+        let scores: Vec<f64> = visible
             .map(|j| {
                 let krow = &k[(kh * kv + j) * hd..][..hd];
                 qrow.iter().zip(krow).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum::<f64>() * f64::from(scale)
             })
+            .map(|x| sight.cap.map_or(x, |c| f64::from(c) * (x / f64::from(c)).tanh()))
             .collect();
         let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let w: Vec<f64> = scores.iter().map(|&x| (x - mx).exp()).collect();
         let den: f64 = w.iter().sum();
         for d in 0..hd {
-            let exact = w.iter().enumerate().map(|(j, &wj)| wj * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / den;
+            let exact = w.iter().enumerate().map(|(j, &wj)| wj * f64::from(v[(kh * kv + first + j) * hd + d])).sum::<f64>() / den;
             let o = (h * t + i) * hd + d;
             peak = peak.max(exact.abs());
             ea = ea.max((f64::from(oa[o]) - exact).abs());
@@ -1447,9 +1619,10 @@ fn attend(
     keys: Tensor<4>,
     values: Tensor<4>,
     mask: Option<&Tensor<4>>,
+    cap: Option<f32>,
     ambient: DType,
 ) -> Tensor<4> {
     let hd = query.dims()[3];
     let scale = 1.0 / f32_from_usize(hd).sqrt();
-    attend_scaled(query, keys, values, mask, scale, ambient)
+    attend_scaled(query, keys, values, mask, scale, cap, ambient)
 }
