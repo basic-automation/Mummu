@@ -1657,7 +1657,7 @@ mod tests {
                 let route = moe_route(two(&logits, &device), k, renorm);
                 let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
-                for c in [[1u32, 1u32], [4, 2], [8, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])) {
+                for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 8]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])) {
                     *cube_impl::FORCE.lock().unwrap() = Some(c);
                     let got = experts(&router, [&g, &u, &d], x.clone(), k, renorm, Around { norm: n, plus: Some(plus.clone()) }).map(host);
                     *cube_impl::FORCE.lock().unwrap() = None;
@@ -1665,6 +1665,11 @@ mod tests {
                         assert!((a - b).abs() <= 1e-4 * scale, "{ne} experts {c:?} [{i}]: {a} for {b}");
                     }
                 }
+                // Nothing is checked on the card: a choice over NaNs has to
+                // stay inside the banks.
+                let nan = two(&vec![f32::NAN; inp], &device);
+                let got = host(experts(&router, [&g, &u, &d], nan, k, renorm, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
+                assert!(got.iter().all(|v| v.is_nan()));
             }
         }
     }
@@ -1694,7 +1699,7 @@ mod tests {
             };
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
-        let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
+        let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 8]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
         for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
