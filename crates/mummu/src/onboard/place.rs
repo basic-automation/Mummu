@@ -2119,7 +2119,9 @@ mod tests {
             }
             for most in [PIECE, widest_piece()] {
                 let reserve = reserve(&g, IDLE_CTX, most, &host, 0);
-                *lock(&g) = Some(State { piece: most, reserve, ..state([1.0; 2]) });
+                let mut st = state([1.0; 2]);
+                (st.piece, st.reserve) = (most, reserve);
+                *lock(&g) = Some(st);
                 for (len, past) in [(65, 0), (most, 0), (most + 1, 0), (1024, 1024), (IDLE_CTX, 0), (347, 3072)] {
                     for free in [0, 1 << 24, u64::MAX] {
                         let fed = g.piece_within(len, past, free);
