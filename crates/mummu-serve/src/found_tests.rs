@@ -64,8 +64,8 @@ impl Gguf {
         v.iter().for_each(|i| out.extend(i.to_le_bytes()));
         self
     }
-    /// With F32 `tensors` of small made-up values.
-    fn file(self, tensors: &[(String, Vec<u64>)]) -> Vec<u8> {
+    /// With F32 `tensors` of small made-up values: other ones for each `seed`.
+    fn file(self, tensors: &[(String, Vec<u64>)], seed: u64) -> Vec<u8> {
         let (mut table, mut data) = (Vec::new(), Vec::<u8>::new());
         for (i, (name, dims)) in tensors.iter().enumerate() {
             data.resize(data.len().next_multiple_of(32), 0);
@@ -76,7 +76,17 @@ impl Gguf {
             table.extend((data.len() as u64).to_le_bytes());
             for k in 0..dims.iter().product::<u64>() {
                 let small = f32::from(u8::try_from((k * 7 + i as u64 * 13) % 11).expect("small"));
-                let v = if name.ends_with("norm.weight") { 1.0 } else { (small - 5.0) * 0.02 };
+                let v = if name.ends_with("norm.weight") {
+                    1.0
+                } else if seed == 0 {
+                    (small - 5.0) * 0.02
+                } else {
+                    // splitmix64, so that no two rows are alike.
+                    let mut z = (seed << 40 | (i as u64) << 24 | k).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    (f32::from(u16::try_from((z ^ (z >> 31)) >> 48).expect("16 bits")) / 65535.0 - 0.5) * 0.5
+                };
                 data.extend(v.to_le_bytes());
             }
         }
@@ -94,55 +104,84 @@ impl Gguf {
 
 /// A two-layer model with llama's tensors, called `arch` by its header.
 fn model(arch: &str, template: Option<&str>) -> Vec<u8> {
-    // Every byte's own token, so any text encodes; then the special ones.
-    let mut tokens: Vec<String> = ('!'..='~').map(String::from).collect();
-    tokens.extend(["Ġ", "Ċ"].map(String::from));
-    tokens.extend(SPECIAL.map(String::from));
-    assert_eq!(tokens.len(), VOCAB);
-    let types: Vec<i32> = (0..VOCAB).map(|i| if i < VOCAB - SPECIAL.len() { 1 } else { 3 }).collect();
-    let k = |s: &str| format!("{arch}.{s}");
-    let id = |t: &str| u32::try_from(tokens.iter().position(|x| x == t).expect("a token")).expect("small");
-    let mut g = Gguf::default()
-        .str("general.architecture", arch)
-        .int(&k("block_count"), 2)
-        .int(&k("embedding_length"), 32)
-        .int(&k("feed_forward_length"), 64)
-        .int(&k("attention.head_count"), 2)
-        .int(&k("attention.head_count_kv"), 1)
-        .int(&k("context_length"), 512)
-        .float(&k("attention.layer_norm_rms_epsilon"), 1e-6)
-        .float(&k("rope.freq_base"), 1e4)
-        .str("tokenizer.ggml.model", "gpt2")
-        .str("tokenizer.ggml.pre", "qwen2")
-        .int("tokenizer.ggml.bos_token_id", id("<s>"))
-        .int("tokenizer.ggml.eos_token_id", id("</s>"))
-        .strs("tokenizer.ggml.tokens", &tokens)
-        .ints("tokenizer.ggml.token_type", &types)
-        .strs("tokenizer.ggml.merges", &[]);
-    if let Some(t) = template {
-        g = g.str("tokenizer.chat_template", t);
+    Make::seeded(0).model(arch, template)
+}
+
+/// What sets one [`model`] apart from another of the same shape.
+#[derive(Clone, Copy)]
+struct Make {
+    /// Of its weights.
+    seed: u64,
+    /// Its ordinary tokens in the opposite order.
+    reversed: bool,
+    pooling: Option<u32>,
+    /// Of its feed-forward layers. From 2048 on it is served from a pack.
+    width: u32,
+}
+
+impl Make {
+    const fn seeded(seed: u64) -> Self {
+        Self { seed, reversed: false, pooling: None, width: 64 }
     }
-    let mut tensors = vec![
-        ("token_embd.weight".to_owned(), vec![32, VOCAB as u64]),
-        ("output_norm.weight".to_owned(), vec![32]),
-        ("output.weight".to_owned(), vec![32, VOCAB as u64]),
-    ];
-    for l in 0..2 {
-        for (name, dims) in [
-            ("attn_norm", vec![32]),
-            ("ffn_norm", vec![32]),
-            ("attn_q", vec![32, 32]),
-            ("attn_k", vec![32, 16]),
-            ("attn_v", vec![32, 16]),
-            ("attn_output", vec![32, 32]),
-            ("ffn_gate", vec![32, 64]),
-            ("ffn_up", vec![32, 64]),
-            ("ffn_down", vec![64, 32]),
-        ] {
-            tensors.push((format!("blk.{l}.{name}.weight"), dims));
+
+    fn model(self, arch: &str, template: Option<&str>) -> Vec<u8> {
+        // Every byte's own token, so any text encodes; then the special ones.
+        let mut tokens: Vec<String> = ('!'..='~').map(String::from).collect();
+        tokens.extend(["Ġ", "Ċ"].map(String::from));
+        if self.reversed {
+            tokens.reverse();
         }
+        tokens.extend(SPECIAL.map(String::from));
+        assert_eq!(tokens.len(), VOCAB);
+        let types: Vec<i32> = (0..VOCAB).map(|i| if i < VOCAB - SPECIAL.len() { 1 } else { 3 }).collect();
+        let k = |s: &str| format!("{arch}.{s}");
+        let id = |t: &str| u32::try_from(tokens.iter().position(|x| x == t).expect("a token")).expect("small");
+        let mut g = Gguf::default()
+            .str("general.architecture", arch)
+            .int(&k("block_count"), 2)
+            .int(&k("embedding_length"), 32)
+            .int(&k("feed_forward_length"), self.width)
+            .int(&k("attention.head_count"), 2)
+            .int(&k("attention.head_count_kv"), 1)
+            .int(&k("context_length"), 512)
+            .float(&k("attention.layer_norm_rms_epsilon"), 1e-6)
+            .float(&k("rope.freq_base"), 1e4)
+            .str("tokenizer.ggml.model", "gpt2")
+            .str("tokenizer.ggml.pre", "qwen2")
+            .int("tokenizer.ggml.bos_token_id", id("<s>"))
+            .int("tokenizer.ggml.eos_token_id", id("</s>"))
+            .strs("tokenizer.ggml.tokens", &tokens)
+            .ints("tokenizer.ggml.token_type", &types)
+            .strs("tokenizer.ggml.merges", &[]);
+        if let Some(t) = template {
+            g = g.str("tokenizer.chat_template", t);
+        }
+        if let Some(kind) = self.pooling {
+            g = g.int(&k("pooling_type"), kind);
+        }
+        let mut tensors = vec![
+            ("token_embd.weight".to_owned(), vec![32, VOCAB as u64]),
+            ("output_norm.weight".to_owned(), vec![32]),
+            ("output.weight".to_owned(), vec![32, VOCAB as u64]),
+        ];
+        let width = u64::from(self.width);
+        for l in 0..2 {
+            for (name, dims) in [
+                ("attn_norm", vec![32]),
+                ("ffn_norm", vec![32]),
+                ("attn_q", vec![32, 32]),
+                ("attn_k", vec![32, 16]),
+                ("attn_v", vec![32, 16]),
+                ("attn_output", vec![32, 32]),
+                ("ffn_gate", vec![32, width]),
+                ("ffn_up", vec![32, width]),
+                ("ffn_down", vec![width, 32]),
+            ] {
+                tensors.push((format!("blk.{l}.{name}.weight"), dims));
+            }
+        }
+        g.file(&tensors, self.seed)
     }
-    g.file(&tensors)
 }
 
 /// A models folder served on the CPU, put away with the test.
@@ -165,7 +204,13 @@ impl Folder {
     fn put(&self, name: &str, bytes: &[u8]) {
         let dir = self.root.path().join(name);
         std::fs::create_dir_all(&dir).expect("folder");
-        std::fs::write(dir.join("whatever.gguf"), bytes).expect("file");
+        // As a download or a copy ends: under its name all at once.
+        std::fs::write(dir.join("whatever.gguf.part"), bytes).expect("file");
+        std::fs::rename(dir.join("whatever.gguf.part"), dir.join("whatever.gguf")).expect("in place");
+    }
+    fn packs(&self, name: &str) -> usize {
+        let there = std::fs::read_dir(self.root.path().join(name)).expect("folder").flatten();
+        there.filter(|e| e.path().join("manifest.json").is_file()).count()
     }
     fn find(&self, name: &str) -> ModelSpec {
         let m = crate::manager_of(self.root.path());
@@ -277,23 +322,117 @@ async fn without_a_template_it_completes_and_does_not_chat() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
     let f = Folder::new("refused").await;
-    f.put("smol", &model("smollm3", None));
+    // The first is a name of the catalogue's.
+    let names = ["qwen3-4b-q4km", "smol"];
+    for name in names {
+        f.put(name, &model("smollm3", None));
+    }
     let why = "layers without rotary positions";
     let (_, listed) = native("/api/models", None).await;
     let listed: Value = serde_json::from_str(&listed).expect("json");
-    assert_eq!(listed["refused"][0]["name"], "smol");
-    assert!(listed["refused"][0]["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
-    for (status, e) in [
-        native("/api/chat", Some(ask("smol"))).await,
-        ollama("/api/chat", Some(ask("smol"))).await,
-        ollama("/v1/chat/completions", Some(ask("smol"))).await,
-        ollama("/api/show", Some(json!({"model": "smol"}))).await,
-        ollama("/api/embed", Some(json!({"model": "smol", "input": "x"}))).await,
-    ] {
-        assert!(status == 400 && e.contains(why), "{status} {e}");
+    for (i, name) in names.into_iter().enumerate() {
+        assert_eq!(listed["refused"][i]["name"], name);
+        assert!(listed["refused"][i]["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
+        for (status, e) in [
+            native("/api/chat", Some(ask(name))).await,
+            ollama("/api/chat", Some(ask(name))).await,
+            ollama("/v1/chat/completions", Some(ask(name))).await,
+            ollama("/api/show", Some(json!({"model": name}))).await,
+            ollama("/api/embed", Some(json!({"model": name, "input": "x"}))).await,
+        ] {
+            assert!(status == 400 && e.contains(why), "{name}: {status} {e}");
+        }
     }
+    // What the name downloads is still there to be downloaded.
+    assert!(crate::manager_of(f.root.path()).pullable("qwen3-4b-q4km").is_ok());
     let (status, e) = ollama("/api/pull", Some(json!({"model": "nobody-has-this"}))).await;
     assert!(status == 404 && e.contains("models folder"), "{status} {e}");
+}
+
+/// The text `model` answers with, greedily.
+async fn answer(model: &str, json: bool) -> String {
+    let mut body = json!({"model": model, "prompt": "Hi there", "stream": false, "options": {"temperature": 0, "num_predict": 12}});
+    if json {
+        body["format"] = json!("json");
+    }
+    let (status, said) = ollama("/api/generate", Some(body)).await;
+    assert_eq!(status, 200, "{said}");
+    serde_json::from_str::<Value>(&said).expect("json")["response"].as_str().expect("text").to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_file_is_not_answered_from_the_old_ones_pack() {
+    let f = Folder::new("repacked").await;
+    let [old, new] = [1, 2].map(|seed| Make { width: 2048, ..Make::seeded(seed) }.model(ARCH, Some(TEMPLATE)));
+    assert_eq!(old.len(), new.len(), "nothing but the weights tells them apart");
+    f.put("new", &new);
+    let want = answer("new", false).await;
+    f.put("m", &old);
+    let before = answer("m", false).await;
+    assert_ne!(before, want, "the two models differ");
+    assert_eq!(f.packs("m"), 1, "it is served from a pack");
+    assert!(engine::unload_all());
+    f.put("m", &new);
+    assert_eq!(answer("m", false).await, want);
+    assert_eq!(f.packs("m"), 2, "the old pack is kept");
+    // And back: the pack it had is still its own.
+    assert!(engine::unload_all());
+    f.put("m", &old);
+    assert_eq!(answer("m", false).await, before);
+    assert_eq!(f.packs("m"), 2, "nothing was imported again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_replaced_under_a_resident_model_is_loaded_for_the_next_request() {
+    let f = Folder::new("replaced").await;
+    let (old, new) = (Make::seeded(1).model(ARCH, Some(TEMPLATE)), Make::seeded(2).model(ARCH, Some(TEMPLATE)));
+    f.put("new", &new);
+    let want = answer("new", false).await;
+    f.put("m", &old);
+    assert_ne!(answer("m", false).await, want);
+    // Another file beside it changes nothing about the model.
+    std::fs::write(f.root.path().join("m/notes.json"), b"{}").expect("file");
+    let loads = test_support::loads();
+    answer("m", false).await;
+    assert_eq!(test_support::loads(), loads, "still resident");
+    f.put("m", &new);
+    assert_eq!(answer("m", false).await, want);
+    assert_eq!(test_support::loads(), loads + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_replaced_under_a_resident_embedder_is_loaded_for_the_next_request() {
+    let f = Folder::new("embedder").await;
+    let make = |seed| Make { pooling: Some(1), ..Make::seeded(seed) }.model(ARCH, None);
+    let vector = |model: &'static str| async move {
+        let (status, said) = ollama("/api/embed", Some(json!({"model": model, "input": "Hi there"}))).await;
+        assert_eq!(status, 200, "{said}");
+        let said: Value = serde_json::from_str(&said).expect("json");
+        serde_json::from_value::<Vec<f32>>(said["embeddings"][0].clone()).expect("a vector")
+    };
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+    f.put("new", &make(2));
+    let want = vector("new").await;
+    f.put("m", &make(1));
+    assert!(!near(&vector("m").await, &want), "the two models differ");
+    f.put("m", &make(2));
+    assert!(near(&vector("m").await, &want));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn json_mode_reads_the_vocabulary_of_the_file_that_is_there() {
+    let f = Folder::new("vocabulary").await;
+    let old = Make::seeded(1).model(ARCH, Some(TEMPLATE));
+    let new = Make { reversed: true, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
+    f.put("new", &new);
+    let want = answer("new", true).await;
+    f.put("m", &old);
+    answer("m", true).await;
+    // Nothing else of the old file is left.
+    assert!(engine::unload_all());
+    std::fs::remove_dir_all(f.root.path().join("m")).expect("removed");
+    f.put("m", &new);
+    assert_eq!(answer("m", true).await, want);
 }
 
 /// The prompt is what the file's template writes; a family's renderer is

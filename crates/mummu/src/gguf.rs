@@ -725,7 +725,7 @@ impl GgufFile {
     /// Tensor `name`'s payload as a window of the memory-mapped file: no
     /// read, no copy (the page cache holds the only copy). One map per
     /// payload file, shared by every tensor and every loader in the process
-    /// while any window is alive.
+    /// while any window is alive. A file put in its place is mapped anew.
     ///
     /// # Errors
     ///
@@ -733,7 +733,7 @@ impl GgufFile {
     /// [`GgufError::Io`] when the payload file cannot be opened or mapped,
     /// or is shorter than the table claims.
     pub fn tensor_mapped(&self, name: &str) -> Result<crate::nn::kquant::Blocks, GgufError> {
-        static MAPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Weak<memmap2::Mmap>>>> = std::sync::OnceLock::new();
+        static MAPS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (crate::source::Stamp, std::sync::Weak<memmap2::Mmap>)>>> = std::sync::OnceLock::new();
         let index = self.tensor_index(name).ok_or_else(|| GgufError::BadValue {
             path: self.path.display().to_string(),
             key: name.to_string(),
@@ -748,7 +748,8 @@ impl GgufFile {
         let io = |source: std::io::Error| GgufError::Io { path: payload_path.display().to_string(), source };
         let map = {
             let mut maps = MAPS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(m) = maps.get(&payload_path).and_then(std::sync::Weak::upgrade) {
+            let now = crate::source::Stamp::at(&payload_path);
+            if let Some(m) = maps.get(&payload_path).filter(|(then, _)| Some(*then) == now).and_then(|(_, m)| m.upgrade()) {
                 m
             } else {
                 let file = File::open(&payload_path).map_err(io)?;
@@ -756,7 +757,10 @@ impl GgufFile {
                 // a model built from it is alive (the same contract as
                 // llama.cpp's mmap load).
                 let m = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
-                maps.insert(payload_path.clone(), std::sync::Arc::downgrade(&m));
+                // Of the file that was mapped, whatever the path leads to
+                // by now. It keeps its inode while the map lives.
+                let mapped = crate::source::Stamp::of(&file.metadata().map_err(io)?);
+                maps.insert(payload_path.clone(), (mapped, std::sync::Arc::downgrade(&m)));
                 m
             }
         };
@@ -1969,6 +1973,29 @@ pub(crate) mod tests {
             // Metadata comes from the richest shard, not shard order.
             assert_eq!(f.architecture(), Some("qwen4exp"));
         });
+    }
+
+    /// The old file's windows stay what they were; the new file's are its own.
+    #[test]
+    fn a_file_put_in_a_mapped_ones_place_is_mapped_anew() {
+        let dir = std::env::temp_dir().join(format!("mummu-gguf-remap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("m.gguf");
+        // One size and one time, as two files written within a tick have.
+        let time = std::time::SystemTime::now();
+        let put = |v: f32| {
+            let payload: Vec<u8> = std::iter::repeat_n(v.to_le_bytes(), 8).flatten().collect();
+            let bytes = TestGguf::new().tensor("a.weight", &[8], 0, 0).build_with_payload(&payload);
+            std::fs::write(dir.join("m.part"), bytes).unwrap();
+            File::options().write(true).open(dir.join("m.part")).unwrap().set_modified(time).unwrap();
+            std::fs::rename(dir.join("m.part"), &path).unwrap();
+            GgufFile::open(&path).unwrap().tensor_mapped("a.weight").unwrap()
+        };
+        let old = put(1.0);
+        let new = put(2.0);
+        assert_eq!((&old[..4], &new[..4]), (&1f32.to_le_bytes()[..], &2f32.to_le_bytes()[..]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

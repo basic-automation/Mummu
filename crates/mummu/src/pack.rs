@@ -39,6 +39,7 @@ use mummu_num::trunc_i8;
 
 use crate::gguf::{GgufFile, GgufTensorInfo};
 use crate::quant::QuantPolicy;
+use crate::source::SourceId;
 // `scheme()` is an extension trait: the ladder lives in `mummu-mix`, which
 // has no burn dependency, so the burn binding is bolted on here.
 use crate::quant::SchemeExt;
@@ -174,6 +175,10 @@ pub struct Manifest {
     pub version: u32,
     pub source_file: String,
     pub source_bytes: u64,
+    /// The file it was made from. Absent on packs from before it was kept
+    /// (see [`find`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceId>,
     pub architecture: String,
     pub precisions: Vec<Precision>,
     pub tensors: Vec<TensorEntry>,
@@ -690,6 +695,7 @@ pub fn import_gguf(
     map: &dyn Fn(&GgufTensorInfo) -> Option<ImportAction>,
     mut on_progress: impl FnMut(usize, usize, &str),
 ) -> Result<Manifest, String> {
+    let source = source_of(gguf_path);
     let f = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     copy_header(gguf_path, out_dir, f.data_offset)?;
@@ -779,8 +785,12 @@ pub fn import_gguf(
         w.file.get_ref().sync_all().map_err(|e| e.to_string())?;
     }
 
+    if source_of(gguf_path) != source {
+        return Err(format!("{} changed while its pack was made", gguf_path.display()));
+    }
     let manifest = Manifest {
         version: PACK_VERSION,
+        source: Some(source),
         source_file: gguf_path
             .file_name()
             .map_or_else(String::new, |n| n.to_string_lossy().into_owned()),
@@ -792,6 +802,84 @@ pub fn import_gguf(
     };
     write_manifest(out_dir, &manifest)?;
     Ok(manifest)
+}
+
+fn source_of(gguf_path: &Path) -> SourceId {
+    SourceId::of(&[gguf_path.to_path_buf()])
+}
+
+/// Where a model's pack is in its folder.
+const CURRENT: &str = "pack";
+/// The packs of files that were in the folder before: `pack.of-<source>`.
+const ASIDE: &str = "pack.of-";
+
+/// The pack made from `gguf_path` in `model_dir`, if there is one: the
+/// current one, or one set aside when its file was replaced and now is back.
+///
+/// A pack from before [`Manifest::source`] was kept is compared with the
+/// file itself ([`Pack::holds`]), and gets its id when it is the file's.
+/// One that is not stays where it is, for [`make_current`] to set aside.
+///
+/// # Errors
+///
+/// When the current pack cannot be opened or read (see [`Pack::open`]), or
+/// one that was set aside cannot be moved back.
+pub fn find(model_dir: &Path, gguf_path: &Path) -> Result<Option<PathBuf>, String> {
+    let (dir, wanted) = (model_dir.join(CURRENT), source_of(gguf_path));
+    if Pack::is_pack(&dir) {
+        let mut pack = Pack::uncached(&dir)?;
+        let its = match &pack.manifest.source {
+            Some(s) => *s == wanted,
+            None => {
+                let holds = pack.holds(gguf_path)?;
+                if holds {
+                    pack.manifest.source = Some(wanted.clone());
+                    // Without it the pack is compared again next time.
+                    if let Err(e) = pack.save_manifest() {
+                        eprintln!("[mummu] {}: its source could not be noted: {e}", dir.display());
+                    }
+                }
+                holds
+            }
+        };
+        if its {
+            return Ok(Some(dir));
+        }
+    }
+    let aside = std::fs::read_dir(model_dir).into_iter().flatten().flatten().map(|e| e.path()).find(|p| {
+        p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(ASIDE))
+            && Pack::is_pack(p)
+            && Pack::uncached(p).is_ok_and(|k| k.manifest.source.as_ref() == Some(&wanted))
+    });
+    aside.map(|p| make_current(&p, model_dir)).transpose()
+}
+
+/// Make the pack at `from` the current one of `model_dir`. The one that was
+/// is not deleted, it took long to make and its file may come back: it is
+/// set aside, and the log says where.
+///
+/// # Errors
+///
+/// When either cannot be moved.
+pub fn make_current(from: &Path, model_dir: &Path) -> Result<PathBuf, String> {
+    let dir = model_dir.join(CURRENT);
+    if dir.exists() {
+        let source = Pack::uncached(&dir).ok().and_then(|p| p.manifest.source);
+        let name = format!("{ASIDE}{}", source.as_ref().map_or("unknown", SourceId::short));
+        let aside = (1..)
+            .map(|n| model_dir.join(if n == 1 { name.clone() } else { format!("{name}-{n}") }))
+            .find(|p| !p.exists())
+            .expect("some name is free");
+        std::fs::rename(&dir, &aside).map_err(|e| format!("set {} aside: {e}", dir.display()))?;
+        eprintln!(
+            "[mummu] the pack in {} was made from another file: kept as {} ({:.1} GB), which can be deleted if that file is not coming back",
+            model_dir.display(),
+            aside.display(),
+            mummu_num::f64_from_u64(crate::manage::dir_size(&aside)) / 1e9
+        );
+    }
+    std::fs::rename(from, &dir).map_err(|e| format!("finalize pack: {e}"))?;
+    Ok(dir)
 }
 
 /// Add the native ternary level ([`Precision::Q2`]) to a pack imported
@@ -1059,6 +1147,13 @@ impl Pack {
     /// When `manifest.json` cannot be read or parsed, or declares a pack
     /// version other than [`PACK_VERSION`].
     pub fn open(dir: &Path) -> Result<Self, String> {
+        let mut pack = Self::uncached(dir)?;
+        pack.disk_cache = crate::diskcache::managed(dir);
+        Ok(pack)
+    }
+
+    /// [`Self::open`] without the disk cache in front.
+    fn uncached(dir: &Path) -> Result<Self, String> {
         let json = std::fs::read_to_string(dir.join("manifest.json"))
             .map_err(|e| format!("read manifest: {e}"))?;
         let manifest: Manifest =
@@ -1084,9 +1179,47 @@ impl Pack {
                 manifest.precisions.insert(0, Precision::Q2);
             }
         }
-        let mut pack = Self::new(dir.to_path_buf(), manifest);
-        pack.disk_cache = crate::diskcache::managed(dir);
-        Ok(pack)
+        Ok(Self::new(dir.to_path_buf(), manifest))
+    }
+
+    /// Was this pack made from the file at `gguf_path`? For packs that do
+    /// not say so themselves: the size and the whole header are compared,
+    /// and the values of the last matrices, a layer's worth. (Matrices the
+    /// FFN partitioner reordered are left out.)
+    fn holds(&self, gguf_path: &Path) -> Result<bool, String> {
+        const MATRICES: usize = 8;
+        let f = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
+        let header = std::fs::read(self.dir.join("header.gguf")).map_err(|e| format!("read header: {e}"))?;
+        let mut same = vec![0u8; header.len()];
+        let mut file = std::fs::File::open(gguf_path).map_err(|e| e.to_string())?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        if len != self.manifest.source_bytes || header.len() as u64 != f.data_offset || file.read_exact(&mut same).is_err() || same != header {
+            return Ok(false);
+        }
+        let moved: Vec<&String> = self.manifest.ffn_partition.iter().flat_map(|p| p.names.iter().flatten()).collect();
+        let matrices = self.manifest.tensors.iter().rev().filter(|e| e.role == Role::Linear && !moved.contains(&&e.name));
+        for e in matrices.take(MATRICES) {
+            let &[inp, out] = e.shape.as_slice() else { return Ok(false) };
+            let want = f.read_tensor_f32(&e.name).map_err(|e| e.to_string())?;
+            let got = self.read_f32(e)?;
+            if want.len() != inp * out || got.len() != want.len() {
+                return Ok(false);
+            }
+            let want = transpose(&want, out, inp);
+            // Float levels are the file's values; what only has integer ones
+            // is ternary, which Q8 keeps to a third of a percent.
+            let (mut off, mut all) = (0f64, 0f64);
+            for (a, b) in want.iter().zip(&got) {
+                off += f64::from(a - b).powi(2);
+                all += f64::from(*a).powi(2);
+            }
+            let slack = if e.precisions.contains_key(&Precision::F32) { 0.0 } else { 0.01 };
+            let close = off.sqrt() <= slack * all.sqrt();
+            if !close {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Total blob bytes read through this pack so far. Counted at
@@ -1777,6 +1910,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// A pack from before its source was kept: taken over when it is the
+    /// file's, left alone when the file is another one, also of the same
+    /// size and header; and a pack set aside is found when its file is back.
+    #[test]
+    fn a_pack_is_found_by_the_file_it_was_made_from() {
+        let _serial = crate::progress::test_serial();
+        for levels in [&Precision::ALL[..], &[Precision::Q4, Precision::Q8]] {
+            let (root, gguf, _) = ternary_fixture("source");
+            let make = |to: &str| {
+                import_gguf(&gguf, &root.join(to), levels, &|i| Some(fixture_action(i)), |_, _, _| {}).expect("imports");
+                root.join(to)
+            };
+            let forget = |dir: &Path| {
+                let mut p = Pack::open(dir).expect("opens");
+                assert_eq!(p.manifest.source.take(), Some(source_of(&gguf)));
+                p.save_manifest().expect("saved");
+            };
+            let noted = |dir: &Path| Pack::open(dir).expect("opens").manifest.source;
+            let first = std::fs::read(&gguf).expect("read");
+
+            assert_eq!(find(&root, &gguf), Ok(None));
+            let dir = make("pack");
+            assert_eq!(find(&root, &gguf), Ok(Some(dir.clone())));
+            forget(&dir);
+            assert_eq!(noted(&dir), None);
+            assert_eq!(find(&root, &gguf), Ok(Some(dir.clone())));
+            assert_eq!(noted(&dir), Some(source_of(&gguf)));
+
+            // One value of the last matrix, as a fine-tune would.
+            forget(&dir);
+            let mut other = first.clone();
+            let at = other.len() - 4;
+            other[at..].copy_from_slice(&90f32.to_le_bytes());
+            std::fs::write(&gguf, &other).expect("written");
+            assert_eq!(find(&root, &gguf), Ok(None));
+            assert!(Pack::is_pack(&dir) && noted(&dir).is_none(), "left as it was");
+
+            assert_eq!(make_current(&make("pack.importing"), &root), Ok(dir.clone()));
+            assert_eq!(find(&root, &gguf), Ok(Some(dir.clone())));
+            assert!(Pack::is_pack(&root.join("pack.of-unknown")), "kept");
+            // The one set aside with its source known comes back with it.
+            let second = source_of(&gguf);
+            std::fs::write(&gguf, &first).expect("written");
+            assert_eq!(find(&root, &gguf), Ok(None));
+            make_current(&make("pack.importing"), &root).expect("current");
+            std::fs::write(&gguf, &other).expect("written");
+            assert_eq!(find(&root, &gguf), Ok(Some(dir.clone())));
+            assert_eq!(noted(&dir), Some(second));
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     /// The exact ternary encoder refuses anything it cannot reproduce bit
     /// for bit — a lossy Q2 must be impossible to store — and its codes
     /// survive the 2-bit packing, sign included.
@@ -1846,6 +2031,7 @@ mod tests {
 
         let manifest = Manifest {
             version: PACK_VERSION,
+            source: None,
             source_file: "t.gguf".into(),
             source_bytes: 0,
             architecture: "test".into(),
@@ -2040,6 +2226,7 @@ mod tests {
         q8w.file.flush().unwrap();
         let manifest = Manifest {
             version: PACK_VERSION,
+            source: None,
             source_file: String::new(),
             source_bytes: 0,
             architecture: "test".into(),
