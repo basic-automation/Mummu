@@ -13,7 +13,8 @@
 //! with every product in launches of its own (`framed_gpu::without`), as
 //! `llama-perplexity -c 512` counts it (512-token chunks, the second half of
 //! each scored). `resume=<text>[:chunks]`: how far a prompt's last logits move
-//! when it goes on from a kept state, against reading it whole again.
+//! when it goes on from a kept state, against reading it whole again; first
+//! what the card holds for a 4096-token prompt's state beside its own size.
 
 use std::time::Instant;
 
@@ -94,6 +95,18 @@ fn resumes(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, c
         let sum = v.iter().map(|x| f64::from(x - peak).exp()).sum::<f64>().ln();
         v.iter().map(|x| f64::from(x - peak) - sum).collect::<Vec<_>>()
     };
+    let used = || {
+        dev.sync().expect("the card answers");
+        mummu::backend::transient_in_use(dev)
+    };
+    // Twice: the first also makes what every later prompt finds made.
+    for _ in 0..2 {
+        let (before, mut cache) = (used(), g.new_cache());
+        g.forward_advance(&body[..body.len().min(4096)], 0, &mut cache, dev);
+        if let (Some(a), Some(b)) = (before, used()) {
+            println!("RESUME held after {} tokens: {} bytes, the state is {}", body.len().min(4096), b.saturating_sub(a), cache.bytes());
+        }
+    }
     let len = 499;
     let cuts: [(&str, &[usize]); 9] = [("whole", &[]), ("whole", &[]), ("whole", &[]), ("whole", &[]), ("461", &[461]), ("461", &[461]), ("449,461", &[449, 461]), ("256", &[256]), ("498", &[498])];
     let mut sums = vec![0f64; cuts.len()];
