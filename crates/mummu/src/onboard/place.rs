@@ -12,6 +12,8 @@
 //!   goes to the device, nothing is measured. Else each class of parts and
 //!   rows is timed for real ([`Rates`]; saved for this model on this
 //!   machine) and the cheapest plan of whole rows is applied.
+//!   On a machine too busy for that, one made by size alone fills the card
+//!   until [`retime`] finds a quiet moment.
 //! - [`arms`] and [`set_arm`] let auto race that plan against the others,
 //!   those that split rows among them, end to end.
 //! - [`after_request`] follows the traffic: it folds the measured use in and
@@ -68,6 +70,9 @@ const SETTLED: Duration = Duration::from_secs(600);
 /// without a failure before the room one asked for is halved.
 const RECENT: usize = 8;
 
+/// How often [`retime`] looks whether the machine is quiet.
+const ASKED: Duration = Duration::from_secs(60);
+
 /// Which graph a trunk part is of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Of {
@@ -107,6 +112,11 @@ pub struct State {
     /// Per class; empty when everything fitted and nothing was timed.
     rates: Vec<Rates>,
     cross_s: f64,
+    /// [`Self::rates`] are [`guesses`]: the machine was too busy to time
+    /// anything. [`retime`] replaces them.
+    guessed: bool,
+    /// When [`retime`] last looked at the load.
+    asked: Option<Instant>,
     /// The most room a timing was tried in: it is not tried again in less.
     tried: u64,
     usage: Usage,
@@ -709,9 +719,12 @@ fn crossing(hidden: usize, device: &Device, host: &Device) -> f64 {
 /// home, in part and whole, as far as there is room. What could not be timed
 /// stays [`Rates::UNKNOWN`] in that respect and is never planned.
 ///
+/// `stop` is asked between two weights; whether it never said so. Stopped,
+/// the rates are part old and part new.
+///
 /// # Errors
 /// Weights could not be read onto the host.
-fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usize]) -> Result<(), String> {
+fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usize], stop: &dyn Fn() -> bool) -> Result<bool, String> {
     let device = st.device.clone();
     let host = crate::backend::cpu_device();
     let (t, hosted) = (st.parts.len(), st.hosted());
@@ -766,7 +779,7 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     }
     if hosted {
         st.rates = rates;
-        return Ok(());
+        return Ok(true);
     }
     if !entering.is_empty() {
         st.cross_s = crossing(g.hidden, &device, &host);
@@ -790,7 +803,12 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
     } else {
         links.iter().map(|l| (Some(l.part), l.row)).collect()
     };
+    let mut whole = true;
     for (part, row) in steps {
+        if stop() {
+            whole = false;
+            break;
+        }
         let new_row = row.is_some_and(|r| sample.contains(&r));
         // The part at every level it is timed at; at any for its row's sake.
         let mut at: Vec<(u16, usize)> = part.filter(|&p| parts[p].0 == Of::Main).map_or_else(Vec::new, |p| {
@@ -866,7 +884,69 @@ fn measure(g: &mut Graph, st: &mut State, rows: &[Row], room: u64, which: &[usiz
         rates[rows[i].class] = Rates { host_s: if home < f64::MAX { home * b } else { 0.0 }, full_s: if there < f64::MAX { there * b } else { f64::MAX }, ..Rates::UNKNOWN };
     }
     st.rates = rates;
-    Ok(())
+    Ok(whole)
+}
+
+/// Bytes of weights a second the host and a card read, about, and the seconds
+/// of a crossing: what a plan goes by when the machine is too busy to time
+/// anything. What matters is that the card is by far the faster, so that it is
+/// filled, with what a token reads most of first.
+const GUESSED_BPS: [f64; 2] = [1e10, 1e11];
+const GUESSED_CROSS_S: f64 = 2e-5;
+
+/// Rates by size alone, a class each. `gather[i]`: item `i` only looks rows up
+/// in a table, which costs a token next to nothing on either side.
+fn guesses(rows: &[Row], gather: &[bool]) -> Vec<Rates> {
+    let [home, there] = GUESSED_BPS;
+    let mut out = Vec::new();
+    let mut set = |c: usize, bytes: f64, k: f64| {
+        if out.len() <= c {
+            out.resize(c + 1, Rates::UNKNOWN);
+        }
+        let at = |bps: f64| bytes / bps;
+        out[c] = Rates { host_s: k * at(home), full_s: k * at(there), mixed: [2.0 * GUESSED_CROSS_S, at(there), at(home)] };
+    };
+    for (i, r) in rows.iter().enumerate() {
+        let read = |b: u64| if gather.get(i).copied().unwrap_or(false) { 1.0 } else { b as f64 };
+        set(r.class, read(r.unit_bytes), r.k as f64);
+        r.levels.iter().for_each(|l| set(l.class, read(l.bytes), 1.0));
+    }
+    out
+}
+
+/// Go by [`guesses`] until [`retime`].
+fn guess(g: &mut Graph, st: &mut State) {
+    let gather: Vec<bool> = st
+        .parts
+        .clone()
+        .iter()
+        .map(|(of, p)| p.table.is_none() && graph_of(g, *of).is_some_and(|h| h.nodes[p.nodes.clone()].iter().all(|n| matches!(n.block, Block::Embed(_)))))
+        .collect();
+    (st.rates, st.cross_s, st.guessed) = (guesses(&st.rows, &gather), GUESSED_CROSS_S, true);
+    eprintln!("[mummu] placement: the machine is too busy to time anything, the card is filled by size until it is quiet");
+}
+
+/// Is somebody else at work, on the CPUs or on `device`? This process has
+/// nothing running there when it asks.
+fn others_at_work(device: &Device) -> bool {
+    /// Percent of the last second. A desktop's own drawing stays below it.
+    const CARD: u32 = 40;
+    #[cfg(test)]
+    if crate::auto::LOAD.get().is_some() {
+        return crate::auto::machine_busy();
+    }
+    crate::auto::machine_busy() || (!crate::backend::is_flex(device) && on_nvidia(device) && crate::vram::utilization().is_some_and(|u| u.gpu > CARD))
+}
+
+/// Is `device` the card the driver's readings are of?
+fn on_nvidia(device: &Device) -> bool {
+    crate::backend::runtime_name(device) == "cuda" || crate::backend::inventory().gpus.first().is_some_and(|g| g.name.contains("NVIDIA"))
+}
+
+/// Were two crossings timed on one machine? Of all timings they follow the
+/// load most: 1.14 ms beside other work, 0.015 without.
+fn alike(a: f64, b: f64) -> bool {
+    a.max(b) <= 2.0 * a.min(b) + 1e-5
 }
 
 fn median(mut s: Vec<f64>) -> f64 {
@@ -951,7 +1031,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
 }
 
 fn rates_key(id: &str, device: &Device) -> String {
-    format!("place-rates-v9-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
+    format!("place-rates-v10-{id}-{}-{}", crate::persist::cpu_fingerprint(), side(device))
 }
 
 /// The accelerator as saved things are keyed by it, or the host.
@@ -1032,24 +1112,103 @@ fn know_rates(g: &mut Graph, st: &mut State, room: u64) -> Result<(), String> {
         (st.rates, st.cross_s) = (s.rates, s.cross_s);
     }
     let which = st.unknown(room);
-    if which.is_empty() || (st.tried > 0 && room <= st.tried && !which.iter().any(|&c| st.rates.get(c).is_none_or(|r| r.host_s <= 0.0))) {
+    let never = which.iter().any(|&c| st.rates.get(c).is_none_or(|r| r.host_s <= 0.0));
+    if which.is_empty() || (st.tried > 0 && room <= st.tried && !never) {
         return Ok(());
     }
+    // On the host alone only the levels of one part are weighed, and other
+    // work slows them alike.
+    if !st.hosted() && others_at_work(&st.device) {
+        if never {
+            guess(g, st);
+        }
+        return Ok(());
+    }
+    let before = (st.rates.clone(), st.cross_s);
+    if !time_and_save(g, st, room, &which, &|| false)? && !st.hosted() {
+        (st.rates, st.cross_s) = before;
+        if never {
+            guess(g, st);
+        }
+    }
+    Ok(())
+}
+
+/// [`measure`] what `which` names; saved, and `true`, when nobody was at work
+/// beside it from its start to its end and `stop` did not end it. Timings
+/// taken beside other work were once saved because it paused where the load
+/// was read: a card said to be 35 times slower than it is stayed empty for
+/// every load from then on.
+///
+/// # Errors
+/// As [`measure`].
+fn time_and_save(g: &mut Graph, st: &mut State, room: u64, which: &[usize], stop: &dyn Fn() -> bool) -> Result<bool, String> {
     st.tried = room.max(1);
     let rows = st.items();
-    let quiet = !crate::spec::machine_busy();
-    measure(g, st, &rows, room, &which)?;
+    let (device, hidden) = (st.device.clone(), g.hidden);
+    let cross = || (!crate::backend::is_flex(&device)).then(|| crossing(hidden, &device, &crate::backend::cpu_device()));
+    let (watch, first) = (crate::spec::LoadWatch::start(), cross());
+    if !measure(g, st, &rows, room, which, stop)? {
+        return Ok(false);
+    }
+    let same = match (first, cross()) {
+        // A test says itself how busy the machine is.
+        #[cfg(test)]
+        _ if crate::auto::LOAD.get().is_some() => true,
+        (Some(a), Some(b)) => alike(a, b) && (st.cross_s <= 0.0 || alike(a, st.cross_s)),
+        _ => true,
+    };
+    let quiet = same && !crate::auto::was_busy(&watch) && !crate::auto::machine_busy();
     for (c, r) in st.rates.iter().enumerate().filter(|(c, _)| which.contains(c)) {
         let ms = |s: f64| if s < f64::MAX { format!("{:.3} ms", s * 1e3) } else { "not timed (no room)".into() };
         eprintln!("[mummu] placement: weights of kind {c}: {} at home, {} on the accelerator, from {} in part", ms(r.host_s), ms(r.full_s), ms(r.mixed[0]));
     }
     // Only what was timed is saved as known: the rest is UNKNOWN there too,
-    // and the next load with the room for it times it. What was timed beside
-    // other work serves this load alone.
-    if quiet && !crate::spec::machine_busy() {
-        write(&key, &Saved { classes: st.classes(), rates: st.rates.clone(), cross_s: st.cross_s });
+    // and the next load with the room for it times it.
+    if quiet {
+        write(&rates_key(&st.id, &st.device), &Saved { classes: st.classes(), rates: st.rates.clone(), cross_s: st.cross_s });
     }
-    Ok(())
+    Ok(quiet)
+}
+
+/// Does `g` run where a guess put it, for want of a quiet moment, and is it
+/// time to look for one ([`retime`])?
+#[must_use]
+pub fn retime_due(g: &Graph) -> bool {
+    lock(g).as_ref().is_some_and(|s| s.guessed && s.asked.is_none_or(|t| t.elapsed() >= ASKED))
+}
+
+/// For a graph nobody wants now that was placed while the machine was busy:
+/// once it is quiet, looking once a minute, time its weights and place it by
+/// that. Whether it did, and weights moved. `stop` is asked between two
+/// weights; stopped, or no longer quiet, the graph goes on as it was. The
+/// timing takes everything off the card first, so what waits for the model
+/// then waits for one row's timing and the upload.
+pub fn retime(g: &mut Graph, stop: &dyn Fn() -> bool) -> bool {
+    with(g, |g, st| {
+        if !st.guessed || st.racing.is_some() || st.asked.is_some_and(|t| t.elapsed() < ASKED) {
+            return false;
+        }
+        st.asked = Some(Instant::now());
+        let Some(room) = st.room().filter(|_| !others_at_work(&st.device)) else { return false };
+        g.decode_session.clear();
+        let (rates, cross_s, held) = (std::mem::take(&mut st.rates), st.cross_s, st.held.clone());
+        (st.cross_s, st.guessed) = (0.0, false);
+        let which = st.unknown(room);
+        let done = time_and_save(g, st, room, &which, stop);
+        if matches!(done, Ok(true)) {
+            served(replan(g, st, None, room));
+            st.say();
+            return true;
+        }
+        if let Err(e) = done {
+            eprintln!("[mummu] placement: {e}");
+        }
+        (st.rates, st.cross_s, st.guessed) = (rates, cross_s, true);
+        served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
+        false
+    })
+    .unwrap_or(false)
 }
 
 /// Decide where `g`'s weights run and put them there (module docs). `g` was
@@ -1151,6 +1310,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         rows,
         rates: Vec::new(),
         cross_s: 0.0,
+        guessed: false,
+        asked: None,
         tried: 0,
         unsaved: 0,
         arm: Arm::Host,
@@ -1511,7 +1672,7 @@ pub fn recovering() -> bool {
 /// empties it, and what never got memory is dropped with `f`'s result. A tune
 /// that was asked to stop ([`crate::init::checkpoint`]) is no failure: it
 /// unwinds on, once the device is done with what it was given.
-pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
+pub(crate) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
@@ -1550,6 +1711,30 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
         }
         (Ok(()), None) => Err("nothing ran".into()),
     }
+}
+
+/// Wait for what `device` was given, and stop here if some of it failed.
+///
+/// # Panics
+/// With the device's error. What was to be written then never was: a recording
+/// that goes on from it takes whatever that memory held for expert ids and
+/// reads outside its buffers, which no process recovers from.
+pub(crate) fn landed(device: &Device) {
+    if let Err(e) = Device::sync(device) {
+        panic!("{e}");
+    }
+}
+
+/// How often a decode step, or setting one up, runs in all when the card has
+/// no memory for it: more goes free before each, and the last records nothing.
+pub(crate) const TRIES: usize = 4;
+
+/// Does the error of a failed [`attempt`] say that memory was missing? What
+/// ran behind a failed allocation reports the state it left the device in. A
+/// device that failed for good does not come back.
+pub(crate) fn short_of_memory(e: &str) -> bool {
+    let of = |s: &[&str]| s.iter().any(|s| e.contains(s));
+    of(&["out of device memory", "failed to reserve", "OutOfMemory", "OUT_OF_MEMORY", "invalid state"]) && !of(&["ILLEGAL_ADDRESS", "LAUNCH_FAILED"])
 }
 
 /// An allocation failed inside a forward: send experts home, the ones that
@@ -1592,7 +1777,8 @@ pub const KNOB: &str = "placement";
 /// Is there anything for auto to race: did something have to stay home?
 #[must_use]
 pub fn arms(g: &Graph) -> usize {
-    if split(g) { RACED.len() } else { 0 }
+    // Plans made of guesses are not worth a race that is saved.
+    if split(g) && !lock(g).as_ref().is_some_and(|s| s.guessed) { RACED.len() } else { 0 }
 }
 
 /// Solve arm `s` for the race's room and apply it.
@@ -2075,6 +2261,98 @@ mod tests {
         assert_eq!(rates_of(&[], 8.0), Rates::UNKNOWN);
     }
 
+    /// By size alone the card is filled: the trunk first, of which a token
+    /// reads every byte, then experts; a table only looked up in stays home.
+    #[test]
+    fn a_guessed_plan_fills_the_card() {
+        let part = |mib: u64, class| Row { unit_bytes: mib << 20, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let row = Row { unit_bytes: 2 << 20, units: 256, k: 8, class: 2, calls: 1.0, uses: None, levels: Vec::new() };
+        // A table, then four layers of a part and a row of experts each.
+        let mut rows = vec![part(500, 0)];
+        rows.extend((0..4).map(|_| part(40, 1)));
+        rows.extend((0..4).map(|_| row.clone()));
+        let links: Vec<Link> = (0..5).map(|i| Link { part: i, row: (i > 0).then_some(i + 4) }).collect();
+        let rates = guesses(&rows, &[true, false, false, false, false]);
+        assert!(rates.iter().all(|r| r.host_s > 0.0 && r.full_s < r.host_s && r.mixed[0] < f64::MAX));
+        for room in [700u64, 1200, 1700].map(|m| m << 20) {
+            let p = Problem { rows: &rows, links: &links, cross_s: GUESSED_CROSS_S, rooms: &[room] };
+            // The arm a model without a saved race gets.
+            let plan = p.solve(RACED[0], &rates);
+            let held = plan::held_bytes(&plan.rows, &rows, 0);
+            assert!(held <= room && held * 10 >= room * 8, "{} of {} MiB", held >> 20, room >> 20);
+            assert!(plan.rows[1..5].iter().all(Option::is_some), "the whole trunk but the table");
+            assert_eq!(plan.rows[0], None);
+        }
+    }
+
+    /// What tonight's bad file said of a crossing, against a quiet one.
+    #[test]
+    fn crossings_tell_a_quiet_timing_from_a_busy_one() {
+        assert!(alike(15e-6, 16e-6) && alike(20e-6, 45e-6));
+        assert!(!alike(15e-6, 1.143e-3) && !alike(1.143e-3, 15e-6));
+    }
+
+    /// Loaded beside other work a model is placed by size, and nothing is
+    /// saved of it; on a quiet machine it is timed and placed again. Asked to
+    /// stop it stays as it was.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    #[cfg(feature = "cuda")]
+    fn gpu_a_model_placed_on_a_busy_machine_is_placed_again_when_it_is_quiet() {
+        struct Quiet;
+        impl Drop for Quiet {
+            fn drop(&mut self) {
+                crate::auto::LOAD.set(None);
+            }
+        }
+        let _quiet = Quiet;
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        let id = format!("busy-place-{}", std::process::id());
+        let path = Toy::routed().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+        let g = &mut stored.graph;
+        let logits = |g: &Graph| {
+            use crate::models::CausalLm as _;
+            g.forward(&[3, 14, 15], 0, &mut g.new_cache(), &card).into_data().convert::<f32>().try_into_vec::<f32>().expect("read back")
+        };
+        let all: u64 = {
+            let mut m = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+            place(&mut m.graph, &format!("{id}-all"), &card).expect("placed");
+            held(&m.graph).expect("placed")
+        };
+        let saved = || read::<Saved>(&rates_key(&id, &card)).is_some();
+        crate::auto::LOAD.set(Some(1.0));
+        place_within(g, &id, &card, all * 3 / 4).expect("placed");
+        assert!(retime_due(g) && !saved(), "nothing was timed");
+        // A crossing costs more than the card saves on a toy of 100 KB.
+        with(g, |g, st| {
+            st.cross_s = 1e-12;
+            let room = st.room().expect("a card");
+            replan(g, st, Some(Arm::Mixed), room).expect("placed again");
+        });
+        assert!(retime_due(g) && !saved(), "still by the guesses");
+        let before = held(g).expect("placed");
+        assert!(before > 0 && before <= all * 3 / 4, "{before} of {all} bytes");
+        assert_eq!(arms(g), 0, "no race of guessed plans");
+        let want = logits(g);
+        let near = |g: &Graph| {
+            let got = logits(g);
+            let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
+        };
+        assert!(!retime(g, &|| false), "still busy");
+        assert!(!retime_due(g), "it looks once a minute");
+        let again = |g: &mut Graph| with(g, |_, st| st.asked = None);
+        crate::auto::LOAD.set(Some(0.0));
+        again(g);
+        assert!(!retime(g, &|| true), "stopped");
+        assert_eq!((held(g), saved()), (Some(before), false), "as it was");
+        near(g);
+        again(g);
+        assert!(retime(g, &|| false) && saved() && !lock(g).as_ref().expect("placed").guessed, "timed and saved");
+        near(g);
+    }
+
     /// Every timed pass over a row starts with the host's caches emptied: the
     /// passes ask for the same experts, a decode between two visits does not
     /// (Qwen3.6-35B was given rows in part that cost more than at home).
@@ -2197,6 +2475,8 @@ mod tests {
             level: source::EXACT,
             rates: vec![Rates { full_s: 1e-3, host_s: 2e-3, ..Rates::UNKNOWN }],
             cross_s: 1e-5,
+            guessed: false,
+            asked: None,
             tried: 0,
             usage: Usage::default(),
             unsaved: 0,
