@@ -358,7 +358,9 @@ impl Graph {
 
     /// [`Self::run_pieces`] a layer at a time: every piece goes up to the next
     /// routed experts, then the rows of all of them go through those together,
-    /// and on. The same math in another order (a node's state still meets the
+    /// and on. Those rows are more than the piece the reserve is made for
+    /// ([`super::place::piece`]), so before anything turns this on the reserve
+    /// has to count them: Qwen4-35B ran out of card memory here. The same math in another order (a node's state still meets the
     /// tokens in theirs). An expert that is not on the card works at home or
     /// is copied there for a batch, and its share of a batch grows with it:
     /// piece after piece, a long prompt would send for the same experts once
@@ -480,14 +482,18 @@ impl Graph {
             return t;
         }
         super::place::make_room(self, past + t);
+        self.piece_within(t, past, crate::vram::available_on(device).map_or(0, |m| m / 2))
+    }
+
+    /// [`Self::prefill_chunk`] where `free` bytes may be taken.
+    pub(super) fn piece_within(&self, t: usize, past: usize, free: u64) -> usize {
         let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
-        // Beside weights that did not all fit, a piece is no larger than the
-        // reserve is made for: a larger one takes more, the reserve grows to
-        // what it took, and the next one finds that room free and grows too
-        // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
-        let most = if super::place::split(self) { super::place::PIECE } else { t };
+        // A piece is no larger than the reserve is made for: a larger one
+        // takes more, the reserve grows to what it took, and the next one
+        // finds that room free and grows too (Qwen4-35B: from 2.5 to 5.2 GB,
+        // three layers' experts).
+        let most = super::place::piece(self).unwrap_or(t);
         if t <= most && bytes(t) <= free {
             return t;
         }
