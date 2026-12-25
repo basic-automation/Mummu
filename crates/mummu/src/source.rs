@@ -98,9 +98,16 @@ fn content(path: &Path) -> String {
 fn digest(f: &mut (impl Read + Seek), len: u64, head: u64) -> std::io::Result<String> {
     let mut h = Sha256::new();
     h.update(len.to_le_bytes());
+    let mut chunk = vec![0u8; 1 << 20];
     let mut add = |at: u64, bytes: u64| -> std::io::Result<()> {
         f.seek(SeekFrom::Start(at))?;
-        std::io::copy(&mut f.by_ref().take(bytes), &mut h).map(|_| ())
+        let mut from = f.by_ref().take(bytes);
+        loop {
+            match from.read(&mut chunk)? {
+                0 => return Ok(()),
+                n => h.update(&chunk[..n]),
+            }
+        }
     };
     if len <= head + WINDOWS * WINDOW {
         add(0, len)?;
