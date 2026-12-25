@@ -480,13 +480,23 @@ fn race(m: &mut Loaded) {
         }
     }
     use mummu::nn::launch;
-    if m.racing.is_empty() && !launch::waiting() {
+    let guessed = place::retime_due(&m.lm.graph);
+    if m.racing.is_empty() && !launch::waiting() && !guessed {
         return;
     }
     RACING.store(true, std::sync::atomic::Ordering::SeqCst);
     let _done = Done;
     if super::Wanted::any() {
         return;
+    }
+    // Where its weights are comes first: what follows is timed on that.
+    if guessed && super::Wanted::nobody_for(QUIET) {
+        let _work = crate::sysmon::DeviceWork::enter();
+        super::decoder::release();
+        if mummu::home::HOME.run(|| place::retime(&mut m.lm.graph, &super::Wanted::any)) {
+            weights_moved(m);
+            return;
+        }
     }
     if launch::waiting() {
         let room = free_for_new(m.backend);
