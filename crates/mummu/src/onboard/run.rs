@@ -867,7 +867,13 @@ impl Graph {
                 }
                 // Spliced rows are already primal: the table's restore is skipped.
                 Block::Rotate { inverse: true, .. } if spliced && ni > 0 && matches!(self.nodes[ni - 1].block, Block::Embed(_)) => arg(0),
-                Block::Embed(e) => crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device())),
+                Block::Embed(e) => {
+                    if let (Exec::Dynamic { ids, .. }, Modality::CausalLm) = (&*cx, self.modality) {
+                        let far = ids.iter().find(|&&i| usize::try_from(i).map_or(true, |i| i >= self.vocab));
+                        assert!(far.is_none(), "token {} has no row in a table of {}", far.unwrap_or(&0), self.vocab);
+                    }
+                    crate::nn::kquant::embed(e, token_ids(cx, &e.weight.val().device()))
+                }
                 Block::LayerRows(r) => {
                     let ids = token_ids(cx, &r.table.weight.val().device());
                     r.forward(arg(0), ids)

@@ -70,6 +70,14 @@ pub struct Facts {
     /// The bounds of its attention scores and of its logits, when the header
     /// does not say (`attn_logit_softcapping`, `final_logit_softcapping`).
     pub caps: [Option<f32>; 2],
+    /// The epsilon of norms that only divide by the root mean square, when the
+    /// header has none.
+    pub rms_eps: Option<f64>,
+    /// The rotary base when the header has none (`rope.freq_base`).
+    pub theta: f32,
+    /// A header that says nothing of its rotation leaves this out as well:
+    /// positions are divided by the first in the sizes with so many layers.
+    pub stretch: Option<(f64, &'static [usize])>,
     /// The epsilon of norms that remove the mean, when the header has none.
     pub layer_eps: Option<f64>,
     /// A file with fewer layers than its header counts runs each more than
@@ -89,7 +97,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
     }
 }
 
@@ -118,6 +126,10 @@ pub fn facts(arch: &str) -> Facts {
             space_before: false,
             windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
             scores_by_share: Some(62),
+            // Files from before the converters wrote these.
+            rms_eps: Some(1e-6),
+            theta: 1_000_000.0,
+            stretch: Some((8.0, &[34, 48, 62])),
             ..d
         },
         "gemma2" => Facts {
