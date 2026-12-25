@@ -1250,7 +1250,7 @@ pub fn gemm_q4n_f32(w: &PackedQ4, x: &[f32], m: usize, out: &mut [f32]) {
 #[must_use]
 pub fn calibrate_split() -> u8 {
     static CAL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *CAL.get_or_init(|| {
+    *crate::init::once(&CAL, || {
         if !vnni_available() {
             return 0; // scalar path; nothing to choose between
         }

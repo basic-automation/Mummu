@@ -1483,17 +1483,16 @@ impl Graph {
     /// trunk verifies exactly anyway. Made once per graph, on the host
     /// only (`None` elsewhere, or for a tied or already-quantized head).
     pub fn draft_head(&self) -> Option<Tensor<2>> {
-        self.draft_head
-            .get_or_init(|| {
-                let w = self.nodes.iter().find_map(|n| match &n.block {
-                    // A native k-quant head is already the small form.
-                    Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
-                    _ => None,
-                })?;
-                (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
-                    .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
-            })
-            .clone()
+        crate::init::once(&self.draft_head, || {
+            let w = self.nodes.iter().find_map(|n| match &n.block {
+                // A native k-quant head is already the small form.
+                Block::Head(Head::Linear(l)) if crate::nn::kquant::site(&l.weight.id).is_none() => Some(l.weight.val()),
+                _ => None,
+            })?;
+            (w.dtype() == burn::tensor::DType::F32 && crate::backend::is_flex(&w.device()) && crate::nn::packed_gemv_enabled())
+                .then(|| crate::quant::quantize_weight(crate::quant::QuantPolicy::Q4, w))
+        })
+        .clone()
     }
 
     /// The whole of `head` as one weight.
