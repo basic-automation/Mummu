@@ -428,7 +428,8 @@ mod cube_impl {
     /// This lane's share of `x · w[row]` over `un` steps of blocks from `b`
     /// on, every load of them (weights, `x`, `gamma`) before the first
     /// multiply. `N`: floats per load of `x` and `gamma`; every decoded run
-    /// of 4 values starts at a multiple of 4.
+    /// of 4 values starts at a multiple of 4. `tail`: some of them lie past
+    /// the row's `nb` blocks and count nothing; the row's last is read there.
     #[cube]
     #[allow(clippy::too_many_arguments)]
     fn blocks<N: Size>(
@@ -438,10 +439,12 @@ mod cube_impl {
         row_w: usize,
         xrow: usize,
         b: usize,
+        nb: usize,
         sq: &mut Array<f32>,
         #[comptime] code: u32,
         #[comptime] un: u32,
         #[comptime] norm: u32,
+        #[comptime] tail: bool,
     ) -> f32 {
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
@@ -456,7 +459,12 @@ mod cube_impl {
         let mut gs = Array::<f32>::new(all);
         #[unroll]
         for u in 0..comptime!(un as usize) {
-            let bb = b + u * bps;
+            let mut bb = b + u * bps;
+            let mut counts = 1.0f32;
+            if comptime!(tail) {
+                counts = select(bb < nb, 1.0f32, 0.0f32);
+                bb = usize::min(bb, nb - 1);
+            }
             let mut v = Array::<f32>::new(nv);
             let mut pos = Array::<usize>::new(nv);
             decode(w, row_w + bb * bw, t, &mut v, &mut pos, code);
@@ -490,6 +498,9 @@ mod cube_impl {
             #[unroll]
             for i in 0..nv {
                 vals[u * nv + i] = v[i];
+                if comptime!(tail) {
+                    xs[u * nv + i] *= counts;
+                }
             }
         }
         let mut acc = 0.0f32;
@@ -533,12 +544,15 @@ mod cube_impl {
         let mut acc = 0.0f32;
         let mut b = usize::cast_from(UNIT_POS_X) / lpb;
         while b + (un - 1) * bps < nb {
-            acc += blocks::<N>(w, x, gamma, row_w, xrow, b, sq, code, unroll, norm);
+            acc += blocks::<N>(w, x, gamma, row_w, xrow, b, nb, sq, code, unroll, norm, false);
             b += un * bps;
         }
-        while b < nb {
-            acc += blocks::<N>(w, x, gamma, row_w, xrow, b, sq, code, 1u32, norm);
-            b += bps;
+        // What is left in one more step: block by block each would wait for
+        // the card's memory in turn.
+        if comptime!(unroll > 1) {
+            if b < nb {
+                acc += blocks::<N>(w, x, gamma, row_w, xrow, b, nb, sq, code, unroll, norm, true);
+            }
         }
         plane_sum(acc)
     }
@@ -1248,11 +1262,11 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v4", 0),
-                Kind::Heads => ("framed-heads-v4", 0),
-                Kind::Conv => ("framed-conv-v4", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v4", k as usize),
-                Kind::Route { k, .. } => ("framed-route-v4", self.w[0].meta.shape()[1] * 1024 + k as usize),
+                Kind::Row => ("framed-row-v5", 0),
+                Kind::Heads => ("framed-heads-v5", 0),
+                Kind::Conv => ("framed-conv-v5", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v5", k as usize),
+                Kind::Route { k, .. } => ("framed-route-v5", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
@@ -1274,7 +1288,7 @@ mod cube_impl {
                 // The router is one workgroup, whose planes split the experts.
                 let rows = if route { [4u32, 8, 16, 32] } else { [1, 2, 4, 8] };
                 let hows = if route { &[VEC4, VEC4 | APART][..usize::from(parts) + 1] } else { &[0, VEC4, APART, APART | VEC4][..if parts { 4 } else { 2 }] };
-                let all = rows.into_iter().flat_map(|rows| [1u32, 2, 4].map(|un| (rows, un)));
+                let all = rows.into_iter().flat_map(|rows| [1u32, 2, 4, 8].map(|un| (rows, un)));
                 let all = all.flat_map(|(rows, un)| hows.iter().map(move |&how| [rows, un, how]));
                 let best = t.fastest_queued(client, all, &|c| run(c))?;
                 let [rows, un, how] = best.0;
