@@ -1135,12 +1135,28 @@ mod tests {
             let scores = GgufValue::Array(vec![GgufValue::F32(0.0); tokens.len()]);
             vec![("scores", scores), ("merges", array(merges)), ("add_space_prefix", GgufValue::Bool(false))]
         };
-        for (merges, want) in [(["a b", "\u{2581} a", "\n \n"], vec![1, 5, 2, 5, 8, 9, 10]), (["\u{2581} a", "a b", "\n \n"], vec![1, 5, 6, 4, 8, 9, 10])] {
-            let f = toy_kind("gemma4", &tokens, more(&merges));
+        // Whatever the kind is called: the scores, all alike, say nothing.
+        let cases = [(["a b", "\u{2581} a", "\n \n"], vec![1, 5, 2, 5, 8, 9, 10]), (["\u{2581} a", "a b", "\n \n"], vec![1, 5, 6, 4, 8, 9, 10])];
+        for (model, (merges, want)) in ["gemma4", "llama"].into_iter().flat_map(|m| cases.clone().map(|c| (m, c))) {
+            let f = toy_kind(model, &tokens, more(&merges));
             let tok = tokenizer_from_gguf(&f).expect("builds");
             let ids = tok.encode("ab ab\n\n\u{e9}", true).expect("encodes").get_ids().to_vec();
-            assert_eq!(ids, want);
+            assert_eq!(ids, want, "{model}");
             assert_eq!(tok.decode(&ids, true).expect("decodes"), "ab ab\n\n\u{e9}");
+        }
+    }
+
+    /// A file that does not say whether a text starts with a space: its
+    /// architecture does.
+    #[test]
+    fn a_space_before_a_text_is_the_architectures_when_the_file_is_silent() {
+        let tokens = [("<unk>", 2), ("<s>", 3), ("\u{2581}", 1), ("a", 1), ("\u{2581}a", 1)];
+        for (arch, want) in [("llama", [1, 4]), ("gemma3", [1, 3])] {
+            let scores = GgufValue::Array(vec![GgufValue::F32(0.0); tokens.len()]);
+            let mut f = toy_kind("llama", &tokens, vec![("scores", scores)]);
+            f.metadata.push(("general.architecture".into(), GgufValue::Str(arch.into())));
+            let tok = tokenizer_from_gguf(&f).expect("builds");
+            assert_eq!(tok.encode("a", true).expect("encodes").get_ids(), want, "{arch}");
         }
     }
 
