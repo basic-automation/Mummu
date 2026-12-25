@@ -511,13 +511,13 @@ impl Problem<'_> {
     /// The plans worth timing in [`RACED`]'s order:
     /// without those that put the same experts in the same places as an
     /// earlier one, and without the host's when it is predicted slower than
-    /// [`HOST_MARGIN`] times the first.
+    /// [`HOST_MARGIN`] times the best of the others.
     #[must_use]
     pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
         let mut out: Vec<Plan> = Vec::new();
         for arm in RACED {
             let p = self.solve(arm, rates);
-            let far = arm == Arm::Host && out.first().is_some_and(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
+            let far = arm == Arm::Host && out.iter().any(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
             if !far && out.iter().all(|q| q.rows != p.rows) {
                 out.push(p);
             }
@@ -908,11 +908,14 @@ mod tests {
         let room = [16 * MIB];
         let first = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }.candidates(&[rates()])[0].clone();
         assert_eq!(first.whole(&rows), 1);
-        // Counts arrive: the hottest half of both rows beats one whole row.
+        // Counts arrive: the hottest half of both rows beats one whole row,
+        // which is still what runs until split rows won a race.
         usage.fold(&counts(0..8), &[200, 200]);
         let rows = to_rows(&usage);
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room };
-        let then = p.candidates(&[rates()])[0].clone();
+        let c = p.candidates(&[rates()]);
+        assert_eq!((c[0].arm, c[0].whole(&rows)), (Arm::Whole, 1));
+        let then = c.iter().find(|p| p.arm == Arm::Mixed).expect("split rows are raced").clone();
         assert!(then.predicted_s < predict(&rows, &[rates()], &first.rows), "use improves the plan");
         assert_eq!(then.slots(&rows), 16);
         let (mut f, mut held) = (Fake::new(&room, &rows), Vec::new());
