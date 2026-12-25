@@ -1142,6 +1142,9 @@ fn time_and_save(g: &mut Graph, st: &mut State, room: u64, which: &[usize], stop
         return Ok(false);
     }
     let same = match (first, cross()) {
+        // A test says itself how busy the machine is.
+        #[cfg(test)]
+        _ if crate::auto::LOAD.get().is_some() => true,
         (Some(a), Some(b)) => alike(a, b) && (st.cross_s <= 0.0 || alike(a, st.cross_s)),
         _ => true,
     };
@@ -2243,6 +2246,13 @@ mod tests {
         crate::auto::LOAD.set(Some(1.0));
         place_within(g, &id, &card, all * 3 / 4).expect("placed");
         assert!(retime_due(g) && !saved(), "nothing was timed");
+        // A crossing costs more than the card saves on a toy of 100 KB.
+        with(g, |g, st| {
+            st.cross_s = 1e-12;
+            let room = st.room().expect("a card");
+            replan(g, st, Some(Arm::Mixed), room).expect("placed again");
+        });
+        assert!(retime_due(g) && !saved(), "still by the guesses");
         let before = held(g).expect("placed");
         assert!(before > 0 && before <= all * 3 / 4, "{before} of {all} bytes");
         assert_eq!(arms(g), 0, "no race of guessed plans");
@@ -2260,12 +2270,8 @@ mod tests {
         assert!(!retime(g, &|| true), "stopped");
         assert_eq!((held(g), saved()), (Some(before), false), "as it was");
         near(g);
-        // The machine may really be busy: a few tries.
-        let done = (0..10).any(|_| {
-            again(g);
-            retime(g, &|| false)
-        });
-        assert!(done && saved() && !retime_due(g));
+        again(g);
+        assert!(retime(g, &|| false) && saved() && !lock(g).as_ref().expect("placed").guessed, "timed and saved");
         near(g);
     }
 
