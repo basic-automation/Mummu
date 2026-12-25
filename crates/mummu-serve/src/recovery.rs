@@ -1358,6 +1358,14 @@ fn who_failed(devices: &[DeviceKey], labels: &str) -> String {
 /// Worded to be true whether the failure hit a resident model or a load that
 /// never finished: "unloaded the model" told a client whose FIRST load failed
 /// that something had been unloaded when nothing was ever resident.
+/// Did the device fail in a way no reload in this process cures? CUDA's
+/// context keeps such an error until the process ends (module header).
+fn is_for_good(cause: &str) -> bool {
+    ["ILLEGAL_ADDRESS", "LAUNCH_FAILED", "CONTEXT_IS_DESTROYED", "MISALIGNED_ADDRESS", "ILLEGAL_INSTRUCTION", "ECC_UNCORRECTABLE", "Can create a new stream"]
+        .iter()
+        .any(|s| cause.contains(s))
+}
+
 fn decision_message(decision: Decision, who: &str, cause: &str) -> String {
     match decision {
         Decision::Reload => format!(
@@ -1368,12 +1376,28 @@ fn decision_message(decision: Decision, who: &str, cause: &str) -> String {
             "{who} again after a reload ({cause}). mummu is restarting itself for a clean \
              start — try again in a minute"
         ),
-        Decision::ReloadCoolingDown { last_restart_ms } => format!(
-            "{who} again after a reload ({cause}). mummu already restarted itself at {} and will \
-             not restart again before {}; it dropped what it had placed on the device and the \
-             next request tries a fresh load",
-            rfc3339_ms(last_restart_ms),
-            rfc3339_ms(last_restart_ms + crate::millis(RESTART_COOLDOWN)),
+        Decision::ReloadCoolingDown { last_restart_ms } => {
+            let next = rfc3339_ms(last_restart_ms + crate::millis(RESTART_COOLDOWN));
+            let last = rfc3339_ms(last_restart_ms);
+            if is_for_good(cause) {
+                format!(
+                    "{who} again after a reload ({cause}). THIS SERVER CANNOT USE THE GPU until \
+                     mummu is restarted, and requests to models on it fail until then. mummu \
+                     already restarted itself at {last}, and does so again only for a request \
+                     after {next}: restart it by hand to use it sooner"
+                )
+            } else {
+                format!(
+                    "{who} again after a reload ({cause}). mummu already restarted itself at \
+                     {last} and will not restart again before {next}; it dropped what it had \
+                     placed on the device and the next request tries a fresh load"
+                )
+            }
+        }
+        Decision::ReloadUnsupervised if is_for_good(cause) => format!(
+            "{who} again after a reload ({cause}). THIS SERVER CANNOT USE THE GPU until mummu \
+             is restarted, and requests to models on it fail until then. Nothing supervises \
+             this process, so it will not restart itself: restart mummu"
         ),
         Decision::ReloadUnsupervised => format!(
             "{who} again after a reload ({cause}). Nothing supervises this process, so it will \
@@ -2543,6 +2567,19 @@ mod tests {
         assert!(!poisoned(), "an ordinary error is not a poisoned GPU");
         assert_eq!(fault_epoch(), before);
         reset_for_tests();
+    }
+
+    /// A card this process has lost for good is not announced as one the next
+    /// request may find working.
+    #[test]
+    fn a_card_lost_until_a_restart_is_said_to_be() {
+        let lost = "DriverError(CUDA_ERROR_ILLEGAL_ADDRESS)";
+        for d in [Decision::ReloadCoolingDown { last_restart_ms: 0 }, Decision::ReloadUnsupervised] {
+            let m = decision_message(d, "the GPU backend failed", lost);
+            assert!(m.contains("CANNOT USE THE GPU until mummu is restarted") && !m.contains("fresh load"), "{m}");
+            let m = decision_message(d, "the GPU backend failed", "out of device memory");
+            assert!(m.contains("fresh load") && !m.contains("CANNOT"), "{m}");
+        }
     }
 
     /// The escalation rule: one failure reloads; a second in a row restarts,

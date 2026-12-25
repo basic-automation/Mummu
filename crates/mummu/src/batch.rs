@@ -40,6 +40,7 @@ use crate::constrain::Constraint;
 pub use crate::decode::Finish;
 use crate::decode::{Cancel, Picker, SamplerOptions, prefill_chunk_len};
 use crate::nn::MAX_CONTEXT_TOKENS;
+use crate::onboard::place::{TRIES, attempt, short_of_memory};
 use crate::nn::static_kv::bucket;
 
 /// The model a batcher call is running on, for the graphs' closures: set for
@@ -127,6 +128,9 @@ struct Seq {
     /// The token the next step feeds, at position `pos`.
     next: u32,
     pos: usize,
+    /// The tokens before it, `pos` of them: what its state is made from
+    /// again when a step found no memory.
+    fed: Vec<u32>,
     /// Positions it can reach: its prompt plus its `max_tokens`.
     limit: usize,
     emitted: usize,
@@ -179,6 +183,8 @@ pub struct Batcher<M: StaticDecode> {
     /// Live sequences; index = slot.
     seqs: Vec<Seq>,
     next_id: u64,
+    /// The card had no room for recordings: these sequences step op by op.
+    plain: bool,
 }
 
 impl<M: StaticDecode + Sync + 'static> Batcher<M> {
@@ -211,6 +217,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             graph_per_slot: 0,
             seqs: Vec::new(),
             next_id: 0,
+            plain: false,
         })
     }
 
@@ -307,7 +314,13 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         let _attached = Attached::new(&cell, model);
         let prompt_len = prompt_ids.len();
         let slot = self.seqs.len();
-        self.make_room(model, slot + 1, prompt_len);
+        if slot == 0 && std::mem::take(&mut self.plain) {
+            self.state = None;
+        }
+        self.secured(model, |b| {
+            b.make_room(model, slot + 1, prompt_len);
+            Ok(())
+        })?;
         // The prompt, on the ordinary path, in the same chunks as
         // `generate_loop`'s prefill.
         let chunk = prefill_chunk_len();
@@ -341,8 +354,14 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             store.keep(prompt_ids, r.points);
         }
         let logits = logits.expect("a non-empty prompt");
-        let state = Arc::clone(self.state.as_ref().expect("make_room built the state"));
-        model.seed_static(&mut lock(&state), slot, &cache);
+        self.secured(model, |b| {
+            b.make_room(model, slot + 1, prompt_len);
+            let state = Arc::clone(b.state.as_ref().expect("make_room built the state"));
+            model.seed_static(&mut lock(&state), slot, &cache);
+            #[cfg(test)]
+            tests::may_fail(&b.device);
+            Ok(())
+        })?;
         drop(cache);
         let mut picker = Picker::new(opts);
         let id = pollster::block_on(picker.pick(
@@ -375,6 +394,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 constraint,
                 next: id,
                 pos: prompt_len,
+                fed: prompt_ids.to_vec(),
                 limit: prompt_len.saturating_add(max_tokens),
                 emitted: 1,
                 max_tokens,
@@ -406,13 +426,73 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         }
         let cell = Arc::clone(&self.cell);
         let _attached = Attached::new(&cell, model);
-        let logits = self.forward(model);
-        let (events, finished) = self.pick_all(model, &logits)?;
+        let (logits, argmax) = self.secured(model, |b| {
+            let logits = b.forward(model);
+            #[cfg(test)]
+            tests::may_fail(&b.device);
+            let argmax = b.argmax(&logits)?;
+            Ok((logits, argmax))
+        })?;
+        let (events, finished) = self.pick_all(model, &logits, argmax.as_deref())?;
         // Highest slot first, so each retirement leaves the lower ones put.
         for slot in finished.into_iter().rev() {
             self.retire(slot);
         }
         Ok(events)
+    }
+
+    /// Run `f` and wait for its work. When the card has no memory for it,
+    /// everything the batch holds there goes, experts go home, the live
+    /// sequences are read again and `f` runs once more, up to [`TRIES`] times
+    /// in all. The device is asked before anything is picked from what it
+    /// says: a failed allocation reports nothing by itself.
+    ///
+    /// # Errors
+    /// What `f` ends in, or the device's error.
+    fn secured<R>(&mut self, model: &M, mut f: impl FnMut(&mut Self) -> Result<R, String>) -> Result<R, String> {
+        let device = self.device.clone();
+        let mut left = TRIES;
+        loop {
+            left -= 1;
+            let ran = attempt(&device, || {
+                if left + 1 < TRIES {
+                    self.plain |= left == 0;
+                    self.rebuild(model);
+                }
+                f(self)
+            });
+            let e = match ran {
+                Ok(Ok(r)) => return Ok(r),
+                Ok(Err(e)) | Err(e) => e,
+            };
+            if left == 0 || !short_of_memory(&e) {
+                return Err(e);
+            }
+            self.graphs.clear();
+            self.inputs.clear();
+            self.state = None;
+            let sent = model.make_room_after_failure();
+            crate::backend::return_memory(&device);
+            crate::capture::say_again(self.seqs.len(), sent, &e);
+        }
+    }
+
+    /// A new state, every live sequence in it as it was before its next token.
+    fn rebuild(&mut self, model: &M) {
+        let furthest = self.seqs.iter().map(|s| s.pos).max().unwrap_or(0);
+        self.make_room(model, self.seqs.len().max(1), furthest);
+        let state = Arc::clone(self.state.as_ref().expect("make_room built the state"));
+        if self.plain {
+            model.stop_recording(&mut lock(&state));
+        }
+        for (slot, seq) in self.seqs.iter().enumerate() {
+            let (mut cache, mut at) = (model.new_cache(), 0);
+            for part in seq.fed.chunks(prefill_chunk_len()) {
+                model.forward_advance(part, at, &mut cache, &self.device);
+                at += part.len();
+            }
+            model.seed_static(&mut lock(&state), slot, &cache);
+        }
     }
 
     /// The step itself over the live sequences' tier: inputs rewritten in
@@ -466,7 +546,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         // A long prompt may have sent routed experts home since: their step
         // reads back, which nothing can record, and a graph recorded before
         // reads weights that are gone.
-        let captured = self.mode == StepMode::Captured && {
+        let captured = self.mode == StepMode::Captured && !self.plain && {
             let still = model.static_capturable(&self.device);
             if !still {
                 self.drop_graphs();
@@ -541,29 +621,23 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             .unwrap_or(needed)
     }
 
+    /// One readback for every greedy row's argmax.
+    fn argmax(&self, logits: &Tensor<2>) -> Result<Option<Vec<i64>>, String> {
+        if !self.seqs.iter().any(|s| s.picker.greedy()) {
+            return Ok(None);
+        }
+        let read = logits.clone().argmax(1).into_data().convert::<i64>().try_to_vec::<i64>();
+        read.map(Some).map_err(|e| format!("argmax readback: {e:?}"))
+    }
+
     /// Each live sequence's pick from its row of `logits`, applied: the
     /// events, and the slots that stopped.
-    fn pick_all(&mut self, model: &M, logits: &Tensor<2>) -> Result<Picked, String> {
-        // One readback for every greedy row's argmax.
-        let argmax: Option<Vec<i64>> = if self.seqs.iter().any(|s| s.picker.greedy()) {
-            Some(
-                logits
-                    .clone()
-                    .argmax(1)
-                    .into_data()
-                    .convert::<i64>()
-                    .try_to_vec::<i64>()
-                    .map_err(|e| format!("argmax readback: {e:?}"))?,
-            )
-        } else {
-            None
-        };
+    fn pick_all(&mut self, model: &M, logits: &Tensor<2>, argmax: Option<&[i64]>) -> Result<Picked, String> {
         let vocab = logits.dims()[1];
         let mut events = Vec::with_capacity(self.seqs.len());
         let mut finished = Vec::new();
         for (slot, seq) in self.seqs.iter_mut().enumerate() {
             let hint = argmax
-                .as_ref()
                 .and_then(|a| u32::try_from(a[slot]).ok())
                 .filter(|_| seq.picker.greedy());
             let row = logits.clone().narrow(0, slot, 1);
@@ -590,6 +664,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
                 self.ceiling,
             );
             if let Some(t) = token {
+                seq.fed.push(seq.next);
                 seq.next = t;
                 seq.pos = past;
                 seq.emitted += 1;
@@ -844,6 +919,102 @@ mod tests {
     use super::*;
     use crate::capture::greedy_decode;
     use crate::models::CausalLm;
+
+    thread_local! {
+        /// Which of the coming calls of [`may_fail`] find no memory.
+        static FAILS: std::cell::RefCell<std::collections::VecDeque<bool>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    }
+
+    /// The end of a setup or a step: when its turn has come, an allocation no
+    /// device has room for, as the device reports it.
+    pub(super) fn may_fail(device: &Device) {
+        if !FAILS.with_borrow_mut(|f| f.pop_front().unwrap_or(false)) {
+            return;
+        }
+        assert!(!crate::backend::is_flex(device), "failed to reserve 64 bytes of device memory: out of device memory allocating 64 bytes");
+        let sum = Tensor::<1>::zeros([1 << 40], device).add_scalar(1.0).sum();
+        eprintln!("the sum of what does not fit: {:?}", sum.into_data());
+    }
+
+    fn a_failed_allocation_costs_no_token_on(device: &Device, toys: Vec<crate::onboard::toys::Toy>, modes: &[StepMode]) {
+        let opts = SamplerOptions::greedy();
+        let mut ran = 0;
+        for toy in toys {
+            let m = toy.graph(device);
+            for &mode in modes {
+                if Batcher::new(&m, device, 2, mode).is_none() {
+                    continue;
+                }
+                let go = |fails: &[usize]| {
+                    FAILS.set((0..64).map(|i| fails.contains(&i)).collect());
+                    let mut b = Batcher::new(&m, device, 2, mode).expect("static path");
+                    let mut out = std::collections::HashMap::<SeqId, Vec<u32>>::new();
+                    let mut note = |events: Vec<(SeqId, Event)>| {
+                        for (id, e) in events {
+                            if let Event::Token(t) = e {
+                                out.entry(id).or_default().push(t);
+                            }
+                        }
+                    };
+                    for prompt in [&[3u32, 14, 15, 9, 26][..], &[7, 1]] {
+                        let adm = Admission { prompt_ids: prompt, max_tokens: 6, opts: &opts, constraint: None, cancel: None, reuse: None };
+                        let (id, e) = b.admit(&m, adm).expect("admits");
+                        note(e.into_iter().map(|e| (id, e)).collect());
+                        note(b.step(&m).expect("steps"));
+                    }
+                    while b.active() > 0 {
+                        note(b.step(&m).expect("steps"));
+                    }
+                    b.release();
+                    let mut out: Vec<_> = out.into_iter().collect();
+                    out.sort_by_key(|(id, _)| id.0);
+                    out
+                };
+                let whole = go(&[]);
+                // Setting up the first, a step, setting up the second beside
+                // it, and a step three times over.
+                for fails in [&[0][..], &[1], &[2], &[4, 5, 6], &[0, 2, 4, 6]] {
+                    assert_eq!(go(fails), whole, "{} {mode:?}, failing at {fails:?}", toy.name);
+                }
+                // One failure too many is an error, and the next batch works.
+                FAILS.set(vec![true; TRIES].into());
+                let mut b = Batcher::new(&m, device, 2, mode).expect("static path");
+                let adm = || Admission { prompt_ids: &[3, 14], max_tokens: 2, opts: &opts, constraint: None, cancel: None, reuse: None };
+                let e = b.admit(&m, adm()).expect_err("no room however often");
+                assert!(short_of_memory(&e), "{e}");
+                b.release();
+                assert_eq!(go(&[]), whole, "{} after an error", toy.name);
+                ran += 1;
+            }
+        }
+        assert!(ran > 1, "{ran} cases ran");
+    }
+
+    /// A decode step, or setting one up, that finds no memory runs again from
+    /// the tokens it had, and every sequence says what it would have said.
+    #[test]
+    fn a_failed_allocation_costs_no_token() {
+        a_failed_allocation_costs_no_token_on(&crate::backend::cpu_device(), crate::onboard::toys::Toy::all(), &[StepMode::Static]);
+    }
+
+    /// The same with the card's own failure, recorded steps included.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_failed_allocation_costs_no_token() {
+        use crate::onboard::toys::Toy;
+        a_failed_allocation_costs_no_token_on(&crate::backend::cuda_device(), vec![Toy::plain(), Toy::delta(), Toy::mixture()], &[StepMode::Static, StepMode::Captured]);
+    }
+
+    /// A bug is not taken for a full card, and a device that failed for good
+    /// is not asked again.
+    #[test]
+    fn only_missing_memory_is_tried_again() {
+        assert!(short_of_memory("failed to reserve 8 bytes of device memory: out of device memory allocating 8 bytes"));
+        assert!(short_of_memory("The server is in an invalid state"));
+        assert!(!short_of_memory("index out of bounds"));
+        assert!(!short_of_memory("out of device memory, then CUDA_ERROR_ILLEGAL_ADDRESS"));
+    }
 
     fn planned(at: usize, prompt: &[u32], max_tokens: usize) -> Planned<'_> {
         Planned {
