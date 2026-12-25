@@ -49,6 +49,19 @@ pub(crate) fn asking<T>(ask: Option<fn() -> bool>, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// The value of `cell`, made by `make` when there is none, outside the cell's
+/// own lock. For whatever is made on the pool: a thread that waits there for
+/// its share takes up other work, and if that needs the same cell, or all the
+/// others wait at it, `get_or_init` never ends. Two that make it at once waste
+/// work, no more.
+pub(crate) fn once<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> T) -> &T {
+    if let Some(v) = cell.get() {
+        return v;
+    }
+    let v = make();
+    cell.get_or_init(|| v)
+}
+
 /// What a cancelled tune unwinds with.
 pub(crate) struct Cancelled;
 

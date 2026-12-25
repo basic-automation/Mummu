@@ -249,7 +249,7 @@ pub(super) mod cube_impl {
     /// shared memory, and with `splits > 1` a second kernel merges the
     /// workgroups' partials. The new key's row is taken from registers and
     /// written to the cache by split 0's first plane.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn attention_step_kernel<N: Size>(
         q: &Tensor<f32>,
@@ -272,6 +272,22 @@ pub(super) mod cube_impl {
         splits: u32,
         window: u32,
         cap: f32,
+        nkv: u32,
+        q0: u32,
+        q1: u32,
+        k0: u32,
+        k1: u32,
+        v0: u32,
+        v1: u32,
+        c0: u32,
+        s0: u32,
+        kc0: u32,
+        kc1: u32,
+        kc2: u32,
+        out0: u32,
+        nq: u32,
+        nk: u32,
+        room: u32,
         #[comptime] banded: bool,
         #[comptime] caps: bool,
         #[comptime] hd: u32,
@@ -288,26 +304,27 @@ pub(super) mod cube_impl {
         let lane = usize::cast_from(UNIT_POS_X);
         let plane = usize::cast_from(UNIT_POS_Y);
         let split = usize::cast_from(CUBE_POS_X);
-        let nkv = kc.shape(1);
+        let nkv = usize::cast_from(nkv);
         let bkv = usize::cast_from(CUBE_POS_Y);
         let slot = bkv / nkv;
         let head = bkv % nkv;
-        let pos = usize::cast_from(positions[slot]);
+        // A position past the cache would write beside it.
+        let pos = usize::min(usize::cast_from(positions[slot]), usize::cast_from(room) - 1);
         let rope = usize::cast_from(rope);
-        let rbase = slot * cos.stride(0);
-        let sbase = slot * sin.stride(0);
+        let rbase = slot * usize::cast_from(c0);
+        let sbase = slot * usize::cast_from(s0);
         let d0 = lane * w;
 
         // This lane's dims of the rotated queries and the new key/value.
         let mut qr = Array::<f32>::new(comptime!((group * hd / 32) as usize));
         #[unroll]
         for g in 0..g_n {
-            let base = slot * q.stride(0) + (head * g_n + g) * q.stride(1);
+            let base = slot * usize::cast_from(q0) + (head * g_n + g) * usize::cast_from(q1);
             let mut gbase = 0usize;
             let mut by = scale;
             if comptime!(normed) {
                 // The heads of a slot lie one behind the other.
-                let n = gq.shape(0);
+                let n = usize::cast_from(nq);
                 let at = (head * g_n + g) * hd_u;
                 gbase = at % n;
                 by *= per_rms(q, base - gbase, n, eps_q);
@@ -317,14 +334,14 @@ pub(super) mod cube_impl {
                 qr[g * w + i] = rotated(q, cos, sin, gq, base, rbase, gbase, d0 + i, rope, normed) * by;
             }
         }
-        let kbase = slot * k_new.stride(0) + head * k_new.stride(1);
-        let vbase = slot * v_new.stride(0) + head * v_new.stride(1);
+        let kbase = slot * usize::cast_from(k0) + head * usize::cast_from(k1);
+        let vbase = slot * usize::cast_from(v0) + head * usize::cast_from(v1);
         let mut kn = Vector::<f32, N>::empty();
         let mut vn = Vector::<f32, N>::empty();
         let mut gbase = 0usize;
         let mut by = 1.0f32;
         if comptime!(normed) {
-            let n = gk.shape(0);
+            let n = usize::cast_from(nk);
             gbase = head * hd_u % n;
             by = per_rms(k_new, kbase - gbase, n, eps_k);
         }
@@ -344,10 +361,10 @@ pub(super) mod cube_impl {
             acc[g] = Vector::<f32, N>::new(0.0f32);
         }
 
-        let kbase = slot * kc.stride(0) + head * kc.stride(1);
-        let vbase = slot * vc.stride(0) + head * vc.stride(1);
-        let krow = kc.stride(2);
-        let vrow = vc.stride(2);
+        let kbase = slot * usize::cast_from(kc0) + head * usize::cast_from(kc1);
+        let vbase = slot * usize::cast_from(kc0) + head * usize::cast_from(kc1);
+        let krow = usize::cast_from(kc2);
+        let vrow = usize::cast_from(kc2);
         let share = usize::cast_from(splits) * comptime!(planes as usize);
         let first = split * comptime!(planes as usize) + plane;
 
@@ -475,7 +492,7 @@ pub(super) mod cube_impl {
                     sum += shared_a[p * hd_u + d];
                 }
                 if comptime!(whole) {
-                    let at = slot * out.stride(0) + (head * g_n + g) * hd_u + d;
+                    let at = slot * usize::cast_from(out0) + (head * g_n + g) * hd_u + d;
                     out[at] = sum / total;
                 } else {
                     out[((split * usize::cast_from(heads) + bkv) * g_n + g) * hd_u + d] = sum;
@@ -498,7 +515,7 @@ pub(super) mod cube_impl {
     /// row), one plane per query head turns the scores into weights, then
     /// each plane sums its own dims of the values (lane: keys). `len` keys
     /// times `group` scores must fit shared memory ([`phases_fit`]).
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn attention_phases_kernel<N: Size>(
         q: &Tensor<f32>,
@@ -518,6 +535,22 @@ pub(super) mod cube_impl {
         rope: u32,
         window: u32,
         cap: f32,
+        nkv: u32,
+        q0: u32,
+        q1: u32,
+        k0: u32,
+        k1: u32,
+        v0: u32,
+        v1: u32,
+        c0: u32,
+        s0: u32,
+        kc0: u32,
+        kc1: u32,
+        kc2: u32,
+        out0: u32,
+        nq: u32,
+        nk: u32,
+        room: u32,
         #[comptime] banded: bool,
         #[comptime] caps: bool,
         #[comptime] hd: u32,
@@ -531,14 +564,15 @@ pub(super) mod cube_impl {
         let len_u = comptime!(len as usize);
         let lane = usize::cast_from(UNIT_POS_X);
         let plane = usize::cast_from(UNIT_POS_Y);
-        let nkv = kc.shape(1);
+        let nkv = usize::cast_from(nkv);
         let bkv = usize::cast_from(CUBE_POS_X);
         let slot = bkv / nkv;
         let head = bkv % nkv;
-        let pos = usize::cast_from(positions[slot]);
+        // `room` holds the bucket, whose scores are all there is place for.
+        let pos = usize::min(usize::cast_from(positions[slot]), usize::min(usize::cast_from(room), len_u) - 1);
         let rope = usize::cast_from(rope);
-        let rbase = slot * cos.stride(0);
-        let sbase = slot * sin.stride(0);
+        let rbase = slot * usize::cast_from(c0);
+        let sbase = slot * usize::cast_from(s0);
         let d0 = lane * w;
         let mut weights = Shared::<[f32]>::new_slice(comptime!((group * len) as usize));
         let mut totals = Shared::<[f32]>::new_slice(g_n);
@@ -546,12 +580,12 @@ pub(super) mod cube_impl {
         let mut qr = Array::<f32>::new(comptime!((group * hd / 32) as usize));
         #[unroll]
         for g in 0..g_n {
-            let base = slot * q.stride(0) + (head * g_n + g) * q.stride(1);
+            let base = slot * usize::cast_from(q0) + (head * g_n + g) * usize::cast_from(q1);
             let mut gbase = 0usize;
             let mut by = scale;
             if comptime!(normed) {
                 // The heads of a slot lie one behind the other.
-                let n = gq.shape(0);
+                let n = usize::cast_from(nq);
                 let at = (head * g_n + g) * hd_u;
                 gbase = at % n;
                 by *= per_rms(q, base - gbase, n, eps_q);
@@ -561,12 +595,12 @@ pub(super) mod cube_impl {
                 qr[g * w + i] = rotated(q, cos, sin, gq, base, rbase, gbase, d0 + i, rope, normed) * by;
             }
         }
-        let kbase = slot * kc.stride(0) + head * kc.stride(1);
-        let vbase = slot * vc.stride(0) + head * vc.stride(1);
-        let krow = kc.stride(2);
-        let vrow = vc.stride(2);
-        let nk = slot * k_new.stride(0) + head * k_new.stride(1);
-        let nv = slot * v_new.stride(0) + head * v_new.stride(1);
+        let kbase = slot * usize::cast_from(kc0) + head * usize::cast_from(kc1);
+        let vbase = slot * usize::cast_from(kc0) + head * usize::cast_from(kc1);
+        let krow = usize::cast_from(kc2);
+        let vrow = usize::cast_from(kc2);
+        let knew = slot * usize::cast_from(k0) + head * usize::cast_from(k1);
+        let vnew = slot * usize::cast_from(v0) + head * usize::cast_from(v1);
 
         // The new key: scored from registers, stored for the next steps.
         if plane == 0 {
@@ -575,14 +609,14 @@ pub(super) mod cube_impl {
             let mut gbase = 0usize;
             let mut by = 1.0f32;
             if comptime!(normed) {
-                let n = gk.shape(0);
+                let n = usize::cast_from(nk);
                 gbase = head * hd_u % n;
-                by = per_rms(k_new, nk - gbase, n, eps_k);
+                by = per_rms(k_new, knew - gbase, n, eps_k);
             }
             #[unroll]
             for i in 0..w {
-                kn.insert(i, rotated(k_new, cos, sin, gk, nk, sbase, gbase, d0 + i, rope, normed) * by);
-                vn.insert(i, v_new[nv + d0 + i]);
+                kn.insert(i, rotated(k_new, cos, sin, gk, knew, sbase, gbase, d0 + i, rope, normed) * by);
+                vn.insert(i, v_new[vnew + d0 + i]);
             }
             kc[(kbase + pos * krow + d0) / w] = kn;
             vc[(vbase + pos * vrow + d0) / w] = vn;
@@ -686,7 +720,7 @@ pub(super) mod cube_impl {
             }
             #[unroll]
             for i in 0..w {
-                acc[g * w + i] = new * v_new[nv + dp + i];
+                acc[g * w + i] = new * v_new[vnew + dp + i];
             }
         }
         let mut j = lane;
@@ -723,7 +757,7 @@ pub(super) mod cube_impl {
             for i in 0..w {
                 let sum = plane_sum(acc[g * w + i]);
                 if lane == 0 {
-                    let at = slot * out.stride(0) + (head * g_n + g) * hd_u + dp + i;
+                    let at = slot * usize::cast_from(out0) + (head * g_n + g) * hd_u + dp + i;
                     out[at] = sum / totals[g];
                 }
             }
@@ -738,8 +772,8 @@ pub(super) mod cube_impl {
 
     /// Merge the splits' partials `(Σ p·v, max, Σ p)`: one unit per output
     /// float.
-    #[cube(launch)]
-    fn attention_merge_kernel(part: &Tensor<f32>, ml: &Tensor<f32>, out: &mut Tensor<f32>, rows: u32, splits: u32, #[comptime] hd: u32) {
+    #[cube(launch_unchecked)]
+    fn attention_merge_kernel(part: &Tensor<f32>, ml: &Tensor<f32>, out: &mut Tensor<f32>, rows: u32, splits: u32, per_slot: u32, pitch: u32, #[comptime] hd: u32) {
         let hd_u = comptime!(hd as usize);
         let rows = usize::cast_from(rows);
         let splits = usize::cast_from(splits);
@@ -759,14 +793,14 @@ pub(super) mod cube_impl {
                 num += c * part[at * hd_u + d];
                 den += c * ml[at * 2 + 1];
             }
-            let per_slot = out.shape(1);
-            let at = id / per_slot * out.stride(0) + id % per_slot;
+            let per_slot = usize::cast_from(per_slot);
+            let at = id / per_slot * usize::cast_from(pitch) + id % per_slot;
             out[at] = num / den;
         }
     }
 
     /// One unit per (slot, channel).
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     fn conv_step_kernel(bcx: &Tensor<f32>, window: &mut Tensor<f32>, taps: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] past: u32) {
         let d_n = out.shape(1);
         let id = ABSOLUTE_POS;
@@ -796,7 +830,7 @@ pub(super) mod cube_impl {
     }
 
     /// One workgroup (8 planes) per row: the sum, then its RMS norm.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     fn add_norm_kernel(a: &Tensor<f32>, b: &Tensor<f32>, gamma: &Tensor<f32>, sum: &mut Tensor<f32>, out: &mut Tensor<f32>, eps: f32, #[comptime] keep: u32) {
         let d = a.shape(1);
         let r = usize::cast_from(CUBE_POS_X);
@@ -871,7 +905,7 @@ pub(super) mod cube_impl {
             return c;
         }
         let (device, hd, group, heads, len, norms, sight) = key;
-        let shape = launch::Shape { kernel: "attention-step-v5", device, dims: [hd, group, heads, len, sight, norms[0], norms[1], 0] };
+        let shape = launch::Shape { kernel: "attention-step-v6", device, dims: [hd, group, heads, len, sight, norms[0], norms[1], 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(Config)| {
             // Splitting a head's keys over more workgroups is a launch
             // argument, no new kernel past the first. All in one race, in
@@ -947,37 +981,81 @@ pub(super) mod cube_impl {
             let group = nh / nkv;
             let heads = k * nkv;
             let (client, device) = (&q.client, &q.device);
+            let u = |v: usize| u32::try_from(v).expect("a size fits u32");
+            let stride = |t: &CubeTensor<R>, i: usize| u(t.meta.strides()[i]);
+            let [slots, _, room, _] = kc.meta.shape().dims::<4>();
+            let sizes = [
+                u(nkv),
+                stride(&q, 0),
+                stride(&q, 1),
+                stride(&k_new, 0),
+                stride(&k_new, 1),
+                stride(v_new, 0),
+                stride(v_new, 1),
+                stride(cos, 0),
+                stride(sin, 0),
+                stride(kc, 0),
+                stride(kc, 1),
+                stride(kc, 2),
+                stride(out, 0),
+                u(gq.meta.shape()[0]),
+                u(gk.meta.shape()[0]),
+                u(room),
+            ];
+            assert!(kc.meta.shape() == vc.meta.shape() && kc.meta.strides() == vc.meta.strides() && slots >= k && kc.meta.shape()[3] == hd, "cache {:?}, {:?}", kc.meta, vc.meta);
+            assert!(len <= room && k_new.meta.shape()[1] == nkv && v_new.meta.shape() == k_new.meta.shape(), "{len} keys of {:?}, new {:?}", kc.meta, k_new.meta);
+            assert!(cos.meta.shape() == sin.meta.shape() && rope <= hd && (cos.meta.shape()[0] >= k || cos.meta.strides()[0] == 0) && positions.meta.shape().num_elements() >= k, "rope {:?}", cos.meta);
+            assert!([&q, &k_new, v_new, cos, sin, kc].iter().all(|t| t.meta.strides()[3] == 1), "heads lie in one piece");
             let scale = 1.0 / (hd as f32).sqrt();
             if (planes, splits, unroll) == PHASES {
-                attention_phases_kernel::launch::<R>(
-                    client,
-                    CubeCount::Static(u32::try_from(heads).expect("heads fit u32"), 1, 1),
-                    CubeDim::new_2d(32, planes),
-                    hd / 32,
-                    q.clone().into_tensor_arg(),
-                    k_new.clone().into_tensor_arg(),
-                    v_new.clone().into_tensor_arg(),
-                    cos.clone().into_tensor_arg(),
-                    sin.clone().into_tensor_arg(),
-                    positions.clone().into_tensor_arg(),
-                    kc.clone().into_tensor_arg(),
-                    vc.clone().into_tensor_arg(),
-                    out.clone().into_tensor_arg(),
-                    gq.clone().into_tensor_arg(),
-                    gk.clone().into_tensor_arg(),
-                    eps_q,
-                    eps_k,
-                    scale,
-                    rope as u32,
-                    window,
-                    cap,
-                    banded,
-                    caps,
-                    hd as u32,
-                    group as u32,
-                    norms,
-                    len as u32,
-                );
+                // SAFETY: `sizes` are the tensors' own, held against each other above.
+                unsafe {
+                    attention_phases_kernel::launch_unchecked::<R>(
+                        client,
+                        CubeCount::Static(u32::try_from(heads).expect("heads fit u32"), 1, 1),
+                        CubeDim::new_2d(32, planes),
+                        hd / 32,
+                        q.clone().into_tensor_arg(),
+                        k_new.clone().into_tensor_arg(),
+                        v_new.clone().into_tensor_arg(),
+                        cos.clone().into_tensor_arg(),
+                        sin.clone().into_tensor_arg(),
+                        positions.clone().into_tensor_arg(),
+                        kc.clone().into_tensor_arg(),
+                        vc.clone().into_tensor_arg(),
+                        out.clone().into_tensor_arg(),
+                        gq.clone().into_tensor_arg(),
+                        gk.clone().into_tensor_arg(),
+                        eps_q,
+                        eps_k,
+                        scale,
+                        rope as u32,
+                        window,
+                        cap,
+                        sizes[0],
+                        sizes[1],
+                        sizes[2],
+                        sizes[3],
+                        sizes[4],
+                        sizes[5],
+                        sizes[6],
+                        sizes[7],
+                        sizes[8],
+                        sizes[9],
+                        sizes[10],
+                        sizes[11],
+                        sizes[12],
+                        sizes[13],
+                        sizes[14],
+                        sizes[15],
+                        banded,
+                        caps,
+                        hd as u32,
+                        group as u32,
+                        norms,
+                        len as u32,
+                    );
+                }
                 return;
             }
             let (part, ml) = if splits == 1 {
@@ -990,52 +1068,76 @@ pub(super) mod cube_impl {
                     empty_device::<R, f32>(client.clone(), device.clone(), Shape::new([s * heads * group * 2])),
                 )
             };
-            attention_step_kernel::launch::<R>(
-                client,
-                CubeCount::Static(splits, u32::try_from(heads).expect("heads fit u32"), 1),
-                CubeDim::new_2d(32, planes),
-                hd / 32,
-                q.clone().into_tensor_arg(),
-                k_new.clone().into_tensor_arg(),
-                v_new.clone().into_tensor_arg(),
-                cos.clone().into_tensor_arg(),
-                sin.clone().into_tensor_arg(),
-                positions.clone().into_tensor_arg(),
-                kc.clone().into_tensor_arg(),
-                vc.clone().into_tensor_arg(),
-                part.clone().into_tensor_arg(),
-                ml.clone().into_tensor_arg(),
-                gq.clone().into_tensor_arg(),
-                gk.clone().into_tensor_arg(),
-                eps_q,
-                eps_k,
-                scale,
-                rope as u32,
-                heads as u32,
-                splits,
-                window,
-                cap,
-                banded,
-                caps,
-                hd as u32,
-                group as u32,
-                norms,
-                planes,
-                splits == 1,
-                unroll,
-            );
-            if splits > 1 {
-                attention_merge_kernel::launch::<R>(
+            // SAFETY: `sizes` are the tensors' own, held against each other above.
+            unsafe {
+                attention_step_kernel::launch_unchecked::<R>(
                     client,
-                    cubes(heads * group * hd, 256),
-                    CubeDim::new_1d(256),
-                    part.into_tensor_arg(),
-                    ml.into_tensor_arg(),
-                    out.clone().into_tensor_arg(),
-                    (heads * group) as u32,
+                    CubeCount::Static(splits, u32::try_from(heads).expect("heads fit u32"), 1),
+                    CubeDim::new_2d(32, planes),
+                    hd / 32,
+                    q.clone().into_tensor_arg(),
+                    k_new.clone().into_tensor_arg(),
+                    v_new.clone().into_tensor_arg(),
+                    cos.clone().into_tensor_arg(),
+                    sin.clone().into_tensor_arg(),
+                    positions.clone().into_tensor_arg(),
+                    kc.clone().into_tensor_arg(),
+                    vc.clone().into_tensor_arg(),
+                    part.clone().into_tensor_arg(),
+                    ml.clone().into_tensor_arg(),
+                    gq.clone().into_tensor_arg(),
+                    gk.clone().into_tensor_arg(),
+                    eps_q,
+                    eps_k,
+                    scale,
+                    rope as u32,
+                    heads as u32,
                     splits,
+                    window,
+                    cap,
+                    sizes[0],
+                    sizes[1],
+                    sizes[2],
+                    sizes[3],
+                    sizes[4],
+                    sizes[5],
+                    sizes[6],
+                    sizes[7],
+                    sizes[8],
+                    sizes[9],
+                    sizes[10],
+                    sizes[11],
+                    sizes[12],
+                    sizes[13],
+                    sizes[14],
+                    sizes[15],
+                    banded,
+                    caps,
                     hd as u32,
+                    group as u32,
+                    norms,
+                    planes,
+                    splits == 1,
+                    unroll,
                 );
+            }
+            if splits > 1 {
+                // SAFETY: `part` and `ml` are made above for `splits` shares of every head.
+                unsafe {
+                    attention_merge_kernel::launch_unchecked::<R>(
+                        client,
+                        cubes(heads * group * hd, 256),
+                        CubeDim::new_1d(256),
+                        part.into_tensor_arg(),
+                        ml.into_tensor_arg(),
+                        out.clone().into_tensor_arg(),
+                        (heads * group) as u32,
+                        splits,
+                        (nh * hd) as u32,
+                        stride(out, 0),
+                        hd as u32,
+                    );
+                }
             }
         }
     }
@@ -1070,16 +1172,21 @@ pub(super) mod cube_impl {
     /// One [`conv_step_kernel`] launch, `window` rolled in place.
     pub(in crate::nn) fn launch_conv_step<R: CubeRuntime>(bcx: &CubeTensor<R>, window: &CubeTensor<R>, taps: &CubeTensor<R>, out: &CubeTensor<R>) {
         let [k, d] = out.meta.shape().dims::<2>();
-        conv_step_kernel::launch::<R>(
-            &bcx.client,
-            cubes(k * d, 256),
-            CubeDim::new_1d(256),
-            bcx.clone().into_tensor_arg(),
-            window.clone().into_tensor_arg(),
-            taps.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            window.meta.shape()[2] as u32,
-        );
+        let ([ks, three], [slots, dw, past], [td, _, tk]) = (bcx.meta.shape().dims::<2>(), window.meta.shape().dims::<3>(), taps.meta.shape().dims::<3>());
+        assert!(ks >= k && three == 3 * d && slots >= k && dw == d && td == d && tk == past + 1 && past > 0, "{:?}, {:?}, {:?}", bcx.meta, window.meta, taps.meta);
+        // SAFETY: just checked.
+        unsafe {
+            conv_step_kernel::launch_unchecked::<R>(
+                &bcx.client,
+                cubes(k * d, 256),
+                CubeDim::new_1d(256),
+                bcx.clone().into_tensor_arg(),
+                window.clone().into_tensor_arg(),
+                taps.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                window.meta.shape()[2] as u32,
+            );
+        }
     }
 
     impl<R: CubeRuntime> StepGpuOps for CubeBackend<R> {
@@ -1160,18 +1267,22 @@ pub(super) mod cube_impl {
             let client = a.client.clone();
             let make = || empty_device::<R, f32>(client.clone(), a.device.clone(), Shape::new([r, d]));
             let (sum, out) = (make(), make());
-            add_norm_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
-                CubeDim::new_1d(256),
-                a.clone().into_tensor_arg(),
-                b.into_tensor_arg(),
-                gamma.into_tensor_arg(),
-                sum.clone().into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                eps,
-                u32::try_from(d.div_ceil(256)).expect("width fits u32"),
-            );
+            assert!(b.meta.shape().dims::<2>() == [r, d] && gamma.meta.shape().num_elements() == d, "{:?} + {:?}", a.meta, b.meta);
+            // SAFETY: just checked; the rest is made here.
+            unsafe {
+                add_norm_kernel::launch_unchecked::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_1d(256),
+                    a.clone().into_tensor_arg(),
+                    b.into_tensor_arg(),
+                    gamma.into_tensor_arg(),
+                    sum.clone().into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    eps,
+                    u32::try_from(d.div_ceil(256)).expect("width fits u32"),
+                );
+            }
             (sum, out)
         }
     }

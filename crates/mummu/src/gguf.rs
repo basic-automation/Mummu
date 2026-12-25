@@ -748,7 +748,7 @@ impl GgufFile {
         let io = |source: std::io::Error| GgufError::Io { path: payload_path.display().to_string(), source };
         let map = {
             let mut maps = MAPS.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let now = crate::source::stamp(&payload_path);
+            let now = crate::source::Stamp::at(&payload_path);
             if let Some(m) = maps.get(&payload_path).filter(|(then, _)| Some(*then) == now).and_then(|(_, m)| m.upgrade()) {
                 m
             } else {
@@ -757,9 +757,10 @@ impl GgufFile {
                 // a model built from it is alive (the same contract as
                 // llama.cpp's mmap load).
                 let m = std::sync::Arc::new(unsafe { memmap2::Mmap::map(&file) }.map_err(io)?);
-                if let Some(now) = now {
-                    maps.insert(payload_path.clone(), (now, std::sync::Arc::downgrade(&m)));
-                }
+                // Of the file that was mapped, whatever the path leads to
+                // by now. It keeps its inode while the map lives.
+                let mapped = crate::source::Stamp::of(&file.metadata().map_err(io)?);
+                maps.insert(payload_path.clone(), (mapped, std::sync::Arc::downgrade(&m)));
                 m
             }
         };
@@ -1981,10 +1982,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("m.gguf");
+        // One size and one time, as two files written within a tick have.
+        let time = std::time::SystemTime::now();
         let put = |v: f32| {
             let payload: Vec<u8> = std::iter::repeat_n(v.to_le_bytes(), 8).flatten().collect();
             let bytes = TestGguf::new().tensor("a.weight", &[8], 0, 0).build_with_payload(&payload);
             std::fs::write(dir.join("m.part"), bytes).unwrap();
+            File::options().write(true).open(dir.join("m.part")).unwrap().set_modified(time).unwrap();
             std::fs::rename(dir.join("m.part"), &path).unwrap();
             GgufFile::open(&path).unwrap().tensor_mapped("a.weight").unwrap()
         };

@@ -33,17 +33,54 @@ const TICK: Duration = Duration::from_secs(2);
 #[serde(transparent)]
 pub struct SourceId(String);
 
-/// Length and time: while these stand, a file is taken to be the same.
-pub(crate) type Stamp = (u64, Option<SystemTime>);
+/// While this stands, a file is taken to be the same. Size and time do not
+/// tell two files apart: both can be written within one tick of the clock,
+/// and a copy can keep its old time. So it is also which file it is on the
+/// disk, and when the system last changed anything about it, which nobody
+/// can set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// Device, inode, and the seconds and nanoseconds of the last change.
+    #[cfg(unix)]
+    file: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    file: Option<SystemTime>,
+}
 
-pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()))
+impl Stamp {
+    pub(crate) fn of(m: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt as _;
+            (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let file = m.created().ok();
+        Self { len: m.len(), modified: m.modified().ok(), file }
+    }
+
+    /// Of the file at `path` now; `None`: there is none.
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(|m| Self::of(&m))
+    }
+
+    /// Was the file last touched long enough ago that touching it again
+    /// must change this?
+    fn settled(&self) -> bool {
+        let old = |t: SystemTime| t.elapsed().is_ok_and(|age| age > TICK);
+        #[cfg(unix)]
+        let changed = u64::try_from(self.file.2).ok().map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s));
+        #[cfg(not(unix))]
+        let changed = self.file;
+        self.modified.is_some_and(old) && changed.is_some_and(old)
+    }
 }
 
 impl SourceId {
     /// The identity of `files`, in this order. A file is read again only
-    /// when its length or time changed. One that cannot be read counts as
+    /// when it changed on disk. One that cannot be read counts as
     /// missing: the load that wants it says why.
     #[must_use]
     pub fn of(files: &[PathBuf]) -> Self {
@@ -70,26 +107,25 @@ fn hex(h: Sha256) -> String {
 fn content(path: &Path) -> String {
     static SEEN: Mutex<Option<HashMap<PathBuf, (Stamp, String)>>> = Mutex::new(None);
     let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = stamp(path);
-    if let Some(now) = now
+    if let Some(now) = Stamp::at(path)
         && let Some((then, id)) = seen().get_or_insert_default().get(path)
         && *then == now
     {
         return id.clone();
     }
-    let Ok(id) = std::fs::File::open(path).and_then(|mut f| {
-        let len = f.metadata()?.len();
-        digest(&mut f, len, HEAD)
+    // The stamp is of the file that is read, whatever the path leads to by
+    // then, and stands only if nothing touched it meanwhile.
+    let Ok((id, before, after)) = std::fs::File::open(path).and_then(|mut f| {
+        let before = Stamp::of(&f.metadata()?);
+        let id = digest(&mut f, before.len, HEAD)?;
+        Ok((id, before, Stamp::of(&f.metadata()?)))
     }) else {
         return "missing".into();
     };
     // A file written a moment ago can be written again without its time
     // moving: it is not remembered yet.
-    if let Some(now @ (_, Some(at))) = now
-        && at.elapsed().is_ok_and(|age| age > TICK)
-        && stamp(path) == Some(now)
-    {
-        seen().get_or_insert_default().insert(path.to_path_buf(), (now, id.clone()));
+    if before == after && before.settled() {
+        seen().get_or_insert_default().insert(path.to_path_buf(), (before, id.clone()));
     }
     id
 }
@@ -147,6 +183,18 @@ mod tests {
         assert_ne!(first, of(&b));
         std::fs::remove_file(&b).unwrap();
         assert_eq!(of(&b), of(&dir.join("never")));
+        // Only the file itself tells these apart: one size, one time.
+        let time = SystemTime::now() - Duration::from_secs(60);
+        let put = |text: &str| {
+            let part = dir.join("part");
+            std::fs::write(&part, text).unwrap();
+            std::fs::File::options().write(true).open(&part).unwrap().set_modified(time).unwrap();
+            std::fs::rename(&part, &b).unwrap();
+            (Stamp::at(&b).unwrap(), of(&b))
+        };
+        let (one, two) = (put("one"), put("two"));
+        assert_eq!((one.0.len, one.0.modified), (two.0.len, two.0.modified));
+        assert!(one.0 != two.0 && one.1 != two.1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
