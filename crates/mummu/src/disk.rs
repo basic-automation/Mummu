@@ -879,7 +879,13 @@ mod tests {
                 }
                 assert_eq!(found(&idle.graph), was, "{arch}: stopped after {after} looks");
             }
+            // Busy again before it was through: that is raced once more.
+            crate::auto::LOAD.set(Some(1.0));
             assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
+            assert!(again.again() && saved().iter().any(|(_, v)| marked(v)), "{arch}: not final");
+            crate::auto::LOAD.set(Some(0.0));
+            assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
+            assert!(!again.again(), "{arch}: nothing left");
             let done = saved();
             // The prompt batch has an idle race of its own.
             assert!(done.iter().all(|(n, v)| n.starts_with("prompt-batch-") || !marked(v)), "{arch}: {done:?}");

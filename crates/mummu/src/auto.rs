@@ -1622,7 +1622,7 @@ pub fn tune_served(
     } else if knobs_cached(&graph_key(id, false)) {
         PROVISIONAL.set(false);
         tune_graph_settings(graph, id, &prompt, device)?;
-        left.knobs = PROVISIONAL.take().then(|| KnobTuning { wait: true, ..KnobTuning::new(id, &prompt, device) });
+        left.knobs = PROVISIONAL.take().then(|| KnobTuning { wait: true.into(), ..KnobTuning::new(id, &prompt, device) });
         left.batch = BatchRace::start(graph, id, &prompt, device);
     } else if !background_pending(id) {
         queue();
@@ -1644,21 +1644,21 @@ pub struct KnobTuning {
     prompt: Vec<u32>,
     device: burn::tensor::Device,
     /// It has choices to go on with: worth racing on a quiet machine only.
-    wait: bool,
+    wait: std::sync::atomic::AtomicBool,
     /// When [`Self::ready`] last looked at the load.
     looked: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl KnobTuning {
     fn new(id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Self {
-        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), wait: false, looked: std::sync::Mutex::new(None) }
+        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), wait: false.into(), looked: std::sync::Mutex::new(None) }
     }
 
     /// Is this a time for it? What only a quiet machine can improve waits for
     /// one, looking once a minute.
     #[must_use]
     pub fn ready(&self) -> bool {
-        if !self.wait {
+        if !self.again() {
             return true;
         }
         let mut looked = self.looked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1667,6 +1667,14 @@ impl KnobTuning {
         }
         *looked = Some(std::time::Instant::now());
         !machine_busy()
+    }
+
+    /// Is something still to be raced, now that [`Self::run`] went through?
+    /// Whatever the machine was busy for again: it was quiet when that run
+    /// began, not all the way.
+    #[must_use]
+    pub fn again(&self) -> bool {
+        self.wait.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Put `graph` at the cached picks (a knob without one at exact) without
@@ -1709,12 +1717,15 @@ impl KnobTuning {
     pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
         let split = crate::onboard::place::split(graph);
         let before = Before::of(graph);
+        PROVISIONAL.set(false);
         crate::onboard::place::hold(graph, true);
         let done = crate::init::interruptible(stop, || {
             redoing(true, || if split { tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device) } else { tune_graph_settings(graph, &self.id, &self.prompt, &self.device) })
         });
         crate::onboard::place::release(graph);
-        if !matches!(done, Some(Ok(_))) {
+        if matches!(done, Some(Ok(_))) {
+            self.wait.store(PROVISIONAL.take(), std::sync::atomic::Ordering::Relaxed);
+        } else {
             // Somebody waits for it: nothing is built or run for this.
             let t = std::time::Instant::now();
             before.put_back(graph);
