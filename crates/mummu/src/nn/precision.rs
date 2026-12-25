@@ -53,14 +53,18 @@ pub fn converted(id: &ParamId) -> Option<Tensor<2>> {
     s.packed.lock().ok()?.clone()
 }
 
+/// Is weight `w` of param `id` worth converting (see [`register`])?
+fn worth<const D: usize>(id: &ParamId, w: &Tensor<D>) -> bool {
+    matches!(w.dtype(), DType::F32 | DType::BF16 | DType::F16) && QuantPolicy::Q4.eligible(&w.dims()) && super::kquant::site(id).is_none()
+}
+
 /// Register weight `w` (`[in, out]`) of param `id` under `group` when it
 /// is worth converting: a float dtype, a Q8/Q4-eligible shape, not a
 /// native k-quant site (idempotent).
 pub fn register(id: ParamId, w: Tensor<2>, group: &str) {
-    if !(matches!(w.dtype(), DType::F32 | DType::BF16 | DType::F16) && QuantPolicy::Q4.eligible(&w.dims()) && super::kquant::site(&id).is_none()) {
-        return;
-    }
-    if let Ok(mut r) = registry().write() {
+    if worth(&id, &w)
+        && let Ok(mut r) = registry().write()
+    {
         r.entry(id).or_insert_with(|| Arc::new(Site { w, group: group.to_string(), mode: AtomicU8::new(FLOAT), packed: Mutex::new(None) }));
     }
 }
@@ -82,6 +86,11 @@ pub fn register_module<M: Module>(m: &M, group: &str) {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
             if D == 2 {
                 let t = param.val();
+                // Before the reshape: it writes out the placeholder of a
+                // native weight, 2 s of them in a 1.2B model.
+                if !worth(&param.id, &t) {
+                    return;
+                }
                 let d = t.dims();
                 register(param.id, t.reshape([d[0], d[1]]), self.0);
             }
