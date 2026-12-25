@@ -1270,11 +1270,16 @@ mod general_tests {
         let card = crate::backend::cuda_device();
         let (a, b) = (Conv::new(w.clone(), None, spec), Conv::new(w.to_device(&card), None, spec));
         let (ua, ub) = (ConvT::new(up.clone(), None, 5, 2, 1, 1), ConvT::new(up.to_device(&card), None, 5, 2, 1, 1));
+        // The card may round both factors to 16 bits: half a unit in the last
+        // place each, over ci·k products of mean size 1/4. Wrong rows are off by ~10.
+        let limit = (ci * k) as f32 / 4.0 * 2.0 * 2.0f32.powi(-11);
         let close = |what: &str, t: usize, p: Tensor<3>, q: Tensor<3>| {
             assert_eq!(p.dims(), q.dims(), "{what}, {t} steps");
-            for (p, q) in vec3(p).iter().zip(&vec3(q)) {
-                assert!((p - q).abs() < 1e-2, "{what}, {t} steps: {p} against {q}");
-            }
+            let (p, q) = (vec3(p), vec3(q));
+            let worst = p.iter().zip(&q).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let rms = (p.iter().zip(&q).map(|(p, q)| (p - q).powi(2)).sum::<f32>() / p.len() as f32).sqrt();
+            eprintln!("{what}, {t} steps: worst error {worst:.2e}, rms {rms:.2e}");
+            assert!(worst < limit, "{what}, {t} steps: off by {worst}, limit {limit}");
         };
         for t in [160, 161, 162, 163, 511, 512] {
             let x = t3(&rand(ci * t, t as u64), [1, ci, t]);
