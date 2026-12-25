@@ -47,6 +47,8 @@ pub struct StaticKvConfig {
     /// Leading dims of each head `RoPE` rotates (`head_dim` for a full
     /// rotation; qwen35 rotates a prefix and passes the rest through).
     pub rope: Rope,
+    /// A step sees the last so many keys only, its own among them.
+    pub window: Option<usize>,
 }
 
 /// The smallest bucket, keys.
@@ -65,7 +67,7 @@ pub struct StepInputs {
     /// Flattened cache row each slot's new k/v lands in, `[slots * kv_heads]`.
     pub write_rows: Tensor<1, Int>,
     /// Additive mask over the bucket, `[slots, 1, 1, len]`: 0 for keys at or
-    /// before the slot's position, `-1e4` after.
+    /// before the slot's position (within the window), `-1e4` for the rest.
     pub mask: Tensor<4>,
     /// Keys attended this step (the bucket).
     pub len: usize,
@@ -74,6 +76,8 @@ pub struct StepInputs {
     /// `mask` hides exactly the keys past each slot's position (false: a
     /// sparse indexer dropped others too, and only `mask` says which).
     pub causal: bool,
+    /// The window, where it can hide a key of the bucket.
+    pub window: Option<usize>,
 }
 
 /// The preallocated cache and constants of a static decode.
@@ -241,7 +245,18 @@ impl StaticKv {
             .narrow(1, 0, len)
             .repeat_dim(0, slots)
             .greater(positions.clone().reshape([slots, 1]).repeat_dim(1, len));
-        let mask = after
+        let window = self.cfg.window.filter(|w| len > *w);
+        let hidden = match window {
+            // Behind it: `key + w <= position`.
+            Some(w) => {
+                let w = i32::try_from(w).expect("a window under the context fits i32");
+                let keys = self.key_index.clone().narrow(1, 0, len).repeat_dim(0, slots);
+                let reach = positions.clone().sub_scalar(w).reshape([slots, 1]).repeat_dim(1, len);
+                after.bool_or(keys.lower_equal(reach))
+            }
+            None => after,
+        };
+        let mask = hidden
             .float()
             .cast(self.dtype)
             .mul_scalar(-1e4)
@@ -254,6 +269,7 @@ impl StaticKv {
             len,
             positions: positions.clone(),
             causal: true,
+            window,
         }
     }
 
@@ -551,6 +567,7 @@ mod tests {
             kv_heads: 2,
             head_dim: 4,
             rope: Rope::plain(4, 1e4),
+            window: None,
         }
     }
 

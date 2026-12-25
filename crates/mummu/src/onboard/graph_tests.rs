@@ -59,6 +59,29 @@ fn a_prompt_in_any_pieces_is_one_prompt() {
     }
 }
 
+/// Rows nobody reads end behind the last node that keeps state: the last
+/// row's logits, and what comes after, are those of a walk of every row.
+#[test]
+fn rows_nobody_reads_change_nothing() {
+    let _path = steady();
+    let d = crate::backend::cpu_device();
+    for t in Toy::all() {
+        let g = t.graph(&d);
+        let (mut a, mut b, mut c) = (g.new_cache(), g.new_cache(), g.new_cache());
+        let last = vec2(g.forward(&IDS, 0, &mut a, &d));
+        let every = vec2(g.forward_rows(&IDS, 0, &mut b, &d));
+        near(t.name, &every[every.len() - last.len()..], &last);
+        g.forward_advance(&IDS, 0, &mut c, &d);
+        let next = [&mut a, &mut b, &mut c].map(|c| vec2(g.forward(&[5], IDS.len(), c, &d)));
+        near(t.name, &next[1], &next[0]);
+        near(t.name, &next[1], &next[2]);
+    }
+    // Three of its six layers keep nothing.
+    let g = Toy::borrowing().graph(&d);
+    let from = g.tail().expect("each row on its own behind the last keys");
+    assert_eq!(g.nodes[from..].iter().filter(|n| matches!(n.block, Block::Ffn(_))).count(), 4);
+}
+
 /// A prompt long enough for the chunked recurrence and past every sparse
 /// indexer's dense window, then single steps.
 #[test]
@@ -713,7 +736,7 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
     let packed = |t: Toy| super::build::build(&t.x, &mut Packed(t.weights(&host))).unwrap();
     let folded = super::loader_tests::folded().1;
     let folded = super::onboard_gguf(&folded, &host, super::Options::default()).unwrap().graph;
-    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded)] {
+    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded), ("windowed", Toy::windowed().graph(&host)), ("capped", Toy::capped().graph(&host)), ("borrowing", Toy::borrowing().graph(&host))] {
         rehome::movable(&g).expect("every block of it moves");
         let parts = rehome::parts(&g);
         assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");

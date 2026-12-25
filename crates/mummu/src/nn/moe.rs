@@ -193,6 +193,9 @@ pub struct ExpertWeights {
     pub up: Param<Tensor<2>>,
     /// `[intermediate, hidden]` — back to the model width.
     pub down: Param<Tensor<2>>,
+    /// On the gate branch.
+    #[module(skip)]
+    pub act: super::Activation,
 }
 
 impl ExpertWeights {
@@ -201,21 +204,21 @@ impl ExpertWeights {
     /// GEMV/GEMM for quantized experts, a plain matmul for float ones.
     #[must_use]
     pub fn swiglu(&self, x: Tensor<2>) -> Tensor<2> {
-        super::linear::swiglu_layer(x, [&self.gate, &self.up, &self.down])
+        super::linear::swiglu_layer(x, [&self.gate, &self.up, &self.down], self.act)
     }
 
     /// [`Self::swiglu`] with each weight prepared by `prep` first (the
     /// dequantize-first fallback after a native-kernel panic).
     fn swiglu_with(&self, x: Tensor<2>, prep: &dyn Fn(&Param<Tensor<2>>) -> Tensor<2>) -> Tensor<2> {
         use super::linear::project;
-        let acts = activation::silu(project(x.clone(), prep(&self.gate))).mul(project(x, prep(&self.up)));
+        let acts = self.act.gate(project(x.clone(), prep(&self.gate)), project(x, prep(&self.up)));
         project(acts, prep(&self.down))
     }
 
     /// Per-row `sum(silu(x · gate)²)`: the router's energy proxy.
     fn gate_energy(&self, x: Tensor<2>) -> Tensor<1> {
         let [rows, _] = x.dims();
-        activation::silu(super::linear::project_param(x, &self.gate))
+        self.act.apply(super::linear::project_param(x, &self.gate))
             .powf_scalar(2.0)
             .sum_dim(1)
             .reshape([rows])
@@ -323,8 +326,9 @@ impl SparseMoePerExpert {
         // The loop's activation ops, on the same tensors.
         let acts: Vec<Vec<f32>> = gu
             .chunks(2)
-            .map(|p| {
-                activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
+            .zip(&active)
+            .map(|(p, &(e, _))| {
+                self.experts[e].act.gate(up1(&p[0]), up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act")
             })
             .collect();
         let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> =
@@ -706,7 +710,7 @@ impl ExpertWeights {
     #[must_use]
     pub fn copied_to(&self, device: &Device) -> Self {
         let mv = |p: &Param<Tensor<2>>| burn::module::Param::from_tensor(move_weight(super::kquant::value(p), device));
-        Self { gate: mv(&self.gate), up: mv(&self.up), down: mv(&self.down) }
+        Self { gate: mv(&self.gate), up: mv(&self.up), down: mv(&self.down), act: self.act }
     }
 }
 
@@ -1037,7 +1041,7 @@ impl ExpertPool {
                 let f = h.folds;
                 let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
                 let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
                 let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
                 let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
                 project(act, &w.down)
@@ -1492,7 +1496,7 @@ impl ExpertPool {
                         let f = h.folds;
                         let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
                         let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                        let g = activation::silu(project(pick(f.has(Fold::Gate)), &w.gate));
+                        let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
                         let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
                         let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
                         project(act, &w.down)
@@ -1618,7 +1622,7 @@ impl ExpertPool {
                 v.sort_by_key(|r| r.start);
                 v
             };
-            let gp = activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, &all, false));
+            let gp = w.act.apply(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, &all, false));
             let width = gp.dims()[1];
             let whole = (width == inter).then(|| gp.clone());
             let gh: Vec<f32> = gp.into_data().convert::<f32>().try_to_vec::<f32>().expect("gate reads back");
@@ -1718,7 +1722,7 @@ impl ExpertPool {
         let gate_over = |cols: &[std::ops::Range<usize>]| match &whole_gate {
             Some(g) if cols.len() == 1 && cols[0] == (0..inter) => g.clone(),
             Some(g) => Tensor::cat(cols.iter().map(|r| g.clone().narrow(1, r.start, r.len())).collect(), 1),
-            None => activation::silu(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, cols, false)),
+            None => w.act.apply(super::packed_gemv::project_ranges_param(xt.clone(), &w.gate, cols, false)),
         };
         let gather = || {
             let gsel = gate_over(&ranges);
@@ -1731,7 +1735,7 @@ impl ExpertPool {
         };
         let dense = || {
             use super::linear::project_param;
-            let g = whole_gate.clone().unwrap_or_else(|| activation::silu(project_param(xt.clone(), &w.gate)));
+            let g = whole_gate.clone().unwrap_or_else(|| w.act.apply(project_param(xt.clone(), &w.gate)));
             let act = g.mul(project_param(xt.clone(), &w.up));
             project_param(act.mul(mask_over(&[0..inter])), &w.down)
         };
@@ -2290,7 +2294,7 @@ impl ExpertPool {
             && let Some(sites) = execs.iter().map(|e| e.kquant_sites()).collect::<Option<Vec<_>>>()
         {
             let weights: Vec<f32> = active.iter().map(|(_, (_, w))| w[0]).collect();
-            let step = || super::kquant::experts_step(&sites, &weights, host);
+            let step = || super::kquant::experts_step(&sites, &weights, host, super::Activation::Silu);
             let run = || if rayon::current_thread_index().is_some() { step() } else { expert_cpu_pool().install(step) };
             let y = HOME_STEP.pick(active.len(), |way| {
                 (way == 0).then(run).flatten().unwrap_or_else(|| Self::run_homes_each(host, [bt, h], active, execs))
@@ -2568,7 +2572,7 @@ mod tests {
                 Tensor::<2>::from_data(TensorData::new(d, dims), &host),
             ))
         };
-        let w = ExpertWeights { gate: q(det(h * inter, 1), [h, inter]), up: q(det(h * inter, 2), [h, inter]), down: q(det(inter * h, 3), [inter, h]) };
+        let w = ExpertWeights { gate: q(det(h * inter, 1), [h, inter]), up: q(det(h * inter, 2), [h, inter]), down: q(det(inter * h, 3), [inter, h]), act: crate::nn::Activation::Silu };
         assert!(matches!(w.gate.val().dtype(), DType::QFloat(_)));
         let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::Q8 };
         let x = DeviceExpert::new(w, host, tier, 0);
@@ -2648,6 +2652,7 @@ mod tests {
                     gate: Param::from_tensor(slice(&dense.experts.gate)),
                     up: Param::from_tensor(slice(&dense.experts.up)),
                     down: Param::from_tensor(slice(&dense.experts.down)),
+                    act: crate::nn::Activation::Silu,
                 }
             })
             .collect();
@@ -2699,6 +2704,7 @@ mod tests {
                 gate: Param::from_tensor(slice(&dense.experts.gate)),
                 up: Param::from_tensor(slice(&dense.experts.up)),
                 down: Param::from_tensor(slice(&dense.experts.down)),
+                act: crate::nn::Activation::Silu,
             }
         };
         let local = SparseMoePerExpert {
@@ -3160,6 +3166,7 @@ mod tests {
                 gate: Param::from_tensor(w(&dense.experts.gate)),
                 up: Param::from_tensor(w(&dense.experts.up)),
                 down: Param::from_tensor(w(&dense.experts.down)),
+                act: crate::nn::Activation::Silu,
             };
             let manual = activation::silu(xt.clone().matmul(ew.gate.val()))
                 .mul(xt.clone().matmul(ew.up.val()))
@@ -3203,13 +3210,14 @@ mod tests {
                     gate: Param::from_tensor(t2(det(h * inter, s + 0.1), [h, inter])),
                     up: Param::from_tensor(t2(det(h * inter, s + 1.3), [h, inter])),
                     down: Param::from_tensor(t2(det(inter * h, s + 2.7), [inter, h])),
+                    act: crate::nn::Activation::Silu,
                 }
             })
             .collect();
         let q = |p: &Param<Tensor<2>>| Param::from_tensor(quantize_weight(QuantPolicy::Q4, p.val()));
         let quant: Vec<ExpertWeights> = float
             .iter()
-            .map(|w| ExpertWeights { gate: q(&w.gate), up: q(&w.up), down: q(&w.down) })
+            .map(|w| ExpertWeights { gate: q(&w.gate), up: q(&w.up), down: q(&w.down), act: crate::nn::Activation::Silu })
             .collect();
         let router = crate::nn::linear_from(t2(det(h * n_exp, 5.0), [h, n_exp]), None);
         let head = t2(det(h * vocab, 9.0), [h, vocab]);
@@ -3241,7 +3249,7 @@ mod tests {
                 .iter()
                 .map(|w| {
                     let d = |p: &Param<Tensor<2>>| Param::from_tensor(p.val().dequantize());
-                    ExpertWeights { gate: d(&w.gate), up: d(&w.up), down: d(&w.down) }
+                    ExpertWeights { gate: d(&w.gate), up: d(&w.up), down: d(&w.down), act: crate::nn::Activation::Silu }
                 })
                 .collect(),
         };
@@ -3280,7 +3288,7 @@ mod tests {
         let q = |t: Tensor<2>| Param::from_tensor(quantize_weight(QuantPolicy::Q4, t));
         let m = SparseMoePerExpert {
             gate: crate::nn::linear_from(r(h, n_exp), None),
-            experts: (0..n_exp).map(|_| ExpertWeights { gate: q(r(h, inter)), up: q(r(h, inter)), down: q(r(inter, h)) }).collect(),
+            experts: (0..n_exp).map(|_| ExpertWeights { gate: q(r(h, inter)), up: q(r(h, inter)), down: q(r(inter, h)), act: crate::nn::Activation::Silu }).collect(),
         };
         for seed in 0..4 {
             let x = Tensor::<2>::random([1, h], Distribution::Uniform(-1.0, 1.0 + seed as f64), &device);
@@ -3312,6 +3320,7 @@ mod tests {
                 gate: Param::from_tensor(slice(&dense.experts.gate)),
                 up: Param::from_tensor(slice(&dense.experts.up)),
                 down: Param::from_tensor(slice(&dense.experts.down)),
+                act: crate::nn::Activation::Silu,
             }
         };
         let tier = Tier { device: 0, precision: Precision::F32 };
@@ -3430,6 +3439,7 @@ mod tests {
                 gate: Param::from_tensor(slice(&dense.experts.gate)),
                 up: Param::from_tensor(slice(&dense.experts.up)),
                 down: Param::from_tensor(slice(&dense.experts.down)),
+                act: crate::nn::Activation::Silu,
             }
         };
         let tier = Tier { device: 0, precision: Precision::F32 };

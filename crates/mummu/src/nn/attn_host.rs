@@ -24,7 +24,8 @@ use burn::tensor::{DType, Tensor};
 use rayon::prelude::*;
 
 use super::cell::{self, Cell, LANES};
-use crate::flex::elementwise::exp;
+use super::attention::Sight;
+use crate::flex::elementwise::{exp, tanh};
 
 /// Query rows per tile (ggml uses 32-64 on x86).
 const QT: usize = 32;
@@ -40,21 +41,21 @@ const UNITS: usize = 32;
 const SERIAL_MACS: usize = 1 << 17;
 
 /// Attention on the host: `q [b, nh, t, hd]`, `k`/`v [b, nkv, kv, hd]` →
-/// `[b, nh, t, hd]` in `q`'s dtype. `causal`: query `i` sees keys
-/// `0..=kv - t + i`; otherwise every key. An f16 cache is read as it is.
+/// `[b, nh, t, hd]` in `q`'s dtype, each row over the keys `sight` gives
+/// it (row `i` is at `kv - t + i`). An f16 cache is read as it is.
 ///
 /// # Panics
 ///
-/// If `nh` is not a multiple of `nkv` or `kv < t` under `causal`.
-pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: bool) -> Tensor<4> {
+/// If `nh` is not a multiple of `nkv` or `kv < t` under a causal `sight`.
+pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Sight) -> Tensor<4> {
     let dt = q.dtype();
     let [_, nh, t, _] = q.dims();
     let [_, nkv, kv, _] = k.dims();
     assert!(nkv >= 1 && nh.is_multiple_of(nkv), "host attention: {nh} heads over {nkv} kv heads");
-    assert!(!causal || kv >= t, "host attention: causal with fewer keys ({kv}) than queries ({t})");
+    assert!(!sight.causal || kv >= t, "host attention: causal with fewer keys ({kv}) than queries ({t})");
     let f = |x: Tensor<4>| x.cast(DType::F32).into_dispatch();
     let (k, v) = if (k.dtype(), v.dtype()) == (DType::F16, DType::F16) { (k.into_dispatch(), v.into_dispatch()) } else { (f(k), f(v)) };
-    Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention(f(q), k, v, scale, causal)).cast(dt)
+    Tensor::<4>::from_dispatch(<burn::backend::Dispatch as HostAttnOps>::host_attention(f(q), k, v, scale, sight)).cast(dt)
 }
 
 #[backend_extension(Flex)]
@@ -63,7 +64,7 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: b
 /// would copy every cached key and value on every step).
 pub trait HostAttnOps: Backend {
     /// [`attention`] in f32, over keys and values in f32 or f16.
-    fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+    fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
     /// [`append`] of the same dtype, f32 or f16.
     fn host_append(past: FloatTensor<Self>, new: FloatTensor<Self>) -> FloatTensor<Self>;
     /// [`reserve`] in f32 or f16.
@@ -77,6 +78,8 @@ mod flex_impl {
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::{DType, TensorData, f16};
     use burn_flex::{FlexTensor, Layout};
+
+    use super::Sight;
 
     /// Fewest rows of room a new cache has.
     const MIN_ROOM: usize = 64;
@@ -92,7 +95,7 @@ mod flex_impl {
     }
 
     impl super::HostAttnOps for Flex {
-        fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+        fn host_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
             let q = q.to_contiguous();
             let k = if heads(&k).is_some() { k } else { k.to_contiguous() };
             let v = if heads(&v).is_some() { v } else { v.to_contiguous() };
@@ -102,9 +105,9 @@ mod flex_impl {
             let (kc, vc) = (heads(&k).expect("whole heads"), heads(&v).expect("whole heads"));
             let (k0, v0) = (k.layout().start_offset(), v.layout().start_offset());
             let out = if k.dtype() == DType::F16 {
-                super::attend_host(qs, (&k.storage::<f16>()[k0..], kc), (&v.storage::<f16>()[v0..], vc), dims, [nkv, kv], scale, causal)
+                super::attend_host(qs, (&k.storage::<f16>()[k0..], kc), (&v.storage::<f16>()[v0..], vc), dims, [nkv, kv], scale, sight)
             } else {
-                super::attend_host(qs, (&k.storage::<f32>()[k0..], kc), (&v.storage::<f32>()[v0..], vc), dims, [nkv, kv], scale, causal)
+                super::attend_host(qs, (&k.storage::<f32>()[k0..], kc), (&v.storage::<f32>()[v0..], vc), dims, [nkv, kv], scale, sight)
             };
             FlexTensor::from_data(TensorData::new(out, dims))
         }
@@ -227,7 +230,7 @@ pub(super) fn attend_host<T: Cell>(
     [b, nh, t, hd]: [usize; 4],
     [nkv, kv]: [usize; 2],
     scale: f32,
-    causal: bool,
+    sight: Sight,
 ) -> Vec<f32> {
     let group = nh / nkv;
     let past = kv - t.min(kv);
@@ -235,7 +238,7 @@ pub(super) fn attend_host<T: Cell>(
     // score loop has a fixed trip count (its accumulators stay in registers).
     let kvp = kv.next_multiple_of(KB);
     if t * group < DIRECT_ROWS {
-        return attend_direct(q, (k, k_cap), (v, v_cap), [b, nh, t, hd], [nkv, kv], scale, causal);
+        return attend_direct(q, (k, k_cap), (v, v_cap), [b, nh, t, hd], [nkv, kv], scale, sight);
     }
     // K transposed per KV head, `[b, nkv, hd, kv]`: the score loop then
     // runs along contiguous keys (vectorises over a key block).
@@ -257,7 +260,7 @@ pub(super) fn attend_host<T: Cell>(
             let r0 = ti * QT;
             let rows = ot.len() / hd;
             debug_assert!(ti < tiles);
-            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, causal });
+            tile(&qh[r0 * hd..][..rows * hd], kth, vh, ot, Tile { r0, rows, hd, kv, kvp, past, scale, sight });
         });
     });
     out
@@ -279,7 +282,7 @@ fn attend_direct<T: Cell>(
     [b, nh, t, hd]: [usize; 4],
     [nkv, kv]: [usize; 2],
     scale: f32,
-    causal: bool,
+    sight: Sight,
 ) -> Vec<f32> {
     // The query heads of a KV head are neighbours, so its rows are too.
     let rows = nh / nkv * t;
@@ -301,7 +304,7 @@ fn attend_direct<T: Cell>(
                 let n = unit.min(kv - j0);
                 // SAFETY: each task owns its units; `parts` outlives the loop.
                 let to = unsafe { std::slice::from_raw_parts_mut((to as *mut f32).add((h * units + u) * part), part) };
-                let p = Span { t, hd, j0, past: if causal { kv - t.min(kv) } else { kv }, scale };
+                let p = Span { t, hd, j0, kv, scale, sight };
                 keys(&q[h * rows * hd..][..rows * hd], &k[(h * k_cap + j0) * hd..][..n * hd], &v[(h * v_cap + j0) * hd..][..n * hd], to, p);
             }
         };
@@ -340,12 +343,13 @@ fn attend_direct<T: Cell>(
 /// Keys `j0..` of one KV head for [`keys`].
 #[derive(Clone, Copy)]
 struct Span {
-    /// Consecutive query rows of a head: row `i` sees `past + i + 1` keys.
+    /// Consecutive query rows of a head, the last ones of `kv`.
     t: usize,
     hd: usize,
     j0: usize,
-    past: usize,
+    kv: usize,
     scale: f32,
+    sight: Sight,
 }
 
 /// Runs `$body::<T, ISA>` built for the widest instructions this CPU has.
@@ -402,7 +406,7 @@ widest! {
 /// Every query row against the keys and values given: per row its largest
 /// score, the sum of `exp(score - largest)` and the values weighted so.
 #[inline(always)]
-fn keys_body<T: Cell, const ISA: u8>(q: &[f32], k: &[T], v: &[T], o: &mut [f32], Span { t, hd, j0, past, scale }: Span) {
+fn keys_body<T: Cell, const ISA: u8>(q: &[f32], k: &[T], v: &[T], o: &mut [f32], Span { t, hd, j0, kv, scale, sight }: Span) {
     let rows = q.len() / hd;
     let keys = k.len() / hd;
     let part = 2 + hd;
@@ -430,12 +434,12 @@ fn keys_body<T: Cell, const ISA: u8>(q: &[f32], k: &[T], v: &[T], o: &mut [f32],
             }
         }
         for r in 0..rows {
-            let seen = (past + r % t + 1).saturating_sub(j0 + at).min(n);
-            if seen > 0 {
+            let seen = within(sight.keys(kv - t.min(kv) + r % t, kv), j0 + at, n);
+            if !seen.is_empty() {
                 let o = &mut o[r * part..][..part];
-                let (top, sum, share) = soften(&mut s[r], seen, scale, o[0]);
+                let (top, sum, share) = soften(&mut s[r], &seen, scale, sight.cap, o[0]);
                 (o[0], o[1]) = (top, if o[1] > 0.0 { o[1] * share } else { 0.0 } + sum);
-                weigh::<T, ISA>(&mut o[2..], share, &v[at * hd..], &s[r], seen);
+                weigh::<T, ISA>(&mut o[2..], share, &v[at * hd..], &s[r], seen.end);
             }
         }
     }
@@ -445,14 +449,30 @@ fn keys_body<T: Cell, const ISA: u8>(q: &[f32], k: &[T], v: &[T], o: &mut [f32],
 // inlined into code built for other instructions than their own, and a call
 // in here costs more than the work does.
 
-/// The first `seen` of a block's scores, scaled, to `exp(score - top)` (the
-/// others to 0), where `top` is the largest so far, `before` that of the
+/// Of `keys`, those of the block of `n` that starts at `at`, counted in it.
+#[inline(always)]
+fn within(keys: std::ops::Range<usize>, at: usize, n: usize) -> std::ops::Range<usize> {
+    let to = keys.end.saturating_sub(at).min(n);
+    keys.start.saturating_sub(at).min(to)..to
+}
+
+/// The `seen` of a block's scores, scaled and capped, to `exp(score - top)`
+/// (the others to 0), where `top` is the largest so far, `before` that of the
 /// blocks before. Returns it, the new weights' sum, and what weights
 /// relative to `before` are to be multiplied by.
 #[inline(always)]
-fn soften(s: &mut [f32; KB], seen: usize, scale: f32, before: f32) -> (f32, f32, f32) {
+fn soften(s: &mut [f32; KB], seen: &std::ops::Range<usize>, scale: f32, cap: Option<f32>, before: f32) -> (f32, f32, f32) {
     for j in 0..KB {
-        s[j] = if j < seen { s[j] * scale } else { f32::NEG_INFINITY };
+        s[j] *= scale;
+    }
+    if let Some(cap) = cap {
+        let by = 1.0 / cap;
+        for j in 0..KB {
+            s[j] = cap * tanh(s[j] * by);
+        }
+    }
+    for j in 0..KB {
+        s[j] = if j >= seen.start && j < seen.end { s[j] } else { f32::NEG_INFINITY };
     }
     let mut most = [f32::NEG_INFINITY; LANES];
     for c in 0..KB / LANES {
@@ -588,7 +608,7 @@ struct Tile {
     kvp: usize,
     past: usize,
     scale: f32,
-    causal: bool,
+    sight: Sight,
 }
 
 widest! {
@@ -617,7 +637,7 @@ const RG: usize = 4;
 #[inline(always)]
 #[allow(clippy::many_single_char_names)]
 fn body<T: Cell, const ISA: u8, const HD: usize>(q: &[f32], kt: &[f32], v: &[T], o: &mut [f32], p: Tile) {
-    let Tile { r0, rows, kv, kvp, past, scale, causal, .. } = p;
+    let Tile { r0, rows, kv, kvp, past, scale, sight, .. } = p;
     let hd = if HD == MAX_HEAD_DIM { p.hd } else { HD };
     debug_assert!(hd <= HD);
     let mut m = [f32::NEG_INFINITY; QT];
@@ -627,8 +647,9 @@ fn body<T: Cell, const ISA: u8, const HD: usize>(q: &[f32], kt: &[f32], v: &[T],
     let mut wide = if T::PLAIN { Vec::new() } else { vec![0f32; KB * hd] };
     o.fill(0.0);
     // The tile's last row sees keys up to `past + r0 + rows - 1`.
-    let end = if causal { (past + r0 + rows).min(kv) } else { kv };
-    let mut j0 = 0;
+    let end = sight.keys(past + r0 + rows - 1, kv).end;
+    // Whole blocks before what its first row sees are nobody's.
+    let mut j0 = sight.keys(past + r0, kv).start / KB * KB;
     while j0 < end {
         let nb = KB.min(end - j0);
         // SAFETY: `widest` detected what `ISA` names.
@@ -653,13 +674,13 @@ fn body<T: Cell, const ISA: u8, const HD: usize>(q: &[f32], kt: &[f32], v: &[T],
             r += RG;
         }
         for r in 0..rows {
-            let visible = if causal { (past + r0 + r + 1).saturating_sub(j0).min(nb) } else { nb };
-            if visible == 0 {
+            let seen = within(sight.keys(past + r0 + r, kv), j0, nb);
+            if seen.is_empty() {
                 continue;
             }
-            let (top, sum, share) = soften(&mut s[r], visible, scale, m[r]);
+            let (top, sum, share) = soften(&mut s[r], &seen, scale, sight.cap, m[r]);
             (m[r], l[r]) = (top, l[r] * share + sum);
-            weigh::<f32, ISA>(&mut o[r * hd..][..hd], share, vb, &s[r], visible);
+            weigh::<f32, ISA>(&mut o[r * hd..][..hd], share, vb, &s[r], seen.end);
         }
         j0 += nb;
     }
@@ -675,7 +696,7 @@ fn body<T: Cell, const ISA: u8, const HD: usize>(q: &[f32], kt: &[f32], v: &[T],
 mod tests {
     use super::*;
 
-    fn reference(q: &[f32], k: &[f32], v: &[f32], [b, nh, t, hd]: [usize; 4], [nkv, kv]: [usize; 2], scale: f32, causal: bool) -> Vec<f64> {
+    fn reference(q: &[f32], k: &[f32], v: &[f32], [b, nh, t, hd]: [usize; 4], [nkv, kv]: [usize; 2], scale: f32, sight: Sight) -> Vec<f64> {
         let group = nh / nkv;
         let past = kv - t;
         let mut out = vec![0f64; b * nh * t * hd];
@@ -683,16 +704,19 @@ mod tests {
             for h in 0..nh {
                 let kh = bi * nkv + h / group;
                 for i in 0..t {
-                    let vis = if causal { past + i + 1 } else { kv };
+                    // Written out, not asked of `Sight::keys`.
+                    let vis = if sight.causal { past + i + 1 } else { kv };
+                    let from = sight.window.map_or(0, |w| if vis > w { vis - w } else { 0 });
                     let qr = &q[((bi * nh + h) * t + i) * hd..][..hd];
-                    let sc: Vec<f64> = (0..vis)
+                    let sc: Vec<f64> = (from..vis)
                         .map(|j| qr.iter().zip(&k[(kh * kv + j) * hd..][..hd]).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum::<f64>() * f64::from(scale))
+                        .map(|x| sight.cap.map_or(x, |c| f64::from(c) * (x / f64::from(c)).tanh()))
                         .collect();
                     let mx = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     let w: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
                     let den: f64 = w.iter().sum();
                     for d in 0..hd {
-                        out[((bi * nh + h) * t + i) * hd + d] = w.iter().enumerate().map(|(j, wj)| wj * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / den;
+                        out[((bi * nh + h) * t + i) * hd + d] = w.iter().enumerate().map(|(j, wj)| wj * f64::from(v[(kh * kv + from + j) * hd + d])).sum::<f64>() / den;
                     }
                 }
             }
@@ -716,41 +740,48 @@ mod tests {
 
     #[test]
     fn matches_exact_softmax_causal_and_full() {
-        for &(b, nh, nkv, t, kv, hd, causal) in &[
-            (1, 4, 2, 70, 70, 64, true),
-            (1, 6, 1, 37, 101, 128, true),
-            (1, 2, 2, 9, 9, 96, true),
-            (1, 4, 2, 33, 200, 32, true),
-            (2, 2, 1, 1, 130, 16, false),
-            (1, 12, 2, 1, 700, 128, true),
-            (1, 4, 4, 9, 90, 40, true),
-            (1, 6, 3, 5, 5, 8, false),
-            (1, 12, 2, 2, 1503, 128, true),
-            (1, 16, 16, 1, 1000, 128, true),
-            (2, 6, 2, 3, 900, 40, true),
+        let band = |window, cap| Sight { causal: true, window, cap };
+        for &(b, nh, nkv, t, kv, hd, sight) in &[
+            (1, 4, 1, 70, 90, 256, band(Some(21), None)),
+            (1, 4, 1, 200, 327, 64, band(Some(128), None)),
+            (1, 4, 2, 3, 700, 256, band(Some(500), None)),
+            (1, 4, 2, 9, 9, 32, band(Some(1), None)),
+            (1, 8, 4, 40, 95, 128, band(Some(56), Some(3.0))),
+            (2, 8, 4, 1, 140, 64, Sight { cap: Some(2.0), ..Sight::ALL }),
+            (1, 4, 2, 70, 70, 64, Sight::CAUSAL),
+            (1, 6, 1, 37, 101, 128, Sight::CAUSAL),
+            (1, 2, 2, 9, 9, 96, Sight::CAUSAL),
+            (1, 4, 2, 33, 200, 32, Sight::CAUSAL),
+            (2, 2, 1, 1, 130, 16, Sight::ALL),
+            (1, 12, 2, 1, 700, 128, Sight::CAUSAL),
+            (1, 4, 4, 9, 90, 40, Sight::CAUSAL),
+            (1, 6, 3, 5, 5, 8, Sight::ALL),
+            (1, 12, 2, 2, 1503, 128, Sight::CAUSAL),
+            (1, 16, 16, 1, 1000, 128, Sight::CAUSAL),
+            (2, 6, 2, 3, 900, 40, Sight::CAUSAL),
         ] {
             let q = data(b * nh * t * hd, 1);
             let k = data(b * nkv * kv * hd, 2);
             let v = data(b * nkv * kv * hd, 3);
             let scale = 1.0 / (hd as f32).sqrt();
-            let run = || attend_host(&q, (&k, kv), (&v, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
+            let run = || attend_host(&q, (&k, kv), (&v, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
             let got = run();
             // However it is cut into tasks.
             for _ in 0..4 {
                 let err = run().iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(err < 1e-5, "another cut: {err}");
             }
-            let want = reference(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, causal);
+            let want = reference(&q, &k, &v, [b, nh, t, hd], [nkv, kv], scale, sight);
             let err = got.iter().zip(&want).map(|(&g, &w)| (f64::from(g) - w).abs()).fold(0f64, f64::max);
-            assert!(err < 2e-5, "shape {:?}: max err {err}", (b, nh, nkv, t, kv, hd, causal));
+            assert!(err < 2e-5, "shape {:?}: max err {err}", (b, nh, nkv, t, kv, hd, sight));
             // An f16 cache gives what its values in f32 give.
             let half = |x: &[f32]| x.iter().map(|&x| burn::tensor::f16::from_f32(x)).collect::<Vec<_>>();
             let back = |x: &[burn::tensor::f16]| x.iter().map(|x| x.to_f32()).collect::<Vec<_>>();
             let (kh, vh) = (half(&k), half(&v));
             let (kb, vb) = (back(&kh), back(&vh));
-            let got = attend_host(&q, (&kh, kv), (&vh, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
-            let want = attend_host(&q, (&kb, kv), (&vb, kv), [b, nh, t, hd], [nkv, kv], scale, causal);
-            assert_eq!(got, want, "f16, shape {:?}", (b, nh, nkv, t, kv, hd, causal));
+            let got = attend_host(&q, (&kh, kv), (&vh, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
+            let want = attend_host(&q, (&kb, kv), (&vb, kv), [b, nh, t, hd], [nkv, kv], scale, sight);
+            assert_eq!(got, want, "f16, shape {:?}", (b, nh, nkv, t, kv, hd, sight));
         }
     }
 
@@ -763,7 +794,7 @@ mod tests {
         let hd = 64;
         for (nh, nkv, kv) in [(32, 8, 129), (12, 2, 700), (16, 16, 65), (8, 1, 2500)] {
             let (q, k, v) = (data(nh * hd, 3), data(nkv * kv * hd, 4), data(nkv * kv * hd, 5));
-            let run = || attend_host(&q, (&k, kv), (&v, kv), [1, nh, 1, hd], [nkv, kv], 0.125, true);
+            let run = || attend_host(&q, (&k, kv), (&v, kv), [1, nh, 1, hd], [nkv, kv], 0.125, Sight::CAUSAL);
             let want = run();
             for threads in [1, 3, 8] {
                 // The race takes its arms in turn.
@@ -805,7 +836,7 @@ mod tests {
             let (held, was) = held.unwrap();
             assert_eq!(flat(&held), was, "another holder's cache is not written to");
             let q = t(1, 77).cast(dtype);
-            let out = |c: &Tensor<4>| flat(&attention(q.clone(), c.clone(), c.clone(), 0.5, true));
+            let out = |c: &Tensor<4>| flat(&attention(q.clone(), c.clone(), c.clone(), 0.5, Sight::CAUSAL));
             assert_eq!(out(&got), out(&want));
         }
     }
@@ -823,7 +854,7 @@ mod tests {
             for rows in [1, 6] {
                 let q = data(rows * hd, 3);
                 let mut o = vec![0f32; rows * (2 + hd)];
-                let p = Span { t: 1, hd, j0: 0, past: kv, scale: 0.09 };
+                let p = Span { t: 1, hd, j0: 0, kv, scale: 0.09, sight: Sight::ALL };
                 let mut best = [f64::MAX; 2];
                 for _ in 0..12 {
                     for (arm, best) in best.iter_mut().enumerate() {
@@ -861,9 +892,9 @@ mod tests {
                                 for l in 0..layers.len() {
                                     let dims = ([1, nh, t, hd], [nkv, kv]);
                                     std::hint::black_box(if arm == 0 {
-                                        attend_host(&q, (&layers[l].0, kv), (&layers[l].1, kv), dims.0, dims.1, 0.09, true)
+                                        attend_host(&q, (&layers[l].0, kv), (&layers[l].1, kv), dims.0, dims.1, 0.09, Sight::CAUSAL)
                                     } else {
-                                        attend_host(&q, (&halves[l].0, kv), (&halves[l].1, kv), dims.0, dims.1, 0.09, true)
+                                        attend_host(&q, (&halves[l].0, kv), (&halves[l].1, kv), dims.0, dims.1, 0.09, Sight::CAUSAL)
                                     });
                                 }
                                 if t > 1 || i >= 30 {
