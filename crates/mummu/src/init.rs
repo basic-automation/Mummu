@@ -24,18 +24,29 @@ pub(crate) fn stopped() -> bool {
 /// Run the tune `f` until `stop` says so ([`checkpoint`]); `None`: it was
 /// stopped, wherever it was, and what it borrowed is as it left it.
 pub(crate) fn interruptible<T>(stop: fn() -> bool, f: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asking(Some(stop), f))) {
+        Ok(t) => Some(t),
+        Err(p) if p.is::<Cancelled>() => None,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
+/// What may stop the tune this thread runs, for the thread of a pool that
+/// goes on with it ([`asking`]).
+pub(crate) fn asked() -> Option<fn() -> bool> {
+    ASK.get()
+}
+
+/// Run `f` with `ask` as what this thread's tune asks.
+pub(crate) fn asking<T>(ask: Option<fn() -> bool>, f: impl FnOnce() -> T) -> T {
     struct Restore(Option<fn() -> bool>);
     impl Drop for Restore {
         fn drop(&mut self) {
             ASK.set(self.0);
         }
     }
-    let _restore = Restore(ASK.replace(Some(stop)));
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(t) => Some(t),
-        Err(p) if p.is::<Cancelled>() => None,
-        Err(p) => std::panic::resume_unwind(p),
-    }
+    let _restore = Restore(ASK.replace(ask));
+    f()
 }
 
 /// What a cancelled tune unwinds with.
