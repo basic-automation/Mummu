@@ -2576,13 +2576,16 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
 }
 
 /// Where a routed pool on an accelerator routes the layers whose experts are
-/// all there: on the host, expert by expert (setting 0), or on the device in
-/// one grouped launch.
+/// all there: where its own race over its first calls says (setting 0, also
+/// what a model without saved picks runs), or on the device in one grouped
+/// launch. Setting 0 once meant the host: a split model that nothing had tuned
+/// then routed there against its own race, and its step was cut at every row
+/// that is wholly on the card.
 #[must_use]
 pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
     (
         Knob { name: "moe-device-route".into(), settings: 2, raced_inside: false },
-        Box::new(move |s| pool.set_device_routed(s == 1)),
+        Box::new(move |s| if s == 1 { pool.set_device_routed(true) } else { pool.race_device_routed() }),
     )
 }
 
