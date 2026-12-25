@@ -23,7 +23,8 @@ use half::f16;
 
 use super::kquant_gpu::block_words;
 use super::launch::{self as pick, Like};
-use super::tile_gpu::cube_impl::Group;
+use super::GELU_TANH;
+use super::tile_gpu::{GELU, cube_impl::Group};
 
 /// Terms per step: one block of `x` codes, one k-quant block of a row.
 const STEP: usize = 256;
@@ -207,7 +208,8 @@ fn scale_of(raw: &Array<u32>, #[comptime] at: usize, #[comptime] b: usize, #[com
     }
 }
 
-/// `out[j, i] = Σ_k x[j, k] · w[i, k]`, or with `glu` `silu(x·w) · (x·w2)`,
+/// `out[j, i] = Σ_k x[j, k] · w[i, k]`, or with `glu` `silu(x·w) · (x·w2)`
+/// (`gelu`: GELU's tanh form for silu),
 /// `q` being `x` through [`quantize_kernel`]. A workgroup is `pw` planes of
 /// `16 · tw` weight rows each over `8 · tx` rows of `x`.
 #[cube(launch)]
@@ -224,6 +226,7 @@ fn int_kernel<O: Float>(
     #[comptime] code: u32,
     #[comptime] code2: u32,
     #[comptime] glu: bool,
+    #[comptime] gelu: bool,
     #[comptime] grouped: bool,
     #[comptime] through: bool,
     #[comptime] pw: usize,
@@ -447,7 +450,12 @@ fn int_kernel<O: Float>(
                 if r < n_out && j < rows {
                     let mut y = acc.index(comptime!(a * tx + b))[i];
                     if comptime!(glu) {
-                        y = y / (1.0f32 + f32::exp(-y)) * acc.index(comptime!((a + tw) * tx + b))[i];
+                        if comptime!(gelu) {
+                            y = 0.5f32 * y * (1.0f32 + f32::tanh((y + y * y * y * 0.044_715f32) * GELU_TANH));
+                        } else {
+                            y = y / (1.0f32 + f32::exp(-y));
+                        }
+                        y *= acc.index(comptime!((a + tw) * tx + b))[i];
                     }
                     out[j * pitch + r] = O::cast_from(y);
                 }
@@ -484,9 +492,9 @@ fn launch<R: CubeRuntime>(q: &CubeTensor<R>, w: &CubeTensor<R>, w2: Option<&Cube
     let args = (w.clone().into_tensor_arg(), w2.unwrap_or(w).clone().into_tensor_arg(), q.clone().into_tensor_arg(), out.clone().into_tensor_arg());
     let (rows, terms, glu) = (m as u32, terms as u32, w2.is_some());
     if out.dtype == DType::F16 {
-        int_kernel::launch::<f16, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, tw, tx);
+        int_kernel::launch::<f16, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1 & !GELU, glu, codes.1 & GELU != 0, grouped, through, pw, tw, tx);
     } else {
-        int_kernel::launch::<f32, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1, glu, grouped, through, pw, tw, tx);
+        int_kernel::launch::<f32, R>(&q.client, count, dim, args.0, args.1, args.2, jobs.into_tensor_arg(), table, args.3, rows, terms, codes.0, codes.1 & !GELU, glu, codes.1 & GELU != 0, grouped, through, pw, tw, tx);
     }
 }
 

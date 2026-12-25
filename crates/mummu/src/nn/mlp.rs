@@ -11,6 +11,8 @@ use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
 /// A function of each value on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activation {
+    /// `x sigmoid(x)`.
+    Silu,
     /// Exact (erf) `GELU`.
     Gelu,
     /// `GELU` through its tanh approximation.
@@ -25,6 +27,7 @@ impl Activation {
     #[must_use]
     pub fn named(name: &str) -> Option<Self> {
         match name {
+            "silu" | "swish" => Some(Self::Silu),
             "gelu" => Some(Self::Gelu),
             "gelu_new" | "gelu_pytorch_tanh" => Some(Self::GeluTanh),
             _ => None,
@@ -34,13 +37,29 @@ impl Activation {
     #[must_use]
     pub fn apply<const D: usize>(self, x: Tensor<D>) -> Tensor<D> {
         match self {
+            Self::Silu => activation::silu(x),
             Self::Gelu => activation::gelu(x),
-            Self::GeluTanh => activation::gelu_approximate(x),
+            Self::GeluTanh => {
+                // Not `powf(3)`: a shader's `pow` of a negative base is
+                // undefined.
+                let cube = x.clone() * x.clone() * x.clone();
+                let inner = (x.clone() + cube * 0.044_715) * GELU_TANH;
+                x * (inner.tanh() + 1.0) * 0.5
+            }
             Self::Leaky(slope) => activation::leaky_relu(x, slope),
             Self::Sigmoid => activation::sigmoid(x),
         }
     }
+
+    /// `act(gate) * up`: the middle of a gated feed-forward part.
+    #[must_use]
+    pub fn gate<const D: usize>(self, gate: Tensor<D>, up: Tensor<D>) -> Tensor<D> {
+        crate::flex::elementwise::gate_mul(self, gate, up)
+    }
 }
+
+/// `sqrt(2 / pi)`, inside the tanh of [`Activation::GeluTanh`].
+pub(crate) const GELU_TANH: f32 = std::f32::consts::FRAC_2_SQRT_PI * std::f32::consts::FRAC_1_SQRT_2;
 
 /// `SwiGLU` MLP, no biases (both proven architectures ship it bias-free).
 #[derive(Module, Debug)]
@@ -51,6 +70,9 @@ pub struct SwiGluMlp {
     pub up_proj: Linear,
     /// Projection back to the model width (LFM2: `w2`).
     pub down_proj: Linear,
+    /// On the gate branch.
+    #[module(skip)]
+    pub act: Activation,
 }
 
 /// Shape config for [`SwiGluMlp`].
@@ -83,6 +105,7 @@ impl SwiGluMlpConfig {
             down_proj: LinearConfig::new(self.intermediate_size, self.hidden_size)
                 .with_bias(false)
                 .init(device),
+            act: Activation::Silu,
         }
     }
 }
@@ -115,7 +138,7 @@ impl SwiGluMlp {
             .map(|h| h.consts.forward(x.clone()));
         let gate = {
             let _s = crate::prof::scope("mlp.gate");
-            activation::silu(super::linear(
+            self.act.apply(super::linear(
                 &self.gate_proj,
                 pick(folds.has(Fold::Gate), xr.as_ref(), x),
             ))

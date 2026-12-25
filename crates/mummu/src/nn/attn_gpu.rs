@@ -37,9 +37,16 @@ use burn::backend::tensor::FloatTensor;
 use burn::backend::Cuda;
 use burn::tensor::{DType, Device, Tensor};
 
-/// Largest head width the kernel takes (shared memory: K and V tiles of
-/// 32 rows each plus the block's queries must fit 48 KiB).
-pub const MAX_HEAD_DIM: usize = 128;
+use super::attention::Sight;
+
+/// Largest head width the kernels take (shared memory: a tile of 32 keys, and
+/// its values up to [`STAGED_VALUES`], plus the block's queries must fit
+/// 48 KiB).
+pub const MAX_HEAD_DIM: usize = 256;
+/// Widest head whose values are staged beside its keys; wider ones are read
+/// by each plane.
+#[cfg(feature = "cuda")]
+const STAGED_VALUES: usize = 128;
 
 /// Can `device` run the fused kernel for heads of width `hd`?
 #[must_use]
@@ -48,16 +55,15 @@ pub fn supported(device: &Device, hd: usize) -> bool {
 }
 
 /// Fused attention: `q [b, nh, t, hd]`, `k`/`v [b, nkv, kv, hd]` (any float
-/// dtype; computed in f32) → `[b, nh, t, hd]` f32. `causal`: query `i`
-/// (at absolute position `kv - t + i`) sees keys `0..=kv - t + i`;
-/// otherwise every key.
+/// dtype; computed in f32) → `[b, nh, t, hd]` f32. Query `i` is at
+/// position `kv - t + i` of what `sight` lets it see.
 ///
 /// # Panics
 ///
 /// If `nh` is not a multiple of `nkv` or the head is wider than
 /// [`MAX_HEAD_DIM`].
 #[must_use]
-pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: bool) -> Tensor<4> {
+pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Sight) -> Tensor<4> {
     let [_, nh, _, hd] = q.dims();
     let [_, nkv, _, _] = k.dims();
     assert!(nkv >= 1 && nh.is_multiple_of(nkv), "fused attention: {nh} heads over {nkv} KV heads");
@@ -70,7 +76,7 @@ pub fn attention(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: b
         k.into_dispatch(),
         v.into_dispatch(),
         scale,
-        causal,
+        sight,
     ))
 }
 
@@ -89,7 +95,7 @@ pub fn mma_supported(device: &Device, hd: usize) -> bool {
 /// Lossy (f16 operands): only offered where auto's judge accepted the
 /// `gpu-prefill-half` switch ([`crate::flex::switches::half_prefill_on`]).
 #[must_use]
-pub fn attention_mma(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causal: bool) -> Tensor<4> {
+pub fn attention_mma(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, sight: Sight) -> Tensor<4> {
     let [_, nh, _, hd] = q.dims();
     let [_, nkv, _, _] = k.dims();
     assert!(nkv >= 1 && nh.is_multiple_of(nkv), "mma attention: {nh} heads over {nkv} KV heads");
@@ -101,7 +107,7 @@ pub fn attention_mma(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causa
         k.into_dispatch(),
         v.into_dispatch(),
         scale,
-        causal,
+        sight,
     ))
 }
 
@@ -109,14 +115,14 @@ pub fn attention_mma(q: Tensor<4>, k: Tensor<4>, v: Tensor<4>, scale: f32, causa
 /// The fused attention op.
 pub trait AttnGpuOps: Backend {
     /// See [`attention`].
-    fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+    fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
     /// See [`attention_mma`].
-    fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self>;
+    fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
-    use super::AttnGpuOps;
+    use super::{AttnGpuOps, STAGED_VALUES, Sight};
     use crate::nn::launch::{self as pick, Like};
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::Shape;
@@ -126,6 +132,22 @@ mod cube_impl {
 
     /// Masked-out score (finite: `exp(masked - max)` must not be `0·∞`).
     const NEG: f32 = -1.0e30;
+
+    /// The tile the first row at `at` sees anything of: `from`, or whole tiles
+    /// of `tile` keys after it.
+    #[cube]
+    fn first_tile(from: usize, at: usize, window: usize, tile: usize) -> usize {
+        let mut j = from;
+        if at + 1 > window + from {
+            j = from + (at + 1 - window - from) / tile * tile;
+        }
+        j
+    }
+
+    #[cube]
+    fn capped(x: f32, cap: f32) -> f32 {
+        cap * f32::tanh(x / cap)
+    }
 
     /// One block of rows over keys `[split·span, (split+1)·span)`.
     ///
@@ -146,10 +168,14 @@ mod cube_impl {
         t: u32,
         kv: u32,
         nb: u32,
+        window: u32,
+        cap: f32,
         #[comptime] hd: u32,
         #[comptime] planes: u32,
         #[comptime] qr: u32,
         #[comptime] causal: bool,
+        #[comptime] banded: bool,
+        #[comptime] caps: bool,
         #[comptime] split: bool,
     ) {
         let hd_u = comptime!(hd as usize);
@@ -161,6 +187,7 @@ mod cube_impl {
         let t = usize::cast_from(t);
         let kv = usize::cast_from(kv);
         let nb = usize::cast_from(nb);
+        let window = usize::cast_from(window);
         let past = kv - t;
         let rows = t * group;
         let lane = usize::cast_from(UNIT_POS_X);
@@ -171,7 +198,8 @@ mod cube_impl {
         let r0 = usize::cast_from(CUBE_POS_X) * br;
         let mut qs = Shared::<[f32]>::new_slice(comptime!((planes * qr * hd) as usize));
         let mut ks = Shared::<[f32]>::new_slice(comptime!((32 * (hd + 1)) as usize));
-        let mut vs = Shared::<[f32]>::new_slice(comptime!((32 * hd) as usize));
+        let staged = comptime!(hd as usize <= STAGED_VALUES);
+        let mut vs = Shared::<[f32]>::new_slice(comptime!(if hd as usize <= STAGED_VALUES { (32 * hd) as usize } else { 1 }));
 
         // Block's queries, pre-scaled.
         let mut idx = unit;
@@ -227,6 +255,9 @@ mod cube_impl {
         sync_cube();
 
         let mut j0 = k_begin;
+        if comptime!(banded) {
+            j0 = first_tile(k_begin, past + r0 / group, window, 32usize);
+        }
         while j0 < k_end {
             // K/V tile (zero past the end).
             let mut e = unit;
@@ -238,10 +269,14 @@ mod cube_impl {
                 let mut vx = 0.0f32;
                 if j < k_end {
                     kx = k[kbase + j * hd_u + d];
-                    vx = v[kbase + j * hd_u + d];
+                    if comptime!(staged) {
+                        vx = v[kbase + j * hd_u + d];
+                    }
                 }
                 ks[key * kpitch + d] = kx;
-                vs[e] = vx;
+                if comptime!(staged) {
+                    vs[e] = vx;
+                }
                 e += n_units;
             }
             sync_cube();
@@ -271,8 +306,15 @@ mod cube_impl {
                         lim = qp;
                     }
                 }
-                let ok = j < lim;
-                let sv = select(ok, s[a], NEG);
+                let mut ok = j < lim;
+                if comptime!(banded) {
+                    ok = ok && j + window > qpos[a];
+                }
+                let mut score = s[a];
+                if comptime!(caps) {
+                    score = capped(score, cap);
+                }
+                let sv = select(ok, score, NEG);
                 let mt = plane_max(sv);
                 let m_new = f32::max(m[a], mt);
                 let corr = f32::exp(m[a] - m_new);
@@ -293,10 +335,15 @@ mod cube_impl {
                 for a in 0..qr_u {
                     pk[a] = plane_shuffle(p[a], key);
                 }
-                let vrow = usize::cast_from(key) * hd_u + lane;
+                let key = usize::cast_from(key);
                 #[unroll]
                 for jj in 0..per_lane {
-                    let vx = vs[vrow + jj * 32];
+                    let mut vx = 0.0f32;
+                    if comptime!(staged) {
+                        vx = vs[key * hd_u + lane + jj * 32];
+                    } else if j0 + key < k_end {
+                        vx = v[kbase + (j0 + key) * hd_u + lane + jj * 32];
+                    }
                     #[unroll]
                     for a in 0..qr_u {
                         acc[a * per_lane + jj] += pk[a] * vx;
@@ -354,10 +401,15 @@ mod cube_impl {
         group: u32,
         t: u32,
         kv: u32,
+        window: u32,
+        cap: f32,
         #[comptime] hd: u32,
         #[comptime] planes: u32,
         #[comptime] causal: bool,
+        #[comptime] banded: bool,
+        #[comptime] caps: bool,
     ) {
+        let window = usize::cast_from(window);
         let hd_u = comptime!(hd as usize);
         let br = comptime!((planes * 16) as usize);
         let nchunk = comptime!((hd / 16) as usize);
@@ -432,6 +484,9 @@ mod cube_impl {
         sync_cube();
 
         let mut j0 = 0usize;
+        if comptime!(banded) {
+            j0 = first_tile(0usize, past + r0 / group, window, 32usize);
+        }
         while j0 < k_end {
             let mut e = unit;
             while e < kv_len {
@@ -488,8 +543,15 @@ mod cube_impl {
                         lim = qlim[a];
                     }
                 }
-                let ok = j < lim;
-                let sv = select(ok, ss[(p0 + a) * 32 + lane], NEG);
+                let mut ok = j < lim;
+                if comptime!(banded) {
+                    ok = ok && j + window >= qlim[a];
+                }
+                let mut score = ss[(p0 + a) * 32 + lane];
+                if comptime!(caps) {
+                    score = capped(score, cap);
+                }
+                let sv = select(ok, score, NEG);
                 let mt = plane_max(sv);
                 let m_new = f32::max(m[a], mt);
                 let cf = f32::exp(m[a] - m_new);
@@ -662,11 +724,16 @@ mod cube_impl {
         t: u32,
         kv: u32,
         kvp: u32,
+        window: u32,
+        cap: f32,
         #[comptime] hd: usize,
         #[comptime] planes: usize,
         #[comptime] kt: usize,
         #[comptime] causal: bool,
+        #[comptime] banded: bool,
+        #[comptime] caps: bool,
     ) {
+        let window = usize::cast_from(window);
         let def = MmaDefinition::<half::f16, half::f16, f32>::new(16usize, 8usize, 16usize);
         let nh = usize::cast_from(heads);
         let group = usize::cast_from(group);
@@ -758,6 +825,9 @@ mod cube_impl {
         let vbase = bkv * hd * (kvp / 4);
 
         let mut j0 = 0usize;
+        if comptime!(banded) {
+            j0 = first_tile(0usize, past + r0 / group, window, kt);
+        }
         while j0 < k_end {
             // The last tile's operands are read before this one is staged.
             sync_cube();
@@ -808,7 +878,15 @@ mod cube_impl {
                     #[unroll]
                     for i in 0..2usize {
                         let j = j0 + 8 * b + 2 * tl + i;
-                        let x = select(j < lim[h], s.index(b)[comptime!(2 * h + i)].extract(0usize), f32::new(NEG));
+                        let mut ok = j < lim[h];
+                        if comptime!(banded) {
+                            ok = ok && j + window >= lim[h];
+                        }
+                        let mut x = s.index(b)[comptime!(2 * h + i)].extract(0usize);
+                        if comptime!(caps) {
+                            x = capped(x, cap);
+                        }
+                        let x = select(ok, x, f32::new(NEG));
                         s.index_mut(b)[comptime!(2 * h + i)] = Vector::new(x);
                         mx = f32::max(mx, x);
                     }
@@ -822,7 +900,11 @@ mod cube_impl {
                     #[unroll]
                     for i in 0..2usize {
                         let j = j0 + 8 * b + 2 * tl + i;
-                        let x = select(j < lim[h], f32::exp(s.index(b)[comptime!(2 * h + i)].extract(0usize) - new), 0.0f32);
+                        let mut ok = j < lim[h];
+                        if comptime!(banded) {
+                            ok = ok && j + window >= lim[h];
+                        }
+                        let x = select(ok, f32::exp(s.index(b)[comptime!(2 * h + i)].extract(0usize) - new), 0.0f32);
                         s.index_mut(b)[comptime!(2 * h + i)] = Vector::new(x);
                         sum += x;
                     }
@@ -888,9 +970,15 @@ mod cube_impl {
         b
     }
 
+    /// The window and the cap as the kernels take them (unread without one).
+    fn limits(sight: Sight) -> (u32, f32) {
+        (sight.window.map_or(0, |w| u32::try_from(w).expect("a window fits u32")), sight.cap.unwrap_or(1.0))
+    }
+
     /// One tensor-core launch. `cfg`: `[planes, keys per tile, 0]` for
     /// [`mma_tiles_kernel`], `[4, 0, 0]` for [`mma_flash_kernel`].
-    fn launch_mma<R: CubeRuntime>(q: &CubeTensor<R>, k: &CubeTensor<R>, v: &CubeTensor<R>, out: &CubeTensor<R>, scale: f32, heads: usize, dims: (usize, usize, usize, usize, usize), causal: bool, cfg: [u32; 3]) {
+    fn launch_mma<R: CubeRuntime>(q: &CubeTensor<R>, k: &CubeTensor<R>, v: &CubeTensor<R>, out: &CubeTensor<R>, scale: f32, heads: usize, dims: (usize, usize, usize, usize, usize), sight: Sight, cfg: [u32; 3]) {
+        let (window, cap) = limits(sight);
         let (bnh, t, bnkv, kv, hd) = dims;
         let (planes, kt) = (cfg[0], cfg[1] as usize);
         let group = bnh / bnkv;
@@ -899,7 +987,7 @@ mod cube_impl {
         let dim = CubeDim::new_2d(32, planes);
         let (q, k, v, out) = (q.clone(), k.clone(), v.clone(), out.clone().into_tensor_arg());
         if kt == 0 {
-            mma_flash_kernel::launch::<R>(&client, count, dim, q.into_tensor_arg(), k.into_tensor_arg(), v.into_tensor_arg(), out, scale, heads as u32, group as u32, t as u32, kv as u32, hd as u32, planes, causal);
+            mma_flash_kernel::launch::<R>(&client, count, dim, q.into_tensor_arg(), k.into_tensor_arg(), v.into_tensor_arg(), out, scale, heads as u32, group as u32, t as u32, kv as u32, window, cap, hd as u32, planes, sight.causal, sight.window.is_some(), sight.cap.is_some());
             return;
         }
         let kvp = kv.next_multiple_of(16);
@@ -931,19 +1019,24 @@ mod cube_impl {
             t as u32,
             kv as u32,
             kvp as u32,
+            window,
+            cap,
             hd,
             planes as usize,
             kt,
-            causal,
+            sight.causal,
+            sight.window.is_some(),
+            sight.cap.is_some(),
         );
     }
 
     /// (planes, rows per plane, splits).
     type Config = (u32, u32, u32);
-    type Key = (String, usize, usize, usize, usize, usize, bool);
+    type Key = (String, usize, usize, usize, usize, usize, usize);
 
     fn smem_ok(hd: u32, planes: u32, qr: u32) -> bool {
-        (planes * qr * hd + 32 * (hd + 1) + 32 * hd) * 4 <= 48 * 1024
+        let values = if hd as usize <= STAGED_VALUES { 32 * hd } else { 1 };
+        (planes * qr * hd + 32 * (hd + 1) + values) * 4 <= 48 * 1024
     }
 
     /// Bucket a length to its power of two (the tuned config holds across
@@ -959,9 +1052,10 @@ mod cube_impl {
         out: &CubeTensor<R>,
         scale: f32,
         dims: (usize, usize, usize, usize, usize),
-        causal: bool,
+        sight: Sight,
         cfg: Config,
     ) {
+        let (window, cap) = limits(sight);
         let (bnh, t, bnkv, kv, hd) = dims;
         let group = bnh / bnkv;
         let (planes, qr, splits) = cfg;
@@ -989,10 +1083,14 @@ mod cube_impl {
                 t as u32,
                 kv as u32,
                 bnkv as u32,
+                window,
+                cap,
                 hd32,
                 planes,
                 qr,
-                causal,
+                sight.causal,
+                sight.window.is_some(),
+                sight.cap.is_some(),
                 false,
             );
         } else {
@@ -1014,10 +1112,14 @@ mod cube_impl {
                 t as u32,
                 kv as u32,
                 bnkv as u32,
+                window,
+                cap,
                 hd32,
                 planes,
                 qr,
-                causal,
+                sight.causal,
+                sight.window.is_some(),
+                sight.cap.is_some(),
                 true,
             );
             let units = bnkv * rows * hd;
@@ -1072,8 +1174,8 @@ mod cube_impl {
         if let Some(c) = *super::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             return c;
         }
-        let (device, hd, group, t, kv, heads, causal) = key.clone();
-        let shape = pick::Shape { kernel: "attention-v1", device, dims: [hd, group, t, kv, heads, usize::from(causal), 0, 0] };
+        let (device, hd, group, t, kv, heads, sight) = key.clone();
+        let shape = pick::Shape { kernel: "attention-v1", device, dims: [hd, group, t, kv, heads, sight, 0, 0] };
         let race = {
             let key = key.clone();
             move |client: &ComputeClient<R>, timer: &pick::Timer<'_>, run: &dyn Fn(Config)| {
@@ -1109,6 +1211,11 @@ mod cube_impl {
     /// The tensor-core launches worth timing ([`launch_mma`]).
     const MMA_LAUNCHES: [pick::Config; 5] = [[8, 32, 0], [4, 32, 0], [8, 64, 0], [4, 64, 0], [4, 0, 0]];
 
+    /// Those whose tiles fit shared memory for heads of `hd`.
+    fn mma_launches(hd: usize) -> impl Iterator<Item = pick::Config> + Clone {
+        MMA_LAUNCHES.into_iter().filter(move |c| if c[1] == 0 { hd <= STAGED_VALUES } else { (c[1] as usize * (hd / 4 + 4) + hd * (c[1] as usize / 4 + 4)) * 8 <= 48 * 1024 })
+    }
+
     /// Room for an answer of `shape`, its rows without padding: the kernels
     /// write them end to end.
     fn empty_out<R: CubeRuntime>(q: &CubeTensor<R>, shape: [usize; 4]) -> CubeTensor<R> {
@@ -1116,7 +1223,7 @@ mod cube_impl {
     }
 
     impl<R: CubeRuntime> AttnGpuOps for CubeBackend<R> {
-        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
             let q = into_contiguous(q);
             let k = into_contiguous(k);
             let v = into_contiguous(v);
@@ -1125,14 +1232,14 @@ mod cube_impl {
             let client = q.client.clone();
             let out = empty_out(&q, [b, nh, t, hd]);
             let dims = (b * nh, t, b * nkv, kv, hd);
-            let run = |c: Config| launch(&q, &k, &v, &out, scale, dims, causal, c);
-            let key = (format!("{:?}", q.device), hd, nh / nkv, bucket(t), bucket(kv), b * nkv, causal);
+            let run = |c: Config| launch(&q, &k, &v, &out, scale, dims, sight, c);
+            let key = (format!("{:?}", q.device), hd, nh / nkv, bucket(t), bucket(kv), b * nkv, sight.code());
             let cfg = config_for(&client, key, &run, || {
                 let like = [&q, &k, &v, &out].map(Like::new);
                 let bytes = like.iter().map(Like::bytes).sum();
                 let make: MakeRun = Box::new(move || {
                     let [q, k, v, out] = like.each_ref().map(Like::make);
-                    Box::new(move |c| launch(&q, &k, &v, &out, scale, dims, causal, c))
+                    Box::new(move |c| launch(&q, &k, &v, &out, scale, dims, sight, c))
                 });
                 (bytes, make)
             });
@@ -1140,7 +1247,7 @@ mod cube_impl {
             out
         }
 
-        fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+        fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
             let q = into_contiguous(q);
             let k = into_contiguous(k);
             let v = into_contiguous(v);
@@ -1152,10 +1259,10 @@ mod cube_impl {
             let shape = pick::Shape {
                 kernel: "attention-mma-tiles-v1",
                 device: format!("{:?}", q.device),
-                dims: [hd, nh / nkv, bucket(t), bucket(kv), b * nkv, usize::from(causal), 0, 0],
+                dims: [hd, nh / nkv, bucket(t), bucket(kv), b * nkv, sight.code(), 0, 0],
             };
             let race = move |client: &ComputeClient<R>, timer: &pick::Timer<'_>, run: &dyn Fn(pick::Config)| {
-                let best = timer.fastest(MMA_LAUNCHES, 1, run, &|| {
+                let best = timer.fastest(mma_launches(hd), 1, run, &|| {
                     let _ = cubecl::future::block_on(client.sync());
                 })?;
                 if crate::auto::trace_on() {
@@ -1163,10 +1270,10 @@ mod cube_impl {
                 }
                 Some(best)
             };
-            let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, nh, dims, causal, c);
+            let run = |c: pick::Config| launch_mma(&q, &k, &v, &out, scale, nh, dims, sight, c);
             #[cfg(test)]
             if let Some(i) = *super::FORCE_MMA.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-                run(MMA_LAUNCHES[i % MMA_LAUNCHES.len()]);
+                run(mma_launches(hd).cycle().nth(i).expect("a launch"));
                 return out;
             }
             let (c, _) = pick::pick(&shape, || MMA_LAUNCHES[0], &|timer| race(&client, timer, &run), || {
@@ -1178,7 +1285,7 @@ mod cube_impl {
                     long: false,
                     race: Box::new(move |timer| {
                         let [q, k, v, out] = like.each_ref().map(Like::make);
-                        race(&client, timer, &|c| launch_mma(&q, &k, &v, &out, scale, nh, dims, causal, c))
+                        race(&client, timer, &|c| launch_mma(&q, &k, &v, &out, scale, nh, dims, sight, c))
                     }),
                 }
             });
@@ -1190,7 +1297,7 @@ mod cube_impl {
 
 #[cfg(all(feature = "fusion", feature = "cuda"))]
 mod fusion_impl {
-    use super::AttnGpuOps;
+    use super::{AttnGpuOps, Sight};
     use burn::backend::tensor::FloatTensor;
     use burn::tensor::DType;
     use burn_fusion::{
@@ -1203,7 +1310,7 @@ mod fusion_impl {
     struct Attn<B> {
         desc: CustomOpIr,
         scale: f32,
-        causal: bool,
+        sight: Sight,
         mma: bool,
         _b: core::marker::PhantomData<B>,
     }
@@ -1213,24 +1320,24 @@ mod fusion_impl {
             let q = handles.get_float_tensor::<B1>(q_ir);
             let k = handles.get_float_tensor::<B1>(k_ir);
             let v = handles.get_float_tensor::<B1>(v_ir);
-            let y = if self.mma { B1::fused_attention_mma(q, k, v, self.scale, self.causal) } else { B1::fused_attention(q, k, v, self.scale, self.causal) };
+            let y = if self.mma { B1::fused_attention_mma(q, k, v, self.scale, self.sight) } else { B1::fused_attention(q, k, v, self.scale, self.sight) };
             handles.register_float_tensor::<B1>(&out_ir.id, y);
         }
     }
 
     impl<B: FusionBackend + AttnGpuOps> AttnGpuOps for Fusion<B> {
-        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+        fn fused_attention(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
             let client = q.client.clone();
             let shape = q.shape.clone();
             let stream = StreamId::current();
             let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
             let desc = CustomOpIr::new("mummu_fused_attention", &[q.into_ir(), k.into_ir(), v.into_ir()], &[o]);
             client
-                .register(stream, OperationIr::Custom(desc.clone()), Attn::<B> { desc, scale, causal, mma: false, _b: core::marker::PhantomData })
+                .register(stream, OperationIr::Custom(desc.clone()), Attn::<B> { desc, scale, sight, mma: false, _b: core::marker::PhantomData })
                 .output()
         }
 
-        fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, causal: bool) -> FloatTensor<Self> {
+        fn fused_attention_mma(q: FloatTensor<Self>, k: FloatTensor<Self>, v: FloatTensor<Self>, scale: f32, sight: Sight) -> FloatTensor<Self> {
             let client = q.client.clone();
             let mut shape = q.shape.clone();
             shape.swap(1, 2);
@@ -1238,7 +1345,7 @@ mod fusion_impl {
             let o = TensorIr::uninit(client.create_empty_handle(), shape, DType::F32);
             let desc = CustomOpIr::new("mummu_fused_attention_mma", &[q.into_ir(), k.into_ir(), v.into_ir()], &[o]);
             client
-                .register(stream, OperationIr::Custom(desc.clone()), Attn::<B> { desc, scale, causal, mma: true, _b: core::marker::PhantomData })
+                .register(stream, OperationIr::Custom(desc.clone()), Attn::<B> { desc, scale, sight, mma: true, _b: core::marker::PhantomData })
                 .output()
         }
     }
@@ -1256,7 +1363,7 @@ mod tests {
     use super::*;
     use burn::tensor::TensorData;
 
-    fn host_ref(q: &[f32], k: &[f32], v: &[f32], dims: [usize; 5], scale: f32, causal: bool) -> Vec<f32> {
+    fn host_ref(q: &[f32], k: &[f32], v: &[f32], dims: [usize; 5], scale: f32, sight: Sight) -> Vec<f32> {
         let [b, nh, nkv, t, kv] = dims;
         let hd = q.len() / (b * nh * t);
         let g = nh / nkv;
@@ -1267,15 +1374,17 @@ mod tests {
                 let kh = bi * nkv + h / g;
                 for i in 0..t {
                     let qo = ((bi * nh + h) * t + i) * hd;
-                    let lim = if causal { past + i + 1 } else { kv };
-                    let s: Vec<f64> = (0..lim)
+                    let lim = if sight.causal { past + i + 1 } else { kv };
+                    let from = sight.window.map_or(0, |w| lim.saturating_sub(w));
+                    let s: Vec<f64> = (from..lim)
                         .map(|j| (0..hd).map(|d| f64::from(q[qo + d]) * f64::from(k[(kh * kv + j) * hd + d])).sum::<f64>() * f64::from(scale))
+                        .map(|x| sight.cap.map_or(x, |c| f64::from(c) * (x / f64::from(c)).tanh()))
                         .collect();
                     let mx = s.iter().copied().fold(f64::MIN, f64::max);
                     let e: Vec<f64> = s.iter().map(|x| (x - mx).exp()).collect();
                     let z: f64 = e.iter().sum();
                     for d in 0..hd {
-                        let o: f64 = (0..lim).map(|j| e[j] * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / z;
+                        let o: f64 = (from..lim).map(|j| e[j - from] * f64::from(v[(kh * kv + j) * hd + d])).sum::<f64>() / z;
                         out[qo + d] = o as f32;
                     }
                 }
@@ -1301,23 +1410,28 @@ mod tests {
                 })
                 .collect()
         };
-        for &(b, nh, nkv, t, kv, hd, causal) in &[
-            (1usize, 12usize, 2usize, 70usize, 70usize, 128usize, true),
-            (1, 8, 8, 33, 100, 64, true),
-            (2, 4, 1, 1, 777, 64, true),
-            (1, 12, 2, 1, 3000, 128, true),
-            (1, 6, 3, 17, 17, 32, false),
-            (2, 6, 3, 40, 70, 96, true),
+        for &(b, nh, nkv, t, kv, hd, sight) in &[
+            (1usize, 12usize, 2usize, 70usize, 70usize, 128usize, Sight::CAUSAL),
+            (1, 8, 8, 33, 100, 64, Sight::CAUSAL),
+            (2, 4, 1, 1, 777, 64, Sight::CAUSAL),
+            (1, 12, 2, 1, 3000, 128, Sight::CAUSAL),
+            (1, 6, 3, 17, 17, 32, Sight::ALL),
+            (2, 6, 3, 40, 70, 96, Sight::CAUSAL),
+            (1, 4, 1, 70, 90, 256, Sight { window: Some(40), ..Sight::CAUSAL }),
+            (1, 8, 4, 300, 811, 256, Sight { window: Some(512), cap: Some(2.0), causal: true }),
+            (1, 4, 2, 200, 327, 64, Sight { window: Some(128), ..Sight::CAUSAL }),
+            (1, 8, 4, 1, 900, 256, Sight { cap: Some(1.5), ..Sight::ALL }),
+            (1, 4, 1, 1, 2000, 256, Sight::ALL),
         ] {
             let qv = rnd(b * nh * t * hd);
             let kvv = rnd(b * nkv * kv * hd);
             let vv = rnd(b * nkv * kv * hd);
             let scale = 1.0 / (hd as f32).sqrt();
-            let want = host_ref(&qv, &kvv, &vv, [b, nh, nkv, t, kv], scale, causal);
+            let want = host_ref(&qv, &kvv, &vv, [b, nh, nkv, t, kv], scale, sight);
             let qt = Tensor::<4>::from_data(TensorData::new(qv, [b, nh, t, hd]), &device);
             let kt = Tensor::<4>::from_data(TensorData::new(kvv, [b, nkv, kv, hd]), &device);
             let vt = Tensor::<4>::from_data(TensorData::new(vv, [b, nkv, kv, hd]), &device);
-            let got: Vec<f32> = attention(qt, kt, vt, scale, causal).into_data().convert::<f32>().try_into_vec().unwrap();
+            let got: Vec<f32> = attention(qt, kt, vt, scale, sight).into_data().convert::<f32>().try_into_vec().unwrap();
             for (i, (a, g)) in want.iter().zip(&got).enumerate() {
                 assert!((a - g).abs() <= 2e-5 + 2e-5 * a.abs(), "case b{b} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd}: [{i}] {a} vs {g}");
             }
@@ -1340,29 +1454,32 @@ mod tests {
                 })
                 .collect()
         };
-        for &(nh, nkv, t, kv, hd, causal) in &[
-            (12usize, 2usize, 70usize, 70usize, 128usize, true),
-            (12, 2, 300, 300, 128, true),
-            (8, 8, 33, 100, 64, true),
-            (32, 8, 129, 129, 64, true),
-            (6, 3, 17, 17, 32, false),
-            (16, 4, 45, 90, 64, false),
-            (6, 3, 40, 70, 96, true),
+        for &(nh, nkv, t, kv, hd, sight) in &[
+            (12usize, 2usize, 70usize, 70usize, 128usize, Sight::CAUSAL),
+            (12, 2, 300, 300, 128, Sight::CAUSAL),
+            (8, 8, 33, 100, 64, Sight::CAUSAL),
+            (32, 8, 129, 129, 64, Sight::CAUSAL),
+            (6, 3, 17, 17, 32, Sight::ALL),
+            (16, 4, 45, 90, 64, Sight::ALL),
+            (6, 3, 40, 70, 96, Sight::CAUSAL),
+            (4, 1, 70, 90, 256, Sight { window: Some(40), ..Sight::CAUSAL }),
+            (8, 4, 300, 811, 256, Sight { window: Some(512), cap: Some(2.0), causal: true }),
+            (4, 2, 200, 327, 64, Sight { window: Some(128), ..Sight::CAUSAL }),
         ] {
             let qv = rnd(nh * t * hd);
             let kvv = rnd(nkv * kv * hd);
             let vv = rnd(nkv * kv * hd);
             let scale = 1.0 / (hd as f32).sqrt();
-            let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, causal);
+            let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, sight);
             let qt = Tensor::<4>::from_data(TensorData::new(qv, [1, nh, t, hd]), &device);
             let kt = Tensor::<4>::from_data(TensorData::new(kvv, [1, nkv, kv, hd]), &device);
             let vt = Tensor::<4>::from_data(TensorData::new(vv, [1, nkv, kv, hd]), &device);
             for launch in 0..5 {
                 *FORCE_MMA.lock().unwrap() = Some(launch);
-                let got: Vec<f32> = attention_mma(qt.clone(), kt.clone(), vt.clone(), scale, causal).swap_dims(1, 2).into_data().convert::<f32>().try_into_vec().unwrap();
+                let got: Vec<f32> = attention_mma(qt.clone(), kt.clone(), vt.clone(), scale, sight).swap_dims(1, 2).into_data().convert::<f32>().try_into_vec().unwrap();
                 *FORCE_MMA.lock().unwrap() = None;
                 let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs()).fold(0f32, f32::max);
-                assert!(worst <= 1e-2, "launch {launch} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd} causal {causal}: worst |d| {worst:e}");
+                assert!(worst <= 1e-2, "launch {launch} nh{nh} nkv{nkv} t{t} kv{kv} hd{hd} {sight:?}: worst |d| {worst:e}");
             }
         }
     }
@@ -1389,7 +1506,7 @@ mod tests {
                 let kvv = rnd(nkv * kv * hd);
                 let vv = rnd(nkv * kv * hd);
                 let scale = 1.0 / (hd as f32).sqrt();
-                let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, true);
+                let want = host_ref(&qv, &kvv, &vv, [1, nh, nkv, t, kv], scale, Sight::CAUSAL);
                 for planes in [2u32, 4, 8] {
                     for qr in [1u32, 2, 4, 8] {
                         if (planes * qr * hd as u32 + 32 * (hd as u32 + 1) + 32 * hd as u32) * 4 > 48 * 1024 {
@@ -1400,7 +1517,7 @@ mod tests {
                             let qt = Tensor::<4>::from_data(TensorData::new(qv.clone(), [1, nh, t, hd]), &device);
                             let kt = Tensor::<4>::from_data(TensorData::new(kvv.clone(), [1, nkv, kv, hd]), &device);
                             let vt = Tensor::<4>::from_data(TensorData::new(vv.clone(), [1, nkv, kv, hd]), &device);
-                            let got: Vec<f32> = attention(qt, kt, vt, scale, true).into_data().convert::<f32>().try_into_vec().unwrap();
+                            let got: Vec<f32> = attention(qt, kt, vt, scale, Sight::CAUSAL).into_data().convert::<f32>().try_into_vec().unwrap();
                             let worst = want.iter().zip(&got).map(|(a, g)| (a - g).abs() / (1.0 + a.abs())).fold(0f32, f32::max);
                             if !(worst <= 2e-5) {
                                 bad.push(format!("hd{hd} g{} t{t} kv{kv} cfg ({planes},{qr},{splits}): {worst:e}", nh / nkv));

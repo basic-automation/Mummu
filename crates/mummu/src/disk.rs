@@ -387,7 +387,7 @@ impl Weights for Fill<'_> {
                     x.load(l, e, Tier { device: 0, precision }, &host)?
                 }
                 None => {
-                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))? };
+                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act: crate::nn::Activation::Silu };
                     DeviceExpert::new(weights, host.clone(), Tier { device: 0, precision: Precision::F32 }, 0)
                 }
             }))
@@ -430,7 +430,7 @@ fn cluster_slice(pack: &Pack, layer: usize, proj: usize, clusters: &[usize], lev
 /// or a read that fails.
 pub fn clusters(pack: &Pack, layer: usize, clusters: &[usize], level: Precision, device: &Device) -> Result<ExpertWeights, String> {
     let proj = |p| cluster_slice(pack, layer, p, clusters, level, device).map(Param::from_tensor);
-    Ok(ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)? })
+    Ok(ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu })
 }
 
 /// `(layers, experts per layer)` of a pack that stores experts.
@@ -510,7 +510,7 @@ impl Experts {
             bytes += resident(entry, level);
             Ok(Param::from_tensor(self.pack.tensor::<2>(entry, level, device)?))
         };
-        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)? };
+        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu };
         Ok(DeviceExpert::new(weights, device.clone(), tier, bytes))
     }
 }

@@ -3739,7 +3739,7 @@ mod knob_tests {
         let pool = |second: usize| {
             let unit = |device| {
                 let w = |d| burn::module::Param::from_tensor(burn::tensor::Tensor::<2>::zeros(d, &dev));
-                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]) };
+                let weights = ExpertWeights { gate: w([8, 4]), up: w([8, 4]), down: w([4, 8]), act: crate::nn::Activation::Silu };
                 let tier = crate::tier::Tier { device, precision: crate::pack::Precision::F32 };
                 Arc::new(DeviceExpert::new(weights, dev.clone(), tier, 64)) as Arc<dyn ExpertExec>
             };
