@@ -1668,7 +1668,9 @@ mod tests {
                 // Nothing is checked on the card: a choice over NaNs has to
                 // stay inside the banks.
                 let nan = two(&vec![f32::NAN; inp], &device);
+                *cube_impl::FORCE.lock().unwrap() = Some([4, 2, 1]);
                 let got = host(experts(&router, [&g, &u, &d], nan, k, renorm, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
+                *cube_impl::FORCE.lock().unwrap() = None;
                 assert!(got.iter().all(|v| v.is_nan()));
             }
         }
