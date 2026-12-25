@@ -129,7 +129,8 @@ impl SpecCache for GraphCache {
                         + d.host_conv.as_ref().map_or(0, |v| 4 * v.len() as u64)
                         + d.host_state.as_ref().map_or(0, |v| 4 * v.len() as u64)
                 }
-                _ => 0,
+                NodeState::Index(ix) => ix.bytes(),
+                NodeState::Ple(p) => p.conv.as_ref().map_or(0, |c| 4 * c.history().len() as u64),
             })
             .sum()
     }
@@ -1962,8 +1963,11 @@ mod chunk_tests {
         };
         let ids = ids(400);
         let mut bad = Vec::new();
-        for t in [crate::onboard::toys::Toy::delta(), crate::onboard::toys::Toy::mixture()] {
+        for t in crate::onboard::toys::Toy::all() {
             let g = t.graph(&device);
+            if !g.advances_in_pieces() {
+                continue;
+            }
             // In one piece, and with a second that goes on from the first.
             for piece in [400, 200] {
                 let run = |c: &mut super::GraphCache| drop(host(g.run_pieces(&ids, 0, c, &device, &Until::Logits, piece).ok().expect("logits")));
