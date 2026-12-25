@@ -519,7 +519,9 @@ fn race(m: &mut Loaded) {
             Ok(Some(_)) => {
                 // Kept state may be of another layout than new state now.
                 m.reuse.forget();
-                eprintln!("[mummu-serve] kernel settings raced");
+                let again = knobs.again();
+                eprintln!("[mummu-serve] kernel settings raced{}", if again { ", some to be again: the machine got busy" } else { "" });
+                m.racing.knobs = again.then_some(knobs);
             }
             Ok(None) => m.racing.knobs = Some(knobs),
             Err(e) => eprintln!("[mummu-serve] kernel settings not raced: {e}"),

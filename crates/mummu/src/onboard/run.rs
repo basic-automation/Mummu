@@ -560,9 +560,6 @@ impl Graph {
         if crate::backend::is_flex(device) {
             crate::flex::keep_large_blocks();
         }
-        // Here as well as at every node: a pool's thread does not know what
-        // may stop this one.
-        crate::init::checkpoint();
         let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
         self.on_pool(rows, device, || self.run_scoped(ids, embeds, past, cache, device, until))
     }
@@ -585,10 +582,12 @@ impl Graph {
             // threads and runs on an accelerator).
             let all = crate::models::AllRows::active();
             let stream = crate::home::current_stream();
+            // And what may stop it, asked at every node.
+            let ask = crate::init::asked();
             let on = |p: &rayon::ThreadPool, team: bool| {
                 p.install(|| {
                     let _rows = crate::models::AllRows::carry(all);
-                    let run = || crate::home::on_stream(stream, f);
+                    let run = || crate::init::asking(ask, || crate::home::on_stream(stream, f));
                     if team { crate::flex::team::scoped(run) } else { run() }
                 })
             };

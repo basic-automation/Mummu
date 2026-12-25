@@ -154,8 +154,8 @@ impl Profile {
     }
     /// Set [`Self::ways`]: once every pick is made, as a race needs its arms
     /// to stay what they are.
-    pub fn set_ways(&self, ways: Option<super::ways::Ways>) {
-        *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways.map(Arc::new);
+    pub fn set_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
+        *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
     /// Does the output layer run in two passes?
     #[must_use]
