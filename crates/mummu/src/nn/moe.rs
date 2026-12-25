@@ -897,14 +897,26 @@ pub struct ExpertPool {
 }
 
 /// The device-routed path's race against the per-expert path: 0 racing,
-/// 1 device-routed, 2 per-expert. Auto decides and saves it
-/// ([`crate::auto::moe_route_knob`]); a pool it has not tuned yet races over
-/// its first calls.
+/// 1 device-routed, 2 per-expert. A pool races over its first calls, unless
+/// auto saved a pick for it ([`crate::auto::moe_route_knob`]).
 #[derive(Default)]
 struct GroupedRace {
-    verdict: std::sync::atomic::AtomicU8,
+    /// What the pool's own race said.
+    raced: std::sync::atomic::AtomicU8,
+    /// Auto's pick, which goes before it; 0: none.
+    picked: std::sync::atomic::AtomicU8,
     /// (per-expert ns, device-routed ns, relative L2 difference) per raced call.
     samples: std::sync::Mutex<Vec<(u64, u64, f32)>>,
+}
+
+impl GroupedRace {
+    fn verdict(&self) -> u8 {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.picked.load(Relaxed) {
+            0 => self.raced.load(Relaxed),
+            v => v,
+        }
+    }
 }
 
 /// Calls the device-routed race samples before it decides.
@@ -1913,15 +1925,31 @@ impl ExpertPool {
     }
 
     /// Route on the device where a layer's experts are all there (`true`),
-    /// or on the host (auto's pick; ends the pool's own race).
+    /// or on the host (auto's pick; goes before the pool's own race).
     pub fn set_device_routed(&self, on: bool) {
-        self.grouped.verdict.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+        self.settle_route(&self.grouped.picked, if on { 1 } else { 2 });
+    }
+
+    /// Route where the pool's own race says, or is about to.
+    pub fn race_device_routed(&self) {
+        self.settle_route(&self.grouped.picked, 0);
+    }
+
+    /// A step recorded while rows routed on the host is cut at each of them,
+    /// and one recorded while they did on the device reads no route back:
+    /// neither holds once that changes ([`Self::moves`]).
+    fn settle_route(&self, which: &std::sync::atomic::AtomicU8, to: u8) {
+        let before = self.grouped.verdict();
+        which.store(to, std::sync::atomic::Ordering::Relaxed);
+        if (before == 1) != (self.grouped.verdict() == 1) {
+            self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Is it still open whether a decode step routes on the device?
     #[must_use]
     pub fn route_undecided(&self) -> bool {
-        self.grouped.verdict.load(std::sync::atomic::Ordering::Relaxed) == 0
+        self.grouped.verdict() == 0
     }
 
     /// One token through a row whose experts are not all on `xt`'s
@@ -1980,8 +2008,9 @@ impl ExpertPool {
         Some(Self::run_homes(x, [1, x.len()], &away, &homes, &crate::backend::cpu_device()))
     }
 
-    /// Counts every change of what a row holds on a device: a recording
-    /// made before one reads weights that may be gone.
+    /// Counts every change of what a row holds on a device, and of where the
+    /// rows wholly there route: a recording made before one reads weights that
+    /// may be gone, or is cut where it need not be.
     #[must_use]
     pub fn moves(&self) -> u64 {
         self.moves.load(std::sync::atomic::Ordering::Acquire)
@@ -1992,7 +2021,7 @@ impl ExpertPool {
     /// the step can be recorded.
     #[must_use]
     pub fn routes_on_device(&self, layer: usize, device: &Device) -> bool {
-        self.grouped.verdict.load(std::sync::atomic::Ordering::Relaxed) == 1
+        self.grouped.verdict() == 1
             && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
     }
 
@@ -2048,8 +2077,7 @@ impl ExpertPool {
         step: bool,
         per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
     ) -> Tensor<2> {
-        use std::sync::atomic::Ordering;
-        let verdict = self.grouped.verdict.load(Ordering::Relaxed);
+        let verdict = self.grouped.verdict();
         let [bt, _] = xt.dims();
         if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
             return self.run_prompt_on_card(layer, router, &xt, k, norm_topk_prob).unwrap_or_else(|| per_expert(xt));
@@ -2077,7 +2105,7 @@ impl ExpertPool {
         // the device rejects) loses the race instead of aborting.
         let fv = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| device_routed(xt).map(host)));
         let Ok(Some(fv)) = fv else {
-            self.grouped.verdict.store(2, Ordering::Relaxed);
+            self.settle_route(&self.grouped.raced, 2);
             return a;
         };
         let tf = t1.elapsed();
@@ -2086,7 +2114,7 @@ impl ExpertPool {
         let rel = (num / den).sqrt();
         let mut s = self.grouped.samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.push((u64::try_from(ta.as_nanos()).unwrap_or(u64::MAX), u64::try_from(tf.as_nanos()).unwrap_or(u64::MAX), if rel.is_finite() { rel } else { f32::INFINITY }));
-        if s.len() >= GROUPED_RACE_CALLS && self.grouped.verdict.load(Ordering::Relaxed) == 0 {
+        if s.len() >= GROUPED_RACE_CALLS && self.route_undecided() {
             let med = |mut v: Vec<f64>| {
                 v.sort_by(f64::total_cmp);
                 v[v.len() / 2]
@@ -2107,7 +2135,7 @@ impl ExpertPool {
                 mf / 1e6,
                 if wins { "device-routed" } else { "per-expert" }
             );
-            self.grouped.verdict.store(if wins { 1 } else { 2 }, Ordering::Relaxed);
+            self.settle_route(&self.grouped.raced, if wins { 1 } else { 2 });
         }
         a
     }
