@@ -1672,7 +1672,7 @@ pub fn recovering() -> bool {
 /// empties it, and what never got memory is dropped with `f`'s result. A tune
 /// that was asked to stop ([`crate::init::checkpoint`]) is no failure: it
 /// unwinds on, once the device is done with what it was given.
-pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
+pub(crate) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
     struct Leave;
     impl Drop for Leave {
         fn drop(&mut self) {
@@ -1711,6 +1711,30 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
         }
         (Ok(()), None) => Err("nothing ran".into()),
     }
+}
+
+/// Wait for what `device` was given, and stop here if some of it failed.
+///
+/// # Panics
+/// With the device's error. What was to be written then never was: a recording
+/// that goes on from it takes whatever that memory held for expert ids and
+/// reads outside its buffers, which no process recovers from.
+pub(crate) fn landed(device: &Device) {
+    if let Err(e) = Device::sync(device) {
+        panic!("{e}");
+    }
+}
+
+/// How often a decode step, or setting one up, runs in all when the card has
+/// no memory for it: more goes free before each, and the last records nothing.
+pub(crate) const TRIES: usize = 4;
+
+/// Does the error of a failed [`attempt`] say that memory was missing? What
+/// ran behind a failed allocation reports the state it left the device in. A
+/// device that failed for good does not come back.
+pub(crate) fn short_of_memory(e: &str) -> bool {
+    let of = |s: &[&str]| s.iter().any(|s| e.contains(s));
+    of(&["out of device memory", "failed to reserve", "OutOfMemory", "OUT_OF_MEMORY", "invalid state"]) && !of(&["ILLEGAL_ADDRESS", "LAUNCH_FAILED"])
 }
 
 /// An allocation failed inside a forward: send experts home, the ones that
