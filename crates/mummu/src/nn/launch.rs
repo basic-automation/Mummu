@@ -195,7 +195,7 @@ mod queue {
 
     /// One unit busy for `steps` multiplications, each on the last's result.
     #[cube(launch)]
-    fn busy_kernel(out: &mut Array<f32>, steps: u32) {
+    fn busy_kernel(out: &mut [f32], steps: u32) {
         let mut v = out[0];
         for _ in 0..steps {
             v = v * 0.5f32 + 1.0f32;
@@ -227,7 +227,7 @@ mod queue {
 
         fn launch(&self) {
             // SAFETY: one float, as created.
-            let out = unsafe { ArrayArg::from_raw_parts(self.out.clone(), 1) };
+            let out = unsafe { BufferArg::from_raw_parts(self.out.clone(), 1) };
             busy_kernel::launch::<R>(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(1), out, self.steps.get());
         }
 
