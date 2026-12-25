@@ -11,9 +11,9 @@
 //! - [`place`] runs once, when the graph is made. Everything fits: it all
 //!   goes to the device, nothing is measured. Else each class of parts and
 //!   rows is timed for real ([`Rates`]; saved for this model on this
-//!   machine) and the cheapest plan is applied.
-//! - [`arms`] and [`set_arm`] let auto race that plan against the others end
-//!   to end.
+//!   machine) and the cheapest plan of whole rows is applied.
+//! - [`arms`] and [`set_arm`] let auto race that plan against the others,
+//!   those that split rows among them, end to end.
 //! - [`after_request`] follows the traffic: it folds the measured use in and
 //!   moves weights when the saving repays the uploads, or gives them back
 //!   when the card has less room than they take.
@@ -1006,7 +1006,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place10-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place11-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -1179,7 +1179,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         Some(p) => p,
         None if st.undecided() => {
             know_rates(g, st, room)?;
-            let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(Arm::Mixed, |s| RACED[s.min(RACED.len() - 1)]);
+            let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(RACED[0], |s| RACED[s.min(RACED.len() - 1)]);
             st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs())
         }
         None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
