@@ -1304,6 +1304,12 @@ mod general_tests {
             close("conv", t, a.forward(x.clone()), b.forward(y.clone()));
             close("transposed conv", t, ua.forward(x), ub.forward(y));
         }
+        // The very shape that crashed: one tap, 514 to 1024 channels, 161 steps.
+        let (ci, co, t) = (514, 1024, 161);
+        let w = t3(&rand(co * ci, 7), [co, ci, 1]);
+        let x = t3(&rand(ci * t, 8), [1, ci, t]);
+        let (a, b) = (Conv::new(w.clone(), None, ConvSpec::new(1)), Conv::new(w.to_device(&card), None, ConvSpec::new(1)));
+        close("one-tap conv", t, a.forward(x.clone()), b.forward(x.to_device(&card)));
     }
 
     #[test]
