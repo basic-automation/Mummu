@@ -560,6 +560,9 @@ impl Graph {
         if crate::backend::is_flex(device) {
             crate::flex::keep_large_blocks();
         }
+        // Here as well as at every node: a pool's thread does not know what
+        // may stop this one.
+        crate::init::checkpoint();
         let rows = embeds.as_ref().map_or(ids.len(), |e| e.dims()[1]);
         self.on_pool(rows, device, || self.run_scoped(ids, embeds, past, cache, device, until))
     }
