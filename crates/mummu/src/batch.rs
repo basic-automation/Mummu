@@ -932,7 +932,7 @@ mod tests {
             return;
         }
         assert!(!crate::backend::is_flex(device), "failed to reserve 64 bytes of device memory: out of device memory allocating 64 bytes");
-        let sum = Tensor::<1>::zeros([1 << 40], device).add_scalar(1.0).sum();
+        let sum = Tensor::<1>::zeros([1usize << 40], device).add_scalar(1.0).sum();
         eprintln!("the sum of what does not fit: {:?}", sum.into_data());
     }
 
