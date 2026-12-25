@@ -1417,7 +1417,7 @@ pub(super) fn prompt<R>(g: &Graph, tokens: usize, f: impl FnOnce() -> R) -> R {
     let (kept, key, device) = {
         let slot = lock(g);
         let Some(st) = slot.as_ref() else { return f() };
-        (st.reserve, format!("prompt-lending-v1-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
+        (st.reserve, format!("prompt-lending-v2-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
     };
     pool.keep_for_prompts(kept);
     if !crate::nn::kquant_gpu::supported(&device) || !(0..pool.num_layers()).any(|l| pool.away(l, &device)) {

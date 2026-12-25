@@ -2491,18 +2491,21 @@ impl<const WAYS: usize> Quicker<WAYS> {
         cell.ns[way].store(if old == 0 { ns } else { old - old / 8 + ns / 8 }, Relaxed);
     }
 
-    /// What is known of every size; 0 where a way has yet to be timed.
-    fn known(&self) -> Vec<Vec<u64>> {
+    /// The calls of every size so far, and what they took by each way.
+    fn known(&self) -> Vec<(u64, Vec<u64>)> {
         use std::sync::atomic::Ordering::Relaxed;
-        self.sizes.iter().map(|c| c.ns.iter().map(|v| if c.calls.load(Relaxed) < self.rounds * WAYS as u64 { 0 } else { v.load(Relaxed) }).collect()).collect()
+        self.sizes.iter().map(|c| (c.calls.load(Relaxed), c.ns.iter().map(|v| v.load(Relaxed)).collect())).collect()
     }
 
-    /// Go on from what [`Self::known`] said earlier.
-    fn resume(&self, known: &[Vec<u64>]) {
+    /// Go on from what [`Self::known`] said earlier, in the middle of the
+    /// turns too.
+    fn resume(&self, known: &[(u64, Vec<u64>)]) {
         use std::sync::atomic::Ordering::Relaxed;
-        for (cell, ns) in self.sizes.iter().zip(known).filter(|(_, ns)| ns.len() == WAYS && !ns.contains(&0)) {
+        for (cell, (calls, ns)) in self.sizes.iter().zip(known).filter(|(_, (_, ns))| ns.len() == WAYS) {
+            // A way that was never timed has yet to have its turn.
+            let had = ns.iter().position(|v| *v == 0).map_or(*calls, |w| (*calls).min(w as u64));
             cell.ns.iter().zip(ns).for_each(|(c, v)| c.store(*v, Relaxed));
-            cell.calls.store(self.rounds * WAYS as u64, Relaxed);
+            cell.calls.store(had, Relaxed);
         }
     }
 }
@@ -2615,24 +2618,22 @@ impl ExpertPool {
     pub(crate) fn lend_by_clock<R>(&self, tokens: usize, key: &str, f: impl FnOnce() -> R) -> R {
         const LEAST: [Option<usize>; 3] = [Some(16), None, Some(1)];
         if !self.lending_read.swap(true, std::sync::atomic::Ordering::Relaxed)
-            && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<Vec<u64>>>(&j).ok())
+            && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str::<Vec<(u64, Vec<u64>)>>(&j).ok())
         {
             self.lending.resume(&known);
         }
-        let before = self.lending.known();
         let y = self.lending.pick(tokens / 64, |way| {
             self.set_lend(LEAST[way]);
             f()
         });
         self.set_lend(None);
         let known = self.lending.known();
-        if known != before {
-            if crate::auto::trace_on() {
-                eprintln!("[mummu] {tokens} tokens, experts lent from 16 rows on, at home, all lent: {:.0?} ms", known[(tokens / 64).max(1).ilog2().min(7) as usize].iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
-            }
-            if let Ok(j) = serde_json::to_string(&known) {
-                crate::persist::write(key, &j);
-            }
+        if crate::auto::trace_on() {
+            let (calls, ns) = &known[(tokens / 64).max(1).ilog2().min(7) as usize];
+            eprintln!("[mummu] {tokens} tokens, after {calls} prompts: experts lent from 16 rows on, at home, all lent: {:.0?} ms", ns.iter().map(|v| *v as f64 / 1e6).collect::<Vec<_>>());
+        }
+        if let Ok(j) = serde_json::to_string(&known) {
+            crate::persist::write(key, &j);
         }
         y
     }
@@ -3528,10 +3529,16 @@ mod tests {
             way
         };
         let first: Vec<_> = (0..3).map(|_| run(&q, [1, 900_000, 900_000])).collect();
-        assert_eq!(q.known()[3], [0; 3]);
+        // Another process takes the next turn, not the first one again.
+        let q = {
+            let next = Quicker::<3>::new(2);
+            next.resume(&q.known());
+            next
+        };
+        assert_eq!(q.known()[3].0, 3);
         let second: Vec<_> = (0..3).map(|_| run(&q, [90_000, 80_000, 20_000])).collect();
         assert_eq!((first, second), (vec![0, 1, 2], vec![0, 1, 2]));
-        assert_eq!(q.known()[3], [90_000, 80_000, 20_000]);
+        assert_eq!(q.known()[3], (6, vec![90_000, 80_000, 20_000]));
         assert_eq!(run(&q, [90_000, 80_000, 20_000]), 2);
         let later = Quicker::<3>::new(2);
         later.resume(&q.known());
