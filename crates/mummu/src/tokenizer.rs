@@ -210,11 +210,42 @@ fn flag(f: &GgufFile, key: &str) -> Option<bool> {
     }
 }
 
+/// How many of the file's tokens a model can read and answer with: those with
+/// a row in its table. Some files list more, for what is put in place of a
+/// token (an image's rows); a text never turns into those, so the tokenizer
+/// is built without them and their letters are letters. Every token counts
+/// in a file without a table.
+///
+/// # Errors
+///
+/// When a token past the table is a piece of ordinary text.
+pub(crate) fn tokens_with_rows(f: &GgufFile) -> Result<usize, String> {
+    let list = |key: &str| f.get(key).and_then(GgufValue::as_array).unwrap_or(&[]);
+    let tokens = list("tokenizer.ggml.tokens");
+    let rows = f.tensor("token_embd.weight").and_then(|t| usize::try_from(*t.dims.get(1)?).ok()).unwrap_or(tokens.len());
+    let types = list("tokenizer.ggml.token_type");
+    for (i, token) in tokens.iter().enumerate().skip(rows) {
+        if !matches!(types.get(i).and_then(GgufValue::as_i64), Some(TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED | TOKEN_TYPE_UNUSED)) {
+            return Err(format!("the tokenizer's {} tokens do not fit the table's {rows} rows: token {i} ('{}') is a piece of text", tokens.len(), token.as_str().unwrap_or_default()));
+        }
+    }
+    Ok(tokens.len().min(rows))
+}
+
+/// `tokens`, `token_type` or `scores` of a file, without the entries that have
+/// no row ([`tokens_with_rows`]).
+fn token_array<'a>(f: &'a GgufFile, name: &str) -> Result<&'a [GgufValue], String> {
+    let all = required_array(f, &format!("tokenizer.ggml.{name}"))?;
+    let listed = required_array(f, "tokenizer.ggml.tokens")?.len();
+    // Lengths that differ stay so, for the caller to refuse.
+    Ok(if all.len() == listed { &all[..tokens_with_rows(f)?] } else { all })
+}
+
 /// Build an HF [`Tokenizer`] from a GGUF file's `tokenizer.ggml.*` metadata.
 ///
 /// `tokenizer.ggml.model` names the kind: `gpt2` (byte-level BPE with a
-/// known `pre` regex), `llama` (`SentencePiece` BPE), `gemma4` (the same
-/// with the file's own `merges`), `t5` (`SentencePiece`
+/// known `pre` regex), `llama` (`SentencePiece` BPE, by the file's
+/// own `merges` when it lists them), `gemma4` (the same, always listed), `t5` (`SentencePiece`
 /// unigram) or `bert` (`WordPiece`). Token ids are the `tokens` array
 /// indexes; control (type 3) tokens become special added tokens,
 /// user-defined (type 4) become non-special added tokens. Every added
@@ -251,9 +282,13 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             let (tok, start) = byte_level_from_gguf(f)?;
             (tok, start, false)
         }
-        "llama" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, None)?, true, false),
-        // The same pieces, their merges written out instead of scored.
-        "gemma4" => (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, Some(gguf_merges(f)?))?, true, false),
+        // Merges the file writes out go before the pieces' scores, which may
+        // then say nothing; `gemma4` has to have them.
+        "llama" | "gemma4" => {
+            let listed = f.get("tokenizer.ggml.merges").and_then(GgufValue::as_array).is_some_and(|m| !m.is_empty());
+            let merges = (listed || model == "gemma4").then(|| gguf_merges(f)).transpose()?;
+            (sentence_pieces_from_gguf(f, SPM_MODEL_BPE, merges)?, true, false)
+        }
         "t5" => (sentence_pieces_from_gguf(f, SPM_MODEL_UNIGRAM, None)?, false, true),
         "bert" => (word_pieces_from_gguf(f)?, true, true),
         other => return Err(format!("tokenizer model '{other}' is not supported (gpt2, llama, gemma4, t5 and bert are)")),
@@ -269,7 +304,7 @@ pub fn tokenizer_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
             .and_then(GgufValue::as_u64)
             .and_then(|v| u32::try_from(v).ok())
             .ok_or_else(|| format!("the tokenizer puts '{key}' around a text, but tokenizer.ggml.{key} is missing"))?;
-        let text = required_array(f, "tokenizer.ggml.tokens")?
+        let text = token_array(f, "tokens")?
             .get(id as usize)
             .and_then(GgufValue::as_str)
             .ok_or_else(|| format!("{key} {id} is out of vocab range"))?;
@@ -302,8 +337,8 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
         return Err(format!("unknown pre-tokenizer id '{pre}'"));
     };
 
-    let tokens = required_array(f, "tokenizer.ggml.tokens")?;
-    let types = required_array(f, "tokenizer.ggml.token_type")?;
+    let tokens = token_array(f, "tokens")?;
+    let types = token_array(f, "token_type")?;
     if tokens.len() != types.len() {
         return Err(format!(
             "tokens ({}) and token_type ({}) lengths differ",
@@ -347,9 +382,9 @@ fn byte_level_from_gguf(f: &GgufFile) -> Result<(Tokenizer, bool), String> {
 
 /// The `SentencePiece` kinds: the proto's fields, as a GGUF carries them.
 fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merges>) -> Result<Tokenizer, String> {
-    let tokens = required_array(f, "tokenizer.ggml.tokens")?;
-    let types = required_array(f, "tokenizer.ggml.token_type")?;
-    let scores = required_array(f, "tokenizer.ggml.scores")?;
+    let tokens = token_array(f, "tokens")?;
+    let types = token_array(f, "token_type")?;
+    let scores = token_array(f, "scores")?;
     if tokens.len() != types.len() || tokens.len() != scores.len() {
         return Err(format!("tokens ({}), token_type ({}) and scores ({}) lengths differ", tokens.len(), types.len(), scores.len()));
     }
@@ -372,7 +407,10 @@ fn sentence_pieces_from_gguf(f: &GgufFile, model_type: i64, merges: Option<Merge
         unk_id: unk.unwrap_or(if model_type == SPM_MODEL_BPE { 0 } else { 2 }),
         precompiled_charsmap: charsmap,
         merges,
-        add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or(true),
+        add_dummy_prefix: flag(f, "add_space_prefix").unwrap_or_else(|| {
+            let arch = f.get("general.architecture").and_then(GgufValue::as_str);
+            crate::onboard::arch::facts(arch.unwrap_or_default()).space_before
+        }),
         remove_extra_whitespaces: flag(f, "remove_extra_whitespaces").unwrap_or(false),
         escape_whitespaces: true,
     };
@@ -387,7 +425,7 @@ fn word_pieces_from_gguf(f: &GgufFile) -> Result<Tokenizer, String> {
     use tokenizers::normalizers::bert::BertNormalizer;
     use tokenizers::pre_tokenizers::bert::BertPreTokenizer;
 
-    let (stored, added) = gguf_vocab(required_array(f, "tokenizer.ggml.tokens")?, required_array(f, "tokenizer.ggml.token_type")?)?;
+    let (stored, added) = gguf_vocab(token_array(f, "tokens")?, token_array(f, "token_type")?)?;
     let special: std::collections::HashSet<u32> = added.iter().map(|t| t.0).collect();
     let mut vocab = Vocab::default();
     for (text, id) in stored {
@@ -1135,12 +1173,28 @@ mod tests {
             let scores = GgufValue::Array(vec![GgufValue::F32(0.0); tokens.len()]);
             vec![("scores", scores), ("merges", array(merges)), ("add_space_prefix", GgufValue::Bool(false))]
         };
-        for (merges, want) in [(["a b", "\u{2581} a", "\n \n"], vec![1, 5, 2, 5, 8, 9, 10]), (["\u{2581} a", "a b", "\n \n"], vec![1, 5, 6, 4, 8, 9, 10])] {
-            let f = toy_kind("gemma4", &tokens, more(&merges));
+        // Whatever the kind is called: the scores, all alike, say nothing.
+        let cases = [(["a b", "\u{2581} a", "\n \n"], vec![1, 5, 2, 5, 8, 9, 10]), (["\u{2581} a", "a b", "\n \n"], vec![1, 5, 6, 4, 8, 9, 10])];
+        for (model, (merges, want)) in ["gemma4", "llama"].into_iter().flat_map(|m| cases.clone().map(|c| (m, c))) {
+            let f = toy_kind(model, &tokens, more(&merges));
             let tok = tokenizer_from_gguf(&f).expect("builds");
             let ids = tok.encode("ab ab\n\n\u{e9}", true).expect("encodes").get_ids().to_vec();
-            assert_eq!(ids, want);
+            assert_eq!(ids, want, "{model}");
             assert_eq!(tok.decode(&ids, true).expect("decodes"), "ab ab\n\n\u{e9}");
+        }
+    }
+
+    /// A file that does not say whether a text starts with a space: its
+    /// architecture does.
+    #[test]
+    fn a_space_before_a_text_is_the_architectures_when_the_file_is_silent() {
+        let tokens = [("<unk>", 2), ("<s>", 3), ("\u{2581}", 1), ("a", 1), ("\u{2581}a", 1)];
+        for (arch, want) in [("llama", [1, 4]), ("gemma3", [1, 3])] {
+            let scores = GgufValue::Array(vec![GgufValue::F32(0.0); tokens.len()]);
+            let mut f = toy_kind("llama", &tokens, vec![("scores", scores)]);
+            f.metadata.push(("general.architecture".into(), GgufValue::Str(arch.into())));
+            let tok = tokenizer_from_gguf(&f).expect("builds");
+            assert_eq!(tok.encode("a", true).expect("encodes").get_ids(), want, "{arch}");
         }
     }
 

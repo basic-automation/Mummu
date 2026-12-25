@@ -699,10 +699,9 @@ impl Features {
         if m.size("embedding_length").is_some_and(|h| h != hidden) {
             return Err(format!("the token table's rows are {hidden} wide, the header's embedding_length is not"));
         }
-        if let Some(n) = f.get("tokenizer.ggml.tokens").and_then(GgufValue::as_array).map(<[_]>::len)
-            && n > vocab
-        {
-            return Err(format!("the tokenizer's {n} tokens do not fit the table's {vocab} rows"));
+        let used = crate::tokenizer::tokens_with_rows(f)?;
+        if used > vocab {
+            return Err(format!("the tokenizer's {used} tokens do not fit the table's {vocab} rows"));
         }
         let counted = m.size("nextn_predict_layers").unwrap_or(0);
         let trunk = blocks.checked_sub(counted).filter(|&n| n > 0).ok_or_else(|| format!("{counted} draft layers leave no trunk of {blocks} blocks"))?;
@@ -710,7 +709,7 @@ impl Features {
         let drafts = if counted == 0 { (0..).take_while(|d| names.has(blocks + d, "attn_norm.weight")).count() } else { counted };
         // Which of a layer's norms are there says where they stand.
         let post = !names.has(0, "attn_norm.weight") && names.has(0, "attn_output_norm.weight");
-        let rms = m.get("attention.layer_norm_rms_epsilon").and_then(GgufValue::as_f32).map(f64::from);
+        let rms = m.get("attention.layer_norm_rms_epsilon").and_then(GgufValue::as_f32).map(f64::from).or(facts.rms_eps);
         let (norm, eps) = if names.has(0, if post { "attn_output_norm.bias" } else { "attn_norm.bias" }) {
             let eps = m.get("attention.layer_norm_epsilon").and_then(GgufValue::as_f32).map(f64::from).or(facts.layer_eps);
             (NormKind::Layer, eps.ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_epsilon'"))?)
@@ -736,7 +735,7 @@ impl Features {
             _ => facts.rope_pairs,
         };
         let mut rope = Rotary {
-            theta: m.get("rope.freq_base").and_then(GgufValue::as_f32).unwrap_or(10_000.0),
+            theta: m.get("rope.freq_base").and_then(GgufValue::as_f32).unwrap_or(facts.theta),
             dim: m.size("rope.dimension_count").unwrap_or(head_dim),
             pairs,
             divide: None,
@@ -747,7 +746,8 @@ impl Features {
             return Err(format!("{} rotated dimensions at base {} in heads of {head_dim}", rope.dim, rope.theta));
         }
         let whose = format!("{arch} header");
-        let scaling = crate::attn_config::RopeScaling::from_gguf(f, arch).unwrap_or_default();
+        let left_out = facts.stretch.filter(|(_, sizes)| m.get("rope.freq_base").is_none() && sizes.contains(&blocks));
+        let scaling = crate::attn_config::RopeScaling::from_gguf(f, arch).or_else(|| left_out.map(|(by, _)| crate::attn_config::RopeScaling::linear(by))).unwrap_or_default();
         if let Some((divide, gain)) = scaling.factors(rope.dim, rope.theta, &whose)? {
             if rope.stored {
                 return Err("the header scales the rotary frequencies and 'rope_freqs.weight' does too".into());
@@ -873,7 +873,8 @@ impl Features {
             output,
             out_norm,
             folded: None,
-            eos: stops(f, &m),
+            // One without a row is never picked.
+            eos: stops(f, &m).into_iter().filter(|&e| table.is_none() || usize::try_from(e).is_ok_and(|e| e < vocab)).collect(),
             max_positions,
         };
         if out.scales != Scales::NONE && (out.streams.is_some() || out.draft.is_some()) {
@@ -1279,8 +1280,9 @@ impl Features {
 const ENDS: [&str; 9] =
     ["<|im_end|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "<|endoftext|>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<eos>"];
 
-/// The token ids that end an answer: the tokenizer's, its control tokens named
-/// in [`ENDS`], and the one an n-gram history starts over at.
+/// The token ids that end an answer: the tokenizer's, the tokens named in
+/// [`ENDS`] that no text turns into, and the one an n-gram history starts over
+/// at.
 fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
     let id = |v: &GgufValue| uint(v).and_then(|v| u32::try_from(v).ok());
     let mut out: Vec<u32> = match f.get("tokenizer.ggml.eos_token_id") {
@@ -1288,9 +1290,14 @@ fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
         None => Vec::new(),
     };
     let list = |k: &str| f.get(k).and_then(GgufValue::as_array).unwrap_or(&[]);
-    // Token type 3 is a control token: the same letters in a text are not it.
+    // Control (3) and user-defined (4) tokens are never pieces of a text. Files
+    // mark some of these as plain (1): that is text, unless the file lists its
+    // merges and none makes it.
+    let merges = list("tokenizer.ggml.merges");
+    let made = |t: &str| merges.is_empty() || merges.iter().filter_map(GgufValue::as_str).any(|m| m.len() == t.len() + 1 && m.replacen(' ', "", 1) == t);
     for (i, (t, kind)) in list("tokenizer.ggml.tokens").iter().zip(list("tokenizer.ggml.token_type")).enumerate() {
-        if uint(kind) == Some(3) && t.as_str().is_some_and(|t| ENDS.contains(&t)) {
+        let ends = |t: &str| ENDS.contains(&t) && (matches!(uint(kind), Some(3 | 4)) || uint(kind) == Some(1) && !made(t));
+        if t.as_str().is_some_and(ends) {
             out.extend(u32::try_from(i).ok().filter(|e| !out.contains(e)));
         }
     }

@@ -205,9 +205,13 @@ pub enum Arm {
     Host,
 }
 
-/// The arms auto times, in a fixed order (their place is what it saves).
-/// The first allows every option, so it is the best by prediction.
-pub const RACED: [Arm; 5] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Trunk, Arm::Host];
+/// The arms auto times, in a fixed order (their place is what it saves). The
+/// first is what runs until they were: whole rows. A split row is priced by
+/// runs of that row alone, which leaves out what a stop at both places costs
+/// among the layers around it: on Qwen4-35B the plan with split rows was
+/// forecast 2% faster, wrote 4 to 9% slower and took twice as long for a
+/// 4096-token prompt. So split rows have to win end to end.
+pub const RACED: [Arm; 5] = [Arm::Whole, Arm::Mixed, Arm::Hot, Arm::Trunk, Arm::Host];
 
 /// Where every row goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -504,10 +508,10 @@ impl Problem<'_> {
         out
     }
 
-    /// The plans worth timing, the best predicted first ([`RACED`]'s order):
+    /// The plans worth timing in [`RACED`]'s order:
     /// without those that put the same experts in the same places as an
     /// earlier one, and without the host's when it is predicted slower than
-    /// [`HOST_MARGIN`] times the best.
+    /// [`HOST_MARGIN`] times the first.
     #[must_use]
     pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
         let mut out: Vec<Plan> = Vec::new();
@@ -858,9 +862,11 @@ mod tests {
         let hot = vec![skewed(16, 4, 8, 0.98, 3); 4];
         let p = Problem { rows: &hot, links: &[], cross_s: 0.0, rooms: &room };
         let c = p.candidates(&[rates()]);
-        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (0, 32), "{:?}", c[0]);
-        assert!(c.iter().any(|x| x.whole(&hot) == 2), "whole rows are raced too");
-        let e = &c[0].rows[0].as_ref().unwrap().1;
+        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (2, 0), "whole rows until split ones were raced: {:?}", c[0]);
+        let split = c.iter().find(|x| x.arm == Arm::Mixed).expect("split rows are raced");
+        assert_eq!((split.whole(&hot), split.slots(&hot)), (0, 32), "{split:?}");
+        assert!(split.predicted_s < c[0].predicted_s, "a better forecast alone does not split rows");
+        let e = &split.rows[0].as_ref().unwrap().1;
         assert_eq!(e, &(3..11).collect::<Vec<u16>>(), "the used ones");
     }
 

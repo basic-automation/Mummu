@@ -696,6 +696,66 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
     near("linear", &logits(&load(&write(same, stored(&t), false))), &logits(&onboard_dir(&dir, &host()).unwrap()));
 }
 
+/// Tokens past the table: ones no text turns into are left out, and one that
+/// is a piece of text is refused.
+#[test]
+fn tokens_without_a_row_are_left_out_or_refused() {
+    let t = Toy::tied();
+    let file = |extra: &str, kind: i32| {
+        let mut tokens: Vec<String> = (0..super::toys::VOCAB).map(|i| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap().to_string()).collect();
+        (tokens[0], tokens[1], tokens[2]) = ("<unk>".into(), "<s>".into(), "<".into());
+        for (i, c) in "image>".chars().enumerate() {
+            tokens[3 + i] = c.to_string();
+        }
+        tokens.push(extra.into());
+        let mut types = vec![1; tokens.len()];
+        (types[0], types[1], types[super::toys::VOCAB]) = (2, 3, kind);
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let header = t.header().kv_str("tokenizer.ggml.model", "llama").kv_str_array("tokenizer.ggml.tokens", &tokens).kv_i32_array("tokenizer.ggml.token_type", &types);
+        header.kv_f32_array("tokenizer.ggml.scores", &vec![0.0; tokens.len()]).kv_u32("tokenizer.ggml.bos_token_id", 1).kv_bool("tokenizer.ggml.add_space_prefix", false)
+    };
+    let e = refused(file("<image>", 1), stored(&t));
+    assert!(e.contains("<image>") && e.contains("piece of text"), "{e}");
+    for kind in [3, 4, 5] {
+        let ob = onboard_gguf(&write(file("<image>", kind), stored(&t), false), &host(), Options::default()).unwrap();
+        near("the same model", &logits(&ob.graph), &logits(&t.graph(&host())));
+        let ids = ob.tokenizer.expect("a tokenizer").encode("<image>", true).unwrap().get_ids().to_vec();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8], "its letters");
+    }
+}
+
+#[test]
+#[should_panic(expected = "has no row")]
+fn an_id_past_the_table_is_named() {
+    let g = Toy::tied().graph(&host());
+    let past = u32::try_from(super::toys::VOCAB).unwrap();
+    g.forward(&[1, past], 0, &mut g.new_cache(), &host());
+}
+
+/// Headers from before the converters wrote the rotation and the epsilon: the
+/// architecture's own, as a header of today says them.
+#[test]
+fn an_old_header_without_its_rotation_has_the_architectures() {
+    let of = |f: &GgufFile| Features::of(f).unwrap();
+    for layers in [6, 34] {
+        let mut t = Toy::windowed();
+        t.x.layers = (0..layers).map(|l| t.x.layers[l % 3]).collect();
+        t.x.eps = 1e-6;
+        let k = |s: &str| format!("{}.{s}", t.arch);
+        let mut old = GgufFile::open(&write(t.header(), stored(&t), false)).unwrap();
+        old.metadata.retain(|(key, _)| ![k("rope.freq_base"), k("attention.layer_norm_rms_epsilon")].contains(key));
+        let mut new = t.header();
+        if layers == 34 {
+            new = new.kv_str(&k("rope.scaling.type"), "linear").kv_f32(&k("rope.scaling.factor"), 8.0);
+        }
+        let new = of(&GgufFile::open(&write(new, stored(&t), false)).unwrap());
+        let old = of(&old);
+        assert!((old.eps - new.eps).abs() < 1e-12, "{} {}", old.eps, new.eps);
+        assert_eq!((format!("{:?}", old.rope()), format!("{:?}", old.local)), (format!("{:?}", new.rope()), format!("{:?}", new.local)));
+        assert_eq!(old.rope().divide.is_some(), layers == 34);
+    }
+}
+
 /// Feature tests read these off the graph or the header, not off a name.
 #[test]
 fn a_layers_kind_follows_from_its_tensors() {
@@ -970,4 +1030,13 @@ fn control_tokens_that_end_a_turn_stop_an_answer() {
         .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 3, 1]);
     let g = load(&write(header, stored(&t), false));
     assert_eq!(g.eos, [0, 1]);
+    // One a user defined is no text either, nor a plain one that no merge
+    // makes, in a file that lists them.
+    let header = t
+        .header()
+        .kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<turn|>", "<|tool_response>", "<eos>", "<|im_end|>"])
+        .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 4, 1, 1])
+        .kv_str_array("tokenizer.ggml.merges", &["<|im _end|>"]);
+    let g = load(&write(header, stored(&t), false));
+    assert_eq!(g.eos, [0, 1, 2, 3]);
 }

@@ -50,7 +50,7 @@ pub(crate) fn asking<T>(ask: Option<fn() -> bool>, f: impl FnOnce() -> T) -> T {
 }
 
 /// What a cancelled tune unwinds with.
-struct Cancelled;
+pub(crate) struct Cancelled;
 
 /// Where a tune can end early: unwinds to its start, dropping its copy of the
 /// weights on the way, once it was cancelled. A graph asks before every node,

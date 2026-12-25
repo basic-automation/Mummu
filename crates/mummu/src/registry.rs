@@ -212,6 +212,29 @@ impl ModelSpec {
         }
     }
 
+    /// The identity of the files its load reads. A file beside them that it
+    /// does not read changes nothing.
+    #[must_use]
+    pub fn source(&self, models_root: &Path) -> crate::source::SourceId {
+        let dir = self.dir(models_root);
+        let there = |wanted: &dyn Fn(&str) -> bool| {
+            let names = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+            let mut files: Vec<PathBuf> = names.filter(|n| wanted(n)).map(|n| dir.join(n)).collect();
+            files.sort();
+            files
+        };
+        let files = match &self.format {
+            WeightFormat::Gguf { file } => match crate::discover::shard(file) {
+                Some((set, _)) => there(&|n| crate::discover::shard(n).is_some_and(|(s, _)| s == set)),
+                None => vec![dir.join(file)],
+            },
+            WeightFormat::Safetensors => there(&|n| {
+                n.ends_with(".safetensors") || ["config.json", "tokenizer.json", crate::tok_config::FILE_NAME].contains(&n)
+            }),
+        };
+        crate::source::SourceId::of(&files)
+    }
+
     /// Download this model into `models_root` (resumable, cache-first; see
     /// [`hub::fetch_model`] / [`hub::fetch_file`]) and return its directory,
     /// ready for [`crate::onboard::open`].
