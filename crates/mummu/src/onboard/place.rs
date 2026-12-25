@@ -1417,7 +1417,7 @@ pub(super) fn prompt<R>(g: &Graph, tokens: usize, f: impl FnOnce() -> R) -> R {
     let (kept, key, device) = {
         let slot = lock(g);
         let Some(st) = slot.as_ref() else { return f() };
-        (st.reserve, format!("prompt-lending-v1-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
+        (st.reserve, format!("prompt-lending-v2-{}-{}", st.id, crate::backend::runtime_name(&st.device)), st.device.clone())
     };
     pool.keep_for_prompts(kept);
     if !crate::nn::kquant_gpu::supported(&device) || !(0..pool.num_layers()).any(|l| pool.away(l, &device)) {
@@ -1486,7 +1486,9 @@ pub fn recovering() -> bool {
 
 /// Run `f` and wait for its work on `device`: `Err` when something of it
 /// failed there. The device works again after: reporting a queue of errors
-/// empties it, and what never got memory is dropped with `f`'s result.
+/// empties it, and what never got memory is dropped with `f`'s result. A tune
+/// that was asked to stop ([`crate::init::checkpoint`]) is no failure: it
+/// unwinds on, once the device is done with what it was given.
 pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, String> {
     struct Leave;
     impl Drop for Leave {
@@ -1496,8 +1498,13 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
     }
     RECOVERING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _leave = Leave;
-    let caught = |f: &mut dyn FnMut() -> Result<(), String>| {
+    let mut stop = None;
+    let mut caught = |f: &mut dyn FnMut() -> Result<(), String>| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+            if p.is::<crate::init::Cancelled>() {
+                stop = Some(p);
+                return Err("stopped".into());
+            }
             Err(p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_else(|| "a panic".into()))
         })
     };
@@ -1514,6 +1521,9 @@ pub(super) fn attempt<R>(device: &Device, f: impl FnOnce() -> R) -> Result<R, St
             drop(out);
             // What was queued behind the first error reports too.
             let _ = (0..4).find(|_| caught(&mut wait).is_ok());
+            if let Some(p) = stop {
+                std::panic::resume_unwind(p);
+            }
             Err(e)
         }
         (Ok(()), None) => Err("nothing ran".into()),
@@ -2272,9 +2282,8 @@ mod memory_tests {
             let t = st.parts.len();
             for l in 0..pool.num_layers() {
                 let on: Vec<u16> = (1..pool.row_len(l)).filter_map(|e| u16::try_from(e).ok()).collect();
-                let which: Vec<usize> = on.iter().map(|e| usize::from(*e)).collect();
-                on_stream(st.stream, || pool.set_resident(l, &which, &st.device)).expect("room for a toy");
-                st.held[t + l] = Some(on);
+                on_stream(st.stream, || pool.set_resident(l, &on, &st.device)).expect("room for a toy");
+                st.held[t + l] = Some((0, on));
             }
         })
         .expect("placed");
@@ -2285,12 +2294,14 @@ mod memory_tests {
             let on: Vec<Vec<bool>> = (0..pool.num_layers()).map(|l| (0..pool.row_len(l)).map(|e| pool.bank(l).is_some_and(|b| b.slot(e).is_some())).collect()).collect();
             (on, st.held.clone(), st.reserve, pool.lends())
         };
-        let before = state(g);
-        assert!(before.0.iter().flatten().any(|on| *on));
         let logits = |g: &Graph| {
             use crate::models::CausalLm as _;
             g.forward(&[3, 14, 15, 9, 2, 6], 0, &mut g.new_cache(), &card).into_data().convert::<f32>().try_into_vec::<f32>().expect("read back")
         };
+        // Every way to lend had a turn: the next prompt lends again.
+        let want = [logits(g), logits(g), logits(g)].pop().expect("three");
+        let before = state(g);
+        assert!(before.0.iter().flatten().any(|on| *on));
         // The chat arrives at the first node, or a few further on.
         for after in [0, 1, 3] {
             ASKED.store(0, SeqCst);
@@ -2299,7 +2310,8 @@ mod memory_tests {
             assert!(out.is_none(), "it was stopped");
             assert_eq!(state(g), before);
         }
-        assert!(logits(g).iter().all(|v| v.is_finite()));
+        let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(logits(g).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
     }
 
     /// One request that found the card full of something else does not cost
