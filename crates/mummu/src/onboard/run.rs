@@ -415,6 +415,8 @@ impl Graph {
     /// tokens in theirs). For experts that are copied to the card for a batch:
     /// piece after piece, a long prompt would send for the same ones once a
     /// piece. Between the layers only the pieces' residuals wait.
+    /// Those rows are more than [`super::place::piece`]; they fit the reserve
+    /// because `ExpertPool::prompt_batch` takes no more than is left of it.
     fn run_layers(
         &self,
         ids: &[u32],
@@ -533,14 +535,18 @@ impl Graph {
             return t;
         }
         super::place::make_room(self, past + t);
+        self.piece_within(t, past, crate::vram::available_on(device).map_or(0, |m| m / 2))
+    }
+
+    /// [`Self::prefill_chunk`] where `free` bytes may be taken.
+    pub(super) fn piece_within(&self, t: usize, past: usize, free: u64) -> usize {
         let model = self.piece_memory(past, crate::models::AllRows::active());
         let bytes = |c: usize| model.peak_bytes(c) as u64;
-        let free = crate::vram::available_on(device).map_or(0, |m| m / 2);
-        // Beside weights that did not all fit, a piece is no larger than the
-        // reserve is made for: a larger one takes more, the reserve grows to
-        // what it took, and the next one finds that room free and grows too
-        // (Qwen4-35B: from 2.5 to 5.2 GB, three layers' experts).
-        let most = if super::place::split(self) { super::place::PIECE } else { t };
+        // A piece is no larger than the reserve is made for: a larger one
+        // takes more, the reserve grows to what it took, and the next one
+        // finds that room free and grows too (Qwen4-35B: from 2.5 to 5.2 GB,
+        // three layers' experts).
+        let most = super::place::piece(self).unwrap_or(t);
         if t <= most && bytes(t) <= free {
             return t;
         }
