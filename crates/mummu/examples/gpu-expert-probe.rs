@@ -13,7 +13,7 @@ fn w(device: &burn::tensor::Device, q8: bool) -> ExpertWeights {
         let x = Tensor::<2>::from_data(TensorData::new(v, [r, c]), (device, mummu::backend::float_dtype(device)));
         Param::from_tensor(if q8 { mummu::quant::quantize_weight(mummu::quant::QuantPolicy::Q8, x) } else { x })
     };
-    ExpertWeights { gate: t(2048, 512, 0.0), up: t(2048, 512, 1.0), down: t(512, 2048, 2.0) }
+    ExpertWeights { gate: t(2048, 512, 0.0), up: t(2048, 512, 1.0), down: t(512, 2048, 2.0), act: mummu::nn::Activation::Silu }
 }
 fn main() {
     let x: Vec<f32> = (0..2048).map(|i| (i as f32 * 0.01).cos()).collect();

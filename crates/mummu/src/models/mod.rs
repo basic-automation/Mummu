@@ -481,6 +481,10 @@ pub async fn generate_multimodal(
     on_token: impl OnToken,
     constraint: Option<&mut dyn crate::constrain::Constraint>,
 ) -> Result<Generated, String> {
+    // An image has no token to look its rows for every layer up by.
+    if model.nodes.iter().any(|n| matches!(n.block, crate::onboard::ir::Block::LayerRows(_))) {
+        return Err("images in a model with rows of its own for every layer are not implemented".into());
+    }
     let mut cache = model.new_cache();
     generate_loop(
         |ids, past, need_logits| {

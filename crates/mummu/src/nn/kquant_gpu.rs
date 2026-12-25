@@ -254,10 +254,16 @@ impl GpuWeight {
         Some([Tensor::from_dispatch(q), Tensor::from_dispatch(k), Tensor::from_dispatch(v)])
     }
 
-    /// `silu(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
-    /// weights streamed once). `None` when the shapes differ.
+    /// `act(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
+    /// weights streamed once). `None` when the shapes differ or no kernel has
+    /// the activation.
     #[must_use]
-    pub fn swiglu(&self, up: &Self, x: Tensor<2>) -> Option<Tensor<2>> {
+    pub fn swiglu(&self, up: &Self, x: Tensor<2>, act: crate::nn::Activation) -> Option<Tensor<2>> {
+        let act = match act {
+            crate::nn::Activation::Silu => 0u32,
+            crate::nn::Activation::GeluTanh => 1,
+            _ => return None,
+        };
         if (self.out, self.inp) != (up.out, up.inp) {
             return None;
         }
@@ -266,7 +272,7 @@ impl GpuWeight {
             x.into_dispatch(),
             self.w().into_dispatch(),
             up.w().into_dispatch(),
-            self.code | (up.code << 4),
+            self.code | (up.code << 4) | (act << 8),
             self.out,
         )))
     }
@@ -294,7 +300,7 @@ impl GpuWeight {
     /// half-precision prefill arm; only where auto's judge accepted it).
     #[must_use]
     pub fn half(&self, x: Tensor<2>) -> Tensor<2> {
-        let x = x.cast(burn::tensor::FloatDType::F32);
+        let x = x.cast(burn::tensor::FloatDType::F32).mul_scalar(1.0 / HALF_RANGE);
         Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_matmul_half(
             x.into_dispatch(),
             self.w().into_dispatch(),
@@ -518,6 +524,12 @@ pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D
     y.reshape(dims)
 }
 
+/// The half-precision arm divides activations by this and multiplies the
+/// weights by it: the products are the same, and rows of a few million
+/// (a GELU gate's output reaches past f16's 65504) stay finite. A power
+/// of two rounds nothing.
+const HALF_RANGE: f32 = 64.0;
+
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),
 /// `code` its kind ([`code`]).
@@ -526,7 +538,8 @@ pub trait KQuantGpuOps: Backend {
     fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
     /// [`Self::kq_gemv`] `+ bias` (`[out]` f32) in the same kernel.
     fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
-    /// `silu(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4.
+    /// `act(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4 |
+    /// act << 8, act 0 silu and 1 GELU's tanh form.
     fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self>;
     /// [`GpuWeight::gemv3`]: `codes` = a | b << 4 | c << 8, bit `i` of `has`
     /// whether weight `i` has a bias, `outs` the three output widths.
@@ -568,14 +581,15 @@ pub trait KQuantGpuOps: Backend {
     #[allow(clippy::too_many_arguments)]
     fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self>;
     /// `x [m, inp] · wᵀ` → `[m, n_out]` f32 on the tensor cores: the
-    /// weight decoded to an f16 transient, `x` rounded to f16, products
-    /// accumulated and written in f32.
+    /// weight times [`HALF_RANGE`] decoded to an f16 transient, `x` (over the
+    /// same) rounded to f16, products accumulated and written in f32.
     fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
 pub(super) mod cube_impl {
-    use super::{KQuantGpuOps, block_values, block_words};
+    use crate::nn::GELU_TANH;
+    use super::{HALF_RANGE, KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
@@ -775,7 +789,8 @@ pub(super) mod cube_impl {
     /// `out[m, row] = epi(Σ_k x[m, k] · w[row, k])`: one plane per row
     /// (`UNIT_POS_Y` within the workgroup), `CUBE_POS_Y` the row of `x`.
     /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
-    /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`).
+    /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`); 5: the same
+    /// with GELU's tanh form.
     #[cube(launch)]
     fn kq_gemv_kernel<N: Size>(
         w: &Tensor<u32>,
@@ -798,13 +813,13 @@ pub(super) mod cube_impl {
         let mut acc2 = 0.0f32;
         if row < n_out {
             acc = row_dot::<N>(w, x, row, xrow, code, unroll);
-            if comptime!(epi == 2) {
+            if comptime!(epi == 2 || epi == 5) {
                 acc2 = row_dot::<N>(w2, x, row, xrow, code2, unroll);
             }
         }
         let total = plane_sum(acc);
         let mut total2 = 0.0f32;
-        if comptime!(epi == 2) {
+        if comptime!(epi == 2 || epi == 5) {
             total2 = plane_sum(acc2);
         }
         let out_row = m * out.stride(0);
@@ -815,6 +830,10 @@ pub(super) mod cube_impl {
             }
             if comptime!(epi == 2) {
                 y = total / (1.0f32 + f32::exp(-total)) * total2;
+            }
+            if comptime!(epi == 5) {
+                let inner = (total + total * total * total * 0.044_715f32) * GELU_TANH;
+                y = 0.5f32 * total * (1.0f32 + f32::tanh(inner)) * total2;
             }
             out[out_row + row] = y;
         }
@@ -1113,8 +1132,8 @@ pub(super) mod cube_impl {
         }
     }
 
-    /// [`kq_dequant_kernel`] writing f16 (the half-precision prefill arm's
-    /// weight transient).
+    /// [`kq_dequant_kernel`] writing f16 times [`HALF_RANGE`] (the
+    /// half-precision prefill arm's weight transient).
     #[cube(launch)]
     fn kq_dequant_half_kernel(w: &Tensor<u32>, out: &mut Tensor<half::f16>, #[comptime] code: u32) {
         let k_len = out.shape(1);
@@ -1136,7 +1155,7 @@ pub(super) mod cube_impl {
             let base = row * pitch + b * bv;
             #[unroll]
             for i in 0..nv {
-                out[base + pos[i]] = half::f16::cast_from(vals[i]);
+                out[base + pos[i]] = half::f16::cast_from(vals[i] * HALF_RANGE);
             }
         }
     }
@@ -1340,7 +1359,7 @@ pub(super) mod cube_impl {
         }
 
         fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self> {
-            gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4), 2, n_out)
+            gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4 & 0xF), if codes >> 8 == 1 { 5 } else { 2 }, n_out)
         }
 
         fn kq_gemv3(
@@ -1870,7 +1889,7 @@ pub(super) mod tests {
         let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
         let q = Tensor::<4>::random([1, 6, m, 32], burn::tensor::Distribution::Default, &device);
-        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, true).reshape([6 * m, 32]);
+        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, crate::nn::Sight::CAUSAL).reshape([6 * m, 32]);
         launch::race_later(true);
         let first = (host(site.forward(x.clone())), host(site.forward(x.clone().slice([0..1]))), host(attend()));
         assert!(launch::waiting(), "noted, not raced");
@@ -1921,6 +1940,22 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// Activations past f16's largest number keep their products.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_kquant_half_holds_activations_past_f16() {
+        let device = crate::backend::cuda_device();
+        let (m, out, inp) = (32, 72, 512);
+        let g = GpuWeight::upload(&random_weight(Kind::Q4K, out, inp, 5), &device);
+        let x = |by: f32| {
+            let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0 * by).collect();
+            Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device)
+        };
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let (small, large) = (read(g.half(x(1.0))), read(g.half(x(1_048_576.0))));
+        assert!(small.iter().zip(&large).all(|(a, b)| (a * 1_048_576.0 - b).abs() <= 1e-3 * b.abs().max(1e3)), "a scaled input is a scaled output");
     }
 
     /// Dequantize is exact to the host's decode; the GEMV matches the
@@ -1998,13 +2033,18 @@ pub(super) mod tests {
             let yb: Vec<f32> = g.gemv_bias(x.clone(), Tensor::<1>::from_data(TensorData::new(bias.clone(), [out]), &device)).into_data().convert::<f32>().try_into_vec().unwrap();
             let up = random_weight(Kind::Q4K, out, inp, 99);
             let uh = up.dequantize_out_in();
-            let ys: Vec<f32> = g.swiglu(&GpuWeight::upload(&up, &device), x).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            let up = GpuWeight::upload(&up, &device);
+            let [ys, yg] = [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh].map(|act| -> Vec<f32> { g.swiglu(&up, x.clone(), act).unwrap().into_data().convert::<f32>().try_into_vec().unwrap() });
+            assert!(g.swiglu(&up, x, crate::nn::Activation::Gelu).is_none(), "the exact form has no kernel");
             for o in 0..out {
                 let want = dot(&host, o) + bias[o];
                 assert!((want - yb[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} bias [{o}] {want} vs {}", yb[o]);
                 let gv = dot(&host, o);
                 let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
+                let gelu = 0.5 * gv * (1.0 + (crate::nn::GELU_TANH * (gv + 0.044_715 * gv * gv * gv)).tanh());
+                let want = gelu * dot(&uh, o);
+                assert!((want - yg[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} geglu [{o}] {want} vs {}", yg[o]);
             }
         }
     }
@@ -2045,7 +2085,7 @@ pub(super) mod tests {
             let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
             let mut want = vec![0f32; hidden];
             for (j, &i) in top.iter().enumerate() {
-                let act = g[i].swiglu(&u[i], x.clone()).unwrap();
+                let act = g[i].swiglu(&u[i], x.clone(), crate::nn::Activation::Silu).unwrap();
                 let yi: Vec<f32> = d[i].gemv(act).into_data().convert::<f32>().try_into_vec().unwrap();
                 for (w, v) in want.iter_mut().zip(&yi) {
                     *w += rv[j] * v;
