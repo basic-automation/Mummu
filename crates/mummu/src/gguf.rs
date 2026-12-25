@@ -1853,6 +1853,19 @@ pub(crate) mod tests {
             self
         }
 
+        pub(crate) fn kv_f32_array(mut self, key: &str, values: &[f32]) -> Self {
+            Self::push_str(&mut self.kvs, key);
+            self.kvs.extend_from_slice(&9u32.to_le_bytes());
+            self.kvs.extend_from_slice(&6u32.to_le_bytes());
+            self.kvs
+                .extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for v in values {
+                self.kvs.extend_from_slice(&v.to_le_bytes());
+            }
+            self.kv_count += 1;
+            self
+        }
+
         pub(crate) fn tensor(
             mut self,
             name: &str,
