@@ -252,7 +252,6 @@ pub(crate) mod queue {
 
     impl<R: Runtime> Plug<R> {
         const MOST: u32 = 1 << 24;
-        /// Runs in a batch where the kernel is as long as it gets.
         const MOST_REPS: u32 = 1 << 12;
 
         pub(crate) fn new(client: &ComputeClient<R>) -> Self {
@@ -283,26 +282,63 @@ pub(crate) mod queue {
         /// here, one right after the other: a card changes its clocks.
         /// `None`: `stop` said so before it had one.
         pub(crate) fn once(&self, run: &dyn Fn(), stop: &dyn Fn() -> bool) -> Option<f64> {
+            let mut before = Next::Done;
             loop {
-                let reps = self.reps.get();
+                let (steps, reps) = (self.steps.get(), self.reps.get());
                 self.sync();
                 let alone = self.behind(0, run).0;
                 let (all, submitted) = self.behind(reps, run);
                 let runs = all - alone;
-                let most = self.steps.get() >= Self::MOST;
-                if submitted >= alone && !most {
-                    // The device ran dry before the last one came.
-                    self.steps.set(self.steps.get() * 2);
-                } else if runs < alone / 2.0 && (!most || reps < Self::MOST_REPS) {
-                    // Too short beside the kernel to be told from its noise.
-                    self.reps.set(reps * 2);
-                } else {
-                    return Some(runs / f64::from(reps));
+                let next = next(alone, submitted, runs);
+                match next {
+                    // A stall looks the same once: only what a second timing
+                    // confirms makes this and every later one longer.
+                    _ if next != Next::Done && next != before => before = next,
+                    Next::Longer if steps < Self::MOST => {
+                        self.steps.set(steps * 2);
+                        before = Next::Done;
+                    }
+                    Next::More if reps < Self::MOST_REPS => {
+                        self.reps.set(reps * 2);
+                        before = Next::Done;
+                    }
+                    _ => return Some(runs / f64::from(reps)),
                 }
                 if stop() {
                     return None;
                 }
             }
+        }
+    }
+
+    /// What a timing asks for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Next {
+        Done,
+        /// The device ran dry before the last run came.
+        Longer,
+        /// Too short to be told from the noise.
+        More,
+    }
+
+    /// Runs that take this many milliseconds are told from the noise
+    /// whatever the kernel before them takes. Without it, runs that take
+    /// less than half as long to run as to submit never end: more of them
+    /// need a longer kernel, and that needs more of them.
+    const ENOUGH: f64 = 1.0;
+    /// A kernel or a batch of this many milliseconds gets no longer: what is
+    /// still lost in the noise then, the later rounds' median has to find.
+    const LONGEST: f64 = 20.0;
+
+    pub(super) fn next(alone: f64, submitted: f64, runs: f64) -> Next {
+        if alone.max(submitted) >= LONGEST {
+            Next::Done
+        } else if submitted >= alone {
+            Next::Longer
+        } else if runs < (alone / 2.0).min(ENOUGH) {
+            Next::More
+        } else {
+            Next::Done
         }
     }
 }
@@ -535,6 +571,29 @@ mod tests {
 
     fn shape(kernel: &'static str) -> Shape {
         Shape { kernel, device: "toy".into(), dims: [1; 8] }
+    }
+
+    /// Runs that submit in four times what they take to run: the kernel
+    /// before them and their number settle, at a few milliseconds.
+    #[test]
+    fn runs_slower_to_submit_than_to_run_are_timed_in_milliseconds() {
+        use queue::Next;
+        let (mut alone, mut reps) = (0.13, 1.0);
+        for _ in 0..40 {
+            match queue::next(alone, reps * 0.16, reps * 0.04) {
+                Next::Longer => alone *= 2.0,
+                Next::More => reps *= 2.0,
+                Next::Done => break,
+            }
+        }
+        assert_eq!(queue::next(alone, reps * 0.16, reps * 0.04), Next::Done);
+        assert!(alone < 10.0 && reps < 64.0, "{alone} ms, {reps} runs");
+        // Whatever the noise says, neither grows past a few times the longest.
+        let (mut alone, mut reps) = (0.13, 1.0);
+        while queue::next(alone, reps * 0.16, -1.0) != Next::Done {
+            if reps * 0.16 >= alone { alone *= 2.0 } else { reps *= 2.0 }
+        }
+        assert!(alone < 50.0 && reps < 512.0, "{alone} ms, {reps} runs");
     }
 
     const CONFIGS: [Config; 3] = [[1, 0, 0], [2, 0, 0], [3, 0, 0]];
