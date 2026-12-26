@@ -100,6 +100,32 @@ pub(crate) fn once<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> T) -
 pub(crate) struct Cancelled {
     /// Nobody wants the model: the time was up ([`within`]).
     late: bool,
+    /// Nor that: free memory ran short ([`room_for`]).
+    short: bool,
+}
+
+/// What a background tune leaves free for the app and the rest of the
+/// system: on a phone the kernel ends apps once it is nearly out.
+const SPARE: u64 = 512 << 20;
+
+/// Would taking `more` bytes leave less than [`SPARE`]? No, where the free
+/// memory is not known.
+const fn is_short(free: Option<u64>, more: u64) -> bool {
+    matches!(free, Some(f) if f < more.saturating_add(SPARE))
+}
+
+/// Before a background tune takes `more` bytes: with too little free it ends
+/// here, keeping what it had settled, and the model stays on what it has. A
+/// later start goes on with it. A tune somebody waits for goes ahead.
+pub(crate) fn room_for(more: u64) {
+    let background = STOP.with_borrow(Option::is_some);
+    if !background || !is_short(crate::auto::mem_available_bytes(), more) {
+        return;
+    }
+    crate::flex::give_back();
+    if is_short(crate::auto::mem_available_bytes(), more) {
+        std::panic::resume_unwind(Box::new(Cancelled { late: false, short: true }));
+    }
 }
 
 /// Where a tune can end early: unwinds to its start, dropping its copy of the
@@ -107,10 +133,10 @@ pub(crate) struct Cancelled {
 /// a knob before it changes a weight.
 pub(crate) fn checkpoint() {
     if unwanted() {
-        std::panic::resume_unwind(Box::new(Cancelled { late: false }));
+        std::panic::resume_unwind(Box::new(Cancelled { late: false, short: false }));
     }
     if late() {
-        std::panic::resume_unwind(Box::new(Cancelled { late: true }));
+        std::panic::resume_unwind(Box::new(Cancelled { late: true, short: false }));
     }
 }
 
@@ -202,6 +228,15 @@ impl InitModel {
         }
     }
 
+    /// What a copy of it takes in memory while it is tuned: a state dict's
+    /// floats beside their int8 forms and a sample's activations; a GGUF's
+    /// weights as they are in the file.
+    fn bytes(&self) -> u64 {
+        let (Self::Kokoro(p) | Self::Lm(p)) = self;
+        let file = std::fs::metadata(p).map_or(0, |m| m.len());
+        if matches!(self, Self::Kokoro(_)) { file * 2 } else { file }
+    }
+
     /// Load and tune (on the background thread).
     fn tune(&self, pool: &Arc<rayon::ThreadPool>) -> Result<(), String> {
         match self {
@@ -231,11 +266,20 @@ pub fn tune_in_background(id: &str, tune: impl FnOnce() -> Result<(), String> + 
         return;
     }
     let stop = crate::auto::background_queue(id);
-    drop(spawn(vec![(id.to_string(), stop, Box::new(move |pool: &Arc<rayon::ThreadPool>| on_pool(pool, tune)))]));
+    let tune = Box::new(move |pool: &Arc<rayon::ThreadPool>| on_pool(pool, tune));
+    drop(spawn(vec![Job { id: id.to_string(), stop, need: 0, tune }]));
 }
 
-/// One queued tune: the weights id, what cancels it, and the work.
-type Job = (String, Stop, Box<dyn FnOnce(&Arc<rayon::ThreadPool>) -> Result<(), String> + Send>);
+/// One queued tune.
+struct Job {
+    /// The weights' id.
+    id: String,
+    /// Cancels it.
+    stop: Stop,
+    /// Bytes its own copy of the model takes, as far as known.
+    need: u64,
+    tune: Box<dyn FnOnce(&Arc<rayon::ThreadPool>) -> Result<(), String> + Send>,
+}
 
 /// What [`init`] returns: the background tune's progress.
 #[derive(Debug)]
@@ -282,7 +326,7 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
         let id = m.weights_id();
         if !m.tuned(&id) && !off {
             let stop = crate::auto::background_queue(&id);
-            queued.push((id, stop, Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool))));
+            queued.push(Job { id, stop, need: m.bytes(), tune: Box::new(move |pool: &Arc<rayon::ThreadPool>| m.tune(pool)) });
         }
     }
     spawn(queued)
@@ -328,12 +372,13 @@ fn spawn(queued: Vec<Job>) -> InitHandle {
         .spawn(move || {
             lower_priority();
             let pool = Arc::new(slow_pool());
-            for (id, stop, tune) in queued {
+            for Job { id, stop, need, tune } in queued {
                 let t = std::time::Instant::now();
                 let trace = crate::auto::trace_on();
                 let work = std::panic::AssertUnwindSafe(|| {
                     stoppable(Some(Arc::clone(&stop)), || {
                         checkpoint();
+                        room_for(need);
                         tune(&pool)
                     })
                 });
@@ -351,6 +396,9 @@ fn spawn(queued: Vec<Job>) -> InitHandle {
                     }
                     // Models stay on safe defaults.
                     Ok(Err(e)) => eprintln!("mummu::init: tuning {id} failed: {e}"),
+                    Err(p) if p.downcast_ref::<Cancelled>().is_some_and(|c| c.short) => {
+                        eprintln!("mummu::init: {id} keeps its safe settings: too little free memory to tune it now");
+                    }
                     Err(_) => eprintln!("mummu::init: tuning {id} panicked"),
                 }
                 // Its copy of the weights is gone; so are their pages.
@@ -415,6 +463,21 @@ fn slow_pool() -> rayon::ThreadPool {
 #[cfg(test)]
 mod tests {
     /// Only loads inside it wait for their tune, also when it panics.
+    #[test]
+    fn short_of_memory() {
+        let (gib, spare) = (1 << 30, super::SPARE);
+        assert!(!super::is_short(None, gib), "unknown: go on");
+        assert!(!super::is_short(Some(gib + spare), gib));
+        assert!(super::is_short(Some(gib + spare - 1), gib));
+        assert!(super::is_short(Some(spare - 1), 0));
+        // In front, whoever waits decides; behind, it ends as cancelled.
+        super::room_for(u64::MAX);
+        if crate::auto::mem_available_bytes().is_some() {
+            let p = std::panic::catch_unwind(|| super::stoppable(Some(Default::default()), || super::room_for(u64::MAX))).unwrap_err();
+            assert!(p.downcast_ref::<super::Cancelled>().is_some_and(|c| c.short));
+        }
+    }
+
     #[test]
     fn tuning_first_ends_with_its_call() {
         let first = || super::FIRST.get();

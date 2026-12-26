@@ -317,6 +317,20 @@ fn audio_distance(items: &[(&Vec<f32>, &Vec<f32>, Option<&str>)], rate: u32) -> 
     // noisy); spectral distance on the worst clip.
     let (mut speech, mut spectral) = (Vec::new(), Vec::new());
     let mut notes = Vec::new();
+    // The recogniser comes when the model's activations have gone, and goes
+    // before the next sample runs: they are never in memory together.
+    struct Unload;
+    impl Drop for Unload {
+        fn drop(&mut self) {
+            crate::eval::forget_asr();
+            crate::flex::give_back();
+        }
+    }
+    let _unload = items.iter().any(|(_, _, t)| t.is_some()).then(|| {
+        crate::flex::give_back();
+        crate::init::room_for(crate::eval::asr_bytes());
+        Unload
+    });
     for (a, b, text) in items {
         let l = log_spectral_distance(a, b, rate);
         spectral.push(l);
@@ -1221,6 +1235,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             let same = |(n, s): &&(String, usize)| *n == k.name && *s < k.settings && settled[..i].iter().zip(&knobs).all(|(a, b)| a.0 == b.name);
             settled.get(i).filter(same).map(|(_, s)| (*s, settled_busy))
         });
+        crate::init::room_for(0);
         let s = if let Some((s, busy)) = known.filter(|(s, _)| *s == 0 || m.load_knob(i, *s).is_ok()) {
             m.set_knob(i, s);
             carried |= busy;
@@ -3420,6 +3435,8 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     }
     let redo = redo_borrowed(&m.weights_id());
     let (on, reference) = redoing(redo, || calibrate_with_reference(m, &ckey))?;
+    // The rest of the tune runs on these: not beside the floats.
+    m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
     untimed_threads(&tkey, bg.is_some(), borrowed(&m.weights_id()));
     let ranked = crate::backend::cpus_ranked();
     if bg.is_none() {
@@ -3430,7 +3447,6 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     }
     redoing(redo, || tune_knobs_with(m, Some(&on), reference))?;
     m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
-    crate::eval::forget_asr();
     crate::flex::give_back();
     // Borrowed picks serve until the background has gone over them.
     let waits = bg.is_none() && background_pending(&m.weights_id()) && borrowed(&m.weights_id());
