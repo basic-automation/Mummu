@@ -30,15 +30,16 @@
 //! quarter of free VRAM on a card), evicting least recently used entries.
 //!
 //! Chosen by auto, not assumed: a store starts out judging. Its first
-//! [`JUDGE_HITS`] hits each run the prompt twice more, whole (the reference) and
-//! resumed. A hit passes by the rule every choice that rounds follows: the
+//! [`JUDGE_HITS`] hits each run the prompt twice more, from its start with a cut
+//! where the kept state ends (the reference) and resumed. A hit passes by the rule every choice that rounds follows: the
 //! resume's perplexity loss (its KL to the reference) is inside
 //! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
 //! quality; one over the budget rejects reuse for the store (until it is
-//! cleared). The request itself is answered by a whole prefill meanwhile. A
-//! resume used to be held to the KL of one other chunking of the same prompt
-//! instead: a coin toss between two draws of rounding noise, lost for good by
-//! any model whose arms change between runs. All hits passing accepts reuse,
+//! cleared). The request itself is answered by a whole prefill meanwhile. The
+//! reference has the kept state's cuts because some models magnify rounding:
+//! Qwen4-35B moves by a KL of 0.003 to 0.046 with where a prompt is cut, kept
+//! state or not (Qwen3.6-35B by 0.0003 to 0.0016), and against a prompt read
+//! uncut that rejected states that were right. All hits passing accepts reuse,
 //! for the weights on this machine where the store knows them
 //! ([`Store::of`]). `MUMMU_AUTO=off` turns reuse off with the rest of auto.
 //!
@@ -304,9 +305,17 @@ impl Store {
     /// Judge one hit (see the module docs) and fold it into the verdict.
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
         let chunk = crate::decode::prefill_chunk_len();
+        // Cut where the kept state was: what a cut does to the rounding is no
+        // fault of that state, and any prompt longer than a piece has cuts.
         let t = Instant::now();
-        let full = prefill(model, prompt, 0, model.new_cache(), chunk, device);
-        let t_full = t.elapsed();
+        let mut fresh = model.new_cache();
+        for from in (0..r.at).step_by(chunk.max(1)) {
+            model.forward_advance(&prompt[from..(from + chunk.max(1)).min(r.at)], from, &mut fresh, device);
+        }
+        let _ = Device::sync(device);
+        // The whole prompt at that speed: a request that reads it has no cut.
+        let t_full = t.elapsed().mul_f64(prompt.len() as f64 / r.at as f64);
+        let full = prefill(model, prompt, r.at, fresh, chunk, device);
         let t = Instant::now();
         let resumed = prefill(model, prompt, r.at, r.cache, chunk, device);
         let t_resumed = t.elapsed();
@@ -630,6 +639,68 @@ mod tests {
         fn snapshot(&self) -> Self {
             self.clone()
         }
+    }
+
+    /// Reads a prompt as a model that magnifies rounding does: its logits
+    /// depend on the tokens and, as much, on where they were cut.
+    struct Cuts;
+    #[derive(Clone)]
+    struct CutState(Vec<u32>, Vec<usize>);
+    impl SpecCache for CutState {
+        fn can_truncate(&self) -> bool {
+            false
+        }
+        fn truncate_to(&mut self, _: usize) {}
+        fn snapshot(&self) -> Self {
+            self.clone()
+        }
+    }
+    impl CausalLm for Cuts {
+        type Cache = CutState;
+        fn new_cache(&self) -> CutState {
+            CutState(Vec::new(), Vec::new())
+        }
+        fn forward(&self, ids: &[u32], past: usize, c: &mut CutState, d: &Device) -> burn::tensor::Tensor<2> {
+            assert_eq!(past, c.0.len());
+            std::thread::sleep(std::time::Duration::from_micros(200 * ids.len() as u64));
+            c.0.extend(ids);
+            c.1.push(ids.len());
+            let of = |n: u32| (n % 7) as f32;
+            let cuts: usize = c.1.iter().map(|n| n * n).sum();
+            burn::tensor::Tensor::from_floats([[of(c.0.iter().sum()), of(c.0[c.0.len() / 2]), of(cuts as u32)]], d)
+        }
+        fn is_eos(&self, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// A kept state is held to a prompt cut where it was cut: a right one is
+    /// taken however much a cut alone moves the model, a wrong one is not.
+    #[test]
+    fn a_cut_is_not_held_against_the_kept_state() {
+        let d = crate::backend::cpu_device();
+        let prompt: Vec<u32> = (0..100).map(|i| i * 5 + 3).collect();
+        let read = |ids: &[u32], cuts: &[usize]| {
+            let (mut c, mut at) = (Cuts.new_cache(), 0);
+            for &end in cuts {
+                Cuts.forward_advance(&ids[at..end], at, &mut c, &d);
+                at = end;
+            }
+            (Cuts.forward(&ids[at..], at, &mut c, &d).into_data().try_into_vec::<f32>().unwrap(), c)
+        };
+        let (moved, _) = kl(&read(&prompt, &[]).0, &read(&prompt, &[90]).0);
+        assert!(moved.exp_m1() > crate::auto::QUALITY_BUDGET, "a cut moves this model: {moved}");
+        let s = store();
+        for n in 1..=JUDGE_HITS {
+            s.judge(&Cuts, &prompt, Resume { at: 90, cache: read(&prompt[..90], &[]).1 }, &d);
+            let want = if n == JUDGE_HITS { Verdict::Accepted } else { Verdict::Judging { passed: n } };
+            assert_eq!(s.verdict(), want);
+        }
+        let mut other = prompt.clone();
+        other[50] += 1;
+        let s = store();
+        s.judge(&Cuts, &prompt, Resume { at: 90, cache: read(&other[..90], &[]).1 }, &d);
+        assert_eq!(s.verdict(), Verdict::Rejected);
     }
 
     /// Prompts go over in the pieces the model takes, unless states are kept on
