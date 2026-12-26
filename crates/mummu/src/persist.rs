@@ -49,17 +49,32 @@ pub fn models_dir() -> PathBuf {
     if ISOLATED { user_dir().join("models") } else { dir().join("models") }
 }
 
+/// Is the cache one named for this run, or a test's?
+pub(crate) fn apart() -> bool {
+    ISOLATED || std::env::var_os("MUMMU_CACHE_DIR").is_some_and(|v| !v.is_empty())
+}
+
+/// The file name `key` is saved under.
+pub(crate) fn name_of(key: &str) -> String {
+    key.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect()
+}
+
 fn path(key: &str) -> PathBuf {
-    let safe: String = key
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
-        .collect();
-    dir().join(safe)
+    static CARRIED: std::sync::Once = std::sync::Once::new();
+    CARRIED.call_once(|| crate::known::carry_over(&dir()));
+    dir().join(name_of(key))
 }
 
 /// The cached value for `key`, if any.
 #[must_use]
 pub fn read(key: &str) -> Option<String> {
+    let v = peek(key)?;
+    crate::known::met(&name_of(key), false);
+    Some(v)
+}
+
+/// [`read`], unnoticed by [`crate::known`].
+pub(crate) fn peek(key: &str) -> Option<String> {
     std::fs::read_to_string(path(key)).ok()
 }
 
@@ -68,11 +83,12 @@ pub fn read(key: &str) -> Option<String> {
 pub fn write(key: &str, value: &str) {
     if !crate::init::stopped() {
         note(key, value);
+        crate::known::met(&name_of(key), true);
     }
 }
 
 /// [`write`] also from a tune that is being stopped, for what holds whatever
-/// it was in the middle of (the time it took).
+/// it was in the middle of (the time it took), and unnoticed by [`crate::known`].
 pub(crate) fn note(key: &str, value: &str) {
     let p = path(key);
     let Some(d) = p.parent() else { return };
@@ -85,21 +101,13 @@ pub(crate) fn note(key: &str, value: &str) {
     }
 }
 
-/// A short fingerprint of this machine's CPU (model, count, frequencies):
-/// tunes keyed by it are redone on different hardware.
+/// A short key for this machine's CPU (core types, count, order,
+/// instruction sets): tunes keyed by it are redone on different hardware. How
+/// many of its cores the process may use just now is not in it: whoever
+/// applies a thread count fits it to those.
 #[must_use]
 pub fn cpu_fingerprint() -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    std::fs::read_to_string("/proc/cpuinfo")
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.starts_with("model name") || l.starts_with("CPU part") || l.starts_with("Hardware"))
-        .collect::<Vec<_>>()
-        .hash(&mut h);
-    crate::backend::cpus_ranked().hash(&mut h);
-    std::thread::available_parallelism().map_or(0, std::num::NonZero::get).hash(&mut h);
-    format!("{:016x}", h.finish())
+    crate::known::cpu_key().to_string()
 }
 
 /// [`cpu_fingerprint`] plus this machine's GPUs, for verdicts whose timing

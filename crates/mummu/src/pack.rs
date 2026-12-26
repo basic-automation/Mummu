@@ -804,6 +804,17 @@ pub fn import_gguf(
     Ok(manifest)
 }
 
+/// The pack the weights at `path` run from: the one they are in, or the one
+/// made from them in their folder. Looks only.
+pub(crate) fn made_from(path: &Path) -> Option<PathBuf> {
+    let folder = path.parent()?;
+    if Pack::is_pack(folder) {
+        return Some(folder.into());
+    }
+    let dir = folder.join(CURRENT);
+    (Pack::is_pack(&dir) && Pack::uncached(&dir).ok()?.manifest.source? == source_of(path)).then_some(dir)
+}
+
 fn source_of(gguf_path: &Path) -> SourceId {
     SourceId::of(&[gguf_path.to_path_buf()])
 }
