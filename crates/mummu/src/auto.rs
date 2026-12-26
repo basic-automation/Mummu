@@ -2223,7 +2223,8 @@ const KV_LENGTHS: [usize; 5] = [128, 512, 1024, 2048, 4096];
 /// charged what it adds to the loss of the `knobs` as picked against the
 /// exact model. Not its distance from the picked model, where whatever moves
 /// the last bits moves the rounding of the activations: noise of a millionth
-/// on the cache measured the same 0.8% as f16 (OLMoE, qwen2.5). Speed is timed on decode steps at each of
+/// on the cache measured the same 0.8% as f16 (OLMoE, qwen2.5). Speed is timed
+/// on decode steps, plain ones and ones that verify a draft, at each of
 /// [`KV_LENGTHS`]: a short cache lies in the processor's caches, where
 /// widening is an extra, a long one is streamed from memory, where half the
 /// bytes are half the time. f16 is taken from the shortest length from which
@@ -2311,20 +2312,24 @@ fn half_from(gains: &[(usize, f64)], loss: f64) -> usize {
     }
 }
 
-/// Milliseconds of a decode step with an f32 and an f16 cache of each of
-/// [`KV_LENGTHS`] the model was trained for and memory has room for.
+/// Milliseconds of a plain step and one that verifies a draft, together, with
+/// an f32 and an f16 cache of each of [`KV_LENGTHS`] the model was trained for
+/// and memory has room for. Both read the one cache, each row all of it.
 fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::tensor::Device, set: &dyn Fn(bool)) -> Result<Vec<(usize, f64, f64)>, String> {
     use crate::models::CausalLm as _;
     use crate::spec::SpecCache as _;
     /// Steps of an arm before the other's turn, and turns.
     const STEPS: usize = 4;
     const TURNS: usize = 6;
+    /// Rows of the two kinds: a short draft is the common one.
+    const KINDS: [usize; 2] = [1, 3];
+    const TURN_ROWS: usize = STEPS * (KINDS[0] + KINDS[1]);
     let mut seed = graph.new_cache();
     host_rows(graph.forward(prompt, 0, &mut seed, device))?;
     let per_row = seed.bytes() / prompt.len() as u64;
     let mut times = Vec::new();
     for rows in KV_LENGTHS {
-        let long = rows + STEPS * TURNS;
+        let long = rows + TURN_ROWS * TURNS;
         // Both arms' caches, and as much again while they are made.
         let fits = mem_available_bytes().is_none_or(|free| 3 * per_row * long as u64 <= free / 2);
         if !fits || graph.max_positions.is_some_and(|m| long > m) {
@@ -2335,25 +2340,30 @@ fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::t
             set(half);
             let Some(mut cache) = seed.stretched(rows) else { return Ok(Vec::new()) };
             cache.reserve(long);
-            arms.push((half, cache, f64::MAX));
+            arms.push((half, cache, [f64::MAX; KINDS.len()]));
         }
         for turn in 0..TURNS {
             for (half, cache, best) in &mut arms {
                 set(*half);
-                for i in 0..STEPS {
-                    let at = turn * STEPS + i;
-                    let t = std::time::Instant::now();
-                    host_rows(graph.forward(&prompt[at % prompt.len()..][..1], rows + at, cache, device))?;
-                    // The first step after the other arm's finds that one's
-                    // rows in the processor's caches.
-                    if i > 0 {
-                        *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                let mut at = rows + turn * TURN_ROWS;
+                for (kind, best) in KINDS.into_iter().zip(best) {
+                    for i in 0..STEPS {
+                        let ids: Vec<u32> = prompt.iter().copied().cycle().skip(at % prompt.len()).take(kind).collect();
+                        let t = std::time::Instant::now();
+                        host_rows(if kind == 1 { graph.forward(&ids, at, cache, device) } else { graph.forward_rows(&ids, at, cache, device) })?;
+                        // The first step after the other arm's finds that one's
+                        // rows in the processor's caches, the first of a kind
+                        // its threads asleep.
+                        if i > 0 {
+                            *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                        }
+                        at += kind;
                     }
                 }
             }
         }
         set(false);
-        times.push((rows, arms[0].2, arms[1].2));
+        times.push((rows, arms[0].2.iter().sum(), arms[1].2.iter().sum()));
     }
     Ok(times)
 }
@@ -2362,7 +2372,9 @@ fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::t
 /// time: [`crate::flex::switches::MICRO_BATCH_STEPS`] on the host,
 /// [`crate::flex::switches::DEVICE_BATCH_STEPS`] on an accelerator, up to the
 /// pieces the decode drivers cut a prompt into
-/// ([`crate::decode::prefill_chunk_len`]). Lossless (the same rows in smaller
+/// ([`crate::decode::prefill_chunk_len`]), or on a card that holds the whole
+/// model up to the widest its free memory has room for
+/// ([`crate::onboard::place::widest`]). Lossless (the same rows in smaller
 /// walks), so time alone decides.
 ///
 /// One piece weeds out the sizes more than [`RACE_CLEAR_GAP`] behind. The
@@ -2423,10 +2435,12 @@ impl BatchRace {
             return None;
         }
         let rows = Self::ROWS.min(graph.max_positions.unwrap_or(usize::MAX));
-        let chunk = crate::decode::prefill_chunk_len().min(rows);
+        let chunk = if host { None } else { crate::onboard::place::widest(graph) };
+        let chunk = chunk.unwrap_or_else(crate::decode::prefill_chunk_len).min(rows);
         let steps = Self::sizes(host, chunk);
         let machine = if host { crate::persist::cpu_fingerprint() } else { crate::persist::machine_fingerprint().to_string() };
-        let key = format!("prompt-batch-v1-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
+        let what = if host { "prompt-batch-v1" } else { "prompt-piece-v1" };
+        let key = format!("{what}-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
         let had = crate::persist::read(&key).as_deref().and_then(|v| Self::saved(v, &steps));
         if let Some((n, was_busy)) = had {
             Self::set(graph, host, n);
@@ -2459,8 +2473,18 @@ impl BatchRace {
         Some((n, it.next().is_some()))
     }
 
-    fn set(graph: &crate::onboard::Graph, host: bool, n: usize) {
-        if host { graph.host.set_micro_batch(n) } else { graph.host.set_device_batch(n) }
+    /// Walk `n` rows at a time. A placed graph is fed pieces of that size and
+    /// has its reserve made for them, which the card may lack the room for:
+    /// whether it is `n` now.
+    fn set(graph: &crate::onboard::Graph, host: bool, n: usize) -> bool {
+        if host {
+            graph.host.set_micro_batch(n);
+        } else if let Some(fed) = crate::onboard::place::feed(graph, n) {
+            return fed == n;
+        } else {
+            graph.host.set_device_batch(n);
+        }
+        true
     }
 
     /// Is this a time for it? Once it has begun it goes on: whether the
@@ -2500,7 +2524,7 @@ impl BatchRace {
         if !host && crate::onboard::place::split(graph) {
             return Err("the weights are on two devices now".into());
         }
-        let before = if host { graph.host.micro_batch() } else { graph.host.device_batch() };
+        let before = if host { graph.host.micro_batch() } else { crate::onboard::place::fed(graph).unwrap_or_else(|| graph.host.device_batch()) };
         let r = self.piece(graph, host, stop);
         if let Ok(Some(n)) = r {
             Self::set(graph, host, n);
@@ -2523,7 +2547,14 @@ impl BatchRace {
     /// decode drivers feed them; `None`: stopped.
     fn pass(&self, graph: &crate::onboard::Graph, host: bool, rows: usize, n: usize, stop: &dyn Fn() -> bool) -> Result<Option<f64>, String> {
         use crate::models::CausalLm as _;
-        Self::set(graph, host, n);
+        if !Self::set(graph, host, n) {
+            return Err(format!("the card no longer has room for prompt pieces of {n} tokens"));
+        }
+        if !host {
+            // The size before took other pages: the first walk opens this
+            // one's, and is not timed.
+            graph.forward(&self.long[..n.min(rows)], 0, &mut graph.new_cache(), &self.device).into_data();
+        }
         let t = std::time::Instant::now();
         let (mut cache, mut past) = (graph.new_cache(), 0);
         // Walk by walk, as one forward of the whole piece would.

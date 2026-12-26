@@ -825,7 +825,7 @@ impl GqaAttention {
             .mul_scalar(scale);
         let scores = soft_cap(scores, self.score_cap).add(step.mask.get().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
-        probs.matmul(values.cast(ambient)).reshape([b, 1, nh, hd])
+        super::linear::product(probs, values.cast(ambient)).reshape([b, 1, nh, hd])
     }
 }
 
@@ -882,8 +882,7 @@ impl GqaAttention {
             scores = scores.add(mask.clone().cast(DType::F32));
         }
         let probs = activation::softmax(scores, 3).cast(ambient);
-        let ctx = probs
-            .matmul(values)
+        let ctx = super::linear::product(probs, values)
             .swap_dims(1, 2)
             .reshape([b, t, nh * hd]);
         super::linear(&self.o_proj, ctx)
@@ -963,7 +962,7 @@ fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Opt
         if let Some(m) = m {
             scores = scores.add(m.cast(DType::F32));
         }
-        activation::softmax(scores, 3).cast(ambient).matmul(values.clone())
+        super::linear::product(activation::softmax(scores, 3).cast(ambient), values.clone())
     };
     let [b, nh, t, _] = query.dims();
     let kv = keys.dims()[2];
