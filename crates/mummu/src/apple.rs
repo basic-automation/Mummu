@@ -59,13 +59,28 @@ pub fn mem_resident() -> Option<u64> {
     }
 }
 
-/// `(busy, total)` ticks of all CPUs together since the start.
+/// `(busy, total)` ticks of all CPUs together since the start. Asked per
+/// processor: `host_statistics64` repeats an old answer to a second call soon
+/// after the first, so two readings 100 ms apart could show no time passed.
 #[must_use]
+#[allow(deprecated)]
 pub fn cpu_ticks() -> Option<(u64, u64)> {
-    // SAFETY: the struct belongs to the flavor.
-    let v: libc::host_cpu_load_info = unsafe { statistics(libc::HOST_CPU_LOAD_INFO) }?;
-    let total: u64 = v.cpu_ticks.iter().map(|&t| u64::from(t)).sum();
-    Some((total - u64::from(v.cpu_ticks[libc::CPU_STATE_IDLE as usize]), total))
+    const STATES: usize = libc::CPU_STATE_MAX as usize;
+    // SAFETY: the kernel hands out `n` integers, `STATES` for each processor,
+    // in memory that is ours to give back.
+    unsafe {
+        let (mut cpus, mut info, mut n) = (0, std::ptr::null_mut(), 0);
+        if libc::host_processor_info(host(), libc::PROCESSOR_CPU_LOAD_INFO, &raw mut cpus, &raw mut info, &raw mut n) != libc::KERN_SUCCESS || info.is_null() {
+            return None;
+        }
+        let (mut idle, mut total) = (0u64, 0u64);
+        for cpu in std::slice::from_raw_parts(info.cast::<u32>(), n as usize).chunks_exact(STATES) {
+            total += cpu.iter().map(|&t| u64::from(t)).sum::<u64>();
+            idle += u64::from(cpu[libc::CPU_STATE_IDLE as usize]);
+        }
+        libc::vm_deallocate(libc::mach_task_self(), info as libc::vm_address_t, n as usize * size_of::<libc::integer_t>());
+        Some((total - idle, total))
+    }
 }
 
 /// Ticks this process ran, on any CPU.
@@ -137,6 +152,15 @@ mod tests {
         assert!(total >= 1 << 30);
         for part in [mem_available().unwrap(), mem_resident().unwrap()] {
             assert!(part > 1 << 20 && part < total, "{part} of {total}");
+        }
+    }
+
+    #[test]
+    fn readings_close_together_see_time_pass() {
+        for _ in 0..10 {
+            let a = cpu_ticks().unwrap().1;
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(cpu_ticks().unwrap().1 > a);
         }
     }
 
