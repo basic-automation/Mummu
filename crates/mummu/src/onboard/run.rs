@@ -1768,6 +1768,12 @@ impl CausalLm for Graph {
         self.eos.contains(&id)
     }
 
+    /// Wider than the default where auto picked that and the card has the room.
+    fn prompt_piece(&self) -> usize {
+        let usual = crate::decode::prefill_chunk_len();
+        super::place::piece(self).map_or(usual, |p| p.max(usual))
+    }
+
     /// The trunk rows the [`Block::Tap`] recorded, when this graph drafts
     /// through an MTP graph.
     fn last_hidden(&self, cache: &GraphCache) -> Option<Tensor<2>> {

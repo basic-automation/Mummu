@@ -577,6 +577,17 @@ impl<C: SpecCache + Send + 'static> Recorder<C> {
     }
 }
 
+/// Tokens of a prompt to hand `model` at once ([`CausalLm::prompt_piece`]).
+/// Not more than the usual chunk where `recorder` keeps states on the way:
+/// they are taken between chunks, and with fewer of them prompts that open
+/// alike would share less.
+pub fn prompt_piece<M: CausalLm + ?Sized>(model: &M, recorder: Option<&Recorder<M::Cache>>) -> usize {
+    if recorder.is_some_and(|r| !r.off && !r.truncatable) {
+        return crate::decode::prefill_chunk_len();
+    }
+    model.prompt_piece()
+}
+
 /// For a driver that is handed the prompt a chunk at a time: when `recorder`
 /// wants a state inside the chunk `ids` (which starts at `past` of a prompt of
 /// `len`), the part before it runs here. What is left to run, and from where.
@@ -619,6 +630,31 @@ mod tests {
         fn snapshot(&self) -> Self {
             self.clone()
         }
+    }
+
+    /// Prompts go over in the pieces the model takes, unless states are kept on
+    /// the way: those stay as close together as they were.
+    #[test]
+    fn a_wider_piece_costs_no_kept_state() {
+        struct Wide;
+        impl CausalLm for Wide {
+            type Cache = Toy;
+            fn new_cache(&self) -> Toy {
+                Toy { len: 0, trunc: true }
+            }
+            fn forward(&self, _: &[u32], _: usize, _: &mut Toy, _: &Device) -> burn::tensor::Tensor<2> {
+                unreachable!("nothing runs")
+            }
+            fn is_eos(&self, _: u32) -> bool {
+                false
+            }
+            fn prompt_piece(&self) -> usize {
+                4096
+            }
+        }
+        let (s, usual) = (store(), crate::decode::prefill_chunk_len());
+        let of = |trunc| prompt_piece(&Wide, Some(&s.recorder(9000, usual, &Toy { len: 0, trunc })));
+        assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, usual));
     }
 
     fn store() -> Store {
