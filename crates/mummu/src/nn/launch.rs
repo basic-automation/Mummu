@@ -627,6 +627,24 @@ mod tests {
         assert_eq!(timed.load(Ordering::Relaxed), 12, "the third, and no variant twice");
     }
 
+    /// Something else on the device makes a difference of two timings come out
+    /// below nothing: the race still ends with a pick, by its later rounds.
+    #[test]
+    fn timings_below_nothing_do_not_lose_the_race() {
+        let (l, s, runs) = (Launches::default(), shape("toy-negative"), Cell::new(0));
+        let once = |c: Config| {
+            let noisy = runs.replace(runs.get() + 1) < 9;
+            let ms = [3.0, 1.0, 2.0][c[0] as usize - 1];
+            Some(if noisy { ms - 5.0 } else { ms })
+        };
+        let best = Timer::new(&l, &s).fastest_by(CONFIGS, &|_| (), &once, median);
+        assert_eq!(best, Some(([2, 0, 0], 1.0)));
+        // However noisy it stays.
+        let s = shape("toy-negative-always");
+        let best = Timer::new(&l, &s).fastest_by(CONFIGS, &|_| (), &|c| Some(-f64::from(c[0])), median);
+        assert_eq!(best, Some(([3, 0, 0], -3.0)));
+    }
+
     /// However short each look is at a race, it ends, and no run is lost.
     #[test]
     fn a_race_longer_than_every_slice_ends() {
