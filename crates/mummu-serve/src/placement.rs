@@ -466,6 +466,23 @@ fn give_way() -> bool {
     super::Wanted::any() || SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| Instant::now() >= t)
 }
 
+/// Looks for a quiet moment in vain, a minute apart, after which the settings
+/// are raced where a guess put the weights: some machines are never quiet.
+const LOOKS: u32 = 10;
+
+/// May the race of the kernels' settings go on now, and for how long at a time
+/// (`None` inside: to its end)? `looks`: those for a moment to time the
+/// weights in, which run where a guess put them. That timing comes first:
+/// what is raced before it is raced for a placement that may change. After
+/// [`LOOKS`] in vain the race goes on in slices, one after each further look;
+/// longer ones each time, or a model that takes a slice to get going never
+/// ends it. `picked`: they are all raced there, and wait for the timing.
+fn settings_turn(looks: Option<place::Looks>, picked: bool, now: Instant) -> Option<Option<Duration>> {
+    let Some(looks) = looks else { return Some(None) };
+    let slices = looks.in_vain.checked_sub(LOOKS).filter(|_| !picked && !looks.due(now))?;
+    Some(Some(Duration::from_secs(60 * u64::from((3 + slices).min(10)))))
+}
+
 /// What the model's requests left to be raced, on the resident model nobody
 /// wants now: first how the kernels it met launch ([`mummu::nn::launch`]),
 /// then how many rows of a prompt it walks at a time, then a piece of the
@@ -517,16 +534,19 @@ fn race(m: &mut Loaded) {
         }
     }
     // The settings of its kernels next: a run of a prompt takes seconds, and
-    // all of them minutes. Not before the timing above, which looks for a
-    // quiet moment once a minute: they would keep it out, and be settled for
-    // a placement about to change. The races below go piece by piece.
-    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && k.ready() && !place::by_guess(&m.lm.graph)) {
+    // all of them minutes. The timing above comes first for a while
+    // ([`settings_turn`]); the races below go piece by piece.
+    let looks = place::guessed(&m.lm.graph);
+    let turn = |k: &mummu::auto::KnobTuning| settings_turn(looks, k.again(), Instant::now());
+    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && turn(k).is_some() && k.ready()) {
+        let slice = turn(&knobs).flatten();
+        *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = slice.map(|d| Instant::now() + d);
         let _work = crate::sysmon::DeviceWork::enter();
         // What was recorded ran the settings of then.
         super::decoder::release();
         let done = mummu::home::HOME.run(|| {
             m.lm.graph.decode_session.clear();
-            knobs.run(&mut m.lm.graph, super::Wanted::any)
+            knobs.run(&mut m.lm.graph, give_way)
         });
         match done {
             Ok(Some(_)) => {
@@ -769,6 +789,56 @@ pub(super) fn spawn_watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minutes an idle server gives to the timing of its weights and to the
+    /// settings' race, which takes `needs` of them, on a machine that is
+    /// `busy` in some; a slice loses its first half minute. Ends with both
+    /// done or after `until`. In the order of [`race`].
+    fn idle(busy: impl Fn(u64) -> bool, needs: u64, until: u64) -> (Option<u64>, Option<u64>, Vec<u64>) {
+        let t0 = Instant::now();
+        let (mut looks, mut s, mut left) = (Some(place::Looks::default()), 0, needs * 60);
+        let (mut timed, mut raced, mut slices) = (None, None, Vec::new());
+        while s < until * 60 && (timed.is_none() || raced.is_none()) {
+            let now = t0 + Duration::from_secs(s);
+            if let Some(l) = looks.as_mut().filter(|l| l.due(now)) {
+                l.take(now);
+                if !busy(s / 60) {
+                    (looks, timed) = (None, Some(s / 60));
+                }
+            }
+            if let Some(slice) = settings_turn(looks, raced.is_some(), now).filter(|_| raced.is_none()) {
+                let gone = slice.map_or(left + 30, |d| d.as_secs().min(left + 30));
+                slices.push(gone / 60);
+                left -= gone.saturating_sub(30).min(left);
+                s += gone;
+                raced = (left == 0).then_some(s / 60);
+            }
+            s += 2;
+        }
+        (timed, raced, slices)
+    }
+
+    #[test]
+    fn the_settings_wait_for_a_timed_placement_but_not_forever() {
+        let (timed, raced, slices) = idle(|_| false, 20, 60);
+        assert_eq!((timed, raced, slices.len()), (Some(0), Some(20), 1), "quiet: timed, then raced in one go");
+        let (timed, raced, slices) = idle(|m| m < 5, 20, 60);
+        assert_eq!((timed, slices.len()), (Some(5), 1), "quiet soon enough: nothing was raced on the guess");
+        assert!(raced.is_some_and(|m| m >= 25));
+        let (timed, raced, slices) = idle(|_| true, 20, 120);
+        assert_eq!((timed, slices[0]), (None, 3), "never quiet: raced all the same");
+        assert!(raced.is_some_and(|m| m < 60), "{raced:?}");
+        assert!(slices.iter().all(|m| *m <= 10) && slices.len() > 3, "{slices:?}");
+        // Quiet from minute 14 on: found at the end of the slice then running.
+        let (timed, ..) = idle(|m| m < 14, 60, 120);
+        assert!(timed.is_some_and(|m| m <= 18), "{timed:?}");
+        // Raced on the guess, they wait for the timing.
+        let (now, mut looks) = (Instant::now(), place::Looks::default());
+        (0..=LOOKS).for_each(|_| looks.take(now));
+        assert!(settings_turn(Some(looks), false, now).is_some() && settings_turn(Some(looks), true, now).is_none());
+        assert!(settings_turn(Some(looks), false, now + Duration::from_secs(60)).is_none(), "the look first");
+        assert_eq!(settings_turn(None, true, now), Some(None));
+    }
 
     /// The reference box on 2026-10-02: other routines take the host for
     /// 30 s and give it back for 30 s, over and over. Priced on the last few

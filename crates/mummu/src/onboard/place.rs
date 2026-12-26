@@ -124,8 +124,8 @@ pub struct State {
     /// [`Self::rates`] are [`guesses`]: the machine was too busy to time
     /// anything. [`retime`] replaces them.
     guessed: bool,
-    /// When [`retime`] last looked at the load.
-    asked: Option<Instant>,
+    /// [`retime`]'s looks at the load.
+    looks: Looks,
     /// The most room a timing was tried in: it is not tried again in less.
     tried: u64,
     usage: Usage,
@@ -1205,18 +1205,58 @@ fn time_and_save(g: &mut Graph, st: &mut State, room: u64, which: &[usize], stop
     Ok(quiet)
 }
 
-/// Does `g` run where a guess put it, for want of a quiet moment, and is it
-/// time to look for one ([`retime`])?
-#[must_use]
-pub fn retime_due(g: &Graph) -> bool {
-    lock(g).as_ref().is_some_and(|s| s.guessed && s.asked.is_none_or(|t| t.elapsed() >= ASKED))
+/// The looks [`retime`] took for a quiet moment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Looks {
+    last: Option<Instant>,
+    /// Those no timing came of: the machine was busy, or somebody wanted the
+    /// model before it was over.
+    pub in_vain: u32,
 }
 
-/// Does `g` still run where a guess put it? What is timed there is timed for
-/// nothing: [`retime`] moves the weights.
+impl Looks {
+    /// Is it time for the next?
+    #[must_use]
+    pub fn due(&self, now: Instant) -> bool {
+        self.last.is_none_or(|t| now.saturating_duration_since(t) >= ASKED)
+    }
+
+    /// One is taken, in vain until a timing came of it.
+    pub fn take(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.in_vain = self.in_vain.saturating_add(1);
+    }
+}
+
+/// The looks taken so far, while `g` runs where a guess put it for want of a
+/// quiet moment; `None`: it does not.
 #[must_use]
-pub fn by_guess(g: &Graph) -> bool {
-    lock(g).as_ref().is_some_and(|s| s.guessed)
+pub fn guessed(g: &Graph) -> Option<Looks> {
+    lock(g).as_ref().filter(|s| s.guessed).map(|s| s.looks)
+}
+
+/// Does `g` run where a guess put it, and is it time to look for a quiet
+/// moment ([`retime`])?
+#[must_use]
+pub fn retime_due(g: &Graph) -> bool {
+    guessed(g).is_some_and(|l| l.due(Instant::now()))
+}
+
+/// Where `g`'s weights are, for choices timed there to be told from others.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Where {
+    /// What is on the accelerator and how; of a row's experts how many, not
+    /// which: those follow the tokens. Empty: not placed.
+    pub(crate) plan: String,
+    /// A guess put them there.
+    pub(crate) guess: bool,
+}
+
+pub(crate) fn whereabouts(g: &Graph) -> Where {
+    lock(g).as_ref().map_or_else(Where::default, |s| Where {
+        plan: s.held.iter().enumerate().filter_map(|(i, h)| h.as_ref().map(|(level, on)| format!("{i}.{level}.{} ", on.len()))).collect(),
+        guess: s.guessed,
+    })
 }
 
 /// For a graph nobody wants now that was placed while the machine was busy:
@@ -1227,10 +1267,10 @@ pub fn by_guess(g: &Graph) -> bool {
 /// then waits for one row's timing and the upload.
 pub fn retime(g: &mut Graph, stop: &dyn Fn() -> bool) -> bool {
     with(g, |g, st| {
-        if !st.guessed || st.racing.is_some() || st.asked.is_some_and(|t| t.elapsed() < ASKED) {
+        if !st.guessed || st.racing.is_some() || !st.looks.due(Instant::now()) {
             return false;
         }
-        st.asked = Some(Instant::now());
+        st.looks.take(Instant::now());
         let Some(room) = st.room().filter(|_| !others_at_work(&st.device)) else { return false };
         g.decode_session.clear();
         let (rates, cross_s, held) = (std::mem::take(&mut st.rates), st.cross_s, st.held.clone());
@@ -1353,7 +1393,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         rates: Vec::new(),
         cross_s: 0.0,
         guessed: false,
-        asked: None,
+        looks: Looks::default(),
         tried: 0,
         unsaved: 0,
         arm: Arm::Host,
@@ -2614,17 +2654,17 @@ mod tests {
         };
         assert!(!retime(g, &|| false), "still busy");
         assert!(!retime_due(g), "it looks once a minute");
-        assert!(by_guess(g), "also between two looks");
-        let again = |g: &mut Graph| with(g, |_, st| st.asked = None);
+        assert_eq!(guessed(g).map(|l| l.in_vain), Some(1));
+        let again = |g: &mut Graph| with(g, |_, st| st.looks.last = None);
         crate::auto::LOAD.set(Some(0.0));
         again(g);
         assert!(!retime(g, &|| true), "stopped");
-        assert!(by_guess(g) && !retime_due(g), "it goes on in a minute");
+        assert!(guessed(g).is_some_and(|l| l.in_vain == 2) && !retime_due(g), "it goes on in a minute");
         assert_eq!((held(g), saved()), (Some(before), false), "as it was");
         near(g);
         again(g);
         assert!(retime(g, &|| false) && saved() && !lock(g).as_ref().expect("placed").guessed, "timed and saved");
-        assert!(!by_guess(g));
+        assert!(guessed(g).is_none() && !whereabouts(g).guess);
         near(g);
     }
 
@@ -2862,7 +2902,7 @@ mod tests {
             rates: vec![Rates { full_s: 1e-3, host_s: 2e-3, ..Rates::UNKNOWN }],
             cross_s: 1e-5,
             guessed: false,
-            asked: None,
+            looks: Looks::default(),
             tried: 0,
             usage: Usage::default(),
             unsaved: 0,

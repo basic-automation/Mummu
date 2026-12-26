@@ -417,6 +417,10 @@ pub trait AutoModel {
     fn timed_on(&self) -> String {
         String::new()
     }
+    /// Where its weights are. Default: in one place, and nothing guessed.
+    fn whereabouts(&self) -> crate::onboard::place::Where {
+        crate::onboard::place::Where::default()
+    }
     /// Lossy (or placement) knobs [`tune_knobs`] may turn. Default: none.
     fn knobs(&self) -> Vec<Knob> {
         Vec::new()
@@ -940,9 +944,28 @@ struct KnobCache {
     /// (empty: this machine's own).
     #[serde(default)]
     from: String,
+    /// Where a guess had put the weights when they were timed
+    /// ([`crate::onboard::place::Where::plan`]; empty: it was no guess).
+    #[serde(default)]
+    guess: String,
 }
 
+/// Picks timed where a guess had put the weights, on weights that a timing
+/// has put elsewhere since.
+fn elsewhere(guess: &str, now: &crate::onboard::place::Where) -> bool {
+    !guess.is_empty() && !now.guess && guess != now.plan
+}
+
+/// [`Partial::guess`] of picks timed on more than one guess: no placement's.
+const SEVERAL: &str = "several";
+
 impl KnobCache {
+    /// Good until there is a better time for them: [`Self::provisional`], or
+    /// of a guessed placement, which the timed one may still agree with.
+    fn passing(&self, now: &crate::onboard::place::Where) -> bool {
+        self.provisional() || (now.guess && !self.guess.is_empty()) || elsewhere(&self.guess, now)
+    }
+
     /// Used like any other, and gone over again when there is time.
     fn provisional(&self) -> bool {
         self.busy || !self.from.is_empty()
@@ -1026,6 +1049,9 @@ struct Partial {
     /// Seconds the knob after them has had so far ([`knob_limit`]).
     #[serde(default)]
     spent: f64,
+    /// As [`KnobCache::guess`].
+    #[serde(default)]
+    guess: String,
 }
 
 /// Where the picks of the knobs tuned under `id` are kept.
@@ -1064,6 +1090,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     let trace = trace_on();
     let key = knobs_key(&m.weights_id());
     let on = m.timed_on();
+    let now = m.whereabouts();
     let cached = if off { None } else { saved_knobs(&m.weights_id(), &on) };
     if off {
         let n = m.knobs().len();
@@ -1105,10 +1132,21 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             }
         }
     }
-    let cached = cached.filter(|c| settled(c.provisional()));
+    if let Some(c) = cached.as_mut().filter(|c| !now.guess && !c.guess.is_empty()) {
+        if elsewhere(&c.guess, &now) {
+            hints.clone_from(&c.picks);
+        } else {
+            // The timing agrees with the guess: they are what they would be.
+            c.guess.clear();
+            if let Ok(j) = serde_json::to_string(c) {
+                crate::persist::write(&key, &j);
+            }
+        }
+    }
+    let cached = cached.filter(|c| settled(c.passing(&now)));
     // Picks of knobs the cache has, should another one be missing.
     let mut had: Vec<(String, usize)> = cached.as_ref().map(|c| c.picks.clone()).unwrap_or_default();
-    let had_busy = cached.as_ref().is_some_and(KnobCache::provisional);
+    let had_busy = cached.as_ref().is_some_and(|c| c.provisional() || elsewhere(&c.guess, &now));
     if let Some(mut c) = cached {
         let picks: Option<Vec<usize>> = knobs
             .iter()
@@ -1200,9 +1238,22 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // What a tune that was stopped had settled: the search goes on behind it.
     let partial = format!("{key}-partial");
     let stopped = crate::persist::read(&partial).and_then(|s| serde_json::from_str::<Partial>(&s).ok()).filter(|p| p.on == on);
+    // One on a guessed placement is where to start on the timed one.
+    let stopped = stopped.and_then(|p| {
+        if elsewhere(&p.guess, &now) {
+            hints.clone_from(&p.picks);
+            return None;
+        }
+        Some(p)
+    });
+    let guess = match &stopped {
+        _ if !now.guess => String::new(),
+        Some(p) if !p.picks.is_empty() && p.guess != now.plan => SEVERAL.into(),
+        _ => now.plan.clone(),
+    };
     let (settled, settled_busy, spent) = stopped.map_or_else(Default::default, |p| (p.picks, p.busy, p.spent));
     let save = |picks: &[usize], busy: bool, spent: f64| {
-        let so_far = Partial { on: on.clone(), busy, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), spent };
+        let so_far = Partial { on: on.clone(), busy, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), spent, guess: guess.clone() };
         if let Ok(j) = serde_json::to_string(&so_far) {
             crate::persist::note(&partial, &j);
         }
@@ -1295,13 +1346,18 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
         m.set_knob(i, 0);
     }
     let busy = !load.mark().is_empty() || carried;
-    if busy {
+    if busy || now.guess {
         PROVISIONAL.set(true);
     }
     if trace {
-        eprintln!("mummu::auto: knobs tuned in {:.1} s{}", t0.elapsed().as_secs_f64(), if busy { " (busy: provisional)" } else { "" });
+        let how = match (busy, now.guess) {
+            (_, true) => " (on a guessed placement: provisional)",
+            (true, _) => " (busy: provisional)",
+            _ => "",
+        };
+        eprintln!("mummu::auto: knobs tuned in {:.1} s{how}", t0.elapsed().as_secs_f64());
     }
-    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss, on, distance, from: String::new() };
+    let c = KnobCache { state, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), busy, loss, on, distance, from: String::new(), guess };
     if let Ok(j) = serde_json::to_string(&c) {
         crate::persist::write(&key, &j);
         crate::persist::remove(&partial);
@@ -1604,6 +1660,7 @@ struct LmKnobs<'a, M: crate::models::CausalLm> {
     may: Option<Box<dyn Fn(usize) -> Result<(), String> + 'a>>,
     /// Where each knob is set now (to go exact and back).
     set: std::cell::RefCell<Vec<usize>>,
+    whereabouts: crate::onboard::place::Where,
 }
 
 impl<'a, M: crate::models::CausalLm> LmKnobs<'a, M> {
@@ -1618,7 +1675,7 @@ impl<'a, M: crate::models::CausalLm> LmKnobs<'a, M> {
         book: (Ledger, &'static str),
     ) -> Self {
         let set = std::cell::RefCell::new(vec![0; knobs.len()]);
-        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, book, may: None, set }
+        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, book, may: None, set, whereabouts: crate::onboard::place::Where::default() }
     }
 }
 
@@ -1639,6 +1696,9 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
     }
     fn timed_on(&self) -> String {
         crate::backend::runtime_name(&self.device).to_string()
+    }
+    fn whereabouts(&self) -> crate::onboard::place::Where {
+        self.whereabouts.clone()
     }
     fn ledger(&self) -> Option<(Ledger, &str)> {
         Some((self.book.0.clone(), self.book.1))
@@ -1835,6 +1895,7 @@ fn tune_placed(
     let graph = &*graph;
     let book = (Ledger::of(id, device), ledger::KNOBS);
     let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph), device), prompt.to_vec(), device.clone(), knobs, book);
+    knobs.whereabouts = crate::onboard::place::whereabouts(graph);
     let picks = tune_knobs(&mut knobs)?;
     // Racing the two-pass output layer made a copy of it.
     graph.settle_head();
@@ -2049,7 +2110,7 @@ impl KnobTuning {
         }
         // A race that was stopped had taken them out.
         Ledger::of(&self.id, &self.device).debit(ledger::KNOBS, cached.as_ref().and_then(|c| c.loss).unwrap_or(0.0));
-        Some((cached.is_some() && knobs.iter().all(|(k, _)| pick(k).is_some()), cached.as_ref().is_some_and(KnobCache::provisional)))
+        Some((cached.is_some() && knobs.iter().all(|(k, _)| pick(k).is_some()), cached.as_ref().is_some_and(|c| c.passing(&crate::onboard::place::whereabouts(graph)))))
     }
 
     /// Race them on `graph` itself until `stop` says that something wants the
@@ -3103,7 +3164,10 @@ fn tune_graph_knobs(
     let knobs = graph_knobs(graph, id, device);
     let split = crate::onboard::place::split(graph);
     let book = (Ledger::of(id, device), ledger::KNOBS);
-    let picks = tune_knobs(&mut LmKnobs::new(&*graph, graph_key(id, split, device), prompt, device.clone(), knobs, book));
+    let mut knobs = LmKnobs::new(&*graph, graph_key(id, split, device), prompt, device.clone(), knobs, book);
+    knobs.whereabouts = crate::onboard::place::whereabouts(graph);
+    let picks = tune_knobs(&mut knobs);
+    drop(knobs);
     // Racing the two-pass output layer made a copy of it.
     graph.settle_head();
     picks
@@ -4527,7 +4591,7 @@ mod knob_tests {
             format!("{KNOBS_KEY}-{}-{}", self.weights_id(), crate::persist::cpu_fingerprint())
         }
         fn save(&self, pick: usize, loss: Option<f64>) {
-            let c = KnobCache { state: None, picks: vec![("k".into(), pick)], busy: false, loss, on: String::new(), distance: None, from: String::new() };
+            let c = KnobCache { state: None, picks: vec![("k".into(), pick)], busy: false, loss, on: String::new(), distance: None, guess: String::new(), from: String::new() };
             crate::persist::write(&self.key(), &serde_json::to_string(&c).unwrap());
         }
         fn entry(&self) -> f64 {
@@ -4755,8 +4819,12 @@ mod device_tests {
         on: &'static str,
         s: usize,
         samples: std::cell::Cell<usize>,
+        at: crate::onboard::place::Where,
     }
     impl AutoModel for Placed {
+        fn whereabouts(&self) -> crate::onboard::place::Where {
+            self.at.clone()
+        }
         fn weights_id(&self) -> String {
             self.id.into()
         }
@@ -4783,7 +4851,7 @@ mod device_tests {
     #[test]
     fn picks_are_used_on_the_device_they_were_timed_on() {
         let tune = |on| {
-            let mut m = Placed { id: "placed", on, s: 0, samples: std::cell::Cell::new(0) };
+            let mut m = Placed { id: "placed", on, s: 0, samples: std::cell::Cell::new(0), at: crate::onboard::place::Where::default() };
             (tune_knobs(&mut m).unwrap()[0], m.samples.get() > 0)
         };
         assert_eq!((tune("a"), tune("a")), ((1, true), (1, false)));
@@ -4798,6 +4866,37 @@ mod device_tests {
         let partial = format!("{}-partial", knobs_key("placed"));
         crate::persist::write(&partial, "[[\"k\",0]]");
         assert_eq!(tune("a"), (1, true));
+    }
+
+    /// Picks raced where a guess had put the weights serve there. They are
+    /// kept if the timing puts them in the same place, and raced again, from
+    /// where they were, if it does not.
+    #[test]
+    fn picks_of_a_guessed_placement_are_raced_again_on_another() {
+        let tune = |id, plan: &str, guess, redo| {
+            let at = crate::onboard::place::Where { plan: plan.into(), guess };
+            let mut m = Placed { id, on: "a", s: 0, samples: std::cell::Cell::new(0), at };
+            PROVISIONAL.set(false);
+            let pick = redoing(redo, || tune_knobs(&mut m)).unwrap()[0];
+            (pick, m.samples.get() > 0, PROVISIONAL.take())
+        };
+        let mark = |id| saved_knobs(id, "a").unwrap().guess;
+        for id in ["guess-same", "guess-other"] {
+            assert_eq!(tune(id, "x", true, true), (1, true, true), "raced, but not for good");
+            assert_eq!(mark(id), "x");
+            assert_eq!(tune(id, "x", true, false), (1, false, true), "used meanwhile");
+        }
+        assert_eq!(tune("guess-same", "x", false, true), (1, false, false), "the timing agrees");
+        assert_eq!(mark("guess-same"), "");
+        assert_eq!(tune("guess-same", "y", false, true), (1, false, false), "as any other now");
+        assert_eq!(tune("guess-other", "y", false, false), (1, false, true), "a load races nothing");
+        assert_eq!(tune("guess-other", "y", false, true), (1, true, false), "raced there, for good");
+        assert_eq!(mark("guess-other"), "");
+        // A stopped race on two guesses is of neither.
+        let partial = Partial { on: "a".into(), busy: false, picks: vec![("k".into(), 1)], spent: 0.0, guess: "x".into() };
+        crate::persist::write(&format!("{}-partial", knobs_key("guess-moved")), &serde_json::to_string(&partial).unwrap());
+        assert_eq!(tune("guess-moved", "y", true, true).0, 1);
+        assert_eq!(mark("guess-moved"), SEVERAL);
     }
 
     /// A knob of eight settings, faster up to `best` and slower after it;
