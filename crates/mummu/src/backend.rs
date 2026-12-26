@@ -33,7 +33,8 @@ pub fn gpu_device() -> burn::tensor::Device {
 
 /// Settle `CubeCL`'s runtime configuration before any GPU client reads it:
 /// the one discovered from `cubecl.toml` / `burn.toml` and the environment,
-/// with the compiled-kernel cache on and unbounded kernel tuning. Without the cache every process recompiles
+/// with the compiled-kernel cache on, kernel picks shared by size class, and
+/// no bound on a race. Without the cache every process recompiles
 /// each kernel it meets (NVRTC / shader compile), and a prompt length whose
 /// fused kernels this process has not built yet pays that at its first
 /// request: measured 1.5-3 s of time to first token on CUDA for a new
@@ -46,21 +47,30 @@ pub fn configure_runtime() {
         ONCE.call_once(|| {
             use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
             use cubecl_runtime::config::autotune::AutotuneLevel;
-            let mut c = CubeClRuntimeConfig::from_current_dir();
-            // Every candidate kernel is timed, none cut short by a bound on
-            // the device's peak rate: computing that bound allocates two
-            // 512 MiB buffers at EVERY tune, its cached value notwithstanding
-            // (cubecl-std `MemoryProbe`). A model that fills the card has no
-            // such room, and the failed allocation is an error on the device
-            // thread (Qwen4-35B-A3B on 16 GB: 20 of them in one short run).
-            // Only the default is replaced: the user's file or environment
-            // keeps its say.
-            if matches!(c.autotune.level, AutotuneLevel::Balanced) {
-                c.autotune.level = AutotuneLevel::Full;
-            }
-            let mut c = c.override_from_env();
+            let mut c = CubeClRuntimeConfig::from_current_dir().override_from_env();
             c.compilation.cache = true;
-            let _ = CubeClRuntimeConfig::try_set(c);
+            // At `Balanced` the tuner files its picks by size class (powers
+            // of two), so a new sentence or prompt length reuses the pick of
+            // its class. It also bounds each race by the device's peak rate,
+            // and computing that bound allocates two 512 MiB buffers at EVERY
+            // tune, its cached value notwithstanding (cubecl-std
+            // `MemoryProbe`). A model that fills the card has no such room,
+            // and the failed allocation is an error on the device thread
+            // (Qwen4-35B-A3B on 16 GB: 20 of them in one short run). `Full`
+            // has no bound, but files every exact length by itself and races
+            // all kernels again for each. CubeCL reads the level for the
+            // classes once and for the bound at each use: let it read
+            // `Balanced` for the first, then leave `Full` for the second.
+            // Only the default is replaced: a level named in the environment
+            // or another one in the user's file keeps its say.
+            let split = matches!(c.autotune.level, AutotuneLevel::Balanced)
+                && std::env::var_os("CUBECL_AUTOTUNE_LEVEL").is_none();
+            let mut unbounded = c.clone();
+            if CubeClRuntimeConfig::try_set(c) && split {
+                cubecl_runtime::tune::anchor(1, None, None, None);
+                unbounded.autotune.level = AutotuneLevel::Full;
+                *CubeClRuntimeConfig::storage().lock() = Some(unbounded.into());
+            }
         });
     }
 }
@@ -1530,6 +1540,20 @@ pub fn persistent<R: Send>(device: &burn::tensor::Device, f: impl FnOnce() -> R 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lengths of one size class share a kernel pick, and no race asks for
+    /// the bound that allocates 1 GiB.
+    #[test]
+    fn lengths_share_a_size_class_and_races_have_no_bound() {
+        use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig, autotune::AutotuneLevel};
+        if std::env::var_os("CUBECL_AUTOTUNE_LEVEL").is_some() {
+            return;
+        }
+        configure_runtime();
+        let class = |x| cubecl_runtime::tune::anchor(x, None, None, None);
+        assert_eq!((class(33), class(47), class(64)), (64, 64, 64));
+        assert!(matches!(CubeClRuntimeConfig::get().autotune.level, AutotuneLevel::Full));
+    }
 
     /// The name comes from the device, whichever one a race would pick.
     #[test]
