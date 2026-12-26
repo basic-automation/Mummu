@@ -421,7 +421,7 @@ mod cube_impl {
     use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, TANH};
     use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
-    use crate::nn::launch::{self, Like};
+    use crate::nn::launch::{self, Cold, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
@@ -1601,15 +1601,54 @@ mod cube_impl {
 
         fn shape(&self) -> launch::Shape {
             let (kernel, extra) = match self.kind {
-                Kind::Row => ("framed-row-v6", 0),
-                Kind::Heads => ("framed-heads-v6", 0),
-                Kind::Conv => ("framed-conv-v6", self.outs[1].meta.shape()[2]),
-                Kind::Experts { k } => ("framed-experts-v6", k as usize),
-                Kind::Route { k, .. } => ("framed-route-v6", self.w[0].meta.shape()[1] * 1024 + k as usize),
+                Kind::Row => ("framed-row-v7", 0),
+                Kind::Heads => ("framed-heads-v7", 0),
+                Kind::Conv => ("framed-conv-v7", self.outs[1].meta.shape()[2]),
+                Kind::Experts { k } => ("framed-experts-v7", k as usize),
+                Kind::Route { k, .. } => ("framed-route-v7", self.w[0].meta.shape()[1] * 1024 + k as usize),
             };
             let out = |i: usize| self.outs.get(i).filter(|_| self.kind != Kind::Conv || i == 0).map_or(0, |o| o.meta.shape()[1]);
             let codes = self.codes.iter().enumerate().map(|(i, c)| c << (4 * i)).sum::<u32>() as usize;
             launch::Shape { kernel, device: format!("{:?}", self.x.device), dims: [out(0), out(1), out(2), self.x.meta.shape()[1], codes, self.has as usize, extra, 0] }
+        }
+
+        /// The weights one run reads, for a race to make its own of: of
+        /// stacked experts only as many as a row is routed to.
+        fn reads(&self) -> Vec<Like<R>> {
+            let n = self.outs[0].meta.shape()[1];
+            let rows = |i: usize| match self.kind {
+                Kind::Row => n,
+                Kind::Heads => self.outs[i].meta.shape()[1],
+                Kind::Conv => 3 * n,
+                Kind::Experts { k } => k as usize * n,
+                Kind::Route { .. } => self.x.meta.shape()[1],
+            };
+            (0..self.weights()).map(|i| Like::rows(&self.w[i], rows(i))).collect()
+        }
+
+        /// How many of `w` the kernel reads; the rest only fill its bindings.
+        fn weights(&self) -> usize {
+            if matches!(self.kind, Kind::Row | Kind::Experts { .. }) && self.has & PAIR == 0 { 1 } else { self.w.len() }
+        }
+
+        /// `self` with weights of `cold`'s. Its experts are the first ones.
+        fn cooled(&self, cold: Option<&Cold<R>>) -> Self {
+            let mut it = self.clone();
+            if let Some(cold) = cold {
+                let mut w = cold.next();
+                w.resize(self.w.len(), w[0].clone());
+                it.w = w;
+            }
+            it
+        }
+
+        /// A route to the first `k` experts.
+        fn first_experts(&self, k: u32) -> CubeTensor<R> {
+            let route: Vec<f32> = (0..2 * k).map(|i| if i < k { 1.0 / k as f32 } else { (i - k) as f32 }).collect();
+            let mut it = self.aux[0].clone();
+            it.handle = it.client.create_from_slice(f32::as_bytes(&route));
+            it.meta = Box::new(cubecl::zspace::metadata::Metadata::new([1, route.len()], [route.len(), 1]));
+            it
         }
 
         /// Launch it the way that is fastest for its shape, raced once per
@@ -1631,40 +1670,55 @@ mod cube_impl {
                 };
                 let all = [1u32, 2, 4, 8].into_iter().flat_map(|rows| [1u32, 2, 4].map(|un| (rows, un)));
                 let all = all.flat_map(|(rows, un)| hows.iter().map(move |&how| [rows, un, how]));
+                let since = std::time::Instant::now();
                 let best = t.fastest_queued(client, all, &|c| run(c))?;
                 let [rows, un, how] = best.0;
                 eprintln!(
-                    "[mummu] {name} {what:?}: {rows} rows/workgroup x {un} blocks/step, x{} loads, {}, spread {} at {:.3} ms",
+                    "[mummu] {name} {what:?}: {rows} rows/workgroup x {un} blocks/step, x{} loads, {}, spread {} at {:.3} ms, raced in {:.1} s",
                     if how & VEC4 != 0 { 4 } else { 1 },
                     if how & APART != 0 { "in parts" } else { "in one" },
                     spread(best.0),
-                    best.1
+                    best.1,
+                    since.elapsed().as_secs_f64()
                 );
                 Some(best)
             };
-            // The race writes a window of its own.
-            let trial = std::cell::OnceCell::new();
-            let run = |c: Config| {
-                trial
-                    .get_or_init(|| {
-                        let mut it = self.clone();
-                        if self.kind == Kind::Conv {
-                            it.outs[1] = self.outs[1].copy();
-                        }
-                        it
-                    })
-                    .run(c);
-            };
             let client = self.x.client.clone();
-            let (c, _) = launch::pick(&shape, move || [4, 2, if route { VEC4 | (32 << SPREAD_SHIFT) } else { VEC4 }], &|t| race(&client, t, &run), || {
-                // The route says which experts are read: a real one.
-                let route_of: Vec<_> = self.aux.iter().filter(|_| matches!(self.kind, Kind::Experts { .. })).cloned().collect();
+            let ours = |cold: bool| {
+                let mut it = self.clone();
+                match self.kind {
+                    // The race writes a window of its own.
+                    Kind::Conv => it.outs[1] = self.outs[1].copy(),
+                    Kind::Experts { k } if cold => it.aux[0] = self.first_experts(k),
+                    _ => {}
+                }
+                it
+            };
+            let now = |t: &launch::Timer<'_>| {
+                // On the caller's own weights where there is no room for more.
+                let room = crate::vram::memory().is_some_and(|m| m.free > 8 * Cold::<R>::BYTES);
+                let cold = room.then(|| Cold::new(self.reads())).flatten();
+                let it = ours(cold.is_some());
+                race(&client, t, &|c| it.cooled(cold.as_ref()).run(c))
+            };
+            let (c, _) = launch::pick(&shape, move || [4, 2, if route { VEC4 | (32 << SPREAD_SHIFT) } else { VEC4 }], &now, || {
+                // The route says which experts are read: a real one, or with
+                // weights of the race's own the first ones.
+                let reads = self.reads();
+                let bytes: u64 = reads.iter().map(Like::bytes).sum();
+                let cold = bytes * 2 <= Cold::<R>::BYTES;
+                let route_of: Vec<_> = match self.kind {
+                    Kind::Experts { k } if cold => vec![self.first_experts(k)],
+                    Kind::Experts { .. } => vec![self.aux[0].clone()],
+                    _ => Vec::new(),
+                };
                 let aux = &self.aux[route_of.len()..];
-                let like: Vec<_> = [&self.x, &self.gamma].into_iter().chain(&self.w).chain(aux).chain(&self.outs).map(Like::new).collect();
-                let bytes = like.iter().map(Like::bytes).sum();
+                let like: Vec<_> = [&self.x, &self.gamma].into_iter().chain(aux).chain(&self.outs).map(Like::new).collect();
                 // Only the shapes are kept: a waiting race holds no weight.
-                let (kind, eps, codes, has) = (self.kind, self.eps, self.codes, self.has);
-                let n = [self.w.len(), aux.len(), self.outs.len()];
+                let whole: Vec<_> = if cold { Vec::new() } else { self.w.iter().map(Like::new).collect() };
+                let bytes = like.iter().chain(&whole).map(Like::bytes).sum::<u64>() + if cold { Cold::<R>::BYTES } else { 0 };
+                let (kind, eps, codes, has, weights) = (self.kind, self.eps, self.codes, self.has, self.w.len());
+                let n = [aux.len(), self.outs.len()];
                 let client = self.x.client.clone();
                 launch::Later {
                     bytes,
@@ -1674,9 +1728,12 @@ mod cube_impl {
                         let mut some = |n: usize| made.by_ref().take(n).collect::<Vec<_>>();
                         let mut one = || some(1).remove(0);
                         let (x, gamma) = (one(), one());
-                        let [w, aux, outs] = n.map(|n| some(n));
+                        let [aux, outs] = n.map(|n| some(n));
+                        let cold = whole.is_empty().then(|| Cold::new(reads.clone())).flatten();
+                        let w = cold.as_ref().map_or_else(|| whole.iter().map(Like::make).collect(), Cold::next);
+                        let w = (0..weights).map(|i| w.get(i).unwrap_or(&w[0]).clone()).collect();
                         let it = Launch { kind, x, gamma, w, aux: route_of.iter().cloned().chain(aux).collect(), outs, eps, codes, has };
-                        race(&client, t, &|c| it.run(c))
+                        race(&client, t, &|c| it.cooled(cold.as_ref()).run(c))
                     }),
                 }
             });
@@ -1999,8 +2056,9 @@ mod tests {
                 let route = moe_route(two(&logits, &device), k, renorm);
                 let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
-                for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])) {
-                    *cube_impl::FORCE.lock().unwrap() = Some(c);
+                for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])).map(Some).chain([None]) {
+                    // `None`: whichever wins the race.
+                    *cube_impl::FORCE.lock().unwrap() = c;
                     let got = experts(&router, [&g, &u, &d], x.clone(), k, renorm, Around { norm: n, plus: Some(plus.clone()) }).map(host);
                     *cube_impl::FORCE.lock().unwrap() = None;
                     for (i, (a, b)) in got.expect("shapes").iter().zip(&want).enumerate() {

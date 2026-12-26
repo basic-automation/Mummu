@@ -467,6 +467,7 @@ pub fn forget() {
 
 /// A buffer like another one, made when a race needs it: a waiting race holds
 /// no weight on the device.
+#[derive(Clone)]
 pub(crate) struct Like<R: burn_cubecl::CubeRuntime> {
     client: cubecl::prelude::ComputeClient<R>,
     device: R::Device,
@@ -484,11 +485,65 @@ impl<R: burn_cubecl::CubeRuntime> Like<R> {
         ((last + 1) * self.dtype.size()) as u64
     }
 
+    /// The first `rows` rows of a matrix like `t`.
+    pub(crate) fn rows(t: &burn_cubecl::tensor::CubeTensor<R>, rows: usize) -> Self {
+        let mut it = Self::new(t);
+        let shape = [rows, it.meta.shape()[1]];
+        let strides = [it.meta.strides()[0], it.meta.strides()[1]];
+        it.meta = cubecl::zspace::metadata::Metadata::new(shape, strides);
+        it
+    }
+
     /// Unwritten: no kernel raced here takes longer for one number than for
     /// another.
     pub(crate) fn make(&self) -> burn_cubecl::tensor::CubeTensor<R> {
         let handle = self.client.empty(self.bytes() as usize);
         burn_cubecl::tensor::CubeTensor::new(self.client.clone(), handle, self.meta.clone(), self.device.clone(), self.dtype)
+    }
+}
+
+/// Weights for a race to read as a model's step reads them: from the device's
+/// memory. A race launches a kernel hundreds of times over; on the same few
+/// megabytes each time it reads the device's cache instead (an RTX 4070 Ti
+/// SUPER: 2300 GB/s against 590), and the launch that is best there was up to
+/// 11% slower in a step than the best one. So every run reads the next stretch
+/// of [`Self::BYTES`].
+pub(crate) struct Cold<R: burn_cubecl::CubeRuntime> {
+    like: Vec<Like<R>>,
+    all: std::cell::OnceCell<cubecl::server::Handle>,
+    at: std::cell::Cell<u64>,
+}
+
+impl<R: burn_cubecl::CubeRuntime> Cold<R> {
+    /// More than twice the largest cache of a card to date.
+    pub(crate) const BYTES: u64 = 128 << 20;
+    /// Strides between weights a card may ask for.
+    const ALIGN: u64 = 256;
+
+    fn stride(like: &[Like<R>]) -> u64 {
+        like.iter().map(|l| l.bytes().next_multiple_of(Self::ALIGN)).sum()
+    }
+
+    /// `None` for weights that push themselves out of a cache already.
+    pub(crate) fn new(like: Vec<Like<R>>) -> Option<Self> {
+        (!like.is_empty() && Self::stride(&like) * 2 <= Self::BYTES).then(|| Self { like, all: std::cell::OnceCell::new(), at: std::cell::Cell::new(0) })
+    }
+
+    /// The weights of the next run. Unwritten, like [`Like::make`]'s.
+    pub(crate) fn next(&self) -> Vec<burn_cubecl::tensor::CubeTensor<R>> {
+        let all = self.all.get_or_init(|| self.like[0].client.empty(Self::BYTES as usize));
+        let mut at = self.at.get();
+        if at + Self::stride(&self.like) > Self::BYTES {
+            at = 0;
+        }
+        let made = self.like.iter().map(|l| {
+            let handle = all.clone().offset_start(at);
+            at += l.bytes().next_multiple_of(Self::ALIGN);
+            burn_cubecl::tensor::CubeTensor::new(l.client.clone(), handle, l.meta.clone(), l.device.clone(), l.dtype)
+        });
+        let made = made.collect();
+        self.at.set(at);
+        made
     }
 }
 
