@@ -2965,6 +2965,25 @@ mod memory_tests {
         }
     }
 
+    /// What is compared with a prompt goes the way that one went, whatever the
+    /// race would try next; the race is asked again after it.
+    #[test]
+    fn a_prompt_is_read_again_the_way_it_went() {
+        use crate::nn::moe::{lent_as, way_lent};
+        let g = Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool_of(&g).expect("experts");
+        let key = format!("lend-again-{}", std::process::id());
+        let run = || pool.lend_by_clock(20, &key, || pool.lends());
+        let _ = way_lent();
+        assert!(!run());
+        let home = way_lent();
+        assert!(home.is_some() && way_lent().is_none());
+        assert!(!run() && run(), "the race went on to the next way");
+        let lent = way_lent();
+        assert!(!lent_as(home, run) && lent_as(lent, run));
+        assert!(run(), "the race tries the last way");
+    }
+
     /// Ways to lend are compared by the time a token takes: the slowest one
     /// does not win because its prompts were the short ones.
     #[test]
