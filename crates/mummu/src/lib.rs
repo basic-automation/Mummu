@@ -61,6 +61,7 @@ pub use init::{InitHandle, InitModel, init};
 mod gguf_iq_grids;
 pub mod disk;
 pub mod home;
+pub mod known;
 pub mod hub;
 pub mod import;
 pub mod ledger;

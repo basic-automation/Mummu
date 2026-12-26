@@ -852,6 +852,10 @@ impl crate::auto::QuantSite for Conv {
         self.amax.clone()
     }
 
+    fn fits(&self, amax: &[f32]) -> bool {
+        amax.len() == self.channels().0 && amax.iter().all(|a| a.is_finite() && *a >= 0.0)
+    }
+
     fn release(&mut self) {
         self.int8 = None;
     }
