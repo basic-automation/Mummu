@@ -400,6 +400,57 @@ impl Taps {
     }
 }
 
+/// Reads a conv's PyTorch-layout weight again from where it was loaded.
+pub type Reload = std::sync::Arc<dyn Fn() -> Result<Tensor<3>, String> + Send + Sync>;
+
+/// The float taps of a conv and all of its shallow copies. While the conv
+/// runs in int8 nothing reads them, so they can be let go
+/// ([`crate::auto::QuantSite::settle`]) if their file can give them back.
+struct Floats {
+    kept: std::sync::RwLock<Option<std::sync::Arc<Taps>>>,
+    reload: Option<Reload>,
+    groups: usize,
+    depthwise: bool,
+}
+
+impl Floats {
+    fn new(w: &Tensor<3>, groups: usize, reload: Option<Reload>) -> std::sync::Arc<Self> {
+        let taps = Taps::of(w, groups).materialised();
+        let depthwise = matches!(taps, Taps::Depthwise { .. });
+        std::sync::Arc::new(Self { kept: std::sync::RwLock::new(Some(std::sync::Arc::new(taps))), reload, groups, depthwise })
+    }
+
+    fn held(&self) -> Option<std::sync::Arc<Taps>> {
+        self.kept.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    fn load(&self) -> std::sync::Arc<Taps> {
+        let load = self.reload.as_ref().expect("only taps that can be read again are let go");
+        let w = load().unwrap_or_else(|e| panic!("a conv's weights cannot be read again: {e}"));
+        std::sync::Arc::new(Taps::of(&w, self.groups).materialised())
+    }
+
+    /// The taps for one look: read again if they were let go, not kept.
+    fn read(&self) -> std::sync::Arc<Taps> {
+        self.held().unwrap_or_else(|| self.load())
+    }
+
+    /// The taps, to run with: once read they stay.
+    fn get(&self) -> std::sync::Arc<Taps> {
+        if let Some(t) = self.held() {
+            return t;
+        }
+        let mut kept = self.kept.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(kept.get_or_insert_with(|| self.load()))
+    }
+
+    fn let_go(&self) {
+        if self.reload.is_some() {
+            *self.kept.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+}
+
 /// `x` with `l` / `r` zeros along `dim`.
 fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
     if l == 0 && r == 0 {
@@ -541,7 +592,7 @@ pub struct Conv {
     spec: ConvSpec,
     ci: usize,
     co: usize,
-    taps: Taps,
+    taps: std::sync::Arc<Floats>,
     bias: Option<Tensor<1>>,
     int8: Option<std::sync::Arc<crate::flex::conv_i8::QConv1d>>,
     /// While calibrating: running per-input-channel `max |x|`.
@@ -567,12 +618,28 @@ impl Conv {
             spec,
             ci: cig * spec.groups,
             co,
-            taps: Taps::of(&w, spec.groups).materialised(),
+            taps: Floats::new(&w, spec.groups, None),
             bias,
             int8: None,
             calib: None,
             amax: None,
         }
+    }
+
+    /// `reload` reads the same weight again: the float copy can then be let
+    /// go while the conv runs in int8.
+    #[must_use]
+    pub fn with_reload(mut self, reload: Reload) -> Self {
+        if let Some(f) = std::sync::Arc::get_mut(&mut self.taps) {
+            f.reload = Some(reload);
+        }
+        self
+    }
+
+    /// Are the float weights in memory?
+    #[must_use]
+    pub fn holds_floats(&self) -> bool {
+        self.taps.held().is_some()
     }
 
     #[must_use]
@@ -603,7 +670,7 @@ impl Conv {
             return Tensor::<1>::from_data(burn::tensor::TensorData::new(y, [b * self.co * n]), (&device, dtype))
                 .reshape([b, self.co, n]);
         }
-        run(x, &self.taps, self.bias.as_ref(), &self.spec, self.spec.pads())
+        run(x, &self.taps.get(), self.bias.as_ref(), &self.spec, self.spec.pads())
     }
 
     /// A copy sharing the weights (tensors are reference counted).
@@ -612,10 +679,7 @@ impl Conv {
             spec: self.spec,
             ci: self.ci,
             co: self.co,
-            taps: match &self.taps {
-                Taps::Depthwise { taps, mult } => Taps::Depthwise { taps: taps.clone(), mult: *mult },
-                Taps::Dense { taps, groups } => Taps::Dense { taps: taps.clone(), groups: *groups },
-            },
+            taps: std::sync::Arc::clone(&self.taps),
             bias: self.bias.clone(),
             int8: self.int8.clone(),
             calib: None,
@@ -673,7 +737,7 @@ impl Conv {
         });
         let g = self.spec.groups;
         let cog = self.co / g;
-        match &self.taps {
+        match &*self.taps.get() {
             Taps::Depthwise { taps, mult } => {
                 // Per channel: elementwise, so a subset is the same math.
                 let inputs: Vec<Tensor<3>> = ranges
@@ -728,13 +792,14 @@ impl Conv {
     /// The PyTorch-layout weight `[co, ci/g, k]` as a tensor.
     #[must_use]
     pub fn weight(&self) -> Tensor<3> {
-        let (device, dtype) = match &self.taps {
+        let taps = self.taps.read();
+        let (device, dtype) = match &*taps {
             Taps::Depthwise { taps, .. } => (taps[0].device(), taps[0].dtype()),
             Taps::Dense { taps, .. } => (taps[0].device(), taps[0].dtype()),
         };
         let cig = self.ci / self.spec.groups;
         Tensor::<1>::from_data(
-            burn::tensor::TensorData::new(self.weight_host(), [self.co * cig * self.spec.kernel]),
+            burn::tensor::TensorData::new(self.host_of(&taps), [self.co * cig * self.spec.kernel]),
             (&device, dtype),
         )
         .reshape([self.co, cig, self.spec.kernel])
@@ -759,7 +824,7 @@ impl Conv {
     /// The weight's shape differs.
     pub fn set_weights(&mut self, w: Tensor<3>, bias: Option<Tensor<1>>) {
         assert_eq!(w.dims(), [self.co, self.ci / self.spec.groups, self.spec.kernel], "Conv::set_weights shape");
-        self.taps = Taps::of(&w, self.spec.groups).materialised();
+        self.taps = Floats::new(&w, self.spec.groups, None);
         self.bias = bias;
         self.int8 = None;
     }
@@ -778,8 +843,12 @@ impl Conv {
 
     /// The PyTorch-layout weight `[co, ci/g, k]` on the host.
     fn weight_host(&self) -> Vec<f32> {
+        self.host_of(&self.taps.read())
+    }
+
+    fn host_of(&self, taps: &Taps) -> Vec<f32> {
         let (co, k) = (self.co, self.spec.kernel);
-        match &self.taps {
+        match taps {
             Taps::Depthwise { taps, .. } => {
                 let cols: Vec<Vec<f32>> = taps.iter().map(|t| host(t.clone())).collect();
                 (0..co * k).map(|i| cols[i % k][i / k]).collect()
@@ -804,9 +873,9 @@ impl Conv {
     /// Whether the int8 backend covers this conv (stride 1, one group,
     /// symmetric padding).
     #[must_use]
-    pub const fn int8_capable(&self) -> bool {
+    pub fn int8_capable(&self) -> bool {
         let (l, r) = self.spec.pads();
-        self.spec.stride == 1 && self.spec.groups == 1 && l == r && matches!(self.taps, Taps::Dense { .. })
+        self.spec.stride == 1 && self.spec.groups == 1 && l == r && !self.taps.depthwise
     }
 
     fn set_int8(&mut self) {
@@ -853,6 +922,12 @@ impl crate::auto::QuantSite for Conv {
 
     fn release(&mut self) {
         self.int8 = None;
+    }
+
+    fn settle(&mut self) {
+        if self.int8.is_some() {
+            self.taps.let_go();
+        }
     }
 }
 
@@ -967,7 +1042,7 @@ impl ConvT {
         let m = (self.pad + len).div_ceil(s);
         let sel: usize = ranges.iter().map(std::ops::Range::len).sum();
         let z = if sel == self.co {
-            run(x, &self.inner.taps, self.inner.bias.as_ref(), &self.inner.spec, (u - 1, m.saturating_sub(t)))
+            run(x, &self.inner.taps.get(), self.inner.bias.as_ref(), &self.inner.spec, (u - 1, m.saturating_sub(t)))
         } else {
             let inner: Vec<std::ops::Range<usize>> = ranges.iter().map(|r| r.start * s..r.end * s).collect();
             let x = pad_dim(x, 2, u - 1, m.saturating_sub(t));
@@ -1386,6 +1461,39 @@ mod general_tests {
 
     /// Int8 is a property of the shared conv: calibrate, quantise, and the
     /// output stays near float; release returns the float path.
+    /// Settled in int8, a conv and its experts' copies hold no floats; back
+    /// in full precision they compute what they did.
+    #[test]
+    fn floats_leave_and_come_back() {
+        use crate::auto::QuantSite;
+        let w = t3(&rand(8 * 8 * 3, 5), [8, 8, 3]);
+        let x = t3(&rand(8 * 40, 6), [1, 8, 40]);
+        let spec = ConvSpec::new(3).with_pad(Pad::Same);
+        let again = w.clone();
+        let mut c = Conv::new(w.clone(), None, spec).with_reload(std::sync::Arc::new(move || Ok(again.clone())));
+        let copy = c.shallow();
+        let full = vec3(c.forward(x.clone()));
+        c.settle();
+        assert!(c.holds_floats(), "still used in full precision");
+        c.quantise(None).unwrap();
+        let int8 = vec3(c.forward(x.clone()));
+        c.settle();
+        assert!(!c.holds_floats() && !copy.holds_floats());
+        assert_eq!(vec3(c.forward(x.clone())), int8);
+        assert_eq!(vec3(c.weight()), vec3(w.clone()));
+        assert!(!c.holds_floats(), "a look does not bring them back");
+        c.quantise(None).unwrap();
+        assert_eq!(vec3(c.forward(x.clone())), int8);
+        c.release();
+        assert_eq!(vec3(c.forward(x)), full);
+        assert!(copy.holds_floats());
+        // Without a way to read them again they stay.
+        let mut c = Conv::new(w, None, spec);
+        c.quantise(None).unwrap();
+        c.settle();
+        assert!(c.holds_floats());
+    }
+
     #[test]
     fn int8_quant_site_round_trip() {
         use crate::auto::QuantSite;

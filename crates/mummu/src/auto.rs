@@ -40,6 +40,9 @@ pub trait QuantSite: Send {
     }
     /// Back to full precision (keeps the calibration).
     fn release(&mut self);
+    /// The choices are made: let go of what the form in use does not read,
+    /// where it can be had again.
+    fn settle(&mut self) {}
 }
 
 /// A model's sample output, by kind: decides how [`tune`] judges whether an
@@ -3426,6 +3429,9 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
         set(&Arc::new(pool_of_with(&ranked, n, !normal)?));
     }
     redoing(redo, || tune_knobs_with(m, Some(&on), reference))?;
+    m.quant_sites().into_iter().for_each(|(_, s)| s.settle());
+    crate::eval::forget_asr();
+    crate::flex::give_back();
     // Borrowed picks serve until the background has gone over them.
     let waits = bg.is_none() && background_pending(&m.weights_id()) && borrowed(&m.weights_id());
     Ok(if waits { Tuned::Deferred } else { Tuned::Done })

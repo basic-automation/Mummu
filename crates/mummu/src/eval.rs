@@ -69,12 +69,25 @@ pub fn whisper_dir() -> Option<PathBuf> {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Projects/whisper-tiny.en")).and_then(ok))
 }
 
-/// The process's Whisper (loaded once on the CPU), or `None` when no
-/// checkpoint is found or it fails to load. `MUMMU_ASR=off` disables it.
+/// [`asr`]'s; `None`: not looked for yet.
+static ASR: Mutex<Option<Option<Arc<Whisper>>>> = Mutex::new(None);
+
+/// Let go of [`asr`]'s Whisper (~170 MiB) once a tune is over; the next
+/// caller loads it again. Whoever still holds it keeps it.
+pub(crate) fn forget_asr() {
+    let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if matches!(*w, Some(Some(_))) {
+        *w = None;
+    }
+}
+
+/// The process's Whisper (loaded on the CPU, kept until a tune ends), or
+/// `None` when no checkpoint is found or it fails to load. `MUMMU_ASR=off`
+/// disables it.
 #[must_use]
 pub fn asr() -> Option<Arc<Whisper>> {
-    static W: OnceLock<Option<Arc<Whisper>>> = OnceLock::new();
-    W.get_or_init(|| {
+    let mut w = ASR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    w.get_or_insert_with(|| {
         if std::env::var("MUMMU_ASR").is_ok_and(|v| v == "off" || v == "0") {
             return None;
         }
