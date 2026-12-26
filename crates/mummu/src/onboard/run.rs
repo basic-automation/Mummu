@@ -1853,7 +1853,7 @@ fn token_ids(cx: &Exec<'_>, device: &Device) -> Tensor<2, Int> {
 }
 
 /// Do the always-on experts of `p` run in framed launches on `device`?
-fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
+pub(super) fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
     crate::nn::framed_gpu::on() && p.pool.framed() && p.pool.always(p.layer).iter().all(|a| crate::nn::framed_gpu::always_fits(a, device))
 }
 

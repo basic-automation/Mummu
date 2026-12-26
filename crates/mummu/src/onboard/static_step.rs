@@ -565,11 +565,18 @@ fn verdict_key(id: &str, cut: &str, device: &Device) -> String {
     format!("onboard-static-v9-{id}-{cut}{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint())
 }
 
+/// Where [`Launches`]' pick for a step with [`verdict_key`] `key` is saved.
+fn launches_key(key: &str) -> String {
+    format!("expert-launches-v1-{key}")
+}
+
 /// Drop the cached static-step verdict for `id` on `device`, so the next
 /// [`tune`] races again.
 pub fn forget(id: &str, device: &Device) {
     for cut in ["", "routed-", "parts-"] {
-        crate::persist::remove(&verdict_key(id, cut, device));
+        let key = verdict_key(id, cut, device);
+        crate::persist::remove(&launches_key(&key));
+        crate::persist::remove(&key);
     }
 }
 
@@ -590,6 +597,37 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
 /// experts on `device`?
 fn route_open(g: &Graph, device: &Device) -> bool {
     g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().route.plain().is_some() && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())))
+}
+
+/// Every expert pool's decode launches ([`crate::nn::ExpertPool::set_framed`]).
+fn set_framed(g: &Graph, on: bool) {
+    for n in &g.nodes {
+        if let Block::Experts(p) = &n.block {
+            p.pool.set_framed(on);
+        }
+    }
+}
+
+/// Has a layer of `g` that runs whole on `device` framed launches for its
+/// experts?
+fn can_frame(g: &Graph, device: &Device) -> bool {
+    g.nodes.iter().any(|n| {
+        matches!(&n.block, Block::Experts(p) if (p.routed.is_none() || p.pool.routes_on_device(p.layer, device)) && super::run::framed_here(p, device))
+    })
+}
+
+/// The race of a recorded step's expert launches, framed against separate.
+/// It is timed on the recorded step because only there do they cost what
+/// they cost: an ordinary one pays for submitting each, and the kernels'
+/// first runs, with races of their own, belong to neither.
+#[derive(Debug, Default)]
+struct Launches {
+    decided: bool,
+    warmed: bool,
+    tried: u64,
+    /// Per-token seconds of the finished pairs.
+    apart: Vec<f64>,
+    framed: Vec<f64>,
 }
 
 /// Have the race of where `g`'s routed layers route
@@ -656,6 +694,9 @@ pub struct Tuning {
     c: Vec<f64>,
     /// The last pair's text and both arms' tokens after it.
     last: (Vec<u32>, Vec<u32>, Vec<u32>),
+    launches: Launches,
+    /// The captured step was on already: only its launches are raced.
+    on: bool,
 }
 
 /// Why a piece ended early.
@@ -689,7 +730,10 @@ impl Tuning {
                 settle_routes(g, prompt, device);
             }
             g.static_on.store(on, Ordering::Relaxed);
-            return Ok(StaticVerdict { on, tok_s: None, cached: true });
+            let framed = crate::persist::read(&launches_key(&key)).map(|v| v.trim() == "1");
+            set_framed(g, framed.unwrap_or(true));
+            let open = on && framed.is_none() && crate::nn::kquant_gpu::supported(device) && g.nodes.iter().any(|n| matches!(n.block, Block::Experts(_)));
+            return if open { Err(Self::new(key, ledger, prompt, steps, device, true)) } else { Ok(StaticVerdict { on, tok_s: None, cached: true }) };
         }
         g.static_on.store(true, Ordering::Relaxed);
         let ok = g.static_ok(device);
@@ -699,7 +743,11 @@ impl Tuning {
             return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
         }
         eprintln!("[mummu] static decode step: racing ordinary vs captured");
-        Err(Self {
+        Err(Self::new(key, ledger, prompt, steps, device, false))
+    }
+
+    fn new(key: String, ledger: Ledger, prompt: &[u32], steps: usize, device: &Device, on: bool) -> Self {
+        Self {
             key,
             ledger,
             prompt: prompt.to_vec(),
@@ -710,12 +758,60 @@ impl Tuning {
             d: Vec::new(),
             c: Vec::new(),
             last: Default::default(),
-        })
+            launches: Launches::default(),
+            on,
+        }
+    }
+
+    /// One piece of the race of the experts' launches ([`Launches`]). The
+    /// layers are framed whenever it returns undecided.
+    fn race_launches(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<(), Halt> {
+        use crate::capture::StepMode::Captured;
+        const PAIRS: std::ops::RangeInclusive<usize> = 3..=7;
+        if !can_frame(g, &self.device) {
+            self.launches.decided = true;
+            return Ok(());
+        }
+        let text = self.text(g, self.launches.tried, stop)?;
+        let first = self.launches.tried % 2 == 0;
+        let mut s = [None; 2];
+        for framed in [first, !first] {
+            set_framed(g, framed);
+            let r = self.marginal(g, &text, Captured, stop);
+            set_framed(g, true);
+            let (ids, t) = r?;
+            // As in `piece`: too few tokens to time.
+            s[usize::from(framed)] = (ids.len() >= 4 * self.steps).then_some(t);
+        }
+        let l = &mut self.launches;
+        // Each once untimed: its kernels are compiled and raced there.
+        if !l.warmed {
+            l.warmed = true;
+            return Ok(());
+        }
+        l.tried += 1;
+        if let [Some(apart), Some(framed)] = s {
+            l.apart.push(apart);
+            l.framed.push(framed);
+        }
+        let r = Race::judge(&l.apart, &l.framed, 0.01);
+        if l.framed.len() >= *PAIRS.end() || (l.framed.len() >= *PAIRS.start() && r.resolved) {
+            let framed = r.captured_wins();
+            crate::persist::write(&launches_key(&self.key), if framed { "1" } else { "0" });
+            set_framed(g, framed);
+            l.decided = true;
+            eprintln!("[mummu] expert launches of the recorded step: separate {:.1} tok/s, framed {:.1} tok/s over {} texts -> {}", 1.0 / r.d_med, 1.0 / r.c_med, r.pairs, if framed { "framed" } else { "separate" });
+        } else if l.tried >= 3 * *PAIRS.end() as u64 {
+            // Nothing to time them on: framed, and raced by the next load.
+            l.decided = true;
+        }
+        Ok(())
     }
 
     /// Start over: `g`'s weights moved, so what was timed no longer holds.
     pub fn restart(&mut self) {
         self.warmed = false;
+        self.launches = Launches::default();
         self.seed = 0;
         self.d.clear();
         self.c.clear();
@@ -724,14 +820,15 @@ impl Tuning {
     /// Run the next piece: the warm-up, one pair, or the judgement. `None`:
     /// there is more to do. `stop` is asked at every token; once it says so
     /// the piece is dropped, to be run again, and the finished pairs stay.
-    /// `g` is on the ordinary step whenever this returns without a verdict.
+    /// `g` is on the ordinary step whenever this returns without a verdict,
+    /// unless a saved one had the captured step on.
     ///
     /// # Errors
     /// A decode fails: the step stays off and nothing is cached.
     pub fn advance(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<Option<StaticVerdict>, String> {
         g.static_on.store(true, Ordering::Relaxed);
         let r = self.piece(g, stop);
-        if !matches!(r, Ok(Some(_))) {
+        if !matches!(r, Ok(Some(_))) && !self.on {
             g.static_on.store(false, Ordering::Relaxed);
         }
         match r {
@@ -822,6 +919,10 @@ impl Tuning {
             self.marginal(g, &first, Captured, stop)?;
             self.warmed = true;
             return Ok(None);
+        }
+        if !self.launches.decided {
+            self.race_launches(g, stop)?;
+            return Ok((self.on && self.launches.decided).then_some(StaticVerdict { on: true, tok_s: None, cached: true }));
         }
         let done = self.d.len() >= MAX_PAIRS || (self.d.len() >= MIN_PAIRS && Race::judge(&self.d, &self.c, NOISE_FLOOR).resolved);
         if !done && self.seed < 3 * MAX_PAIRS as u64 {
@@ -1018,6 +1119,8 @@ mod race_tests {
             d: Vec::new(),
             c: Vec::new(),
             last: Default::default(),
+            launches: Launches::default(),
+            on: false,
         }
     }
 
