@@ -30,15 +30,17 @@
 //! quarter of free VRAM on a card), evicting least recently used entries.
 //!
 //! Chosen by auto, not assumed: a store starts out judging. Its first
-//! [`JUDGE_HITS`] hits each run the prompt twice more, whole (the reference) and
-//! resumed. A hit passes by the rule every choice that rounds follows: the
+//! [`JUDGE_HITS`] hits each run the prompt twice more, from its start as
+//! the kept state was read (the reference) and resumed. A hit passes by the rule every choice that rounds follows: the
 //! resume's perplexity loss (its KL to the reference) is inside
 //! [`crate::auto::QUALITY_BUDGET`], and it gains more time than it loses
 //! quality; one over the budget rejects reuse for the store (until it is
-//! cleared). The request itself is answered by a whole prefill meanwhile. A
-//! resume used to be held to the KL of one other chunking of the same prompt
-//! instead: a coin toss between two draws of rounding noise, lost for good by
-//! any model whose arms change between runs. All hits passing accepts reuse,
+//! cleared). The request itself is answered by a whole prefill meanwhile. The
+//! reference has the kept state's pieces, and its experts at the same places
+//! ([`crate::nn::moe::lent_as`]), because some models magnify rounding:
+//! Qwen4-35B moves by a KL of 0.003 to 0.046 with where a prompt is cut and by
+//! 0.05 with where its experts ran, kept state or not. That rejected states
+//! that were right. All hits passing accepts reuse,
 //! for the weights on this machine where the store knows them
 //! ([`Store::of`]). `MUMMU_AUTO=off` turns reuse off with the rest of auto.
 //!
@@ -78,11 +80,20 @@ pub const MAX_POINTS: usize = 8;
 /// no bytes still cannot grow the store without bound).
 const MAX_ENTRIES: usize = 32;
 
+/// A state and how the prompt was read into it.
+#[derive(Clone)]
+pub struct Kept<C> {
+    cache: C,
+    /// Where each piece ended, and the way its experts went
+    /// ([`crate::nn::moe::way_lent`]).
+    pieces: Vec<(usize, Option<usize>)>,
+}
+
 struct Entry<C> {
     /// The tokens the cache positions stand for (`points` index into it).
     tokens: Vec<u32>,
     /// `(position, state holding exactly [0, position))`, ascending.
-    points: Vec<(usize, C)>,
+    points: Vec<(usize, Kept<C>)>,
     used: u64,
     bytes: u64,
 }
@@ -118,11 +129,11 @@ impl<C: Send + 'static> Shelf for Entries<C> {
 
 /// The points of a prompt still being read. The last is the state it is read
 /// into, which stays whatever is dropped here.
-struct Taken<C>(Vec<(usize, C)>);
+struct Taken<C>(Vec<(usize, Kept<C>)>);
 
 impl<C: SpecCache + Send + 'static> Shelf for Taken<C> {
     fn bytes(&self, _: bool) -> u64 {
-        self.0.iter().rev().skip(1).map(|(_, c)| c.bytes()).sum()
+        self.0.iter().rev().skip(1).map(|(_, c)| c.cache.bytes()).sum()
     }
 
     fn drop_oldest(&mut self, _: bool) -> bool {
@@ -188,6 +199,7 @@ struct Saved {
 pub struct Resume<C> {
     pub at: usize,
     pub cache: C,
+    pieces: Vec<(usize, Option<usize>)>,
 }
 
 fn common(a: &[u32], b: &[u32]) -> usize {
@@ -255,7 +267,7 @@ impl Store {
         if !self.flex && !off && !truncatable {
             shelve(true, &points);
         }
-        Recorder { off, interval: point_interval(len, chunk), truncatable, cut, points, of: PhantomData }
+        Recorder { off, interval: point_interval(len, chunk), truncatable, cut, points, pieces: Vec::new(), of: PhantomData }
     }
 
     /// `prompt` parts from a kept one before that one's end: when it ends in
@@ -304,11 +316,30 @@ impl Store {
     /// Judge one hit (see the module docs) and fold it into the verdict.
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
         let chunk = crate::decode::prefill_chunk_len();
+        // Read as the kept state was, in the same pieces with the experts at
+        // the same places: how those round is no fault of that state.
         let t = Instant::now();
-        let full = prefill(model, prompt, 0, model.new_cache(), chunk, device);
-        let t_full = t.elapsed();
+        let mut fresh = model.new_cache();
+        let mut done = 0;
+        let rest = (1..).map(|n| (n * chunk.max(1), None));
+        for (end, way) in r.pieces.iter().copied().chain(rest) {
+            let end = end.min(r.at);
+            if end > done {
+                crate::nn::moe::lent_as(way, || model.forward_advance(&prompt[done..end], done, &mut fresh, device));
+                done = end;
+            }
+            if done == r.at {
+                break;
+            }
+        }
+        let _ = Device::sync(device);
+        // The whole prompt at that speed: a request that reads it has no cut.
+        let t_full = t.elapsed().mul_f64(prompt.len() as f64 / r.at as f64);
+        let _ = crate::nn::moe::way_lent();
+        let full = prefill(model, prompt, r.at, fresh, chunk, device);
+        let way = crate::nn::moe::way_lent();
         let t = Instant::now();
-        let resumed = prefill(model, prompt, r.at, r.cache, chunk, device);
+        let resumed = crate::nn::moe::lent_as(way, || prefill(model, prompt, r.at, r.cache, chunk, device));
         let t_resumed = t.elapsed();
         let (kl_r, same) = kl(&full, &resumed);
         let pass = passes(kl_r, t_full.as_secs_f64(), t_resumed.as_secs_f64());
@@ -381,7 +412,7 @@ impl Store {
                 for (j, (pos, c)) in e.points.iter().enumerate() {
                     let at = if *pos <= lcp {
                         *pos
-                    } else if c.can_truncate() {
+                    } else if c.cache.can_truncate() {
                         lcp
                     } else {
                         continue;
@@ -398,15 +429,16 @@ impl Store {
             let extends = common(&e.tokens, prompt) == e.tokens.len();
             let (pos, c) = &e.points[j];
             let pos = *pos;
-            let mut cache = if take && extends && c.can_truncate() {
-                es.list.swap_remove(i).points.swap_remove(j).1
+            let pieces = c.pieces.clone();
+            let mut cache = if take && extends && c.cache.can_truncate() {
+                es.list.swap_remove(i).points.swap_remove(j).1.cache
             } else {
-                c.snapshot()
+                c.cache.snapshot()
             };
             if pos > at {
                 cache.truncate_to(at);
             }
-            Some(Resume { at, cache })
+            Some(Resume { at, cache, pieces })
         })
     }
 
@@ -414,14 +446,14 @@ impl Store {
     /// Entries the new one covers (their tokens a prefix of `tokens`, every
     /// point of theirs reproducible from the new one) are replaced; the
     /// least recently used go until the store fits its budget.
-    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], mut points: Vec<(usize, C)>) {
+    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], mut points: Vec<(usize, Kept<C>)>) {
         points.retain(|(p, _)| *p > 0 && *p <= tokens.len());
         if points.is_empty() {
             return;
         }
         points.sort_by_key(|(p, _)| *p);
         self.with::<C, _>(|es| {
-            let truncatable = points.iter().all(|(_, c)| c.can_truncate());
+            let truncatable = points.iter().all(|(_, c)| c.cache.can_truncate());
             // Merge entries this one extends: their points stay valid for it.
             let mut i = 0;
             while i < es.list.len() {
@@ -448,7 +480,7 @@ impl Store {
                     .unwrap_or(0);
                 points.remove(k);
             }
-            let bytes = points.iter().map(|(_, c)| c.bytes()).sum();
+            let bytes = points.iter().map(|(_, c)| c.cache.bytes()).sum();
             es.clock += 1;
             es.list.push(Entry { tokens: tokens.to_vec(), points, used: es.clock, bytes });
         });
@@ -547,13 +579,15 @@ pub struct Recorder<C> {
     /// Where the next request is expected to part from this one.
     cut: Option<usize>,
     points: Arc<Shelved>,
+    /// How the prompt was read so far ([`Kept`]).
+    pieces: Vec<(usize, Option<usize>)>,
     of: PhantomData<fn(C)>,
 }
 
 impl<C: SpecCache + Send + 'static> Recorder<C> {
     /// The points taken, less those dropped for room.
     #[must_use]
-    pub fn points(self) -> Vec<(usize, C)> {
+    pub fn points(self) -> Vec<(usize, Kept<C>)> {
         let taken = self.points.lock().unwrap_or_else(PoisonError::into_inner).take();
         taken.and_then(|b| (b as Box<dyn Any>).downcast::<Taken<C>>().ok()).map_or_else(Vec::new, |t| t.0)
     }
@@ -567,11 +601,12 @@ impl<C: SpecCache + Send + 'static> Recorder<C> {
 
     /// The prefill reached `done` (a chunk boundary, `end` the prompt end).
     pub fn at(&mut self, done: usize, end: usize, cache: &C) {
+        self.pieces.push((done, crate::nn::moe::way_lent()));
         if !self.off && (done == end || (!self.truncatable && (done.is_multiple_of(self.interval) || self.cut == Some(done)))) {
             let mut g = self.points.lock().unwrap_or_else(PoisonError::into_inner);
             let b = g.get_or_insert_with(|| Box::new(Taken::<C>(Vec::new())));
             if let Some(t) = (&mut **b as &mut dyn Any).downcast_mut::<Taken<C>>() {
-                t.0.push((done, cache.snapshot()));
+                t.0.push((done, Kept { cache: cache.snapshot(), pieces: self.pieces.clone() }));
             }
         }
     }
@@ -632,6 +667,68 @@ mod tests {
         }
     }
 
+    /// Reads a prompt as a model that magnifies rounding does: its logits
+    /// depend on the tokens and, as much, on where they were cut.
+    struct Cuts;
+    #[derive(Clone)]
+    struct CutState(Vec<u32>, Vec<usize>);
+    impl SpecCache for CutState {
+        fn can_truncate(&self) -> bool {
+            false
+        }
+        fn truncate_to(&mut self, _: usize) {}
+        fn snapshot(&self) -> Self {
+            self.clone()
+        }
+    }
+    impl CausalLm for Cuts {
+        type Cache = CutState;
+        fn new_cache(&self) -> CutState {
+            CutState(Vec::new(), Vec::new())
+        }
+        fn forward(&self, ids: &[u32], past: usize, c: &mut CutState, d: &Device) -> burn::tensor::Tensor<2> {
+            assert_eq!(past, c.0.len());
+            std::thread::sleep(std::time::Duration::from_micros(200 * ids.len() as u64));
+            c.0.extend(ids);
+            c.1.push(ids.len());
+            let of = |n: u32| (n % 7) as f32;
+            let cuts: usize = c.1.iter().map(|n| n * n).sum();
+            burn::tensor::Tensor::from_floats([[of(c.0.iter().sum()), of(c.0[c.0.len() / 2]), of(cuts as u32)]], d)
+        }
+        fn is_eos(&self, _: u32) -> bool {
+            false
+        }
+    }
+
+    /// A kept state is held to a prompt cut where it was cut: a right one is
+    /// taken however much a cut alone moves the model, a wrong one is not.
+    #[test]
+    fn a_cut_is_not_held_against_the_kept_state() {
+        let d = crate::backend::cpu_device();
+        let prompt: Vec<u32> = (0..100).map(|i| i * 5 + 3).collect();
+        let read = |ids: &[u32], cuts: &[usize]| {
+            let (mut c, mut at) = (Cuts.new_cache(), 0);
+            for &end in cuts {
+                Cuts.forward_advance(&ids[at..end], at, &mut c, &d);
+                at = end;
+            }
+            (Cuts.forward(&ids[at..], at, &mut c, &d).into_data().try_into_vec::<f32>().unwrap(), c)
+        };
+        let (moved, _) = kl(&read(&prompt, &[]).0, &read(&prompt, &[90]).0);
+        assert!(moved.exp_m1() > crate::auto::QUALITY_BUDGET, "a cut moves this model: {moved}");
+        let s = store();
+        for n in 1..=JUDGE_HITS {
+            s.judge(&Cuts, &prompt, Resume { at: 90, cache: read(&prompt[..90], &[40]).1, pieces: vec![(40, None), (90, None)] }, &d);
+            let want = if n == JUDGE_HITS { Verdict::Accepted } else { Verdict::Judging { passed: n } };
+            assert_eq!(s.verdict(), want);
+        }
+        let mut other = prompt.clone();
+        other[50] += 1;
+        let s = store();
+        s.judge(&Cuts, &prompt, Resume { at: 90, cache: read(&other[..90], &[]).1, pieces: vec![(90, None)] }, &d);
+        assert_eq!(s.verdict(), Verdict::Rejected);
+    }
+
     /// Prompts go over in the pieces the model takes, unless states are kept on
     /// the way: those stay as close together as they were.
     #[test]
@@ -657,6 +754,10 @@ mod tests {
         assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, usual));
     }
 
+    fn keep<C: SpecCache + Send + 'static>(s: &Store, tokens: &[u32], points: Vec<(usize, C)>) {
+        s.keep(tokens, points.into_iter().map(|(p, cache)| (p, Kept { cache, pieces: Vec::new() })).collect());
+    }
+
     fn store() -> Store {
         Store::with_flex(true)
     }
@@ -664,7 +765,7 @@ mod tests {
     #[test]
     fn truncatable_resumes_at_the_common_prefix() {
         let s = store();
-        s.keep(&[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
+        keep(&s, &[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 9, 9]).expect("shared prefix");
         assert_eq!((r.at, r.cache.len), (3, 3));
         // Never the whole prompt: the last token must run.
@@ -676,7 +777,7 @@ mod tests {
     #[test]
     fn recurrent_resumes_from_the_nearest_point_before() {
         let s = store();
-        s.keep(&[1, 2, 3, 4, 5, 6], vec![(2, Toy { len: 2, trunc: false }), (4, Toy { len: 4, trunc: false }), (6, Toy { len: 6, trunc: false })]);
+        keep(&s, &[1, 2, 3, 4, 5, 6], vec![(2, Toy { len: 2, trunc: false }), (4, Toy { len: 4, trunc: false }), (6, Toy { len: 6, trunc: false })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 4, 5, 0, 0]).expect("shared");
         assert_eq!(r.at, 4);
         let r = s.resume::<Toy>(&[1, 2, 3, 4, 5, 6, 7]).expect("extends");
@@ -686,8 +787,8 @@ mod tests {
     #[test]
     fn an_extending_entry_replaces_the_one_it_covers() {
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
-        s.keep(&[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
     }
 
@@ -702,12 +803,12 @@ mod tests {
     #[test]
     fn a_taken_entry_is_replaced_by_the_extending_keep() {
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 4]).expect("extends");
         assert_eq!(r.at, 3);
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 0);
         // A diverging prompt copies instead: the entry stays.
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
         let _ = s.resume::<Toy>(&[1, 2, 9]).expect("shared");
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
     }
@@ -741,8 +842,8 @@ mod tests {
     fn kept_states_go_oldest_first() {
         let toy = |len| Toy { len, trunc: false };
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, toy(3))]);
-        s.keep(&[4, 5, 6], vec![(3, toy(3))]);
+        keep(&s, &[1, 2, 3], vec![(3, toy(3))]);
+        keep(&s, &[4, 5, 6], vec![(3, toy(3))]);
         let left = |s: &Store| s.with::<Toy, _>(|es| es.list.iter().map(|e| e.tokens[0]).collect::<Vec<_>>());
         let go = |s: &Store, newest| s.inner.lock().unwrap().as_mut().unwrap().drop_oldest(newest);
         assert!(go(&s, false));
@@ -753,7 +854,7 @@ mod tests {
         let mut r = s.recorder(5, 2, &toy(0));
         [2, 4, 5].into_iter().for_each(|n| r.at(n, 5, &toy(n)));
         while r.points.lock().unwrap().as_mut().unwrap().drop_oldest(true) {}
-        assert_eq!(r.points(), [(5, toy(5))]);
+        assert_eq!(r.points().into_iter().map(|(p, k)| (p, k.cache)).collect::<Vec<_>>(), [(5, toy(5))]);
     }
 
     /// A chat whose history writes another opening than the one a reply was
