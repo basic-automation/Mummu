@@ -116,10 +116,10 @@ fn keep_all_is_bit_exact_with_the_dense_ffn() {
         let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
         let a = host(r.forward(&prompt, 0, &mut ca, &device));
         let b = host(g.forward(&prompt, 0, &mut cb, &device));
-        assert_eq!(a, b, "prefill logits differ");
+        crate::flex::assert_same(&a, &b, "prefill logits");
         let a = host(r.forward(&[42], 5, &mut ca, &device));
         let b = host(g.forward(&[42], 5, &mut cb, &device));
-        assert_eq!(a, b, "decode logits differ");
+        crate::flex::assert_same(&a, &b, "decode logits");
     };
     exact(&g);
     super::moe::partition(&mut g, "", 2);

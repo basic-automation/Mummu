@@ -212,7 +212,7 @@ mod tests {
                 .reshape([1, 2, 4]);
         let s = mlp.forward(single).into_data().try_to_vec::<f32>().unwrap();
         let d = mlp.forward(double).into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(s.as_slice(), &d[..4]);
-        assert_eq!(s.as_slice(), &d[4..]);
+        crate::flex::assert_same(&s, &d[..4], "first row");
+        crate::flex::assert_same(&s, &d[4..], "second row");
     }
 }

@@ -3336,8 +3336,8 @@ mod tests {
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
-        assert_eq!(s.as_slice(), &d[..HIDDEN]);
-        assert_eq!(s.as_slice(), &d[HIDDEN..]);
+        crate::flex::assert_same(&s, &d[..HIDDEN], "first row");
+        crate::flex::assert_same(&s, &d[HIDDEN..], "second row");
     }
 
     #[test]

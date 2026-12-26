@@ -1760,8 +1760,7 @@ mod tests {
 
     #[test]
     fn vendor_driver_present_returns_true_for_known_vendor_on_this_box() {
-        // This box has an NVIDIA GPU, so cuda driver must be present.
-        assert!(vendor_driver_present("cuda"), "nvidia driver should be present on this box");
+        assert_eq!(vendor_driver_present("cuda"), std::path::Path::new("/sys/module/nvidia").exists());
     }
 
     #[test]
@@ -1774,6 +1773,10 @@ mod tests {
     #[test]
     fn nvidia_driver_version_reads_version_on_nvidia_box() {
         let v = nvidia_driver_version();
+        if !std::path::Path::new("/sys/module/nvidia").exists() {
+            assert!(v.is_none());
+            return;
+        }
         assert!(v.is_some(), "nvidia driver version should be readable on this box");
         let v = v.unwrap();
         assert!(!v.is_empty(), "driver version must be non-empty");
