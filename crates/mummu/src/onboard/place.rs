@@ -2577,8 +2577,8 @@ mod tests {
     }
 
     /// Experts that change places every few steps, their bytes on the way
-    /// beside the recorded steps, answer as the model does with none on the
-    /// card; and they take no more of the card the longer it goes on.
+    /// beside the recorded steps, answer as those that stay where they are;
+    /// and they take no more of the card the longer it goes on.
     #[test]
     #[ignore = "needs a CUDA device"]
     #[cfg(feature = "cuda")]
@@ -2630,9 +2630,17 @@ mod tests {
             }
             (out, sets.len(), st.kept.cuts())
         };
-        split(g, 0);
-        let (want, _, _) = run(g, 400);
         split(g, units / 2);
+        // The same split with nobody moving, as a run at home costs no more.
+        // Not the model at home: the host rounds otherwise than the card, and
+        // of 400 steps one was 6% apart for that, whoever moved.
+        let moving = |g: &mut Graph, on: bool| {
+            with(g, |_, st| st.rates.iter_mut().for_each(|r| r.mixed[2] = if on { 1e-3 } else { r.mixed[1] }));
+        };
+        moving(g, false);
+        let (want, sets, _) = run(g, 400);
+        assert_eq!(sets, 1, "nobody moves");
+        moving(g, true);
         let near = |got: &[Vec<f32>]| {
             for (i, (a, b)) in got.iter().zip(&want).enumerate() {
                 let peak = b.iter().fold(0f32, |m, v| m.max(v.abs()));
