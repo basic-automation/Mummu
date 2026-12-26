@@ -1984,7 +1984,7 @@ mod chunk_tests {
                 let mut c = g.fresh_cache();
                 run(&mut c);
                 // As a chat is kept: a snapshot, the cache itself gone.
-                let mut c = c.snapshot();
+                c = c.snapshot();
                 let (held, says) = (used() - before, c.bytes());
                 eprintln!("{} in pieces of {piece}: {held} bytes held, the state is {says}", t.name);
                 let mut last = used();
