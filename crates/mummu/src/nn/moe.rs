@@ -932,7 +932,7 @@ pub struct ExpertPool {
     /// is then bit-exact with the dense FFN: same weights, same summation
     /// order).
     always: Vec<std::sync::RwLock<Vec<AlwaysOn>>>,
-    /// The launches of a decode step auto picked ([`Self::set_framed`]).
+    /// The launches the race of the recorded step picked ([`Self::set_framed`]).
     apart: std::sync::atomic::AtomicBool,
     /// Per layer, how many leading units the whole weights cover (the near
     /// tier); the units after them are the far tier: clusters held on other
