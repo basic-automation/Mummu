@@ -89,12 +89,6 @@ pub struct Kept<C> {
     pieces: Vec<(usize, Option<usize>)>,
 }
 
-impl<C> From<C> for Kept<C> {
-    fn from(cache: C) -> Self {
-        Self { cache, pieces: Vec::new() }
-    }
-}
-
 struct Entry<C> {
     /// The tokens the cache positions stand for (`points` index into it).
     tokens: Vec<u32>,
@@ -452,8 +446,8 @@ impl Store {
     /// Entries the new one covers (their tokens a prefix of `tokens`, every
     /// point of theirs reproducible from the new one) are replaced; the
     /// least recently used go until the store fits its budget.
-    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], points: Vec<(usize, impl Into<Kept<C>>)>) {
-        let mut points: Vec<(usize, Kept<C>)> = points.into_iter().filter(|(p, _)| *p > 0 && *p <= tokens.len()).map(|(p, c)| (p, c.into())).collect();
+    pub fn keep<C: SpecCache + Send + 'static>(&self, tokens: &[u32], mut points: Vec<(usize, Kept<C>)>) {
+        points.retain(|(p, _)| *p > 0 && *p <= tokens.len());
         if points.is_empty() {
             return;
         }
@@ -760,6 +754,10 @@ mod tests {
         assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, usual));
     }
 
+    fn keep<C: SpecCache + Send + 'static>(s: &Store, tokens: &[u32], points: Vec<(usize, C)>) {
+        s.keep(tokens, points.into_iter().map(|(p, cache)| (p, Kept { cache, pieces: Vec::new() })).collect());
+    }
+
     fn store() -> Store {
         Store::with_flex(true)
     }
@@ -767,7 +765,7 @@ mod tests {
     #[test]
     fn truncatable_resumes_at_the_common_prefix() {
         let s = store();
-        s.keep(&[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
+        keep(&s, &[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 9, 9]).expect("shared prefix");
         assert_eq!((r.at, r.cache.len), (3, 3));
         // Never the whole prompt: the last token must run.
@@ -779,7 +777,7 @@ mod tests {
     #[test]
     fn recurrent_resumes_from_the_nearest_point_before() {
         let s = store();
-        s.keep(&[1, 2, 3, 4, 5, 6], vec![(2, Toy { len: 2, trunc: false }), (4, Toy { len: 4, trunc: false }), (6, Toy { len: 6, trunc: false })]);
+        keep(&s, &[1, 2, 3, 4, 5, 6], vec![(2, Toy { len: 2, trunc: false }), (4, Toy { len: 4, trunc: false }), (6, Toy { len: 6, trunc: false })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 4, 5, 0, 0]).expect("shared");
         assert_eq!(r.at, 4);
         let r = s.resume::<Toy>(&[1, 2, 3, 4, 5, 6, 7]).expect("extends");
@@ -789,8 +787,8 @@ mod tests {
     #[test]
     fn an_extending_entry_replaces_the_one_it_covers() {
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
-        s.keep(&[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3, 4, 5], vec![(5, Toy { len: 5, trunc: true })]);
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
     }
 
@@ -805,12 +803,12 @@ mod tests {
     #[test]
     fn a_taken_entry_is_replaced_by_the_extending_keep() {
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
         let r = s.resume::<Toy>(&[1, 2, 3, 4]).expect("extends");
         assert_eq!(r.at, 3);
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 0);
         // A diverging prompt copies instead: the entry stays.
-        s.keep(&[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
+        keep(&s, &[1, 2, 3], vec![(3, Toy { len: 3, trunc: true })]);
         let _ = s.resume::<Toy>(&[1, 2, 9]).expect("shared");
         assert_eq!(s.with::<Toy, _>(|e| e.list.len()), 1);
     }
@@ -844,8 +842,8 @@ mod tests {
     fn kept_states_go_oldest_first() {
         let toy = |len| Toy { len, trunc: false };
         let s = store();
-        s.keep(&[1, 2, 3], vec![(3, toy(3))]);
-        s.keep(&[4, 5, 6], vec![(3, toy(3))]);
+        keep(&s, &[1, 2, 3], vec![(3, toy(3))]);
+        keep(&s, &[4, 5, 6], vec![(3, toy(3))]);
         let left = |s: &Store| s.with::<Toy, _>(|es| es.list.iter().map(|e| e.tokens[0]).collect::<Vec<_>>());
         let go = |s: &Store, newest| s.inner.lock().unwrap().as_mut().unwrap().drop_oldest(newest);
         assert!(go(&s, false));
@@ -879,7 +877,7 @@ mod tests {
             }
             let points = r.points();
             let at: Vec<usize> = points.iter().map(|p| p.0).collect();
-            s.keep(p, points);
+            keep(&s, p, points);
             at
         };
         assert_eq!(read(&first), [5], "nothing known yet");
