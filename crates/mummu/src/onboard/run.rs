@@ -1079,13 +1079,13 @@ impl Graph {
                         p.pool.far_pending(p.layer, &xt)
                     };
                     match pending {
-                    None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
+                    None => p.pool.run_dense(p.layer, xt, None).expect("a layer has experts").reshape([b, tt, h]),
                     Some(pending) => {
                     let local = p.pool.run_always(p.layer, &xt).expect("a far tier sits beside whole weights");
                     if super::diag::lookahead_verify()
                         && let Some(resid) = &resid
                         && let Exec::Dynamic { ids, past, cache, pos, side, .. } = &mut *cx
-                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| m.block.dense().is_some()).map(|k| ni + 1 + k)
+                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| m.block.unrouted().is_some()).map(|k| ni + 1 + k)
                     {
                         // RADIAL LOOKAHEAD: the next layer's trunk on the
                         // near prefix, on scratch state, while the far tier

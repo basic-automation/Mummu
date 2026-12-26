@@ -34,8 +34,6 @@ pub enum Origin {
     /// Trained to imitate the original op; `score` is the gate's
     /// similarity (1.0 = indistinguishable on the gate's samples).
     Distilled { score: f32 },
-    /// A dense op split into experts/clusters; `score` as above.
-    Partitioned { score: f32 },
 }
 
 pub use crate::nn::{Gate, Rope};
@@ -60,8 +58,9 @@ pub enum AttnKind {
 
 /// A feed-forward layer of any model: a row of an [`ExpertPool`] (see
 /// [`super::moe`]). What every token runs are the row's always-on experts
-/// ([`ExpertPool::always`]): the whole of a dense layer, or any number shared
-/// beside the routed ones, each with or without a gate of its own. A
+/// ([`ExpertPool::always`]): any number shared beside the routed ones, each with
+/// or without a gate of its own, or the only one of a layer ahead of the routed
+/// layers. A
 /// partitioned pack's remote clusters are the row's far tier
 /// ([`ExpertPool::has_far`]).
 #[derive(Clone)]
@@ -359,7 +358,7 @@ impl Block {
 
     /// Its feed-forward layer, when that has none.
     #[must_use]
-    pub fn dense(&self) -> Option<&ExpertLayer> {
+    pub fn unrouted(&self) -> Option<&ExpertLayer> {
         if let Self::Experts(p) = self { p.routed.is_none().then_some(p) } else { None }
     }
 
@@ -678,7 +677,7 @@ impl Graph {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.block.dense().is_some())
+            .filter(|(_, n)| n.block.unrouted().is_some())
             .map(|(i, _)| i)
             .collect()
     }

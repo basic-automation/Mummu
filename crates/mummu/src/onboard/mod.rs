@@ -4,7 +4,7 @@
 //!    `nn` blocks (linear, GQA attention incl. bidirectional / output-gate,
 //!    Gated `DeltaNet`, `SwiGLU`, `MoE`/expert pool, short conv, norms,
 //!    embedding, head, elementwise), each with its [`Origin`] (exact /
-//!    distilled / partitioned + score).
+//!    distilled).
 //! 2. [`features`] — what a language model is made of, read off its header;
 //!    [`build`] turns that into a graph over some [`weights`].
 //!    One path for every architecture: names appear in [`arch`] alone. An
@@ -12,8 +12,8 @@
 //! 3. [`run`] — the one runner over a graph, with per-node state (KV,
 //!    `DeltaNet`, conv); a [`Graph`] is a [`crate::models::CausalLm`]
 //!    (speculative rollback included).
-//! 4. [`moe`] — every dense FFN converted to experts on onboarding; the
-//!    expert pool is the only FFN path (keep-all exact).
+//! 4. [`moe`] — the expert pool is the only feed-forward path. Only mixtures
+//!    of experts are run: [`mixture`] refuses every other model.
 //! 5. [`layers`] — every conv, transposed conv, LSTM and projection
 //!    converted to experts the same way (Kokoro's layers, any model's).
 
@@ -27,6 +27,7 @@ pub mod ir;
 pub mod knobs;
 pub mod layers;
 pub mod moe;
+mod mixture;
 pub mod mtp;
 pub mod parts;
 mod pieces;
@@ -41,6 +42,7 @@ pub mod teacher;
 pub mod run;
 pub mod weights;
 
+pub(crate) use mixture::check_pack;
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
 pub use run::{GraphCache, NodeState, PleState};
 

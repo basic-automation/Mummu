@@ -1842,20 +1842,11 @@ fn part_shared_picks(id: &str) {
     }
 }
 
-/// Units per layer a converted dense FFN is clustered into before its
-/// keep-fraction is tuned (whole quant blocks; keep-all is unchanged).
-pub const GRAPH_CLUSTERS: usize = 32;
-
-/// Tune a graph-runner language model (every converted dense model: qwen2,
-/// qwen3, lfm2, …): its converted FFNs are clustered
-/// ([`crate::onboard::moe::partition`], persisted per weights id — keep-all
-/// still runs each layer whole, bit-identical), then every knob
-/// [`pool_knobs`] offers for the pool is tuned through the standard text
-/// judge, then speculation's lossy acceptance
+/// Tune a language model's graph: every knob it is offered ([`graph_knobs`])
+/// through the standard text judge, then speculation's lossy acceptance
 /// ([`crate::spec::tune_acceptance`]) and lazy verify head
 /// ([`crate::spec::tune_lazy_head`]). What each of them loses comes out of
-/// one budget ([`crate::ledger`]). A graph without a converted pool has
-/// no knobs to tune.
+/// one budget ([`crate::ledger`]).
 ///
 /// # Errors
 /// The sample fails.
@@ -3213,11 +3204,9 @@ fn tune_graph_knobs(
 /// - native k-quant weights, float linears: their precision;
 /// - work on the host: its kernels' switches, the fused recurrence only with
 ///   a `DeltaNet`;
-/// - routed layers: their pool's ([`pool_knobs`], with the top-k);
-/// - dense layers: their pool's, clustered first so that a keep-fraction has
-///   units to drop.
+/// - routed layers: their pool's ([`pool_knobs`], with the top-k).
 pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &burn::tensor::Device) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
-    use crate::onboard::{Block, moe};
+    use crate::onboard::Block;
     // Precision first: the other knobs then race on the weights that will
     // actually run. Float linears (an f32 / bf16 checkpoint's) may go to Q8
     // or Q4 at load, judged like any lossy knob; those of a file that stores
@@ -3241,24 +3230,6 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
     let routed = graph.nodes.iter().find_map(|n| n.block.routed().map(|r| (Arc::clone(&r.pool), r.way().top_k)));
     if let Some((pool, k)) = routed {
         knobs.extend(pool_knobs(&pool, Some(k), device));
-    }
-    // Clusters are whole quant blocks: an FFN that is not made of them stays
-    // one unit per layer. So does one of native k-quant blocks: they are only
-    // read whole ([`crate::nn::kquant::Site::forward_ranges`]), so a part of
-    // the layer takes as long as all of it, and choosing it comes on top.
-    let blocks = |w: &crate::nn::ExpertWeights| {
-        if [&w.gate, &w.up, &w.down].iter().any(|p| crate::nn::kquant::site(&p.id).is_some()) {
-            return false;
-        }
-        let width = w.gate.val().dims()[1];
-        width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
-    };
-    // Once: a graph whose knobs are raced again has its clusters.
-    if moe::ffn_pool(graph).is_some_and(|p| p.experts_per_layer() == 1 && p.num_layers() > 0 && (0..p.num_layers()).all(|l| matches!(&p.always(l)[..], [a] if blocks(&a.weights)))) {
-        moe::partition(graph, id, GRAPH_CLUSTERS);
-    }
-    if let Some(pool) = moe::ffn_pool(graph) {
-        knobs.extend(pool_knobs(&pool, None, device));
     }
     knobs
 }

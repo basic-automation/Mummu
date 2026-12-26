@@ -1,8 +1,7 @@
 //! The one builder: a model's [`Features`] and a [`Weights`] of its weights
 //! into a [`Graph`]. Trunk and draft layers, plain residuals and
 //! hyper-connected streams, every mixer and every feed-forward part go
-//! through the same few functions; a dense feed-forward part becomes a row
-//! of experts like a routed one.
+//! through the same few functions.
 
 use std::sync::Arc;
 
@@ -11,7 +10,6 @@ use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
 use burn::tensor::Tensor;
 
 use super::features::{Attention, CROSS_NORM, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
-use super::moe::PlainMlp;
 use super::ir::{AttnKind, Block, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, Routed, Slot, StateKind, Tag};
 use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
@@ -52,13 +50,13 @@ enum Mix {
     DeltaNet(GatedDeltaNet),
 }
 
-/// A layer's feed-forward part, loaded: the whole of a dense one, or a
-/// router (and the bias on its choice) with the experts every token runs, each
-/// with its gate.
+/// A layer's feed-forward part, loaded: a router (and the bias on its choice)
+/// with the experts every token runs, each with its gate; the only expert of a
+/// layer ahead of those; or an image tower's two matrices.
 #[derive(Clone)]
 enum Ffn {
-    Dense(SwiGluMlp),
-    Plain(PlainMlp),
+    Leading(SwiGluMlp),
+    Tower { up: Linear, down: Linear, act: Activation },
     Routed { router: Linear, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Param<Tensor<1>>> },
 }
 
@@ -227,8 +225,8 @@ impl Reader<'_> {
         };
         let cross = layer.cross.map(|a| Ok::<_, String>((self.residual_norm(&b(CROSS_NORM))?, self.projections(&b("cross_attn"), &a)?))).transpose()?;
         let ffn = match layer.ffn {
-            FeedForward::Dense { act, .. } => Ffn::Dense(self.mlp(l, "", act)?),
-            FeedForward::Plain { act, bias, .. } => Ffn::Plain(PlainMlp { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act }),
+            FeedForward::Leading { act, .. } => Ffn::Leading(self.mlp(l, "", act)?),
+            FeedForward::Tower { act, bias, .. } => Ffn::Tower { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act },
             FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
                 shared: shared
@@ -303,8 +301,7 @@ impl<'a> Write<'a> {
     }
 
     fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, tag: impl FnOnce() -> Tag) {
-        let origin = if block.dense().is_some() { Origin::Partitioned { score: 1.0 } } else { Origin::Exact };
-        let n = self.g.push(block, inputs, output, origin);
+        let n = self.g.push(block, inputs, output, Origin::Exact);
         if self.named {
             let tag = tag();
             if !tag.name.is_empty() {
@@ -356,7 +353,7 @@ impl<'a> Write<'a> {
     }
 
     /// Layer `li` over the residual.
-    fn layer(&mut self, li: usize, layer: &Layer, p: Parts, ffn: Block, ngram: Option<&Arc<PleInput>>) {
+    fn layer(&mut self, li: usize, layer: &Layer, p: Parts, ffn: Vec<Block>, ngram: Option<&Arc<PleInput>>) {
         let s = self.s;
         if let (Some(block), Some(input)) = (p.ngram, ngram) {
             let state = self.g.new_state(StateKind::Ple);
@@ -405,7 +402,11 @@ impl<'a> Write<'a> {
             self.quiet(Block::Add, &[s.res, s.out], s.res);
         }
         self.enter(&p.around, 1, li);
-        self.push(ffn, &[self.read()], s.out, || Tag::new(format!("ffn_out-{li}")));
+        let (mut from, last) = (self.read(), ffn.len() - 1);
+        for (i, block) in ffn.into_iter().enumerate() {
+            self.push(block, &[from], s.out, || Tag::new(if i == last { format!("ffn_out-{li}") } else { String::new() }));
+            from = s.out;
+        }
         self.leave(&p.around, 1, li);
         if let Some(rows) = p.rows {
             self.quiet(Block::LayerInput(rows), &[s.res, SIDE], s.out);
@@ -635,10 +636,9 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     for (li, layer) in x.layers.iter().enumerate() {
         let (p, f) = (parts.next().expect("one a block"), ffns.next().expect("one a block"));
         for pass in 1..x.passes {
-            let row = f.dense().ok_or("a layer run more than once is dense")?;
-            w.layer((pass - 1) + li * x.passes, layer, p.clone(), Block::Experts(row.clone()), None);
+            w.layer((pass - 1) + li * x.passes, layer, p.clone(), f.blocks(), None);
         }
-        w.layer(li * x.passes + x.passes - 1, layer, p, f, ngram.as_ref());
+        w.layer(li * x.passes + x.passes - 1, layer, p, f.blocks(), ngram.as_ref());
     }
     // The draft head: the trunk's, or its table as a matrix (a draft graph
     // has no token table to tie to).
@@ -660,18 +660,33 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
         w.quiet(Block::Features, &[], s.inp);
         w.quiet(Block::MtpInput(start), &[s.inp], s.res);
         let (p, f) = (parts.next().expect("the draft layer"), ffns.next().expect("the draft layer"));
-        w.layer(trunk, layer, p, f, None);
+        w.layer(trunk, layer, p, f.blocks(), None);
         g.mtp = Some(Arc::new(w.tail(last, shared.map(Head::Linear), true)?));
     }
     Ok(g)
 }
 
-/// Every block's feed-forward node. The routed layers' experts are the rows
-/// of one pool, the experts all its tokens share beside them; the
-/// dense ones become rows of another (the draft layer's of its own: the
-/// trunk's rows are the graph's feed-forward nodes one to one).
-fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Result<Vec<Block>, String> {
-    let trunk = x.layers.len();
+/// The nodes of a layer's feed-forward part.
+enum Fed {
+    Experts(ExpertLayer),
+    Tower { up: Linear, down: Linear, act: Activation },
+}
+
+impl Fed {
+    fn blocks(&self) -> Vec<Block> {
+        let linear = |l: &Linear| Block::Linear(super::layers::linear(l.clone(), super::layers::EXPERTS));
+        match self {
+            Self::Experts(e) => vec![Block::Experts(e.clone())],
+            Self::Tower { up, down, act } => vec![linear(up), Block::Act(*act), linear(down)],
+        }
+    }
+}
+
+/// Every block's feed-forward part. The routed layers' experts are the rows
+/// of one pool, the experts all its tokens share beside them. The layers ahead
+/// of them have nothing but such a shared expert, in a pool of their own: the
+/// rows of the first are what placement moves expert by expert.
+fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Result<Vec<Fed>, String> {
     let routed: Vec<usize> = x.blocks().filter(|(_, l)| matches!(l.ffn, FeedForward::Routed { .. })).map(|(l, _)| l).collect();
     let experts: Vec<usize> = x.blocks().filter_map(|(_, l)| if let FeedForward::Routed { experts, .. } = l.ffn { Some(experts) } else { None }).collect();
     let pool = match experts.first() {
@@ -683,27 +698,22 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             Some(Arc::new(super::moe::with_shared(rows, shared)))
         }
     };
-    let dense = |range: std::ops::Range<usize>| -> std::vec::IntoIter<ExpertLayer> {
-        let (mut mlps, mut folds) = (Vec::new(), Vec::new());
-        for l in range {
-            if let Ffn::Dense(m) = &parts[l].ffn {
-                let folded = x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(l)? }));
-                folds.push(folded.map(|f| f.on(&m.gate_proj.weight.val().device())));
-                mlps.push(m.clone());
-            }
+    let mut lead = Vec::new();
+    for (l, p) in parts.iter().enumerate() {
+        if let Ffn::Leading(m) = &p.ffn {
+            let folded = x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(l)? }));
+            lead.push((m.clone(), folded.map(|f| f.on(&m.gate_proj.weight.val().device()))));
         }
-        super::moe::convert_folded(&mlps, &folds).into_iter()
-    };
-    let plain: Vec<PlainMlp> = parts.iter().filter_map(|p| if let Ffn::Plain(m) = &p.ffn { Some(m.clone()) } else { None }).collect();
-    let mut plain = super::moe::convert_plain(plain).into_iter();
-    let mut rows = dense(0..trunk).chain(dense(trunk..parts.len()));
+    }
+    let lead = Arc::new(super::moe::leading(lead));
+    let mut row = 0..;
     parts
         .iter()
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
-            (Ffn::Dense(_), _) => Ok(Block::Experts(rows.next().ok_or("one row a dense layer")?)),
-            (Ffn::Plain(_), _) => Ok(Block::Experts(plain.next().ok_or("one row a plain layer")?)),
-            (Ffn::Routed { router, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Block::Experts(ExpertLayer {
+            (Ffn::Leading(_), _) => Ok(Fed::Experts(ExpertLayer { pool: Arc::clone(&lead), layer: row.next().ok_or("one row a leading layer")?, routed: None })),
+            (Ffn::Tower { up, down, act }, _) => Ok(Fed::Tower { up: up.clone(), down: down.clone(), act: *act }),
+            (Ffn::Routed { router, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Fed::Experts(ExpertLayer {
                 pool: Arc::clone(pool.as_ref().ok_or("routed layers have a pool")?),
                 layer: routed.iter().position(|&r| r == l).ok_or("a routed layer")?,
                 routed: Some(Routed {

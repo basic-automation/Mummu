@@ -277,138 +277,12 @@ impl ModelSpec {
 /// is actively gating — see the ROADMAP P2 checklist for each one's status).
 #[must_use]
 pub fn catalog() -> Vec<ModelSpec> {
-    let entries: Vec<ModelSpec> = [
-        dense_safetensors_entries(),
-        gguf_variant_entries(),
-        qwen3_entries(),
-        olmoe_entries(),
-        qwen35_entries(),
-        retrieval_entries(),
-    ]
-    .concat();
+    let entries = olmoe_entries();
     debug_assert!(
         entries.iter().all(|s| s.validate().is_ok()),
         "built-in catalog must validate"
     );
     entries
-}
-
-/// The safetensors tiers the zoo opened with: Qwen2.5 and LFM2.5.
-fn dense_safetensors_entries() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            name: "qwen2.5-1.5b-instruct".into(),
-            repo: "Qwen/Qwen2.5-1.5B-Instruct".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen2,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 3_100_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen2.5-0.5b-instruct".into(),
-            repo: "Qwen/Qwen2.5-0.5B-Instruct".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen2,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 1_000_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "lfm2.5-1.2b".into(),
-            repo: "LiquidAI/LFM2.5-1.2B-Instruct".into(),
-            revision: "main".into(),
-            architecture: Architecture::Lfm2,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 2_400_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "lfm2.5-230m".into(),
-            repo: "LiquidAI/LFM2.5-230M".into(),
-            revision: "main".into(),
-            architecture: Architecture::Lfm2,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 500_000_000,
-            file: None,
-        },
-    ]
-}
-
-/// Single-file GGUF variants — quarter the download, same model (proven vs
-/// the bf16 safetensors builds in `tests/real_gguf.rs`).
-fn gguf_variant_entries() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            name: "qwen2.5-1.5b-instruct-q4km".into(),
-            repo: "Qwen/Qwen2.5-1.5B-Instruct-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen2,
-            format: WeightFormat::Gguf {
-                file: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
-            },
-            disk_bytes_estimate: 1_120_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "lfm2.5-1.2b-q4km".into(),
-            repo: "LiquidAI/LFM2.5-1.2B-Instruct-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Lfm2,
-            format: WeightFormat::Gguf {
-                file: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf".into(),
-            },
-            disk_bytes_estimate: 731_000_000,
-            file: None,
-        },
-    ]
-}
-
-/// Qwen3 dense — the local function-calling tier. 0.6B is the fast
-/// parity-validation / CPU tier; 4B is the BFCL sweet spot.
-fn qwen3_entries() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            name: "qwen3-0.6b".into(),
-            repo: "Qwen/Qwen3-0.6B".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen3,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 1_500_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3-0.6b-q4km".into(),
-            repo: "unsloth/Qwen3-0.6B-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen3,
-            format: WeightFormat::Gguf {
-                file: "Qwen3-0.6B-Q4_K_M.gguf".into(),
-            },
-            disk_bytes_estimate: 484_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3-4b".into(),
-            repo: "Qwen/Qwen3-4B".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen3,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 8_100_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3-4b-q4km".into(),
-            repo: "Qwen/Qwen3-4B-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen3,
-            format: WeightFormat::Gguf {
-                file: "Qwen3-4B-Q4_K_M.gguf".into(),
-            },
-            disk_bytes_estimate: 2_500_000_000,
-            file: None,
-        },
-    ]
 }
 
 /// The zoo's first `MoE`: 64 experts, 8 active per token (1B active / 7B
@@ -442,147 +316,12 @@ fn olmoe_entries() -> Vec<ModelSpec> {
     ]
 }
 
-/// Qwen3.5 hybrid (Gated `DeltaNet` + interval attention) — the zoo's first
-/// linear-attention family. BF16 is the parity-reference build; `Q8_0` is the
-/// practical download (identical f32 footprint once dequantized — mummu has
-/// no keep-quantized runtime yet, see P9). The 27Bs are the same
-/// architecture at scale.
-fn qwen35_entries() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            name: "qwen3.5-2b".into(),
-            repo: "unsloth/Qwen3.5-2B-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen35,
-            format: WeightFormat::Gguf {
-                file: "Qwen3.5-2B-BF16.gguf".into(),
-            },
-            disk_bytes_estimate: 4_500_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3.5-2b-q8".into(),
-            repo: "unsloth/Qwen3.5-2B-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen35,
-            format: WeightFormat::Gguf {
-                file: "Qwen3.5-2B-Q8_0.gguf".into(),
-            },
-            disk_bytes_estimate: 2_400_000_000,
-            file: None,
-        },
-        // Ternary-Bonsai 2 27B (Prism ML): Qwen3.8-27B with end-to-end
-        // ternary g128 weights (PQ2_0, id 142 — 2.13 bits/weight, 7.2 GB)
-        // stored in a blockwise Hadamard basis that the qwen35 forward
-        // undoes on activations (`prism.hadamard.*`; see nn::hadamard).
-        // Q4 in the pack is exact for ternary values, so the imported pack
-        // is Q4+Q8 for the projections and f16 for the table — ~45 GB, not
-        // the 205 GB an all-levels import of a 27B writes.
-        ModelSpec {
-            name: "ternary-bonsai-2-27b-pq2_0".into(),
-            repo: "prism-ml/Ternary-Bonsai-2-27B-gguf".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen35,
-            format: WeightFormat::Gguf {
-                file: "Ternary-Bonsai-2-27B-PQ2_0.gguf".into(),
-            },
-            disk_bytes_estimate: 7_206_168_928,
-            file: None,
-        },
-        // Qwen3.8-27B: the header parses and every tensor dequantizes (the
-        // full IQ family shipped 2026-08-21), but a 27B at f32 is ~109 GB —
-        // loading it needs the P9 keep-quantized runtime. The entry exists
-        // so big-RAM hosts can try the import and everyone else gets the
-        // loud size error instead of silence.
-        ModelSpec {
-            name: "qwen3.8-27b-ud-q4ks".into(),
-            repo: "unsloth/Qwen3.8-27B-GGUF".into(),
-            revision: "main".into(),
-            architecture: Architecture::Qwen35,
-            format: WeightFormat::Gguf {
-                file: "Qwen3.8-27B-UD-Q4_K_S.gguf".into(),
-            },
-            disk_bytes_estimate: 16_400_000_000,
-            file: None,
-        },
-    ]
-}
-
-/// The retrieval tier: the strongest embedder and rerankers that run
-/// locally, all on the qwen3 trunk this crate already parity-verifies.
-///
-/// Chosen 2026-10-01 against the public leaderboards:
-///
-/// - **`harrier-oss-v1-0.6b`** (Microsoft, MIT, `Qwen3Model`) scores 69.0 on
-///   MTEB Multilingual v2 — level with `Qwen3-Embedding-4B` (69.45) at a
-///   seventh of the size, and 4.7 points over `Qwen3-Embedding-0.6B` (64.33),
-///   the same architecture at the same size. It is the default embedder.
-///   The two models above it are not worth their cost here:
-///   `Qwen3-Embedding-8B` (70.58) costs 13x the compute for +1.6, and
-///   harrier's own 27B (74.3) is Gemma 3, an architecture this crate has no
-///   port of.
-/// - **`Qwen3-Reranker-4B`** — MMTEB-R 72.74 against the 8B's 72.94 at half
-///   the weights, and 6.4 points over the 0.6B (66.36). The quality pick.
-/// - **`Qwen3-Reranker-0.6B`** — the fast tier, for a host with no
-///   accelerator to spare: a reranker scores every candidate with a full
-///   forward, so its cost is per document, not per query.
-/// - **`all-minilm-l6-v2`** — the small, older embedder. Last, because the
-///   server takes the first of a task that fits.
-///
-/// Revisions are pinned: an embedder's vectors are only comparable with
-/// vectors from the same weights, so a silent upstream update would quietly
-/// invalidate every index built before it.
-fn retrieval_entries() -> Vec<ModelSpec> {
-    vec![
-        ModelSpec {
-            name: "harrier-oss-v1-0.6b".into(),
-            repo: "microsoft/harrier-oss-v1-0.6b".into(),
-            revision: "f9b9dc8d367d443f2479d27aa5d8d2850c0774ee".into(),
-            architecture: Architecture::Qwen3Embed,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 1_210_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3-reranker-4b".into(),
-            repo: "Qwen/Qwen3-Reranker-4B".into(),
-            revision: "22e683669bc0f0bd69640a1354a6d0aebcfeede5".into(),
-            architecture: Architecture::Qwen3Rerank,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 8_050_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "qwen3-reranker-0.6b".into(),
-            repo: "Qwen/Qwen3-Reranker-0.6B".into(),
-            revision: "e61197ed45024b0ed8a2d74b80b4d909f1255473".into(),
-            architecture: Architecture::Qwen3Rerank,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 1_210_000_000,
-            file: None,
-        },
-        ModelSpec {
-            name: "all-minilm-l6-v2".into(),
-            repo: "sentence-transformers/all-MiniLM-L6-v2".into(),
-            revision: "main".into(),
-            architecture: Architecture::MiniLm,
-            format: WeightFormat::Safetensors,
-            disk_bytes_estimate: 91_000_000,
-            file: None,
-        },
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn every_task_has_a_catalog_model_and_tasks_follow_the_architecture() {
-        let cat = catalog();
-        for task in [Task::Generate, Task::Embed, Task::Rerank] {
-            assert!(cat.iter().any(|s| s.task() == task), "no {task:?} model");
-        }
+    fn tasks_follow_the_architecture() {
         assert_eq!(Architecture::MiniLm.task(), Task::Embed);
         assert_eq!(Architecture::Qwen3Embed.task(), Task::Embed);
         assert_eq!(Architecture::Qwen3Rerank.task(), Task::Rerank);
@@ -593,7 +332,7 @@ mod tests {
     #[test]
     fn builtin_catalog_validates_and_names_are_unique() {
         let cat = catalog();
-        assert!(cat.len() >= 3);
+        assert!(!cat.is_empty());
         for spec in &cat {
             spec.validate().unwrap_or_else(|e| panic!("{e}"));
         }

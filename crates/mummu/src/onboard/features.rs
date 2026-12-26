@@ -97,10 +97,12 @@ pub struct Route {
 /// A layer's feed-forward part.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
-    /// Three matrices, `act` on the gate; becomes expert rows when built.
-    Dense { width: usize, act: Activation },
-    /// Two matrices and an activation between them.
-    Plain { width: usize, act: Activation, bias: bool },
+    /// Three matrices, `act` on the gate, ahead of a mixture's routed layers
+    /// ([`super::mixture`]): one expert that every token runs.
+    Leading { width: usize, act: Activation },
+    /// An image tower's ([`Features::of_tower`]): two matrices and an
+    /// activation between them.
+    Tower { width: usize, act: Activation, bias: bool },
     Routed { width: usize, experts: usize, top_k: usize, route: Route, shared: Option<SharedExpert> },
 }
 
@@ -671,10 +673,25 @@ impl Features {
     /// it accounted for.
     ///
     /// # Errors
-    /// A header without the sizes a model needs, a layer no mixer or
-    /// feed-forward block matches, a tensor or key nothing here takes, or
-    /// shapes that disagree. The message names it.
+    /// A model that is not a mixture of experts ([`super::mixture`]), a header
+    /// without the sizes a model needs, a layer no mixer or feed-forward block
+    /// matches, a tensor or key nothing here takes, or shapes that disagree.
+    /// The message names it.
     pub fn of(f: &GgufFile) -> Result<Self, String> {
+        Self::read(f, false)
+    }
+
+    /// The features of an image tower's layers, patch rows in
+    /// ([`crate::vision`] writes the header itself). They have no experts.
+    ///
+    /// # Errors
+    /// As [`Self::of`], and a header that does not say its rows are given.
+    pub(crate) fn of_tower(f: &GgufFile) -> Result<Self, String> {
+        let x = Self::read(f, true)?;
+        if x.given && !x.causal && x.vocab == 0 { Ok(x) } else { Err("only an image tower's layers run without experts".into()) }
+    }
+
+    fn read(f: &GgufFile, tower: bool) -> Result<Self, String> {
         let arch = f.architecture().ok_or("the header names no architecture")?;
         let facts = arch::facts(arch);
         if let Some(what) = facts.unsupported {
@@ -877,6 +894,9 @@ impl Features {
             eos: stops(f, &m).into_iter().filter(|&e| table.is_none() || usize::try_from(e).is_ok_and(|e| e < vocab)).collect(),
             max_positions,
         };
+        if !tower {
+            super::mixture::check(&out, f)?;
+        }
         if out.scales != Scales::NONE && (out.streams.is_some() || out.draft.is_some()) {
             return Err(format!("{:?} beside residual streams or a draft layer is not implemented", out.scales));
         }
@@ -1073,8 +1093,8 @@ impl Features {
                 t(&format!("ffn_down{suffix}.weight"), Matrix, &[width, e]);
             };
             match layer.ffn {
-                FeedForward::Dense { width, .. } => ffn(&mut t, "", width),
-                FeedForward::Plain { width, bias, .. } => {
+                FeedForward::Leading { width, .. } => ffn(&mut t, "", width),
+                FeedForward::Tower { width, bias, .. } => {
                     for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
                         t(&format!("ffn_{n}.weight"), Matrix, &dims);
                         if bias {
@@ -1252,9 +1272,9 @@ impl Features {
                 ("attn_qkv.weight", Mixer::DeltaNet, _) => Fold::Qkv,
                 ("attn_gate.weight", Mixer::DeltaNet, _) => Fold::Z,
                 ("ssm_out.weight", Mixer::DeltaNet, _) => Fold::Out,
-                ("ffn_gate.weight", _, FeedForward::Dense { .. }) => Fold::Gate,
-                ("ffn_up.weight", _, FeedForward::Dense { .. }) => Fold::Up,
-                ("ffn_down.weight", _, FeedForward::Dense { .. }) => Fold::Down,
+                ("ffn_gate.weight", _, FeedForward::Leading { .. }) => Fold::Gate,
+                ("ffn_up.weight", _, FeedForward::Leading { .. }) => Fold::Up,
+                ("ffn_down.weight", _, FeedForward::Leading { .. }) => Fold::Down,
                 _ => return Err(elsewhere()),
             };
             layers[l].insert(fold);
@@ -1345,13 +1365,14 @@ impl Look<'_> {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
             (true, None) => {
                 let act = says.map_or(Ok(self.facts.gate), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
-                FeedForward::Dense { width, act }
+                FeedForward::Leading { width, act }
             }
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
                 let act = says.map_or_else(|| self.facts.activation.ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
-                FeedForward::Plain { width, act, bias: has("ffn_up.bias") }
+                FeedForward::Tower { width, act, bias: has("ffn_up.bias") }
             }
-            (false, Some(_)) if says.is_some_and(|a| Activation::named(a) != Some(Activation::Silu)) || self.facts.gate != Activation::Silu => {
+            // What the header says goes before what its family usually has.
+            (false, Some(_)) if says.map_or(self.facts.gate, |a| Activation::named(a).unwrap_or(Activation::Gelu)) != Activation::Silu => {
                 return Err(format!("blk.{l}'s experts have another gate than silu, which is not implemented"));
             }
             (false, Some((experts, width))) => {

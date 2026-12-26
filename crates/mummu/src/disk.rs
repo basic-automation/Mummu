@@ -78,8 +78,8 @@ impl Stored {
     /// of the GGUF the pack was made from).
     ///
     /// # Errors
-    /// A pack that does not open or read, a header no features match
-    /// ([`Features::of`]), or a weight the pack does not supply.
+    /// A pack that does not open or read, a model that is not a mixture of
+    /// experts, a header no features match ([`Features::of`]), or a weight the pack does not supply.
     pub fn open_pack(dir: &Path, id: &str, device: &Device) -> Result<Self, String> {
         crate::backend::configure_runtime();
         taking(device);
@@ -229,6 +229,7 @@ fn build<'a>(
     local: Option<&'a dyn Fn(usize) -> Vec<usize>>,
     experts: Option<&'a Experts>,
 ) -> Result<(Graph, HashMap<ParamId, String>), String> {
+    crate::onboard::check_pack(pack)?;
     let mut x = Features::of(&pack.header()?)?;
     // The import leaves draft layers out.
     x.draft = None;
@@ -555,21 +556,6 @@ pub fn import_action(t: &GgufTensorInfo, trunk: usize) -> Option<ImportAction> {
         2 => Some(A::Linear),
         _ => None,
     }
-}
-
-/// Whether a GGUF is served from a pack: some matrix worth packing is not
-/// in blocks the kernels run as stored (a float or ternary source). A file
-/// with expert banks never is: [`crate::onboard::bank`] reads those whatever
-/// their format, and [`crate::onboard::place`] decides where they run.
-#[must_use]
-pub fn wants_pack(f: &GgufFile) -> bool {
-    let trunk = || f.tensors.iter().filter(|t| layer_of(&t.name).is_some());
-    !trunk().any(|t| t.dims.len() == 3 && t.name.contains("_exps."))
-        && trunk().any(|t| {
-            let &[inp, out] = t.dims.as_slice() else { return false };
-            let dims = [inp, out].map(|d| usize::try_from(d).unwrap_or(usize::MAX));
-            crate::gguf::kernel_kind(t.dtype).is_none() && crate::quant::QuantPolicy::Q8.eligible(&dims)
-        })
 }
 
 /// The width of a model's hidden rows, by its header.
