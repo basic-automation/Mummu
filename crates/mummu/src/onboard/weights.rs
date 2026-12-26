@@ -263,11 +263,15 @@ impl Weights for FileWeights<'_> {
     }
 
     fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
-        let hidden = self.wants.get("token_embd.weight").map_or(0, |w| w.dims[0]);
-        let hidden = usize::try_from(hidden).map_err(|e| e.to_string())?;
         let mut out = Vec::with_capacity(layers.len());
         for &l in layers {
-            out.push(super::bank::expert_row(self.f, l, n, hidden, self.repack)?);
+            // A router reads the rows its experts do; the table's may be narrower.
+            let hidden = self.wants.get(&format!("blk.{l}.ffn_gate_inp.weight")).map_or(0, |w| w.dims[0]);
+            let hidden = usize::try_from(hidden).map_err(|e| e.to_string())?;
+            // A draft layer may have a prefix of its own.
+            let gate = &self.f.tensors[self.places[&format!("blk.{l}.ffn_gate_exps.weight")].0].name;
+            let layer = gate.split_once(".ffn_").ok_or_else(|| format!("'{gate}' names no layer"))?.0;
+            out.push(super::bank::expert_row(self.f, layer, n, hidden, self.repack)?);
             for p in ["gate", "up", "down"] {
                 let at = self.places[&format!("blk.{l}.ffn_{p}_exps.weight")].0;
                 self.step(self.f.tensors[at].byte_len());

@@ -395,3 +395,49 @@ fn stack(r: &mut Reader<'_>, of: &str, facts: &Facts, group: usize) -> Result<Re
     };
     Ok(ResStack::new(facts.dilations.iter().enumerate().map(layer).collect::<Result<_, _>>()?, group))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::onboard::toys::Toy;
+
+    /// The words of a voice are read by an encoder like any other: one with a
+    /// feed-forward part for every token is refused, and the voice with it.
+    #[test]
+    fn a_voice_with_a_dense_text_encoder_is_refused() {
+        let host = crate::backend::cpu_device();
+        let made = Toy::shared().plain_dense();
+        let weights = made.weights(&host);
+        let names = |n: &str| {
+            let mut n = n.replace("blk.0.", "bert.encoder.albert_layer_groups.0.albert_layers.0.");
+            for (ours, theirs) in [
+                ("attn_output_norm", "attention.LayerNorm"),
+                ("layer_output_norm", "full_layer_layer_norm"),
+                ("attn_output", "attention.dense"),
+                ("attn_q", "attention.query"),
+                ("attn_k", "attention.key"),
+                ("attn_v", "attention.value"),
+                ("ffn_up", "ffn"),
+                ("ffn_down", "ffn_output"),
+                ("token_embd_norm", "bert.embeddings.LayerNorm"),
+                ("token_embd_proj", "bert.encoder.embedding_hidden_mapping_in"),
+                ("token_embd", "bert.embeddings.word_embeddings"),
+                ("position_embd", "bert.embeddings.position_embeddings"),
+                ("token_types", "bert.embeddings.token_type_embeddings"),
+            ] {
+                n = n.replace(ours, theirs);
+            }
+            n
+        };
+        let entry = |w: super::super::features::Want| {
+            let (dims, v) = weights.stored(&w.name).unwrap();
+            let shape: Vec<usize> = dims.iter().rev().map(|&d| usize::try_from(d).unwrap()).collect();
+            let data = burn::tensor::TensorData::new(v, shape.clone());
+            crate::pytorch::Entry { name: names(&w.name), shape, dtype: Some(crate::gguf::GgmlType::F32), data: std::sync::Arc::new(move || Ok(data.clone())) }
+        };
+        let dict = StateDict { tensors: made.x.tensors().into_iter().map(entry).collect() };
+        let facts = Facts { text: "albert", text_layers: 3, text_heads: 2, stages: &[], dilations: &[], n_fft: 8, hop: 2 };
+        let e = Speaker::build(Path::new("voice.pth"), &dict, &facts, &host).err().expect("refused");
+        assert!(e.contains("'voice.pth' is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+    }
+}

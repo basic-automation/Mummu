@@ -10,6 +10,7 @@ use super::toys::{Toy, write};
 use super::{Graph, Options, onboard_dir, onboard_gguf, onboard_trunk};
 use crate::gguf::GgufFile;
 use crate::models::CausalLm as _;
+use crate::nn::Activation;
 
 const IDS: [u32; 7] = [5, 17, 40, 3, 22, 9, 61];
 
@@ -88,7 +89,7 @@ fn every_combination_of_features_is_found_and_built() {
     }
 }
 
-/// First logits of each toy as the loaders this one replaced computed them
+/// First logits of the toys that always had experts, as the loaders this one replaced computed them
 /// (each family's own config, name table, module tree and wiring).
 #[test]
 fn the_toys_answer_as_the_family_loaders_did() {
@@ -101,13 +102,8 @@ fn the_toys_answer_as_the_family_loaders_did() {
     }
 }
 
-const GOLDEN: [(&str, [f32; 4]); 8] = [
-    ("plain", [0.40363204, -0.66901416, 0.5023711, 1.0213788]),
-    ("tied", [-5.834078, -6.2210026, 3.6975193, 2.8391554]),
-    ("conv", [-5.2162642, -5.8771987, -3.6952713, -1.6029]),
+const GOLDEN: [(&str, [f32; 4]); 3] = [
     ("routed", [0.64715, -0.8965158, -0.18515041, 0.8640534]),
-    ("delta", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
-    ("delta_draft", [-3.5686617, -3.4538388, 5.432259, 4.2943954]),
     ("delta_routed_draft", [0.18610352, -0.06232834, 0.22401455, 1.2696408]),
     ("streams", [0.041870117, -0.41637328, 0.9506291, -0.68346107]),
 ];
@@ -165,10 +161,6 @@ fn encoders_are_found_and_built_like_any_model() {
         near(t.arch, &want, &answers(&g, false));
         near(t.arch, &want, &answers(&t.graph(&host()), false));
     }
-    // Nothing says what a layer without a gate does in between.
-    let t = Toy { arch: "somebody", ..Toy::halves()[1].clone() };
-    let e = refused(t.header(), stored(&t));
-    assert!(e.contains("activation"), "{e}");
 }
 
 /// `tensors` under a checkpoint's own names, in one file.
@@ -194,6 +186,19 @@ fn directory(tensors: Vec<(String, Vec<u64>, Vec<f32>)>, name: impl Fn(&str) -> 
     dir
 }
 
+/// `..ffn_up_exps.3..` as checkpoints name it.
+fn experts_named(mut n: String) -> String {
+    for (p, e) in ["gate", "down", "up"].into_iter().flat_map(|p| (0..4).map(move |e| (p, e))) {
+        n = n.replace(&format!("ffn_{p}_exps.{e}."), &format!("mlp.experts.{e}.{p}_proj."));
+    }
+    n
+}
+
+/// `e` says that the model is dense, and what to do about it.
+fn not_split(e: &str) {
+    assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+}
+
 #[test]
 fn an_encoders_checkpoint_directory_is_the_model_its_gguf_is() {
     let _path = steady();
@@ -207,8 +212,7 @@ fn an_encoders_checkpoint_directory_is_the_model_its_gguf_is() {
             ("attn_q", "attention.self.query"),
             ("attn_k", "attention.self.key"),
             ("attn_v", "attention.self.value"),
-            ("ffn_up", "intermediate.dense"),
-            ("ffn_down", "output.dense"),
+            ("ffn_gate_inp", "mlp.gate"),
             ("token_embd_norm", "embeddings.LayerNorm"),
             ("token_embd", "embeddings.word_embeddings"),
             ("position_embd", "embeddings.position_embeddings"),
@@ -216,15 +220,21 @@ fn an_encoders_checkpoint_directory_is_the_model_its_gguf_is() {
         ] {
             n = n.replace(ours, hf);
         }
-        n
+        experts_named(n)
     };
     // The heads are what this toy differs in from the family: one k/v head.
     let config = r#"{"model_type": "bert", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
-        "intermediate_size": 128, "max_position_embeddings": 32, "type_vocab_size": 2, "layer_norm_eps": 1e-6, "hidden_act": "gelu"}"#;
-    let g = onboard_trunk(&directory(stored(&t), theirs, config), &host()).unwrap();
+        "num_experts": 4, "num_experts_per_tok": 2, "max_position_embeddings": 32, "type_vocab_size": 2, "layer_norm_eps": 1e-6, "hidden_act": "silu"}"#;
+    let g = onboard_trunk(&directory(unstacked(stored(&t)), theirs, config), &host()).unwrap();
     near("sentence", &answers(&t.graph(&host()), false), &answers(&g, false));
 
-    let halves = Toy::halves();
+}
+
+/// Both halves of an encoder-decoder's directory are held to the check: no
+/// checkpoint of one with experts is known here.
+#[test]
+fn a_dense_encoder_decoders_directory_is_refused() {
+    let halves = Toy::halves().map(Toy::plain_dense);
     let theirs = |n: &str| {
         let mut n = format!("model.{}", n.replace("enc.", "encoder.").replace("dec.", "decoder.").replace("blk.", "layers."));
         for (ours, hf) in [
@@ -255,11 +265,7 @@ fn an_encoders_checkpoint_directory_is_the_model_its_gguf_is() {
         "decoder_layers": 2, "decoder_attention_heads": 2, "encoder_ffn_dim": 128, "decoder_ffn_dim": 128, "max_source_positions": 16,
         "max_target_positions": 32, "activation_function": "gelu", "layer_norm_eps": 1e-6, "eos_token_id": 0}"#;
     let all: Vec<_> = halves.iter().zip(["enc.", "dec."]).flat_map(|(t, half)| stored(t).into_iter().map(move |(n, d, v)| (format!("{half}{n}"), d, v))).collect();
-    let (enc, dec) = super::onboard_pair(&directory(all, theirs, config), &host()).unwrap();
-    assert_eq!((enc.max_positions, dec.max_positions, &dec.eos[..]), (Some(16), Some(32), &[0u32][..]));
-    for (t, g) in halves.iter().zip([enc, dec]) {
-        near(t.arch, &answers(&t.graph(&host()), false), &answers(&g, false));
-    }
+    not_split(&super::onboard_pair(&directory(all, theirs, config), &host()).err().expect("refused").to_string());
 }
 
 fn refused(header: crate::gguf::tests::TestGguf, tensors: Vec<(String, Vec<u64>, Vec<f32>)>) -> String {
@@ -288,9 +294,9 @@ fn what_no_block_takes_is_refused_by_name() {
 
         let mut other = stored(&t);
         let odd = |p: &str| other.iter().position(|(n, d, _)| n.ends_with(p) && d[0] != d[1]);
-        let at = odd("attn_k.weight").or_else(|| odd("ffn_gate.weight")).or_else(|| odd("ffn_up.weight")).unwrap();
+        let at = odd("attn_k.weight").or_else(|| odd("ffn_gate_exps.weight")).or_else(|| odd("ffn_up_exps.weight")).unwrap();
         let table = &mut other[at];
-        table.1 = vec![table.1[1], table.1[0]];
+        table.1.swap(0, 1);
         let name = table.0.clone();
         let e = refused(t.header(), other);
         assert!(e.contains(&name), "{}: {e}", t.name);
@@ -339,7 +345,7 @@ fn scales_are_the_constants_they_say() {
     near("logits", &logits(&load(&write(t.header(), all, false))), &says("logit_scale", 4.0));
     // A part's output is linear in the last matrix of each.
     let mut all = stored(&t);
-    let last = |n: &str| n.ends_with("attn_output.weight") || n.ends_with("ffn_down.weight");
+    let last = |n: &str| n.ends_with("attn_output.weight") || n.ends_with("ffn_down_exps.weight");
     all.iter_mut().filter(|(n, ..)| last(n)).for_each(|(_, _, v)| v.iter_mut().for_each(|v| *v *= 0.5));
     near("parts", &logits(&load(&write(t.header(), all, false))), &says("residual_scale", 0.5));
     // Scores are linear in the queries: 1/sqrt(32) is what they had.
@@ -373,10 +379,12 @@ fn an_attention_in_one_matrix_loads_as_three() {
     let _path = steady();
     let mut t = Toy::plain();
     t.x.layers.iter_mut().for_each(|l| if let Mixer::Attention(a) = &mut l.mixer { (a.bias, a.k_bias) = (false, false) });
+    // Experts have no such stack: a layer ahead of the routed ones does.
+    t.x.layers[0].ffn = FeedForward::Leading { width: 128, act: Activation::Silu };
     for blocks in [false, true] {
         let mut all = stored(&t);
         for l in 0..t.x.layers.len() {
-            for (whole, parts) in [("attn_qkv", &["attn_q", "attn_k", "attn_v"][..]), ("ffn_up", &["ffn_gate", "ffn_up"])] {
+            for (whole, parts) in [("attn_qkv", &["attn_q", "attn_k", "attn_v"][..]), ("ffn_up", &["ffn_gate", "ffn_up"])].into_iter().take(2 - l) {
                 let mut take = |f: &str| {
                     let i = all.iter().position(|(n, ..)| *n == format!("blk.{l}.{f}.weight")).unwrap();
                     all.remove(i)
@@ -491,6 +499,8 @@ pub(super) fn folded() -> (Toy, super::toys::Written, super::toys::Written) {
     use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
     let mut t = Toy::delta();
     t.x.output = Output::Head;
+    // Experts are not folded; a layer ahead of them may be.
+    t.x.layers[0].ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
     let d = t.x.delta.unwrap();
     let block = 32u32;
     let folded: Vec<String> = stored(&t)
@@ -596,14 +606,7 @@ fn checkpoint(t: &Toy, config: &str) -> super::toys::WrittenDir {
         }
         n = n.replace(".attn_norm.", if conv { ".operator_norm." } else { ".input_layernorm." });
         n = n.replace(".ffn_norm.", if conv { ".ffn_norm." } else { ".post_attention_layernorm." });
-        for (p, w) in [("gate", "w1"), ("down", "w2"), ("up", "w3")] {
-            let dense = if conv { format!(".feed_forward.{w}.") } else { format!(".mlp.{p}_proj.") };
-            n = n.replace(&format!(".ffn_{p}."), &dense);
-            for e in 0..4 {
-                n = n.replace(&format!(".ffn_{p}_exps.{e}."), &format!(".mlp.experts.{e}.{p}_proj."));
-            }
-        }
-        n.replace(".ffn_gate_inp.", ".mlp.gate.").replace(".shortconv.conv.", ".conv.conv.").replace(".shortconv.", ".conv.")
+        experts_named(n).replace(".ffn_gate_inp.", ".mlp.gate.").replace(".shortconv.conv.", ".conv.conv.").replace(".shortconv.", ".conv.")
     };
     let dir = write(t.header(), [], false).into_dir();
     let all = unstacked(stored(t));
@@ -637,7 +640,7 @@ fn config(t: &Toy, more: &str) -> String {
     let theta = if t.arch == "lfm2" { r#""rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "norm_eps": 1e-6"# } else { r#""rope_theta": 10000.0, "rms_norm_eps": 1e-6"# };
     format!(
         r#"{{"model_type": "{}", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
-        "head_dim": 32, "max_position_embeddings": 512, "eos_token_id": [0, 7], {theta} {more}}}"#,
+        "head_dim": 32, "max_position_embeddings": 512, "eos_token_id": [0, 7], "num_experts": 4, "num_experts_per_tok": 2, {theta} {more}}}"#,
         t.arch
     )
 }
@@ -651,7 +654,7 @@ fn a_checkpoint_directory_is_the_model_its_gguf_is() {
         (Toy::plain(), r#", "tie_word_embeddings": false, "sliding_window": 128, "use_sliding_window": false"#),
         (Toy::tied(), r#", "tie_word_embeddings": true, "rope_scaling": null"#),
         (Toy::conv(), r#", "conv_L_cache": 3"#),
-        (Toy::routed(), r#", "num_experts": 4, "num_experts_per_tok": 2, "norm_topk_prob": false"#),
+        (Toy::routed(), r#", "norm_topk_prob": false"#),
     ] {
         let dir = checkpoint(&t, &config(&t, more));
         let g = onboard_dir(&dir, &host()).unwrap_or_else(|e| panic!("{}: {e}", t.arch));
@@ -684,11 +687,9 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
         let e = why(more);
         assert!(e.contains(says), "{more}: {e}");
     }
-    // A gate of another kind is the header's.
-    let other = logits(&onboard_dir(&checkpoint(&t, &config(&t, r#", "hidden_act": "gelu""#)), &host()).unwrap());
-    let said = t.header().kv_str(&format!("{}.feed_forward.activation", t.arch), "gelu");
-    near("gelu", &logits(&load(&write(said, stored(&t), false))), &other);
-    assert_ne!(other, logits(&t.graph(&host())), "the gate changes the answer");
+    // Experts have one gate.
+    let e = why(r#", "hidden_act": "gelu""#);
+    assert!(e.contains("gelu") && e.contains("silu"), "{e}");
     // Scaled frequencies are the header's.
     let dir = checkpoint(&t, &config(&t, r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#));
     let k = |s: &str| format!("{}.{s}", t.arch);
@@ -829,6 +830,27 @@ impl<'a> ByHand<'a> {
         x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + 1e-6).sqrt()).collect()
     }
 
+    /// Layer `l`'s feed-forward part: the two of four experts with the best
+    /// scores, by their shares of the two.
+    fn routed(&self, l: usize, x: &[f64]) -> Vec<f64> {
+        let scores = self.times(&format!("blk.{l}.ffn_gate_inp.weight"), x);
+        let mut best: Vec<usize> = (0..scores.len()).collect();
+        best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        best.truncate(2);
+        let sum: f64 = best.iter().map(|&e| scores[e].exp()).sum();
+        let mut out = vec![0.0; x.len()];
+        for e in best {
+            let of = |p: &str, x: &[f64]| -> Vec<f64> {
+                let all = &self.of[&format!("blk.{l}.ffn_{p}_exps.weight")];
+                let one = all.len() / scores.len();
+                all[e * one..][..one].chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+            };
+            let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+            out.iter_mut().zip(of("down", &mid)).for_each(|(o, v)| *o += scores[e].exp() / sum * v);
+        }
+        out
+    }
+
     /// Logits of every position of `ids`.
     #[allow(clippy::cast_precision_loss)]
     fn logits(&self, ids: &[u32]) -> Vec<Vec<f64>> {
@@ -874,9 +896,7 @@ impl<'a> ByHand<'a> {
                 let add = self.normed(&b("post_attention_norm"), &self.times(&b("attn_output"), &out));
                 xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
                 let x = self.normed(&b("ffn_norm"), &xs[at]);
-                let gate = self.times(&b("ffn_gate"), &x).into_iter().map(|g| 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()));
-                let mid: Vec<f64> = gate.zip(self.times(&b("ffn_up"), &x)).map(|(g, u)| g * u).collect();
-                let add = self.normed(&b("post_ffw_norm"), &self.times(&b("ffn_down"), &mid));
+                let add = self.normed(&b("post_ffw_norm"), &self.routed(l, &x));
                 xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
             }
         }
@@ -950,8 +970,7 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
             let x = &mut xs[at];
             add(x, m.normed(&b("post_attention_norm"), &m.times(&b("attn_output"), &out)));
             let y = m.normed(&b("ffn_norm"), x);
-            let mid: Vec<f64> = m.times(&b("ffn_gate"), &y).into_iter().zip(m.times(&b("ffn_up"), &y)).map(|(g, u)| gelu(g) * u).collect();
-            add(x, m.normed(&b("post_ffw_norm"), &m.times(&b("ffn_down"), &mid)));
+            add(x, m.normed(&b("post_ffw_norm"), &m.routed(l, &y)));
             let gate: Vec<f64> = m.times(&b("inp_gate"), x).into_iter().zip(&own[l][at]).map(|(g, r)| gelu(g) * r).collect();
             add(x, m.normed(&b("post_norm"), &m.times(&b("proj"), &gate)));
             x.iter_mut().for_each(|v| *v *= m.of[&b("layer_output_scale")][0]);
@@ -960,7 +979,7 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
     xs.iter().map(|x| m.times("token_embd.weight", &m.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
 }
 
-/// Windows, two rotations, second norms, a GELU gate, scaled rows and capped
+/// Windows, two rotations, second norms, scaled rows and capped
 /// logits: a text read whole, in pieces and token by token, on the growing
 /// cache and by the fixed-shape step, against loops over the file's numbers.
 #[test]
@@ -1039,4 +1058,66 @@ fn control_tokens_that_end_a_turn_stop_an_answer() {
         .kv_str_array("tokenizer.ggml.merges", &["<|im _end|>"]);
     let g = load(&write(header, stored(&t), false));
     assert_eq!(g.eos, [0, 1, 2, 3]);
+}
+
+/// A model whose layers have one feed-forward part for every token is refused
+/// at every way into the loader, whatever its layers look like, and the
+/// message names it.
+#[test]
+fn a_dense_model_is_refused_at_every_way_in() {
+    let halves = Toy::halves();
+    let all = Toy::all().into_iter().chain([Toy::sentence(), Toy::shared()]).chain(halves);
+    for t in all.flat_map(|t| [t.clone().dense(), t.plain_dense()]) {
+        let e = refused(t.header().kv_str("general.name", "Some Model"), stored(&t));
+        not_split(&e);
+        assert!(e.contains("'Some Model'") && e.contains("toy.gguf"), "{}: {e}", t.name);
+        let path = t.file(false);
+        not_split(&super::open(&path, &host()).err().expect("refused"));
+        not_split(&crate::disk::Stored::open_gguf(&path, &host()).err().expect("refused"));
+        not_split(&Features::of(&GgufFile::open(&path).unwrap()).err().expect("refused"));
+        // Only a header that says its rows are given is a tower's.
+        assert!(Features::of_tower(&GgufFile::open(&path).unwrap()).is_err(), "{}", t.name);
+    }
+    let t = Toy::plain().dense();
+    let hf = |n: &str| {
+        let mut n = n.replace("blk.", "model.layers.").replace("token_embd", "model.embed_tokens").replace("output_norm", "model.norm");
+        for (ours, theirs) in [("attn_output", "self_attn.o_proj"), ("attn_norm", "input_layernorm"), ("ffn_norm", "post_attention_layernorm"), ("attn_q", "self_attn.q_proj"), ("attn_k", "self_attn.k_proj"), ("attn_v", "self_attn.v_proj"), ("ffn_gate", "mlp.gate_proj"), ("ffn_up", "mlp.up_proj"), ("ffn_down", "mlp.down_proj")] {
+            n = n.replace(ours, theirs);
+        }
+        if n == "output.weight" { "lm_head.weight".into() } else { n }
+    };
+    let config = r#"{"model_type": "qwen2", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 32,
+        "max_position_embeddings": 512, "eos_token_id": 0, "rope_theta": 10000.0, "rms_norm_eps": 1e-6}"#;
+    let dir = directory(stored(&t), hf, config);
+    not_split(&onboard_dir(&dir, &host()).err().expect("refused").to_string());
+    not_split(&onboard_trunk(&dir, &host()).err().expect("refused").to_string());
+    not_split(&crate::disk::Stored::open_dir(&dir, &host()).err().expect("refused"));
+}
+
+/// Layers without a router count only ahead of the routed ones, and only while
+/// those are at least as many.
+#[test]
+fn layers_without_a_router_only_lead() {
+    let lead = |t: &mut Toy, l: usize| t.x.layers[l].ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
+    let of = |t: &Toy| Features::of(&GgufFile::open(&t.file(false)).unwrap());
+    let four = || {
+        let mut t = Toy::routed();
+        t.x.layers = vec![t.x.layers[0]; 4];
+        t
+    };
+    for led in [vec![], vec![0], vec![0, 1]] {
+        let mut t = four();
+        led.iter().for_each(|&l| lead(&mut t, l));
+        of(&t).unwrap_or_else(|e| panic!("{led:?}: {e}"));
+        near("it runs", &logits(&t.graph(&host())), &logits(&load(&t.file(false))));
+    }
+    for led in [vec![1], vec![3], vec![0, 2], vec![0, 1, 2], vec![0, 1, 2, 3]] {
+        let mut t = four();
+        led.iter().for_each(|&l| lead(&mut t, l));
+        not_split(&of(&t).err().expect("refused"));
+    }
+    // The draft layer is a layer.
+    let mut t = Toy::delta_draft();
+    t.x.draft.as_mut().unwrap().ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
+    not_split(&of(&t).err().expect("refused"));
 }

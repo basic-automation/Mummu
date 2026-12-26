@@ -1,5 +1,4 @@
-//! Graph-runner parity with the hand-written forwards, state rollback, and
-//! the dense→MoE split's exactness.
+//! Graph-runner parity with the hand-written forwards, and state rollback.
 
 use burn::tensor::Tensor;
 
@@ -102,49 +101,6 @@ fn finalize_rejects_a_read_before_write() {
     assert!(g.finalize().unwrap_err().contains("before any write"));
 }
 
-/// Keep-all through the expert pool is BIT-exact with the dense FFN (the
-/// whole layer runs fused): logits identical to the hand-written forward,
-/// before and after clustering into views.
-#[test]
-fn keep_all_is_bit_exact_with_the_dense_ffn() {
-    let device = crate::backend::cpu_device();
-    let mut g = Toy::plain().graph(&device);
-    let first = Toy::plain().graph(&device);
-    let r = Reference(&first);
-    let prompt = [3u32, 14, 15, 9, 26];
-    let exact = |g: &Graph| {
-        let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
-        let a = host(r.forward(&prompt, 0, &mut ca, &device));
-        let b = host(g.forward(&prompt, 0, &mut cb, &device));
-        crate::flex::assert_same(&a, &b, "prefill logits");
-        let a = host(r.forward(&[42], 5, &mut ca, &device));
-        let b = host(g.forward(&[42], 5, &mut cb, &device));
-        crate::flex::assert_same(&a, &b, "decode logits");
-    };
-    exact(&g);
-    super::moe::partition(&mut g, "", 2);
-    let pool = super::moe::pool(&g).unwrap();
-    assert_eq!(pool.experts_per_layer(), 2);
-    exact(&g);
-}
-
-/// A lossy keep-fraction routes over the cluster views and still runs.
-#[test]
-fn lossy_keep_routes_over_views() {
-    let device = crate::backend::cpu_device();
-    let mut g = Toy::plain().graph(&device);
-    super::moe::partition(&mut g, "", 4);
-    let pool = super::moe::pool(&g).unwrap();
-    // Every view at keep 1.0 without the fused path = the dense sum
-    // (numerically, not bitwise).
-    pool.set_keep_fraction(0.7);
-    let mut c = g.new_cache();
-    let v = host(g.forward(&[3, 4, 5], 0, &mut c, &device));
-    assert!(v.iter().all(|x| x.is_finite()));
-    let (computed, offered) = pool.take_dense_rows();
-    assert!(computed <= offered && offered > 0, "the router saw rows ({computed}/{offered})");
-}
-
 /// Static-vs-dynamic parity for any graph: prefill `prompt` into `cache`
 /// (already holding whatever the graph needs, e.g. a cross-attention
 /// memory), seed slot 0 of a 2-slot static state (slot 1 too, stepping both
@@ -190,9 +146,21 @@ fn static_step_logits_equal_the_dynamic_forward() {
     let g = Toy::plain().graph(&device);
     g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(g.static_ok(&device));
-    assert!(g.static_capturable(&device), "plain attention + FFN capture");
     let worst = static_parity(&g, g.fresh_cache(), &[3, 14, 15, 9, 26], &[42, 7, 1, 33]);
     eprintln!("static vs dynamic: worst |Δlogit| {worst:e}");
+    assert!(worst < 1e-4, "static logits drift {worst}");
+}
+
+/// A decoder that attends to a memory has the same static step.
+#[test]
+fn a_decoder_over_a_memory_steps_statically_as_it_does_dynamically() {
+    let device = crate::backend::cpu_device();
+    let g = Toy::halves()[1].graph(&device);
+    let memory: Vec<f32> = (0u8..=255).cycle().take(16 * 64).enumerate().map(|(i, v)| (f32::from(v) - 128.0) / 128.0 * if i % 3 == 0 { 1.0 } else { -0.5 }).collect();
+    let memory = Tensor::<3>::from_data(burn::tensor::TensorData::new(memory, [1, 16, 64]), &device);
+    let mut cache = g.fresh_cache();
+    g.set_memory(&mut cache, &memory);
+    let worst = static_parity(&g, cache, &[3, 14, 15], &[42, 7, 1, 33]);
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
 

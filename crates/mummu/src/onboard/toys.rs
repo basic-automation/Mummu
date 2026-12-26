@@ -44,13 +44,13 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
     Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
 }
 
-const DENSE: FeedForward = FeedForward::Dense { width: 128, act: Activation::Silu };
-
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
     FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: SOFTMAX, shared }
 }
+
+const EXPERTS: FeedForward = routed(None);
 
 const SHARED: Option<SharedExpert> = Some(SharedExpert { width: 32, gated: true });
 
@@ -98,14 +98,14 @@ impl Toy {
         Self { name: "", arch, x }
     }
 
-    /// Attention with biases, dense layers.
+    /// Attention with biases.
     pub fn plain() -> Self {
-        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, k_bias: true, ..attention(None) }), DENSE); 2])
+        Self::new("qwen2", vec![layer(Mixer::Attention(Attention { bias: true, k_bias: true, ..attention(None) }), EXPERTS); 2])
     }
 
     /// Attention with per-head q/k norms, the table as the head.
     pub fn tied() -> Self {
-        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), DENSE); 2]);
+        let mut t = Self::new("qwen3", vec![layer(Mixer::Attention(attention(Some(QkNorm::Head))), EXPERTS); 2]);
         t.x.output = Output::Tied;
         t
     }
@@ -113,7 +113,7 @@ impl Toy {
     /// A short convolution, then attention.
     pub fn conv() -> Self {
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, DENSE)]);
+        let mut t = Self::new("lfm2", vec![layer(Mixer::ShortConv { kernel: 3 }, EXPERTS), layer(attn, EXPERTS)]);
         t.x.output = Output::Tied;
         t.x.out_norm = Some("token_embd_norm.weight");
         t
@@ -146,7 +146,7 @@ impl Toy {
 
     /// `DeltaNet`, then gated attention with partial rotation.
     pub fn delta() -> Self {
-        let mut t = Self::hybrid("qwen35", DENSE, GdnGate::Silu);
+        let mut t = Self::hybrid("qwen35", EXPERTS, GdnGate::Silu);
         t.x.output = Output::Tied;
         t
     }
@@ -177,22 +177,22 @@ impl Toy {
         t.drafting()
     }
 
-    /// Layers no one family mixes: short conv, `DeltaNet` and attention, dense
-    /// and routed, a shared expert without a gate.
+    /// Layers no one family mixes: short conv, `DeltaNet` and attention, with
+    /// and without a shared expert, which has no gate.
     pub fn mixture() -> Self {
-        let mut t = Self::hybrid("nobody", DENSE, GdnGate::Silu);
+        let mut t = Self::hybrid("nobody", EXPERTS, GdnGate::Silu);
         let shared = Some(SharedExpert { width: 32, gated: false });
         t.x.layers.insert(0, layer(Mixer::ShortConv { kernel: 3 }, routed(shared)));
         t.x.layers.push(layer(Mixer::Attention(attention(None)), routed(shared)));
         t
     }
 
-    /// A dense layer, then experts scored each on its own, with a bias on the
+    /// A layer ahead of the routed ones, then experts scored each on its own, with a bias on the
     /// choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
         let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { score: Score::Sigmoid, renormalize: true, biased: true }, shared: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, DENSE), layer(attn, ffn)]);
+        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, FeedForward::Leading { width: 128, act: Activation::Silu }), layer(attn, ffn)]);
         t.x.rope.stored = true;
         t
     }
@@ -200,7 +200,7 @@ impl Toy {
     /// Constants on the table, the parts, the attention scores and the
     /// logits.
     pub fn scaled() -> Self {
-        let mut t = Self::new("somebody", vec![layer(Mixer::Attention(attention(None)), DENSE); 2]);
+        let mut t = Self::new("somebody", vec![layer(Mixer::Attention(attention(None)), EXPERTS); 2]);
         t.x.scales = Scales { table: 12.0, part: 0.25, logits: 8.0 };
         t.x.rope.gain = (SCORES * 32f32.sqrt()).sqrt();
         t.x.output = Output::Tied;
@@ -208,14 +208,13 @@ impl Toy {
     }
 
     /// Layers that see the last [`WINDOW`] tokens and turn at a base of their
-    /// own, every third the whole text; parts normed on both sides, a GELU
-    /// gate, scaled rows, capped logits, two key/value heads.
+    /// own, every third the whole text; parts normed on both sides,
+    /// scaled rows, capped logits, two key/value heads.
     pub fn windowed() -> Self {
-        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
         let mut attn = attention(Some(QkNorm::Head));
         attn.shape.num_kv_heads = 2;
         let near = Attention { window: Some(WINDOW), local: true, ..attn };
-        let mut t = Self::new("gemma3", [near, near, attn, near].map(|a| Layer { twice: true, ..layer(Mixer::Attention(a), ffn) }).to_vec());
+        let mut t = Self::new("gemma3", [near, near, attn, near].map(|a| Layer { twice: true, ..layer(Mixer::Attention(a), EXPERTS) }).to_vec());
         #[allow(clippy::cast_precision_loss)]
         let rows = (HIDDEN as f32).sqrt();
         t.x.scales.table = rows;
@@ -249,8 +248,7 @@ impl Toy {
         let mut t = Self { arch: "gemma4", ..Self::windowed() };
         let far = Attention { shape: HeadShape { num_heads: 2, num_kv_heads: 1, head_dim: 32 }, window: None, local: false, normed_values: true, ..attention(Some(QkNorm::Head)) };
         let near = Attention { shape: HeadShape { head_dim: 16, ..far.shape }, window: Some(WINDOW), local: true, ..far };
-        let ffn = FeedForward::Dense { width: 128, act: Activation::GeluTanh };
-        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), ffn) };
+        let of = |a: Attention, lender| Layer { twice: true, scaled: true, ..layer(Mixer::Attention(Attention { lender, ..a }), EXPERTS) };
         t.x.layers = vec![of(near, None), of(far, None), of(near, None), of(near, Some(2)), of(far, Some(1)), of(near, Some(2))];
         #[allow(clippy::cast_precision_loss)]
         let root = |d: usize| (d as f32).sqrt().sqrt();
@@ -261,11 +259,9 @@ impl Toy {
         t
     }
 
-    /// Layers over learned positions: norms with a bias, plain feed-forward
-    /// parts.
+    /// Layers over learned positions: norms with a bias.
     fn learned(arch: &'static str, attn: Attention, positions: Learned) -> Self {
-        let ffn = FeedForward::Plain { width: 128, act: Activation::Gelu, bias: true };
-        let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), ffn); 2]);
+        let mut t = Self::new(arch, vec![layer(Mixer::Attention(attn), EXPERTS); 2]);
         t.x.norm = NormKind::Layer;
         t.x.positions = Some(positions);
         t.x.max_positions = Some(positions.rows);
@@ -294,9 +290,6 @@ impl Toy {
         t.x.table = 16;
         t.x.layers.truncate(1);
         t.x.passes = 3;
-        for l in &mut t.x.layers {
-            l.ffn = FeedForward::Plain { width: 128, act: Activation::GeluTanh, bias: true };
-        }
         t
     }
 
@@ -358,8 +351,27 @@ impl Toy {
     pub fn wide(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             match &mut l.ffn {
-                FeedForward::Dense { width, .. } | FeedForward::Plain { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
+                FeedForward::Leading { width, .. } | FeedForward::Tower { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
             }
+        }
+        self
+    }
+
+    /// The same model with the feed-forward part of a dense one in every
+    /// layer: what no loader may take.
+    #[cfg(test)]
+    pub fn dense(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            l.ffn = FeedForward::Leading { width: 128, act: Activation::Silu };
+        }
+        self
+    }
+
+    /// [`Self::dense`] with two matrices a layer, as older encoders have.
+    #[cfg(test)]
+    pub fn plain_dense(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            l.ffn = FeedForward::Tower { width: 128, act: Activation::Gelu, bias: true };
         }
         self
     }
@@ -389,7 +401,7 @@ impl Toy {
             .kv_f32(&k(if x.norm == NormKind::Rms { "attention.layer_norm_rms_epsilon" } else { "attention.layer_norm_epsilon" }), x.eps as f32)
             .kv_f32(&k("rope.freq_base"), x.rope.theta)
             .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
-        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Dense { width, .. } = l.ffn { Some(width) } else { None }) {
+        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Leading { width, .. } = l.ffn { Some(width) } else { None }) {
             g = g.kv_u32(&k("feed_forward_length"), n(width));
         }
         if let Some(&e) = x.eos.first() {
@@ -412,6 +424,10 @@ impl Toy {
         if let Some((width, experts, top_k)) = x.layers.iter().find_map(|l| if let FeedForward::Routed { width, experts, top_k, .. } = l.ffn { Some((width, experts, top_k)) } else { None }) {
             g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
             g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
+        }
+        // Experts have this gate, whatever the family's dense layers had.
+        if super::arch::facts(self.arch).gate != Activation::Silu {
+            g = g.kv_str(&k("feed_forward.activation"), "silu");
         }
         if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { route: Route { score: Score::Sigmoid, .. }, .. })) {
             g = g.kv_u32(&k("expert_gating_func"), 2);

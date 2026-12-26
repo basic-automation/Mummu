@@ -3,10 +3,8 @@
 //! state and graphs decodes exactly what a fresh session decodes — even
 //! after another, longer request left its keys in the state.
 //!
-//! Needs a CUDA card and one GGUF per kind of per-request state: qwen2.5
-//! (`MUMMU_QWEN2_GGUF`, attention), LFM2 (`MUMMU_LFM2_GGUF`, short-conv
-//! windows) and qwen3.5 (`MUMMU_QWEN35_GGUF`, `DeltaNet`). `OLMoE`
-//! (`MUMMU_OLMOE_GGUF`) adds a step that routes to experts.
+//! Needs a CUDA card and `OLMoE` (`MUMMU_OLMOE_GGUF`): attention, and a step
+//! that routes to experts. The other kinds of state are checked on toys.
 
 #![cfg(feature = "cuda")]
 
@@ -32,10 +30,10 @@ fn greedy(g: &Graph, prompt: &[u32], n: usize, dev: &burn::tensor::Device) -> Ve
 /// Every kind of per-request state a graph can hold, each on a model that
 /// has it. A new kind belongs in this list.
 #[test]
-#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF, MUMMU_QWEN35_GGUF) + a CUDA card"]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card"]
 fn a_reused_session_decodes_what_a_fresh_one_does_for_every_state_kind() {
     let mut bad = Vec::new();
-    for (kind, var) in [("attention", "MUMMU_QWEN2_GGUF"), ("short conv", "MUMMU_LFM2_GGUF"), ("DeltaNet", "MUMMU_QWEN35_GGUF")] {
+    for (kind, var) in [("attention", "MUMMU_OLMOE_GGUF")] {
         let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
         let ok = std::panic::catch_unwind(|| reuse_equals_fresh(&path)).is_ok();
         eprintln!("state kind {kind}: {}", if ok { "ok" } else { "WRONG" });

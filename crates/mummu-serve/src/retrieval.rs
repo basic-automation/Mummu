@@ -581,8 +581,8 @@ fn default_model(task: Task) -> Result<ModelSpec, Failure> {
         .collect();
     if installed.is_empty() {
         let what = match task {
-            Task::Embed => "embedding model (pull harrier-oss-v1-0.6b)",
-            Task::Rerank => "reranker (pull qwen3-reranker-0.6b or qwen3-reranker-4b)",
+            Task::Embed => "embedding model",
+            Task::Rerank => "reranker",
             Task::Generate => "chat model",
         };
         return Err(Failure {
@@ -1431,15 +1431,13 @@ fn plan_rag(req: RagBody) -> Result<RagPlan, Failure> {
         (None, None) => {
             return Err(Failure {
                 status: 409,
-                message: "RAG needs an embedding model or a reranker installed \
-                          (pull harrier-oss-v1-0.6b and qwen3-reranker-0.6b)"
+                message: "RAG needs an embedding model or a reranker installed"
                     .into(),
             });
         }
         (None, Some(_)) if chunks.len() > MAX_DOCUMENTS => {
             return Err(Failure::bad(format!(
-                "{} chunks is too many to rerank without an embedding model to narrow them \
-                 first (install harrier-oss-v1-0.6b)",
+                "{} chunks is too many to rerank without an embedding model to narrow them first",
                 chunks.len()
             )));
         }

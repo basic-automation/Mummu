@@ -32,8 +32,8 @@ use crate::recovery::{self, ChatError, DeviceKey, Recovery};
 use crate::test_seams::{self, Scratch};
 
 /// A catalog name, so the handlers find the spec and its directory. Its
-/// files are the tiny fixture, never the real 0.5B.
-const MODEL: &str = "qwen2.5-0.5b-instruct";
+/// files are the tiny fixture, never the real weights.
+const MODEL: &str = "olmoe-1b-7b-0125-instruct";
 
 const CUDA0: DeviceKey = DeviceKey::Cubecl {
     type_id: 0,
@@ -77,10 +77,10 @@ fn safetensors(tensors: &[(String, Vec<usize>)]) -> Vec<u8> {
     out
 }
 
-/// A two-layer Qwen2 (hidden 16, vocab 64) with a word-level tokenizer.
+/// A two-layer mixture, 4 experts of which 2 run (hidden 16, vocab 64), with a word-level tokenizer.
 /// `eos_token_id` is outside the vocab, so a generation always runs to its
 /// `max_tokens` and always produces a first token.
-fn write_tiny_qwen2(dir: &Path) {
+fn write_tiny_moe(dir: &Path) {
     std::fs::create_dir_all(dir).expect("model dir");
     let (hidden, inter, layers, heads, kv) = (16usize, 32usize, 2usize, 4usize, 2usize);
     let head_dim = hidden / heads;
@@ -92,7 +92,7 @@ fn write_tiny_qwen2(dir: &Path) {
             "vocab_size": vocab, "hidden_size": hidden, "intermediate_size": inter,
             "num_hidden_layers": layers, "num_attention_heads": heads,
             "num_key_value_heads": kv, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
-            "tie_word_embeddings": true, "eos_token_id": 999,
+            "tie_word_embeddings": true, "num_experts": 4, "num_experts_per_tok": 2, "eos_token_id": 999,
             "max_position_embeddings": 512
         })
         .to_string(),
@@ -130,10 +130,15 @@ fn write_tiny_qwen2(dir: &Path) {
             (p("self_attn.v_proj.weight"), vec![kv * head_dim, hidden]),
             (p("self_attn.v_proj.bias"), vec![kv * head_dim]),
             (p("self_attn.o_proj.weight"), vec![hidden, heads * head_dim]),
-            (p("mlp.gate_proj.weight"), vec![inter, hidden]),
-            (p("mlp.up_proj.weight"), vec![inter, hidden]),
-            (p("mlp.down_proj.weight"), vec![hidden, inter]),
+            (p("mlp.gate.weight"), vec![4, hidden]),
         ]);
+        for e in 0..4 {
+            tensors.extend([
+                (p(&format!("mlp.experts.{e}.gate_proj.weight")), vec![inter, hidden]),
+                (p(&format!("mlp.experts.{e}.up_proj.weight")), vec![inter, hidden]),
+                (p(&format!("mlp.experts.{e}.down_proj.weight")), vec![hidden, inter]),
+            ]);
+        }
     }
     std::fs::write(dir.join("model.safetensors"), safetensors(&tensors)).expect("weights");
 }
@@ -158,7 +163,7 @@ impl Fixture {
         engine::test_support::reset();
         mummu::progress::idle();
         let root = Scratch::new(name);
-        write_tiny_qwen2(&root.path().join(MODEL));
+        write_tiny_moe(&root.path().join(MODEL));
         test_seams::set_models_root(Some(root.path().to_path_buf()));
         test_seams::set_backend(Some(BackendChoice::Cpu));
         let local = Scratch::new(&format!("{name}-local"));

@@ -6,7 +6,7 @@
 use burn::module::Param;
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
-use super::features::{FeedForward, Output};
+use super::features::Output;
 use super::ir::Block;
 use super::toys::Toy;
 use super::weights::{Made, Rows, Weights};
@@ -81,7 +81,7 @@ fn rows_nobody_reads_change_nothing() {
     // Three of its six layers keep nothing.
     let g = Toy::borrowing().graph(&d);
     let from = g.tail().expect("each row on its own behind the last keys");
-    assert_eq!(g.nodes[from..].iter().filter(|n| n.block.dense().is_some()).count(), 4);
+    assert_eq!(g.nodes[from..].iter().filter(|n| matches!(n.block, Block::Experts(_))).count(), 4);
 }
 
 /// A prompt long enough for the chunked recurrence and past every sparse
@@ -229,30 +229,11 @@ fn settings_are_offered_by_what_a_graph_has() {
         let kinds = g.state.clone();
         let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-knobs", &cpu).into_iter().map(|(k, _)| k.name).collect();
         let has = |n: &str| names.iter().any(|k| k.starts_with(n));
-        let routes = t.x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { .. }));
-        let dense = t.x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Dense { .. }));
         assert_eq!(has("host-fused-gdn"), kinds.contains(&StateKind::Delta), "{}: {names:?}", t.name);
-        assert_eq!(has("moe-top-k-2"), routes, "{}: {names:?}", t.name);
-        assert_eq!(has("ffn-keep"), dense, "{}: {names:?}", t.name);
+        assert!(has("moe-top-k-2"), "{}: {names:?}", t.name);
+        assert!(!has("ffn-"), "{}: {names:?}", t.name);
         assert!(has("host-prefill-int"), "{}: {names:?}", t.name);
         assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len(), "{}: one of each", t.name);
-    }
-}
-
-/// Running part of an FFN is offered where its weights can be read in part:
-/// a layer of native blocks is always read whole, and no part of it is faster
-/// (on a card each token's choice built kernels of its own: a tune of Gemma 3
-/// 4B stood still in that race for eleven minutes).
-#[test]
-fn a_part_of_an_ffn_is_only_offered_where_it_can_be_faster() {
-    let cpu = crate::backend::cpu_device();
-    for blocks in [false, true] {
-        let mut g = super::onboard_gguf(&Toy::plain().file(blocks), &cpu, super::Options::default()).unwrap().graph;
-        let pool = super::moe::ffn_pool(&g).expect("a dense FFN");
-        let native = crate::nn::kquant::site(&pool.always(0)[0].weights.gate.id).is_some();
-        assert_eq!(native, blocks);
-        let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-parts", &cpu).into_iter().map(|(k, _)| k.name).collect();
-        assert_eq!(names.iter().any(|n| n.starts_with("ffn-")), !blocks, "{names:?}");
     }
 }
 

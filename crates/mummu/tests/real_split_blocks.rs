@@ -5,7 +5,7 @@
 //! with).
 //!
 //! ```text
-//! MUMMU_QWEN2_GGUF=.. MUMMU_LFM2_GGUF=.. MUMMU_PACK_GGUF=<beside its pack/> \
+//! MUMMU_OLMOE_GGUF=.. \
 //!   cargo test -p mummu --release --test real_split_blocks -- --ignored --nocapture # cuda
 //! ```
 
@@ -29,17 +29,17 @@ const ASK: [(&str, &str); 5] = [
 ];
 
 #[test]
-#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_LFM2_GGUF, MUMMU_PACK_GGUF) + a CUDA card"]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card"]
 fn a_split_model_answers_and_moves_back_unchanged() {
     let (host, card) = (mummu::backend::cpu_device(), mummu::backend::cuda_device());
-    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_LFM2_GGUF", "MUMMU_PACK_GGUF"] {
+    for var in ["MUMMU_OLMOE_GGUF"] {
         let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
         let path = Path::new(&path);
         let f = mummu::gguf::GgufFile::open(path).expect("gguf");
         let tok = tokenizer_from_gguf(&f).expect("tokenizer");
         let id = mummu::auto::file_id(path);
         let open = |on: &burn::tensor::Device| {
-            HOME.run(|| if mummu::disk::wants_pack(&f) { Stored::open_pack(&path.with_file_name("pack"), &id, on) } else { Stored::open_gguf(path, on) }).expect("load")
+            HOME.run(|| Stored::open_gguf(path, on)).expect("load")
         };
         let answers = |m: &Stored, device: &burn::tensor::Device| -> Vec<String> {
             ASK.iter()
@@ -93,16 +93,16 @@ fn a_split_model_answers_and_moves_back_unchanged() {
 /// in two places too, whether its state rewinds (a KV cache) or not (a
 /// recurrent one), and its answers stay right.
 #[test]
-#[ignore = "needs local GGUFs (MUMMU_QWEN2_GGUF, MUMMU_PACK_GGUF) + a CUDA card"]
+#[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card"]
 fn a_follow_up_on_a_split_model_resumes_the_chat() {
     let card = mummu::backend::cuda_device();
-    for var in ["MUMMU_QWEN2_GGUF", "MUMMU_PACK_GGUF"] {
+    for var in ["MUMMU_OLMOE_GGUF"] {
         let path = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
         let path = Path::new(&path);
         let f = mummu::gguf::GgufFile::open(path).expect("gguf");
         let tok = tokenizer_from_gguf(&f).expect("tokenizer");
         let id = mummu::auto::file_id(path);
-        let mut m = HOME.run(|| if mummu::disk::wants_pack(&f) { Stored::open_pack(&path.with_file_name("pack"), &id, &card) } else { Stored::open_gguf(path, &card) }).expect("load");
+        let mut m = HOME.run(|| Stored::open_gguf(path, &card)).expect("load");
         let whole = place::held(&m.graph).expect("placed");
         HOME.run(|| {
             place::limit(&mut m.graph, whole / 2);

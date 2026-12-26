@@ -115,13 +115,13 @@ struct Make {
     /// Its ordinary tokens in the opposite order.
     reversed: bool,
     pooling: Option<u32>,
-    /// Of its feed-forward layers. From 2048 on it is served from a pack.
-    width: u32,
+    /// Its feed-forward layers whole instead of 4 experts of which 2 run.
+    dense: bool,
 }
 
 impl Make {
     const fn seeded(seed: u64) -> Self {
-        Self { seed, reversed: false, pooling: None, width: 64 }
+        Self { seed, reversed: false, pooling: None, dense: false }
     }
 
     fn model(self, arch: &str, template: Option<&str>) -> Vec<u8> {
@@ -140,7 +140,7 @@ impl Make {
             .str("general.architecture", arch)
             .int(&k("block_count"), 2)
             .int(&k("embedding_length"), 32)
-            .int(&k("feed_forward_length"), self.width)
+            .int(&k("feed_forward_length"), 64)
             .int(&k("attention.head_count"), 2)
             .int(&k("attention.head_count_kv"), 1)
             .int(&k("context_length"), 512)
@@ -153,6 +153,9 @@ impl Make {
             .strs("tokenizer.ggml.tokens", &tokens)
             .ints("tokenizer.ggml.token_type", &types)
             .strs("tokenizer.ggml.merges", &[]);
+        if !self.dense {
+            g = g.int(&k("expert_count"), 4).int(&k("expert_used_count"), 2);
+        }
         if let Some(t) = template {
             g = g.str("tokenizer.chat_template", t);
         }
@@ -164,7 +167,6 @@ impl Make {
             ("output_norm.weight".to_owned(), vec![32]),
             ("output.weight".to_owned(), vec![32, VOCAB as u64]),
         ];
-        let width = u64::from(self.width);
         for l in 0..2 {
             for (name, dims) in [
                 ("attn_norm", vec![32]),
@@ -173,12 +175,15 @@ impl Make {
                 ("attn_k", vec![32, 16]),
                 ("attn_v", vec![32, 16]),
                 ("attn_output", vec![32, 32]),
-                ("ffn_gate", vec![32, width]),
-                ("ffn_up", vec![32, width]),
-                ("ffn_down", vec![width, 32]),
             ] {
                 tensors.push((format!("blk.{l}.{name}.weight"), dims));
             }
+            let ffn = if self.dense {
+                vec![("ffn_gate", vec![32, 64]), ("ffn_up", vec![32, 64]), ("ffn_down", vec![64, 32])]
+            } else {
+                vec![("ffn_gate_inp", vec![32, 4]), ("ffn_gate_exps", vec![32, 64, 4]), ("ffn_up_exps", vec![32, 64, 4]), ("ffn_down_exps", vec![64, 32, 4])]
+            };
+            tensors.extend(ffn.into_iter().map(|(name, dims)| (format!("blk.{l}.{name}.weight"), dims)));
         }
         g.file(&tensors, self.seed)
     }
@@ -207,10 +212,6 @@ impl Folder {
         // As a download or a copy ends: under its name all at once.
         std::fs::write(dir.join("whatever.gguf.part"), bytes).expect("file");
         std::fs::rename(dir.join("whatever.gguf.part"), dir.join("whatever.gguf")).expect("in place");
-    }
-    fn packs(&self, name: &str) -> usize {
-        let there = std::fs::read_dir(self.root.path().join(name)).expect("folder").flatten();
-        there.filter(|e| e.path().join("manifest.json").is_file()).count()
     }
     fn find(&self, name: &str) -> ModelSpec {
         let m = crate::manager_of(self.root.path());
@@ -323,7 +324,7 @@ async fn without_a_template_it_completes_and_does_not_chat() {
 async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
     let f = Folder::new("refused").await;
     // The first is a name of the catalogue's.
-    let names = ["qwen3-4b-q4km", "smol"];
+    let names = ["olmoe-1b-7b-0125-instruct-q4km", "smol"];
     for name in names {
         f.put(name, &model("smollm3", None));
     }
@@ -344,9 +345,37 @@ async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
         }
     }
     // What the name downloads is still there to be downloaded.
-    assert!(crate::manager_of(f.root.path()).pullable("qwen3-4b-q4km").is_ok());
+    assert!(crate::manager_of(f.root.path()).pullable("olmoe-1b-7b-0125-instruct-q4km").is_ok());
     let (status, e) = ollama("/api/pull", Some(json!({"model": "nobody-has-this"}))).await;
     assert!(status == 404 && e.contains("models folder"), "{status} {e}");
+}
+
+/// A dense model is never served: neither found in the folder nor put under a
+/// name of the catalogue's, and the client is told why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dense_model_is_listed_as_refused_and_never_answers() {
+    let f = Folder::new("dense").await;
+    let bytes = Make { dense: true, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
+    let names = ["olmoe-1b-7b-0125-instruct-q4km", "whole"];
+    names.iter().for_each(|n| f.put(n, &bytes));
+    let loads = test_support::loads();
+    let why = "must be converted to a mixture of experts first";
+    let (_, listed) = native("/api/models", None).await;
+    let listed: Value = serde_json::from_str(&listed).expect("json");
+    for (i, name) in names.into_iter().enumerate() {
+        assert_eq!(listed["refused"][i]["name"], name, "{listed}");
+        assert!(listed["refused"][i]["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
+        for (status, e) in [
+            native("/api/chat", Some(ask(name))).await,
+            ollama("/api/chat", Some(ask(name))).await,
+            ollama("/v1/chat/completions", Some(ask(name))).await,
+            ollama("/api/generate", Some(json!({"model": name, "prompt": "Hi", "stream": false}))).await,
+            ollama("/api/embed", Some(json!({"model": name, "input": "x"}))).await,
+        ] {
+            assert!(status == 400 && e.contains(why), "{name}: {status} {e}");
+        }
+    }
+    assert_eq!(test_support::loads(), loads, "nothing was loaded");
 }
 
 /// The text `model` answers with, greedily.
@@ -358,28 +387,6 @@ async fn answer(model: &str, json: bool) -> String {
     let (status, said) = ollama("/api/generate", Some(body)).await;
     assert_eq!(status, 200, "{said}");
     serde_json::from_str::<Value>(&said).expect("json")["response"].as_str().expect("text").to_owned()
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_replaced_file_is_not_answered_from_the_old_ones_pack() {
-    let f = Folder::new("repacked").await;
-    let [old, new] = [1, 2].map(|seed| Make { width: 2048, ..Make::seeded(seed) }.model(ARCH, Some(TEMPLATE)));
-    assert_eq!(old.len(), new.len(), "nothing but the weights tells them apart");
-    f.put("new", &new);
-    let want = answer("new", false).await;
-    f.put("m", &old);
-    let before = answer("m", false).await;
-    assert_ne!(before, want, "the two models differ");
-    assert_eq!(f.packs("m"), 1, "it is served from a pack");
-    assert!(engine::unload_all());
-    f.put("m", &new);
-    assert_eq!(answer("m", false).await, want);
-    assert_eq!(f.packs("m"), 2, "the old pack is kept");
-    // And back: the pack it had is still its own.
-    assert!(engine::unload_all());
-    f.put("m", &old);
-    assert_eq!(answer("m", false).await, before);
-    assert_eq!(f.packs("m"), 2, "nothing was imported again");
 }
 
 #[tokio::test(flavor = "multi_thread")]

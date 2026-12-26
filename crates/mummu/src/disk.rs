@@ -568,7 +568,6 @@ pub fn hidden_width(f: &GgufFile) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::models::CausalLm as _;
-    use crate::onboard::features::FeedForward;
     use crate::onboard::toys::{HIDDEN, Toy};
     use std::path::PathBuf;
 
@@ -576,11 +575,6 @@ mod tests {
     fn all() -> Vec<Toy> {
         // A pack holds no draft layer.
         Toy::all().into_iter().filter(|t| ["plain", "conv", "routed", "delta", "mixture"].contains(&t.name)).map(Toy::wide).collect()
-    }
-
-    /// Has it a layer that routes?
-    fn routes(t: &Toy) -> bool {
-        t.x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { .. }))
     }
 
     fn logits(g: &Graph) -> Vec<f32> {
@@ -616,12 +610,37 @@ mod tests {
         for t in all() {
             let arch = t.name;
             let path = t.file(false);
-            assert_eq!(wants_pack(&GgufFile::open(&path).unwrap()), !routes(&t), "{arch}: float matrices, unless there are expert banks");
             let want = logits(&Stored::open_gguf(&path, &crate::backend::cpu_device()).unwrap().graph);
             let got = open(&import(&path), &|_| Precision::F32);
             let d = apart(&want, &logits(&got.graph));
             assert!(d < 1e-3, "{arch}: {d}");
         }
+    }
+
+    /// A pack of a dense model is refused, and so is one of neuron clusters,
+    /// which has no router: neither way of reading one runs it whole.
+    #[test]
+    fn a_pack_without_routers_is_refused() {
+        let host = crate::backend::cpu_device();
+        let refused = |dir: &Path, clusters: bool| {
+            let far = || Remote::Clusters { local: &|_| vec![0], far: Vec::new() };
+            let mut why = vec![Stored::open_pack(dir, "dense-pack", &host).err()];
+            why.push(Stored::read_pack(dir, &host, &|_| Precision::F32, Remote::None).err());
+            why.push(Stored::read_pack(dir, &host, &|_| Precision::F32, far()).err());
+            for e in why {
+                let e = e.expect("refused");
+                assert!(e.contains("is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+                assert_eq!(e.contains("neuron clusters"), clusters, "{e}");
+            }
+        };
+        let t = Toy::plain().dense();
+        let file = t.file(false);
+        let dir = import(&file);
+        refused(&dir, false);
+        let mut pack = Pack::open(&dir).unwrap();
+        crate::partition::partition_pack(&mut pack, &crate::partition::ffn_names(t.x.layers.len()), 2, |_, _| {}).expect("partitions");
+        assert!(Pack::open(&dir).unwrap().manifest.ffn_partition.is_some());
+        refused(&dir, true);
     }
 
     /// `g` gives `reference`'s logits bit for bit. The host's kernels race
@@ -733,10 +752,9 @@ mod tests {
     #[test]
     fn native_blocks_leave_with_their_model() {
         let host = crate::backend::cpu_device();
-        for t in all().into_iter().filter(|t| !routes(t)) {
+        for t in all() {
             let arch = t.name;
             let path = t.file(true);
-            assert!(!wants_pack(&GgufFile::open(&path).unwrap()), "{arch}: blocks run as stored");
             let m = Stored::open_gguf(&path, &host).unwrap();
             let id = m.graph.nodes.iter().find_map(|n| if let Block::Attn { attn, .. } = &n.block { Some(attn.o_proj.weight.id) } else { None }).unwrap();
             assert!(kquant::site(&id).is_some(), "{arch}: native");

@@ -389,7 +389,9 @@ impl Graph {
         // Experts at home gain nothing from more rows at once: only prompts
         // that lend them go this way (or a measurement that asks for it).
         let layers = |p: &crate::nn::ExpertPool| p.lends() || self.layers_on.load(std::sync::atomic::Ordering::Relaxed);
-        if self.nodes.iter().any(|n| n.block.routed().is_some_and(|r| layers(&r.pool) && r.pool.away(r.layer, device))) {
+        // A layer that reads another's keys must not see those of later pieces.
+        let borrows = self.nodes.iter().any(|n| matches!(n.block, Block::Attn { kind: AttnKind::Borrowed, .. }));
+        if !borrows && self.nodes.iter().any(|n| n.block.routed().is_some_and(|r| layers(&r.pool) && r.pool.away(r.layer, device))) {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
         // A long prefill whose one-shot transients would not fit the
@@ -1972,7 +1974,8 @@ mod chunk_tests {
         let mut routed = 0;
         for t in crate::onboard::toys::Toy::all() {
             let g = t.graph(&device);
-            if !g.advances_in_pieces() {
+            let borrows = g.nodes.iter().any(|n| matches!(n.block, super::Block::Attn { kind: super::AttnKind::Borrowed, .. }));
+            if borrows || !g.advances_in_pieces() {
                 continue;
             }
             routed += usize::from(g.nodes.iter().any(|n| n.block.routed().is_some()));

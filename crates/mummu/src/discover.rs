@@ -432,6 +432,11 @@ mod tests {
         assert!(root.find("one").is_none());
         let why = crate::onboard::arch::facts("smollm3").unsupported.expect("no block for it yet");
         assert!(root.why("one").contains(why), "{}", root.why("one"));
+        for dense in [Toy::plain().dense(), Toy::plain().plain_dense()] {
+            root.put("dense", "m.gguf", &file(dense, "zorblax", |g| g));
+            assert!(root.find("dense").is_none());
+            assert!(root.why("dense").contains("must be converted to a mixture of experts first"), "{}", root.why("dense"));
+        }
         let whole = file(Toy::plain(), "qwen2", |g| g);
         let bytes = std::fs::read(&*whole).unwrap();
         std::fs::create_dir_all(root.0.join("cut")).unwrap();
@@ -444,7 +449,7 @@ mod tests {
     #[test]
     fn a_catalog_name_over_another_file_is_that_file() {
         let root = Root::new("catalog");
-        let name = "qwen3-4b-q4km";
+        let name = "olmoe-1b-7b-0125-instruct-q4km";
         root.put(name, "mine.gguf", &file(Toy::plain(), "zorblax", |g| g));
         let manager = root.manager();
         let same: Vec<_> = manager.catalog().iter().filter(|s| s.name == name).collect();
@@ -452,7 +457,7 @@ mod tests {
         assert_eq!(same[0].format, WeightFormat::Gguf { file: "mine.gguf".into() });
         assert_eq!(same[0].family(), "zorblax");
         // Its own file, once there, is the catalogue's again.
-        root.put(name, "Qwen3-4B-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
+        root.put(name, "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
         assert!(root.find(name).unwrap().file.is_none());
     }
 

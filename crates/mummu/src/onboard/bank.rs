@@ -29,12 +29,12 @@ struct Part {
     kind: Option<Kind>,
 }
 
-/// Layer `layer`'s three projections, checked against each other: `n`
+/// The three projections of `layer` (`blk.7`), checked against each other: `n`
 /// experts each, `gate` and `up` alike, `down` the way back.
-fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3], String> {
+fn parts(f: &GgufFile, layer: &str, n: usize, hidden: usize) -> Result<[Part; 3], String> {
     let part = |p: &str| -> Result<Part, String> {
-        let name = format!("blk.{layer}.ffn_{p}_exps.weight");
-        let each: Vec<String> = (0..n).map(|e| format!("blk.{layer}.ffn_{p}_exps.{e}.weight")).collect();
+        let name = format!("{layer}.ffn_{p}_exps.weight");
+        let each: Vec<String> = (0..n).map(|e| format!("{layer}.ffn_{p}_exps.{e}.weight")).collect();
         if f.tensor(&name).is_none() && f.tensor(&each[0]).is_some() {
             let dims = &f.tensor(&each[0]).expect("just seen").dims;
             if let Some(e) = each.iter().find(|e| f.tensor(e).is_none_or(|t| t.dims != *dims)) {
@@ -58,7 +58,7 @@ fn parts(f: &GgufFile, layer: usize, n: usize, hidden: usize) -> Result<[Part; 3
     let [g, u, d] = [part("gate")?, part("up")?, part("down")?];
     if g.inp != hidden || (u.inp, u.out) != (g.inp, g.out) || (d.inp, d.out) != (g.out, g.inp) {
         return Err(format!(
-            "layer {layer} experts: gate {}->{}, up {}->{}, down {}->{} on a hidden size of {hidden}",
+            "{layer} experts: gate {}->{}, up {}->{}, down {}->{} on a hidden size of {hidden}",
             g.inp, g.out, u.inp, u.out, d.inp, d.out
         ));
     }
@@ -79,14 +79,14 @@ fn native_on(device: &Device, policy: QuantPolicy) -> bool {
 /// A missing bank, one whose shape disagrees with the others or the header,
 /// or a payload that does not read.
 pub fn expert_rows(f: &GgufFile, layers: usize, n_experts: usize, hidden: usize, policy: QuantPolicy) -> Result<Vec<Vec<Arc<dyn ExpertExec>>>, String> {
-    (0..layers).map(|l| expert_row(f, l, n_experts, hidden, policy)).collect()
+    (0..layers).map(|l| expert_row(f, &format!("blk.{l}"), n_experts, hidden, policy)).collect()
 }
 
-/// Layer `layer`'s row of [`expert_rows`].
+/// The row of [`expert_rows`] of `layer`, as the file names it (`blk.7`).
 ///
 /// # Errors
 /// As [`expert_rows`].
-pub fn expert_row(f: &GgufFile, layer: usize, n_experts: usize, hidden: usize, policy: QuantPolicy) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+pub fn expert_row(f: &GgufFile, layer: &str, n_experts: usize, hidden: usize, policy: QuantPolicy) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
     row(f, &parts(f, layer, n_experts, hidden)?, n_experts, policy)
 }
 

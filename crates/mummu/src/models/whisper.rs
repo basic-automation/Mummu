@@ -214,90 +214,15 @@ fn pick(logits: &[f32], c: &WhisperConfig, first: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::mel::{SAMPLE_RATE, resample};
 
-    /// The checkpoint (`whisper_dir`) against the plain forward: encoder
-    /// output and the logits of every greedy step, over a vowel-like signal.
+    /// The checkpoints of this family are dense: one that is here is refused.
     #[test]
-    fn the_graphs_run_as_the_plain_forward() {
-        use crate::onboard::reference::Reference;
+    fn a_dense_checkpoint_is_refused() {
         let Some(dir) = crate::eval::whisper_dir() else {
             eprintln!("skipped: no whisper checkpoint");
             return;
         };
-        let pcm: Vec<f32> = (0..3 * SAMPLE_RATE as usize)
-            .map(|i| {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let tone = |hz: f32| (std::f32::consts::TAU * hz * t).sin();
-                (t * 3.0 * std::f32::consts::PI).sin().abs() * (0.3 * tone(140.0) + 0.2 * tone(700.0) + 0.1 * tone(1200.0))
-            })
-            .collect();
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let memory = Reference(&w.encoder).encode(&[], Some(w.mel(&pcm)), &w.device);
-        let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
-        let enc = apart(&f32s(memory.clone()), &f32s(w.encode(&pcm)));
-        let mut steps = Vec::new();
-        let ids = w.decode_with(&pcm, None, 64, |l| steps.push(l.to_vec())).0;
-        let mut cache = w.decoder.fresh_cache();
-        w.decoder.set_memory(&mut cache, &memory);
-        let (mut new, mut past, mut worst) = (w.prompt(), 0, 0f32);
-        for (i, got) in steps.iter().enumerate() {
-            use crate::models::CausalLm;
-            let want = f32s(Reference(&w.decoder).forward(&new, past, &mut cache, &w.device));
-            worst = worst.max(apart(&want, got) / want.iter().fold(1f32, |m, v| m.max(v.abs())));
-            assert_eq!(pick(&want, &w.config, i == 0), ids.get(i).copied().unwrap_or(w.config.eos_token_id), "step {i}");
-            past += new.len();
-            new = ids.get(i).map(|&i| vec![i]).unwrap_or_default();
-        }
-        eprintln!("whisper: encoder apart by {enc:.1e}, logits by {worst:.1e} of their peak over {} steps", steps.len());
-        assert!(steps.len() > 1 && enc < 1e-2 && worst < 1e-4, "encoder {enc}, logits {worst}");
-    }
-
-    /// The decoder graph's static step (cross-attention memory and causal
-    /// self-attention per slot, sliced positions gathered per slot) equals
-    /// its dynamic decode. Needs a checkpoint.
-    #[test]
-    fn decoder_static_step_matches_dynamic() {
-        let Some(dir) = crate::eval::whisper_dir() else {
-            eprintln!("skipped: no whisper checkpoint");
-            return;
-        };
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let pcm: Vec<f32> = (0..SAMPLE_RATE as usize).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
-        let memory = w.encode(&pcm);
-        let dec = &w.decoder;
-        let mut cache = dec.fresh_cache();
-        dec.set_memory(&mut cache, &memory);
-        let worst = crate::onboard::tests::static_parity(dec, cache, &[50258, 50259, 50359], &[50363, 400, 401, 402]);
-        eprintln!("whisper decoder static vs dynamic: {worst:e}");
-        assert!(worst < 1e-4, "static vs dynamic {worst}");
-    }
-
-    /// Transcribes a Kokoro clip of a Tang sentence. Needs the checkpoint
-    /// (`MUMMU_WHISPER_DIR` or a known location, see [`crate::eval`]), a
-    /// 24 kHz f32 clip at `MUMMU_WHISPER_CLIP`, and its text in a sidecar
-    /// `.txt` next to it (`clip-s1.f32` → `clip-s1.txt`); skips otherwise.
-    #[test]
-    fn transcribes_a_kokoro_clip() {
-        let (Some(dir), Some(clip)) = (crate::eval::whisper_dir(), std::env::var_os("MUMMU_WHISPER_CLIP")) else {
-            eprintln!("skipped: no whisper checkpoint / MUMMU_WHISPER_CLIP");
-            return;
-        };
-        let sidecar = std::path::Path::new(&clip).with_extension("txt");
-        let Ok(want) = std::fs::read_to_string(&sidecar) else {
-            eprintln!("skipped: no clip text at {}", sidecar.display());
-            return;
-        };
-        let want = want.trim();
-        let pcm: Vec<f32> = std::fs::read(&clip)
-            .expect("clip")
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let w = Whisper::load(&dir, &crate::backend::cpu_device()).expect("load whisper");
-        let text = w.transcribe(&resample(&pcm, 24_000, SAMPLE_RATE)).expect("transcribe");
-        eprintln!("transcript: {text:?}");
-        let wer = crate::eval::wer(want, &text);
-        assert!(wer <= 0.25, "WER {wer:.2} for {text:?}");
+        let e = Whisper::load(&dir, &crate::backend::cpu_device()).err().expect("refused").to_string();
+        assert!(e.contains("must be converted to a mixture of experts first"), "{e}");
     }
 }

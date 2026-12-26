@@ -189,7 +189,6 @@ libc = "0.2"
 # resolve; a direct handle on it only brings the trait into scope.
 http-body = "1"
 
-criterion = "0.8"
 
 # Renders an HF `chat_template` Jinja byte-identically to
 # `transformers.apply_chat_template` (minijinja + a transformers compat

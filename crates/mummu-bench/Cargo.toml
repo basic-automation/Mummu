@@ -1,6 +1,6 @@
 [package]
 name = "mummu-bench"
-description = "Criterion benchmarks for Mummu: TTFT, decode tok/s, VRAM per model x device-set."
+description = "Budget gates for Mummu."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,13 +22,8 @@ mummu-num = { workspace = true }
 burn = { workspace = true }
 
 [dev-dependencies]
-criterion = { workspace = true }
 tokenizers = { workspace = true }
 # The budget gates read logits back through `decode::argmax_id`, which is a
 # future under burn 0.22 - the gates are `#[tokio::test]`, the same idiom as
 # the library's own unit tests.
 tokio = { workspace = true }
-
-[[bench]]
-name = "runner"
-harness = false

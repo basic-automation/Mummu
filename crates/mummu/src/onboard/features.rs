@@ -839,7 +839,7 @@ impl Features {
         }
         let (passes, trunk) = (trunk / there, there);
         let own = trunk.checked_sub(m.size("attention.shared_kv_layers").unwrap_or(0)).filter(|&n| n > 0).ok_or("no layer makes the keys and values the others share")?;
-        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, facts, windows };
+        let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, tower, facts, windows };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
         let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
@@ -1338,6 +1338,8 @@ struct Look<'a> {
     /// behind read those of the last of them with the same reach.
     own: usize,
     trunk: usize,
+    /// Read as an image tower's.
+    tower: bool,
     facts: arch::Facts,
     windows: Windows,
 }
@@ -1368,12 +1370,13 @@ impl Look<'_> {
                 FeedForward::Leading { width, act }
             }
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
-                let act = says.map_or_else(|| self.facts.activation.ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
+                // Without a tower it is refused whatever its activation is.
+                let act = says.map_or_else(|| self.facts.activation.or((!self.tower).then_some(Activation::Gelu)).ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
                 FeedForward::Tower { width, act, bias: has("ffn_up.bias") }
             }
             // What the header says goes before what its family usually has.
             (false, Some(_)) if says.map_or(self.facts.gate, |a| Activation::named(a).unwrap_or(Activation::Gelu)) != Activation::Silu => {
-                return Err(format!("blk.{l}'s experts have another gate than silu, which is not implemented"));
+                return Err(format!("blk.{l}'s experts have another gate than silu, which is not implemented ({})", says.unwrap_or("what this architecture has when its header is silent")));
             }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
