@@ -2790,7 +2790,9 @@ mod tests {
             assert!(more > 4, "{more} sets");
         }
         let _ = Device::sync(&card);
-        assert_eq!(reserved(), before, "no more of the card");
+        let after = reserved();
+        // Less is as good: what an earlier use left may go meanwhile.
+        assert!(after.0 <= before.0 && after.1 <= before.1, "no more of the card: {after:?}, before {before:?}");
         // Whatever comes next finds nobody on the way.
         let there = with(g, |_, st| {
             assert!(st.fresh.sent.is_none());
