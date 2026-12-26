@@ -2372,7 +2372,9 @@ fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::t
 /// time: [`crate::flex::switches::MICRO_BATCH_STEPS`] on the host,
 /// [`crate::flex::switches::DEVICE_BATCH_STEPS`] on an accelerator, up to the
 /// pieces the decode drivers cut a prompt into
-/// ([`crate::decode::prefill_chunk_len`]). Lossless (the same rows in smaller
+/// ([`crate::decode::prefill_chunk_len`]), or on a card that holds the whole
+/// model up to the widest its free memory has room for
+/// ([`crate::onboard::place::widest`]). Lossless (the same rows in smaller
 /// walks), so time alone decides.
 ///
 /// One piece weeds out the sizes more than [`RACE_CLEAR_GAP`] behind. The
@@ -2433,10 +2435,12 @@ impl BatchRace {
             return None;
         }
         let rows = Self::ROWS.min(graph.max_positions.unwrap_or(usize::MAX));
-        let chunk = crate::decode::prefill_chunk_len().min(rows);
+        let chunk = if host { None } else { crate::onboard::place::widest(graph) };
+        let chunk = chunk.unwrap_or_else(crate::decode::prefill_chunk_len).min(rows);
         let steps = Self::sizes(host, chunk);
         let machine = if host { crate::persist::cpu_fingerprint() } else { crate::persist::machine_fingerprint().to_string() };
-        let key = format!("prompt-batch-v1-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
+        let what = if host { "prompt-batch-v1" } else { "prompt-piece-v1" };
+        let key = format!("{what}-{id}-{chunk}-{}-{machine}", crate::backend::runtime_name(device));
         let had = crate::persist::read(&key).as_deref().and_then(|v| Self::saved(v, &steps));
         if let Some((n, was_busy)) = had {
             Self::set(graph, host, n);
@@ -2469,8 +2473,18 @@ impl BatchRace {
         Some((n, it.next().is_some()))
     }
 
-    fn set(graph: &crate::onboard::Graph, host: bool, n: usize) {
-        if host { graph.host.set_micro_batch(n) } else { graph.host.set_device_batch(n) }
+    /// Walk `n` rows at a time. A placed graph is fed pieces of that size and
+    /// has its reserve made for them, which the card may lack the room for:
+    /// whether it is `n` now.
+    fn set(graph: &crate::onboard::Graph, host: bool, n: usize) -> bool {
+        if host {
+            graph.host.set_micro_batch(n);
+        } else if let Some(fed) = crate::onboard::place::feed(graph, n) {
+            return fed == n;
+        } else {
+            graph.host.set_device_batch(n);
+        }
+        true
     }
 
     /// Is this a time for it? Once it has begun it goes on: whether the
@@ -2510,7 +2524,7 @@ impl BatchRace {
         if !host && crate::onboard::place::split(graph) {
             return Err("the weights are on two devices now".into());
         }
-        let before = if host { graph.host.micro_batch() } else { graph.host.device_batch() };
+        let before = if host { graph.host.micro_batch() } else { crate::onboard::place::fed(graph).unwrap_or_else(|| graph.host.device_batch()) };
         let r = self.piece(graph, host, stop);
         if let Ok(Some(n)) = r {
             Self::set(graph, host, n);
@@ -2533,7 +2547,14 @@ impl BatchRace {
     /// decode drivers feed them; `None`: stopped.
     fn pass(&self, graph: &crate::onboard::Graph, host: bool, rows: usize, n: usize, stop: &dyn Fn() -> bool) -> Result<Option<f64>, String> {
         use crate::models::CausalLm as _;
-        Self::set(graph, host, n);
+        if !Self::set(graph, host, n) {
+            return Err(format!("the card no longer has room for prompt pieces of {n} tokens"));
+        }
+        if !host {
+            // The size before took other pages: the first walk opens this
+            // one's, and is not timed.
+            graph.forward(&self.long[..n.min(rows)], 0, &mut graph.new_cache(), &self.device).into_data();
+        }
         let t = std::time::Instant::now();
         let (mut cache, mut past) = (graph.new_cache(), 0);
         // Walk by walk, as one forward of the whole piece would.
