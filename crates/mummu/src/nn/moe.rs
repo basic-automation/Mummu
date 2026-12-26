@@ -676,7 +676,7 @@ pub trait ExpertExec: Send + Sync {
         vec![f32::INFINITY; rows]
     }
     /// A view expert's neuron ranges in its layer's whole weights
-    /// ([`ExpertPool::set_whole`]), ascending: what the grouped path gathers
+    /// ([`ExpertPool::set_always`]), ascending: what the grouped path gathers
     /// to run every active expert of a layer in one call. `None` for an
     /// expert that holds weights of its own (or a staged copy).
     /// The pool's router gate sample stride, for a unit that computes its
