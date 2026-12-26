@@ -66,8 +66,9 @@ struct State {
     noted: VecDeque<Noted>,
     /// Defaults handed out, until the shape's race is run.
     defaults: HashMap<Shape, Config>,
-    /// What a race that gave way had timed.
-    times: HashMap<Shape, Vec<(Config, f64)>>,
+    /// What a race that gave way had timed: a variant's first runs as one,
+    /// then its run of each later round.
+    times: HashMap<Shape, Vec<(Config, Vec<f64>)>>,
 }
 
 type Stop = fn() -> bool;
@@ -102,22 +103,43 @@ impl<'a> Timer<'a> {
             run();
             sync();
         };
-        self.three(config, &warm, &|| Self::once(reps, run, sync), least)
+        self.three(config, &warm, &|| Some(Self::once(reps, run, sync)), least).map(|ms| ms[0])
     }
 
-    /// What `of` makes of three batches, `once` each, after `warm`.
-    fn three(&self, config: Config, warm: &dyn Fn(), once: &dyn Fn() -> f64, of: fn(&[f64]) -> f64) -> Option<f64> {
-        if let Some(ms) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)).map(|t| t.1) {
-            return Some(ms);
+    /// Does somebody want the device? Then the race ends, with what it has.
+    fn give_way(&self) -> bool {
+        let stop = self.of.stopped();
+        self.gave_way.set(self.gave_way.get() || stop);
+        stop
+    }
+
+    /// What `of` makes of three batches, `once` each, after `warm`; then the
+    /// later rounds' times a race that gave way got to.
+    fn three(&self, config: Config, warm: &dyn Fn(), once: &dyn Fn() -> Option<f64>, of: fn(&[f64]) -> f64) -> Option<Vec<f64>> {
+        if let Some(t) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)) {
+            return Some(t.1.clone());
         }
-        if self.of.stopped() {
-            self.gave_way.set(true);
+        if self.give_way() {
             return None;
         }
         warm();
-        let ms = of(&[once(), once(), once()]);
-        self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms));
+        let mut three = [0.0; 3];
+        for ms in &mut three {
+            if self.give_way() {
+                return None;
+            }
+            *ms = once()?;
+        }
+        let ms = vec![of(&three)];
+        self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms.clone()));
         Some(ms)
+    }
+
+    /// One more run of a variant [`Self::three`] timed.
+    fn again(&self, config: Config, ms: f64) {
+        if let Some(t) = self.of.state().times.get_mut(self.shape).and_then(|t| t.iter_mut().find(|(c, _)| *c == config)) {
+            t.1.push(ms);
+        }
     }
 
     /// Milliseconds a run takes in one batch of `reps`.
@@ -138,7 +160,7 @@ impl<'a> Timer<'a> {
             run(c);
             sync();
         };
-        self.fastest_by(configs, &warm, &|c| Self::once(reps, &|| run(c), sync), least)
+        self.fastest_by(configs, &warm, &|c| Some(Self::once(reps, &|| run(c), sync)), least)
     }
 
     /// [`Self::fastest`] for launches that mostly run from a recorded step,
@@ -159,25 +181,28 @@ impl<'a> Timer<'a> {
             run(c);
             plug.sync();
         };
-        self.fastest_by(configs, &warm, &|c| plug.once(&|| run(c)), median)
+        self.fastest_by(configs, &warm, &|c| plug.once(&|| run(c), &|| self.give_way()), median)
     }
 
-    fn fastest_by(&self, configs: impl IntoIterator<Item = Config>, warm: &dyn Fn(Config), once: &dyn Fn(Config) -> f64, of: fn(&[f64]) -> f64) -> Option<(Config, f64)> {
+    fn fastest_by(&self, configs: impl IntoIterator<Item = Config>, warm: &dyn Fn(Config), once: &dyn Fn(Config) -> Option<f64>, of: fn(&[f64]) -> f64) -> Option<(Config, f64)> {
         let mut times = Vec::new();
         for c in configs {
-            times.push((c, vec![self.three(c, &|| warm(c), &|| once(c), of)?]));
+            times.push((c, self.three(c, &|| warm(c), &|| once(c), of)?));
         }
         let best = |t: &[(Config, Vec<f64>)]| t.iter().map(|(c, ms)| (*c, of(ms))).reduce(|a, b| if b.1 < a.1 { b } else { a });
         let close = best(&times)?.1 * Self::CLOSE;
         times.retain(|t| of(&t.1) <= close);
         if times.len() > 1 {
-            for _ in 0..Self::ROUNDS {
-                if self.of.stopped() {
-                    self.gave_way.set(true);
-                    return None;
-                }
-                for (c, ms) in &mut times {
-                    ms.push(once(*c));
+            for round in 1..=Self::ROUNDS {
+                // Those a race that gave way had already run are kept, or one
+                // longer than its caller's patience would never end.
+                for (c, ms) in times.iter_mut().filter(|t| t.1.len() <= round) {
+                    if self.give_way() {
+                        return None;
+                    }
+                    let t = once(*c)?;
+                    self.again(*c, t);
+                    ms.push(t);
                 }
             }
         }
@@ -251,7 +276,8 @@ mod queue {
 
         /// Milliseconds one run takes on the device. Both timings are made
         /// here, one right after the other: a card changes its clocks.
-        pub(super) fn once(&self, run: &dyn Fn()) -> f64 {
+        /// `None`: `stop` said so before it had one.
+        pub(super) fn once(&self, run: &dyn Fn(), stop: &dyn Fn() -> bool) -> Option<f64> {
             loop {
                 let reps = self.reps.get();
                 self.sync();
@@ -266,7 +292,10 @@ mod queue {
                     // Too short beside the kernel to be told from its noise.
                     self.reps.set(reps * 2);
                 } else {
-                    return runs / f64::from(reps);
+                    return Some(runs / f64::from(reps));
+                }
+                if stop() {
+                    return None;
                 }
             }
         }
@@ -589,13 +618,50 @@ mod tests {
         let (l, s, timed) = (Launches::default(), shape("toy-stop"), Arc::default());
         l.later.store(true, Ordering::Relaxed);
         ask(&l, &s, &timed);
-        // Asked once before the race and once before each variant.
-        LEFT.set(4);
+        // Asked once before the race, before each variant and each of its runs.
+        LEFT.set(10);
         assert_eq!(l.settle(10, true, stop), Settled { raced: 0, changed: false, done: false });
         assert_eq!(timed.load(Ordering::Relaxed), 8, "two of three variants");
         assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false), "still the default");
         assert_eq!(l.settle(10, true, || false), Settled { raced: 1, changed: true, done: true });
         assert_eq!(timed.load(Ordering::Relaxed), 12, "the third, and no variant twice");
+    }
+
+    /// However short each look is at a race, it ends, and no run is lost.
+    #[test]
+    fn a_race_longer_than_every_slice_ends() {
+        fn stop() -> bool {
+            LEFT.set(LEFT.get().saturating_sub(1));
+            LEFT.get() == 0
+        }
+        let (l, s, timed) = (Launches::default(), shape("toy-slices"), Arc::new(AtomicUsize::new(0)));
+        l.later.store(true, Ordering::Relaxed);
+        let count = Arc::clone(&timed);
+        // All three are close: every one runs in every round.
+        let race = move |t: &Timer<'_>| {
+            t.fastest(CONFIGS, 1, &|c| {
+                count.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(10 + c[0].abs_diff(2))));
+            }, &|| ())
+        };
+        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(race), bytes: 0, long: false });
+        let mut slices = 0;
+        loop {
+            slices += 1;
+            assert!(slices < 40, "it never ends");
+            // Room for a variant's first runs, or for seven of the rounds'.
+            LEFT.set(8);
+            let was = timed.load(Ordering::Relaxed);
+            let s = l.settle(10, true, stop);
+            if s.done {
+                assert_eq!(s.raced, 1);
+                break;
+            }
+            assert!(timed.load(Ordering::Relaxed) > was);
+        }
+        assert!(slices > 3, "it was stopped in its rounds");
+        // The first runs of a variant are only kept whole.
+        assert!(timed.load(Ordering::Relaxed) < 3 * (4 + Timer::ROUNDS) + 4 * slices);
     }
 
     #[test]
