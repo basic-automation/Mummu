@@ -4,11 +4,12 @@
 //! prefill plus one decode step) at 128/512/4096 tokens, for the first
 //! prompt, new ones after it and one of those again, and decode steps (median of 5 passes, and the first pass alone).
 //!
-//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk] [ppl=<text>[:chunks]]`
+//! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk] [ppl=<text>[:chunks[@first]]]`
 //! -> the answer on stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use
 //! synthetic token ids (vocab-safe, repeating 1000..21000 pattern); `talk`
-//! stops after the chat answers. `ppl=` does only this: after a few answers,
-//! so that the placement has settled, the text's perplexity a decode step a
+//! stops after the chat answers. `ppl=` does only this: after the first of
+//! them, so that the placement has settled, and from chunk `first` on (a long
+//! text in several runs; `PPL_SUM` lines add up), the text's perplexity a decode step a
 //! token, by the ordinary step, by the recorded one and by the recorded one
 //! with every product in launches of its own (`framed_gpu::without`), as
 //! `llama-perplexity -c 512` counts it (512-token chunks, the second half of
@@ -43,7 +44,7 @@ fn nll(row: burn::tensor::Tensor<2>, id: u32) -> f64 {
 }
 
 /// See the module docs. The steps start each chunk from one prefill.
-fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, chunks: usize, dev: &burn::tensor::Device) {
+fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, (chunks, first): (usize, usize), dev: &burn::tensor::Device) {
     use burn::tensor::{Int, Tensor, TensorData};
     use mummu::capture::StaticDecode;
     const CTX: usize = 512;
@@ -52,15 +53,16 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
     let int = mummu::backend::int_dtype(dev);
     let (mut sums, mut n, mut took) = ([0f64; 3], 0usize, [0f64; 3]);
     let mut st = g.static_state(1, CTX, dev);
-    for (c, chunk) in ids.chunks_exact(CTX).take(chunks).enumerate() {
+    let framed = mummu::nn::framed_gpu::experts_launched();
+    for (c, chunk) in ids.chunks_exact(CTX).enumerate().skip(first).take(chunks) {
         let mut t = chunk.to_vec();
         if let Some(b) = bos {
             t[0] = b;
         }
         let half = CTX / 2;
         let mut cache = g.new_cache();
-        let first = nll(g.forward(&t[..=half], 0, &mut cache, dev), t[half + 1]);
-        let mut of = [first; 3];
+        let head = nll(g.forward(&t[..=half], 0, &mut cache, dev), t[half + 1]);
+        let mut of = [head; 3];
         // The ordinary step writes the cache the others start from: last.
         for arm in [2, 1, 0] {
             if arm > 0 {
@@ -84,6 +86,7 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
         let ppl = sums.map(|s| (s / n as f64).exp());
         let speed = took.map(|s| n as f64 / s);
         println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%, apart {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0), ppl[2], speed[2], 100.0 * (ppl[2] / ppl[0] - 1.0));
+        println!("PPL_SUM chunk {} scored {n} nll ordinary {:.6} recorded {:.6} apart {:.6}, {} framed expert kernels", c + 1, sums[0], sums[1], sums[2], mummu::nn::framed_gpu::experts_launched() - framed);
     }
 }
 
@@ -131,7 +134,7 @@ fn main() {
     // the use between them (as the server lets it).
     let mut talk = Vec::new();
     for q in [
-        // `prompts`: only what prompts take, after one answer.
+        // `prompts`, `ppl=`: only what those take, after one answer.
         "Write a short story about a lighthouse keeper who finds a message in a bottle.",
         "Explain how a bicycle stays upright, for a curious teenager.",
         "Describe the main causes of the French Revolution.",
@@ -176,7 +179,7 @@ fn main() {
         let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
         eprintln!("[q4exp-bench] talk ordinary {:.1} static {:.1} tok/s, same first {same} of {}: {:?}", talk[talk.len() - 2], talk[talk.len() - 1], texts[0].len(), tok.decode(&texts[1], false).unwrap_or_default().chars().take(160).collect::<String>());
         let _ = mummu::onboard::place::after_request(&mut m);
-        let prompts = a.iter().any(|s| s == "prompts");
+        let prompts = a.iter().any(|s| s == "prompts" || s.starts_with("ppl="));
         eprintln!("[q4exp-bench] then {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
         if prompts {
             break;
@@ -184,7 +187,10 @@ fn main() {
     }
 
     if let Some(what) = a.iter().find_map(|s| s.strip_prefix("ppl=")) {
-        let (file, chunks) = what.rsplit_once(':').map_or((what, 4), |(f, n)| (f, n.parse().expect("chunks")));
+        let (file, chunks) = what.rsplit_once(':').map_or((what, (4, 0)), |(f, n)| {
+            let (n, first) = n.split_once('@').unwrap_or((n, "0"));
+            (f, (n.parse().expect("chunks"), first.parse().expect("first chunk")))
+        });
         let text = std::fs::read_to_string(file).expect("the text");
         // The answers' own recorded step would take the room of this one's.
         m.decode_session.clear();
