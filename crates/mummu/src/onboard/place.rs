@@ -2564,6 +2564,24 @@ mod tests {
             st.held[st.parts.len()..].iter().map(|h| h.as_ref().map_or(Vec::new(), |(_, on)| on.clone())).collect::<Vec<_>>()
         });
         assert_eq!(there, Some((0..pool.num_layers()).map(|l| pool.bank(l).map_or(Vec::new(), |b| b.experts())).collect()));
+        // The card runs out with one on its way: what it was sent may be
+        // among what failed, so its row goes home, and answers from there.
+        let of_row = pool.bank(0).expect("half of it is there").experts();
+        let into = (0..units as u16).find(|e| !of_row.contains(e)).expect("the other half");
+        {
+            let mut slot = lock(g);
+            let st = slot.as_mut().expect("placed");
+            land(&pool, st, &[Swap { row: 0, out: of_row[0], into }]);
+            assert!(st.fresh.sent.is_some());
+        }
+        let _ = make_room_after_failure(g);
+        assert!(pool.bank(0).is_none(), "its row is home");
+        {
+            let slot = lock(g);
+            let st = slot.as_ref().expect("placed");
+            assert!(st.fresh.sent.is_none() && st.held[st.parts.len()].is_none());
+        }
+        near(&run(g, 100).0);
     }
 
     /// Every timed pass over a row starts with the host's caches emptied: the
