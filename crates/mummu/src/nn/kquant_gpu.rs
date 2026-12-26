@@ -518,12 +518,14 @@ impl GpuBank {
     ///
     /// # Errors
     /// `w` is not of the bank's kind and shape.
-    pub fn replace(&self, slot: usize, w: &KQuantWeight, device: &Device) -> Result<Tensor<1>, String> {
-        if (code(w.kind), w.out, w.inp) != (self.code, self.out, self.inp) || (slot + 1) * self.out > self.words.dims()[0] {
+    pub(crate) fn replace<W: AsRef<KQuantWeight> + Send + Sync + 'static>(&self, slot: usize, w: Arc<W>, device: &Device) -> Result<Tensor<1>, String> {
+        let f = W::as_ref(&w);
+        let (kind, out, inp, row) = (f.kind, f.out, f.inp, row_words(f));
+        if (code(kind), out, inp) != (self.code, self.out, self.inp) || (slot + 1) * self.out > self.words.dims()[0] {
             return Err("not of this bank's kind and shape".into());
         }
-        let (words, row) = layout_words(&[w]);
-        let new = rows_of(words, w.out, row, device);
+        let data = TensorData::from_bytes(Laid::bytes(vec![w]), [out * row], DType::U32);
+        let new = Tensor::<1, Int>::from_data(data, (device, DType::U32)).reshape([out, row]);
         Ok(write_rows(&self.words, new, slot * self.out))
     }
 

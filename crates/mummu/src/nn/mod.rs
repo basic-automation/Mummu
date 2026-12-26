@@ -54,6 +54,7 @@ pub mod hadamard;
 pub mod placement;
 pub mod residency;
 pub mod packed_gemv;
+pub mod fresh;
 pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
