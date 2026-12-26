@@ -1228,6 +1228,44 @@ impl Looks {
     }
 }
 
+/// How long the race of a model's settings ([`crate::auto::KnobTuning`]) waits
+/// for its weights to be timed, which run where a guess put them. The timing
+/// comes first: what is raced before it is raced for a placement that may
+/// change. But some machines are never quiet.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    /// Looks in vain after which it goes on where the weights are.
+    pub looks: u32,
+    /// For how long at first, until the next look.
+    pub slice: Duration,
+    /// Each slice is longer than the one before, up to this: a model that
+    /// takes a whole slice to get going would never end it.
+    pub longest: Duration,
+}
+
+impl Patience {
+    /// An idle server's.
+    pub const SERVED: Self = Self { looks: 10, slice: Duration::from_secs(180), longest: Duration::from_secs(600) };
+
+    /// May the race go on now, and for how long (`None` inside: to its end)?
+    /// `looks`: [`guessed`]. `picked`: it is over where the weights are, and
+    /// goes on once they are timed.
+    #[must_use]
+    pub fn turn(&self, looks: Option<Looks>, picked: bool, now: Instant) -> Option<Option<Duration>> {
+        let Some(looks) = looks else { return Some(None) };
+        let slices = looks.in_vain.checked_sub(self.looks).filter(|_| !picked && !looks.due(now))?;
+        Some(Some((self.slice + self.slice / 3 * slices).min(self.longest)))
+    }
+}
+
+/// The next look is due.
+#[cfg(test)]
+pub(crate) fn look_again(g: &Graph) {
+    if let Some(s) = lock(g).as_mut() {
+        s.looks.last = None;
+    }
+}
+
 /// The looks taken so far, while `g` runs where a guess put it for want of a
 /// quiet moment; `None`: it does not.
 #[must_use]

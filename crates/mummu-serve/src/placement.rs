@@ -466,23 +466,6 @@ fn give_way() -> bool {
     super::Wanted::any() || SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|t| Instant::now() >= t)
 }
 
-/// Looks for a quiet moment in vain, a minute apart, after which the settings
-/// are raced where a guess put the weights: some machines are never quiet.
-const LOOKS: u32 = 10;
-
-/// May the race of the kernels' settings go on now, and for how long at a time
-/// (`None` inside: to its end)? `looks`: those for a moment to time the
-/// weights in, which run where a guess put them. That timing comes first:
-/// what is raced before it is raced for a placement that may change. After
-/// [`LOOKS`] in vain the race goes on in slices, one after each further look;
-/// longer ones each time, or a model that takes a slice to get going never
-/// ends it. `picked`: they are all raced there, and wait for the timing.
-fn settings_turn(looks: Option<place::Looks>, picked: bool, now: Instant) -> Option<Option<Duration>> {
-    let Some(looks) = looks else { return Some(None) };
-    let slices = looks.in_vain.checked_sub(LOOKS).filter(|_| !picked && !looks.due(now))?;
-    Some(Some(Duration::from_secs(60 * u64::from((3 + slices).min(10)))))
-}
-
 /// What the model's requests left to be raced, on the resident model nobody
 /// wants now: first how the kernels it met launch ([`mummu::nn::launch`]),
 /// then how many rows of a prompt it walks at a time, then a piece of the
@@ -535,9 +518,9 @@ fn race(m: &mut Loaded) {
     }
     // The settings of its kernels next: a run of a prompt takes seconds, and
     // all of them minutes. The timing above comes first for a while
-    // ([`settings_turn`]); the races below go piece by piece.
+    // ([`place::Patience`]); the races below go piece by piece.
     let looks = place::guessed(&m.lm.graph);
-    let turn = |k: &mummu::auto::KnobTuning| settings_turn(looks, k.again(), Instant::now());
+    let turn = |k: &mummu::auto::KnobTuning| place::Patience::SERVED.turn(looks, k.again(), Instant::now());
     if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && turn(k).is_some() && k.ready()) {
         let slice = turn(&knobs).flatten();
         *SLICE_END.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = slice.map(|d| Instant::now() + d);
@@ -790,6 +773,10 @@ pub(super) fn spawn_watch() {
 mod tests {
     use super::*;
 
+    fn turn(looks: Option<place::Looks>, picked: bool, now: Instant) -> Option<Option<Duration>> {
+        place::Patience::SERVED.turn(looks, picked, now)
+    }
+
     /// Minutes an idle server gives to the timing of its weights and to the
     /// settings' race, which takes `needs` of them, on a machine that is
     /// `busy` in some; a slice loses its first half minute. Ends with both
@@ -806,7 +793,7 @@ mod tests {
                     (looks, timed) = (None, Some(s / 60));
                 }
             }
-            if let Some(slice) = settings_turn(looks, raced.is_some(), now).filter(|_| raced.is_none()) {
+            if let Some(slice) = turn(looks, raced.is_some(), now).filter(|_| raced.is_none()) {
                 let gone = slice.map_or(left + 30, |d| d.as_secs().min(left + 30));
                 slices.push(gone / 60);
                 left -= gone.saturating_sub(30).min(left);
@@ -834,10 +821,10 @@ mod tests {
         assert!(timed.is_some_and(|m| m <= 18), "{timed:?}");
         // Raced on the guess, they wait for the timing.
         let (now, mut looks) = (Instant::now(), place::Looks::default());
-        (0..=LOOKS).for_each(|_| looks.take(now));
-        assert!(settings_turn(Some(looks), false, now).is_some() && settings_turn(Some(looks), true, now).is_none());
-        assert!(settings_turn(Some(looks), false, now + Duration::from_secs(60)).is_none(), "the look first");
-        assert_eq!(settings_turn(None, true, now), Some(None));
+        (0..=place::Patience::SERVED.looks).for_each(|_| looks.take(now));
+        assert!(turn(Some(looks), false, now).is_some() && turn(Some(looks), true, now).is_none());
+        assert!(turn(Some(looks), false, now + Duration::from_secs(60)).is_none(), "the look first");
+        assert_eq!(turn(None, true, now), Some(None));
     }
 
     /// The reference box on 2026-10-02: other routines take the host for

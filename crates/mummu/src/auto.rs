@@ -4899,6 +4899,109 @@ mod device_tests {
         assert_eq!(mark("guess-moved"), SEVERAL);
     }
 
+    /// A real model on a machine that is not quiet for two looks: its settings
+    /// are raced in slices where a guess put its weights, none raced twice;
+    /// once a timing has put them elsewhere, they are raced there.
+    #[test]
+    #[ignore = "needs MUMMU_GGUF_PATH and a CUDA card"]
+    #[cfg(feature = "cuda")]
+    fn gpu_settings_are_raced_in_slices_on_a_guessed_placement() {
+        use crate::onboard::place::{self, Patience};
+        use std::time::{Duration, Instant};
+        static END: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        struct Restore(Duration);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOAD.set(None);
+                KNOB_LIMIT.set(self.0);
+            }
+        }
+        let over = || END.lock().unwrap().is_some_and(|t| Instant::now() >= t);
+        let _restore = Restore(KNOB_LIMIT.replace(Duration::from_secs(10)));
+        let path = std::path::PathBuf::from(std::env::var("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        let id = format!("sliced-{}", std::process::id());
+        let mut g = crate::disk::Stored::open_gguf(&path, &host).expect("the model loads").graph;
+        let key = graph_key(&id, true, &card);
+        let partial = || crate::persist::read(&format!("{}-partial", knobs_key(&key))).map(|p| serde_json::from_str::<Partial>(&p).unwrap());
+
+        LOAD.set(Some(1.0));
+        place::place_within(&mut g, &id, &card, 600 << 20).expect("placed");
+        let guess = place::whereabouts(&g);
+        assert!(guess.guess && place::split(&g) && !guess.plan.is_empty(), "{guess:?}");
+        let prompt: Vec<u32> = (0..24).map(|i| 1000 + i * 37 % 5000).collect();
+        let knobs = KnobTuning::new(&id, &prompt, &card);
+        let patience = Patience { looks: 2, slice: Duration::from_secs(9), longest: Duration::from_secs(120) };
+        let turn = |g: &crate::onboard::Graph, k: &KnobTuning| patience.turn(place::guessed(g), k.again(), Instant::now());
+
+        let (mut slices, mut settled, mut resumed) = (0, Vec::new(), 0);
+        for look in 1.. {
+            assert!(look < 60, "it never ends");
+            assert_eq!(turn(&g, &knobs), None, "the look comes first");
+            assert!(!place::retime(&mut g, &|| false), "busy");
+            let Some(slice) = turn(&g, &knobs) else {
+                assert!(look < 2, "two looks are enough");
+                place::look_again(&g);
+                continue;
+            };
+            let slice = slice.expect("not to its end");
+            *END.lock().unwrap() = Some(Instant::now() + slice);
+            let t = Instant::now();
+            let done = knobs.run(&mut g, over).expect("it runs");
+            slices += 1;
+            eprintln!("slice {slices}: {:.1} s of {:.1}, done {}", t.elapsed().as_secs_f64(), slice.as_secs_f64(), done.is_some());
+            assert_eq!(place::whereabouts(&g), guess, "nothing moved");
+            let kept = done.is_none().then(partial).map_or_else(
+                || saved_knobs(&key, "").map(|c| (c.picks, c.guess)),
+                |p| p.map(|p| (p.picks, p.guess)),
+            );
+            // One that ended before it settled anything left nothing.
+            if let Some((picks, of)) = kept {
+                assert!(picks.starts_with(&settled) || done.is_some(), "{settled:?} went on as {picks:?}");
+                assert_eq!(of, guess.plan, "marked with where it was raced");
+                resumed += usize::from(!settled.is_empty());
+                settled = picks;
+            }
+            if done.is_some() {
+                break;
+            }
+            place::look_again(&g);
+        }
+        eprintln!("{slices} slices, {resumed} of them on what one before had settled: {settled:?}");
+        assert!(slices > 1 && resumed > 0, "it was cut off and went on");
+        assert!(partial().is_none() && knobs.again(), "raced, but not for good");
+        assert_eq!(turn(&g, &knobs), None);
+        place::look_again(&g);
+        assert!(!place::retime(&mut g, &|| false));
+        assert_eq!(turn(&g, &knobs), None, "not a second time on the guess");
+
+        // Quiet at last, and with more room.
+        LOAD.set(Some(0.0));
+        place::limit(&mut g, 900 << 20);
+        place::look_again(&g);
+        assert!(place::retime(&mut g, &|| false), "timed");
+        let timed = place::whereabouts(&g);
+        assert!(!timed.guess && place::split(&g) && timed.plan != guess.plan, "{timed:?}");
+        assert_eq!(turn(&g, &knobs), Some(None), "to its end");
+        assert!(!knobs.apply(&mut g) && knobs.again(), "what the guess had serves, and is not trusted");
+        // Cut off once more: only a race leaves something half done.
+        for s in (10..).step_by(5) {
+            *END.lock().unwrap() = Some(Instant::now() + Duration::from_secs(s));
+            let done = knobs.run(&mut g, over).expect("it runs");
+            assert!(done.is_none() && s < 60, "it is raced again");
+            if let Some(p) = partial() {
+                assert_eq!(p.guess, "");
+                break;
+            }
+        }
+        *END.lock().unwrap() = None;
+        let t = Instant::now();
+        assert!(knobs.run(&mut g, over).expect("it runs").is_some());
+        let c = saved_knobs(&key, "").expect("saved");
+        eprintln!("raced again in {:.1} s: {:?}, busy {}", t.elapsed().as_secs_f64(), c.picks, c.busy);
+        assert_eq!(c.guess, "", "of the timed placement");
+    }
+
     /// A knob of eight settings, faster up to `best` and slower after it;
     /// `runs`: how often the sample ran.
     struct Slope {
