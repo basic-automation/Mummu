@@ -524,7 +524,9 @@ thread_local! {
 
 /// A knob whose search takes longer stays at its default, and that is saved:
 /// one slow race (kernels built anew for every token) must not keep the
-/// knobs after it from theirs. A search judges and races each of a few
+/// knobs after it from theirs. A race that is interrupted starts over, and its
+/// time counts on; the default it is then left at is as provisional as a pick
+/// from a loaded machine. A search judges and races each of a few
 /// settings on a handful of samples, so the time goes with a sample's, `run_s`.
 fn knob_limit(run_s: f64) -> std::time::Duration {
     const SAMPLES: f64 = 60.0;
@@ -1115,7 +1117,10 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             if let Some(s) = found {
                 s?
             } else {
-                eprintln!("[mummu] {}: its race took over {:.0} s; it stays at its default", k.name, limit.as_secs_f64());
+                // One that kept being interrupted had no whole race: only so far.
+                carried |= before > 0.0;
+                let how_long = if before > 0.0 { " for now" } else { "" };
+                eprintln!("[mummu] {}: its race took over {:.0} s; it stays at its default{how_long}", k.name, limit.as_secs_f64());
                 // It ended anywhere, also with every knob exact for a moment.
                 picks.iter().chain([&0]).enumerate().for_each(|(j, s)| m.set_knob(j, *s));
                 // What it had found is not kept: nor what that cost and gained.
@@ -3666,19 +3671,25 @@ mod knob_tests {
     fn an_endless_race_does_not_hold_up_the_others() {
         KNOB_LIMIT.set(std::time::Duration::from_millis(3000));
         let mut m = Endless { id: "endless-race", set: [0; 3] };
+        LOAD.set(Some(0.0));
+        PROVISIONAL.set(false);
         assert_eq!(tune_knobs(&mut m).unwrap(), [1, 0, 1]);
         assert_eq!(m.set, [1, 0, 1]);
+        assert!(!PROVISIONAL.take(), "for good");
         let t = std::time::Instant::now();
         assert_eq!(tune_knobs(&mut Endless { id: "endless-race", set: [0; 3] }).unwrap(), [1, 0, 1], "saved");
         assert!(t.elapsed() < std::time::Duration::from_millis(3000), "not raced again");
     }
 
-    /// Neither does one that somebody interrupts each time before its limit.
+    /// Neither does one that somebody interrupts each time before its limit;
+    /// but it is raced again some time.
     #[test]
     fn an_interrupted_race_gets_no_new_limit() {
         use std::time::{Duration, Instant};
         static UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         KNOB_LIMIT.set(Duration::from_secs(2));
+        LOAD.set(Some(0.0));
+        PROVISIONAL.set(false);
         let mut turns = 0;
         let picks = loop {
             turns += 1;
@@ -3691,6 +3702,7 @@ mod knob_tests {
         };
         assert_eq!(picks, [1, 0, 1]);
         assert!(turns > 1, "it was interrupted");
+        assert!(PROVISIONAL.take(), "not for good");
     }
 
     #[test]
