@@ -600,7 +600,7 @@ impl Here {
                 debug_assert!(k.card == card);
                 let key = self.key(t, &b.weights);
                 if crate::persist::peek(&key).is_none() {
-                    crate::persist::put(&key, &v);
+                    crate::persist::note(&key, &v);
                 }
             }
             let this = if exact.is_some() { Start::Exact } else { Start::Similar };
