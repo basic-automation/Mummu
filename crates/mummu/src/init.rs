@@ -288,6 +288,33 @@ pub fn init(cache_dir: Option<PathBuf>, models: Vec<InitModel>) -> InitHandle {
     spawn(queued)
 }
 
+thread_local! {
+    /// Do loads on this thread tune before they return ([`tuning_first`])?
+    static FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, whose model loads tune before they return, for tools and tests
+/// that measure the tuned model. An app wants its answer first: there a load
+/// with nothing known runs on safe defaults and the tune goes on behind it.
+pub fn tuning_first<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FIRST.set(self.0);
+        }
+    }
+    let _restore = Restore(FIRST.replace(true));
+    f()
+}
+
+/// For a model's own load: leave a tune it still needs to the background, as
+/// [`init`] would have, so that [`crate::auto::tune`] does not wait for it.
+pub(crate) fn behind(m: InitModel) {
+    if !FIRST.get() && !crate::auto::background_pending(&m.weights_id()) {
+        drop(init(None, vec![m]));
+    }
+}
+
 /// Run `queued` one after another on the background thread.
 fn spawn(queued: Vec<Job>) -> InitHandle {
     let done = Arc::new(AtomicBool::new(false));
@@ -387,6 +414,15 @@ fn slow_pool() -> rayon::ThreadPool {
 
 #[cfg(test)]
 mod tests {
+    /// Only loads inside it wait for their tune, also when it panics.
+    #[test]
+    fn tuning_first_ends_with_its_call() {
+        let first = || super::FIRST.get();
+        assert!(!first() && super::tuning_first(first) && !first());
+        assert!(std::panic::catch_unwind(|| super::tuning_first(|| panic!("load"))).is_err());
+        assert!(!first());
+    }
+
     #[test]
     fn a_tune_on_a_served_model_ends_when_asked() {
         use std::sync::atomic::{AtomicUsize, Ordering};

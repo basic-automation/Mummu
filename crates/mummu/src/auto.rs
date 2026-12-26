@@ -3328,6 +3328,11 @@ pub(crate) fn background_cancel(id: &str) -> Option<crate::init::Stop> {
     background().lock().ok()?.pending.remove(id)
 }
 
+/// Is this [`crate::init`]'s tuning thread?
+pub(crate) fn in_background() -> bool {
+    BG_POOL.with(|p| p.borrow().is_some())
+}
+
 pub(crate) fn with_background_pool<T>(pool: Arc<rayon::ThreadPool>, f: impl FnOnce() -> T) -> T {
     BG_POOL.with(|p| *p.borrow_mut() = Some(pool));
     let r = f();

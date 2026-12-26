@@ -207,7 +207,10 @@ fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
 }
 
 impl Kokoro {
-    /// Load the official `kokoro-v1_0.pth` (Kokoro-82M v1.0).
+    /// Load the official `kokoro-v1_0.pth` (Kokoro-82M v1.0). It never waits
+    /// for a tune: with none known it runs on safe defaults while one goes on
+    /// in the background ([`Self::poll_tune`] switches over;
+    /// [`crate::init::tuning_first`] waits instead).
     ///
     /// # Errors
     ///
@@ -231,6 +234,9 @@ impl Kokoro {
             tuned: crate::auto::Tuned::Done,
         };
         let cpu = crate::backend::is_flex(device);
+        if cpu && !crate::auto::in_background() {
+            crate::init::behind(crate::init::InitModel::Kokoro(pth.into()));
+        }
         m.tuned = crate::auto::tune(&mut Tuner::<_, 3>(&mut m), cpu).map_err(KokoroError::Input)?;
         Ok(m)
     }
