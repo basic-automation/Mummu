@@ -108,6 +108,13 @@ pub fn launched() -> u64 {
 
 static ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Every framed launch from here on this way, without a race; `None`: raced
+/// again.
+#[cfg(all(test, feature = "cuda"))]
+pub(crate) fn pin(c: Option<[u32; 3]>) {
+    *cube_impl::FORCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+}
+
 /// Not inside [`without`].
 #[must_use]
 pub fn on() -> bool {

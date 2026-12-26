@@ -2116,6 +2116,15 @@ mod layer_tests {
         let rms = (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / E as f64 + 1e-5).sqrt();
         let normed: Vec<f64> = x.iter().zip(&gamma).map(|(x, g)| f64::from(*x) / rms * f64::from(*g)).collect();
         let normed32: Vec<f32> = normed.iter().map(|v| *v as f32).collect();
+        // The launch shapes are raced, and compared, elsewhere.
+        struct Pinned;
+        impl Drop for Pinned {
+            fn drop(&mut self) {
+                crate::nn::framed_gpu::pin(None);
+            }
+        }
+        let _pinned = Pinned;
+        crate::nn::framed_gpu::pin(Some([4, 2, 1]));
         let mut seed = 0u64;
         for (n, k, renorm) in [(0usize, 0usize, false), (1, 1, false), (2, 1, true), (12, 4, false), (40, 8, true)] {
             for gates in [&[][..], &[false], &[true], &[true, false], &[true, true]] {
@@ -2143,10 +2152,9 @@ mod layer_tests {
                     })
                     .collect();
                 let pool = Arc::new(ExpertPool::new(vec![units]));
-                for e in 0..n {
-                    // The host's own rounding is not what is compared.
-                    pool.home(0, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(crate::nn::kquant::F32));
-                }
+                // The host's own rounding is not what is compared; a copy on
+                // the card runs as its home does when it is made.
+                let homes = |mode: u8| (0..n).for_each(|e| pool.home(0, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
                 // The ones every token runs, on the card.
                 let mut always = Vec::new();
                 let mut beside: Vec<(Plain, Option<Vec<f32>>)> = Vec::new();
@@ -2224,7 +2232,9 @@ mod layer_tests {
                 // Some of them at home, then all.
                 if n > 0 {
                     for on in [(0..n as u16).step_by(2).collect::<Vec<_>>(), Vec::new()] {
+                        homes(crate::nn::kquant::NATIVE);
                         pool.set_resident(0, &on, &gpu).expect("room for a toy");
+                        homes(crate::nn::kquant::F32);
                         let before = count();
                         near(&format!("{} on the card", on.len()), &step(true), None);
                         assert!(gates.is_empty() || count() > before, "{what}: the experts beside the split row are framed");
