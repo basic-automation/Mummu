@@ -513,11 +513,24 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// The least time a knob has for its search ([`knob_limit`]).
+    static KNOB_LIMIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::from_secs(120)) };
     /// What this tune may lose: what the model's other choices leave
     /// ([`crate::ledger`]).
     static QUALITY_LEFT: std::cell::Cell<f64> = const { std::cell::Cell::new(QUALITY_BUDGET) };
     /// The incumbent's sample time this tune (seconds; infinite: unknown).
     static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+}
+
+/// A knob whose search takes longer stays at its default, and that is saved:
+/// one slow race (kernels built anew for every token) must not keep the
+/// knobs after it from theirs. A race that is interrupted starts over, and its
+/// time counts on; the default it is then left at is as provisional as a pick
+/// from a loaded machine. A search judges and races each of a few
+/// settings on a handful of samples, so the time goes with a sample's, `run_s`.
+fn knob_limit(run_s: f64) -> std::time::Duration {
+    const SAMPLES: f64 = 60.0;
+    KNOB_LIMIT.get().max(std::time::Duration::from_secs_f64(run_s.clamp(0.0, 600.0) * SAMPLES))
 }
 
 /// `out`'s distance from `base` on the sample alone, in what this tune may
@@ -592,6 +605,7 @@ fn judge<M: AutoModel>(m: &M, out: &Output, base: &Output) -> Result<(f64, Optio
         let mut rows = screen.len();
         let mut texts: Vec<Vec<f64>> = Vec::new();
         for chunk in 0..JUDGE_CHUNKS {
+            crate::init::checkpoint();
             if screen.iter().all(|k| *k == 0.0) || clearly_over(l) && (texts.is_empty() || texts.len() >= JUDGE_MIN_CHUNKS) {
                 break;
             }
@@ -723,6 +737,7 @@ pub fn search_knob_ordered<M: AutoModel>(
     // their accumulated loss: start from it, not from zero.
     let mut cur_loss = (QUALITY_USED.with(std::cell::Cell::get), 0.0f64);
     for s in 1..settings {
+        crate::init::checkpoint();
         if let Err(e) = m.load_knob(knob, s) {
             if trace {
                 eprintln!("mummu::auto: knob {knob} {}: unavailable ({e})", m.describe_knob(knob, s));
@@ -897,6 +912,9 @@ struct Partial {
     /// Some of it was timed on a loaded machine.
     busy: bool,
     picks: Vec<(String, usize)>,
+    /// Seconds the knob after them has had so far ([`knob_limit`]).
+    #[serde(default)]
+    spent: f64,
 }
 
 /// Where the picks of the knobs tuned under `id` are kept.
@@ -1049,7 +1067,13 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // What a tune that was stopped had settled: the search goes on behind it.
     let partial = format!("{key}-partial");
     let stopped = crate::persist::read(&partial).and_then(|s| serde_json::from_str::<Partial>(&s).ok()).filter(|p| p.on == on);
-    let (settled, settled_busy) = stopped.map_or_else(Default::default, |p| (p.picks, p.busy));
+    let (settled, settled_busy, spent) = stopped.map_or_else(Default::default, |p| (p.picks, p.busy, p.spent));
+    let save = |picks: &[usize], busy: bool, spent: f64| {
+        let so_far = Partial { on: on.clone(), busy, picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect(), spent };
+        if let Ok(j) = serde_json::to_string(&so_far) {
+            crate::persist::note(&partial, &j);
+        }
+    };
     // A pick used again is as provisional as when it was timed.
     let mut carried = false;
     // Lossy picks were put on that no search has measured in this tune.
@@ -1076,18 +1100,40 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
                 }
                 INCUMBENT_S.with(|c| c.set(t));
             }
-            let s = search_knob_ordered(m, i, k.settings, &base, order)?;
+            let before = if i == settled.len() { spent } else { 0.0 };
+            let limit = knob_limit(run_s);
+            let so_far = (SPEED_GIVEN_UP.get(), INCUMBENT_S.get());
+            let t = std::time::Instant::now();
+            let search = std::panic::AssertUnwindSafe(|| {
+                crate::init::within(limit.saturating_sub(std::time::Duration::from_secs_f64(before)), || search_knob_ordered(m, i, k.settings, &base, order))
+            });
+            let found = std::panic::catch_unwind(search).unwrap_or_else(|p| {
+                // Somebody wants the model: the next tune goes on here, with
+                // the time that is left.
+                save(&picks, carried || load.busy(), before + t.elapsed().as_secs_f64());
+                std::panic::resume_unwind(p)
+            });
             load.look();
-            s
+            if let Some(s) = found {
+                s?
+            } else {
+                // One that kept being interrupted had no whole race: only so far.
+                carried |= before > 0.0;
+                let how_long = if before > 0.0 { " for now" } else { "" };
+                eprintln!("[mummu] {}: its race took over {:.0} s; it stays at its default{how_long}", k.name, limit.as_secs_f64());
+                // It ended anywhere, also with every knob exact for a moment.
+                picks.iter().chain([&0]).enumerate().for_each(|(j, s)| m.set_knob(j, *s));
+                // What it had found is not kept: nor what that cost and gained.
+                SPEED_GIVEN_UP.set(so_far.0);
+                INCUMBENT_S.set(so_far.1);
+                0
+            }
         };
         if trace {
             eprintln!("mummu::auto: knob {} -> {}", k.name, m.describe_knob(i, s));
         }
         picks.push(s);
-        let so_far = Partial { on: on.clone(), busy: carried || load.busy(), picks: knobs.iter().map(|k| k.name.clone()).zip(picks.iter().copied()).collect() };
-        if let Ok(j) = serde_json::to_string(&so_far) {
-            crate::persist::write(&partial, &j);
-        }
+        save(&picks, carried || load.busy(), 0.0);
     }
     // Each knob was judged with the earlier picks set, but small losses
     // add up and a judged sample is noisy near the bar: the combination
@@ -2936,8 +2982,13 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         knobs.extend(pool_knobs(&pool, Some(k), device));
     }
     // Clusters are whole quant blocks: an FFN that is not made of them stays
-    // one unit per layer.
+    // one unit per layer. So does one of native k-quant blocks: they are only
+    // read whole ([`crate::nn::kquant::Site::forward_ranges`]), so a part of
+    // the layer takes as long as all of it, and choosing it comes on top.
     let blocks = |w: crate::nn::ExpertWeights| {
+        if [&w.gate, &w.up, &w.down].iter().any(|p| crate::nn::kquant::site(&p.id).is_some()) {
+            return false;
+        }
         let width = w.gate.val().dims()[1];
         width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
     };
@@ -3611,6 +3662,78 @@ mod knob_tests {
         let mut m = Oom { s: 0 };
         let base = m.run_sample().unwrap();
         assert_eq!(search_knob(&mut m, 0, 3, &base).unwrap(), 2);
+    }
+
+    /// Three knobs. The second has a setting that looks far faster, and one
+    /// whose race never ends.
+    struct Endless {
+        id: &'static str,
+        set: [usize; 3],
+    }
+
+    impl AutoModel for Endless {
+        fn weights_id(&self) -> String {
+            self.id.into()
+        }
+        fn run_sample(&self) -> Result<Output, String> {
+            while self.set[1] == 2 {
+                crate::init::checkpoint();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let ms = if self.set[1] == 1 { 1 } else { [24, 12, 6][self.set[0] + self.set[2]] };
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            Ok(Output::Logits { rows: vec![1.0, 0.0, 0.0, 1.0], vocab: 2 })
+        }
+        fn quant_sites(&mut self) -> Vec<(usize, &mut dyn QuantSite)> {
+            Vec::new()
+        }
+        fn set_pool(&mut self, _: Option<Arc<rayon::ThreadPool>>) {}
+        fn knobs(&self) -> Vec<Knob> {
+            [("first", 2), ("endless", 3), ("last", 2)].map(|(n, settings)| Knob { name: n.into(), settings, raced_inside: false }).to_vec()
+        }
+        fn set_knob(&mut self, k: usize, s: usize) {
+            self.set[k] = s;
+        }
+    }
+
+    /// A race that does not end leaves its knob at the default, saved so, and
+    /// the knobs after it get theirs.
+    #[test]
+    fn an_endless_race_does_not_hold_up_the_others() {
+        KNOB_LIMIT.set(std::time::Duration::from_millis(3000));
+        let mut m = Endless { id: "endless-race", set: [0; 3] };
+        LOAD.set(Some(0.0));
+        PROVISIONAL.set(false);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1, 0, 1]);
+        assert_eq!(m.set, [1, 0, 1]);
+        assert!(!PROVISIONAL.take(), "for good");
+        let t = std::time::Instant::now();
+        assert_eq!(tune_knobs(&mut Endless { id: "endless-race", set: [0; 3] }).unwrap(), [1, 0, 1], "saved");
+        assert!(t.elapsed() < std::time::Duration::from_millis(3000), "not raced again");
+    }
+
+    /// Neither does one that somebody interrupts each time before its limit;
+    /// but it is raced again some time.
+    #[test]
+    fn an_interrupted_race_gets_no_new_limit() {
+        use std::time::{Duration, Instant};
+        static UNTIL: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        KNOB_LIMIT.set(Duration::from_secs(2));
+        LOAD.set(Some(0.0));
+        PROVISIONAL.set(false);
+        let mut turns = 0;
+        let picks = loop {
+            turns += 1;
+            assert!(turns < 20, "never over");
+            *UNTIL.lock().unwrap() = Some(Instant::now() + Duration::from_millis(700));
+            let mut m = Endless { id: "endless-interrupted", set: [0; 3] };
+            if let Some(p) = crate::init::interruptible(|| UNTIL.lock().unwrap().is_some_and(|t| Instant::now() >= t), || tune_knobs(&mut m)) {
+                break p.unwrap();
+            }
+        };
+        assert_eq!(picks, [1, 0, 1]);
+        assert!(turns > 1, "it was interrupted");
+        assert!(PROVISIONAL.take(), "not for good");
     }
 
     #[test]
