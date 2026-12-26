@@ -516,13 +516,11 @@ fn race(m: &mut Loaded) {
             return;
         }
     }
-    // A request ended the timing above. It goes on within a minute, and moves
-    // the weights: a run of minutes on where they are now would keep it out.
-    if place::retime_cut(&m.lm.graph) {
-        return;
-    }
-    // The settings of its kernels next: a run of a prompt takes seconds.
-    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && k.ready()) {
+    // The settings of its kernels next: a run of a prompt takes seconds, and
+    // all of them minutes. Not before the timing above, which looks for a
+    // quiet moment once a minute: they would keep it out, and be settled for
+    // a placement about to change. The races below go piece by piece.
+    if let Some(knobs) = m.racing.knobs.take_if(|k| super::Wanted::nobody_for(QUIET) && k.ready() && !place::by_guess(&m.lm.graph)) {
         let _work = crate::sysmon::DeviceWork::enter();
         // What was recorded ran the settings of then.
         super::decoder::release();

@@ -126,8 +126,6 @@ pub struct State {
     guessed: bool,
     /// When [`retime`] last looked at the load.
     asked: Option<Instant>,
-    /// That look found it quiet, and a request ended the timing.
-    cut: bool,
     /// The most room a timing was tried in: it is not tried again in less.
     tried: u64,
     usage: Usage,
@@ -1214,11 +1212,11 @@ pub fn retime_due(g: &Graph) -> bool {
     lock(g).as_ref().is_some_and(|s| s.guessed && s.asked.is_none_or(|t| t.elapsed() >= ASKED))
 }
 
-/// Did a request end `g`'s [`retime`], so that it goes on at the next look?
-/// What is timed on the present placement until then is timed for nothing.
+/// Does `g` still run where a guess put it? What is timed there is timed for
+/// nothing: [`retime`] moves the weights.
 #[must_use]
-pub fn retime_cut(g: &Graph) -> bool {
-    lock(g).as_ref().is_some_and(|s| s.guessed && s.cut)
+pub fn by_guess(g: &Graph) -> bool {
+    lock(g).as_ref().is_some_and(|s| s.guessed)
 }
 
 /// For a graph nobody wants now that was placed while the machine was busy:
@@ -1232,7 +1230,7 @@ pub fn retime(g: &mut Graph, stop: &dyn Fn() -> bool) -> bool {
         if !st.guessed || st.racing.is_some() || st.asked.is_some_and(|t| t.elapsed() < ASKED) {
             return false;
         }
-        (st.asked, st.cut) = (Some(Instant::now()), false);
+        st.asked = Some(Instant::now());
         let Some(room) = st.room().filter(|_| !others_at_work(&st.device)) else { return false };
         g.decode_session.clear();
         let (rates, cross_s, held) = (std::mem::take(&mut st.rates), st.cross_s, st.held.clone());
@@ -1247,7 +1245,7 @@ pub fn retime(g: &mut Graph, stop: &dyn Fn() -> bool) -> bool {
         if let Err(e) = done {
             eprintln!("[mummu] placement: {e}");
         }
-        (st.rates, st.cross_s, st.guessed, st.cut) = (rates, cross_s, true, stop());
+        (st.rates, st.cross_s, st.guessed) = (rates, cross_s, true);
         served(settle(g, st, Plan { arm: st.arm, rows: held, predicted_s: 0.0 }, room));
         false
     })
@@ -1356,7 +1354,6 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         cross_s: 0.0,
         guessed: false,
         asked: None,
-        cut: false,
         tried: 0,
         unsaved: 0,
         arm: Arm::Host,
@@ -2617,21 +2614,17 @@ mod tests {
         };
         assert!(!retime(g, &|| false), "still busy");
         assert!(!retime_due(g), "it looks once a minute");
-        assert!(!retime_cut(g), "a busy machine keeps nothing else waiting");
+        assert!(by_guess(g), "also between two looks");
         let again = |g: &mut Graph| with(g, |_, st| st.asked = None);
         crate::auto::LOAD.set(Some(0.0));
         again(g);
         assert!(!retime(g, &|| true), "stopped");
-        assert!(retime_cut(g) && !retime_due(g), "it goes on in a minute");
-        crate::auto::LOAD.set(Some(1.0));
-        again(g);
-        assert!(!retime(g, &|| false) && !retime_cut(g), "busy again");
-        crate::auto::LOAD.set(Some(0.0));
+        assert!(by_guess(g) && !retime_due(g), "it goes on in a minute");
         assert_eq!((held(g), saved()), (Some(before), false), "as it was");
         near(g);
         again(g);
         assert!(retime(g, &|| false) && saved() && !lock(g).as_ref().expect("placed").guessed, "timed and saved");
-        assert!(!retime_cut(g));
+        assert!(!by_guess(g));
         near(g);
     }
 
@@ -2870,7 +2863,6 @@ mod tests {
             cross_s: 1e-5,
             guessed: false,
             asked: None,
-            cut: false,
             tried: 0,
             usage: Usage::default(),
             unsaved: 0,
