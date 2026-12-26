@@ -1,7 +1,7 @@
-//! Speculative decode (prompt-lookup drafter) on a real qwen2 GGUF:
+//! Speculative decode (prompt-lookup drafter) on a real mixture (OLMoE's GGUF):
 //! greedy output identical to plain decode, plus acceptance and speed-up.
-//! `MUMMU_GGUF_PATH=/path/qwen2.5-*.gguf cargo test --release -p mummu
-//! --test real_specdec_qwen2 -- --ignored --nocapture`
+//! `MUMMU_OLMOE_GGUF=/path/olmoe-*.gguf cargo test --release -p mummu
+//! --test real_specdec -- --ignored --nocapture`
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;
@@ -10,10 +10,10 @@ use mummu::decode::{SamplerOptions, speculative_loop, take_spec_stats};
 use mummu::spec::Mode;
 
 #[test]
-#[ignore = "needs a local qwen2 GGUF (MUMMU_GGUF_PATH)"]
-fn real_qwen2_speculative_decode_is_exact_and_reports_speedup() {
-    let Some(path) = std::env::var_os("MUMMU_GGUF_PATH").map(PathBuf::from).filter(|p| p.exists()) else {
-        eprintln!("MUMMU_GGUF_PATH not set; skipping");
+#[ignore = "needs a local OLMoE GGUF (MUMMU_OLMOE_GGUF)"]
+fn real_speculative_decode_is_exact_and_reports_speedup() {
+    let Some(path) = std::env::var_os("MUMMU_OLMOE_GGUF").map(PathBuf::from).filter(|p| p.exists()) else {
+        eprintln!("MUMMU_OLMOE_GGUF not set; skipping");
         return;
     };
     let device = mummu::backend::cpu_device();
@@ -23,10 +23,10 @@ fn real_qwen2_speculative_decode_is_exact_and_reports_speedup() {
     // A prompt whose answer repeats its input (what prompt lookup drafts
     // from) and plain prose (where it mostly cannot).
     let prompts = [
-        ("repetitive", "<|im_start|>user\nRepeat this list exactly, then say done:\n\
+        ("repetitive", "<|endoftext|><|user|>\nRepeat this list exactly, then say done:\n\
             apples, bananas, cherries, dates, elderberries, figs, grapes, honeydew, \
-            kiwis, lemons, mangoes, nectarines, oranges, papayas<|im_end|>\n<|im_start|>assistant\n"),
-        ("prose", "<|im_start|>user\nWrite a short paragraph about the history of the printing press.<|im_end|>\n<|im_start|>assistant\n"),
+            kiwis, lemons, mangoes, nectarines, oranges, papayas\n<|assistant|>\n"),
+        ("prose", "<|endoftext|><|user|>\nWrite a short paragraph about the history of the printing press.\n<|assistant|>\n"),
     ];
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     let max = 48;
