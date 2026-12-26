@@ -59,6 +59,7 @@ pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
 pub mod attn_gpu;
+pub mod early_read;
 pub mod heads_gpu;
 pub mod tile_gpu;
 pub mod moe_tiles_gpu;
