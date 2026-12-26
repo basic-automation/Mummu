@@ -13,7 +13,9 @@
 //! token, by the ordinary step, by the recorded one and by the recorded one
 //! with every product in launches of its own (`framed_gpu::without`), as
 //! `llama-perplexity -c 512` counts it (512-token chunks, the second half of
-//! each scored).
+//! each scored). `resume=<text>[:chunks]`: how far a prompt's last logits move
+//! when it goes on from a kept state, against reading it whole again; first
+//! what the card holds for a 4096-token prompt's state beside its own size.
 
 use std::time::Instant;
 
@@ -87,6 +89,59 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
         let speed = took.map(|s| n as f64 / s);
         println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%, apart {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0), ppl[2], speed[2], 100.0 * (ppl[2] / ppl[0] - 1.0));
         println!("PPL_SUM chunk {} scored {n} nll ordinary {:.6} recorded {:.6} apart {:.6}, {} framed expert kernels", c + 1, sums[0], sums[1], sums[2], mummu::nn::framed_gpu::experts_launched() - framed);
+    }
+}
+
+/// A chat prompt of 499 tokens read whole several times (a prompt's experts
+/// take turns at where they run) and in pieces: the KL of each from the first
+/// reading, and what each says of the token the text goes on with.
+fn resumes(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str, chunks: usize, dev: &burn::tensor::Device) {
+    use mummu::spec::SpecCache as _;
+    let encode = |s: &str| tok.encode(s, false).unwrap().get_ids().to_vec();
+    let (open, body) = (encode("<|im_start|>user\nGo on with this text.\n"), encode(text));
+    let of = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("logits");
+    let log_p = |v: &[f32]| {
+        let peak = v.iter().copied().fold(f32::MIN, f32::max);
+        let sum = v.iter().map(|x| f64::from(x - peak).exp()).sum::<f64>().ln();
+        v.iter().map(|x| f64::from(x - peak) - sum).collect::<Vec<_>>()
+    };
+    let used = || {
+        dev.sync().expect("the card answers");
+        mummu::backend::transient_in_use(dev)
+    };
+    // Twice: the first also makes what every later prompt finds made.
+    for _ in 0..2 {
+        let (before, mut cache) = (used(), g.new_cache());
+        g.forward_advance(&body[..body.len().min(4096)], 0, &mut cache, dev);
+        if let (Some(a), Some(b)) = (before, used()) {
+            println!("RESUME held after {} tokens: {} bytes, the state is {}", body.len().min(4096), b.saturating_sub(a), cache.bytes());
+        }
+    }
+    let len = 499;
+    let cuts: [(&str, &[usize]); 9] = [("whole", &[]), ("whole", &[]), ("whole", &[]), ("whole", &[]), ("461", &[461]), ("461", &[461]), ("449,461", &[449, 461]), ("256", &[256]), ("498", &[498])];
+    let mut sums = vec![0f64; cuts.len()];
+    for (c, part) in body.chunks_exact(len + 1 - open.len()).take(chunks).enumerate() {
+        let ids: Vec<u32> = open.iter().chain(part).copied().collect();
+        let mut first: Option<Vec<f64>> = None;
+        for (i, (name, cut)) in cuts.iter().enumerate() {
+            let (mut cache, mut at, mut kept) = (g.new_cache(), 0, Vec::new());
+            for &end in *cut {
+                g.forward_advance(&ids[at..end], at, &mut cache, dev);
+                at = end;
+                kept.push(cache.snapshot());
+                // As a kept state is gone on from: from a copy.
+                cache = cache.snapshot();
+            }
+            let p = log_p(&of(g.forward(&ids[at..len], at, &mut cache, dev)));
+            let was = first.get_or_insert_with(|| p.clone());
+            let kl: f64 = was.iter().zip(&p).map(|(a, b)| a.exp() * (a - b)).sum();
+            sums[i] += kl;
+            let most = |v: &[f64]| (0..v.len()).max_by(|&a, &b| v[a].total_cmp(&v[b]));
+            println!("RESUME text {} {name}: KL {kl:.3e}, argmax {}, next token {:.4}", c + 1, if most(was) == most(&p) { "same" } else { "differs" }, -p[ids[len] as usize]);
+        }
+    }
+    for ((name, _), s) in cuts.iter().zip(&sums) {
+        println!("RESUME mean {name}: KL {:.3e}", s / chunks as f64);
     }
 }
 
@@ -196,6 +251,11 @@ fn main() {
         m.decode_session.clear();
         mummu::backend::return_memory(&device);
         perplexity(&m, &tok, &text, chunks, &device);
+        return;
+    }
+    if let Some(what) = a.iter().find_map(|s| s.strip_prefix("resume=")) {
+        let (file, chunks) = what.rsplit_once(':').map_or((what, 4), |(f, n)| (f, n.parse().expect("chunks")));
+        resumes(&m, &tok, &std::fs::read_to_string(file).expect("the text"), chunks, &device);
         return;
     }
     if a.iter().any(|s| s == "talk") {
