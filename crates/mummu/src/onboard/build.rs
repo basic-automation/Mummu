@@ -513,7 +513,7 @@ fn head_divides(x: &Features) -> bool {
 ///
 /// # Errors
 /// A weight `src` does not give, or features that make no runnable graph.
-pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
+pub(crate) fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     let mut r = Reader { x, src, host: crate::backend::cpu_device() };
     let input = input(x, &mut r)?;
     let widen = (x.table != x.hidden).then(|| r.biased("token_embd_proj", true)).transpose()?;

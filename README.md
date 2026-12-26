@@ -1,6 +1,6 @@
 # Mummu
 
-**A from-scratch, single-binary local model runner in Rust — import any model, quantize it to fit, and run it on all the hardware you have: CPU, one GPU, or several. No Ollama, no cloud, no CUDA toolchain.**
+**A from-scratch, single-binary local runner for mixture-of-experts models in Rust — import a mixture, quantize it to fit, and run it on all the hardware you have: CPU, one GPU, or several. No Ollama, no cloud, no CUDA toolchain.**
 
 Mummu imports models from HuggingFace (or disk), **(auto-)quantizes** them to fit, and runs them **natively in Rust on [Burn](https://burn.dev)** across every device you have. One binary — a runtime probe inventories your GPUs (Vulkan / DX12 / Metal via `wgpu`) and your CPU (`burn-flex`) and places the model to use them **to the fullest**: several GPUs together, with CPU offload when VRAM is short, no feature-split builds and no CUDA toolchain. Models are **reimplemented from scratch**, generic over the Burn backend, and **parity-tested byte-for-byte** against a reference so the reimplementations can be trusted.
 
@@ -9,17 +9,14 @@ It exists because two local-first apps — **[laurelane](https://github.com/phys
 ## What it is
 
 - **One binary, every device** — compile both `Wgpu` (Vulkan/DX12/Metal, no CUDA toolchain) and `burn-flex` (CPU); a runtime probe enumerates **all** adapters + the CPU and places the model across them — a single GPU, **several GPUs together**, or GPU + CPU hybrid. No feature-split builds, no per-vendor path.
-- **Models from scratch, generic over `B: Backend`** — a growing zoo (Qwen2/2.5, Qwen3 dense with per-head q/k norm + decoupled head_dim, LFM2/2.5 hybrid conv+attention, **OLMoE sparse mixture-of-experts**, all-MiniLM embedder) built on shared blocks (RmsNorm · GQA · RoPE · SwiGLU · **top-k-routed expert bank** · tied lm-head · depthwise causal conv), with a clean trait to add more.
+- **Mixtures of experts only** — a model whose feed-forward layers are not split into experts that a router picks among is refused when it is opened, by name and with the reason: it must be converted to a mixture of experts first. The check is one place, `onboard/mixture.rs`, for a GGUF, a safetensors directory, a pack, a PyTorch state dict and everything `mummu-serve` lists.
 - **Trustworthy reimplementations** — every port must pass a **parity gate**: single-forward top-k logits *and* a short greedy sequence match a reference (Candle, or a local Ollama of the same model) exactly.
 - **Fast** — per-layer KV cache (+ conv-state cache for hybrids), on-GPU argmax (sync only the winning index), sampling, **token streaming**, cooperative cancellation; kernel `fusion` + `autotune`; an **f16** path (f32 attention-score island for numeric safety) that halves VRAM at full speed.
 - **A full model-import suite** — pull a model from HuggingFace (by repo id) or from disk and load it: **safetensors**, **PyTorch** state dicts, and **GGUF** (llama.cpp, dequantized) weights; `config.json`-driven hyperparameters; tokenizer + chat-template import (HF `tokenizers` / SentencePiece / BPE); per-architecture weight-name remapping with a **checked load** (fail loudly on a key mismatch, never silently zero-init); resumable, shard-aware downloads into a per-user cache; and a declarative **model registry** so adding a model is a manifest entry, not new code.
 - **Quantize to fit, fill the hardware** — a planner probes every GPU + the CPU (VRAM / RAM), then imports or **quantizes on the fly** (GGUF K-quants, GPTQ / AWQ, or Burn's own int8/int4) and chooses precision + **layer placement** so the *largest model that fits* runs and every device is used — sharded across GPUs, spilling cold layers to CPU when needed. Plus a model-management API (download progress, disk usage, remove) apps surface in their settings UI.
-- **Local embeddings, reranking and RAG** — the strongest retrieval models that run locally, on the
-  Qwen3 trunk the zoo already parity-verifies: **harrier-oss-v1-0.6b** embeddings (MTEB Multilingual v2
-  69.0 — level with Qwen3-Embedding-4B at a seventh of its size) and **Qwen3-Reranker 4B / 0.6B**
-  cross-encoders, both matching HuggingFace `transformers` to ~1e-7. A model-free RAG core (chunking, an
-  exact vector index, grounded prompts) ties them to any chat model, served on the ollama, OpenAI and
-  Jina/Cohere surfaces, as one-call `/api/rag`, and as 📎 Documents in the chat UI.
+- **A RAG core** — chunking, an exact vector index and grounded prompts, on the ollama, OpenAI and
+  Jina/Cohere surfaces and as one-call `/api/rag`. It needs an embedder or a reranker that is a mixture of
+  experts; none is in the catalog.
 
 ## Use it
 
@@ -47,7 +44,7 @@ async fn answer(prompt: &[u32]) -> Result<Vec<u32>, Box<dyn std::error::Error>> 
 
     // A GGUF, or a directory holding config.json / tokenizer.json /
     // *.safetensors. The architecture is read off the file.
-    let path = Path::new("path/to/qwen2.5-1.5b-instruct");
+    let path = Path::new("path/to/olmoe-1b-7b-0125-instruct");
     let model = onboard::open(path, &device)?;
 
     // `prompt` is token ids from the checkpoint's own tokenizer.
@@ -77,12 +74,12 @@ use mummu::rerank::Reranker;
 
 async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     let device = mummu::backend::cpu_device();
-    let embedder = Embedder::load_from_dir(dir, &device)?; // e.g. harrier-oss-v1-0.6b
+    let embedder = Embedder::load_from_dir(dir, &device)?;
     let q = embedder.embed("capital of France?", TextKind::Query, None, &device).await?;
     let d = embedder.embed("Paris is the capital of France.", TextKind::Document, None, &device).await?;
     println!("cosine {}", mummu::embed::cosine(&q.vector, &d.vector));
 
-    let reranker = Reranker::load_from_dir(rr, &device)?; // e.g. qwen3-reranker-0.6b
+    let reranker = Reranker::load_from_dir(rr, &device)?;
     let ranked = reranker
         .rank("capital of France?", &["Paris is in France.", "The Nile is long."], None, &device, |_| {
             std::ops::ControlFlow::Continue(())
@@ -163,49 +160,20 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   would otherwise load clean and degrade only far out in the context, where short prompts never
   look. Presence is not enablement: Qwen2.5 ships an inert `sliding_window: 32768` behind
   `use_sliding_window: false` and keeps loading, as does a window spanning the whole trained context.
-- **Five architectures ported and running on real weights** — Qwen2/2.5, Qwen3 dense, the LFM2/2.5
-  hybrid, **OLMoE** (sparse MoE), and the all-MiniLM sentence embedder; Qwen2.5-1.5B, Qwen3-0.6B, and
-  LFM2.5-1.2B/230M load and greedy-decode correctly on the reference GPU (wgpu/Vulkan), and
-  Qwen2.5-0.5B / LFM2.5-230M / OLMoE-1B-7B do the same on the CPU backend. Qwen3 reuses the shared
-  blocks whole (its per-head q/k RMSNorm, absent qkv bias, and decoupled `head_dim` were all already
-  supported), loads from safetensors **and** a single Q4_K_M GGUF, and handles Qwen3's `<think>`
-  reasoning mode.
 - **One loader** — `mummu::onboard` reads what a model is made of off its header (the
   tensors present, their shapes, the metadata) and builds it from the shared blocks: attention with or
-  without bias, q/k norm, output gate or sparse indexer; short convolutions; Gated DeltaNet; dense or routed
-  feed-forward parts; shared experts; residual streams; n-gram rows; draft layers; tied heads; encoders with
+  without bias, q/k norm, output gate or sparse indexer; short convolutions; Gated DeltaNet; routed
+  experts; shared experts; residual streams; n-gram rows; draft layers; tied heads; encoders with
   learned positions; cross-attention and a convolution stem. A GGUF (split or not), a safetensors directory
-  (sharded or not) and a PyTorch state dict go through the same code, sentence encoders and Whisper included. An architecture it has never
+  (sharded or not) and a PyTorch state dict go through the same code; both check that it is a mixture. An architecture it has never
   heard of loads when it is made of these blocks; a tensor or a setting none of them takes is refused by name.
-- **Mixture-of-experts** — every feed-forward part is rows of one expert pool: a routed layer's experts as the
-  file stores them (stacked, or one tensor each across shards), a dense layer's converted on load. Expert
+- **Mixture-of-experts** — every feed-forward part is rows of one expert pool: the experts as the
+  file stores them (stacked, or one tensor each across shards). Expert
   weights are windows of the mapped file, so a routed model costs its own size to load.
-- **All three models are parity-verified** — the two-leg P7 gate passes for Qwen2.5-1.5B on the
-  reference GPU: single-forward top-5 logits match a Candle f32 reference (max |Δlogit| 2.7e-5,
-  `tests/parity_qwen2.rs` + the committed `tools/candle-probe` fixture) and a 24-token greedy sequence
-  matches `ollama qwen2.5:1.5b-instruct-fp16` byte-for-byte. **LFM2.5-1.2B** passes both legs against a
-  same-weights llama.cpp reference (`tests/parity_lfm2.rs` + the `tests/llama_ref` harness: a local
-  `llama-server` on LiquidAI's official BF16 GGUF, raw `/completion`, prompts as token-id arrays):
-  top-5 first-forward ids match exactly in order and a 24-token greedy sequence is byte-identical.
-  **LFM2.5-230M** passes the same two legs through the same tier-parameterized gate (top-5 ids exact
-  in order, greedy byte-identical, max |Δlogprob| 3.2e-2) — one config-driven hybrid loader covers
-  both tiers. **Qwen3** is parity-verified through the same llama.cpp harness (`tests/parity_gguf.rs`,
-  `qwen3` leg): on Qwen3-0.6B Q4_K_M, top-5 first-forward ids match exactly in order and a 24-token
-  greedy sequence — `<think>` reasoning tokens included — is byte-identical to `llama-server` on the
-  same file. **OLMoE-1B-7B** passes the same llama.cpp gate on its own Q4_K_M (`olmoe` leg): top-5 ids
-  exact in order, 24-token greedy byte-identical, max |Δlogprob| 3.7e-1 — so the MoE router and expert
-  bank are verified against a reference, not just plausible. The MiniLM embedder matches its Candle
-  reference at cosine 0.99999994 (max |Δcomponent| 1.2e-7, `tests/real_minilm.rs`). The **retrieval
-  tier** is held to HuggingFace `transformers` (f32, the model cards' own recipes;
-  `tools/retrieval_reference.py` → `tests/real_retrieval.rs`): harrier-oss-v1-0.6b token ids exact and
-  embeddings at worst cosine 0.99999988 / max |Δcomponent| 1.3e-7 (CPU) and 4.0e-7 (GPU), a 1057-token
-  document included so the 512-token chunked prefill is held to the one-shot reference; Qwen3-Reranker
-  prompt ids exact and P(yes) within 2.4e-7 (0.6B) / 8.3e-7 (4B) over 15 pairs each.
-  **The f16 path is parity-verified too** (`tests/parity_f16.rs`, its own binary because `GpuF16`
-  locks Burn's per-device dtype policy): the same llama.cpp comparison with our side loaded onto
-  `GpuF16` passes for Qwen2.5-1.5B and Qwen3-0.6B — top-5 ids exact in order, 24-token greedy
-  byte-identical, max |Δlogprob| 2.5e-1 / 3.9e-1, *below* the f32 legs' own 2.7e-1 / 4.0e-1. So half
-  precision is a verified path, not merely a live one.
+- **Parity-verified** — **OLMoE-1B-7B** passes the llama.cpp gate on its own Q4_K_M (`tests/parity_gguf.rs`):
+  top-5 ids exact in order, 24-token greedy byte-identical, max |Δlogprob| 3.7e-1, so the router and the
+  expert bank are verified against a reference. Results below for dense models were measured before they
+  were refused.
 - **Sampling, streaming, cancellation** — temperature / top-k / top-p sampling (deterministic per seed),
   per-token streaming through a `ControlFlow` callback, and cooperative cancellation — between tokens,
   and between a long prompt's prefill chunks through a `decode::Cancel` (mummu-serve raises one the

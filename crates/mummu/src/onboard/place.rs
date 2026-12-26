@@ -6,7 +6,7 @@
 //!
 //! Two kinds of thing are placed, by one plan: the pool rows' experts
 //! ([`crate::nn::residency`]) and the parts of the trunk
-//! ([`super::rehome`]): attention, norms, converted dense layers, the head.
+//! ([`super::rehome`]): attention, norms, the head.
 //!
 //! - [`place`] runs once, when the graph is made. Everything fits: it all
 //!   goes to the device, nothing is measured. Else each class of parts and

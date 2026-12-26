@@ -37,7 +37,6 @@ fn a_split_model_answers_and_moves_back_unchanged() {
         let path = Path::new(&path);
         let f = mummu::gguf::GgufFile::open(path).expect("gguf");
         let tok = tokenizer_from_gguf(&f).expect("tokenizer");
-        let id = mummu::auto::file_id(path);
         let open = |on: &burn::tensor::Device| {
             HOME.run(|| Stored::open_gguf(path, on)).expect("load")
         };
@@ -45,8 +44,8 @@ fn a_split_model_answers_and_moves_back_unchanged() {
             ASK.iter()
                 .map(|(q, want)| {
                     // Without the thinking a model that thinks would open with.
-                    let think = if var == "MUMMU_PACK_GGUF" { "<think>\n\n</think>\n\n" } else { "" };
-                    let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n{think}");
+                    
+                    let text = format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n");
                     let ids = tok.encode(text, true).expect("encodes").get_ids().to_vec();
                     let greedy = SamplerOptions::greedy();
                     let out = pollster::block_on(m.generate(&ids, &[], 24, &greedy, device, None, |_| ControlFlow::Continue(()), None)).expect("answers");
@@ -101,21 +100,20 @@ fn a_follow_up_on_a_split_model_resumes_the_chat() {
         let path = Path::new(&path);
         let f = mummu::gguf::GgufFile::open(path).expect("gguf");
         let tok = tokenizer_from_gguf(&f).expect("tokenizer");
-        let id = mummu::auto::file_id(path);
         let mut m = HOME.run(|| Stored::open_gguf(path, &card)).expect("load");
         let whole = place::held(&m.graph).expect("placed");
         HOME.run(|| {
             place::limit(&mut m.graph, whole / 2);
             place::idle(&mut m.graph);
         });
-        let think = if var == "MUMMU_PACK_GGUF" { "<think>\n\n</think>\n\n" } else { "" };
+        
         let notes = "The workshop opens at nine, closes at six and sells maps, globes and old atlases. ".repeat(60);
         let mut chat = format!("<|im_start|>system\nAnswer briefly.\n{notes}<|im_end|>\n");
         let store = mummu::reuse::Store::new(&card);
         let mut before = 0;
         for (turn, (q, want)) in ASK.iter().enumerate() {
             chat.push_str(&format!("<|im_start|>user\n{q}<|im_end|>\n<|im_start|>assistant\n"));
-            let ids = tok.encode(format!("{chat}{think}"), true).expect("encodes").get_ids().to_vec();
+            let ids = tok.encode(chat.clone(), true).expect("encodes").get_ids().to_vec();
             let at = store.peek::<<mummu::onboard::Graph as mummu::models::CausalLm>::Cache>(&ids).map_or(0, |r| r.at);
             // The first follow-up teaches a recurrent state where to stop.
             if turn > 1 {

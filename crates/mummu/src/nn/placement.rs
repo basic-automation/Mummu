@@ -16,8 +16,8 @@
 //! first, then one checked upload at a time). The real devices are
 //! [`crate::onboard::place`]'s; the tests use fakes.
 //!
-//! The weights that are not experts (attention, norms, converted dense
-//! layers, the head) are placed by the same solve: each part of the trunk
+//! The weights that are not experts (attention, norms, the head)
+//! are placed by the same solve: each part of the trunk
 //! ([`crate::onboard::rehome::Part`]) is a [`Row`] of one unit, and
 //! [`Link`]s say in what order the parts run and which pool row each
 //! routes to. A row's experts can be on the device only where its router is.
