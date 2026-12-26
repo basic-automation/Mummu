@@ -168,8 +168,8 @@ mod tests {
     #[test]
     fn a_threads_heap_gives_its_pages_back() {
         std::thread::spawn(|| {
-            // One block of `n` MiB written and its pages in memory.
-            let fill = |n: usize| (0..n * 16).map(|i| vec![i as u8; 64 << 10]).collect::<Vec<_>>();
+            // Written blocks; one of zeros would be fresh pages nobody touched.
+            let fill = |n: usize| (0..n * 16).map(|i| vec![i as u8 | 1; 64 << 10]).collect::<Vec<_>>();
             let resident = |v: &[(usize, usize)]| -> usize {
                 v.iter()
                     .filter(|(at, _)| {
@@ -187,7 +187,7 @@ mod tests {
             super::empty_heap();
             assert!(resident(&at) * 10 < at.len(), "{} of {} blocks still in memory", resident(&at), at.len());
             let again = fill(24);
-            assert!(again.iter().enumerate().all(|(i, b)| b.iter().all(|v| *v == i as u8)));
+            assert!(again.iter().enumerate().all(|(i, b)| b.iter().all(|v| *v == i as u8 | 1)));
         })
         .join()
         .unwrap();
