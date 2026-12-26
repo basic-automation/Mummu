@@ -401,7 +401,7 @@ mod tests {
 
     fn same<const D: usize>(a: Tensor<D>, b: Tensor<D>) {
         assert_eq!(a.dims(), b.dims());
-        assert_eq!(vec(a), vec(b));
+        crate::flex::assert_same(&vec(a), &vec(b), "elementwise");
     }
 
     /// Serial and parallel sizes, widths off the SIMD lane count.

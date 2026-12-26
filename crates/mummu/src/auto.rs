@@ -1305,10 +1305,18 @@ fn judge_picks<M: AutoModel>(m: &mut M, picks: &[usize]) -> Result<(f64, bool), 
     Ok((judge(m, &out, &base)?.1.map_or(f64::INFINITY, charged), all))
 }
 
-/// Linux `MemAvailable` in bytes (`None` elsewhere): what placement sizes
-/// its fast tier from.
+/// Linux `MemAvailable` in bytes, the free and long unused pages on macOS
+/// (`None` elsewhere): what placement sizes its fast tier from.
 #[must_use]
 pub fn mem_available_bytes() -> Option<u64> {
+    #[cfg(target_vendor = "apple")]
+    return crate::apple::mem_available();
+    #[cfg(not(target_vendor = "apple"))]
+    mem_available_proc()
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn mem_available_proc() -> Option<u64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = s.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;

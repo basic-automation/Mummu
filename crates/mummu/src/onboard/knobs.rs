@@ -453,6 +453,7 @@ mod tests {
             (s.set)(0);
             assert_eq!(run(&g), exact, "{}", s.name);
         }
-        assert_eq!(settings(&[&g]).iter().map(|s| s.name).collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
+        // ARM offers a choice of kernel on top.
+        assert_eq!(settings(&[&g]).iter().map(|s| s.name).filter(|n| *n != "host-conv-kernel").collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
     }
 }
