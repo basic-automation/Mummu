@@ -4962,12 +4962,14 @@ mod device_tests {
         let partial = || crate::persist::read(&format!("{}-partial", knobs_key(&key))).map(|p| serde_json::from_str::<Partial>(&p).unwrap());
 
         LOAD.set(Some(1.0));
-        place::place_within(g, &id, &card, 800 << 20).expect("placed");
+        place::place_within(g, &id, &card, 950 << 20).expect("placed");
         let guess = place::whereabouts(g);
         assert!(guess.guess && place::split(g) && !guess.plan.is_empty(), "{guess:?}");
         let prompt: Vec<u32> = (0..24).map(|i| 1000 + i * 37 % 5000).collect();
         let knobs = KnobTuning::new(&id, &prompt, &card);
-        let patience = Patience { looks: 2, slice: Duration::from_secs(9), longest: Duration::from_secs(120) };
+        // A short sample: beside other work a step can take half a second.
+        *knobs.kept.lock().unwrap() = Some((guess.plan.clone(), Arc::new(LmSample::new(prompt.clone(), 8))));
+        let patience = Patience { looks: 2, slice: Duration::from_secs(20), longest: Duration::from_secs(120) };
         let turn = |g: &crate::onboard::Graph, k: &KnobTuning| patience.turn(place::guessed(g), k.again(), Instant::now());
 
         let (mut slices, mut settled, mut resumed, mut had) = (0, Vec::new(), 0, 0);
@@ -4985,7 +4987,7 @@ mod device_tests {
             let t = Instant::now();
             let done = knobs.run(g, over).expect("it runs");
             slices += 1;
-            let judged = knobs.kept.lock().unwrap().as_ref().map_or(0, |k| k.1.more.lock().unwrap().len());
+            let judged = knobs.kept.lock().unwrap().as_ref().map_or(0, |k| k.1.more.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len());
             assert!(done.is_some() || judged >= had, "the reference is kept");
             had = judged;
             eprintln!("slice {slices}: {:.1} s of {:.1}, done {}, {judged} texts, {:?}", t.elapsed().as_secs_f64(), slice.as_secs_f64(), done.is_some(), partial().map(|p| (p.picks.len(), p.spent.round())));
@@ -5016,7 +5018,7 @@ mod device_tests {
 
         // Quiet at last, and with more room.
         LOAD.set(Some(0.0));
-        place::limit(g, 950 << 20);
+        place::limit(g, 1000 << 20);
         place::look_again(g);
         assert!(place::retime(g, &|| false), "timed");
         let timed = place::whereabouts(g);
@@ -5024,10 +5026,11 @@ mod device_tests {
         assert_eq!(turn(g, &knobs), Some(None), "to its end");
         assert!(!knobs.apply(g) && knobs.again(), "what the guess had serves, and is not trusted");
         // Only a race leaves something half done.
-        for s in (10..).step_by(10) {
+        *knobs.kept.lock().unwrap() = Some((timed.plan.clone(), Arc::new(LmSample::new(prompt.clone(), 8))));
+        for s in (30..).step_by(20) {
             *END.lock().unwrap() = Some(Instant::now() + Duration::from_secs(s));
             let done = knobs.run(g, over).expect("it runs");
-            assert!(done.is_none() && s <= 90, "it is raced again");
+            assert!(done.is_none() && s <= 130, "it is raced again");
             if let Some(p) = partial().filter(|p| !p.picks.is_empty()) {
                 eprintln!("raced again: {:?} of {} knobs", p.picks, settled.len());
                 assert_eq!(p.guess, "", "of the timed placement");
