@@ -780,7 +780,7 @@ impl Window {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn busy_between_counts_only_others_on_the_given_cpus() {
         let a = [(0, (0, 0)), (1, (0, 0)), (2, (0, 0))].into_iter().collect();
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     /// Asking a watch takes no sample of its own, however short the work was.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn a_load_watch_does_not_wait() {
         let t = std::time::Instant::now();
@@ -1302,7 +1302,7 @@ pub fn machine_busy() -> bool {
 /// [`machine_busy`] over a stretch of work rather than a sample of its own:
 /// two readings of the counters, no sleep.
 pub struct LoadWatch {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     start: (std::time::Instant, std::collections::HashMap<usize, (u64, u64)>, u64),
 }
 
@@ -1310,7 +1310,7 @@ impl LoadWatch {
     #[must_use]
     pub fn start() -> Self {
         Self {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             start: (std::time::Instant::now(), cpu_jiffies(), self_jiffies()),
         }
     }
@@ -1320,11 +1320,11 @@ impl LoadWatch {
     /// worth keeping.
     #[must_use]
     pub fn busy(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             self.start.0.elapsed() < std::time::Duration::from_millis(100) || self.share().is_some_and(|f| f > 0.9)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
             false
         }
@@ -1334,12 +1334,12 @@ impl LoadWatch {
     /// it cannot be read.
     #[must_use]
     pub fn share(&self) -> Option<f64> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             let (_, cpus, own) = &self.start;
             busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies()))
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
             None
         }
@@ -1353,7 +1353,7 @@ impl LoadWatch {
 /// until there is one, and where the counters cannot be read.
 #[must_use]
 pub fn loaded_now() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -1379,7 +1379,7 @@ pub fn loaded_now() -> bool {
         }
         LOADED.load(Ordering::Relaxed)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         false
     }
@@ -1387,7 +1387,7 @@ pub fn loaded_now() -> bool {
 
 /// Fraction of `cpus` other processes kept busy between two readings of
 /// ([`cpu_jiffies`], [`self_jiffies`]); `None` when no time passed.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn busy_between(
     cpus: &[usize],
     (a, sa): (&std::collections::HashMap<usize, (u64, u64)>, u64),
@@ -1448,6 +1448,22 @@ fn self_jiffies() -> u64 {
         .unwrap_or(0)
 }
 
+/// Apple systems count all CPUs together and pin no process: one "CPU".
+#[cfg(target_vendor = "apple")]
+fn allowed_cpus() -> Vec<usize> {
+    vec![0]
+}
+
+#[cfg(target_vendor = "apple")]
+fn cpu_jiffies() -> std::collections::HashMap<usize, (u64, u64)> {
+    crate::apple::cpu_ticks().map(|t| (0, t)).into_iter().collect()
+}
+
+#[cfg(target_vendor = "apple")]
+fn self_jiffies() -> u64 {
+    crate::apple::own_ticks()
+}
+
 /// Fraction (0..=1) of the CPUs this process may run on that other work
 /// kept busy over a short sample — measured on exactly those cores (its
 /// affinity mask, per-CPU `/proc/stat`), not the whole machine's load
@@ -1456,7 +1472,7 @@ fn self_jiffies() -> u64 {
 /// others, nor by its own threads. `None` where it cannot be read.
 #[must_use]
 pub fn others_busy() -> Option<f64> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         let cpus = allowed_cpus();
         if cpus.is_empty() {
@@ -1467,7 +1483,7 @@ pub fn others_busy() -> Option<f64> {
         let (b, sb) = (cpu_jiffies(), self_jiffies());
         busy_between(&cpus, (&a, sa), (&b, sb))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         None
     }
@@ -1920,11 +1936,11 @@ mod acceptance_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod busy_tests {
     #[test]
     fn others_busy_reads_own_cores() {
-        let f = super::others_busy().expect("readable on linux");
+        let f = super::others_busy().expect("readable here");
         assert!((0.0..=1.0).contains(&f), "{f}");
     }
 }

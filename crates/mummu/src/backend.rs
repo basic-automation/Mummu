@@ -1313,9 +1313,14 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_vendor = "apple")]
 fn total_ram_bytes() -> Option<u64> {
-    None // macOS et al.: a sysctl query is a P6 follow-up
+    crate::apple::mem_total()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
+fn total_ram_bytes() -> Option<u64> {
+    None
 }
 
 /// The host CPU: logical cores + total RAM.
@@ -1616,7 +1621,7 @@ mod tests {
         assert!(cpu.logical_cores >= 1);
         // Windows and Linux have a RAM query; its answer must be a real
         // machine's (1 GiB ..= 64 TiB), not a unit slip.
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
             let ram = cpu.total_ram_bytes.expect("RAM query exists here");
             assert!((1 << 30..=1u64 << 46).contains(&ram), "implausible: {ram}");
         }
