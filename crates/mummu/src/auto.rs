@@ -2223,7 +2223,8 @@ const KV_LENGTHS: [usize; 5] = [128, 512, 1024, 2048, 4096];
 /// charged what it adds to the loss of the `knobs` as picked against the
 /// exact model. Not its distance from the picked model, where whatever moves
 /// the last bits moves the rounding of the activations: noise of a millionth
-/// on the cache measured the same 0.8% as f16 (OLMoE, qwen2.5). Speed is timed on decode steps at each of
+/// on the cache measured the same 0.8% as f16 (OLMoE, qwen2.5). Speed is timed
+/// on decode steps, plain ones and ones that verify a draft, at each of
 /// [`KV_LENGTHS`]: a short cache lies in the processor's caches, where
 /// widening is an extra, a long one is streamed from memory, where half the
 /// bytes are half the time. f16 is taken from the shortest length from which
@@ -2311,20 +2312,24 @@ fn half_from(gains: &[(usize, f64)], loss: f64) -> usize {
     }
 }
 
-/// Milliseconds of a decode step with an f32 and an f16 cache of each of
-/// [`KV_LENGTHS`] the model was trained for and memory has room for.
+/// Milliseconds of a plain step and one that verifies a draft, together, with
+/// an f32 and an f16 cache of each of [`KV_LENGTHS`] the model was trained for
+/// and memory has room for. Both read the one cache, each row all of it.
 fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::tensor::Device, set: &dyn Fn(bool)) -> Result<Vec<(usize, f64, f64)>, String> {
     use crate::models::CausalLm as _;
     use crate::spec::SpecCache as _;
     /// Steps of an arm before the other's turn, and turns.
     const STEPS: usize = 4;
     const TURNS: usize = 6;
+    /// Rows of the two kinds: a short draft is the common one.
+    const KINDS: [usize; 2] = [1, 3];
+    const TURN_ROWS: usize = STEPS * (KINDS[0] + KINDS[1]);
     let mut seed = graph.new_cache();
     host_rows(graph.forward(prompt, 0, &mut seed, device))?;
     let per_row = seed.bytes() / prompt.len() as u64;
     let mut times = Vec::new();
     for rows in KV_LENGTHS {
-        let long = rows + STEPS * TURNS;
+        let long = rows + TURN_ROWS * TURNS;
         // Both arms' caches, and as much again while they are made.
         let fits = mem_available_bytes().is_none_or(|free| 3 * per_row * long as u64 <= free / 2);
         if !fits || graph.max_positions.is_some_and(|m| long > m) {
@@ -2335,25 +2340,30 @@ fn time_kv_cache(graph: &crate::onboard::Graph, prompt: &[u32], device: &burn::t
             set(half);
             let Some(mut cache) = seed.stretched(rows) else { return Ok(Vec::new()) };
             cache.reserve(long);
-            arms.push((half, cache, f64::MAX));
+            arms.push((half, cache, [f64::MAX; KINDS.len()]));
         }
         for turn in 0..TURNS {
             for (half, cache, best) in &mut arms {
                 set(*half);
-                for i in 0..STEPS {
-                    let at = turn * STEPS + i;
-                    let t = std::time::Instant::now();
-                    host_rows(graph.forward(&prompt[at % prompt.len()..][..1], rows + at, cache, device))?;
-                    // The first step after the other arm's finds that one's
-                    // rows in the processor's caches.
-                    if i > 0 {
-                        *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                let mut at = rows + turn * TURN_ROWS;
+                for (kind, best) in KINDS.into_iter().zip(best) {
+                    for i in 0..STEPS {
+                        let ids: Vec<u32> = prompt.iter().copied().cycle().skip(at % prompt.len()).take(kind).collect();
+                        let t = std::time::Instant::now();
+                        host_rows(if kind == 1 { graph.forward(&ids, at, cache, device) } else { graph.forward_rows(&ids, at, cache, device) })?;
+                        // The first step after the other arm's finds that one's
+                        // rows in the processor's caches, the first of a kind
+                        // its threads asleep.
+                        if i > 0 {
+                            *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                        }
+                        at += kind;
                     }
                 }
             }
         }
         set(false);
-        times.push((rows, arms[0].2, arms[1].2));
+        times.push((rows, arms[0].2.iter().sum(), arms[1].2.iter().sum()));
     }
     Ok(times)
 }
