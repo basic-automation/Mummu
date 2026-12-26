@@ -70,6 +70,8 @@ fn a_pooled_graph_still_gives_every_row() {
     let plain = pool().install(|| host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)));
     g.set_pool(&g.pool, pool());
     g.set_pool(&g.prefill_pool, pool());
+    g.set_pool(&g.draft_pool, pool());
+    g.host.set_draft_team(true);
     for w in [3, n] {
         let rows = g.forward_rows(&ids[..w], 0, &mut g.new_cache(), &device);
         assert_eq!(rows.dims()[0], w);

@@ -485,6 +485,11 @@ pub struct Graph {
     /// decode step is bandwidth-bound, so their best thread counts differ.
     /// [`Self::pool`] until auto has raced it.
     pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    /// The pool a step that verifies a draft runs on (two to
+    /// [`crate::spec::MAX_WINDOW`] plus one rows). Its products take several
+    /// rows at once, so it gains from more threads than a step of one row.
+    /// [`Self::pool`] until auto has raced it.
+    pub draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// Which of its weights a device holds, and why ([`super::place`]).
     pub placed: std::sync::Mutex<Option<super::place::State>>,
     /// The file its weights are read from when placement says where and at
@@ -543,6 +548,7 @@ impl Graph {
             decode_session: crate::capture::SessionSlot::default(),
             host: Arc::default(),
             prefill_pool: Arc::default(),
+            draft_pool: Arc::default(),
             placed: std::sync::Mutex::new(None),
             sources: None,
         }
