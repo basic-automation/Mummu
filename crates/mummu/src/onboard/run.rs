@@ -595,7 +595,8 @@ impl Graph {
         out
     }
 
-    /// Put `pool` in `slot` ([`Graph::pool`] or [`Graph::prefill_pool`]).
+    /// Put `pool` in `slot` ([`Graph::pool`], [`Graph::prefill_pool`] or
+    /// [`Graph::draft_pool`]).
     pub(crate) fn use_pool(&self, slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>, pool: &Arc<rayon::ThreadPool>) {
         if let Ok(mut g) = slot.write() {
             *g = Some(Arc::clone(pool));
@@ -626,15 +627,18 @@ impl Graph {
     /// `f` on the tuned pool for `rows` rows (the prefill one for a prompt),
     /// unless already on a pool.
     fn on_pool<R: Send>(&self, rows: usize, device: &Device, f: impl FnOnce() -> R + Send) -> R {
-        // Speculative verification (at most a window plus one rows) is
-        // bandwidth-bound like decode and stays on the decode pool.
-        let prefill = (rows > crate::spec::MAX_WINDOW + 1).then(|| self.prefill_pool.read().ok().and_then(|p| p.clone())).flatten();
-        let pool = prefill.or_else(|| self.pool.read().ok().and_then(|p| p.clone()));
+        let held = |slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>| slot.read().ok().and_then(|p| p.clone());
+        // One row decodes a token, a few verify a draft; both have a choice of
+        // their own. More are a prompt.
+        let own = match rows {
+            0 | 1 => None,
+            r if r <= crate::spec::MAX_WINDOW + 1 => held(&self.draft_pool),
+            _ => held(&self.prefill_pool),
+        };
+        let pool = own.or_else(|| held(&self.pool));
         if let Some(p) = pool
             && p.current_thread_index().is_none()
         {
-            // A decode step as one parallel region, where that is faster.
-            let step = rows == 1 && crate::backend::is_flex(device);
             // The worker is another thread: the every-row scope of
             // `forward_rows` (a thread-local) goes with the forward.
             // So does the caller's device stream (a split graph has host
@@ -650,9 +654,16 @@ impl Graph {
                     if team { crate::flex::team::scoped(run) } else { run() }
                 })
             };
-            return match self.host.ways().filter(|_| step) {
-                Some(ways) => ways.run(on),
-                None => on(&p, step && self.host.team()),
+            // Such a step as one parallel region, where that is faster.
+            let (ways, team) = match rows {
+                _ if !crate::backend::is_flex(device) => (None, false),
+                1 => (self.host.ways(), self.host.team()),
+                r if (2..=crate::spec::MAX_WINDOW + 1).contains(&r) => (self.host.draft_ways(), self.host.draft_team()),
+                _ => (None, false),
+            };
+            return match ways {
+                Some(ways) => ways.run(rows, on),
+                None => on(&p, team),
             };
         }
         f()
@@ -1168,7 +1179,7 @@ impl Graph {
                     let l = y.dims()[0];
                     y.reshape([1, 1, l])
                 }
-                Block::Transpose => arg(0).swap_dims(1, 2),
+                Block::Transpose => crate::nn::conv::time_major(arg(0)),
                 Block::PosSlice(table) => {
                     let x = arg(0);
                     let t = x.dims()[1];

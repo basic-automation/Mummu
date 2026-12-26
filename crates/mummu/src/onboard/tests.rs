@@ -70,6 +70,8 @@ fn a_pooled_graph_still_gives_every_row() {
     let plain = pool().install(|| host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)));
     g.set_pool(&g.pool, pool());
     g.set_pool(&g.prefill_pool, pool());
+    g.set_pool(&g.draft_pool, pool());
+    g.host.set_draft_team(true);
     for w in [3, n] {
         let rows = g.forward_rows(&ids[..w], 0, &mut g.new_cache(), &device);
         assert_eq!(rows.dims()[0], w);
@@ -320,7 +322,7 @@ fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
     let g = load();
     let before = 77; // no size it races
     g.host.set_micro_batch(before);
-    let mut race = BatchRace::start_on(&g, &id, &[3, 1, 4, 1, 5], &device, false).expect("no pick yet");
+    let mut race = BatchRace::start_on(&g, &id, &[3, 1, 4, 1, 5], &device).expect("no pick yet");
     assert_eq!(race.steps, [128, 256, 512], "no larger than the model's 512 positions");
     assert!(race.key.contains(&format!("-{}-", crate::backend::runtime_name(&device))), "{}: a pick is one device's", race.key);
     let (mut looks, mut gave_way) = (0, 0);
@@ -343,12 +345,26 @@ fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
     assert!(gave_way >= 1, "a request interrupted it");
     let pick = g.host.micro_batch();
     assert!(race.steps.contains(&pick));
-    for (saved, busy_now, again) in [("256", false, false), ("256", true, false), ("256 busy", true, false), ("256 busy", false, true)] {
+    for (saved, again) in [("256", false), ("256 busy", true)] {
         crate::persist::write(&race.key, saved);
         let g = load();
-        assert_eq!(BatchRace::start_on(&g, &id, &[3], &device, busy_now).is_some(), again, "{saved:?}, busy now: {busy_now}");
+        assert_eq!(BatchRace::start_on(&g, &id, &[3], &device).is_some(), again, "{saved:?}");
         assert_eq!(g.host.micro_batch(), 256, "{saved:?} serves meanwhile");
     }
+    // That one waits for a quiet machine, and stays if it ends on a busy one.
+    let settle = |race: &mut BatchRace| while race.advance(&g, &|| false).expect("advance").is_none() {};
+    let busy = |load: f64| crate::auto::LOAD.set(Some(load));
+    let start = || BatchRace::start_on(&g, &id, &[3], &device).expect("a busy pick");
+    busy(1.0);
+    assert!(!start().ready());
+    let mut race = start();
+    settle(&mut race);
+    assert!(race.again() && crate::persist::read(&race.key).unwrap().ends_with(" busy"));
+    busy(0.0);
+    assert!(race.ready());
+    settle(&mut race);
+    assert!(!race.again() && !crate::persist::read(&race.key).unwrap().contains("busy"), "final");
+    crate::auto::LOAD.set(None);
     crate::persist::remove(&race.key);
 }
 
@@ -362,7 +378,7 @@ fn gpu_a_model_wholly_on_the_card_races_no_prompt_batch() {
     let device = crate::backend::cuda_device();
     let mut g = Toy::plain().graph(&device);
     g.max_positions = None;
-    assert!(crate::auto::BatchRace::start_on(&g, &id, &[3, 1, 4], &device, false).is_none());
+    assert!(crate::auto::BatchRace::start_on(&g, &id, &[3, 1, 4], &device).is_none());
     assert_eq!(g.host.device_batch(), usize::MAX);
 }
 

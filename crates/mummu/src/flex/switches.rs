@@ -84,12 +84,14 @@ pub struct Profile {
     micro_batch: AtomicUsize,
     device_batch: AtomicUsize,
     team: AtomicBool,
+    draft_team: AtomicBool,
     /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
+    draft_ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
 
 impl Default for Profile {
@@ -103,11 +105,13 @@ impl Default for Profile {
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
             device_batch: AtomicUsize::new(usize::MAX),
             team: AtomicBool::new(false),
+            draft_team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
+            draft_ways: std::sync::Mutex::new(None),
         }
     }
 }
@@ -146,6 +150,16 @@ impl Profile {
     pub fn set_team(&self, on: bool) {
         self.team.store(on, Ordering::Relaxed);
     }
+    /// Do the steps that verify a draft run as one region? They are a few
+    /// rows wide, one that decodes a token is one.
+    #[must_use]
+    pub fn draft_team(&self) -> bool {
+        self.draft_team.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::draft_team`] (auto's pick).
+    pub fn set_draft_team(&self, on: bool) {
+        self.draft_team.store(on, Ordering::Relaxed);
+    }
     /// The ways decode steps choose among as they run ([`super::ways`]);
     /// `None`: they run on the graph's pool as [`Self::team`] says.
     #[must_use]
@@ -156,6 +170,15 @@ impl Profile {
     /// to stay what they are.
     pub fn set_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
+    }
+    /// [`Self::ways`] of the steps that verify a draft.
+    #[must_use]
+    pub fn draft_ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::draft_ways`].
+    pub fn set_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
+        *self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
     /// Does the output layer run in two passes?
     #[must_use]
