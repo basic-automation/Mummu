@@ -22,6 +22,12 @@
 //! taken with the loss it was measured to have, for these weights, by this
 //! version's judge. Whatever does not pass is left out. The file names
 //! hardware, nothing about whose it is.
+//!
+//! A file an app hands over itself may also hold compiled kernels for a card
+//! ([`import_with_kernels`]).
+
+mod kernels;
+pub use kernels::{export_with_kernels, import_with_kernels};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -454,13 +460,16 @@ struct Entry {
     /// Whose judgement the losses in it are.
     judge: String,
     tunes: BTreeMap<String, String>,
-    /// Over all of it: a damaged entry is left out.
+    /// Over all of the above: a damaged entry is left out.
     check: String,
+    /// For its card ([`kernels`]); has a check of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernels: Option<kernels::Kernels>,
 }
 
 impl Entry {
     fn new(weights: &str, hardware: Hardware, tunes: BTreeMap<String, String>) -> Self {
-        let mut e = Self { hardware, judge: KNOBS_KEY.into(), tunes, check: String::new() };
+        let mut e = Self { hardware, judge: KNOBS_KEY.into(), tunes, check: String::new(), kernels: None };
         e.check = e.sum(weights);
         e
     }
