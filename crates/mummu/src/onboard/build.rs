@@ -224,8 +224,8 @@ impl Reader<'_> {
         };
         let cross = layer.cross.map(|a| Ok::<_, String>((self.residual_norm(&b(CROSS_NORM))?, self.projections(&b("cross_attn"), &a)?))).transpose()?;
         let ffn = match layer.ffn {
-            FeedForward::Tower { .. } | FeedForward::Unrouted { .. } => return Err(format!("blk.{l} has no router")),
             FeedForward::Tower { act, bias, .. } if self.x.given => Ffn::Tower { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act },
+            FeedForward::Tower { .. } | FeedForward::Unrouted { .. } => return Err(format!("blk.{l} has no router")),
             FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
                 shared: shared
