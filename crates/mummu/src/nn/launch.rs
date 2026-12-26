@@ -508,6 +508,11 @@ pub fn pick_now(shape: &Shape, race: &dyn Fn(&Timer<'_>) -> Option<(Config, f64)
     })
 }
 
+/// The picks this process has used or raced, by the key they are saved under.
+pub(crate) fn picks() -> Vec<(String, String)> {
+    process().state().picks.iter().map(|(s, c)| (s.key(), format!("{} {} {}", c[0], c[1], c[2]))).collect()
+}
+
 /// This machine's pick for `shape`, when it has one.
 pub fn known(shape: &Shape) -> Option<Config> {
     process().known(shape)

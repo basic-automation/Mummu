@@ -4,9 +4,10 @@
 //! ```text
 //! MUMMU_CACHE_DIR=<dir> known-tunes lm <model.gguf> [--take tunes.json] [--give out.json] [--tune]
 //! MUMMU_CACHE_DIR=<dir> known-tunes kokoro <kokoro-v1_0.pth> <ids.txt> <voice.f32> [...]
+//! MUMMU_CACHE_DIR=<dir> known-tunes card <kokoro-v1_0.pth> <ids.txt> <voice.f32> | <model.gguf>  [--take ..] [--give ..]
 //! ```
 //!
-//! Prints the time to the first token (or sentence) from the start of the
+//! `card`: on CUDA, with the compiled kernels in the file as well. Prints the time to the first token (or sentence) from the start of the
 //! load, what it answered, then with `--tune` the time of the tune an idle
 //! server or [`mummu::init`] would run and what the model answers after it.
 
@@ -26,17 +27,22 @@ fn main() -> Result<(), String> {
     let t0 = Instant::now();
     if let Some(p) = after("--take") {
         let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-        match mummu::known::import(&text) {
+        if a[1] == "card" {
+            println!("starts from {:?} ({:.3} s)", mummu::known::import_with_kernels(&text)?, t0.elapsed().as_secs_f64());
+        } else {
+            match mummu::known::import(&text) {
             Ok(start) => println!("starts from {start:?} ({:.3} s)", t0.elapsed().as_secs_f64()),
             // As an app would: the model answers without it.
             Err(e) => println!("left out: {e}"),
+            }
         }
     }
     let tune = a.iter().any(|x| x == "--tune");
     match a[1].as_str() {
         "lm" => lm(path, t0, tune)?,
         "kokoro" => kokoro(path, &a[3], &a[4], t0, tune)?,
-        _ => return Err("lm | kokoro".into()),
+        "card" => return card(path, &a, t0, after("--give")),
+        _ => return Err("lm | kokoro | card".into()),
     }
     if let Some(p) = after("--give") {
         let text = mummu::known::export(path).ok_or("nothing is known of it")?;
@@ -123,4 +129,61 @@ fn kokoro(path: &Path, ids: &str, voice: &str, t0: Instant, tune: bool) -> Resul
         say(&m, "tuned")?;
     }
     Ok(())
+}
+
+/// Load, and the first answers of each length asked for, on the card.
+fn card(path: &Path, a: &[String], t0: Instant, give: Option<&String>) -> Result<(), String> {
+    let mut run = || -> Result<(), String> {
+        let t = Instant::now();
+        if path.extension().is_some_and(|e| e == "gguf") {
+            let device = card_device();
+            let mut ob = mummu::onboard::onboard_gguf(path, &device, mummu::onboard::Options::default())?;
+            let tok = ob.tokenizer.take().ok_or("no tokenizer")?;
+            let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+            mummu::auto::tune_graph(&mut ob.graph, &mummu::auto::file_id(path), sample, &device)?;
+            println!("  tuned after {:.2} s", t.elapsed().as_secs_f64());
+            let rt = tokio::runtime::Builder::new_current_thread().build().map_err(|e| e.to_string())?;
+            for n in [128u32, 1000] {
+                let (p, t) = ((0..n).map(|i| 100 + (i * 37) % 5000).collect::<Vec<_>>(), Instant::now());
+                let mut first = 0.0;
+                rt.block_on(mummu::capture::generate_auto(&ob.graph, &p, 16, &mummu::decode::SamplerOptions::greedy(), &device, |_| {
+                    if first == 0.0 {
+                        first = t.elapsed().as_secs_f64();
+                    }
+                    std::ops::ControlFlow::Continue(())
+                }, None))
+                .map_err(|e| format!("{e:?}"))?;
+                println!("  {n} tokens: the first after {first:.3} s, 16 after {:.3} s", t.elapsed().as_secs_f64());
+            }
+            return Ok(());
+        }
+        use mummu::models::kokoro::{Kokoro, read_voice};
+        let voice = read_voice(Path::new(&a[4])).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(&a[3]).map_err(|e| e.to_string())?;
+        let m = Kokoro::load(path, &card_device()).map_err(|e| e.to_string())?;
+        println!("  loaded in {:.2} s", t.elapsed().as_secs_f64());
+        for l in text.lines().filter(|l| !l.trim().is_empty()) {
+            let ids: Vec<u32> = l.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+            let t = Instant::now();
+            let s = m.synth(&ids, Kokoro::style_row(&voice, ids.len()), 1.0, None).map_err(|e| e.to_string())?;
+            println!("  {} tokens in {:.2} s, {} samples {:016x}", ids.len(), t.elapsed().as_secs_f64(), s.pcm.len(), sum(&s.pcm));
+        }
+        Ok(())
+    };
+    let Some(to) = give else {
+        run()?;
+        println!("all of it {:.2} s after the start", t0.elapsed().as_secs_f64());
+        return Ok(());
+    };
+    let text = mummu::known::export_with_kernels(path, &mut run)?;
+    std::fs::write(to, &text).map_err(|e| e.to_string())?;
+    println!("exported {} bytes", text.len());
+    Ok(())
+}
+
+fn card_device() -> burn::tensor::Device {
+    #[cfg(feature = "cuda")]
+    return mummu::backend::cuda_device();
+    #[cfg(not(feature = "cuda"))]
+    mummu::backend::gpu_device()
 }
