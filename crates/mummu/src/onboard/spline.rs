@@ -101,8 +101,13 @@ impl Patterns {
         self.fit.len() / self.n
     }
 
-    /// The length of neuron `i`'s pattern over its tokens' number: how hard it
-    /// fires on a usual one.
+    /// The length of neuron `i`'s pattern, before it was scaled.
+    #[must_use]
+    pub fn length(&self, i: usize) -> f32 {
+        self.long[i]
+    }
+
+    /// How hard neuron `i` fires on a usual token.
     #[must_use]
     pub fn usual(&self, i: usize) -> f32 {
         self.long[i] / f32_from_usize(self.tokens()).sqrt()
@@ -173,6 +178,9 @@ pub struct Picked {
     /// it was not fitted on. One that no curve gives anything of is at 0: it
     /// went because it gives next to nothing itself.
     pub kept: Vec<f32>,
+    /// The gone ones in the order they went: the first of them are what a
+    /// milder choice takes. One that was brought back is not among them.
+    pub order: Vec<u32>,
     /// The search ended by itself, not because of [`Rule::until`].
     pub finished: bool,
 }
@@ -439,6 +447,7 @@ struct Search<'a> {
     near: Vec<u32>,
     shares: Vec<f32>,
     kept: Vec<f32>,
+    order: Vec<u32>,
 }
 
 impl Search<'_> {
@@ -511,9 +520,12 @@ impl Search<'_> {
             }
             self.kept[at(may[c])] = held[c];
             self.alive[at(may[c])] = false;
+            self.order.push(may[c]);
         }
         if !leave.is_empty() {
             self.mend(&before, alike);
+            let alive = &self.alive;
+            self.order.retain(|&i| !alive[at(i)]);
         }
         before.iter().zip(&self.alive).filter(|(b, a)| **b && !**a).count()
     }
@@ -560,7 +572,7 @@ impl Search<'_> {
 pub fn pick(p: &Patterns, all: &Neurons<'_>, rule: Rule, alike: &mut dyn Alike, mut say: impl FnMut(Turn)) -> Picked {
     let (n, m) = (p.n, rule.alike);
     assert!([all.group.len(), all.weigh.len(), all.stays.len(), all.never.len()] == [n; 4], "one entry a neuron");
-    let mut s = Search { p, all, rule, alive: vec![true; n], stays: all.stays.to_vec(), near: vec![NONE; n * m], shares: vec![0.0; n * m], kept: vec![1.0; n] };
+    let mut s = Search { p, all, rule, alive: vec![true; n], stays: all.stays.to_vec(), near: vec![NONE; n * m], shares: vec![0.0; n * m], kept: vec![1.0; n], order: Vec::new() };
     let (mut gone, mut drawn) = (0, None);
     let part = |a: usize, b: usize| mummu_num::f64_from_usize(a) / mummu_num::f64_from_usize(b.max(1));
     let mut finished = false;
@@ -587,7 +599,7 @@ pub fn pick(p: &Patterns, all: &Neurons<'_>, rule: Rule, alike: &mut dyn Alike, 
             break;
         }
     }
-    Picked { alive: s.alive, near: s.near, shares: s.shares, kept: s.kept, finished }
+    Picked { alive: s.alive, near: s.near, shares: s.shares, kept: s.kept, order: s.order, finished }
 }
 
 #[cfg(test)]
@@ -722,6 +734,10 @@ mod tests {
         assert!(got.alive[160..].iter().filter(|a| !**a).count() >= 8, "unless it gives next to nothing");
         assert!(got.gone() >= 90, "{} gone", got.gone());
         assert!(got.worst(&all) <= 0.023, "{}", got.worst(&all));
+        let mut order = got.order.clone();
+        order.sort_unstable();
+        assert_eq!(order, (0..170).filter(|&i| !got.alive[at(i)]).collect::<Vec<_>>(), "the order is of all that went, once each");
+        assert!(got.order.iter().take(8).any(|&i| i >= 160), "the cheapest first");
     }
 
     /// Three patterns and their copies: one of each is all that is needed.

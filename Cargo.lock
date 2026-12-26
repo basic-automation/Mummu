@@ -5157,6 +5157,7 @@ version = "0.9.0"
 dependencies = [
  "burn",
  "criterion",
+ "half",
  "mummu",
  "mummu-num",
  "tokenizers",

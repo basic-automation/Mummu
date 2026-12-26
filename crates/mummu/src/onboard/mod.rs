@@ -22,6 +22,7 @@ pub mod bank;
 pub mod build;
 pub mod diag;
 pub mod features;
+pub mod fires;
 pub mod hf;
 pub mod ir;
 pub mod knobs;
