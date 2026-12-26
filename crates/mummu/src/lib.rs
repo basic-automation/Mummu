@@ -29,6 +29,8 @@
 // a long hunt from scratch).
 
 pub mod adapt;
+#[cfg(target_vendor = "apple")]
+pub mod apple;
 pub mod attn_config;
 /// Wall-clock attribution machinery: exact Shapley values over togglable
 /// components, with repeated-measure confidence intervals (SPEC 2).
@@ -59,6 +61,7 @@ pub use init::{InitHandle, InitModel, init};
 mod gguf_iq_grids;
 pub mod disk;
 pub mod home;
+pub mod known;
 pub mod hub;
 pub mod import;
 pub mod ledger;

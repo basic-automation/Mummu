@@ -52,9 +52,16 @@ pub const IDLE_CTX: usize = 4096;
 /// is fed is [`State::piece`], and only that: see there.
 const PIECE: usize = 512;
 
-/// The widest piece of all: what the decode drivers feed at once.
+/// The widest piece a plan is made for: what the decode drivers feed at
+/// once. Wider ones have to earn their memory ([`feed`]).
 fn widest_piece() -> usize {
     crate::decode::prefill_chunk_len().clamp(1, IDLE_CTX)
+}
+
+/// Every piece wider than a plan is made for, the widest first.
+fn wider_pieces() -> impl Iterator<Item = usize> {
+    let set = std::env::var_os("MUMMU_PREFILL_CHUNK").is_some();
+    crate::flex::switches::DEVICE_BATCH_STEPS.into_iter().rev().filter(move |p| !set && (widest_piece() + 1..=IDLE_CTX).contains(p))
 }
 
 /// Share of the card nothing plans on: other programs' growth and the
@@ -130,8 +137,12 @@ pub struct State {
     ctx: usize,
     /// Prompt tokens walked at once: the one number both the reserve is made
     /// for ([`reserve`]) and prompts are cut by ([`piece`]). The widest while
-    /// everything fits beside a reserve for that, else [`PIECE`].
+    /// everything fits beside a reserve for that, else [`PIECE`]; wider where
+    /// auto picked that and the card has the room ([`fit_piece`]).
     piece: usize,
+    /// The piece auto picked ([`feed`]). `piece` is narrower while the card
+    /// lacks the room for it.
+    wide: usize,
     /// Bytes the reserve fell short by, learned from running out.
     extra: u64,
     /// Requests since `extra` was last halved.
@@ -1260,8 +1271,8 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         }
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
     }
-    let seen = read::<Seen>(&seen_key(id, device)).unwrap_or_default();
     let widest = widest_piece();
+    let seen = read::<Seen>(&seen_key(id, device, widest)).unwrap_or_default();
     let reserve = if hosted { 0 } else { reserve(g, IDLE_CTX, widest, device, seen.bytes) };
     if trunk_at_home {
         let host = crate::backend::cpu_device();
@@ -1298,6 +1309,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         reserve,
         ctx: IDLE_CTX,
         piece: widest,
+        wide: widest,
         extra: read(&extra_key(id, device)).unwrap_or(0),
         clean: 0,
         contexts: VecDeque::new(),
@@ -1359,7 +1371,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         // Not beside room for the widest pieces: narrower ones from here on,
         // and the weights get the difference.
         let before = st.reserve;
-        st.piece = PIECE;
+        (st.piece, st.wide) = (PIECE, PIECE);
         st.reserve = reserve(g, st.ctx, st.piece, &st.device, st.seen.bytes).min(before);
         room = (room + before - st.reserve).min(st.most);
         all = st.problem(&rows, &[room]).all();
@@ -1551,9 +1563,12 @@ fn pages(device: &Device) -> u64 {
     crate::backend::transient_memory(device).map_or(0, |m| m.1)
 }
 
-/// What a model's requests were seen to take is saved under.
-fn seen_key(id: &str, device: &Device) -> String {
-    format!("request-memory-v3-{id}-{}", crate::backend::runtime_name(device))
+/// What a model's requests were seen to take, read in pieces of `piece`
+/// tokens, is saved under. A wider piece takes more, and must not make the
+/// reserve of a narrower one larger.
+fn seen_key(id: &str, device: &Device, piece: usize) -> String {
+    let wide = if piece > widest_piece() { format!("-{piece}") } else { String::new() };
+    format!("request-memory-v3-{id}-{}{wide}", crate::backend::runtime_name(device))
 }
 
 /// The most a request was seen to take, and its context.
@@ -1595,7 +1610,7 @@ pub(super) fn note_request(g: &Graph, ctx: usize) {
         // Less is for the next load: what this one holds is laid out already.
         st.reserve = st.reserve.max(seen.bytes);
         st.seen = seen;
-        write(&seen_key(&st.id, &st.device), &seen);
+        write(&seen_key(&st.id, &st.device, st.piece), &seen);
     }
 }
 
@@ -1743,12 +1758,19 @@ pub(crate) fn short_of_memory(e: &str) -> bool {
     of(&["out of device memory", "failed to reserve", "OutOfMemory", "OUT_OF_MEMORY", "invalid state"]) && !of(&["ILLEGAL_ADDRESS", "LAUNCH_FAILED"])
 }
 
-/// An allocation failed inside a forward: send experts home, the ones that
-/// cost least to lose, until a page of every size fits again. `false`: none
-/// is left to send. The room stays free for the requests that follow.
+/// An allocation failed inside a forward: prompt pieces no wider than the
+/// plan's from here on, or where they were not, kept states go, then experts,
+/// the ones that cost least to lose, until a page of every size fits again. `false`: none is
+/// left to send. The room stays free for the requests that follow.
 pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return false };
+    if st.piece > widest_piece() {
+        // At once: whoever tries again has few tries.
+        st.wide = widest_piece();
+        fit_piece(g, st, false);
+        return true;
+    }
     let need = pages(&st.device).max(1);
     let free = || card().map_or(0, |c| c.1);
     let before = free();
@@ -1772,6 +1794,11 @@ fn drop_kept(st: &State, newest: bool, short: impl Fn(&State) -> bool) -> bool {
         on_stream(st.stream, || crate::backend::return_memory(&st.device));
     }
     any
+}
+
+/// Do the weights and every kept state fit beside the reserve?
+fn beside_kept(st: &State) -> bool {
+    st.room().is_some_and(|r| st.held_bytes() + crate::reuse::kept_bytes(true) <= r)
 }
 
 /// Do the weights and the kept states that can go ([`crate::reuse::kept_bytes`])
@@ -1942,6 +1969,7 @@ pub fn after_request(g: &mut Graph) -> bool {
             return false;
         }
         fold(pool.as_deref(), st);
+        fit_piece(g, st, false);
         let Some(room) = st.room() else { return false };
         let before = trunk_held(st);
         if st.held_bytes() > room {
@@ -2050,6 +2078,7 @@ pub fn due(g: &mut Graph) -> bool {
             st.extra = Some(st.extra / 2).filter(|e| *e >> 26 > 0).unwrap_or(0);
             write(&extra_key(&st.id, &st.device), &st.extra);
         }
+        fit_piece(g, st, false);
         let (Some(room), Some((total, _))) = (st.room(), card()) else { return false };
         // Not while the card is another program's: that is no measure of
         // the room it leaves.
@@ -2110,6 +2139,7 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
         }
         st.clean += 1;
         grow(g, st, ctx);
+        fit_piece(g, st, true);
         // The state used last stays: this request may go on from it.
         if st.racing.is_none() {
             drop_kept(st, false, |st| too_full(st, false));
@@ -2130,12 +2160,83 @@ fn grow(g: &Graph, st: &mut State, ctx: usize) {
     }
 }
 
+/// Is every weight on the card?
+fn whole(st: &State) -> bool {
+    !st.hosted() && st.held.iter().zip(&st.rows).all(|(h, r)| h.as_ref().is_some_and(|(_, on)| !r.levels.is_empty() || on.len() == r.units))
+}
+
+/// What the reserve is with prompts read `piece` tokens at once, and what
+/// such requests were seen to take.
+fn reserve_for(g: &Graph, st: &State, piece: usize) -> (u64, Seen) {
+    let seen = read::<Seen>(&seen_key(&st.id, &st.device, piece)).unwrap_or_default();
+    (reserve(g, st.ctx, piece, &st.device, seen.bytes), seen)
+}
+
+/// Read prompts in the widest pieces up to auto's pick whose reserve fits
+/// beside the weights and the kept states, so that a wider piece goes before
+/// any of those does.
+/// Never narrower than the plan's own. `widen`: no request is running, and
+/// the piece may grow back; the reserve changes in the same step.
+fn fit_piece(g: &Graph, st: &mut State, widen: bool) {
+    let plans = widest_piece().min(st.piece);
+    if st.racing.is_some() || (st.piece == plans && (!widen || st.wide <= plans || !whole(st))) {
+        return;
+    }
+    let (was, reserve, seen) = (st.piece, st.reserve, st.seen);
+    for p in wider_pieces().filter(|p| *p <= st.wide && (widen || *p <= was)).chain([plans]) {
+        st.piece = p;
+        (st.reserve, st.seen) = if p == was { (reserve, seen) } else { reserve_for(g, st, p) };
+        if beside_kept(st) {
+            break;
+        }
+    }
+    if st.piece < was {
+        // The wider pieces' pages are nobody's now.
+        on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    }
+}
+
+/// The widest piece `g`'s prompts could be read in now: every weight is on
+/// the card and stays there beside a reserve for it. `None` when `g` was not
+/// placed.
+pub(crate) fn widest(g: &Graph) -> Option<usize> {
+    let mut slot = lock(g);
+    let st = slot.as_mut()?;
+    if st.racing.is_some() || !whole(st) {
+        return Some(st.piece);
+    }
+    let had = st.reserve;
+    let fits = wider_pieces().find(|&p| {
+        st.reserve = if p == st.piece { had } else { reserve_for(g, st, p).0 };
+        beside_kept(st)
+    });
+    st.reserve = had;
+    Some(fits.unwrap_or_else(|| st.piece.min(widest_piece())))
+}
+
+/// Read `g`'s prompts in pieces of `piece` tokens from here on, auto's pick
+/// or one it times, while the card has the room. The piece it has now.
+/// Between requests only.
+pub(crate) fn feed(g: &Graph, piece: usize) -> Option<usize> {
+    let mut slot = lock(g);
+    let st = slot.as_mut()?;
+    st.wide = piece;
+    fit_piece(g, st, true);
+    Some(st.piece)
+}
+
+/// The piece [`feed`] was last given.
+pub(crate) fn fed(g: &Graph) -> Option<usize> {
+    lock(g).as_ref().map(|s| s.wide)
+}
+
 /// [`before_request`] from inside a forward, where only experts can move:
 /// the trunk's state for this request is on its devices already.
 pub(super) fn make_room(g: &Graph, ctx: usize) {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return };
     grow(g, st, ctx);
+    fit_piece(g, st, false);
     if st.racing.is_none() && drop_kept(st, true, |st| too_full(st, true)) {
         eprintln!("[mummu] placement: a {ctx}-token context needs the room, kept prompts were dropped");
     }
@@ -2441,7 +2542,7 @@ mod tests {
             if !g.advances_in_pieces() {
                 continue;
             }
-            for most in [PIECE, widest_piece()] {
+            for most in wider_pieces().chain([PIECE, widest_piece()]) {
                 let reserve = reserve(&g, IDLE_CTX, most, &host, 0);
                 let mut st = state([1.0; 2]);
                 (st.piece, st.reserve) = (most, reserve);
@@ -2522,6 +2623,7 @@ mod tests {
             reserve: 0,
             ctx: IDLE_CTX,
             piece: PIECE,
+            wide: PIECE,
             extra: 0,
             clean: 0,
             contexts: VecDeque::new(),
@@ -2718,6 +2820,46 @@ mod memory_tests {
         }
         let peak = want.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(logits(g).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
+    }
+
+    /// Wider prompt pieces are for a card with room to spare: they read the
+    /// same, go before any weight does, and stay gone after a failure.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    #[cfg(feature = "cuda")]
+    fn gpu_wider_prompt_pieces_never_cost_a_weight_its_place() {
+        use crate::models::CausalLm as _;
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        let path = Toy::routed().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+        let g = &mut stored.graph;
+        g.max_positions = None;
+        place(g, &format!("wide-piece-{}", std::process::id()), &card).expect("placed");
+        assert_eq!(piece(g), Some(widest_piece()), "nothing is wider before auto picked it");
+        assert!(widest(g) >= Some(2048), "a toy leaves the card empty");
+        let ids: Vec<u32> = (0..3000u32).map(|i| i * 7 % 31).collect();
+        let logits = |g: &Graph| g.forward(&ids, 0, &mut g.new_cache(), &card).into_data().convert::<f32>().try_into_vec::<f32>().expect("read back");
+        let narrow = logits(g);
+        assert_eq!(feed(g, 2048), Some(2048));
+        assert_eq!(g.piece_within(4096, 0, u64::MAX), 2048);
+        let peak = narrow.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(logits(g).iter().zip(&narrow).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
+        // The weights alone fit: the piece gives way, no weight does.
+        let held = lock(g).as_ref().expect("placed").held.clone();
+        let all = lock(g).as_ref().expect("placed").held_bytes();
+        limit(g, all - 1);
+        assert_eq!(widest(g), Some(widest_piece()));
+        with(g, |g, st| fit_piece(g, st, true));
+        assert_eq!((piece(g), fed(g)), (Some(widest_piece()), Some(2048)));
+        limit(g, u64::MAX);
+        with(g, |g, st| fit_piece(g, st, false));
+        assert_eq!(piece(g), Some(widest_piece()), "not while a request runs");
+        before_request(g, 64, 0);
+        assert_eq!(piece(g), Some(2048), "the room is back");
+        assert!(make_room_after_failure(g));
+        before_request(g, 64, 0);
+        assert_eq!(piece(g), Some(widest_piece()), "it ran out of memory once");
+        assert_eq!(lock(g).as_ref().expect("placed").held, held);
     }
 
     /// One request that found the card full of something else does not cost

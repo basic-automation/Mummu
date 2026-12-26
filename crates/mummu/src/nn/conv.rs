@@ -847,6 +847,10 @@ impl crate::auto::QuantSite for Conv {
         self.amax.clone()
     }
 
+    fn fits(&self, amax: &[f32]) -> bool {
+        amax.len() == self.channels().0 && amax.iter().all(|a| a.is_finite() && *a >= 0.0)
+    }
+
     fn release(&mut self) {
         self.int8 = None;
     }
@@ -1272,6 +1276,7 @@ mod general_tests {
     /// Whatever matrix kernel the tuner picks must run every length, whether
     /// or not its rows fill 16 bytes (Kokoro crashed on CUDA at 161 frames,
     /// 2026-12-24).
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_convs_run_every_length() {

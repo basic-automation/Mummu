@@ -377,6 +377,7 @@ mod product_tests {
 
     /// Attention scores over any number of keys times the values, the way a
     /// graph makes them, against the CPU.
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_products_run_every_row_length() {
