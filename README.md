@@ -4,12 +4,18 @@
 
 Mummu imports models from HuggingFace (or disk), **(auto-)quantizes** them to fit, and runs them **natively in Rust on [Burn](https://burn.dev)** across every device you have. One binary — a runtime probe inventories your GPUs (Vulkan / DX12 / Metal via `wgpu`) and your CPU (`burn-flex`) and places the model to use them **to the fullest**: several GPUs together, with CPU offload when VRAM is short, no feature-split builds and no CUDA toolchain. Models are **reimplemented from scratch**, generic over the Burn backend, and **parity-tested byte-for-byte** against a reference so the reimplementations can be trusted.
 
+> **Mummu runs only mixtures of experts.** Every feed-forward layer must have a router that picks some of its
+> experts for each token. There is no dense path, and none may be added: not behind a flag, not as "one expert
+> that always runs", not for a test. A dense model is converted to a mixture first, or it is refused. (An image
+> tower's own layers are the one part without a router.) Numbers below for Qwen2.5, Qwen3, Qwen3.5, LFM2.5,
+> MiniLM or the 27B are from before 2026-12-26, when dense models still ran; none of those files loads now.
+
 It exists because two local-first apps — **[laurelane](https://github.com/physics515/laurelane)** (a private budgeting cockpit) and **[Nanna](https://github.com/physics515/Nanna)** (an always-on local AI presence) — were building the *same* runner twice. Mummu is that runner, extracted and generalized: each app consumes it as a dependency and keeps only its own domain glue. Laurelane proved the blueprint (Qwen2.5 / LFM2.5 / all-MiniLM ported to Burn, byte-identical parity vs Candle, validated on an RTX 4070 Ti SUPER 16 GB); Mummu is where it lives, hardens, and grows.
 
 ## What it is
 
 - **One binary, every device** — compile both `Wgpu` (Vulkan/DX12/Metal, no CUDA toolchain) and `burn-flex` (CPU); a runtime probe enumerates **all** adapters + the CPU and places the model across them — a single GPU, **several GPUs together**, or GPU + CPU hybrid. No feature-split builds, no per-vendor path.
-- **Mixtures of experts only** — a model whose feed-forward layers are not split into experts that a router picks among is refused when it is opened, by name and with the reason: it must be converted to a mixture of experts first. The check is one place, `onboard/mixture.rs`, for a GGUF, a safetensors directory, a pack, a PyTorch state dict and everything `mummu-serve` lists.
+- **Mixtures of experts only** — a model whose feed-forward layers are not split into experts that a router picks among is refused when it is opened, by name and with the reason: it must be converted to a mixture of experts first. So is one that only looks like a mixture: a router that picks more than half of its experts or cannot choose, or always-on experts wider than what the router picks. The check is one place, `onboard/mixture.rs`, for a GGUF, a safetensors directory, a pack, a PyTorch state dict and everything `mummu-serve` lists.
 - **Trustworthy reimplementations** — every port must pass a **parity gate**: single-forward top-k logits *and* a short greedy sequence match a reference (Candle, or a local Ollama of the same model) exactly.
 - **Fast** — per-layer KV cache (+ conv-state cache for hybrids), on-GPU argmax (sync only the winning index), sampling, **token streaming**, cooperative cancellation; kernel `fusion` + `autotune`; an **f16** path (f32 attention-score island for numeric safety) that halves VRAM at full speed.
 - **A full model-import suite** — pull a model from HuggingFace (by repo id) or from disk and load it: **safetensors**, **PyTorch** state dicts, and **GGUF** (llama.cpp, dequantized) weights; `config.json`-driven hyperparameters; tokenizer + chat-template import (HF `tokenizers` / SentencePiece / BPE); per-architecture weight-name remapping with a **checked load** (fail loudly on a key mismatch, never silently zero-init); resumable, shard-aware downloads into a per-user cache; and a declarative **model registry** so adding a model is a manifest entry, not new code.
@@ -172,8 +178,8 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   weights are windows of the mapped file, so a routed model costs its own size to load.
 - **Parity-verified** — **OLMoE-1B-7B** passes the llama.cpp gate on its own Q4_K_M (`tests/parity_gguf.rs`):
   top-5 ids exact in order, 24-token greedy byte-identical, max |Δlogprob| 3.7e-1, so the router and the
-  expert bank are verified against a reference. Results below for dense models were measured before they
-  were refused.
+  expert bank are verified against a reference. Tied, short-conv, DeltaNet and windowed layers are held to
+  numbers worked out by hand in f64, on small made-up mixtures (`onboard/loader_tests.rs`).
 - **Sampling, streaming, cancellation** — temperature / top-k / top-p sampling (deterministic per seed),
   per-token streaming through a `ControlFlow` callback, and cooperative cancellation — between tokens,
   and between a long prompt's prefill chunks through a `decode::Cancel` (mummu-serve raises one the
@@ -184,12 +190,12 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   `# Tools`/`<tool_call>` JSON template, results as merged `<tool_response>` turns) and **LFM** for
   LFM2.5 (bare tool JSON on a `List of tools:` system line, Pythonic calls in
   `<|tool_call_start|>` tokens, results as real `tool` turns, past-turn `</think>` stripping); both
-  parsers are bounded with a loud error taxonomy. Proven end-to-end on the real GPU: Qwen2.5-1.5B
+  parsers are bounded with a loud error taxonomy, and read calls out of what a small routed model decodes
+  (`decode.rs`). Before dense models were refused, on the real GPU: Qwen2.5-1.5B
   emitted a parseable Hermes call, LFM2.5-1.2B emitted exactly
   `<|tool_call_start|>[get_weather(city="Paris")]<|tool_call_end|>`, and Qwen3-0.6B — from a
   `ChatMl::qwen3()` prompt selected by its own imported template's convention — emitted a
-  `<think>` block plus a parseable Hermes call (`tests/real_toolcall.rs`,
-  `tests/real_toolcall_lfm.rs`, `tests/real_toolcall_qwen3.rs`).
+  `<think>` block plus a parseable Hermes call.
 - **Template byte gate** — the hardcoded renderers are proven **byte-identical to
   `transformers.apply_chat_template`** rendering the checkpoint's own imported `chat_template`
   (via the `hf-chat-template` dev-dependency): plain, multi-turn, the full Hermes `# Tools` block,
@@ -203,34 +209,34 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   branding preamble vs `qwen2()`'s neutral one.
   Prompt JSON deliberately serializes with Python `json.dumps` spacing and insertion-order keys
   (serde_json `preserve_order`) — the exact bytes the reference stack renders and models emit back.
-- **f16 inference, validated** — Qwen2.5-1.5B runs coherently on `GpuF16` (weights + KV in f16, the
+- **f16 inference** *(Measured on dense models, before they were refused.)* — Qwen2.5-1.5B ran coherently on `GpuF16` (weights + KV in f16, the
   q·kᵀ attention scores + softmax computed in an f32 island to stop f16 overflow): **~3.6 GiB runner
   VRAM vs ~7.9 GiB f32, and ~2.3× the decode throughput** (27.1 vs 61.8 ms/token, measured
   2026-08-09); the parity gate re-passes unchanged on f32, where the island casts are no-ops
-  ([bench/BASELINE.md](bench/BASELINE.md)). The same island covers the Qwen3
-  arch — Qwen3-0.6B decodes coherently in f16 (its qk-norm + decoupled head_dim ride the same f32 scores).
+  ([bench/BASELINE.md](bench/BASELINE.md)). The same island covers
+  per-head q/k norms. `gpu_half_precision_is_what_the_numbers_say` holds small mixtures to it.
 - **Warm-up API** — a freshly-started process decodes its first ~32 tokens at roughly a third of its
   steady rate (per-process kernel compilation + pipeline creation; CubeCL persists *autotune* across
   processes but the wgpu runtime caches no compiled kernels). `CausalLm::warm_up(probe_ids, steps,
   device)` pays that cost off the user's critical path — one prefill plus `steps` greedy decode steps on
-  a throwaway cache, bounded and synchronized. Measured on the reference GPU: after a 4.2 s warm-up a
+  a throwaway cache, bounded and synchronized. Measured on the reference GPU with a dense model, before they were refused: after a 4.2 s warm-up a
   cold process's first 32-token burst runs at **41.9 tok/s vs the next burst's 41.0** (un-warmed, that
-  ratio is 0.33×) — `mummu-bench/tests/warmup_api_f16.rs`, curve in
+  ratio is 0.33×) — curve in
   [bench/BASELINE.md](bench/BASELINE.md).
 - **In-process mixed precision is defined behavior** — every runtime tensor-creation site pins its
   dtype to the backend type (`backend::{float_dtype, int_dtype}`), so an f32 (`Gpu`) and an f16
   (`GpuF16`) model can share one process and one device regardless of Burn's first-touch-locked
-  per-device dtype policy — proven on the real GPU in the historically failing order
-  (`tests/real_mixed_dtype.rs`: f16 locks the policy first, the f32 model still forwards f32 logits,
-  agrees on the greedy top token, and decodes coherently).
+  per-device dtype policy — proven on the real GPU with dense models, before they were refused, in the
+  historically failing order: f16 locks the policy first, the f32 model still forwards f32 logits,
+  agrees on the greedy top token, and decodes coherently. No test covers it now.
 - **SPIR-V kernels on Vulkan** — CubeCL compiles direct SPIR-V (burn's `vulkan` feature) instead of
   WGSL/naga on Vulkan adapters, worth **+30% decode throughput** on the reference GPU with parity
   byte-identical; other APIs (DX12/Metal) transparently keep WGSL in the same binary.
-- **Benchmarked** — Qwen2.5-1.5B on the reference GPU, criterion: **f32 TTFT 98.2 ms, decode
+- **Benchmarked** *(Measured on dense models, before they were refused.)* — Qwen2.5-1.5B on the reference GPU, criterion: **f32 TTFT 98.2 ms, decode
   16.2 tok/s, prefill@2048 597 ms** (11.5 GiB whole-card peak ≈ 8.0 GiB runner); **f16 TTFT 24.9 ms,
   decode 36.8 tok/s, prefill@2048 241 ms** (~3.6 GiB runner) — recorded with budgets in
-  [bench/BASELINE.md](bench/BASELINE.md), enforced by opt-in regression gates
-  (`mummu-bench/tests/budget{,_f16,_cpu,_moe}.rs`, one dtype alias per process).
+  [bench/BASELINE.md](bench/BASELINE.md), ; the opt-in regression gate
+  that is left is the mixture's, `mummu-bench/tests/budget_moe.rs`.
 - **Precision selection** — `mummu::plan::pick_precision` answers "which dtype fits this card?" from
   numbers the crate already has: a model's `config.json` shape on one side, `backend::inventory()`'s
   per-adapter VRAM and `SHADER_F16` on the other. It returns the **highest** precision that fits
@@ -262,14 +268,14 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   fully validated tensor table) and dequantizes **every storage dtype** (F32/F16/BF16, the legacy
   Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks, and the Q2_K–Q6_K superblocks) to f32; `onboard::open`
   turns the one file into a running model — hyperparameters from the GGUF metadata, block-quantized
-  weights mapped and run as stored (tied *and* untied lm-heads). Proven against
-  the model's true weights (`tests/real_gguf.rs`): F32 norms **bit-exact** vs the bf16 safetensors of
-  the same checkpoint, Q4_K rows at cosine 0.9975, and the real Qwen2.5-1.5B **Q4_K_M file greedy-decodes
+  weights mapped and run as stored (tied *and* untied lm-heads). Proven, before dense models were refused,
+  against the model's true weights: F32 norms **bit-exact** vs the bf16 safetensors of
+  the same checkpoint, Q4_K rows at cosine 0.9975, and the real Qwen2.5-1.5B **Q4_K_M file greedy-decoded
   "2+2 equals 4." on the GPU** with first-token top-1 identical to the bf16 build (logit cosine 0.977).
   The tokenizer comes from the GGUF too (`tokenizer_from_gguf`: per-family pre-regex → ByteLevel → BPE,
   byte-identical ids vs the checkpoint's `tokenizer.json`) — **one .gguf file is the whole model**.
-  Works for the **LFM2.5 hybrid** as well (`onboard::open`: layer kinds from the per-layer
-  kv-head array, conv kernels un-squeezed bit-exactly): the official LiquidAI Q4_K_M greedy-decodes
+  It read the **LFM2.5 hybrid** as well (`onboard::open`: layer kinds from the per-layer
+  kv-head array, conv kernels un-squeezed bit-exactly): the official LiquidAI Q4_K_M greedy-decoded
   "2 + 2 equals 4." with top-1 identical to bf16 (logit cosine 0.991). Next: keep-quantized VRAM
   (tracked in P9). *(2026-09-22)* **Ternary checkpoints in a folded Hadamard basis** — the Prism ML
   ternary family (`Q1_0`/`Q2_0` upstream ids 41/42, Prism-private `PQ2_0`/`PTQ1_0` ids 142/143: every
@@ -277,11 +283,9 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   `prism.hadamard.*` contract Ternary-Bonsai 2 declares — signs then a normalized blockwise
   Sylvester–Walsh–Hadamard transform on every folded projection's input, the inverse after the token
   gather, the tiled→grouped value-head permutation for the DeltaNet out-projection — so
-  `ternary-bonsai-2-27b-pq2_0` (Qwen3.8-27B at 2.13 bits/weight, 7.2 GB) is a catalog entry that serves
-  through the same qwen35 path as the UD-Q4 27B. A checkpoint whose contract this runtime cannot honour
+  `ternary-bonsai-2-27b-pq2_0` (Qwen3.8-27B at 2.13 bits/weight, 7.2 GB) ran; it is a dense model and is refused now. A checkpoint whose contract this runtime cannot honour
   is refused by name, never run unrotated; a table whose declared dtypes overlap (Prism's legacy
-  group-128 file stored under the group-64 id) is refused at parse; and a folded pack is never FFN-
-  partitioned (the down-projection transform is blockwise over the original neuron order). Verified
+  group-128 file stored under the group-64 id) is refused at parse. Verified
   against the Prism llama.cpp fork on the real 27B: the layer-0 DeltaNet block agrees to three digits
   at the pack's Q8 level.
 - **SentencePiece `tokenizer.model` import, both proto types** — `tokenizer_from_spm` builds the HF
@@ -300,8 +304,9 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
 - **Process-lifetime model cache** — `ModelSlot` loads a checkpoint once per process, switches models by
   key, and `clear()`s to free VRAM; Burn's `Param` isn't `Sync`, so access serializes behind its mutex.
 
-- **Embeddings, reranking and RAG** *(2026-10-01)* — `mummu::embed::Embedder` runs every embedder in
-  the zoo behind one call: MiniLM's masked-mean BERT, and **decoder embedders on a Qwen3 trunk** —
+- **Embeddings, reranking and RAG** *(2026-10-01)* — **every embedder and reranker named here is a dense model
+  and is refused since 2026-12-26; the code waits for one that is a mixture.** `mummu::embed::Embedder` ran
+  every embedder of the zoo behind one call: MiniLM's masked-mean BERT, and **decoder embedders on a Qwen3 trunk** —
   `qwen3::load_trunk_from_dir` loads a `Qwen3Model` checkpoint with no lm-head (the 8B declares an
   untied head it does not ship), pooled at the last token through a 512-token chunked prefill. Pooling,
   normalization and the query instruction are read from the checkpoint's sentence-transformers files
@@ -312,7 +317,7 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   template renders them, computing only the two head rows it reads (`Graph::head_rows`, of
   151 669). `mummu::rag` is the model-free glue: sentence-respecting chunking with overlaps that open on
   a whole sentence, an exact cosine `Index` with an atomic on-disk format, and the grounding system
-  prompt (numbered sources, cite inline, say so when the sources do not hold the answer). Catalog
+  prompt (numbered sources, cite inline, say so when the sources do not hold the answer). Former catalog
   entries (pinned revisions — an index is only valid against the exact weights that built it):
   `harrier-oss-v1-0.6b`, `qwen3-reranker-4b`, `qwen3-reranker-0.6b`. Measured on the reference box,
   warm: an embedding of a short text ~0.24 s on the CPU, ~75 ms on the GPU; a rerank pair of ~90 tokens
@@ -349,17 +354,17 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
   Vulkan, a real one on CUDA), over a static state laid out so nothing a step touches moves: KV
   preallocated per slot and written in place, qwen35's `DeltaNet` state advanced in place, token
   and position read from device buffers rewritten between replays. It is the serve default for
-  Qwen3 and qwen35 models wholly on the card (auto races it against the ordinary step per weights x machine and keeps the faster): the
-  Qwen3.5-2B decodes at **13 ms/token through serve, against 24-30 uncaptured** (it was 86 before
+  models wholly on the card (auto races it against the ordinary step per weights x machine and keeps the faster). With dense models, before
+  they were refused: the Qwen3.5-2B decoded at **13 ms/token through serve, against 24-30 uncaptured** (it was 86 before
   its tied head's table moved to the card with it — `placement`), identical tokens in f32.
   `capture::generate_batch_greedy` steps N sequences in one dispatch, each exactly its solo
   decode: 16 slots of the 2B in f16 decode **461 tokens/s together against 54 alone**.
-  `tests/real_capture.rs` is the gate and the benchmark.
+  `tests/real_capture_session.rs` is the gate, on a mixture.
 - **Continuous batching in serve** *(2026-10-01)* — `mummu::batch::Batcher` keeps one static state
   for several sequences and its captured graphs across requests; serve's decode thread holds the
   model while a batch runs, and every request for that model joins it between steps, each decoding
   exactly what it would alone (greedy, seeded sampling, JSON-constrained; a disconnecting client
-  just leaves). The 2B's second request onward skips the capture (12.7 ms/token), and four
+  just leaves). Measured on dense models, before they were refused: the 2B's second request onward skips the capture (12.7 ms/token), and four
   concurrent requests finish in 5.2 s against 8.9 s one after another. `MUMMU_DECODE_SLOTS`
   (default 8) caps a batch. A model split across the card and the host batches too
   *(2026-10-02)*, op by op with each layer's state beside it: four concurrent requests on the

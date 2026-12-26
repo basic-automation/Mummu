@@ -1,8 +1,7 @@
 //! Quantized-reference parity leg (P3): llama.cpp itself running the **SAME
 //! quantized GGUF file** our loader loads — the strict check that our
 //! container parse + dequant feed the model exactly what ggml's compute path
-//! sees. The bf16-build comparison in `real_gguf.rs` bounds quantization
-//! drift; this leg removes the quantization variable entirely by putting the
+//! sees. It removes the quantization variable entirely by putting the
 //! identical `Q4_K_M` bytes on both sides.
 //!
 //! Everything on our side comes from the ONE .gguf (config, weights,
@@ -10,8 +9,7 @@
 //! `/completion`, prompts as token-id arrays. Ignored by default; run with
 //!
 //! ```text
-//! MUMMU_GGUF_PATH=path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf \
-//! MUMMU_LFM2_GGUF_PATH=path/to/lfm2.5-1.2b-instruct-q4_k_m.gguf \
+//! MUMMU_OLMOE_GGUF_PATH=path/to/olmoe-1b-7b-0125-instruct-q4_k_m.gguf \
 //! MUMMU_LLAMA_SERVER=path/to/llama-server.exe \
 //!   cargo test -p mummu --release --test parity_gguf -- --ignored --nocapture
 //! ```
@@ -31,7 +29,7 @@ use mummu::gguf::GgufFile;
 /// that also quantize the *activations* to `Q8_K` per integer dot product — the
 /// reference's own noise floor, absent from our f32 path and an order larger
 /// than the BF16 leg's 1.5e-2 in `parity_lfm2.rs`). Measured on the dev GPU:
-/// 2.66e-1 (Qwen2), 2.60e-1 (LFM2.5) — while the 23/24-token greedy sequences
+/// 2.66e-1 (Qwen2), 2.60e-1 (LFM2.5), before dense models were refused — while the 23/24-token greedy sequences
 /// are byte-identical and the top-3 ids match in order for both, so the drift
 /// lives in the far tail. 7.5e-1 gives ~2.8x headroom; the greedy byte-match
 /// is the primary assert.
