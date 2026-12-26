@@ -75,6 +75,7 @@ tokio = { workspace = true }
 burn = { workspace = true }
 burn-cubecl = { workspace = true }
 cubecl = { workspace = true }
+cubek = { workspace = true }
 burn-fusion = { workspace = true, optional = true }
 burn-ir = { workspace = true, optional = true }
 derive-new = { workspace = true, optional = true }

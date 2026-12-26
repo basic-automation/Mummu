@@ -17,6 +17,7 @@
 //! tensor loop, and the chunkwise-parallel form for prefill spans
 //! ([`chunk_plan`]).
 
+use super::linear::product;
 use burn::module::{Module, Param};
 use burn::nn::conv::{Conv1d, Conv1dConfig};
 use burn::nn::{Linear, LinearConfig, PaddingConfig1d, RmsNorm};
@@ -821,7 +822,7 @@ pub(crate) fn gdn_recurrence_sequential(
         let v_hat = state.clone().mul(k_t.clone().swap_dims(2, 3)).sum_dim(2); // [b, hv, 1, ds]
         let delta = v_t.sub(v_hat).mul(b_t); // [b, hv, 1, ds]
         // S += k ⊗ d  (outer product over [key, value]).
-        state = state.add(k_t.swap_dims(2, 3).matmul(delta));
+        state = state.add(product(k_t.swap_dims(2, 3), delta));
         // o[j] = Σ_i S[i, j]·q[i].
         let out_t = state.clone().mul(q_t.swap_dims(2, 3)).sum_dim(2); // [b, hv, 1, ds]
         outs.push(out_t);
@@ -892,14 +893,13 @@ pub(crate) fn unit_lower_inverse(
         let (_, b2) = halves(&beta, 1);
         // Every row of the second half comes after every column of the
         // first, so these exponents are ≤ 0 and need no causal mask.
-        let a21 = k2
-            .matmul(k1.swap_dims(1, 2))
+        let a21 = product(k2, k1.swap_dims(1, 2))
             .mul(l2.sub(l1.swap_dims(1, 2)).exp())
             .mul(b2); // [n, s, s]
         let pair = inv.reshape([pairs, 2, size, size]);
         let inv11 = pair.clone().narrow(1, 0, 1).reshape([pairs, size, size]);
         let inv22 = pair.narrow(1, 1, 1).reshape([pairs, size, size]);
-        let m21 = inv22.clone().matmul(a21).matmul(inv11.clone()).neg();
+        let m21 = product(product(inv22.clone(), a21), inv11.clone()).neg();
         let zeros = Tensor::<3>::zeros([pairs, size, size], device).cast(dtype);
         let top = Tensor::cat(vec![inv11, zeros], 2);
         let bottom = Tensor::cat(vec![m21, inv22], 2);
@@ -1031,16 +1031,14 @@ pub(crate) fn gdn_recurrence_chunked(
         let u0 = bc
             .clone()
             .mul(vc)
-            .sub(bc.mul(p_t.clone()).mul(kc.clone()).matmul(state.clone()));
-        let pseudo = inv.matmul(u0); // the solved pseudo-values, [b, hv, c, ds]
+            .sub(product(bc.mul(p_t.clone()).mul(kc.clone()), state.clone()));
+        let pseudo = product(inv, u0); // the solved pseudo-values, [b, hv, c, ds]
 
         // o_t = P_t·S₀ᵀq_t + Σ_{j≤t} (P_t/P_j)·(q_t·k_j)·u_j — inclusive
         // j ≤ t is exactly the unit diagonal of `decay`.
-        let qk = qc.clone().matmul(kc.clone().swap_dims(2, 3)).mul(decay);
-        let o_c = p_t
-            .mul(qc)
-            .matmul(state.clone())
-            .add(qk.matmul(pseudo.clone()));
+        let qk = product(qc.clone(), kc.clone().swap_dims(2, 3)).mul(decay);
+        let o_c = product(p_t.mul(qc), state.clone())
+            .add(product(qk, pseudo.clone()));
         outs.push(o_c);
 
         // S_C = P_C·S₀ + Σ_j (P_C/P_j)·k_j u_jᵀ, again via log differences.
@@ -1048,7 +1046,7 @@ pub(crate) fn gdn_recurrence_chunked(
         let to_end = l_last.clone().sub(l_cum).exp(); // (P_C/P_j) ∈ (0, 1]
         state = state
             .mul(l_last.exp())
-            .add(kc.mul(to_end).swap_dims(2, 3).matmul(pseudo));
+            .add(product(kc.mul(to_end).swap_dims(2, 3), pseudo));
 
         start += len;
     }

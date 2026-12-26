@@ -419,7 +419,7 @@ impl GpuWeight {
     fn dequantized_by(&self, x: Tensor<2>, rows: usize) -> Tensor<2> {
         let x = x.cast(burn::tensor::FloatDType::F32);
         if self.out <= rows {
-            return x.matmul(self.dequantize_out_in().transpose());
+            return super::linear::product(x, self.dequantize_out_in().transpose());
         }
         let words = self.w();
         let ys = (0..self.out)
@@ -428,7 +428,7 @@ impl GpuWeight {
                 let r1 = (r0 + rows).min(self.out);
                 let part = words.clone().slice([r0..r1]);
                 let slab = Self { words: part, code: self.code, out: r1 - r0, inp: self.inp };
-                x.clone().matmul(slab.dequantize_out_in().transpose())
+                super::linear::product(x.clone(), slab.dequantize_out_in().transpose())
             })
             .collect();
         Tensor::cat(ys, 1)
