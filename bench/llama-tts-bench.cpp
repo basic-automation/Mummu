@@ -115,8 +115,12 @@ int main(int argc, char ** argv) {
     }
     struct rusage ru;
     getrusage(RUSAGE_SELF, &ru);
+    // what is still held once the last answer is out
+    long rest = 0;
+    std::ifstream status("/proc/self/status");
+    for (std::string l; std::getline(status, l);) { if (l.rfind("VmRSS:", 0) == 0) { rest = std::atol(l.c_str() + 6) / 1024; } }
     auto list = [](const std::vector<double> & v) { std::string s; char b[32]; for (double x : v) { snprintf(b, sizeof b, "%s%.5f", s.empty() ? "" : ",", x); s += b; } return s; };
-    printf("TTS_JSON {\"engine\":\"llama.cpp\",\"threads\":%d,\"load_s\":%.3f,\"warm_s\":%.4f,\"peak_rss_mib\":%ld,\"sentences\":[", params.cpuparams.n_threads, load, warm, ru.ru_maxrss / 1024);
+    printf("TTS_JSON {\"engine\":\"llama.cpp\",\"threads\":%d,\"load_s\":%.3f,\"warm_s\":%.4f,\"peak_rss_mib\":%ld,\"rest_rss_mib\":%ld,\"sentences\":[", params.cpuparams.n_threads, load, warm, ru.ru_maxrss / 1024, rest);
     for (size_t i = 1; i < lines.size(); i++) {
         // it does not stream Kokoro: the first audio is the whole sentence
         printf("%s{\"tokens\":%d,\"audio_s\":%.3f,\"secs\":[%s],\"backbone_s\":[%s]}", i > 1 ? "," : "", tokens[i], audio[i], list(secs[i]).c_str(), list(fronts[i]).c_str());

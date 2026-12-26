@@ -142,12 +142,14 @@ fn main() {
         peak_rss(),
         std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next().map(str::to_string)).unwrap_or_default()
     );
-    let rss = peak_rss().split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|k| k / 1024);
+    // `rest`: what is still held once the last answer is out.
+    let mib = |key| status(key).split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|k| k / 1024);
+    let (rss, rest) = (mib("VmHWM:"), mib("VmRSS:"));
     println!(
         "TTS_JSON {}",
         serde_json::json!({
             "engine": "mummu", "device": a[4], "vocoder": if model.vocoder_variant() { "variant" } else { "default" },
-            "load_s": load, "warm_s": warm, "peak_rss_mib": rss, "sentences": rows,
+            "load_s": load, "warm_s": warm, "peak_rss_mib": rss, "rest_rss_mib": rest, "sentences": rows,
         })
     );
 }
@@ -223,12 +225,17 @@ fn write_wav(p: &Path, pcm: &[f32]) {
 
 /// Peak resident memory (`VmHWM`), where `/proc` has it.
 fn peak_rss() -> String {
+    status("VmHWM:")
+}
+
+/// A line of `/proc/self/status`.
+fn status(key: &str) -> String {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .map(|l| l["VmHWM:".len()..].trim().to_string())
+                .find(|l| l.starts_with(key))
+                .map(|l| l[key.len()..].trim().to_string())
         })
         .unwrap_or_else(|| "n/a".into())
 }
