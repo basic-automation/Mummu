@@ -1,11 +1,12 @@
 //! **Known tunes**: what [`crate::auto`] settled on for a model, kept with the
 //! model, for every kind of hardware it was tuned on.
 //!
-//! One small JSON file per model (`<weights>.tunes.json` beside the weights,
-//! `tunes.json` inside a `.mummu` pack, or in the cache directory where the
-//! folder cannot be written; the weights themselves are never touched). It is
-//! kept up to date as races finish. An app ships one with [`import`], made
-//! with [`export`] on the device it is for.
+//! One small JSON file per model, kept up to date as races finish: `tunes.json`
+//! inside a `.mummu` pack, `<weights>.tunes.json` beside weights in Mummu's own
+//! models folder, in the cache directory for weights anywhere else. One that
+//! somebody put beside those is read, but Mummu leaves no files in other
+//! programs' folders, and never touches the weights. An app ships one with
+//! [`import`], made with [`export`] on the device it is for.
 //!
 //! A load starts from the first of these there is:
 //! 1. what this machine's own cache holds: used, final;
@@ -660,47 +661,81 @@ pub(crate) fn met(name: &str, written: bool) {
     }
 }
 
-/// Where the known tunes of the weights at `path` may be, the best first.
-fn places(path: &Path, id: &str) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    // A cache directory named for this run is all it uses: what a benchmark
-    // tunes there is neither helped by the model's folder nor kept in it.
-    if !crate::persist::apart() {
-        v.extend(crate::pack::made_from(path).map(|p| p.join("tunes.json")));
-        if let Some(n) = path.file_name() {
-            v.push(path.with_file_name(format!("{}.tunes.json", n.to_string_lossy())));
-        }
-    }
-    v.push(crate::persist::dir().join(format!("tunes-{id}.json")));
-    v
+/// The files the known tunes of some weights may be in, the best first.
+struct Places {
+    read: Vec<PathBuf>,
+    /// The first of these that can be written is.
+    write: Vec<PathBuf>,
 }
 
-/// Keep what this machine has settled on for `id` with the model, beside what
-/// is there for others.
-fn save(here: &Here, id: &str, path: &Path) {
+impl Places {
+    fn of(path: &Path, id: &str) -> Self {
+        // A cache directory named for this run is all it uses: what a
+        // benchmark tunes there is neither helped by the model's folder nor
+        // kept in it.
+        let cache = crate::persist::dir().join(format!("tunes-{id}.json"));
+        if crate::persist::apart() {
+            return Self { read: vec![cache.clone()], write: vec![cache] };
+        }
+        Self::among(path, cache, &crate::persist::models_dir())
+    }
+
+    /// A file beside any model is read. It is written there only in a pack or
+    /// in `models`, Mummu's own folder: anywhere else is another program's or
+    /// the user's, and theirs to put it in ([`export`]).
+    fn among(path: &Path, cache: PathBuf, models: &Path) -> Self {
+        let pack = crate::pack::made_from(path).map(|p| p.join("tunes.json"));
+        let beside = path.file_name().map(|n| path.with_file_name(format!("{}.tunes.json", n.to_string_lossy())));
+        // By where the folder really is, not by what it is called.
+        let real = |p: &Path| p.canonicalize().ok();
+        let ours = path.parent().and_then(real).zip(real(models)).is_some_and(|(folder, models)| folder.starts_with(models));
+        let own = beside.clone().filter(|_| ours);
+        let write: Vec<PathBuf> = pack.into_iter().chain(own).chain([cache]).collect();
+        let read = write.iter().cloned().chain(beside.filter(|_| !ours)).collect();
+        Self { read, write }
+    }
+
+    /// What all of them know of `id`; of two entries for one machine the first.
+    fn gather(&self, id: &str) -> Bundle {
+        let mut all = Bundle::new(id);
+        for e in self.read.iter().filter_map(|p| Bundle::read(p)).filter(|b| b.weights == id).flat_map(|b| b.machines) {
+            if !all.machines.iter().any(|h| h.hardware == e.hardware && h.judge == e.judge) {
+                all.machines.push(e);
+            }
+        }
+        all
+    }
+
+    fn put(&self, text: &str) {
+        // Written already, by an earlier run or race.
+        if !self.write.iter().find(|p| p.exists()).is_some_and(|p| std::fs::read_to_string(p).is_ok_and(|t| t == text)) {
+            let _ = self.write.iter().any(|p| write_whole(p, text));
+        }
+    }
+}
+
+/// Keep what this machine has settled on for `id`, beside what is there for
+/// others. Gives all of it.
+fn save(here: &Here, id: &str, path: &Path) -> Bundle {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let places = Places::of(path, id);
+    let mut b = places.gather(id);
     let mut mine = here.own(id);
     if !mine.keys().any(|t| t.starts_with(KNOBS_KEY)) {
-        return;
+        return b;
     }
-    let places = places(path, id);
-    let old = places.iter().find_map(|p| Bundle::read(p).filter(|b| b.weights == id));
-    let mut b = old.clone().unwrap_or_else(|| Bundle::new(id));
-    if let Some(i) = b.machines.iter().position(|e| e.hardware == here.hardware) {
+    for e in b.machines.extract_if(.., |e| e.hardware == here.hardware) {
         // Shapes an earlier run met.
-        for (t, v) in b.machines.remove(i).tunes {
+        for (t, v) in e.tunes {
             if !t.contains(MODEL) && kind(&t).is_some_and(|k| (k.sound)(&v)) {
                 mine.entry(t).or_insert(v);
             }
         }
     }
     b.machines.insert(0, Entry::new(id, here.hardware.clone(), mine));
-    let text = b.text();
-    if old.is_some_and(|o| o.text() == text) {
-        return;
-    }
-    let _ = places.iter().any(|p| write_whole(p, &text));
+    places.put(&b.text());
+    b
 }
 
 fn write_whole(p: &Path, text: &str) -> bool {
@@ -721,13 +756,7 @@ pub(crate) fn seen(path: &Path, id: &str) {
         return;
     }
     let here = Here::new();
-    let mut start = Start::Nothing;
-    for b in places(path, id).iter().filter_map(|p| Bundle::read(p)).filter(|b| b.weights == id) {
-        start = here.take(&b);
-        if start != Start::Nothing {
-            break;
-        }
-    }
+    let start = here.take(&Places::of(path, id).gather(id));
     if matches!(start, Start::Own | Start::Nothing) {
         save(&here, id, path);
     }
@@ -738,8 +767,8 @@ pub(crate) fn seen(path: &Path, id: &str) {
 #[must_use]
 pub fn export(path: &Path) -> Option<String> {
     let id = crate::auto::file_id(path);
-    save(&Here::new(), &id, path);
-    places(path, &id).iter().find_map(|p| Bundle::read(p).filter(|b| b.weights == id && !b.machines.is_empty())).map(|b| b.text())
+    let b = save(&Here::new(), &id, path);
+    (!b.machines.is_empty()).then(|| b.text())
 }
 
 /// Take up the tunes in `text` (what [`export`] gave, on whatever machine),
@@ -962,6 +991,58 @@ mod tests {
         assert_eq!((k["picks"][0][1].as_u64(), k["loss"].as_f64(), k["from"].as_str()), (Some(1), Some(0.012), Some(EXACT)));
         assert_eq!(import(&text), Ok(Start::Own));
         let _ = std::fs::remove_file(&file);
+    }
+
+    /// Beside a model that is not in Mummu's folder a file is read, never
+    /// written; [`export`] is for whoever wants one there.
+    #[test]
+    fn nothing_is_left_in_other_programs_folders() {
+        let root = std::env::temp_dir().join(format!("mummu-places-{}", std::process::id()));
+        let (models, theirs, cache) = (root.join("models"), root.join("ollama"), root.join("cache"));
+        for d in [&models.join("m"), &theirs, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let id = "00000000000000d1";
+        let files = |d: &Path| std::fs::read_dir(d).unwrap().count();
+        let at = |p: PathBuf| {
+            std::fs::write(&p, b"weights").unwrap();
+            Places::among(&p, cache.join("tunes.json"), &models)
+        };
+        let known = |cores| bundle(id, vec![entry(id, machine(cores, "x"), &[])]).text();
+
+        let ours = at(models.join("m/a.gguf"));
+        ours.put(&known(8));
+        assert!(models.join("m/a.gguf.tunes.json").is_file() && files(&cache) == 0);
+
+        let foreign = at(theirs.join("a.gguf"));
+        foreign.put(&known(8));
+        assert_eq!((files(&theirs), files(&cache)), (1, 1), "only the weights there");
+        // By another way in, and by a name that leads out of our folder.
+        let detour = Places::among(&models.join("m/../../ollama/a.gguf"), cache.join("tunes.json"), &models);
+        assert_eq!(detour.write, foreign.write);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&theirs, models.join("link")).unwrap();
+            assert_eq!(Places::among(&models.join("link/a.gguf"), cache.join("tunes.json"), &models).write, foreign.write);
+        }
+        // Somebody put one there: it counts, after what is known here.
+        std::fs::write(theirs.join("a.gguf.tunes.json"), known(6)).unwrap();
+        assert_eq!(foreign.gather(id).machines.iter().map(|e| e.hardware.cores).collect::<Vec<_>>(), [8, 6]);
+        let before = std::fs::read(theirs.join("a.gguf.tunes.json")).unwrap();
+        foreign.put(&foreign.gather(id).text());
+        assert_eq!(std::fs::read(theirs.join("a.gguf.tunes.json")).unwrap(), before, "as it was put there");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A system that does not say what its processor is (macOS, Windows): its
+    /// own tunes serve, nobody else's do, as before there was this file.
+    #[test]
+    fn a_processor_without_a_name_borrows_nothing() {
+        let id = "00000000000000d2";
+        let mut unnamed = machine(8, "x");
+        unnamed.core_types.clear();
+        let b = bundle(id, vec![entry(id, unnamed.clone(), &[])]);
+        assert_eq!(here(unnamed).take(&b), Start::Nothing);
     }
 
     #[test]

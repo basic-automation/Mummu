@@ -1051,9 +1051,10 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // Where the races start.
     let mut hints: Vec<(String, usize)> = Vec::new();
     if let Some(c) = cached.as_mut().filter(|c| REDO.get() && !c.from.is_empty()) {
-        if c.from == crate::known::SIMILAR {
-            hints.clone_from(&c.picks);
-        } else {
+        // Those for this hardware too: raced again if they were timed on a
+        // busy machine, or do not hold.
+        hints.clone_from(&c.picks);
+        if c.from != crate::known::SIMILAR {
             let picks: Vec<usize> = knobs.iter().filter_map(|k| c.picks.iter().find(|(n, _)| *n == k.name).map(|(_, s)| *s)).collect();
             if picks_hold(m, &knobs, &picks, quant)? {
                 c.from.clear();
