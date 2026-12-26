@@ -44,6 +44,7 @@ use crate::constrain::Constraint;
 use crate::decode::{Generated, OnToken, SamplerOptions};
 use crate::models::CausalLm;
 use crate::nn::MAX_CONTEXT_TOKENS;
+use crate::nn::early_read::{EarlyRead, Queued};
 use crate::nn::static_kv::{BUCKET, bucket};
 use crate::onboard::place::{TRIES, attempt, short_of_memory};
 
@@ -595,6 +596,14 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     // that has nothing to upload.
     let mut fed: Option<(u32, usize)> = None;
     let greedy = opts.temperature == 0.0;
+    // Nothing but the end of the answer comes between a step's own pick and
+    // the next step: that one is submitted before the pick is read, and the
+    // device does not wait for the host in between. `ahead`: the pick of a
+    // step submitted so. The step past the last token is wasted.
+    let runs_on = greedy && constraint.is_none();
+    let mut early: Option<EarlyRead> = None;
+    let mut ahead: Option<Queued> = None;
+    let last_fed = prompt_len.saturating_add(max_tokens).saturating_sub(2);
     // The tokens fed since the prompt, and whether the state is to be made
     // from them again (a step found no memory).
     let (mut seen, mut again) = (Vec::<u32>::new(), false);
@@ -672,6 +681,8 @@ for left in (0..TRIES).rev() {
             // The buffers hold this very input when the pick was the argmax the
             // last replay fed forward and its position is still in the bucket.
             if fed.take() != Some((ids[0], past)) {
+                assert!(ahead.is_none(), "a step ahead ran on another token");
+                early = None;
                 refresh();
             }
             // A few graphs at most: each keeps its working set on the card.
@@ -679,6 +690,10 @@ for left in (0..TRIES).rev() {
                 drop_graphs(graphs, device);
             }
             let recorded = graphs.contains_key(&len);
+            if !recorded {
+                // Recording writes the inputs in place.
+                early = None;
+            }
             let graph = graphs.entry(len).or_insert_with(|| {
                 let (kv, tokens, positions) = (Arc::clone(&session_kv), Arc::clone(&session_tokens), Arc::clone(&session_positions));
                 let erased = ModelPtr(std::ptr::from_ref(model).cast::<()>());
@@ -711,8 +726,29 @@ for left in (0..TRIES).rev() {
             // nothing else uses them concurrently (one sequence, one thread); and
             // the refreshes above were issued — and synced — on this thread's
             // stream before the replay. See `burn::tensor::Graph::replay`.
-            let logits = unsafe { graph.replay() }.clone();
-            let argmax = if greedy { Some(read_token(tokens)) } else { None };
+            // A step ahead writes the same row a step fed that token would, over
+            // the same bucket, and the state is seeded again for the next
+            // request.
+            if runs_on && early.is_none() && graph.is_hardware() {
+                early = EarlyRead::of(&lock(tokens), device);
+            }
+            let logits;
+            let argmax = if let Some(early) = &early {
+                let mut run = || {
+                    // SAFETY: as above.
+                    let _ = unsafe { graph.replay() };
+                    early.queue()
+                };
+                let this = ahead.take().unwrap_or_else(&mut run);
+                if past + 1 < len && past < last_fed {
+                    ahead = Some(run());
+                }
+                logits = graph.output().clone();
+                Some(this.wait().map_or_else(|e| panic!("{e}"), |id| u32::try_from(id).unwrap_or(u32::MAX)))
+            } else {
+                logits = unsafe { graph.replay() }.clone();
+                greedy.then(|| read_token(tokens))
+            };
             // `len - 1` is where the fed position stops ([`feed_forward`]).
             fed = argmax.filter(|_| past + 1 < len).map(|id| (id, past + 1));
                 crate::decode::StepOut { logits, argmax }
@@ -726,6 +762,7 @@ for left in (0..TRIES).rev() {
                 Err(e) => e,
             };
             assert!(left > 0 && short_of_memory(&e), "{e}");
+            (ahead, early) = (None, None);
             drop_graphs(graphs, device);
             dynamic = None;
             *lock(kv) = model.static_state(1, initial_ctx(1, ceiling), device);

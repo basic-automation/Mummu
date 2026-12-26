@@ -1492,7 +1492,7 @@ pub fn largest_slice(device: &burn::tensor::Device) -> Option<u64> {
 
 /// cubecl's client for `device`, when it is a CUDA one.
 #[cfg(feature = "cuda")]
-fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {
+pub(crate) fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {
     use cubecl::Runtime;
     // The one CUDA device this crate hands out ([`cuda_device`]).
     format!("{device:?}").contains("Cuda").then(|| cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)))
