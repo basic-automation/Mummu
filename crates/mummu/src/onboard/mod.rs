@@ -35,6 +35,7 @@ pub mod pool;
 pub mod rehome;
 pub mod source;
 pub mod speech;
+pub mod spline;
 pub mod static_step;
 pub mod styled;
 pub mod teacher;
