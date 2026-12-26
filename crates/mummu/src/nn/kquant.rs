@@ -1829,15 +1829,26 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     Ok((bank, ps))
 }
 
+impl AsRef<Self> for KQuantWeight {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl AsRef<KQuantWeight> for Site {
+    fn as_ref(&self) -> &KQuantWeight {
+        &self.w
+    }
+}
+
 /// [`resident`] for one batch of rows ([`super::kquant_gpu::GpuBank::lend`]):
 /// the homes serve on, so they keep their pages.
 ///
 /// # Errors
 /// Unequal weights.
 pub(crate) fn lent(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGuard) -> Result<(Arc<super::kquant_gpu::GpuBank>, Vec<Param<Tensor<2>>>), String> {
-    let ws: Vec<&KQuantWeight> = homes.iter().map(|s| &s.w).collect();
-    let bank = super::kquant_gpu::GpuBank::lend(&ws, device)?;
-    let ph = placeholder(ws[0], device);
+    let bank = super::kquant_gpu::GpuBank::lend(homes.to_vec(), device)?;
+    let ph = placeholder(&homes[0].w, device);
     let ps = homes.iter().zip(bank.members()).map(|(h, g)| copy_reader(h, g, &ph, device, guard)).collect();
     Ok((bank, ps))
 }

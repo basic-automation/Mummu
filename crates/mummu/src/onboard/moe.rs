@@ -304,7 +304,11 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
         .map(|(l, w)| match &folds[l] {
             // Folded bases need the rotation inside each view: not yet.
             Some(_) => vec![(0..w.gate.val().dims()[1]).collect()],
-            None => clusters(id, l, w, want),
+            None => {
+                // `g` is as it was until every layer is done.
+                crate::init::checkpoint();
+                clusters(id, l, w, want)
+            }
         })
         .collect();
     let far: Vec<Vec<Arc<dyn ExpertExec>>> = (0..layers.len()).map(|l| old.far_units(l)).collect();

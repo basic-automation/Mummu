@@ -32,6 +32,9 @@ use burn::backend::tensor::{FloatTensor, IntTensor};
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+use cubecl_environment::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes};
+use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 use super::kquant::{KQuantWeight, Kind};
 
@@ -74,39 +77,42 @@ fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Q4_K/Q5_K's 6-bit scale and min of sub-block `j`.
-fn scale_min_k4(s: &[u8], j: usize) -> (u8, u8) {
-    if j < 4 {
-        (s[j] & 63, s[j + 4] & 63)
-    } else {
-        ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+/// Little-endian words of `b` into `to`, one for every four bytes.
+fn words_into(b: &[u8], to: &mut [u32]) {
+    debug_assert_eq!(b.len(), to.len() * 4);
+    for (w, b) in to.iter_mut().zip(b.as_chunks::<4>().0) {
+        *w = u32::from_le_bytes(*b);
     }
 }
 
-/// The device words of one file block.
-fn push_block(code: u32, b: &[u8], out: &mut Vec<u32>) {
+/// The device words of one file block, all of `to`. A model's upload and
+/// every expert that moves goes through here, so it is copies and a few
+/// operations on whole words.
+fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
     match code {
         0 | 1 => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.push(f16_bits_to_f32_bits(&b[2..4]));
-            let (mut sc, mut mn) = ([0u8; 8], [0u8; 8]);
-            for j in 0..8 {
-                (sc[j], mn[j]) = scale_min_k4(&b[4..16], j);
-            }
-            out.extend(sc.chunks(4).map(word));
-            out.extend(mn.chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            to[1] = f16_bits_to_f32_bits(&b[2..4]);
+            // Eight 6-bit scales and mins: four bytes' low bits each, the
+            // other halves' low 4 bits in the third word and their high 2 in
+            // the first two words' top bits.
+            let (a, m, low) = (word(&b[4..8]), word(&b[8..12]), word(&b[12..16]));
+            to[2] = a & 0x3F3F_3F3F;
+            to[3] = (low & 0x0F0F_0F0F) | ((a >> 2) & 0x3030_3030);
+            to[4] = m & 0x3F3F_3F3F;
+            to[5] = ((low >> 4) & 0x0F0F_0F0F) | ((m >> 2) & 0x3030_3030);
             // Q5_K: qh[32] then qs[128]; Q4_K: qs[128].
-            out.extend(b[16..].chunks(4).map(word));
+            words_into(&b[16..], &mut to[6..]);
         }
         2 => {
-            out.push(f16_bits_to_f32_bits(&b[208..210]));
-            out.extend(b[192..208].chunks(4).map(word)); // scales (i8 x16)
-            out.extend(b[128..192].chunks(4).map(word)); // qh
-            out.extend(b[0..128].chunks(4).map(word)); // ql
+            to[0] = f16_bits_to_f32_bits(&b[208..210]);
+            words_into(&b[192..208], &mut to[1..5]); // scales (i8 x16)
+            words_into(&b[128..192], &mut to[5..21]); // qh
+            words_into(&b[0..128], &mut to[21..]); // ql
         }
         _ => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.extend(b[2..34].chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            words_into(&b[2..34], &mut to[1..]);
         }
     }
 }
@@ -153,22 +159,113 @@ fn rows_of(words: Vec<u32>, rows: usize, row: usize, device: &Device) -> Tensor<
     Tensor::<1, Int>::from_data(TensorData::new(words, [n]), (device, DType::U32)).reshape([rows, row])
 }
 
+/// Device words of a row of `w`.
+fn row_words(w: &KQuantWeight) -> usize {
+    let code = code(w.kind);
+    w.inp / block_values(code) * block_words(code)
+}
+
 /// The device words of equal weights `ws` back to back, and words per row.
 fn layout_words(ws: &[&KQuantWeight]) -> (Vec<u32>, usize) {
+    let row = row_words(ws[0]);
+    let mut words = vec![0u32; ws.len() * ws[0].out * row];
+    layout_into(ws, &mut words);
+    (words, row)
+}
+
+/// [`layout_words`] into `words`, which has room for exactly that.
+fn layout_into(ws: &[&KQuantWeight], words: &mut [u32]) {
     use rayon::prelude::*;
-    let w = ws[0];
+    let (w, row) = (ws[0], row_words(ws[0]));
     let code = code(w.kind);
-    let row = w.inp / block_values(code) * block_words(code);
     let row_bytes = w.inp / block_values(code) * w.kind.block_bytes();
-    let mut words = vec![0u32; ws.len() * w.out * row];
+    assert_eq!(words.len(), ws.len() * w.out * row, "room for the weights");
     words.par_chunks_mut(w.out * row).zip(ws.par_iter()).for_each(|(dst, w)| {
         dst.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
-            let mut v = Vec::with_capacity(dst.len());
-            src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
-            dst.copy_from_slice(&v);
+            let blocks = src.chunks_exact(w.kind.block_bytes());
+            dst.chunks_exact_mut(block_words(code)).zip(blocks).for_each(|(to, b)| lay_block(code, b, to));
         });
     });
-    (words, row)
+}
+
+/// Equal weights as the bytes of their device words, laid out when somebody
+/// reads them: the card's upload does, straight into the page-locked memory it
+/// copies from. Laid out before, they are copied once more on the way there,
+/// or, past 100 MB, sent from ordinary memory, which is slower still.
+struct Laid<W> {
+    ws: Vec<Arc<W>>,
+    /// Made only for a reader that wants to see them where they are.
+    words: std::sync::OnceLock<Vec<u32>>,
+}
+
+impl<W: AsRef<KQuantWeight> + Send + Sync + 'static> Laid<W> {
+    /// The words of `ws` as bytes to upload.
+    fn bytes(ws: Vec<Arc<W>>) -> Bytes {
+        let laid = Self { ws, words: std::sync::OnceLock::new() };
+        let len = laid.capacity();
+        // SAFETY: `memory` and `copy_into` give `capacity` initialized bytes.
+        unsafe { Bytes::from_controller(Box::new(laid), len) }
+    }
+
+    fn weights(&self) -> Vec<&KQuantWeight> {
+        self.ws.iter().map(|w| W::as_ref(w)).collect()
+    }
+
+    fn words(&self) -> &Vec<u32> {
+        self.words.get_or_init(|| layout_words(&self.weights()).0)
+    }
+}
+
+impl<W: AsRef<KQuantWeight> + Send + Sync + 'static> AllocationController for Laid<W> {
+    fn alloc_align(&self) -> usize {
+        align_of::<u32>()
+    }
+
+    /// Like a file's bytes, these are not in memory yet: an upload reads them
+    /// into its own, whatever their size.
+    fn property(&self) -> AllocationProperty {
+        AllocationProperty::File
+    }
+
+    fn capacity(&self) -> usize {
+        let w = W::as_ref(&self.ws[0]);
+        self.ws.len() * w.out * row_words(w) * size_of::<u32>()
+    }
+
+    unsafe fn memory_mut(&mut self, _: AccessPolicy) -> Result<&mut [MaybeUninit<u8>], AccessError> {
+        self.words();
+        let words = self.words.get_mut().expect("just made");
+        // SAFETY: any bytes are a u32, and the caller writes initialized ones.
+        Ok(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words.as_slice())) })
+    }
+
+    fn memory(&self, _: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        let words = self.words();
+        // SAFETY: initialized u32s, read as bytes for as long as `self` lives.
+        Ok(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words.as_slice())) })
+    }
+
+    unsafe fn copy_into(&self, buf: &mut [u8]) {
+        if let Some(words) = self.words.get() {
+            // SAFETY: u32s are bytes.
+            buf.copy_from_slice(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words.as_slice())) });
+            return;
+        }
+        // SAFETY: any bytes are a u32.
+        let (before, words, after) = unsafe { buf.align_to_mut::<u32>() };
+        assert!(before.is_empty() && after.is_empty(), "an upload's memory is aligned to words");
+        // Threads of its own: this runs on the device's thread, and the
+        // shared ones may all be waiting for that.
+        static THREADS: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+            let n = std::thread::available_parallelism().map_or(1, usize::from).div_ceil(4).clamp(1, 8);
+            rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("upload-{i}")).build().ok()
+        });
+        let ws = self.weights();
+        match &*THREADS {
+            Some(pool) => pool.install(|| layout_into(&ws, words)),
+            None => layout_into(&ws, words),
+        }
+    }
 }
 
 impl GpuWeight {
@@ -388,13 +485,16 @@ impl GpuBank {
     ///
     /// # Errors
     /// Unequal weights.
-    pub fn lend(ws: &[&KQuantWeight], device: &Device) -> Result<std::sync::Arc<Self>, String> {
-        let f = *ws.first().ok_or("an empty bank")?;
-        if ws.iter().any(|w| (w.kind, w.out, w.inp) != (f.kind, f.out, f.inp)) {
+    pub(crate) fn lend<W: AsRef<KQuantWeight> + Send + Sync + 'static>(ws: Vec<Arc<W>>, device: &Device) -> Result<Arc<Self>, String> {
+        let f = W::as_ref(ws.first().ok_or("an empty bank")?);
+        let (kind, out, inp, row) = (f.kind, f.out, f.inp, row_words(f));
+        if ws.iter().map(|w| W::as_ref(w)).any(|w| (w.kind, w.out, w.inp) != (kind, out, inp)) {
             return Err("experts of one row differ in kind or shape".into());
         }
-        let (words, row) = layout_words(ws);
-        Ok(std::sync::Arc::new(Self { words: rows_of(words, ws.len() * f.out, row, device), code: code(f.kind), out: f.out, inp: f.inp }))
+        let rows = ws.len() * out;
+        let data = TensorData::from_bytes(Laid::bytes(ws), [rows * row], DType::U32);
+        let words = Tensor::<1, Int>::from_data(data, (device, DType::U32)).reshape([rows, row]);
+        Ok(std::sync::Arc::new(Self { words, code: code(kind), out, inp }))
     }
 
     /// The bank's weights, each a zero-copy row view of it.
@@ -2031,10 +2131,7 @@ pub(super) mod tests {
             let host = w.dequantize_out_in();
             let g = GpuWeight::upload(&w, &device);
             let back: Vec<u32> = g.w().into_data().convert::<u32>().try_into_vec().unwrap();
-            let mut want_words = Vec::new();
-            for b in w.raw().chunks(kind.block_bytes()) {
-                push_block(code(kind), b, &mut want_words);
-            }
+            let (want_words, _) = layout_words(&[&w]);
             // The device rows may be pitched: compare row by row.
             let rw = want_words.len() / out;
             let pitch = back.len() / out;
@@ -2199,6 +2296,91 @@ pub(super) mod tests {
         let got: Vec<f32> = rms_norm(&m, x).into_data().convert::<f32>().try_into_vec().unwrap();
         for (a, b) in want.iter().zip(&got) {
             assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{a} vs {b}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    /// Weights laid out where an upload wants them are the words laid out
+    /// before it, for every kind of block, and so are they for a reader.
+    #[test]
+    fn weights_laid_out_on_the_way_are_the_same_words() {
+        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64)] {
+            let out = 130;
+            let ws: Vec<Arc<KQuantWeight>> = (0..3)
+                .map(|i| {
+                    let mut b = crate::nn::kquant::tests::blocks(kind, out, inp);
+                    b.rotate_left(i * kind.block_bytes());
+                    Arc::new(KQuantWeight::new(kind, out, inp, b).unwrap())
+                })
+                .collect();
+            let (want, _) = layout_words(&ws.iter().map(|w| &**w).collect::<Vec<_>>());
+            let want: Vec<u8> = want.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let laid = Laid::bytes(ws);
+            assert_eq!(laid.len(), want.len(), "{kind:?}");
+            let mut there = Bytes::from_elems(vec![0u32; want.len() / 4]);
+            laid.copy_into(&mut there);
+            assert!(there[..] == want[..], "{kind:?}: laid out on the way");
+            assert!(laid[..] == want[..], "{kind:?}: read where they are");
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A sub-block's scale and min, byte by byte as the file format has them.
+    fn scale_min(s: &[u8], j: usize) -> (u8, u8) {
+        if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4)) }
+    }
+
+    #[test]
+    fn a_block_is_laid_out_as_the_kernels_read_it() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let code = code(kind);
+            let mut seed = 7u32;
+            let b: Vec<u8> = (0..kind.block_bytes())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let words = |b: &[u8]| b.chunks(4).map(word).collect::<Vec<_>>();
+            let f = f16_bits_to_f32_bits;
+            let want: Vec<u32> = match code {
+                0 | 1 => {
+                    let (sc, mn): (Vec<u8>, Vec<u8>) = (0..8).map(|j| scale_min(&b[4..16], j)).unzip();
+                    [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
+                }
+                2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
+                _ => [vec![f(&b[0..2])], words(&b[2..34])].concat(),
+            };
+            let mut got = vec![0; block_words(code)];
+            lay_block(code, &b, &mut got);
+            assert_eq!(got, want, "{kind:?}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture how_fast_a_block`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_fast_a_block_is_laid_out() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (code, n) = (code(kind), 4096);
+            let b = vec![0x35u8; n * kind.block_bytes()];
+            let mut to = vec![0u32; n * block_words(code)];
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let t = std::time::Instant::now();
+                to.chunks_exact_mut(block_words(code)).zip(b.chunks_exact(kind.block_bytes())).for_each(|(to, b)| lay_block(code, b, to));
+                best = best.min(t.elapsed().as_secs_f64());
+                std::hint::black_box(&mut to);
+            }
+            println!("{kind:?}: {:.1} GB/s on one thread", b.len() as f64 / best / 1e9);
         }
     }
 }

@@ -1,8 +1,8 @@
 //! Large-GGUF probe through the one onboarding path (bench/COMPETE-35B.md):
 //! load any GGUF (a split set by its first shard), answer a chat prompt
 //! greedily (does it generate correctly?), then time load, prefill (TTFT =
-//! prefill plus one decode step) at 128/512 tokens, first call and settled,
-//! and decode steps (median of 5 passes, and the first pass alone).
+//! prefill plus one decode step) at 128/512/4096 tokens, for the first
+//! prompt, new ones after it and one of those again, and decode steps (median of 5 passes, and the first pass alone).
 //!
 //! `q4exp-bench <gguf> [cpu|gpu|cuda] [decode steps] [tuned] [prof] [talk] [ppl=<text>[:chunks[@first]]]`
 //! -> the answer on stderr, `Q4EXP_JSON {...}` on stdout. Timed runs use
@@ -26,6 +26,13 @@ fn status_mib(key: &str) -> f64 {
         .find(|l| l.starts_with(key))
         .and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())
         .map_or(0.0, |k| k / 1024.0)
+}
+
+/// This process's page faults so far, and how many of them read the disk.
+fn page_faults() -> (u64, u64) {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let field = |i: usize| stat.rsplit(')').next().and_then(|s| s.split_whitespace().nth(i)).and_then(|v| v.parse().ok()).unwrap_or(0);
+    (field(7), field(9))
 }
 
 /// `-ln p(id)` under a row of logits.
@@ -196,18 +203,40 @@ fn main() {
     }
     // Long prompts a layer at a time, which nothing turns on by itself.
     m.layers_on.store(a.iter().any(|s| s == "layers"), std::sync::atomic::Ordering::Relaxed);
-    let ids = |n: usize| (0..n).map(|i| 1000 + ((i * 7919) % 20000) as u32).collect::<Vec<u32>>();
+    // Prompt `turn` of `n` tokens. Users send new ones: a repeated prompt asks
+    // for the experts, pages and kernels the one before it just used.
+    let ids_of = |n: usize, turn: usize| (0..n).map(|i| 1000 + ((i * (7919 + 2 * turn) + turn * 911) % 20000) as u32).collect::<Vec<u32>>();
+    let ids = |n: usize| ids_of(n, 0);
     let mut ttft = std::collections::BTreeMap::new();
-    for n in [128usize, 512, 4096] {
-        let p = ids(n);
-        for settled in [false, true] {
+    // As many new ones as every way to read a prompt needs to be timed, for
+    // the longest within a time.
+    for (n, new) in [(128usize, 3usize), (512, 3), (4096, 7)] {
+        let begun = Instant::now();
+        let run = |turn: usize, what: &str| {
+            let p = ids_of(n, turn);
+            let (faults, reads) = page_faults();
             let mut c = m.new_cache();
             let t = Instant::now();
             let _ = m.forward(&p, 0, &mut c, &device).into_data();
             let _ = m.forward(&[p[0]], n, &mut c, &device).into_data();
-            ttft.insert((n, settled), t.elapsed().as_secs_f64() * 1e3);
-            eprintln!("[q4exp-bench] {n} tokens, {}: {:.0} ms, {:?} MiB free", if settled { "again" } else { "first" }, t.elapsed().as_secs_f64() * 1e3, mummu::vram::memory().map(|v| v.free >> 20));
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let (after, reads_after) = page_faults();
+            eprintln!("[q4exp-bench] {n} tokens, {what}: {ms:.0} ms, {:?} MiB free, {} page faults, {} from disk", mummu::vram::memory().map(|v| v.free >> 20), after - faults, reads_after - reads);
+            ms
+        };
+        let first = run(0, "first");
+        let mut later = Vec::new();
+        for turn in 1..=new {
+            later.push(run(turn, "new"));
+            if begun.elapsed().as_secs() > 150 {
+                break;
+            }
         }
+        let again = run(later.len(), "again");
+        // The last ones: earlier ones may have tried a slower way.
+        let mut settled = later[later.len().saturating_sub(3)..].to_vec();
+        settled.sort_by(f64::total_cmp);
+        ttft.insert(n, (first, settled[settled.len() / 2], again, later));
     }
     if a.iter().any(|s| s == "prompts") {
         return;
@@ -285,14 +314,16 @@ fn main() {
     if let Some(p) = mummu::onboard::place::describe_placement(&m) {
         eprintln!("[q4exp-bench] placement {p}");
     }
+    // `ttft` is what a new prompt takes, `again` the same one once more.
+    let prompts: String = ttft
+        .iter()
+        .map(|(n, (first, new, again, all))| {
+            let all: Vec<String> = all.iter().map(|ms| format!("{ms:.1}")).collect();
+            format!("\"ttft{n}_first_ms\":{first:.1},\"ttft{n}_ms\":{new:.1},\"ttft{n}_again_ms\":{again:.1},\"ttft{n}_new_ms\":[{}],", all.join(","))
+        })
+        .collect();
     println!(
-        "Q4EXP_JSON {{\"load_s\":{load_s:.2},\"ttft128_first_ms\":{:.1},\"ttft128_ms\":{:.1},\"ttft512_first_ms\":{:.1},\"ttft512_ms\":{:.1},\"ttft4096_first_ms\":{:.1},\"ttft4096_ms\":{:.1},\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"tg_two_chats\":{two:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
-        ttft[&(128, false)],
-        ttft[&(128, true)],
-        ttft[&(512, false)],
-        ttft[&(512, true)],
-        ttft[&(4096, false)],
-        ttft[&(4096, true)],
+        "Q4EXP_JSON {{\"load_s\":{load_s:.2},{prompts}\"tg\":{tg:.2},\"tg_min\":{lo:.2},\"tg_max\":{hi:.2},\"tg_first_pass\":{first:.2},\"tg_ordinary\":{ordinary:.2},\"tg_recorded\":{recorded:.2},\"tg_recorded_min\":{rec_lo:.2},\"tg_recorded_max\":{rec_hi:.2},\"tg_two_chats\":{two:.2},\"rss_peak_mib\":{:.0},\"rss_anon_mib\":{:.0},\"vram_used_mib\":{}}}",
         status_mib("VmHWM:"),
         status_mib("RssAnon:"),
         mummu::vram::memory().map_or(0, |v| v.used >> 20)
