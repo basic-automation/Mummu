@@ -1028,8 +1028,6 @@ mod tests {
         assert!(!w.doubted && w.shadowed);
     }
 
-    /// Asking a watch takes no sample of its own, however short the work was.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
     /// Decodes `text` as the driver does, with passes over `cost` ms by rows
     /// that take `slow(step)` times as long: (tokens drafted, seconds, what
     /// plain steps would have taken meanwhile).
@@ -1124,6 +1122,8 @@ mod tests {
         }
     }
 
+    /// Asking a watch takes no sample of its own, however short the work was.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn a_load_watch_does_not_wait() {
         let t = std::time::Instant::now();

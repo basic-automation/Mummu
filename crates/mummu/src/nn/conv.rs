@@ -1277,6 +1277,7 @@ mod general_tests {
     /// Whatever matrix kernel the tuner picks must run every length, whether
     /// or not its rows fill 16 bytes (Kokoro crashed on CUDA at 161 frames,
     /// 2026-12-24).
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device"]
     fn gpu_convs_run_every_length() {
