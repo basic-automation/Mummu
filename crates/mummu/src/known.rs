@@ -447,9 +447,11 @@ fn calib(v: &str) -> bool {
         && (on.iter().all(|b| *b == false) || o["distance"].as_f64().is_some_and(|d| (0.0..=1.0).contains(&d)))
 }
 
-/// Borrowed and not yet checked or raced here: not this machine's result.
+/// Borrowed and not yet checked or raced here, or timed where a guess had put
+/// the weights: not this machine's result.
 fn borrowed(v: &str) -> bool {
-    v.split_whitespace().any(|w| w == "near") || serde_json::from_str::<Value>(v).is_ok_and(|o| o["from"].as_str().is_some_and(|f| !f.is_empty()))
+    let said = |o: &Value, k: &str| o[k].as_str().is_some_and(|f| !f.is_empty());
+    v.split_whitespace().any(|w| w == "near") || serde_json::from_str::<Value>(v).is_ok_and(|o| said(&o, "from") || said(&o, "guess"))
 }
 
 // ------------------------------------------------------------------- the file
