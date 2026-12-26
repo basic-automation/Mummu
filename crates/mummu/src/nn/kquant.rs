@@ -1872,8 +1872,8 @@ fn copy_reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>,
 ///
 /// # Errors
 /// `home` is not of the bank's kind and shape.
-pub(crate) fn resident_at(home: &Site, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
-    let done = bank.replace(slot, &home.w, device)?;
+pub(crate) fn resident_at(home: &Arc<Site>, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
+    let done = bank.replace(slot, Arc::clone(home), device)?;
     let there = bank.member(slot);
     Ok((reader(home, there, &placeholder(&home.w, device), device, guard), done))
 }

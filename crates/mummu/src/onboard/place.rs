@@ -43,6 +43,8 @@ use super::rehome::{self, Away, Copies, Part};
 use super::source::{self, Sources};
 use crate::nn::ExpertPool;
 use crate::home::{current_stream, on_stream};
+use crate::nn::fresh::{self, Heat, Price, Swap};
+use crate::nn::residency::Sent;
 use crate::nn::placement::{self as plan, Arm, Devices, Held, Level, Link, Plan, Problem, RACED, Rates, Row, Usage};
 
 /// Context the idle reserve covers; a longer request makes its own room.
@@ -174,6 +176,20 @@ pub struct State {
     /// same plan differ by what the allocator held at that moment, and the
     /// race compares noise (Qwen3.6-35B: 12 rows lost to 10).
     racing: Option<u64>,
+    /// What experts follow under [`Arm::Fresh`].
+    fresh: Fresh,
+}
+
+/// Experts of split rows after the last tokens ([`plan::Arm::Fresh`]).
+#[derive(Debug, Default)]
+struct Fresh {
+    heat: Heat,
+    price: Price,
+    /// Steps since the last look.
+    steps: u64,
+    /// Experts on their way. [`State::held`] still names those they replace,
+    /// so everything that reads it lands them first ([`land`]).
+    sent: Option<Sent>,
 }
 
 /// The graph is gone (its nodes and pool are dropped before this): the pages
@@ -181,6 +197,7 @@ pub struct State {
 impl Drop for State {
     fn drop(&mut self) {
         on_stream(self.stream, || {
+            self.fresh.sent = None;
             self.away.clear();
             crate::backend::return_memory(&self.device);
         });
@@ -1096,7 +1113,7 @@ fn more_extra(before: u64, total: u64) -> u64 {
 /// What auto's race of the arms is saved under.
 #[must_use]
 pub fn race_id(id: &str, device: &Device) -> String {
-    format!("graph-{id}-place11-{}", crate::backend::runtime_name(device))
+    format!("graph-{id}-place12-{}", crate::backend::runtime_name(device))
 }
 
 /// Have every rate a plan for `room` can use: the saved ones, then a timing
@@ -1323,6 +1340,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         pace: Pace::default(),
         trial: None,
         still: 0,
+        fresh: Fresh::default(),
     };
     st.open_levels();
     if crate::trace::on("place") {
@@ -1363,7 +1381,7 @@ fn replan(g: &mut Graph, st: &mut State, arm: Option<Arm>, room: u64) -> Result<
         None if st.undecided() => {
             know_rates(g, st, room)?;
             let pick = || crate::auto::cached_pick(&race_id(&st.id, &st.device), KNOB).map_or(RACED[0], |s| RACED[s.min(RACED.len() - 1)]);
-            st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs())
+            stay_put(&st.held, st.problem(&rows, &[room]).solve(arm.unwrap_or_else(pick), &st.costs()))
         }
         None => Plan { arm: Arm::Host, rows: vec![None; rows.len()], predicted_s: 0.0 },
     };
@@ -1444,6 +1462,7 @@ fn lock(g: &Graph) -> std::sync::MutexGuard<'_, Option<State>> {
 #[must_use = "dropping it hands the card's pages back: after the weights"]
 pub fn withdraw(g: &mut Graph) -> Option<State> {
     let mut st = lock(g).take()?;
+    st.fresh.sent = None;
     // Read from a file, nothing was left behind to come back to.
     for (away, (of, part)) in st.away.iter_mut().zip(&st.parts) {
         if let (Some(a), Some(g)) = (away.take(), graph_of(g, *of)) {
@@ -1466,6 +1485,9 @@ fn state(g: &Graph) -> Option<()> {
 /// [`State`] out of `g` for as long as `f` moves `g`'s weights.
 fn with<R>(g: &mut Graph, f: impl FnOnce(&mut Graph, &mut State) -> R) -> Option<R> {
     let mut st = lock(g).take()?;
+    if let Some(pool) = pool_of(g).filter(|_| st.fresh.sent.is_some()) {
+        land(&pool, &mut st, &[]);
+    }
     let r = f(g, &mut st);
     *lock(g) = Some(st);
     Some(r)
@@ -1745,6 +1767,15 @@ pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let Some(st) = slot.as_mut() else { return false };
     let need = pages(&st.device).max(1);
     st.reserve += need;
+    // Whatever was on its way may be among what failed, and says so only to
+    // a queue whose errors are gone: those rows go home unread.
+    if let (Some(sent), Some(pool)) = (st.fresh.sent.take(), pool_of(g)) {
+        let t = st.parts.len();
+        for l in sent.rows() {
+            let _ = on_stream(st.stream, || pool.set_resident(l, &[], &st.device));
+            st.held[t + l] = None;
+        }
+    }
     let sent = pool_of(g).is_some_and(|pool| send_home(st, &pool, need));
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
     sent
@@ -1892,8 +1923,16 @@ pub(crate) fn release(g: &Graph) {
 fn fold(pool: Option<&ExpertPool>, st: &mut State) {
     let Some(pool) = pool else { return };
     let (runs, tokens) = pool.take_uses();
+    let most = tokens.iter().copied().max().unwrap_or(0);
+    if st.arm == Arm::Fresh {
+        st.fresh.heat.add(&runs, most);
+    }
+    // What auto's sample asks for is not what users do.
+    if st.racing.is_some() {
+        return;
+    }
     st.usage.fold(&runs, &tokens);
-    st.unsaved += tokens.iter().copied().max().unwrap_or(0);
+    st.unsaved += most;
     if st.unsaved >= 1024 {
         st.unsaved = 0;
         write(&format!("expert-use-v1-{}", st.id), &st.usage);
@@ -1951,7 +1990,7 @@ pub fn after_request(g: &mut Graph) -> bool {
         served(know_rates(g, st, room));
         let (rooms, costs) = ([room], st.costs());
         let p = st.problem(&rows, &rooms);
-        let want = p.solve(st.arm, &costs);
+        let want = stay_put(&st.held, p.solve(st.arm, &costs));
         let may = st.steps >= st.still || only_fills(&st.held, &want.rows, &rows);
         if may && plan::repays(&p, &costs, &st.held, &want.rows, st.upload_bps) {
             // Of several moves in a row the first one's start is what the
@@ -1974,9 +2013,19 @@ pub fn after_request(g: &mut Graph) -> bool {
 pub(super) fn follow(g: &Graph) {
     let Some(pool) = pool_of(g) else { return };
     let mut slot = lock(g);
-    let Some(st) = slot.as_mut().filter(|s| s.racing.is_none() && !s.rates.is_empty()) else { return };
+    let Some(st) = slot.as_mut().filter(|s| !s.rates.is_empty()) else { return };
+    // This arm is what it does while it runs, so auto times it moving.
+    if st.arm == Arm::Fresh {
+        refresh(&pool, st);
+    }
+    if st.racing.is_some() {
+        return;
+    }
     st.steps += 1;
     st.pace.step(Instant::now());
+    if st.arm == Arm::Fresh {
+        return;
+    }
     let every = plan::HALF_LIFE as u64 / 16;
     if !(st.steps >= 16 && st.steps.is_power_of_two() || st.steps.is_multiple_of(every)) || st.upload_bps <= 0.0 {
         return;
@@ -1996,6 +2045,84 @@ pub(super) fn follow(g: &Graph) {
             st.held[i] = None;
         }
     }
+}
+
+/// [`follow`] under [`Arm::Fresh`]: every few steps, let experts the last
+/// tokens ran take the places of those they did not, where that pays for the
+/// swap. Their bytes travel beside the steps that follow.
+fn refresh(pool: &ExpertPool, st: &mut State) {
+    st.fresh.steps += 1;
+    if !st.fresh.steps.is_multiple_of(fresh::EVERY) {
+        return;
+    }
+    fold(Some(pool), st);
+    let t = st.parts.len();
+    let coming: Vec<(usize, u16)> = st.fresh.sent.iter().flat_map(Sent::coming).collect();
+    let costs = st.costs();
+    let rows: Vec<Option<(Vec<bool>, f64)>> = (t..st.rows.len())
+        .map(|i| {
+            let (r, l) = (&st.rows[i], i - t);
+            let _ = st.held[i].as_ref().filter(|(_, on)| on.len() < r.units)?;
+            let bank = pool.bank(l)?;
+            let m = costs[r.class].mixed;
+            let swap_s = st.fresh.price.swap_s().or_else(|| (st.upload_bps > 0.0).then(|| r.unit_bytes as f64 / st.upload_bps))?;
+            let need = fresh::need(swap_s, (m[2] - m[1]) * r.calls)?;
+            let mut on = vec![false; r.units];
+            bank.experts().into_iter().chain(coming.iter().filter(|(row, _)| *row == l).map(|(_, e)| *e)).for_each(|e| on[usize::from(e)] = true);
+            Some((on, need))
+        })
+        .collect();
+    let swaps = st.fresh.heat.swaps(&rows);
+    land(pool, st, &swaps);
+}
+
+/// Serve the experts on their way, and send those of `swaps`.
+fn land(pool: &ExpertPool, st: &mut State, swaps: &[Swap]) {
+    let before = st.fresh.sent.take();
+    if before.is_none() && swaps.is_empty() {
+        return;
+    }
+    let t = st.parts.len();
+    let there: Vec<usize> = before.iter().flat_map(Sent::rows).collect();
+    let timed = (!swaps.is_empty() && st.fresh.price.due()).then(|| {
+        let _ = Device::sync(&st.device);
+        Instant::now()
+    });
+    let (lost, sent) = on_stream(st.stream, || pool.exchange_later(before, swaps));
+    if let (Some(from), Some(sent)) = (timed, &sent) {
+        let _ = Device::sync(&st.device);
+        st.fresh.price.saw(sent.len(), from.elapsed().as_secs_f64());
+        if crate::trace::on("place") {
+            eprintln!("[place] {} experts sent in {:.2} ms, {:.2} ms each lately", sent.len(), from.elapsed().as_secs_f64() * 1e3, st.fresh.price.swap_s().unwrap_or(0.0) * 1e3);
+        }
+    }
+    let coming: Vec<(usize, u16)> = sent.iter().flat_map(Sent::coming).collect();
+    for l in there {
+        // Those that are leaving again are named until others have landed.
+        if let (Some((_, on)), Some(bank)) = (&mut st.held[t + l], pool.bank(l))
+            && coming.iter().all(|(row, _)| *row != l)
+        {
+            *on = bank.experts();
+        }
+    }
+    lost.into_iter().for_each(|l| st.held[t + l] = None);
+    st.fresh.sent = sent;
+}
+
+/// `plan` with the experts that are in its split rows now, where as many are:
+/// under [`Arm::Fresh`] who fills them is for the last tokens to say.
+fn stay_put(held: &Held, mut plan: Plan) -> Plan {
+    if plan.arm == Arm::Fresh {
+        for (want, held) in plan.rows.iter_mut().zip(held) {
+            if let (Some(w), Some(h)) = (want.as_mut(), held)
+                && w.0 == h.0
+                && w.1.len() == h.1.len()
+            {
+                *w = h.clone();
+            }
+        }
+    }
+    plan
 }
 
 /// [`after_request`] for a watcher that calls it every few seconds: does
@@ -2106,6 +2233,7 @@ pub(super) fn make_room(g: &Graph, ctx: usize) {
     grow(g, st, ctx);
     let Some(room) = st.room().filter(|r| st.held_bytes() > *r) else { return };
     let need = st.held_bytes() - room;
+    land(&pool, st, &[]);
     send_home(st, &pool, need);
     eprintln!("[mummu] placement: a {ctx}-token context needs the room, experts went home");
     st.say();
@@ -2353,6 +2481,91 @@ mod tests {
         near(g);
     }
 
+    /// Experts that change places every few steps, their bytes on the way
+    /// beside the recorded steps, answer as the model does with none on the
+    /// card; and they take no more of the card the longer it goes on.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    #[cfg(feature = "cuda")]
+    fn gpu_experts_that_follow_the_tokens_change_no_answer() {
+        use crate::capture::StaticDecode as _;
+        use burn::tensor::TensorData;
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        let id = format!("fresh-place-{}", std::process::id());
+        let path = Toy::routed().endless().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+        let g = &mut stored.graph;
+        let all: u64 = {
+            let mut m = crate::disk::Stored::open_gguf(&path, &host).expect("the toy loads");
+            place(&mut m.graph, &format!("{id}-all"), &card).expect("placed");
+            held(&m.graph).expect("placed")
+        };
+        place_within(g, &id, &card, all * 9 / 10).expect("placed");
+        g.static_on.store(true, Ordering::Relaxed);
+        let pool = pool_of(g).expect("it routes");
+        let units = pool.routed_len(0);
+        // The trunk on the card and `on` of every row's experts, whatever a
+        // toy's rates say of it.
+        let split = |g: &mut Graph, on: usize| {
+            with(g, |g, st| {
+                st.cross_s = 1e-12;
+                for r in &mut st.rates {
+                    r.mixed = [1e-6, 1e-6, 1e-3];
+                }
+                let t = st.parts.len();
+                let part = |r: &Row| if r.levels.is_empty() { vec![0] } else { vec![r.levels[0].id] };
+                let rows: Held = st.rows.iter().enumerate().map(|(i, r)| Some((0, if i < t { part(r) } else { (0..on as u16).collect() })).filter(|(_, e)| !e.is_empty())).collect();
+                settle(g, st, Plan { arm: Arm::Fresh, rows, predicted_s: 0.0 }, u64::MAX).expect("room for a toy");
+                st.upload_bps = 1e15;
+            });
+        };
+        let int = crate::backend::int_dtype(&card);
+        let run = |g: &Graph, steps: i32| {
+            let mut st = g.static_state(1, 512, &card);
+            let mut cache = crate::models::CausalLm::new_cache(g);
+            let _ = crate::models::CausalLm::forward(g, &[3, 14, 15], 0, &mut cache, &card).into_data();
+            g.seed_static(&mut st, 0, &cache);
+            let (mut out, mut sets) = (Vec::new(), std::collections::BTreeSet::new());
+            for i in 0..steps {
+                // A token for a while, then another: other experts are asked.
+                let t = Tensor::<2, burn::tensor::Int>::from_data(TensorData::new(vec![i / 24 * 7 % 30], [1, 1]), (&card, int));
+                let p = Tensor::<1, burn::tensor::Int>::from_data(TensorData::new(vec![3 + i], [1]), (&card, int));
+                out.push(g.step_static(&t, &p, &mut st, 512).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back"));
+                sets.insert((0..pool.num_layers()).map(|l| pool.bank(l).map_or(Vec::new(), |b| b.experts())).collect::<Vec<_>>());
+            }
+            (out, sets.len(), st.kept.cuts())
+        };
+        split(g, 0);
+        let (want, _, _) = run(g, 400);
+        split(g, units / 2);
+        let near = |got: &[Vec<f32>]| {
+            for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+                let peak = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+                assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-2 * peak), "step {i}");
+            }
+        };
+        let (got, sets, parts) = run(g, 400);
+        near(&got);
+        assert!(parts > 1, "the steps are recorded in parts: {parts}");
+        assert!(sets > 4, "experts changed places: {sets} sets");
+        let reserved = || (crate::backend::transient_memory(&card).map(|m| m.0), crate::backend::persistent_memory(&card));
+        let _ = Device::sync(&card);
+        let before = reserved();
+        for _ in 0..3 {
+            let (got, more, _) = run(g, 400);
+            near(&got);
+            assert!(more > 4, "{more} sets");
+        }
+        let _ = Device::sync(&card);
+        assert_eq!(reserved(), before, "no more of the card");
+        // Whatever comes next finds nobody on the way.
+        let there = with(g, |_, st| {
+            assert!(st.fresh.sent.is_none());
+            st.held[st.parts.len()..].iter().map(|h| h.as_ref().map_or(Vec::new(), |(_, on)| on.clone())).collect::<Vec<_>>()
+        });
+        assert_eq!(there, Some((0..pool.num_layers()).map(|l| pool.bank(l).map_or(Vec::new(), |b| b.experts())).collect()));
+    }
+
     /// Every timed pass over a row starts with the host's caches emptied: the
     /// passes ask for the same experts, a decode between two visits does not
     /// (Qwen3.6-35B was given rows in part that cost more than at home).
@@ -2504,6 +2717,7 @@ mod tests {
             pace: Pace::default(),
             trial: None,
             still: 0,
+            fresh: Fresh::default(),
         }
     }
 
