@@ -201,6 +201,15 @@ impl Reader<'_> {
         Ok(Mix::DeltaNet(net))
     }
 
+    /// The router of layer `l`, once it is known to choose.
+    fn router(&mut self, l: usize, biased: bool, experts: usize, top_k: usize) -> Result<Linear, String> {
+        let name = format!("blk.{l}.ffn_gate_inp.weight");
+        let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+        let bias = biased.then(|| self.src.vector(&format!("blk.{l}.exp_probs_b.bias")).and_then(host)).transpose()?;
+        super::mixture::check_router(&self.src.whose(), l, &self.src.router(&name)?, bias.as_deref(), experts, top_k)?;
+        self.linear(&name)
+    }
+
     fn parts(&mut self, l: usize, layer: &Layer) -> Result<Parts, String> {
         let b = |f: &str| format!("blk.{l}.{f}");
         let e = self.x.hidden;
@@ -226,8 +235,8 @@ impl Reader<'_> {
         let ffn = match layer.ffn {
             FeedForward::Tower { act, bias, .. } if self.x.given => Ffn::Tower { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act },
             FeedForward::Tower { .. } | FeedForward::Unrouted { .. } => return Err(format!("blk.{l} has no router")),
-            FeedForward::Routed { shared, route, .. } => Ffn::Routed {
-                router: self.linear(&b("ffn_gate_inp.weight"))?,
+            FeedForward::Routed { shared, route, experts, top_k, .. } => Ffn::Routed {
+                router: self.router(l, route.biased, experts, top_k)?,
                 shared: shared
                     .iter()
                     .map(|x| Ok::<_, String>((self.mlp(l, "_shexp")?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))

@@ -262,6 +262,12 @@ fn served(t: Toy) -> Graph {
 struct Packed(Made);
 
 impl Weights for Packed {
+    fn whose(&self) -> String {
+        self.0.whose()
+    }
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        self.0.router(name)
+    }
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         use crate::quant::QuantPolicy::Q8;
         let p = self.0.matrix(name)?;

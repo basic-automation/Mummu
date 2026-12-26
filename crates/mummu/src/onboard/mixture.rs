@@ -2,9 +2,17 @@
 //! passes it, a file's header in [`Features::of`] and a pack's manifest in
 //! [`crate::disk`], before a weight is read.
 //!
-//! Every layer, a draft layer too, needs a router that picks some of its
-//! experts for each token, never all of them. Mixtures trained with layers
+//! Every layer, a draft layer too, needs a router that picks at most half of
+//! its experts for each token, and what it picks must be at least as wide as
+//! the experts every token runs beside them. Mixtures trained with layers
 //! without a router ahead of the routed ones are refused as well.
+//!
+//! The router itself is read when the graph is built ([`check_router`]): one
+//! that scores every expert alike, or whose stored bias outweighs any score,
+//! gives every token the same experts. That is as far as weights tell. A
+//! router whose rows differ and still picks the same few experts for every
+//! text shows only in what runs ([`crate::nn::ExpertPool::take_hits`]), and
+//! nothing here looks for one.
 
 use super::features::{Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
@@ -15,12 +23,17 @@ fn dense(whose: &str, why: &str) -> String {
 }
 
 /// What to call the model of a header: its name, and the file it is in.
-fn named(f: &GgufFile) -> String {
+pub(super) fn named(f: &GgufFile) -> String {
     let at = f.path.display();
     match f.get("general.name").and_then(GgufValue::as_str).filter(|n| !n.is_empty()) {
         Some(n) => format!("'{n}' ({at})"),
         None => format!("'{at}'"),
     }
+}
+
+/// The same for a pack.
+pub(crate) fn named_pack(pack: &crate::pack::Pack) -> String {
+    format!("'{}'", pack.dir.display())
 }
 
 /// Is the model `x` read off `f` a mixture?
@@ -29,11 +42,35 @@ fn named(f: &GgufFile) -> String {
 /// It is not; the message names it and the first layer that is not split.
 pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
     let whole = x.blocks().find_map(|(l, layer)| match layer.ffn {
-        FeedForward::Routed { experts, top_k, .. } if top_k < experts => None,
-        FeedForward::Routed { experts, .. } => Some(format!("the router of blk.{l} picks all {experts} experts for every token")),
+        FeedForward::Routed { experts, top_k, .. } if 2 * top_k > experts => {
+            Some(format!("the router of blk.{l} picks {top_k} of {experts} experts for every token, more than half"))
+        }
+        FeedForward::Routed { width, top_k, shared, .. } => shared
+            .filter(|s| s.width > top_k * width)
+            .map(|s| format!("every token runs {} neurons of blk.{l}, its router picks only {}", s.width, top_k * width)),
         FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
     });
     whole.map_or(Ok(()), |why| Err(dense(&named(f), &why)))
+}
+
+/// Can the router of `blk.{l}` in `whose` model choose? `rows`: its matrix, a
+/// row an expert; `bias`: what is added to every token's scores.
+///
+/// # Errors
+/// It gives every token the same experts, whatever the token.
+pub(super) fn check_router(whose: &str, l: usize, rows: &[f32], bias: Option<&[f32]>, experts: usize, top_k: usize) -> Result<(), String> {
+    let mut each = rows.chunks_exact((rows.len() / experts.max(1)).max(1));
+    let first = each.next();
+    if each.all(|r| Some(r) == first) {
+        return Err(dense(whose, &format!("the router of blk.{l} scores every expert alike, whatever the token")));
+    }
+    // A score is between 0 and 1: none makes up for a bias one lower.
+    let mut order = bias.unwrap_or_default().to_vec();
+    order.sort_by(|a, b| b.total_cmp(a));
+    match order.get(top_k.saturating_sub(1)..=top_k) {
+        Some(&[last, next]) if last - next >= 1.0 => Err(dense(whose, &format!("the bias on blk.{l}'s router picks the same {top_k} experts for every token"))),
+        _ => Ok(()),
+    }
 }
 
 /// Is `pack` one this crate runs, as far as its manifest says? Its header
@@ -48,7 +85,7 @@ pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
 /// A pack of clusters; the message names it.
 pub(crate) fn check_pack(pack: &crate::pack::Pack) -> Result<(), String> {
     match &pack.manifest.ffn_partition {
-        Some(_) => Err(dense(&format!("'{}'", pack.dir.display()), "its neuron clusters have no router, every token runs them all")),
+        Some(_) => Err(dense(&named_pack(pack), "its neuron clusters have no router, every token runs them all")),
         None => Ok(()),
     }
 }

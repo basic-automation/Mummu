@@ -305,6 +305,18 @@ fn blank(entry: &TensorEntry) -> Result<Param<Tensor<2>>, String> {
 }
 
 impl Weights for Fill<'_> {
+    fn whose(&self) -> String {
+        crate::onboard::named_pack(self.pack)
+    }
+
+    /// A pack's matrices are `[in, out]`.
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        let entry = self.entry(name)?;
+        let v = self.pack.read_f32(entry)?;
+        let out = entry.shape.last().copied().unwrap_or(1).max(1);
+        Ok((0..out).flat_map(|e| v.iter().copied().skip(e).step_by(out)).collect())
+    }
+
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         let entry = self.entry(name)?;
         let p = match self.now {

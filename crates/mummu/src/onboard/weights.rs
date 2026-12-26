@@ -21,6 +21,16 @@ pub type Rows = Vec<Vec<Arc<dyn ExpertExec>>>;
 
 /// Weights by GGUF name.
 pub trait Weights {
+    /// What to call the model in a refusal.
+    fn whose(&self) -> String;
+
+    /// The values of the router `name`, a row an expert, wherever the matrix
+    /// itself goes.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`].
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String>;
+
     /// A projection's weight, `[in, out]`.
     ///
     /// # Errors
@@ -221,6 +231,15 @@ impl<'a> FileWeights<'a> {
 }
 
 impl Weights for FileWeights<'_> {
+    fn whose(&self) -> String {
+        super::mixture::named(self.f)
+    }
+
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        let (at, _) = self.places.get(name).ok_or_else(|| format!("no model here has a '{name}'"))?;
+        self.f.read_tensor_f32(&self.f.tensors[*at].name).map_err(|e| e.to_string())
+    }
+
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         let ([inp, out], w, blocky) = self.rows(name)?;
         Ok(match w {
@@ -382,6 +401,14 @@ impl Made {
 
 #[cfg(any(test, feature = "toy-models"))]
 impl Weights for Made {
+    fn whose(&self) -> String {
+        "a toy".into()
+    }
+
+    fn router(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        Ok(self.stored(name)?.1)
+    }
+
     fn matrix(&mut self, name: &str) -> Result<Param<Tensor<2>>, String> {
         let (d, v) = self.stored(name)?;
         Ok(self.matrix_of(&v, &d))
