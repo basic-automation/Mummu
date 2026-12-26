@@ -10,7 +10,6 @@ use super::toys::{Toy, write};
 use super::{Graph, Options, onboard_dir, onboard_gguf, onboard_trunk};
 use crate::gguf::GgufFile;
 use crate::models::CausalLm as _;
-use crate::nn::Activation;
 
 const IDS: [u32; 7] = [5, 17, 40, 3, 22, 9, 61];
 
@@ -372,27 +371,22 @@ fn scaled_frequencies_are_the_divisors_they_stand_for() {
     assert!(e.contains("rope_freqs.weight"), "{e}");
 }
 
-/// The three projections of an attention in one matrix, and a gate stacked on
-/// its `up`, load as the parts they are.
+/// The three projections of an attention in one matrix load as the parts they
+/// are.
 #[test]
 fn an_attention_in_one_matrix_loads_as_three() {
     let _path = steady();
     let mut t = Toy::plain();
     t.x.layers.iter_mut().for_each(|l| if let Mixer::Attention(a) = &mut l.mixer { (a.bias, a.k_bias) = (false, false) });
-    // Experts have no such stack: a layer ahead of the routed ones does.
-    t.x.layers[0].ffn = FeedForward::Leading { width: 128, act: Activation::Silu };
     for blocks in [false, true] {
         let mut all = stored(&t);
         for l in 0..t.x.layers.len() {
-            for (whole, parts) in [("attn_qkv", &["attn_q", "attn_k", "attn_v"][..]), ("ffn_up", &["ffn_gate", "ffn_up"])].into_iter().take(2 - l) {
-                let mut take = |f: &str| {
-                    let i = all.iter().position(|(n, ..)| *n == format!("blk.{l}.{f}.weight")).unwrap();
-                    all.remove(i)
-                };
-                let parts: Vec<_> = parts.iter().map(|p| take(p)).collect();
-                let dims = vec![parts[0].1[0], parts.iter().map(|p| p.1[1]).sum()];
-                all.push((format!("blk.{l}.{whole}.weight"), dims, parts.into_iter().flat_map(|p| p.2).collect()));
-            }
+            let parts = ["attn_q", "attn_k", "attn_v"].map(|f| {
+                let i = all.iter().position(|(n, ..)| *n == format!("blk.{l}.{f}.weight")).unwrap();
+                all.remove(i)
+            });
+            let dims = vec![parts[0].1[0], parts.iter().map(|p| p.1[1]).sum()];
+            all.push((format!("blk.{l}.attn_qkv.weight"), dims, parts.into_iter().flat_map(|p| p.2).collect()));
         }
         near("one matrix", &logits(&load(&t.file(blocks))), &logits(&load(&write(t.header(), all, blocks))));
     }
@@ -499,8 +493,6 @@ pub(super) fn folded() -> (Toy, super::toys::Written, super::toys::Written) {
     use crate::nn::hadamard::{HadamardSpec, tiled_to_grouped_host};
     let mut t = Toy::delta();
     t.x.output = Output::Head;
-    // Experts are not folded; a layer ahead of them may be.
-    t.x.layers[0].ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
     let d = t.x.delta.unwrap();
     let block = 32u32;
     let folded: Vec<String> = stored(&t)
@@ -508,7 +500,7 @@ pub(super) fn folded() -> (Toy, super::toys::Written, super::toys::Written) {
         .map(|(n, ..)| n)
         .filter(|n| {
             let field = n.rsplitn(3, '.').nth(1).unwrap_or("");
-            ["attn_q", "attn_v", "attn_output", "attn_qkv", "ssm_out", "ffn_gate", "ffn_up", "ffn_down", "output"].contains(&field)
+            ["attn_q", "attn_v", "attn_output", "attn_qkv", "ssm_out", "output"].contains(&field)
         })
         .collect();
     let mut all = stored(&t);
@@ -1094,30 +1086,98 @@ fn a_dense_model_is_refused_at_every_way_in() {
     not_split(&crate::disk::Stored::open_dir(&dir, &host()).err().expect("refused"));
 }
 
-/// Layers without a router count only ahead of the routed ones, and only while
-/// those are at least as many.
+/// `t` with `experts` of which a router picks `top_k`, in every layer.
+fn picking(mut t: Toy, experts: usize, top_k: usize) -> Toy {
+    for l in t.x.layers.iter_mut().chain(&mut t.x.draft) {
+        if let FeedForward::Routed { experts: e, top_k: k, .. } = &mut l.ffn {
+            (*e, *k) = (experts, top_k);
+        }
+    }
+    t
+}
+
+/// One layer without a router is enough, wherever it is: ahead of the routed
+/// ones, among them, last, or the draft layer.
 #[test]
-fn layers_without_a_router_only_lead() {
-    let lead = |t: &mut Toy, l: usize| t.x.layers[l].ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
-    let of = |t: &Toy| Features::of(&GgufFile::open(&t.file(false)).unwrap());
-    let four = || {
+fn one_layer_without_a_router_refuses_the_model() {
+    let whole = FeedForward::Unrouted { width: 128 };
+    for l in 0..4 {
         let mut t = Toy::routed();
         t.x.layers = vec![t.x.layers[0]; 4];
-        t
-    };
-    for led in [vec![], vec![0], vec![0, 1]] {
-        let mut t = four();
-        led.iter().for_each(|&l| lead(&mut t, l));
-        of(&t).unwrap_or_else(|e| panic!("{led:?}: {e}"));
-        near("it runs", &logits(&t.graph(&host())), &logits(&load(&t.file(false))));
+        t.x.layers[l].ffn = whole;
+        let e = refused(t.header(), stored(&t));
+        not_split(&e);
+        assert!(e.contains(&format!("blk.{l}'s")), "{e}");
     }
-    for led in [vec![1], vec![3], vec![0, 2], vec![0, 1, 2], vec![0, 1, 2, 3]] {
-        let mut t = four();
-        led.iter().for_each(|&l| lead(&mut t, l));
-        not_split(&of(&t).err().expect("refused"));
-    }
-    // The draft layer is a layer.
     let mut t = Toy::delta_draft();
-    t.x.draft.as_mut().unwrap().ffn = FeedForward::Leading { width: 128, act: crate::nn::Activation::Silu };
-    not_split(&of(&t).err().expect("refused"));
+    t.x.draft.as_mut().unwrap().ffn = whole;
+    not_split(&refused(t.header(), stored(&t)));
+}
+
+/// A router that picks every expert for every token picks none: a dense layer
+/// cut in pieces, whether the pieces are one or many, with an expert beside
+/// them or not.
+#[test]
+fn a_router_that_picks_every_expert_is_refused() {
+    for t in Toy::all() {
+        for experts in [1, 4] {
+            let t = picking(t.clone(), experts, experts);
+            let path = t.file(false);
+            for e in [
+                super::open(&path, &host()).err(),
+                crate::disk::Stored::open_gguf(&path, &host()).err(),
+                Features::of(&GgufFile::open(&path).unwrap()).err(),
+            ] {
+                let e = e.expect("refused");
+                not_split(&e);
+                assert!(e.contains(&format!("picks all {experts} experts")), "{}: {e}", t.name);
+            }
+        }
+    }
+    // The draft layer alone, which no header can say.
+    let t = Toy::delta_routed_draft();
+    let path = t.file(false);
+    let f = GgufFile::open(&path).unwrap();
+    let mut x = Features::of(&f).unwrap();
+    super::mixture::check(&x, &f).unwrap();
+    let Some(FeedForward::Routed { experts, top_k, .. }) = x.draft.as_mut().map(|d| &mut d.ffn) else { panic!("a routed draft layer") };
+    *top_k = *experts;
+    not_split(&super::mixture::check(&x, &f).unwrap_err());
+    // The same said by a checkpoint directory's config.json.
+    let t = Toy::routed();
+    let all = config(&t, "").replace(r#""num_experts_per_tok": 2"#, r#""num_experts_per_tok": 4"#);
+    let dir = checkpoint(&t, &all);
+    not_split(&onboard_dir(&dir, &host()).err().expect("refused").to_string());
+    not_split(&onboard_trunk(&dir, &host()).err().expect("refused").to_string());
+    not_split(&crate::disk::Stored::open_dir(&dir, &host()).err().expect("refused"));
+}
+
+/// What a header says about experts makes none: the tensors decide, and a
+/// header that disagrees with them is refused.
+#[test]
+fn a_header_cannot_make_a_dense_model_a_mixture() {
+    for t in Toy::all() {
+        for t in [t.clone().dense(), t.clone().plain_dense()] {
+            let k = |s: &str| format!("{}.{s}", t.arch);
+            let header = t.header().kv_u32(&k("expert_count"), 4).kv_u32(&k("expert_used_count"), 2).kv_u32(&k("expert_feed_forward_length"), 32);
+            not_split(&refused(header, stored(&t)));
+            // Nor does a name an image tower's layers would have.
+            let tower = t.header().kv_str("general.type", "mmproj");
+            not_split(&refused(tower, stored(&t)));
+        }
+    }
+    let t = Toy::plain().dense();
+    let dir = checkpoint(&t, &config(&t, ""));
+    assert!(onboard_dir(&dir, &host()).is_err() && onboard_trunk(&dir, &host()).is_err());
+    // Opening a directory only names its tensors: a model is built from
+    // features, and there are none.
+    if let Ok(f) = super::hf::open(&dir, true) {
+        assert!(Features::of(&f).is_err());
+    }
+    // Four experts in the file, and other numbers in its header.
+    let t = Toy::routed();
+    for (experts, top_k) in [(8, 2), (8, 4), (4, 0), (4, 5), (1, 1), (0, 0)] {
+        let told = picking(t.clone(), experts, top_k);
+        refused(told.header(), stored(&t));
+    }
 }

@@ -641,6 +641,33 @@ mod tests {
         crate::partition::partition_pack(&mut pack, &crate::partition::ffn_names(t.x.layers.len()), 2, |_, _| {}).expect("partitions");
         assert!(Pack::open(&dir).unwrap().manifest.ffn_partition.is_some());
         refused(&dir, true);
+        // The clusters taken out of the manifest by hand: still the dense
+        // tensors the header names.
+        pack.manifest.ffn_partition = None;
+        pack.save_manifest().unwrap();
+        refused(&dir, false);
+        // The header of a mixture over them: no expert has a weight.
+        std::fs::copy(import(&Toy::plain().file(false)).join("header.gguf"), dir.join("header.gguf")).unwrap();
+        assert!(Stored::open_pack(&dir, "dense-pack", &host).is_err());
+        assert!(Stored::read_pack(&dir, &host, &|_| Precision::F32, Remote::None).is_err());
+
+        // A router that picks every expert, in a pack.
+        let mut t = Toy::routed();
+        for l in &mut t.x.layers {
+            if let crate::onboard::features::FeedForward::Routed { experts, top_k, .. } = &mut l.ffn {
+                *top_k = *experts;
+            }
+        }
+        let file = t.file(false);
+        refused(&import(&file), false);
+        // A real mixture opens until spans without a router are put on it.
+        let file = Toy::routed().file(false);
+        let dir = import(&file);
+        Stored::open_pack(&dir, "routed-pack", &host).expect("a mixture opens");
+        let mut pack = Pack::open(&dir).unwrap();
+        pack.manifest.ffn_partition = Some(crate::pack::FfnPartition::default());
+        pack.save_manifest().unwrap();
+        refused(&dir, true);
     }
 
     /// `g` gives `reference`'s logits bit for bit. The host's kernels race

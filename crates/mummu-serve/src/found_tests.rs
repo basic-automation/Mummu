@@ -115,13 +115,15 @@ struct Make {
     /// Its ordinary tokens in the opposite order.
     reversed: bool,
     pooling: Option<u32>,
-    /// Its feed-forward layers whole instead of 4 experts of which 2 run.
+    /// Its feed-forward layers whole instead of in 4 experts.
     dense: bool,
+    /// How many of 4 experts run, says its header; 0: it says nothing.
+    top_k: u32,
 }
 
 impl Make {
     const fn seeded(seed: u64) -> Self {
-        Self { seed, reversed: false, pooling: None, dense: false }
+        Self { seed, reversed: false, pooling: None, dense: false, top_k: 2 }
     }
 
     fn model(self, arch: &str, template: Option<&str>) -> Vec<u8> {
@@ -153,8 +155,8 @@ impl Make {
             .strs("tokenizer.ggml.tokens", &tokens)
             .ints("tokenizer.ggml.token_type", &types)
             .strs("tokenizer.ggml.merges", &[]);
-        if !self.dense {
-            g = g.int(&k("expert_count"), 4).int(&k("expert_used_count"), 2);
+        if self.top_k > 0 {
+            g = g.int(&k("expert_count"), 4).int(&k("expert_used_count"), self.top_k);
         }
         if let Some(t) = template {
             g = g.str("tokenizer.chat_template", t);
@@ -351,20 +353,21 @@ async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
 }
 
 /// A dense model is never served: neither found in the folder nor put under a
-/// name of the catalogue's, and the client is told why.
+/// name of the catalogue's, nor called a mixture by its header, nor cut into
+/// experts that all run; and the client is told why.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dense_model_is_listed_as_refused_and_never_answers() {
     let f = Folder::new("dense").await;
-    let bytes = Make { dense: true, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
-    let names = ["olmoe-1b-7b-0125-instruct-q4km", "whole"];
-    names.iter().for_each(|n| f.put(n, &bytes));
+    let of = |dense, top_k| Make { dense, top_k, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
+    let names = ["olmoe-1b-7b-0125-instruct-q4km", "whole", "claims", "every"];
+    names.iter().zip([of(true, 0), of(true, 0), of(true, 2), of(false, 4)]).for_each(|(n, bytes)| f.put(n, &bytes));
     let loads = test_support::loads();
     let why = "must be converted to a mixture of experts first";
     let (_, listed) = native("/api/models", None).await;
     let listed: Value = serde_json::from_str(&listed).expect("json");
-    for (i, name) in names.into_iter().enumerate() {
-        assert_eq!(listed["refused"][i]["name"], name, "{listed}");
-        assert!(listed["refused"][i]["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
+    for name in names {
+        let said = listed["refused"].as_array().and_then(|r| r.iter().find(|r| r["name"] == name)).unwrap_or_else(|| panic!("{name} in {listed}"));
+        assert!(said["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
         for (status, e) in [
             native("/api/chat", Some(ask(name))).await,
             ollama("/api/chat", Some(ask(name))).await,
