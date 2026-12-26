@@ -59,14 +59,82 @@ pub(crate) fn assert_same(a: &[f32], b: &[f32], what: &str) {
     }
 }
 
+/// Between the samples of a tune, outside what is timed: what `pool`'s
+/// threads and this one hold free goes back once 256 MiB have come on top of
+/// what was left the last time. Kokoro's tune used 250 MiB and held 1.5 GB
+/// (2026-12-26).
+pub(crate) fn tidy(pool: Option<&rayon::ThreadPool>) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LEFT: AtomicU64 = AtomicU64::new(0);
+    if own_pages().is_some_and(|n| n > LEFT.load(Relaxed) + (256 << 20)) {
+        if let Some(p) = pool {
+            p.broadcast(|_| empty_heap());
+        }
+        give_back();
+        LEFT.store(own_pages().unwrap_or(0), Relaxed);
+    }
+}
+
+/// Gives the pages of what this thread's heap holds free back to the system.
+/// glibc's threads have heaps of their own, up to 64 MiB each, and
+/// `malloc_trim` leaves the free end of every one but the main thread's as it
+/// is: 16 threads kept 375 MiB. So the thread takes its free blocks, says
+/// their pages are not needed, and frees them again. Changes no setting;
+/// nothing elsewhere, where allocators return pages by themselves.
+pub(crate) fn empty_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        /// Below every threshold from which a block is a mapping of its own:
+        /// freeing one of those would raise that threshold.
+        const BLOCK: usize = 120 << 10;
+        /// Blocks in a row whose pages were never touched: the end.
+        const FRESH: usize = 8;
+        // SAFETY: a plain query.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        let mut held: Vec<*mut libc::c_void> = Vec::with_capacity(4096);
+        let mut fresh = 0;
+        while held.len() < held.capacity() && fresh < FRESH {
+            // SAFETY: a block of this function's own until it frees it; the
+            // whole pages inside it hold nothing anybody reads.
+            unsafe {
+                let p = libc::malloc(BLOCK);
+                if p.is_null() {
+                    break;
+                }
+                held.push(p);
+                let skip = p.cast::<u8>().align_offset(page);
+                let len = BLOCK.saturating_sub(skip) / page * page;
+                let inside = p.cast::<u8>().wrapping_add(skip).cast::<libc::c_void>();
+                let mut there = 0u8;
+                if len == 0 || libc::mincore(inside, page, &raw mut there) != 0 || there & 1 == 0 {
+                    fresh += 1;
+                } else {
+                    fresh = 0;
+                    libc::madvise(inside, len, libc::MADV_DONTNEED);
+                }
+            }
+        }
+        // SAFETY: each came from `malloc` above and is freed once.
+        held.into_iter().for_each(|p| unsafe { libc::free(p) });
+    }
+}
+
+/// Resident bytes that are no file's, where `/proc` says.
+fn own_pages() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = s.lines().find(|l| l.starts_with("RssAnon:"))?;
+    Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
+}
+
 /// Hands the C allocator's free blocks back to the system: after a model or
 /// a copy of one is dropped, which [`keep_large_blocks`] would keep, and
 /// after a load. Changes no setting of the allocator, which is the app's.
 pub fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: takes a plain integer and locks internally.
-    unsafe {
-        libc::malloc_trim(0);
+    {
+        empty_heap();
+        unsafe { libc::malloc_trim(0) };
     }
     #[cfg(target_os = "android")]
     {
@@ -90,5 +158,38 @@ pub fn give_back() {
         unsafe {
             malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+mod tests {
+    /// Threads that freed what they used hold next to nothing afterwards,
+    /// and their heaps still work.
+    #[test]
+    fn a_threads_heap_gives_its_pages_back() {
+        std::thread::spawn(|| {
+            // One block of `n` MiB written and its pages in memory.
+            let fill = |n: usize| (0..n * 16).map(|i| vec![i as u8; 64 << 10]).collect::<Vec<_>>();
+            let resident = |v: &[(usize, usize)]| -> usize {
+                v.iter()
+                    .filter(|(at, _)| {
+                        let mut there = 0u8;
+                        // SAFETY: only asks whether the page is in memory;
+                        // an address that is no longer mapped is an error.
+                        unsafe { libc::mincore((at + 8192 & !4095) as *mut libc::c_void, 4096, &raw mut there) == 0 && there & 1 == 1 }
+                    })
+                    .count()
+            };
+            let used = fill(24);
+            let at: Vec<(usize, usize)> = used.iter().map(|b| (b.as_ptr() as usize, b.len())).collect();
+            assert_eq!(resident(&at), at.len());
+            drop(used);
+            super::empty_heap();
+            assert!(resident(&at) * 10 < at.len(), "{} of {} blocks still in memory", resident(&at), at.len());
+            let again = fill(24);
+            assert!(again.iter().enumerate().all(|(i, b)| b.iter().all(|v| *v == i as u8)));
+        })
+        .join()
+        .unwrap();
     }
 }
