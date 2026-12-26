@@ -63,6 +63,11 @@ pub trait CausalLm {
         let _ = self.forward(new_ids, past, cache, device);
     }
 
+    /// Tokens of a prompt the drivers hand over at once.
+    fn prompt_piece(&self) -> usize {
+        crate::decode::prefill_chunk_len()
+    }
+
     /// [`Self::forward`] with logits for **every** position of `new_ids`:
     /// `[new_ids.len(), vocab]`, row `i` predicting the token after
     /// `new_ids[i]`. What speculative decoding verifies a draft window with
@@ -409,6 +414,7 @@ where
     let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
     let len = prompt_ids.len();
     let mut recorder = reuse.map(|r| r.recorder(len, crate::decode::prefill_chunk_len(), &cache));
+    let piece = crate::reuse::prompt_piece(model, recorder.as_ref());
     let out = crate::decode::generate_loop_from(
         |ids, past, need_logits| {
             let (ids, past) = crate::reuse::first_piece(model, recorder.as_mut(), ids, past, len, &mut cache, device);
@@ -427,6 +433,7 @@ where
         },
         prompt_ids,
         start,
+        piece,
         max_tokens,
         opts,
         |id| model.is_eos(id),
@@ -435,7 +442,7 @@ where
     )
     .await;
     if let (Some(store), Some(r)) = (reuse, recorder) {
-        store.keep(prompt_ids, r.points);
+        store.keep(prompt_ids, r.points());
     }
     out
 }

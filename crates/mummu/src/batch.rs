@@ -323,7 +323,6 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
         })?;
         // The prompt, on the ordinary path, in the same chunks as
         // `generate_loop`'s prefill.
-        let chunk = prefill_chunk_len();
         // A hit still to be judged runs the prompt three times over: not
         // while other sequences wait on this one.
         let resumed = reuse
@@ -331,7 +330,10 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             .and_then(|r| r.resume_for(model, prompt_ids, &self.device));
         let mut done = resumed.as_ref().map_or(0, |r| r.at);
         let mut cache = resumed.map_or_else(|| model.new_cache(), |r| r.cache);
-        let mut recorder = reuse.map(|r| r.recorder(prompt_len, chunk, &cache));
+        let mut recorder = reuse.map(|r| r.recorder(prompt_len, prefill_chunk_len(), &cache));
+        // Alone, in the widest pieces the model takes; with others in the
+        // batch, in the usual ones.
+        let chunk = if self.seqs.is_empty() { crate::reuse::prompt_piece(model, recorder.as_ref()) } else { prefill_chunk_len() };
         let mut logits = None;
         while done < prompt_len {
             if abandoned() {
@@ -351,7 +353,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             }
         }
         if let (Some(store), Some(r)) = (reuse, recorder) {
-            store.keep(prompt_ids, r.points);
+            store.keep(prompt_ids, r.points());
         }
         let logits = logits.expect("a non-empty prompt");
         self.secured(model, |b| {

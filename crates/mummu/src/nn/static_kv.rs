@@ -457,6 +457,16 @@ pub fn copy_of<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
     copy
 }
 
+/// `t` in a buffer of its own size, for a view that outlives what it was cut
+/// from. Written into a new buffer, not multiplied by one: a fused step may
+/// put its result where its input was, and a joined window laid out column by
+/// column let it, so the "copy" kept the whole joined buffer (2026-12-25).
+#[must_use]
+pub fn own<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+    let dims = t.dims();
+    Tensor::zeros(dims, (&t.device(), t.dtype())).slice_assign(dims.map(|n| 0..n), t)
+}
+
 /// Overwrite the leading rows of `dst` (along dim 0) with `src`, in place.
 ///
 /// `dst` keeps its buffer, which is what a captured graph recorded and reads

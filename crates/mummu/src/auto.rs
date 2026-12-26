@@ -517,6 +517,9 @@ thread_local! {
     static SPEED_GIVEN_UP: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
     /// Relative PPL loss of the picks so far this tune (vs the reference).
     static QUALITY_USED: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+    /// The setting the search running now has judged and found faster last:
+    /// what is left of it when its time is up ([`knob_limit`]).
+    static PROVEN: std::cell::Cell<Option<Proven>> = const { std::cell::Cell::new(None) };
     /// The least time a knob has for its search ([`knob_limit`]).
     static KNOB_LIMIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::from_secs(120)) };
     /// What this tune may lose: what the model's other choices leave
@@ -526,10 +529,25 @@ thread_local! {
     static INCUMBENT_S: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
 }
 
-/// A knob whose search takes longer stays at its default, and that is saved:
+/// A setting a search took, and what the picks so far cost and gain with it.
+#[derive(Clone, Copy)]
+struct Proven {
+    setting: usize,
+    loss: f64,
+    given_up: f64,
+    incumbent_s: f64,
+}
+
+/// `setting` won in a search, `loss` with everything before it.
+fn proven(setting: usize, loss: f64) {
+    PROVEN.set(Some(Proven { setting, loss, given_up: SPEED_GIVEN_UP.get(), incumbent_s: INCUMBENT_S.get() }));
+}
+
+/// A knob whose search takes longer keeps the best setting it has proven, or
+/// its default, and that is saved:
 /// one slow race (kernels built anew for every token) must not keep the
 /// knobs after it from theirs. A race that is interrupted starts over, and its
-/// time counts on; the default it is then left at is as provisional as a pick
+/// time counts on; what it is then left at is as provisional as a pick
 /// from a loaded machine. A search judges and races each of a few
 /// settings on a handful of samples, so the time goes with a sample's, `run_s`.
 fn knob_limit(run_s: f64) -> std::time::Duration {
@@ -827,6 +845,7 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
             // show a prefill arm's gain); quality tied or better.
             cur = s;
             cur_loss = loss.unwrap_or(cur_loss);
+            proven(cur, cur_loss.0);
             continue;
         }
         let (tc, t) = match race(m, knob, cur, s, inside) {
@@ -885,6 +904,7 @@ fn search_knob_among<M: AutoModel>(m: &mut M, knob: usize, settings: std::ops::R
             if !inside {
                 INCUMBENT_S.with(|c| c.set(t));
             }
+            proven(cur, cur_loss.0);
         } else if s == first && t >= tc {
             break; // the mildest step buys nothing: skip the family
         } else if order == JudgeOrder::RaceFirst {
@@ -1216,7 +1236,8 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             let hint = hints.iter().find(|(n, _)| *n == k.name).map(|(_, s)| *s);
             let before = if i == settled.len() { spent } else { 0.0 };
             let limit = knob_limit(run_s);
-            let so_far = (SPEED_GIVEN_UP.get(), INCUMBENT_S.get());
+            let default = Proven { setting: 0, loss: QUALITY_USED.get(), given_up: SPEED_GIVEN_UP.get(), incumbent_s: INCUMBENT_S.get() };
+            PROVEN.set(None);
             let t = std::time::Instant::now();
             let search = std::panic::AssertUnwindSafe(|| {
                 crate::init::within(limit.saturating_sub(std::time::Duration::from_secs_f64(before)), || search_knob_from(m, i, k.settings, &base, order, hint))
@@ -1234,13 +1255,16 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
                 // One that kept being interrupted had no whole race: only so far.
                 carried |= before > 0.0;
                 let how_long = if before > 0.0 { " for now" } else { "" };
-                eprintln!("[mummu] {}: its race took over {:.0} s; it stays at its default{how_long}", k.name, limit.as_secs_f64());
+                // The setting it was at is not judged, but one before it may be.
+                let kept = PROVEN.take().unwrap_or(default);
+                let at = if kept.setting == 0 { "stays at its default".into() } else { format!("keeps the best it had proven, {}", m.describe_knob(i, kept.setting)) };
+                eprintln!("[mummu] {}: its race took over {:.0} s; it {at}{how_long}", k.name, limit.as_secs_f64());
                 // It ended anywhere, also with every knob exact for a moment.
-                picks.iter().chain([&0]).enumerate().for_each(|(j, s)| m.set_knob(j, *s));
-                // What it had found is not kept: nor what that cost and gained.
-                SPEED_GIVEN_UP.set(so_far.0);
-                INCUMBENT_S.set(so_far.1);
-                0
+                picks.iter().chain([&kept.setting]).enumerate().for_each(|(j, s)| m.set_knob(j, *s));
+                QUALITY_USED.set(kept.loss);
+                SPEED_GIVEN_UP.set(kept.given_up);
+                INCUMBENT_S.set(kept.incumbent_s);
+                kept.setting
             }
         };
         if trace {
@@ -3328,6 +3352,11 @@ pub(crate) fn background_cancel(id: &str) -> Option<crate::init::Stop> {
     background().lock().ok()?.pending.remove(id)
 }
 
+/// Is this [`crate::init`]'s tuning thread?
+pub(crate) fn in_background() -> bool {
+    BG_POOL.with(|p| p.borrow().is_some())
+}
+
 pub(crate) fn with_background_pool<T>(pool: Arc<rayon::ThreadPool>, f: impl FnOnce() -> T) -> T {
     BG_POOL.with(|p| *p.borrow_mut() = Some(pool));
     let r = f();
@@ -3860,7 +3889,7 @@ mod knob_tests {
                 crate::init::checkpoint();
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            let ms = if self.set[1] == 1 { 1 } else { [24, 12, 6][self.set[0] + self.set[2]] };
+            let ms = [24, 12, 6][self.set[0] + self.set[2]] / if self.set[1] == 1 { 3 } else { 1 };
             std::thread::sleep(std::time::Duration::from_millis(ms));
             Ok(Output::Logits { rows: vec![1.0, 0.0, 0.0, 1.0], vocab: 2 })
         }
@@ -3876,19 +3905,20 @@ mod knob_tests {
         }
     }
 
-    /// A race that does not end leaves its knob at the default, saved so, and
-    /// the knobs after it get theirs.
+    /// A race that does not end leaves its knob at the best setting it had
+    /// proven, saved so, and the knobs after it get theirs. (Gemma 3 4B lost a
+    /// three times faster prompt to the default.)
     #[test]
     fn an_endless_race_does_not_hold_up_the_others() {
         KNOB_LIMIT.set(std::time::Duration::from_millis(3000));
         let mut m = Endless { id: "endless-race", set: [0; 3] };
         LOAD.set(Some(0.0));
         PROVISIONAL.set(false);
-        assert_eq!(tune_knobs(&mut m).unwrap(), [1, 0, 1]);
-        assert_eq!(m.set, [1, 0, 1]);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [1, 1, 1]);
+        assert_eq!(m.set, [1, 1, 1]);
         assert!(!PROVISIONAL.take(), "for good");
         let t = std::time::Instant::now();
-        assert_eq!(tune_knobs(&mut Endless { id: "endless-race", set: [0; 3] }).unwrap(), [1, 0, 1], "saved");
+        assert_eq!(tune_knobs(&mut Endless { id: "endless-race", set: [0; 3] }).unwrap(), [1, 1, 1], "saved");
         assert!(t.elapsed() < std::time::Duration::from_millis(3000), "not raced again");
     }
 
@@ -3911,7 +3941,7 @@ mod knob_tests {
                 break p.unwrap();
             }
         };
-        assert_eq!(picks, [1, 0, 1]);
+        assert_eq!((picks[0], picks[2]), (1, 1));
         assert!(turns > 1, "it was interrupted");
         assert!(PROVISIONAL.take(), "not for good");
     }

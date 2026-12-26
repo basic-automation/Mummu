@@ -361,7 +361,7 @@ impl State {
     /// Bytes that have to stay free beside the weights now: the guard, and
     /// what requests have not taken of their reserve yet.
     fn keep_free(&self) -> Option<u64> {
-        let (total, free) = card()?;
+        let (total, free) = card_without_kept()?;
         let used_since = if self.settled == 0 { 0 } else { self.settled.saturating_sub(free + self.held_bytes()) };
         Some(total / GUARD_SHARE + self.beside + self.reserved().saturating_sub(used_since))
     }
@@ -391,7 +391,7 @@ impl State {
         if self.hosted() {
             return Some(0);
         }
-        Some((card()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
+        Some((card_without_kept()?.1 + self.held_bytes()).saturating_sub(self.keep_free()?))
     }
 
     /// The room weights may arrive in: the least of the last [`SETTLED`].
@@ -455,6 +455,12 @@ impl State {
 /// (Qwen4-35B). What is to be counted is handed back first ([`crate::backend::return_memory`]).
 fn card() -> Option<(u64, u64)> {
     crate::vram::memory().map(|m| (m.total, m.free))
+}
+
+/// [`card`] were every kept state dropped ([`drop_kept`]). Counted as part of
+/// a request's memory, they ate the reserve and the next long prompt failed.
+fn card_without_kept() -> Option<(u64, u64)> {
+    card().map(|(total, free)| (total, free + crate::reuse::kept_bytes(true)))
 }
 
 /// The run device as [`Devices`].
@@ -1775,8 +1781,8 @@ pub(crate) fn short_of_memory(e: &str) -> bool {
 }
 
 /// An allocation failed inside a forward: prompt pieces no wider than the
-/// plan's from here on, or where they were not, experts go home, the ones that
-/// cost least to lose, until a page of every size fits again. `false`: none is
+/// plan's from here on, or where they were not, kept states go, then experts,
+/// the ones that cost least to lose, until a page of every size fits again. `false`: none is
 /// left to send. The room stays free for the requests that follow.
 pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let mut slot = lock(g);
@@ -1788,6 +1794,11 @@ pub(super) fn make_room_after_failure(g: &Graph) -> bool {
         return true;
     }
     let need = pages(&st.device).max(1);
+    let free = || card().map_or(0, |c| c.1);
+    let before = free();
+    if drop_kept(st, true, |_| free() < before + need) && free() >= before + need {
+        return true;
+    }
     st.reserve += need;
     // Whatever was on its way may be among what failed, and says so only to
     // a queue whose errors are gone: those rows go home unread.
@@ -1801,6 +1812,31 @@ pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let sent = pool_of(g).is_some_and(|pool| send_home(st, &pool, need));
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
     sent
+}
+
+/// Kept states go before weights do: without one a chat's next prompt is read
+/// again, without an expert every token is slower. They go oldest first while
+/// `short` says so. Whether any went.
+fn drop_kept(st: &State, newest: bool, short: impl Fn(&State) -> bool) -> bool {
+    let mut any = false;
+    while short(st) && crate::reuse::drop_oldest(newest) {
+        any = true;
+        crate::backend::return_memory(&st.device);
+        on_stream(st.stream, || crate::backend::return_memory(&st.device));
+    }
+    any
+}
+
+/// Do the weights and every kept state fit beside the reserve?
+fn beside_kept(st: &State) -> bool {
+    st.room().is_some_and(|r| st.held_bytes() + crate::reuse::kept_bytes(true) <= r)
+}
+
+/// Do the weights and the kept states that can go ([`crate::reuse::kept_bytes`])
+/// hold more than the card has room for?
+fn too_full(st: &State, newest: bool) -> bool {
+    let kept = crate::reuse::kept_bytes(newest);
+    kept > 0 && st.room().is_some_and(|r| st.held_bytes() + kept > r)
 }
 
 /// Drop the device copies of the experts that cost least to lose, `need`
@@ -2231,6 +2267,10 @@ pub fn before_request(g: &mut Graph, ctx: usize, beside: u64) -> bool {
         st.clean += 1;
         grow(g, st, ctx);
         fit_piece(g, st, true);
+        // The state used last stays: this request may go on from it.
+        if st.racing.is_none() {
+            drop_kept(st, false, |st| too_full(st, false));
+        }
         let before = trunk_held(st);
         if let Some(room) = st.room().filter(|r| st.racing.is_none() && st.held_bytes() > *r) {
             give_back(g, st, room);
@@ -2260,7 +2300,8 @@ fn reserve_for(g: &Graph, st: &State, piece: usize) -> (u64, Seen) {
 }
 
 /// Read prompts in the widest pieces up to auto's pick whose reserve fits
-/// beside the weights, so that a narrower piece goes before any weight does.
+/// beside the weights and the kept states, so that a wider piece goes before
+/// any of those does.
 /// Never narrower than the plan's own. `widen`: no request is running, and
 /// the piece may grow back; the reserve changes in the same step.
 fn fit_piece(g: &Graph, st: &mut State, widen: bool) {
@@ -2272,7 +2313,7 @@ fn fit_piece(g: &Graph, st: &mut State, widen: bool) {
     for p in wider_pieces().filter(|p| *p <= st.wide && (widen || *p <= was)).chain([plans]) {
         st.piece = p;
         (st.reserve, st.seen) = if p == was { (reserve, seen) } else { reserve_for(g, st, p) };
-        if st.room().is_some_and(|r| st.held_bytes() <= r) {
+        if beside_kept(st) {
             break;
         }
     }
@@ -2294,7 +2335,7 @@ pub(crate) fn widest(g: &Graph) -> Option<usize> {
     let had = st.reserve;
     let fits = wider_pieces().find(|&p| {
         st.reserve = if p == st.piece { had } else { reserve_for(g, st, p).0 };
-        st.room().is_some_and(|r| st.held_bytes() <= r)
+        beside_kept(st)
     });
     st.reserve = had;
     Some(fits.unwrap_or_else(|| st.piece.min(widest_piece())))
@@ -2319,13 +2360,14 @@ pub(crate) fn fed(g: &Graph) -> Option<usize> {
 /// [`before_request`] from inside a forward, where only experts can move:
 /// the trunk's state for this request is on its devices already.
 pub(super) fn make_room(g: &Graph, ctx: usize) {
-    if ctx <= IDLE_CTX {
-        return;
-    }
     let mut slot = lock(g);
-    let (Some(st), Some(pool)) = (slot.as_mut(), pool_of(g)) else { return };
+    let Some(st) = slot.as_mut() else { return };
     grow(g, st, ctx);
     fit_piece(g, st, false);
+    if st.racing.is_none() && drop_kept(st, true, |st| too_full(st, true)) {
+        eprintln!("[mummu] placement: a {ctx}-token context needs the room, kept prompts were dropped");
+    }
+    let Some(pool) = pool_of(g).filter(|_| ctx > IDLE_CTX) else { return };
     let Some(room) = st.room().filter(|r| st.held_bytes() > *r) else { return };
     let need = st.held_bytes() - room;
     land(&pool, st, &[]);
@@ -3040,6 +3082,7 @@ mod memory_tests {
         let narrow = logits(g);
         assert_eq!(feed(g, 2048), Some(2048));
         assert_eq!(g.piece_within(4096, 0, u64::MAX), 2048);
+        assert_eq!(g.prompt_piece(), 2048, "what the drivers hand over");
         let peak = narrow.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(logits(g).iter().zip(&narrow).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
         // The weights alone fit: the piece gives way, no weight does.
@@ -3057,6 +3100,7 @@ mod memory_tests {
         assert!(make_room_after_failure(g));
         before_request(g, 64, 0);
         assert_eq!(piece(g), Some(widest_piece()), "it ran out of memory once");
+        assert_eq!(g.prompt_piece(), widest_piece());
         assert_eq!(lock(g).as_ref().expect("placed").held, held);
     }
 

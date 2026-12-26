@@ -589,6 +589,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
     let start = resumed.as_ref().map_or(0, |r| r.at);
     let mut dynamic = Some(resumed.map_or_else(|| model.new_cache(), |r| r.cache));
     let mut recorder = reuse.map(|r| r.recorder(prompt_len, crate::decode::prefill_chunk_len(), dynamic.as_ref().expect("set")));
+    let piece = crate::reuse::prompt_piece(model, recorder.as_ref());
     // What the last replay left in the input buffers: its own argmax and
     // the next position ([`feed_forward`]). A step that is asked for just
     // that has nothing to upload.
@@ -614,7 +615,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
                 if past + ids.len() == prompt_len
                     && let (Some(store), Some(r)) = (reuse, recorder.take())
                 {
-                    store.keep(prompt_ids, r.points);
+                    store.keep(prompt_ids, r.points());
                 }
             }
             return out.map(Into::into);
@@ -739,6 +740,7 @@ for left in (0..TRIES).rev() {
         step,
         prompt_ids,
         start,
+        piece,
         max_tokens,
         opts,
         |id| model.is_eos(id),

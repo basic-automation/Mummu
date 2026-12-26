@@ -4,7 +4,7 @@
 //! first line is the warm-up, the rest are timed — the same protocol as Tang's
 //! `kokoro_bench` (load, first-sentence latency, RTF = synth s / audio s).
 //! Precision, int8 calibration and threads are Mummu's own choice
-//! ([`Kokoro::load`] tunes once per machine and caches it).
+//! (tuned once per machine, before the first run, and cached).
 //!
 //! Every sentence is timed `KOKORO_REPS` times (default 1), round by round.
 //! The last line, `TTS_JSON {...}`, has the fields `bench/llama-tts-bench.cpp`
@@ -48,7 +48,7 @@ fn main() {
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(Path::new(&a[1]), &device)).expect("load");
     // `KOKORO_VOCODER=default|variant`: force the vocoder either way
     // (otherwise Mummu's own choice); the variant brings its cleanup chain.
     match std::env::var("KOKORO_VOCODER").as_deref() {
