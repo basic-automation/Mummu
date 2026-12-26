@@ -614,7 +614,7 @@ pub async fn generate_reusing<M: StaticDecode + Sync>(
                 if past + ids.len() == prompt_len
                     && let (Some(store), Some(r)) = (reuse, recorder.take())
                 {
-                    store.keep(prompt_ids, r.points);
+                    store.keep(prompt_ids, r.points());
                 }
             }
             return out.map(Into::into);

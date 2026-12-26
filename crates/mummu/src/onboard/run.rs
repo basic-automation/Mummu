@@ -129,9 +129,11 @@ impl SpecCache for GraphCache {
                         + d.host_conv.as_ref().map_or(0, |v| 4 * v.len() as u64)
                         + d.host_state.as_ref().map_or(0, |v| 4 * v.len() as u64)
                 }
-                _ => 0,
+                NodeState::Index(ix) => ix.bytes(),
+                NodeState::Ple(p) => p.conv.as_ref().map_or(0, |c| 4 * c.history().len() as u64),
             })
-            .sum()
+            .sum::<u64>()
+            + self.tap.as_ref().map_or(0, tensor_bytes)
     }
 
     fn snapshot(&self) -> Self {
@@ -154,7 +156,9 @@ impl SpecCache for GraphCache {
                     }),
                 })
                 .collect(),
-            tap: self.tap.clone(),
+            // The rows of the forward just run, for a drafter that has read
+            // them: what goes on from here runs a forward of its own first.
+            tap: None,
             host: Arc::clone(&self.host),
         }
     }
@@ -1961,6 +1965,53 @@ mod chunk_tests {
             }
         }
         assert!(routed > 1, "{routed} toys have routed experts");
+    }
+
+    /// What a prompt leaves on the card is its state, not the rows it was
+    /// made from: a state that is a view of a piece's rows holds all of them
+    /// for as long as it is kept.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_kept_state_holds_no_more_than_itself() {
+        use crate::spec::SpecCache as _;
+        let device = crate::backend::cuda_device();
+        let used = || {
+            device.sync().expect("the card answers");
+            crate::backend::transient_in_use(&device).expect("the allocator says")
+        };
+        let ids = ids(400);
+        let mut bad = Vec::new();
+        for t in crate::onboard::toys::Toy::all() {
+            let g = t.graph(&device);
+            if !g.advances_in_pieces() {
+                continue;
+            }
+            // In one piece, and with a second that goes on from the first.
+            for piece in [400, 200] {
+                let run = |c: &mut super::GraphCache| drop(host(g.run_pieces(&ids, 0, c, &device, &Until::Logits, piece).ok().expect("logits")));
+                run(&mut g.fresh_cache());
+                let before = used();
+                let mut c = g.fresh_cache();
+                run(&mut c);
+                // As a chat is kept: a snapshot, the cache itself gone.
+                c = c.snapshot();
+                let (held, says) = (used() - before, c.bytes());
+                eprintln!("{} in pieces of {piece}: {held} bytes held, the state is {says}", t.name);
+                let mut last = used();
+                for i in 0..c.states.len() {
+                    let kind = g.state[i];
+                    c.states[i] = super::NodeState::fresh(kind);
+                    let now = used();
+                    eprintln!("  state {i} {kind:?}: {} bytes", last.saturating_sub(now));
+                    last = now;
+                }
+                if held >= says + says / 4 {
+                    bad.push((t.name, piece, held, says));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "held for a state of: {bad:?}");
     }
 
     /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token

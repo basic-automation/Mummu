@@ -103,7 +103,7 @@ fn mean(v: &[SpeechScore]) -> SpeechScore {
 #[ignore = "needs kokoro-v1_0.pth, a voice and a Whisper checkpoint"]
 fn speech_gate_is_sensitive() {
     let w = asr().expect("a Whisper checkpoint (MUMMU_WHISPER_DIR)");
-    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let set = speech_set();
     let synth = |m: &Kokoro, seed: Option<u64>| -> Vec<Vec<f32>> {
@@ -214,7 +214,7 @@ fn speech_gate_is_sensitive() {
 #[ignore = "needs kokoro-v1_0.pth, a voice, a Whisper checkpoint and the kokoro-v1 asset"]
 fn vocoder_variant_after_int8() {
     let w = asr().expect("a Whisper checkpoint (MUMMU_WHISPER_DIR)");
-    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
     let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
     let set = speech_set();
     let synth = |m: &Kokoro| -> Vec<Vec<f32>> {

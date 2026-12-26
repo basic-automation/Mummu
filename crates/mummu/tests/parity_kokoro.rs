@@ -87,7 +87,7 @@ fn kokoro_matches_pytorch_fp32() {
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &device)).expect("load");
     // Mummu's own choice (`mummu::auto`); `MUMMU_AUTO=off` for the plain
     // fp32 diagnostic. Compared before the output stage (it changes the
     // level) and on the default vocoder: the fine-tuned variant is a
@@ -197,7 +197,7 @@ fn kokoro_matches_pytorch_fp32() {
 #[test]
 #[ignore = "needs kokoro-v1_0.pth + golden files"]
 fn kokoro_experts_alone_match_grouped() {
-    let mut model = Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device()).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(&env("MUMMU_KOKORO_PTH"), &mummu::backend::cpu_device())).expect("load");
     // As in `kokoro_matches_pytorch_fp32`: before the output stage (it
     // changes the level, which would swamp the SNR) and on the default
     // vocoder (the fine-tuned variant is a different waveform).
