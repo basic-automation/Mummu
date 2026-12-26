@@ -181,39 +181,39 @@ impl Reference<'_> {
                     let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!() };
                     conv.forward(x(0), *kernel, c)
                 }
-                Block::Ffn(p) if !p.pool.has_whole(p.layer) => {
-                    let x = flat(x(0));
-                    let [n, d] = x.dims();
-                    let v: Vec<f32> = x.into_data().convert::<f32>().try_into_vec().unwrap();
-                    row(Tensor::from_data(TensorData::new(p.pool.home(p.layer, 0).run(&v, n, d), [n, d]), (device, crate::backend::float_dtype(device))))
-                }
-                Block::Ffn(p) => {
-                    let whole = p.pool.whole_weights(p.layer).expect("a dense layer keeps its whole weights");
-                    row(swiglu(&whole, flat(x(0)), p.pool.whole_folds(p.layer).as_ref()))
-                }
-                Block::Routed(r) => {
+                Block::Experts(p) => {
                     let h = flat(x(0));
-                    let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
-                    let width = h.dims()[1];
+                    let [n, width] = h.dims();
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
-                    let mut sum = vec![0f32; all.len()];
-                    for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
-                        let at = |r: &i32| usize::try_from(*r).unwrap() * width;
-                        let mine: Vec<f32> = rows.iter().flat_map(|r| all[at(r)..at(r) + width].iter().copied()).collect();
-                        let out = r.pool.home(r.layer, e).run(&mine, rows.len(), width);
-                        for ((r, w), out) in rows.iter().zip(weights).zip(out.chunks_exact(width)) {
-                            sum[at(r)..at(r) + width].iter_mut().zip(out).for_each(|(s, o)| *s += w * o);
+                    let always = p.pool.always(p.layer);
+                    let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
+                    let mut y = p.routed.as_ref().map(|r| {
+                        let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
+                        let mut sum = vec![0f32; all.len()];
+                        for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
+                            let at = |r: &i32| usize::try_from(*r).unwrap() * width;
+                            let mine: Vec<f32> = rows.iter().flat_map(|r| all[at(r)..at(r) + width].iter().copied()).collect();
+                            let out = p.pool.home(p.layer, e).run(&mine, rows.len(), width);
+                            for ((r, w), out) in rows.iter().zip(weights).zip(out.chunks_exact(width)) {
+                                sum[at(r)..at(r) + width].iter_mut().zip(out).for_each(|(s, o)| *s += w * o);
+                            }
                         }
+                        back(sum)
+                    });
+                    if p.routed.is_none() && always.is_empty() {
+                        y = Some(back(p.pool.home(p.layer, 0).run(&all, n, width)));
                     }
-                    let mut y = Tensor::<2>::from_data(TensorData::new(sum, [h.dims()[0], width]), (device, crate::backend::float_dtype(device)));
-                    if let Some(whole) = r.pool.whole_weights(r.layer) {
-                        let mut shared = swiglu(&whole, h.clone(), None);
-                        if let Some(gate) = &r.shared_gate {
-                            shared = shared.mul(activation::sigmoid(h.matmul(gate.val().reshape([width, 1]))));
+                    for a in &always {
+                        let mut out = swiglu(&a.weights, h.clone(), a.folds.as_ref());
+                        if let Some(gate) = &a.gate {
+                            out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
                         }
-                        y = y.add(shared);
+                        y = Some(match y {
+                            Some(y) => y.add(out),
+                            None => out,
+                        });
                     }
-                    row(y)
+                    row(y.expect("a layer has experts"))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

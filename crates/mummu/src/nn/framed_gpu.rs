@@ -52,6 +52,11 @@ const PLUS: u32 = 4;
 const PAIR: u32 = 8;
 /// or [`Activation::GeluTanh`].
 const TANH: u32 = 16;
+/// The product times the first value beside it (in the bias's place), ahead
+/// of [`PLUS`].
+const SCALE: u32 = 32;
+/// A router of one column answers its sigmoid, not a choice.
+const SIGMOID: u32 = 64;
 
 /// What `act` adds to [`PAIR`]; `None`: no kernel here has it.
 const fn gate_bits(act: Activation) -> Option<u32> {
@@ -181,6 +186,55 @@ pub fn param(p: &Param<Tensor<2>>, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
     }
     let y = super::linear::project_param(normed(norm, x), p);
     added(y, plus)
+}
+
+/// Can [`always`] run `a` in framed launches on `device`?
+#[must_use]
+pub fn always_fits(a: &super::AlwaysOn, device: &Device) -> bool {
+    let w = &a.weights;
+    a.folds.is_none() && gated(w.act) && all_fit(&[&w.gate, &w.up], device) && fits(&w.down, device) && a.gate.as_ref().is_none_or(|g| g.val().device() == *device)
+}
+
+/// `plus + s · expert(n)` for a decode row `x [1, in]` over `n = norm(x)`,
+/// `s` the sigmoid of `n ·` its gate (1 without one): one launch for `s` and
+/// two for the expert. Where they do not fit ([`always_fits`]) the same in
+/// separate ones.
+#[must_use]
+pub fn always(a: &super::AlwaysOn, x: Tensor<2>, norm: Option<&RmsNorm>, plus: Option<Tensor<2>>) -> Tensor<2> {
+    let (w, device) = (&a.weights, x.device());
+    if !one_f32_row(&x) || !always_fits(a, &device) {
+        return added(a.run(normed(norm, x)), plus);
+    }
+    let Some(gate) = &a.gate else { return swiglu([&w.gate, &w.up, &w.down], w.act, x, norm, plus) };
+    let inp = x.dims()[1];
+    let (gamma, eps) = gamma_of(norm, inp).unzip();
+    let ([gamma, ..], has) = frame(&x, gamma, None, None);
+    let s = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
+        x.clone().into_dispatch(),
+        gate.val().cast(FloatDType::F32).reshape([inp, 1]).into_dispatch(),
+        gamma.into_dispatch(),
+        eps.unwrap_or(0.0),
+        has | SIGMOID,
+        1,
+        false,
+    ));
+    let bits = gate_bits(w.act).expect("always_fits");
+    let [g, u, d] = [&w.gate, &w.up, &w.down].map(|p| blocks(p, &device).expect("always_fits"));
+    let mid = if norm.is_some() { product(&g, Some((&u, bits)), x, norm, None, None) } else { super::linear::swiglu_param(x, &w.gate, &w.up, w.act) };
+    let (words, code, out, _) = d.parts();
+    let ([gamma, scale, plus], has) = frame(&mid, None, Some(s.reshape([2])), plus);
+    Tensor::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_row(
+        mid.into_dispatch(),
+        words.clone().into_dispatch(),
+        words.into_dispatch(),
+        gamma.into_dispatch(),
+        scale.into_dispatch(),
+        plus.into_dispatch(),
+        0.0,
+        [code, code],
+        has & !BIAS | SCALE,
+        out,
+    ))
 }
 
 /// `plus + (act(n · gate) ⊙ (n · up)) · down` over `n = norm(x)`.
@@ -391,7 +445,8 @@ pub trait FramedGpuOps: Backend {
         outs: [usize; 3],
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>);
     /// The router's choice for one row, `[1, 2k]`: weights, then ids. `w
-    /// [in, experts]` f32.
+    /// [in, experts]` f32. With [`SIGMOID`], `k` and `experts` 1: the weight
+    /// is the product's sigmoid.
     #[allow(clippy::too_many_arguments)]
     fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self>;
     /// One product of the `k` experts in `route` over their stacked weights:
@@ -427,7 +482,7 @@ pub trait FramedGpuOps: Backend {
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
-    use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, TANH};
+    use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, SCALE, SIGMOID, TANH};
     use crate::nn::GELU_TANH;
     use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Cold, Like};
@@ -858,6 +913,9 @@ mod cube_impl {
             if comptime!(has & PAIR != 0) {
                 y = act(y, has) * (plane_sum(acc[1]) / by);
             }
+            if comptime!(has & SCALE != 0) {
+                y *= bias[0];
+            }
             if comptime!(has & BIAS != 0) {
                 y += bias[row];
             }
@@ -1213,32 +1271,38 @@ mod cube_impl {
                 for o in 0..p_n {
                     y += sums[o * wide + i];
                 }
-                p[i] = y / by;
+                y /= by;
+                if comptime!(has & SIGMOID != 0) {
+                    y = 1.0f32 / (1.0f32 + f32::exp(-y));
+                }
+                p[i] = y;
                 i += 32;
             }
         }
         // Each of its lanes owns experts lane, lane + 32, …
         if plane == 0 {
-            let mut m = f32::new(-3.0e38f32);
-            let mut i = lane;
-            while i < ne_u {
-                m = f32::max(m, p[i]);
-                i += 32;
-            }
-            let top = plane_max(m);
-            let mut sum = 0.0f32;
-            let mut i = lane;
-            while i < ne_u {
-                let e = f32::exp(p[i] - top);
-                p[i] = e;
-                sum += e;
-                i += 32;
-            }
-            let total = plane_sum(sum);
-            let mut i = lane;
-            while i < ne_u {
-                p[i] = p[i] / total;
-                i += 32;
+            if comptime!(has & SIGMOID == 0) {
+                let mut m = f32::new(-3.0e38f32);
+                let mut i = lane;
+                while i < ne_u {
+                    m = f32::max(m, p[i]);
+                    i += 32;
+                }
+                let top = plane_max(m);
+                let mut sum = 0.0f32;
+                let mut i = lane;
+                while i < ne_u {
+                    let e = f32::exp(p[i] - top);
+                    p[i] = e;
+                    sum += e;
+                    i += 32;
+                }
+                let total = plane_sum(sum);
+                let mut i = lane;
+                while i < ne_u {
+                    p[i] = p[i] / total;
+                    i += 32;
+                }
             }
             let mut kept = 0.0f32;
             let mut picked = Array::<f32>::new(kk);
@@ -1398,6 +1462,9 @@ mod cube_impl {
                     words(0, n);
                     if has & PAIR != 0 {
                         words(1, n);
+                    }
+                    if has & SCALE != 0 {
+                        long(&aux[0], 1, "scale");
                     }
                     for (bit, t) in [(BIAS, &aux[0]), (PLUS, &aux[1])] {
                         if has & bit != 0 {

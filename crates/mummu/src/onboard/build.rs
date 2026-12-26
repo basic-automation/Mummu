@@ -12,12 +12,12 @@ use burn::tensor::Tensor;
 
 use super::features::{Attention, CROSS_NORM, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
 use super::moe::PlainMlp;
-use super::ir::{AttnKind, Block, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PartFfn, PleNode, Rope, RoutedFfn, Slot, StateKind, Tag};
+use super::ir::{AttnKind, Block, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, Routed, Slot, StateKind, Tag};
 use super::weights::Weights;
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
-use crate::nn::{Activation, Conv, ConvSpec, ExpertPool, GatedDeltaNet, GqaAttention, LayerInput, LayerRows, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
+use crate::nn::{Activation, Conv, ConvSpec, GatedDeltaNet, GqaAttention, LayerInput, LayerRows, Pad, ShortConv, ShortConvConfig, SwiGluMlp};
 
 /// A norm of either kind.
 #[derive(Clone)]
@@ -53,12 +53,13 @@ enum Mix {
 }
 
 /// A layer's feed-forward part, loaded: the whole of a dense one, or a
-/// router (and the bias on its choice) with the expert every token shares.
+/// router (and the bias on its choice) with the experts every token runs, each
+/// with its gate.
 #[derive(Clone)]
 enum Ffn {
     Dense(SwiGluMlp),
     Plain(PlainMlp),
-    Routed { router: Linear, shared: Option<SwiGluMlp>, gate: Option<Param<Tensor<1>>>, bias: Option<Param<Tensor<1>>> },
+    Routed { router: Linear, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Param<Tensor<1>>> },
 }
 
 #[derive(Clone)]
@@ -230,9 +231,11 @@ impl Reader<'_> {
             FeedForward::Plain { act, bias, .. } => Ffn::Plain(PlainMlp { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act }),
             FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
-                shared: shared.map(|_| self.mlp(l, "_shexp", Activation::Silu)).transpose()?,
+                shared: shared
+                    .iter()
+                    .map(|x| Ok::<_, String>((self.mlp(l, "_shexp", Activation::Silu)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
+                    .collect::<Result<_, _>>()?,
                 bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
-                gate: shared.filter(|s| s.gated).map(|_| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?,
             },
         };
         let ngram = layer
@@ -300,7 +303,7 @@ impl<'a> Write<'a> {
     }
 
     fn push(&mut self, block: Block, inputs: &[Slot], output: Slot, tag: impl FnOnce() -> Tag) {
-        let origin = if matches!(block, Block::Ffn(_)) { Origin::Partitioned { score: 1.0 } } else { Origin::Exact };
+        let origin = if block.dense().is_some() { Origin::Partitioned { score: 1.0 } } else { Origin::Exact };
         let n = self.g.push(block, inputs, output, origin);
         if self.named {
             let tag = tag();
@@ -632,8 +635,8 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
     for (li, layer) in x.layers.iter().enumerate() {
         let (p, f) = (parts.next().expect("one a block"), ffns.next().expect("one a block"));
         for pass in 1..x.passes {
-            let Block::Ffn(row) = &f else { return Err("a layer run more than once is dense".into()) };
-            w.layer((pass - 1) + li * x.passes, layer, p.clone(), Block::Ffn(PartFfn { pool: Arc::clone(&row.pool), layer: row.layer }), None);
+            let row = f.dense().ok_or("a layer run more than once is dense")?;
+            w.layer((pass - 1) + li * x.passes, layer, p.clone(), Block::Experts(row.clone()), None);
         }
         w.layer(li * x.passes + x.passes - 1, layer, p, f, ngram.as_ref());
     }
@@ -664,7 +667,7 @@ pub fn build(x: &Features, src: &mut dyn Weights) -> Result<Graph, String> {
 }
 
 /// Every block's feed-forward node. The routed layers' experts are the rows
-/// of one pool, each layer's shared expert one more unit of its row; the
+/// of one pool, the experts all its tokens share beside them; the
 /// dense ones become rows of another (the draft layer's of its own: the
 /// trunk's rows are the graph's feed-forward nodes one to one).
 fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Result<Vec<Block>, String> {
@@ -676,17 +679,11 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         Some(&n) if experts.iter().any(|&m| m != n) => return Err(format!("routed layers of {experts:?} experts: one count is implemented (not {n} beside others)")),
         Some(&n) => {
             let rows = src.experts(&routed, n)?;
-            let shared: Vec<SwiGluMlp> = routed.iter().filter_map(|&l| if let Ffn::Routed { shared: Some(m), .. } = &parts[l].ffn { Some(m.clone()) } else { None }).collect();
-            Some(Arc::new(if shared.is_empty() {
-                ExpertPool::new(rows)
-            } else if shared.len() == rows.len() {
-                super::moe::with_shared(rows, &shared)
-            } else {
-                return Err("some routed layers have a shared expert and others have none".into());
-            }))
+            let shared = routed.iter().map(|&l| if let Ffn::Routed { shared, .. } = &parts[l].ffn { shared.clone() } else { Vec::new() }).collect();
+            Some(Arc::new(super::moe::with_shared(rows, shared)))
         }
     };
-    let dense = |range: std::ops::Range<usize>| -> std::vec::IntoIter<PartFfn> {
+    let dense = |range: std::ops::Range<usize>| -> std::vec::IntoIter<ExpertLayer> {
         let (mut mlps, mut folds) = (Vec::new(), Vec::new());
         for l in range {
             if let Ffn::Dense(m) = &parts[l].ffn {
@@ -704,16 +701,17 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
         .iter()
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
-            (Ffn::Dense(_), _) => Ok(Block::Ffn(rows.next().ok_or("one row a dense layer")?)),
-            (Ffn::Plain(_), _) => Ok(Block::Ffn(plain.next().ok_or("one row a plain layer")?)),
-            (Ffn::Routed { router, gate, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Block::Routed(RoutedFfn {
-                router: router.clone(),
-                n_experts: experts,
-                top_k,
-                route: Gate { score: route.score, renormalize: route.renormalize, bias: bias.clone() },
+            (Ffn::Dense(_), _) => Ok(Block::Experts(rows.next().ok_or("one row a dense layer")?)),
+            (Ffn::Plain(_), _) => Ok(Block::Experts(plain.next().ok_or("one row a plain layer")?)),
+            (Ffn::Routed { router, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Block::Experts(ExpertLayer {
                 pool: Arc::clone(pool.as_ref().ok_or("routed layers have a pool")?),
                 layer: routed.iter().position(|&r| r == l).ok_or("a routed layer")?,
-                shared_gate: gate.clone(),
+                routed: Some(Routed {
+                    router: router.clone(),
+                    n_experts: experts,
+                    top_k,
+                    route: Gate { score: route.score, renormalize: route.renormalize, bias: bias.clone() },
+                }),
             })),
             _ => Err("parts follow the layer's features".into()),
         })

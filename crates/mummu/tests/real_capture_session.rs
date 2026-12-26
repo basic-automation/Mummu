@@ -55,7 +55,7 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     let dev = mummu::backend::cuda_device();
     let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
     for n in &g.nodes {
-        if let mummu::onboard::ir::Block::Routed(r) = &n.block {
+        if let Some(r) = n.block.routed() {
             r.pool.set_device_routed(true);
         }
     }
@@ -81,7 +81,7 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
     // some experts of a layer on the card and the others at home.
     mummu::onboard::place::limit(&mut g, 3 << 30);
     let _ = mummu::onboard::place::after_request(&mut g);
-    let pool = g.nodes.iter().find_map(|n| if let mummu::onboard::ir::Block::Routed(r) = &n.block { Some(std::sync::Arc::clone(&r.pool)) } else { None }).expect("OLMoE routes");
+    let pool = g.nodes.iter().find_map(|n| n.block.routed().map(|r| std::sync::Arc::clone(&r.pool))).expect("OLMoE routes");
     for l in 0..pool.num_layers() {
         let on: Vec<u16> = (0..64u16).filter(|e| (usize::from(*e) + l) % 3 > l % 2).collect();
         pool.set_resident(l, if l % 5 == 4 { &[] } else { &on }, &dev).expect("room for part of a layer");
@@ -156,14 +156,14 @@ fn a_routed_step_is_recorded_and_decodes_what_the_ordinary_one_does() {
 #[test]
 #[ignore = "needs a local GGUF (MUMMU_OLMOE_GGUF) + a CUDA card with room for it"]
 fn a_routed_step_in_parts_outlives_moves_between_requests() {
-    use mummu::onboard::{ir::Block, place};
+    use mummu::onboard::place;
     let path = std::env::var("MUMMU_OLMOE_GGUF").expect("set MUMMU_OLMOE_GGUF");
     let dev = mummu::backend::cuda_device();
     let mut g = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load").graph;
     let homes = |g: &Graph, mode: u8| {
         for n in &g.nodes {
-            if let Block::Routed(r) = &n.block {
-                (0..r.n_experts).for_each(|e| r.pool.home(r.layer, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
+            if let Some(r) = n.block.routed() {
+                (0..r.way().n_experts).for_each(|e| r.pool.home(r.layer, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
             }
         }
         // And the trunk's parts there: a plan may leave some home too.
@@ -215,7 +215,7 @@ fn trunk_at_home(g: &Graph, mode: u8) -> usize {
     for n in &g.nodes {
         match &n.block {
             Block::Attn { attn, .. } => attn.visit(&mut v),
-            Block::Routed(r) => r.router.visit(&mut v),
+            Block::Experts(r) => r.routed.iter().for_each(|r| r.router.visit(&mut v)),
             Block::Head(Head::Linear(m)) => m.visit(&mut v),
             _ => {}
         }

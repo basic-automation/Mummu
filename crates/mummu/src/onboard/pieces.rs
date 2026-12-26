@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
 
-use super::ir::{Block, Graph, RoutedFfn, StateKind};
+use super::ir::{Block, ExpertLayer, Graph, StateKind};
 use super::run::{Exec, Slots};
 use super::static_step::{GraphStatic, StaticSteps};
 use crate::capture::{StaticState as _, lock};
@@ -212,19 +212,21 @@ impl Kept {
     }
 }
 
-fn routed_rows(g: &Graph) -> impl Iterator<Item = &RoutedFfn> {
-    g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None })
+fn routed_rows(g: &Graph) -> impl Iterator<Item = &ExpertLayer> {
+    g.nodes.iter().filter_map(|n| n.block.routed())
 }
 
 /// What a recording depends on besides the state's buffers.
 fn identity(g: &Graph) -> (usize, u64, usize) {
     let first = routed_rows(g).next();
-    (std::ptr::from_ref(g) as usize, first.map_or(0, |r| r.pool.moves()), first.map_or(0, |r| r.pool.top_k(r.top_k)))
+    // Of every pool: each count only grows, so the sum tells any change.
+    let moves = g.nodes.iter().map(|n| if let Block::Experts(p) = &n.block { p.pool.moves() } else { 0 }).sum();
+    (std::ptr::from_ref(g) as usize, moves, first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
 }
 
-/// Is the shared expert of `r`, if it has one, on `device`?
-pub(super) fn shared_on(r: &RoutedFfn, device: &Device) -> bool {
-    r.pool.whole_weights(r.layer).map_or(r.shared_gate.is_none(), |w| w.gate.val().device() == *device)
+/// Are the experts every token of `r` runs on `device`?
+pub(super) fn always_on(r: &ExpertLayer, device: &Device) -> bool {
+    r.pool.always(r.layer).iter().all(|a| a.on(device))
 }
 
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
@@ -246,12 +248,13 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
                 return Kind::Recorded;
             }
             match &n.block {
-                Block::Routed(r)
-                    if r.route.plain().is_some()
+                Block::Experts(r)
+                    if r.routed.is_some()
+                        && r.way().route.plain().is_some()
                         && n.device.as_ref().unwrap_or(device) == device
-                        && r.router.weight.val().device() == *device
+                        && r.way().router.weight.val().device() == *device
                         && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
-                        && shared_on(r, device) =>
+                        && always_on(r, device) =>
                 {
                     Kind::Split
                 }
@@ -480,7 +483,7 @@ impl Parts {
                     };
                     logits = left.logits.clone();
                     if let (Some(s), Some(sent)) = (split.as_mut(), &left.routed) {
-                        let Block::Routed(r) = &g.nodes[s.node].block else { unreachable!("a split node routes") };
+                        let r = g.nodes[s.node].block.routed().expect("a split node routes");
                         s.middle(r, sent, device);
                     }
                 }
@@ -585,7 +588,7 @@ impl Parts {
                     }
                 });
                 let table = to.and_then(|n| {
-                    let Block::Routed(r) = &g.nodes[n].block else { unreachable!("a split node routes") };
+                    let r = g.nodes[n].block.routed().expect("a split node routes");
                     r.pool.bank(r.layer).and_then(|b| b.table().cloned())
                 });
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
@@ -597,7 +600,7 @@ impl Parts {
                             let mut slots = slots_of(&reads);
                             if let Some((n, x, here, home)) = &behind {
                                 let node = &g.nodes[*n];
-                                let Block::Routed(r) = &node.block else { unreachable!("a split node routes") };
+                                let r = node.block.routed().expect("a split node routes");
                                 let y = joined(r, x, here.as_ref(), home);
                                 let w = y.dims()[1];
                                 slots[node.output] = Some(y.reshape([1, 1, w]));
@@ -616,7 +619,7 @@ impl Parts {
                     }),
                 );
                 let split = to.map(|node| {
-                    let Block::Routed(r) = &g.nodes[node].block else { unreachable!("a split node routes") };
+                    let r = g.nodes[node].block.routed().expect("a split node routes");
                     let sent = step.output().routed.as_ref().expect("it routed");
                     Split::new(r, node, sent, device)
                 });
@@ -645,7 +648,7 @@ impl Parts {
 /// Route the split layer `node` over `slots`.
 fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) -> Sent {
     let n = &g.nodes[node];
-    let Block::Routed(r) = &n.block else { unreachable!("a split node routes") };
+    let r = n.block.routed().expect("a split node routes");
     let x = slots[n.inputs[0]].clone().expect("slot written");
     let [b, t, e] = x.dims();
     // A buffer of its own: a slot's may be written again by a later piece.
@@ -653,10 +656,10 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
 }
 
 /// `x`, `r`'s input, routed; `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
-fn sent(r: &RoutedFfn, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
-    let k = r.pool.top_k(r.top_k);
-    let norm_topk_prob = r.route.plain().expect("checked by `kinds`");
-    let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.router, x.clone()), k, norm_topk_prob);
+fn sent(r: &ExpertLayer, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
+    let k = r.pool.top_k(r.way().top_k);
+    let norm_topk_prob = r.way().route.plain().expect("checked by `kinds`");
+    let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.way().router, x.clone()), k, norm_topk_prob);
     let here = table.map(|table| {
         // The bank's own table, which an exchange of experts rewrites.
         let e = table.dims()[1];
@@ -668,14 +671,14 @@ fn sent(r: &RoutedFfn, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
     Sent { x, route, here }
 }
 
-/// A split layer's output from both sums, its shared expert's added.
-fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
+/// A split layer's output from both sums, its always-on experts' added.
+fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
     let home = lock(home).clone();
     let sum = match here {
         Some(y) => y.clone().add(home),
         None => home.add_scalar(0.0),
     };
-    super::run::with_shared(r, x.clone(), sum)
+    super::run::with_always(r, x.clone(), Some(sum), true)
 }
 
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
@@ -683,27 +686,19 @@ fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<T
 /// on the card and cut where the host comes in when some are not. The median
 /// of a few passes, `cold` run before each; `None`: no recorded step of this
 /// device holds this row.
-pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
+pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
     let device = xs.first()?.device();
     let bank = r.pool.bank(r.layer);
-    let there = r.route.plain().is_some()
+    let there = r.way().route.plain().is_some()
         && !crate::backend::is_flex(&device)
         && crate::nn::kquant::supported(&device)
-        && r.router.weight.val().device() == device
+        && r.way().router.weight.val().device() == device
         && bank.as_ref().is_none_or(|b| b.native().is_some() && *b.device() == device)
-        && shared_on(r, &device);
+        && always_on(r, &device);
     if !there {
         return None;
     }
-    let r = Arc::new(RoutedFfn {
-        router: r.router.clone(),
-        n_experts: r.n_experts,
-        top_k: r.top_k,
-        route: r.route.clone(),
-        pool: Arc::clone(&r.pool),
-        layer: r.layer,
-        shared_gate: r.shared_gate.clone(),
-    });
+    let r = Arc::new(r.clone());
     let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
     let after = |x: &Tensor<2>, y: Tensor<2>| x.clone().add(y.cast(x.dtype()).mul_scalar(1e-12f32));
     let n = xs.len() as f64;
@@ -727,8 +722,8 @@ pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>], cold: &dyn Fn()) -> Opti
                 let mut y = xs[0].clone().zeros_like();
                 for x in &xs {
                     let s = sent(&r, after(x, y), None);
-                    let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.top_k));
-                    y = super::run::with_shared(&r, s.x, sum);
+                    let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.way().top_k));
+                    y = super::run::with_always(&r, s.x, Some(sum), true);
                 }
                 y
             }),
@@ -787,8 +782,8 @@ fn residents(bank: &crate::nn::residency::RowBank, x: &Tensor<2>, route: &Tensor
 impl Split {
     /// The middle of the split layer `node`, behind the recording that made
     /// `sent`.
-    fn new(r: &RoutedFfn, node: usize, sent: &Sent, device: &Device) -> Self {
-        let k = r.pool.top_k(r.top_k);
+    fn new(r: &ExpertLayer, node: usize, sent: &Sent, device: &Device) -> Self {
+        let k = r.pool.top_k(r.way().top_k);
         let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
             let x = sent.x.clone();
             // Borrowed: these parts outlive a request, and experts sent home
@@ -802,7 +797,7 @@ impl Split {
 
     /// The host's part of a split layer, between the piece that routed and
     /// the one that adds both sums.
-    fn middle(&mut self, r: &RoutedFfn, sent: &Sent, device: &Device) {
+    fn middle(&mut self, r: &ExpertLayer, sent: &Sent, device: &Device) {
         let read = {
             let _s = crate::prof::scope("moe.route");
             Transaction::default().register(sent.route.clone()).register(sent.x.clone()).execute()
