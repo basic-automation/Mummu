@@ -90,6 +90,7 @@ pub struct Profile {
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
     ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
+    awake: super::ways::Beside,
 }
 
 impl Default for Profile {
@@ -108,6 +109,7 @@ impl Default for Profile {
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
             ways: std::sync::Mutex::new(None),
+            awake: super::ways::Beside::default(),
         }
     }
 }
@@ -156,6 +158,12 @@ impl Profile {
     /// to stay what they are.
     pub fn set_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
+    }
+    /// Is the device's queue kept awake while a recorded step stops at the
+    /// host ([`crate::onboard`])?
+    #[must_use]
+    pub fn awake(&self) -> &super::ways::Beside {
+        &self.awake
     }
     /// Does the output layer run in two passes?
     #[must_use]
