@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use burn::module::{Module, Param, ParamId};
+use burn::module::{Param, ParamId};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use crate::decode::{Generated, OnToken, SamplerOptions};
@@ -26,6 +26,7 @@ use crate::nn::ple::PleInput;
 use crate::onboard::features::{Features, Kind};
 use crate::onboard::source::Sources;
 use crate::onboard::weights::{Rows, Weights};
+use crate::onboard::ir::ExpertLayer;
 use crate::onboard::{Block, Graph};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
 use crate::tier::Tier;
@@ -171,11 +172,7 @@ impl Stored {
     pub fn pools(&self) -> Vec<Arc<ExpertPool>> {
         let mut out: Vec<Arc<ExpertPool>> = Vec::new();
         for n in &self.graph.nodes {
-            let p = match &n.block {
-                Block::Ffn(p) => &p.pool,
-                Block::Routed(r) => &r.pool,
-                _ => continue,
-            };
+            let Block::Experts(ExpertLayer { pool: p, .. }) = &n.block else { continue };
             if !out.iter().any(|q| Arc::ptr_eq(p, q)) {
                 out.push(Arc::clone(p));
             }
@@ -209,9 +206,7 @@ impl Drop for Stored {
         }
         for pool in self.pools() {
             for l in 0..pool.num_layers() {
-                if let Some(w) = pool.whole_weights(l) {
-                    w.visit(&mut ids);
-                }
+                pool.always(l).iter().for_each(|a| a.visit(&mut ids));
                 for e in 0..pool.row_len(l) {
                     ids.0.extend(pool.home(l, e).param_ids());
                 }
@@ -387,7 +382,7 @@ impl Weights for Fill<'_> {
                     x.load(l, e, Tier { device: 0, precision }, &host)?
                 }
                 None => {
-                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))? };
+                    let weights = ExpertWeights { gate: blank(entry(0))?, up: blank(entry(1))?, down: blank(entry(2))?, act: crate::nn::Activation::Silu };
                     DeviceExpert::new(weights, host.clone(), Tier { device: 0, precision: Precision::F32 }, 0)
                 }
             }))
@@ -430,7 +425,7 @@ fn cluster_slice(pack: &Pack, layer: usize, proj: usize, clusters: &[usize], lev
 /// or a read that fails.
 pub fn clusters(pack: &Pack, layer: usize, clusters: &[usize], level: Precision, device: &Device) -> Result<ExpertWeights, String> {
     let proj = |p| cluster_slice(pack, layer, p, clusters, level, device).map(Param::from_tensor);
-    Ok(ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)? })
+    Ok(ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu })
 }
 
 /// `(layers, experts per layer)` of a pack that stores experts.
@@ -510,7 +505,7 @@ impl Experts {
             bytes += resident(entry, level);
             Ok(Param::from_tensor(self.pack.tensor::<2>(entry, level, device)?))
         };
-        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)? };
+        let weights = ExpertWeights { gate: proj(0)?, up: proj(1)?, down: proj(2)?, act: crate::nn::Activation::Silu };
         Ok(DeviceExpert::new(weights, device.clone(), tier, bytes))
     }
 }
@@ -806,6 +801,11 @@ mod tests {
         }
     }
 
+    fn vocab_of(g: &crate::onboard::Graph, device: &burn::tensor::Device) -> usize {
+        use crate::models::CausalLm as _;
+        g.forward(&[3], 0, &mut g.new_cache(), device).dims()[1]
+    }
+
     /// Whatever the model, serving it queues the full tune once, and the
     /// next load has it applied to the graph it decodes with.
     #[test]
@@ -826,6 +826,68 @@ mod tests {
             let mut next = load();
             crate::auto::tune_served(&mut next.graph, &id, prompt.clone(), &host, || panic!("{arch}: already tuned")).unwrap();
             assert!(next.graph.pool.read().unwrap().is_some(), "{arch}: applied to the served graph");
+            // And a load after it races nothing, on whatever load it was
+            // tuned: a race on this quiet machine would drop the mark.
+            crate::auto::LOAD.set(Some(0.0));
+            let driver = crate::decode::spec_key(&next.graph, vocab_of(&next.graph, &host), &host);
+            let saved = || -> Vec<(String, String)> {
+                let mut all: Vec<_> = std::fs::read_dir(crate::persist::dir())
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "draft-steps-", "kv-cache-", "knobs-", "prompt-batch-", "specdec-"].iter().any(|k| n.starts_with(k)))
+                    .chain([format!("{driver}-lazyhead")])
+                    .filter_map(|n| Some((n.clone(), crate::persist::read(&n)?)))
+                    .collect();
+                all.sort();
+                all
+            };
+            let marked = |v: &str| v.contains("\"busy\":true") || v.contains(" busy");
+            for (name, v) in saved().into_iter().filter(|(_, v)| !marked(v)) {
+                let v = if v.starts_with('{') { v.replace("\"busy\":false", "\"busy\":true") } else { format!("{v} busy") };
+                crate::persist::write(&name, &v);
+            }
+            let before = saved();
+            assert!(before.len() >= 8, "{arch}: {before:?}");
+            crate::auto::tune_graph(&mut load().graph, &id, prompt.clone(), &host).unwrap();
+            assert_eq!(saved(), before, "{arch}: nothing is raced twice");
+            // An idle server goes over them; stopped, it is as it was.
+            let mut idle = load();
+            let races = crate::auto::tune_served(&mut idle.graph, &id, prompt.clone(), &host, || panic!("{arch}: tuned")).unwrap();
+            let again = races.knobs.expect("choices from a busy machine");
+            assert!(again.ready());
+            assert!(again.run(&mut idle.graph, || true).unwrap().is_none());
+            assert_eq!(saved(), before, "{arch}: stopped before it settled anything");
+            assert!(idle.graph.pool.read().unwrap().is_some(), "{arch}: serves with what it had");
+            // In the middle of it too, wherever that is.
+            static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            for after in [50, 500, 5000] {
+                let found = |g: &crate::onboard::Graph| {
+                    let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
+                    let h = &g.host;
+                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
+                };
+                let was = found(&idle.graph);
+                ASKED.store(after, std::sync::atomic::Ordering::SeqCst);
+                let stop = || ASKED.fetch_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |n| Some(n.saturating_sub(1))) == Ok(0);
+                if again.run(&mut idle.graph, stop).unwrap().is_some() {
+                    break;
+                }
+                assert_eq!(found(&idle.graph), was, "{arch}: stopped after {after} looks");
+            }
+            // Busy again before it was through: that is raced once more.
+            crate::auto::LOAD.set(Some(1.0));
+            assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
+            assert!(again.again() && saved().iter().any(|(_, v)| marked(v)), "{arch}: not final");
+            crate::auto::LOAD.set(Some(0.0));
+            assert!(again.run(&mut idle.graph, || false).unwrap().is_some());
+            assert!(!again.again(), "{arch}: nothing left");
+            let done = saved();
+            // The prompt batch has an idle race of its own.
+            assert!(done.iter().all(|(n, v)| n.starts_with("prompt-batch-") || !marked(v)), "{arch}: {done:?}");
+            let races = crate::auto::tune_served(&mut load().graph, &id, prompt.clone(), &host, || panic!("{arch}: tuned")).unwrap();
+            assert!(races.knobs.is_none(), "{arch}: final");
+            assert_eq!(saved(), done, "{arch}");
+            crate::auto::LOAD.set(None);
         }
     }
 }

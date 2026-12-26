@@ -84,23 +84,23 @@ fn host_row(x: &Tensor<2>) -> Option<Vec<f32>> {
 /// an accelerator where it wins the tiled layer
 /// ([`super::kquant::swiglu_tiled`]), else
 /// [`swiglu_param`] and [`project_param`].
-pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3]) -> Tensor<2> {
+pub fn swiglu_layer(x: Tensor<2>, [gate, up, down]: [&burn::module::Param<Tensor<2>>; 3], act: super::Activation) -> Tensor<2> {
     if !super::refarith::enabled()
         && x.dims()[0] == 1
         && crate::backend::is_flex(&x.device())
         && let (Some(g), Some(u), Some(d)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id), super::kquant::site(&down.id))
         && let Some(row) = host_row(&x)
-        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row)
+        && let Some(y) = super::kquant::experts_step(&[[g, u, d]], &[1.0], &row, act)
     {
         let n = y.len();
         return Tensor::from_data(TensorData::new(y, [1, n]), (&x.device(), DType::F32));
     }
-    if let Some(y) = super::kquant::swiglu_tiled(&x, [gate, up, down]) {
+    if let Some(y) = super::kquant::swiglu_tiled(&x, [gate, up, down], act) {
         return y;
     }
     let acts = {
         let _s = crate::prof::scope("ffn.gate_up");
-        swiglu_param(x, gate, up)
+        swiglu_param(x, gate, up, act)
     };
     let _s = crate::prof::scope("ffn.down");
     project_param(acts, down)
@@ -118,22 +118,59 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
     if let Some(y) = super::float_row::product(&x, &weight) {
         return y;
     }
-    super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| x.matmul(matmul_ready(weight)))
+    super::try_q4s_gemv(&x, &weight).unwrap_or_else(|| product(x, matmul_ready(weight)))
 }
 
-/// `silu(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
+/// `x · w` for float tensors whose rows may have any length. On an
+/// accelerator the backend's tuner may pick a kernel that copies rows by 16
+/// bytes and refuses rows that do not fill them (cubecl 0.11.0-pre.3: an
+/// attention over an odd number of keys, 2026-12-25). Such rows get zeros up
+/// to the next 16 bytes: added to both factors they change nothing, and the
+/// added columns of the result are cut off. A transposed view keeps the rows
+/// it had: [`super::conv::time_major`] lays those out.
+///
+/// An f32 product stays f32 there ([`super::full_gpu`]).
+pub(crate) fn product<const D: usize>(x: Tensor<D>, w: Tensor<D>) -> Tensor<D> {
+    if crate::backend::is_flex(&x.device()) || matches!(w.dtype(), DType::QFloat(_)) {
+        return x.matmul(w);
+    }
+    padded_product(x, w)
+}
+
+/// [`product`] on any device.
+fn padded_product<const D: usize>(x: Tensor<D>, w: Tensor<D>) -> Tensor<D> {
+    let wide = |n: usize, t: &Tensor<D>| n.next_multiple_of((16 / t.dtype().size()).max(1));
+    let (k, n) = (w.dims()[D - 2], w.dims()[D - 1]);
+    let (kp, np) = (wide(k, &x), wide(n, &w));
+    let (x, w) = (zeros_after(x, D - 1, kp - k), zeros_after(zeros_after(w, D - 2, kp - k), D - 1, np - n));
+    let y = if super::full_gpu::applies(&x, &w) { super::full_gpu::product(x, w) } else { x.matmul(w) };
+    if np == n { y } else { y.narrow(D - 1, 0, n) }
+}
+
+/// `t` with `n` zeros after it along `dim`.
+fn zeros_after<const D: usize>(t: Tensor<D>, dim: usize, n: usize) -> Tensor<D> {
+    if n == 0 {
+        return t;
+    }
+    let mut shape = t.dims();
+    shape[dim] = n;
+    let zeros = Tensor::<D>::zeros(shape, (&t.device(), t.dtype()));
+    Tensor::cat(vec![t, zeros], dim)
+}
+
+/// `act(x · gate) ⊙ (x · up)`: one fused kernel when both weights are
 /// accelerator k-quant sites at native precision and `x` is a decode row,
 /// else the two projections and the elementwise tail.
-pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>) -> Tensor<2> {
+pub fn swiglu_param(x: Tensor<2>, gate: &burn::module::Param<Tensor<2>>, up: &burn::module::Param<Tensor<2>>, act: super::Activation) -> Tensor<2> {
     if x.dims()[0] == 1
         && !super::refarith::enabled()
         && let (Some(g), Some(u)) = (super::kquant::site(&gate.id), super::kquant::site(&up.id))
         && let (Some(gw), Some(uw)) = (g.gpu_native(), u.gpu_native())
-        && let Some(y) = gw.swiglu(uw, x.clone())
+        && let Some(y) = gw.swiglu(uw, x.clone(), act)
     {
         return y;
     }
-    crate::flex::elementwise::silu_mul(project_param(x.clone(), gate), project_param(x, up))
+    act.gate(project_param(x.clone(), gate), project_param(x, up))
 }
 
 /// [`project`] against a `Param`: a native k-quant site
@@ -315,3 +352,49 @@ fn native_qmatmul_ok(device: &Device, dtype: DType) -> bool {
     ok
 }
 
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+
+    fn wave(shape: [usize; 4], by: usize, device: &Device) -> Tensor<4> {
+        let n: usize = shape.iter().product();
+        let v: Vec<f32> = (0..n).map(|i| f32_from_usize(i * by % 211) / 105.0 - 1.0).collect();
+        Tensor::<4>::from_data(TensorData::new(v, shape), device)
+    }
+
+    fn worst(a: Tensor<4>, b: Tensor<4>) -> f32 {
+        assert_eq!(a.dims(), b.dims());
+        let v = |t: Tensor<4>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        v(a).iter().zip(&v(b)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn zeros_change_no_product() {
+        let device = crate::backend::cpu_device();
+        for (m, k, n) in [(1, 1, 1), (5, 7, 3), (4, 8, 12), (6, 9, 8), (3, 8, 5)] {
+            let (x, w) = (wave([2, 3, m, k], 37, &device), wave([2, 3, k, n], 53, &device));
+            assert!(worst(padded_product(x.clone(), w.clone()), x.matmul(w)) < 1e-5, "{m} {k} {n}");
+        }
+    }
+
+    /// Attention scores over any number of keys times the values, the way a
+    /// graph makes them, against the CPU.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_products_run_every_row_length() {
+        let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+        for s in [32, 33, 34, 35, 46, 48, 161, 162, 511] {
+            let run = |d: &Device| {
+                let (q, k) = (wave([1, 12, s, 64], 37, d), wave([1, 12, s, 64], 53, d));
+                let probs = burn::tensor::activation::softmax(q.matmul(k.swap_dims(2, 3)).mul_scalar(0.125), 3);
+                product(probs, wave([1, 12, s, 64], 71, d))
+            };
+            let e = worst(run(&host), run(&card));
+            eprintln!("{s} keys: worst error {e:.2e}");
+            // Rounded factors (10 fraction bits) of a mean of values up to 1.
+            assert!(e < 1e-2, "{s} keys: off by {e}");
+        }
+    }
+}

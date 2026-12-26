@@ -18,7 +18,7 @@ fn main() -> Result<(), String> {
     let t = Instant::now();
     match kind {
         "kokoro" => {
-            mummu::models::kokoro::Kokoro::load(&path, &device).map_err(|e| e.to_string())?;
+            mummu::init::tuning_first(|| mummu::models::kokoro::Kokoro::load(&path, &device)).map_err(|e| e.to_string())?;
         }
         "lm" => {
             let mut ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default())?;

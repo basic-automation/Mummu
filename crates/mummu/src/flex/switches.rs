@@ -25,8 +25,9 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge. Setting 2 adds the integer tensor cores (weights as
-//!   their codes, activations as i8 with a scale per 256).
+//!   through the judge. Setting 2 sums 128 terms at a time in f16, setting 3
+//!   adds the integer tensor cores (weights as their codes, activations as i8
+//!   with a scale per 256).
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
@@ -59,10 +60,11 @@ pub const VNNI_LIMIT_DEFAULT: f32 = 0.12;
 /// rows spread each weight tile's unpacking over more products.
 pub const MICRO_BATCH_STEPS: [usize; 4] = [128, 256, 512, 1024];
 
-/// The same on an accelerator: its cache holds a layer's activations up to
-/// some rows, and every piece costs the host another walk of launches.
-/// Longer prompts run in pieces of the last one.
-pub const DEVICE_BATCH_STEPS: [usize; 4] = [512, 1024, 2048, 4096];
+/// The same on an accelerator, where every piece costs the host another walk
+/// of launches. Raced ([`crate::auto::BatchRace`]) up to the widest the free
+/// memory has room for beside a model that is wholly on the card. (512 lost
+/// to 1024 on qwen2.5, LFM2.5 and `OLMoE`.)
+pub const DEVICE_BATCH_STEPS: [usize; 3] = [1024, 2048, 4096];
 
 /// The prompt micro-batch before auto has raced one.
 pub const MICRO_BATCH_DEFAULT: usize = 512;
@@ -81,11 +83,14 @@ pub struct Profile {
     micro_batch: AtomicUsize,
     device_batch: AtomicUsize,
     team: AtomicBool,
+    draft_team: AtomicBool,
     /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
     kv_half_from: AtomicUsize,
+    ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
+    draft_ways: std::sync::Mutex<Option<Arc<super::ways::Ways>>>,
 }
 
 impl Default for Profile {
@@ -99,10 +104,13 @@ impl Default for Profile {
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
             device_batch: AtomicUsize::new(usize::MAX),
             team: AtomicBool::new(false),
+            draft_team: AtomicBool::new(false),
             half_prefill: AtomicU8::new(0),
             gpu_share: AtomicBool::new(false),
             two_pass_head: AtomicBool::new(false),
             kv_half_from: AtomicUsize::new(usize::MAX),
+            ways: std::sync::Mutex::new(None),
+            draft_ways: std::sync::Mutex::new(None),
         }
     }
 }
@@ -140,6 +148,36 @@ impl Profile {
     /// Set [`Self::team`] (auto's pick).
     pub fn set_team(&self, on: bool) {
         self.team.store(on, Ordering::Relaxed);
+    }
+    /// Do the steps that verify a draft run as one region? They are a few
+    /// rows wide, one that decodes a token is one.
+    #[must_use]
+    pub fn draft_team(&self) -> bool {
+        self.draft_team.load(Ordering::Relaxed)
+    }
+    /// Set [`Self::draft_team`] (auto's pick).
+    pub fn set_draft_team(&self, on: bool) {
+        self.draft_team.store(on, Ordering::Relaxed);
+    }
+    /// The ways decode steps choose among as they run ([`super::ways`]);
+    /// `None`: they run on the graph's pool as [`Self::team`] says.
+    #[must_use]
+    pub fn ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::ways`]: once every pick is made, as a race needs its arms
+    /// to stay what they are.
+    pub fn set_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
+        *self.ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
+    }
+    /// [`Self::ways`] of the steps that verify a draft.
+    #[must_use]
+    pub fn draft_ways(&self) -> Option<Arc<super::ways::Ways>> {
+        self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// Set [`Self::draft_ways`].
+    pub fn set_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
+        *self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
     /// Does the output layer run in two passes?
     #[must_use]
@@ -238,8 +276,8 @@ pub fn half_prefill_on() -> bool {
     lossy_prefill() > 0
 }
 
-/// How far that arm may round: 0 not at all, 1 to f16, 2 activations to i8
-/// too ([`crate::nn::tile_int_gpu`]).
+/// How far that arm may round: 0 not at all, else as
+/// [`crate::nn::tile_gpu::Cores::of`] that level says.
 #[must_use]
 pub fn lossy_prefill() -> u8 {
     read(|p| p.half_prefill.load(Ordering::Relaxed), 0)
@@ -342,11 +380,13 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm, 2 the integer one as well.
+/// pick the f16 tensor-core arm, 2 its f16 sums, 3 the integer one as well.
+/// From 1 on the backend's tuner may also round a float product's factors
+/// ([`crate::nn::full_gpu`]).
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 3, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
+    (Knob { name: "gpu-prefill-half".into(), settings: 4, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
@@ -485,14 +525,15 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        // Three settings, each allowing the arms of the one before: the last
+        // Four settings, each allowing the arms of the one before: the last
         // that ties on quality.
         let read = || usize::from(lossy_prefill());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
-        // The integer arm is worse, the f16 one is not: f16.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s == 2)), (1, 1));
-        // Both are worse, however fast: exact.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 1][s], |s| s > 0)), (0, 0));
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (3, 3));
+        // The integer arm is worse, the f16 sums are not; then only f16 is not.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s == 3)), (2, 2));
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s >= 2)), (1, 1));
+        // All are worse, however fast: exact.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 

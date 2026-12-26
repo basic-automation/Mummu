@@ -284,6 +284,12 @@ async fn search(dir: &std::path::Path, rr: &std::path::Path) -> Result<(), Box<d
 - **Model management** — `ModelManager` gives settings UIs the whole lifecycle over a declarative model
   catalog (`registry::ModelSpec`): install with per-chunk download progress, `is_installed`, per-model
   disk usage, and traversal-safe removal; model switching rides `ModelSlot`.
+  Any other model needs no entry: put its GGUF (or its safetensors checkpoint) in
+  `<models folder>/<name>/` and the server lists and serves it as `<name>`, without a rebuild or a
+  restart. Replacing it works the same way, also while it is loaded: move the new file into place whole
+  (a download or `mv`, not a write into the old file). A pack made from the old file is kept as
+  `pack.of-<id>` and used again if that file comes back; delete it to free the space. What it is comes from the file's header, and it is spoken to by its own chat template. A file
+  this runtime cannot run is under `refused` in `/api/models`, with the reason.
 - **GGUF import, end to end** — `mummu::gguf` parses the llama.cpp container (typed, bounded metadata;
   fully validated tensor table) and dequantizes **every storage dtype** (F32/F16/BF16, the legacy
   Q4_0/Q4_1/Q5_0/Q5_1/Q8_0 blocks, and the Q2_K–Q6_K superblocks) to f32; `onboard::open`

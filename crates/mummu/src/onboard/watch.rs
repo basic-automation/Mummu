@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use burn::tensor::Tensor;
 
-use super::ir::RoutedFfn;
+use super::ir::ExpertLayer;
 use crate::gguf::GgufFile;
 
 /// What reached one routed layer while it was watched.
@@ -73,17 +73,18 @@ pub(super) fn instead(layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>> {
     ffn(layer, xt)
 }
 
-/// Keep `xt [rows, width]` and where `r` sends it, when its layer is watched.
+/// Keep `xt [rows, width]` and where `p`'s router sends it, when its layer is watched.
 /// The routing is worked out here as well: the forward may do it on a device.
-pub(super) fn see(r: &RoutedFfn, xt: &Tensor<2>, top_k: usize) {
-    if !SEEN.with(|s| s.borrow().as_ref().is_some_and(|m| m.contains_key(&r.layer))) {
+pub(super) fn see(p: &ExpertLayer, xt: &Tensor<2>, top_k: usize) {
+    if !SEEN.with(|s| s.borrow().as_ref().is_some_and(|m| m.contains_key(&p.layer))) {
         return;
     }
+    let r = p.way();
     let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, xt.clone()), r.n_experts, top_k);
     let x = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("a layer's input read back");
     SEEN.with(|s| {
         let mut s = s.borrow_mut();
-        let Some(rows) = s.as_mut().and_then(|m| m.get_mut(&r.layer)) else { return };
+        let Some(rows) = s.as_mut().and_then(|m| m.get_mut(&p.layer)) else { return };
         rows.width = xt.dims()[1];
         let before = rows.x.len() / rows.width;
         rows.x.extend(x);
@@ -166,7 +167,7 @@ mod tests {
     use super::*;
     use crate::models::CausalLm;
     use crate::onboard::toys::Toy;
-    use crate::onboard::{Block, Options, onboard_gguf};
+    use crate::onboard::{Options, onboard_gguf};
 
     fn swiglu(w: &ExpertFloats, x: &[f32]) -> Vec<f32> {
         let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
@@ -209,12 +210,8 @@ mod tests {
             assert_eq!(seen.keys().copied().collect::<Vec<_>>(), [1], "only the layer asked for");
             let rows = &seen[&1];
             assert_eq!(rows.x.len(), ids.len() * rows.width);
-            let r = g.nodes.iter().find_map(|n| match &n.block {
-                Block::Routed(r) if r.layer == 1 => Some(r),
-                _ => None,
-            });
-            let r = r.expect("a routed layer");
-            assert_eq!(rows.experts.iter().map(Vec::len).sum::<usize>(), ids.len() * r.top_k);
+            let r = g.nodes.iter().filter_map(|n| n.block.routed()).find(|r| r.layer == 1).expect("a routed layer");
+            assert_eq!(rows.experts.iter().map(Vec::len).sum::<usize>(), ids.len() * r.way().top_k);
             let mut sum = vec![0f32; rows.x.len()];
             for (e, mine) in rows.experts.iter().enumerate() {
                 let w = expert_floats(&f, 1, e).expect("its weights");

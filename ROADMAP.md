@@ -1674,7 +1674,9 @@ a benchmark holds/improves its budget; README perf claims link an artifact.
       aspect ratio, and there was no floor on the patch grid (kept — it makes prefill cost
       predictable regardless of camera resolution).
 
-- [x] **Load the vision tower at f16.** *(2026-09-21, done)* Weights are stored at the checkpoint's
+- [x] **Load the vision tower at f16.** *(2026-09-21, done; undone by the shared loader, which
+      computes F16 matrices as f32. The reserve counts them so since 2026-12-24; keeping them f16 on
+      the card belongs in the shared linear path.)* Weights are stored at the checkpoint's
       own precision and widened to f32 at each use, so the reserve is one mmproj file rather than two:
       the 27B went from 23/64 to 27/64 GPU layers at a 9 GiB budget, and decode measured ~1.4 tok/s
       where the f32 tower had it near 0.43 (not a same-session comparison — see the decode-drift note;
@@ -4762,7 +4764,7 @@ gap, each gated by the usual parity + budget discipline:
   tensors; the prerequisite for everything expert-shaped. **Closed 2026-08-03** — OLMoE-1B-7B ported and
   parity-verified vs llama.cpp; the expert-streaming and routed-compute items below now have their
   architecture.
-- **P5 — speculative decoding** (MTP heads / small-model drafts, byte-identical by construction) and
+- **P5 — speculative decoding** (MTP heads / small-model drafts, the plain output up to near ties that a wider pass rounds the other way) and
   **grammar-constrained decoding** (guaranteed-parseable tool calls — worth more to the apps than tok/s).
 - **P6 — NVMe as a third placement tier** (expert streaming; the headline feature) and **planner
   introspection** (`plan`/`doctor` as API).

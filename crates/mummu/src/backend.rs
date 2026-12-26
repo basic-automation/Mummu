@@ -33,7 +33,8 @@ pub fn gpu_device() -> burn::tensor::Device {
 
 /// Settle `CubeCL`'s runtime configuration before any GPU client reads it:
 /// the one discovered from `cubecl.toml` / `burn.toml` and the environment,
-/// with the compiled-kernel cache on and unbounded kernel tuning. Without the cache every process recompiles
+/// with the compiled-kernel cache on, kernel picks shared by size class, and
+/// no bound on a race. Without the cache every process recompiles
 /// each kernel it meets (NVRTC / shader compile), and a prompt length whose
 /// fused kernels this process has not built yet pays that at its first
 /// request: measured 1.5-3 s of time to first token on CUDA for a new
@@ -46,21 +47,30 @@ pub fn configure_runtime() {
         ONCE.call_once(|| {
             use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig};
             use cubecl_runtime::config::autotune::AutotuneLevel;
-            let mut c = CubeClRuntimeConfig::from_current_dir();
-            // Every candidate kernel is timed, none cut short by a bound on
-            // the device's peak rate: computing that bound allocates two
-            // 512 MiB buffers at EVERY tune, its cached value notwithstanding
-            // (cubecl-std `MemoryProbe`). A model that fills the card has no
-            // such room, and the failed allocation is an error on the device
-            // thread (Qwen4-35B-A3B on 16 GB: 20 of them in one short run).
-            // Only the default is replaced: the user's file or environment
-            // keeps its say.
-            if matches!(c.autotune.level, AutotuneLevel::Balanced) {
-                c.autotune.level = AutotuneLevel::Full;
-            }
-            let mut c = c.override_from_env();
+            let mut c = CubeClRuntimeConfig::from_current_dir().override_from_env();
             c.compilation.cache = true;
-            let _ = CubeClRuntimeConfig::try_set(c);
+            // At `Balanced` the tuner files its picks by size class (powers
+            // of two), so a new sentence or prompt length reuses the pick of
+            // its class. It also bounds each race by the device's peak rate,
+            // and computing that bound allocates two 512 MiB buffers at EVERY
+            // tune, its cached value notwithstanding (cubecl-std
+            // `MemoryProbe`). A model that fills the card has no such room,
+            // and the failed allocation is an error on the device thread
+            // (Qwen4-35B-A3B on 16 GB: 20 of them in one short run). `Full`
+            // has no bound, but files every exact length by itself and races
+            // all kernels again for each. CubeCL reads the level for the
+            // classes once and for the bound at each use: let it read
+            // `Balanced` for the first, then leave `Full` for the second.
+            // Only the default is replaced: a level named in the environment
+            // or another one in the user's file keeps its say.
+            let split = matches!(c.autotune.level, AutotuneLevel::Balanced)
+                && std::env::var_os("CUBECL_AUTOTUNE_LEVEL").is_none();
+            let mut unbounded = c.clone();
+            if CubeClRuntimeConfig::try_set(c) && split {
+                cubecl_runtime::tune::anchor(1, None, None, None);
+                unbounded.autotune.level = AutotuneLevel::Full;
+                *CubeClRuntimeConfig::storage().lock() = Some(unbounded.into());
+            }
         });
     }
 }
@@ -542,10 +552,35 @@ fn pin_to(cpus: &[usize]) {
     }
 }
 
-/// CPUs fastest first: by max frequency, then by last-level cache size
-/// (a V-cache CCD beats its twin), then by index. Empty where unreadable.
+/// The CPUs this process may use now (its main thread's affinity: a pool's
+/// threads are pinned to fewer). Empty where unknown.
+#[must_use]
+pub(crate) fn process_cpus() -> Vec<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a zeroed cpu_set_t is valid; the syscall writes at most its size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &raw mut set) == 0 {
+            return (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The CPUs this process may use, fastest first ([`all_cpus_ranked`]): an app
+/// in the background has fewer, and a thread cannot be pinned to the others.
 #[must_use]
 pub fn cpus_ranked() -> Vec<usize> {
+    let (all, mine) = (all_cpus_ranked(), process_cpus());
+    let usable: Vec<usize> = all.iter().copied().filter(|c| mine.contains(c)).collect();
+    if usable.is_empty() { all } else { usable }
+}
+
+/// The machine's CPUs fastest first: by max frequency, then by last-level
+/// cache size (a V-cache CCD beats its twin), then by index. Empty where
+/// unreadable.
+#[must_use]
+pub(crate) fn all_cpus_ranked() -> Vec<usize> {
     let rd = |p: String| std::fs::read_to_string(p).ok();
     let llc = |c: usize| -> u64 {
         (0..8)
@@ -595,8 +630,17 @@ pub fn pinned_pool_with(
     demote: bool,
 ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     let n = if cpus.is_empty() { threads } else { cpus.len() };
+    pool_on(cpus, n, demote)
+}
+
+/// A rayon pool of `threads` workers that share `cpus` (any CPU: empty),
+/// demoted or not ([`pinned_pool_with`]).
+///
+/// # Errors
+/// The pool cannot be built.
+pub(crate) fn pool_on(cpus: Vec<usize>, threads: usize, demote: bool) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(n.max(1))
+        .num_threads(threads.max(1))
         .start_handler(move |_| {
             pin_to(&cpus);
             if demote {
@@ -615,6 +659,18 @@ pub fn demote_current_thread() -> bool {
     let param = libc::sched_param { sched_priority: 0 };
     // SAFETY: pid 0 is the calling thread; `param` is a valid stack local.
     unsafe { libc::sched_setscheduler(0, libc::SCHED_IDLE, &raw const param) == 0 }
+}
+
+/// Is the calling thread in the idle class ([`demote_current_thread`])?
+#[must_use]
+pub(crate) fn demoted() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a plain query about the calling thread.
+    unsafe {
+        libc::sched_getscheduler(0) == libc::SCHED_IDLE
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    false
 }
 
 /// Windows: `BELOW_NORMAL`.
@@ -1282,9 +1338,14 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_vendor = "apple")]
 fn total_ram_bytes() -> Option<u64> {
-    None // macOS et al.: a sysctl query is a P6 follow-up
+    crate::apple::mem_total()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
+fn total_ram_bytes() -> Option<u64> {
+    None
 }
 
 /// The host CPU: logical cores + total RAM.
@@ -1415,9 +1476,23 @@ pub fn tight_memory(device: &burn::tensor::Device) {
     let _ = device;
 }
 
+/// The largest tensor `device`'s allocator cuts out of pages it keeps
+/// ([`tight_memory`]); a larger one is allocated by the driver, which waits
+/// for the device. `None`: not known here.
+#[must_use]
+pub fn largest_slice(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(now) = cuda_client(device).and_then(|c| c.memory_report().ok()) {
+        use cubecl_runtime::memory_management::MemoryPoolKind;
+        return now.dynamic.iter().filter_map(|p| if let MemoryPoolKind::Sliced { max_slice_size, .. } = p.kind { Some(max_slice_size) } else { None }).max();
+    }
+    let _ = device;
+    None
+}
+
 /// cubecl's client for `device`, when it is a CUDA one.
 #[cfg(feature = "cuda")]
-fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {
+pub(crate) fn cuda_client(device: &burn::tensor::Device) -> Option<cubecl_runtime::client::ComputeClient<cubecl::cuda::CudaRuntime>> {
     use cubecl::Runtime;
     // The one CUDA device this crate hands out ([`cuda_device`]).
     format!("{device:?}").contains("Cuda").then(|| cubecl::cuda::CudaRuntime::client(&cubecl::cuda::CudaDevice::new(0)))
@@ -1437,6 +1512,18 @@ pub fn transient_memory(device: &burn::tensor::Device) -> Option<(u64, u64)> {
     }
     let pools = device.memory_pool_report()?;
     Some((pools.iter().map(|p| p.page_size * p.pages).sum(), pools.iter().map(|p| p.page_size).sum()))
+}
+
+/// The part of [`transient_memory`] that live tensors use. `None`: the
+/// allocator does not say.
+#[must_use]
+pub fn transient_in_use(device: &burn::tensor::Device) -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    if let Some(client) = cuda_client(device) {
+        return Some(client.memory_report().ok()?.dynamic.iter().map(|p| p.usage.bytes_in_use).sum());
+    }
+    let _ = device;
+    None
 }
 
 /// Bytes `device`'s allocator took from the driver for what is there to stay:
@@ -1483,6 +1570,20 @@ pub fn persistent<R: Send>(device: &burn::tensor::Device, f: impl FnOnce() -> R 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lengths of one size class share a kernel pick, and no race asks for
+    /// the bound that allocates 1 GiB.
+    #[test]
+    fn lengths_share_a_size_class_and_races_have_no_bound() {
+        use cubecl_runtime::config::{CubeClRuntimeConfig, RuntimeConfig, autotune::AutotuneLevel};
+        if std::env::var_os("CUBECL_AUTOTUNE_LEVEL").is_some() {
+            return;
+        }
+        configure_runtime();
+        let class = |x| cubecl_runtime::tune::anchor(x, None, None, None);
+        assert_eq!((class(33), class(47), class(64)), (64, 64, 64));
+        assert!(matches!(CubeClRuntimeConfig::get().autotune.level, AutotuneLevel::Full));
+    }
 
     /// The name comes from the device, whichever one a race would pick.
     #[test]
@@ -1545,7 +1646,7 @@ mod tests {
         assert!(cpu.logical_cores >= 1);
         // Windows and Linux have a RAM query; its answer must be a real
         // machine's (1 GiB ..= 64 TiB), not a unit slip.
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
             let ram = cpu.total_ram_bytes.expect("RAM query exists here");
             assert!((1 << 30..=1u64 << 46).contains(&ram), "implausible: {ram}");
         }
@@ -1689,8 +1790,7 @@ mod tests {
 
     #[test]
     fn vendor_driver_present_returns_true_for_known_vendor_on_this_box() {
-        // This box has an NVIDIA GPU, so cuda driver must be present.
-        assert!(vendor_driver_present("cuda"), "nvidia driver should be present on this box");
+        assert_eq!(vendor_driver_present("cuda"), std::path::Path::new("/sys/module/nvidia").exists());
     }
 
     #[test]
@@ -1703,6 +1803,10 @@ mod tests {
     #[test]
     fn nvidia_driver_version_reads_version_on_nvidia_box() {
         let v = nvidia_driver_version();
+        if !std::path::Path::new("/sys/module/nvidia").exists() {
+            assert!(v.is_none());
+            return;
+        }
         assert!(v.is_some(), "nvidia driver version should be readable on this box");
         let v = v.unwrap();
         assert!(!v.is_empty(), "driver version must be non-empty");

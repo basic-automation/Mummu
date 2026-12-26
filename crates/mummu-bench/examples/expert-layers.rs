@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mummu::gguf::GgufFile;
 use mummu::models::CausalLm;
 use mummu::onboard::watch::{ExpertFloats, expert_floats, watching};
-use mummu::onboard::{Block, Options, onboard_gguf};
+use mummu::onboard::{Options, onboard_gguf};
 use mummu_bench::redundancy::quantile;
 use mummu_bench::switching::{Follows, largest};
 use mummu_num::f64_from_usize;
@@ -186,7 +186,7 @@ fn main() -> Result<(), String> {
     let file = GgufFile::open_sharded(path).map_err(|e| e.to_string())?;
     let onboarded = onboard_gguf(path, &device, Options::default())?;
     let g = onboarded.graph;
-    let routed: Vec<(usize, usize)> = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some((r.layer, r.n_experts)) } else { None }).collect();
+    let routed: Vec<(usize, usize)> = g.nodes.iter().filter_map(|n| n.block.routed().map(|p| (p.layer, p.way().n_experts))).collect();
     let at: Vec<usize> = routed.iter().map(|r| r.0).collect();
     let &(middle, experts) = routed.get(routed.len() / 2).ok_or("no layer of this model routes")?;
     let layer = layer.unwrap_or(middle);

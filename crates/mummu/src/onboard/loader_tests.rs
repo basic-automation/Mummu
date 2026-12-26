@@ -63,6 +63,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
         (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.table, x.passes, x.given),
+        (x.local.clone(), x.caps),
     )
 }
 
@@ -80,7 +81,7 @@ fn every_combination_of_features_is_found_and_built() {
         near(t.name, &want, &logits(&load(&path)));
         // A name nobody has heard of, made of the same blocks.
         let plain = super::arch::facts(t.arch);
-        if (plain.delta_gate, plain.renormalize) == (super::arch::Facts::default().delta_gate, true) {
+        if (plain.delta_gate, plain.renormalize, plain.windows.is_none()) == (super::arch::Facts::default().delta_gate, true, true) {
             let renamed = Toy { arch: "somebody", ..t.clone() };
             near(t.name, &want, &logits(&load(&renamed.file(false))));
         }
@@ -286,10 +287,13 @@ fn what_no_block_takes_is_refused_by_name() {
         assert!(e.contains(&gone), "{}: {e}", t.name);
 
         let mut other = stored(&t);
-        let table = other.iter_mut().find(|(n, ..)| n.ends_with("attn_k.weight")).unwrap();
+        let odd = |p: &str| other.iter().position(|(n, d, _)| n.ends_with(p) && d[0] != d[1]);
+        let at = odd("attn_k.weight").or_else(|| odd("ffn_gate.weight")).or_else(|| odd("ffn_up.weight")).unwrap();
+        let table = &mut other[at];
         table.1 = vec![table.1[1], table.1[0]];
+        let name = table.0.clone();
         let e = refused(t.header(), other);
-        assert!(e.contains("attn_k.weight"), "{}: {e}", t.name);
+        assert!(e.contains(&name), "{}: {e}", t.name);
     }
 }
 
@@ -311,8 +315,8 @@ fn settings_no_block_honours_are_refused() {
     let e = refused(t.header().kv_u32(&k("attention.sliding_window"), 128), stored(&t));
     assert!(e.contains("128"), "{e}");
     load(&write(t.header().kv_u32(&k("attention.sliding_window"), 512), stored(&t), false));
-    let e = refused(Toy { arch: "gemma2", ..t.clone() }.header(), stored(&t));
-    assert!(e.contains("gemma2"), "{e}");
+    let e = refused(Toy { arch: "cohere2", ..t.clone() }.header(), stored(&t));
+    assert!(e.contains("cohere2"), "{e}");
 }
 
 /// The constants a header puts on the table, the parts and the logits,
@@ -674,17 +678,82 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
         (r#", "rope_parameters": {"rope_type": "default", "rope_theta": 5000.0}"#, "twice"),
         (r#", "sliding_window": 128"#, "128"),
         (r#", "sliding_window": 128, "use_sliding_window": true"#, "128"),
-        (r#", "hidden_act": "gelu""#, "gelu"),
+        (r#", "hidden_act": "mystery_act""#, "mystery_act"),
         (r#", "tie_word_embeddings": false"#, "not tied"),
     ] {
         let e = why(more);
         assert!(e.contains(says), "{more}: {e}");
     }
+    // A gate of another kind is the header's.
+    let other = logits(&onboard_dir(&checkpoint(&t, &config(&t, r#", "hidden_act": "gelu""#)), &host()).unwrap());
+    let said = t.header().kv_str(&format!("{}.feed_forward.activation", t.arch), "gelu");
+    near("gelu", &logits(&load(&write(said, stored(&t), false))), &other);
+    assert_ne!(other, logits(&t.graph(&host())), "the gate changes the answer");
     // Scaled frequencies are the header's.
     let dir = checkpoint(&t, &config(&t, r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#));
     let k = |s: &str| format!("{}.{s}", t.arch);
     let same = t.header().kv_str(&k("rope.scaling.type"), "linear").kv_f32(&k("rope.scaling.factor"), 2.0);
     near("linear", &logits(&load(&write(same, stored(&t), false))), &logits(&onboard_dir(&dir, &host()).unwrap()));
+}
+
+/// Tokens past the table: ones no text turns into are left out, and one that
+/// is a piece of text is refused.
+#[test]
+fn tokens_without_a_row_are_left_out_or_refused() {
+    let t = Toy::tied();
+    let file = |extra: &str, kind: i32| {
+        let mut tokens: Vec<String> = (0..super::toys::VOCAB).map(|i| char::from_u32(0x4e00 + u32::try_from(i).unwrap()).unwrap().to_string()).collect();
+        (tokens[0], tokens[1], tokens[2]) = ("<unk>".into(), "<s>".into(), "<".into());
+        for (i, c) in "image>".chars().enumerate() {
+            tokens[3 + i] = c.to_string();
+        }
+        tokens.push(extra.into());
+        let mut types = vec![1; tokens.len()];
+        (types[0], types[1], types[super::toys::VOCAB]) = (2, 3, kind);
+        let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        let header = t.header().kv_str("tokenizer.ggml.model", "llama").kv_str_array("tokenizer.ggml.tokens", &tokens).kv_i32_array("tokenizer.ggml.token_type", &types);
+        header.kv_f32_array("tokenizer.ggml.scores", &vec![0.0; tokens.len()]).kv_u32("tokenizer.ggml.bos_token_id", 1).kv_bool("tokenizer.ggml.add_space_prefix", false)
+    };
+    let e = refused(file("<image>", 1), stored(&t));
+    assert!(e.contains("<image>") && e.contains("piece of text"), "{e}");
+    for kind in [3, 4, 5] {
+        let ob = onboard_gguf(&write(file("<image>", kind), stored(&t), false), &host(), Options::default()).unwrap();
+        near("the same model", &logits(&ob.graph), &logits(&t.graph(&host())));
+        let ids = ob.tokenizer.expect("a tokenizer").encode("<image>", true).unwrap().get_ids().to_vec();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8], "its letters");
+    }
+}
+
+#[test]
+#[should_panic(expected = "has no row")]
+fn an_id_past_the_table_is_named() {
+    let g = Toy::tied().graph(&host());
+    let past = u32::try_from(super::toys::VOCAB).unwrap();
+    g.forward(&[1, past], 0, &mut g.new_cache(), &host());
+}
+
+/// Headers from before the converters wrote the rotation and the epsilon: the
+/// architecture's own, as a header of today says them.
+#[test]
+fn an_old_header_without_its_rotation_has_the_architectures() {
+    let of = |f: &GgufFile| Features::of(f).unwrap();
+    for layers in [6, 34] {
+        let mut t = Toy::windowed();
+        t.x.layers = (0..layers).map(|l| t.x.layers[l % 3]).collect();
+        t.x.eps = 1e-6;
+        let k = |s: &str| format!("{}.{s}", t.arch);
+        let mut old = GgufFile::open(&write(t.header(), stored(&t), false)).unwrap();
+        old.metadata.retain(|(key, _)| ![k("rope.freq_base"), k("attention.layer_norm_rms_epsilon")].contains(key));
+        let mut new = t.header();
+        if layers == 34 {
+            new = new.kv_str(&k("rope.scaling.type"), "linear").kv_f32(&k("rope.scaling.factor"), 8.0);
+        }
+        let new = of(&GgufFile::open(&write(new, stored(&t), false)).unwrap());
+        let old = of(&old);
+        assert!((old.eps - new.eps).abs() < 1e-12, "{} {}", old.eps, new.eps);
+        assert_eq!((format!("{:?}", old.rope()), format!("{:?}", old.local)), (format!("{:?}", new.rope()), format!("{:?}", new.local)));
+        assert_eq!(old.rope().divide.is_some(), layers == 34);
+    }
 }
 
 /// Feature tests read these off the graph or the header, not off a name.
@@ -736,4 +805,238 @@ fn family_names_appear_in_the_table_only() {
         }
     }
     assert!(seen > 50, "the sources are there");
+}
+
+/// A layer's rows as loops over the numbers of its file, in f64: what
+/// [`Toy::windowed`] says it is, written down apart from every block.
+struct ByHand<'a> {
+    t: &'a Toy,
+    of: std::collections::HashMap<String, Vec<f64>>,
+}
+
+impl<'a> ByHand<'a> {
+    fn new(t: &'a Toy) -> Self {
+        Self { t, of: stored(t).into_iter().map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect())).collect() }
+    }
+
+    fn times(&self, name: &str, x: &[f64]) -> Vec<f64> {
+        self.of[name].chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
+    }
+
+    fn normed(&self, name: &str, x: &[f64]) -> Vec<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+        x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + 1e-6).sqrt()).collect()
+    }
+
+    /// Logits of every position of `ids`.
+    #[allow(clippy::cast_precision_loss)]
+    fn logits(&self, ids: &[u32]) -> Vec<Vec<f64>> {
+        const D: usize = 32;
+        let hidden = super::toys::HIDDEN;
+        let table = &self.of["token_embd.weight"];
+        let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| table[i as usize * hidden..][..hidden].iter().map(|v| v * (hidden as f64).sqrt()).collect()).collect();
+        for l in 0..self.t.x.layers.len() {
+            let b = |f: &str| format!("blk.{l}.{f}.weight");
+            // Of three the third sees everything, at the slower base; of two
+            // the second does, at the same one.
+            let (every, slow) = if self.t.arch == "gemma3" { (3, 1e6f64) } else { (2, 1e4) };
+            let (base, window) = if l % every == every - 1 { (slow, usize::MAX) } else { (1e4, super::toys::WINDOW) };
+            let turned = |x: &[f64], at: usize| -> Vec<f64> {
+                let mut y = vec![0.0; D];
+                for k in 0..D / 2 {
+                    let (s, c) = (at as f64 / base.powf(2.0 * k as f64 / D as f64)).sin_cos();
+                    y[k] = x[k] * c - x[k + D / 2] * s;
+                    y[k + D / 2] = x[k + D / 2] * c + x[k] * s;
+                }
+                y
+            };
+            let maybe = |p: &str, x: &[f64]| if self.of.contains_key(&b(p)) { self.normed(&b(p), x) } else { x.to_vec() };
+            let normed: Vec<_> = xs.iter().map(|x| self.normed(&b("attn_norm"), x)).collect();
+            let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|p| normed.iter().map(|x| self.times(&b(p), x)).collect::<Vec<_>>());
+            for at in 0..xs.len() {
+                let mut out = Vec::new();
+                for h in 0..2 {
+                    let head = |x: &[f64]| x[h * D..][..D].to_vec();
+                    let mine = turned(&maybe("attn_q_norm", &head(&q[at])), at);
+                    let seen: Vec<usize> = (0..=at).filter(|j| at - j < window).collect();
+                    let scores: Vec<f64> = seen
+                        .iter()
+                        .map(|&j| {
+                            let key = turned(&maybe("attn_k_norm", &head(&k[j])), j);
+                            let s = mine.iter().zip(&key).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt();
+                            self.t.x.caps.scores.map_or(s, |c| f64::from(c) * (s / f64::from(c)).tanh())
+                        })
+                        .collect();
+                    let sum: f64 = scores.iter().map(|s| s.exp()).sum();
+                    out.extend((0..D).map(|d| seen.iter().zip(&scores).map(|(&j, s)| s.exp() / sum * v[j][h * D + d]).sum::<f64>()));
+                }
+                let add = self.normed(&b("post_attention_norm"), &self.times(&b("attn_output"), &out));
+                xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
+                let x = self.normed(&b("ffn_norm"), &xs[at]);
+                let gate = self.times(&b("ffn_gate"), &x).into_iter().map(|g| 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()));
+                let mid: Vec<f64> = gate.zip(self.times(&b("ffn_up"), &x)).map(|(g, u)| g * u).collect();
+                let add = self.normed(&b("post_ffw_norm"), &self.times(&b("ffn_down"), &mid));
+                xs[at].iter_mut().zip(&add).for_each(|(x, a)| *x += a);
+            }
+        }
+        xs.iter().map(|x| self.times("token_embd.weight", &self.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
+    }
+}
+
+/// The logits of [`Toy::borrowing`] over `ids`: every layer a whole text at a
+/// time, its keys and values kept in a list, in f64.
+#[allow(clippy::cast_precision_loss)]
+fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
+    const ROWS: usize = 8;
+    let hidden = super::toys::HIDDEN;
+    let gelu = |g: f64| 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh());
+    let rms = |x: &[f64]| (x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64 + 1e-6).sqrt();
+    let row = |name: &str, i: u32, w: usize, by: f64| -> Vec<f64> { m.of[name][i as usize * w..][..w].iter().map(|v| v * by).collect() };
+    let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| row("token_embd.weight", i, hidden, (hidden as f64).sqrt())).collect();
+    // `own[l][token]`: a table's row and a projection of the token, halves of
+    // one variance.
+    let layers = 6;
+    let own: Vec<Vec<Vec<f64>>> = (0..layers)
+        .map(|l| {
+            let of = |(x, &i): (&Vec<f64>, &u32)| {
+                let table = row("per_layer_token_embd.weight", i, layers * ROWS, (ROWS as f64).sqrt());
+                let made: Vec<f64> = m.times("per_layer_model_proj.weight", x).into_iter().map(|v| v / (hidden as f64).sqrt()).collect();
+                let made = m.normed("per_layer_proj_norm.weight", &made[l * ROWS..][..ROWS]);
+                table[l * ROWS..][..ROWS].iter().zip(&made).map(|(a, b)| (a + b) / 2f64.sqrt()).collect()
+            };
+            xs.iter().zip(ids).map(of).collect()
+        })
+        .collect();
+    let mut kept: Vec<Vec<(Vec<f64>, Vec<f64>)>> = Vec::new();
+    for l in 0..layers {
+        let b = |f: &str| format!("blk.{l}.{f}.weight");
+        let far = l == 1 || l == 4;
+        let (d, base, window) = if far { (32, 1e6f64, usize::MAX) } else { (16, 1e4, super::toys::WINDOW) };
+        let turned = |x: &[f64], at: usize| -> Vec<f64> {
+            let mut y = vec![0.0; d];
+            for k in 0..d / 2 {
+                let by = if far { m.of["rope_freqs.weight"][k] } else { 1.0 };
+                let (s, c) = (at as f64 / base.powf(2.0 * k as f64 / d as f64) / by).sin_cos();
+                (y[k], y[k + d / 2]) = (x[k] * c - x[k + d / 2] * s, x[k + d / 2] * c + x[k] * s);
+            }
+            y
+        };
+        let normed: Vec<_> = xs.iter().map(|x| m.normed(&b("attn_norm"), x)).collect();
+        // Layers 3 to 5 read what 2 and 1 made.
+        let from = [0, 1, 2, 2, 1, 2][l];
+        if from == l {
+            let made = |(at, x): (usize, &Vec<f64>)| {
+                let v = m.times(&b("attn_v"), x);
+                let by = rms(&v);
+                (turned(&m.normed(&b("attn_k_norm"), &m.times(&b("attn_k"), x)), at), v.into_iter().map(|v| v / by).collect())
+            };
+            kept.push(normed.iter().enumerate().map(made).collect());
+        } else {
+            kept.push(Vec::new());
+        }
+        for at in 0..xs.len() {
+            let q = m.times(&b("attn_q"), &normed[at]);
+            let mut out = Vec::new();
+            for h in 0..2 {
+                let mine = turned(&m.normed(&b("attn_q_norm"), &q[h * d..][..d]), at);
+                let seen: Vec<usize> = (0..=at).filter(|j| at - j < window).collect();
+                let scores: Vec<f64> = seen.iter().map(|&j| mine.iter().zip(&kept[from][j].0).map(|(a, b)| a * b).sum()).collect();
+                let top = scores.iter().copied().fold(f64::MIN, f64::max);
+                let sum: f64 = scores.iter().map(|s| (s - top).exp()).sum();
+                out.extend((0..d).map(|i| seen.iter().zip(&scores).map(|(&j, s)| (s - top).exp() / sum * kept[from][j].1[i]).sum::<f64>()));
+            }
+            let mut add = |x: &mut Vec<f64>, a: Vec<f64>| x.iter_mut().zip(&a).for_each(|(x, a)| *x += a);
+            let x = &mut xs[at];
+            add(x, m.normed(&b("post_attention_norm"), &m.times(&b("attn_output"), &out)));
+            let y = m.normed(&b("ffn_norm"), x);
+            let mid: Vec<f64> = m.times(&b("ffn_gate"), &y).into_iter().zip(m.times(&b("ffn_up"), &y)).map(|(g, u)| gelu(g) * u).collect();
+            add(x, m.normed(&b("post_ffw_norm"), &m.times(&b("ffn_down"), &mid)));
+            let gate: Vec<f64> = m.times(&b("inp_gate"), x).into_iter().zip(&own[l][at]).map(|(g, r)| gelu(g) * r).collect();
+            add(x, m.normed(&b("post_norm"), &m.times(&b("proj"), &gate)));
+            x.iter_mut().for_each(|v| *v *= m.of[&b("layer_output_scale")][0]);
+        }
+    }
+    xs.iter().map(|x| m.times("token_embd.weight", &m.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
+}
+
+/// Windows, two rotations, second norms, a GELU gate, scaled rows and capped
+/// logits: a text read whole, in pieces and token by token, on the growing
+/// cache and by the fixed-shape step, against loops over the file's numbers.
+#[test]
+fn a_windowed_model_is_what_its_numbers_say() {
+    let _path = steady();
+    what_its_numbers_say(&host(), 2e-4);
+}
+
+/// The same on the accelerators: CUDA's own kernels, and the portable path.
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_a_windowed_model_is_what_its_numbers_say() {
+    let _path = steady();
+    what_its_numbers_say(&crate::backend::wgpu_device(), 5e-4);
+    // CUDA's plain products run in f32 or in TF32, whichever autotune timed
+    // faster in this process: TF32 is off by up to 2^-10 of a product, and
+    // every layer adds its own (the toys have four to six).
+    #[cfg(feature = "cuda")]
+    what_its_numbers_say(&crate::backend::cuda_device(), 4.0 * 2f64.powi(-10));
+}
+
+fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
+    for t in [Toy::windowed(), Toy::capped(), Toy::borrowing()] {
+        let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+        let hand = ByHand::new(&t);
+        let want = if t.arch == "gemma4" { borrowing_by_hand(&hand, &ids) } else { hand.logits(&ids) };
+        let same = |what: &str, at: usize, got: &[f32]| {
+            let worst = got.iter().zip(&want[at]).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max);
+            let peak = want[at].iter().fold(0f64, |m, v| m.max(v.abs()));
+            assert!(got.len() == want[at].len() && worst < within * peak, "{what}, position {at}: apart by {worst} (peak {peak})");
+        };
+        let g = onboard_gguf(&t.file(false), d, Options::default()).unwrap().graph;
+        for cuts in [vec![23], vec![4, 1, 1, 1, 1, 1, 9, 5], vec![1; 23], vec![17, 2, 2, 2]] {
+            let (mut c, mut past) = (g.new_cache(), 0);
+            for n in &cuts {
+                let y = values(g.forward(&ids[past..past + n], past, &mut c, d));
+                past += n;
+                same(&format!("cut {cuts:?}"), past - 1, &y[y.len() - super::toys::VOCAB..]);
+            }
+        }
+        // Two sequences at different places in one fixed-shape step.
+        let mut st = g.new_static(2, 64, d);
+        for (slot, n) in [(0, 3), (1, 12)] {
+            let mut c = g.new_cache();
+            g.forward(&ids[..n], 0, &mut c, d);
+            g.seed_static_states(&mut st, slot, &c.states);
+        }
+        for i in 0..8 {
+            let at = [3 + i, 12 + i];
+            let int = |v: [usize; 2]| Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.map(|v| i32::try_from(v).unwrap()).to_vec(), [2]), (d, crate::backend::int_dtype(d)));
+            let y = values(g.step_static(&int(at.map(|a| ids[a] as usize)).reshape([2, 1]), &int(at), &mut st, 32));
+            for (row, at) in y.chunks(super::toys::VOCAB).zip(at) {
+                same("static", at, row);
+            }
+        }
+    }
+}
+
+/// The header's own stop token, and every control token that says it ends a
+/// turn; not the same letters as a plain token.
+#[test]
+fn control_tokens_that_end_a_turn_stop_an_answer() {
+    let t = Toy::plain();
+    let header = t
+        .header()
+        .kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<end_of_turn>", "<start_of_turn>", "<|im_end|>"])
+        .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 3, 1]);
+    let g = load(&write(header, stored(&t), false));
+    assert_eq!(g.eos, [0, 1]);
+    // One a user defined is no text either, nor a plain one that no merge
+    // makes, in a file that lists them.
+    let header = t
+        .header()
+        .kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<turn|>", "<|tool_response>", "<eos>", "<|im_end|>"])
+        .kv_i32_array("tokenizer.ggml.token_type", &[3, 3, 4, 1, 1])
+        .kv_str_array("tokenizer.ggml.merges", &["<|im _end|>"]);
+    let g = load(&write(header, stored(&t), false));
+    assert_eq!(g.eos, [0, 1, 2, 3]);
 }

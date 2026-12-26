@@ -3,7 +3,7 @@
 //! and replayed ([`crate::capture`], [`crate::batch`]). The step is the same
 //! node walk as the dynamic forward, and EVERY node has a static form:
 //!
-//! - attention KV: one [`StaticKv`] per device that holds attention nodes;
+//! - attention KV: a [`StaticKv`] per device and kind of attention;
 //! - device `DeltaNet`: a [`DeltaStatic`]; the fused host step: a
 //!   [`DeltaHost`] (host memory: steppable, not capturable);
 //! - short conv, PLE, cross-attention memory, QSA indexer: the dynamic
@@ -226,35 +226,23 @@ fn host_delta(device: &Device) -> bool {
 }
 
 impl Graph {
-    /// The shared KV shape: every causal attention node must agree on heads
-    /// and `RoPE` (one [`StaticKvConfig`] per store). `None` when they
-    /// disagree; `Some(None)` when there is no attention.
-    fn static_kv_shape(&self) -> Option<Option<(usize, usize, super::ir::Rope)>> {
-        let mut shape = None;
+    /// The KV stores: per device and kind of attention (heads, `RoPE`,
+    /// window), with the graph states (layers) each holds.
+    fn kv_stores(&self, slots: usize, max_ctx: usize, device: &Device) -> Vec<(Device, StaticKvConfig, Vec<usize>)> {
+        let mut stores: Vec<(Device, StaticKvConfig, Vec<usize>)> = Vec::new();
         for n in &self.nodes {
-            if let Block::Attn { kind: AttnKind::Causal, shape: s, rope: Some(r), .. } = &n.block {
-                let this = (s.num_kv_heads, s.head_dim, r.clone());
-                match &shape {
-                    None => shape = Some(this),
-                    Some(prev) if *prev != this => return None,
-                    Some(_) => {}
-                }
+            if let Block::Attn { kind: AttnKind::Causal, state, rope: Some(rope), shape, window, .. } = &n.block {
+                let d = node_device(n, device).clone();
+                let cfg = StaticKvConfig { slots, max_ctx, layers: 0, kv_heads: shape.num_kv_heads, head_dim: shape.head_dim, rope: rope.clone(), window: *window };
+                let at = stores.iter().position(|(sd, c, _)| *sd == d && *c == cfg).unwrap_or_else(|| {
+                    stores.push((d, cfg, Vec::new()));
+                    stores.len() - 1
+                });
+                stores[at].2.push(*state);
             }
         }
-        Some(shape)
-    }
-
-    /// Per KV store: its device and the graph states (layers) it holds.
-    fn kv_stores(&self, device: &Device) -> Vec<(Device, Vec<usize>)> {
-        let mut stores: Vec<(Device, Vec<usize>)> = Vec::new();
-        for n in &self.nodes {
-            if let Block::Attn { kind: AttnKind::Causal, state, rope: Some(_), .. } = &n.block {
-                let d = node_device(n, device).clone();
-                match stores.iter_mut().find(|(sd, _)| *sd == d) {
-                    Some((_, v)) => v.push(*state),
-                    None => stores.push((d, vec![*state])),
-                }
-            }
+        for (_, cfg, layers) in &mut stores {
+            cfg.layers = layers.len();
         }
         stores
     }
@@ -269,12 +257,11 @@ impl Graph {
 
     /// Does this graph have a static form on `device`? Every node does; a
     /// graph does when it decodes token ids (a causal LM fed features has
-    /// no token step) and its attention shares one KV shape.
+    /// no token step).
     #[must_use]
     pub fn static_form_ok(&self, _device: &Device) -> bool {
         self.modality == Modality::CausalLm
             && !crate::nn::refarith::enabled()
-            && self.static_kv_shape().is_some()
             && !self.nodes.iter().any(|n| matches!(n.block, Block::Features | Block::Side(_)))
     }
 
@@ -299,12 +286,18 @@ impl Graph {
     pub(super) fn recordable(&self, n: &super::ir::Node, device: &Device) -> bool {
         node_device(n, device) == device
             && !matches!(n.block, Block::Attn { kind: AttnKind::Causal, rope: None, .. } | Block::Attn { kind: AttnKind::Cross { .. }, .. })
+            && !matches!(n.block, Block::Attn { kind: AttnKind::Borrowed, state, .. } if self.state_device(state, device) != *device)
             && n.block.state().is_none_or(|(_, k)| super::pieces::state_records(k) && !(k == StateKind::Delta && host_delta(device)))
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
-                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
+                Block::LayerRows(r) => r.table.weight.val().device() == *device,
+                // What the host has a part in stays out of a recording: an
+                // expert at home, a far unit, a choice made there.
+                Block::Experts(r) => {
+                    super::pieces::always_on(r, device)
+                        && if r.routed.is_some() { r.pool.routes_on_device(r.layer, device) } else { r.pool.keep_fraction() >= 1.0 && r.pool.has_always(r.layer) && !r.pool.has_far(r.layer) }
+                }
                 Block::PosSlice(_) | Block::Expand { .. } => false,
-                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,
             }
     }
@@ -315,11 +308,6 @@ impl Graph {
     pub fn static_bounded_head(&self) -> bool {
         crate::flex::head::enabled()
             && self.nodes.iter().any(|n| matches!(&n.block, Block::Head(super::ir::Head::Linear(l)) if crate::backend::is_flex(&l.weight.val().device())))
-    }
-
-    fn kv_config(&self, slots: usize, max_ctx: usize, layers: usize) -> Option<StaticKvConfig> {
-        let (kv_heads, head_dim, rope) = self.static_kv_shape()??;
-        Some(StaticKvConfig { slots, max_ctx, layers, kv_heads, head_dim, rope })
     }
 
     /// Per graph state: a short conv's `(d, K-1)` window, `(0, 0)` else.
@@ -348,10 +336,10 @@ impl Graph {
     #[must_use]
     pub fn static_bytes(&self, slots: usize, max_ctx: usize, device: &Device) -> u64 {
         let kv: u64 = self
-            .kv_stores(device)
-            .iter()
-            .filter(|(d, _)| d == device)
-            .filter_map(|(d, layers)| Some(StaticKv::bytes(self.kv_config(slots, max_ctx, layers.len())?, d)))
+            .kv_stores(slots, max_ctx, device)
+            .into_iter()
+            .filter(|(d, ..)| d == device)
+            .map(|(d, cfg, _)| StaticKv::bytes(cfg, &d))
             .sum();
         let dims = self.delta_dims();
         let delta: u64 = self
@@ -382,14 +370,13 @@ impl Graph {
     /// A zeroed static state for `slots` sequences of `max_ctx` positions.
     #[must_use]
     pub fn new_static(&self, slots: usize, max_ctx: usize, device: &Device) -> GraphStatic {
-        let stores = self.kv_stores(device);
+        let stores = self.kv_stores(slots, max_ctx, device);
         let mut index = vec![Idx::PerSlot(usize::MAX); self.state.len()];
         let mut kv = Vec::new();
-        for (si, (d, layers)) in stores.into_iter().enumerate() {
+        for (si, (d, cfg, layers)) in stores.into_iter().enumerate() {
             for (at, &s) in layers.iter().enumerate() {
                 index[s] = Idx::Kv { store: si, at };
             }
-            let cfg = self.kv_config(slots, max_ctx, layers.len()).expect("static_form_ok: one KV shape");
             kv.push((d.clone(), StaticKv::new(cfg, &d)));
         }
         let dims = self.delta_dims();
@@ -448,7 +435,11 @@ impl Graph {
         len: usize,
     ) -> Tensor<2> {
         assert_eq!(tokens.dims()[1], 1, "forward_static: one token per slot");
-        if let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
+        // While the route race is open the step runs op by op, which is what
+        // ends it: 48 calls, a few tokens. Recorded, it would be cut at every
+        // row the race is about and never call it.
+        let racing = tokens.dims()[0] == 1 && route_open(self, &tokens.device());
+        if !racing && let Some(y) = super::pieces::step(self, tokens, positions, st, len) {
             return y;
         }
         let steps = StaticSteps {
@@ -551,6 +542,12 @@ impl StaticDecode for Graph {
     fn seed_static(&self, st: &mut GraphStatic, slot: usize, cache: &Self::Cache) {
         self.seed_static_states(st, slot, &cache.states);
     }
+    fn make_room_after_failure(&self) -> bool {
+        super::place::make_room_after_failure(self)
+    }
+    fn stop_recording(&self, st: &mut GraphStatic) {
+        st.kept.stop();
+    }
 }
 
 /// What [`tune`] measured.
@@ -563,22 +560,29 @@ pub struct StaticVerdict {
 }
 
 /// `cut`: how the step would be recorded ([`cut_of`]). What was raced as
-/// another kind of step says nothing about this one.
-fn verdict_key(id: &str, cut: &str) -> String {
-    format!("onboard-static-v8-{id}-{cut}{}", crate::persist::machine_fingerprint())
+/// another kind of step, or on another device, says nothing about this one.
+fn verdict_key(id: &str, cut: &str, device: &Device) -> String {
+    format!("onboard-static-v9-{id}-{cut}{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint())
 }
 
-/// Drop the cached static-step verdict for `id`, so the next [`tune`]
-/// races again.
-pub fn forget(id: &str) {
+/// Where [`Launches`]' pick for a step with [`verdict_key`] `key` is saved.
+fn launches_key(key: &str) -> String {
+    format!("expert-launches-v1-{key}")
+}
+
+/// Drop the cached static-step verdict for `id` on `device`, so the next
+/// [`tune`] races again.
+pub fn forget(id: &str, device: &Device) {
     for cut in ["", "routed-", "parts-"] {
-        crate::persist::remove(&verdict_key(id, cut));
+        let key = verdict_key(id, cut, device);
+        crate::persist::remove(&launches_key(&key));
+        crate::persist::remove(&key);
     }
 }
 
 /// The part of a [`verdict_key`] that says how the step would be recorded.
 fn cut_of(g: &Graph, device: &Device) -> &'static str {
-    let mut rows = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).peekable();
+    let mut rows = g.nodes.iter().filter_map(|n| n.block.routed()).peekable();
     // All of them on the device: recorded whole once the route is settled.
     if rows.peek().is_some() && rows.all(|r| r.pool.bank(r.layer).is_some_and(|b| b.whole())) {
         "routed-"
@@ -589,13 +593,49 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
     }
 }
 
+/// Is it still being raced where a routed layer of `g` routes that has all its
+/// experts on `device`?
+fn route_open(g: &Graph, device: &Device) -> bool {
+    g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().route.plain().is_some() && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())))
+}
+
+/// Every expert pool's decode launches ([`crate::nn::ExpertPool::set_framed`]).
+fn set_framed(g: &Graph, on: bool) {
+    for n in &g.nodes {
+        if let Block::Experts(p) = &n.block {
+            p.pool.set_framed(on);
+        }
+    }
+}
+
+/// Has a layer of `g` that runs whole on `device` framed launches for its
+/// experts?
+fn can_frame(g: &Graph, device: &Device) -> bool {
+    g.nodes.iter().any(|n| {
+        matches!(&n.block, Block::Experts(p) if (p.routed.is_none() || p.pool.routes_on_device(p.layer, device)) && super::run::framed_here(p, device))
+    })
+}
+
+/// The race of a recorded step's expert launches, framed against separate.
+/// It is timed on the recorded step because only there do they cost what
+/// they cost: an ordinary one pays for submitting each, and the kernels'
+/// first runs, with races of their own, belong to neither.
+#[derive(Debug, Default)]
+struct Launches {
+    decided: bool,
+    warmed: bool,
+    tried: u64,
+    /// Per-token seconds of the finished pairs.
+    apart: Vec<f64>,
+    framed: Vec<f64>,
+}
+
 /// Have the race of where `g`'s routed layers route
 /// ([`crate::nn::ExpertPool::run_routed_device`]) over: a step that still
 /// times both arms reads back and cannot be recorded.
 fn settle_routes(g: &Graph, prompt: &[u32], device: &Device) {
     use crate::models::CausalLm as _;
-    let rows: Vec<_> = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).collect();
-    let open = || rows.iter().any(|r| r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole()));
+    let open = || route_open(g, device);
     if let Some(&id) = prompt.first().filter(|_| open()) {
         let mut cache = g.new_cache();
         let _ = g.forward(prompt, 0, &mut cache, device);
@@ -654,6 +694,9 @@ pub struct Tuning {
     c: Vec<f64>,
     /// The last pair's text and both arms' tokens after it.
     last: (Vec<u32>, Vec<u32>, Vec<u32>),
+    launches: Launches,
+    /// The captured step was on already: only its launches are raced.
+    on: bool,
 }
 
 /// Why a piece ended early.
@@ -677,11 +720,20 @@ impl Tuning {
     /// The race still to run.
     #[allow(clippy::result_large_err)]
     pub fn start(g: &Graph, id: &str, prompt: &[u32], steps: usize, device: &Device) -> Result<StaticVerdict, Self> {
-        let key = verdict_key(id, cut_of(g, device));
+        let key = verdict_key(id, cut_of(g, device), device);
         let ledger = Ledger::of(id, device);
         if let Some(on) = saved(&key, &ledger) {
+            // With every expert on the card this takes milliseconds, and the
+            // step can then be recorded whole from the first request on. A
+            // split model's is settled by its first steps.
+            if on && cut_of(g, device) == "routed-" {
+                settle_routes(g, prompt, device);
+            }
             g.static_on.store(on, Ordering::Relaxed);
-            return Ok(StaticVerdict { on, tok_s: None, cached: true });
+            let framed = crate::persist::read(&launches_key(&key)).map(|v| v.trim() == "1");
+            set_framed(g, framed.unwrap_or(true));
+            let open = on && framed.is_none() && crate::nn::kquant_gpu::supported(device) && g.nodes.iter().any(|n| matches!(n.block, Block::Experts(_)));
+            return if open { Err(Self::new(key, ledger, prompt, steps, device, true)) } else { Ok(StaticVerdict { on, tok_s: None, cached: true }) };
         }
         g.static_on.store(true, Ordering::Relaxed);
         let ok = g.static_ok(device);
@@ -691,7 +743,11 @@ impl Tuning {
             return Ok(StaticVerdict { on: false, tok_s: None, cached: false });
         }
         eprintln!("[mummu] static decode step: racing ordinary vs captured");
-        Err(Self {
+        Err(Self::new(key, ledger, prompt, steps, device, false))
+    }
+
+    fn new(key: String, ledger: Ledger, prompt: &[u32], steps: usize, device: &Device, on: bool) -> Self {
+        Self {
             key,
             ledger,
             prompt: prompt.to_vec(),
@@ -702,12 +758,60 @@ impl Tuning {
             d: Vec::new(),
             c: Vec::new(),
             last: Default::default(),
-        })
+            launches: Launches::default(),
+            on,
+        }
+    }
+
+    /// One piece of the race of the experts' launches ([`Launches`]). The
+    /// layers are framed whenever it returns undecided.
+    fn race_launches(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<(), Halt> {
+        use crate::capture::StepMode::Captured;
+        const PAIRS: std::ops::RangeInclusive<usize> = 3..=7;
+        if !can_frame(g, &self.device) {
+            self.launches.decided = true;
+            return Ok(());
+        }
+        let text = self.text(g, self.launches.tried, stop)?;
+        let first = self.launches.tried % 2 == 0;
+        let mut s = [None; 2];
+        for framed in [first, !first] {
+            set_framed(g, framed);
+            let r = self.marginal(g, &text, Captured, stop);
+            set_framed(g, true);
+            let (ids, t) = r?;
+            // As in `piece`: too few tokens to time.
+            s[usize::from(framed)] = (ids.len() >= 4 * self.steps).then_some(t);
+        }
+        let l = &mut self.launches;
+        // Each once untimed: its kernels are compiled and raced there.
+        if !l.warmed {
+            l.warmed = true;
+            return Ok(());
+        }
+        l.tried += 1;
+        if let [Some(apart), Some(framed)] = s {
+            l.apart.push(apart);
+            l.framed.push(framed);
+        }
+        let r = Race::judge(&l.apart, &l.framed, 0.01);
+        if l.framed.len() >= *PAIRS.end() || (l.framed.len() >= *PAIRS.start() && r.resolved) {
+            let framed = r.captured_wins();
+            crate::persist::write(&launches_key(&self.key), if framed { "1" } else { "0" });
+            set_framed(g, framed);
+            l.decided = true;
+            eprintln!("[mummu] expert launches of the recorded step: separate {:.1} tok/s, framed {:.1} tok/s over {} texts -> {}", 1.0 / r.d_med, 1.0 / r.c_med, r.pairs, if framed { "framed" } else { "separate" });
+        } else if l.tried >= 3 * *PAIRS.end() as u64 {
+            // Nothing to time them on: framed, and raced by the next load.
+            l.decided = true;
+        }
+        Ok(())
     }
 
     /// Start over: `g`'s weights moved, so what was timed no longer holds.
     pub fn restart(&mut self) {
         self.warmed = false;
+        self.launches = Launches::default();
         self.seed = 0;
         self.d.clear();
         self.c.clear();
@@ -716,14 +820,15 @@ impl Tuning {
     /// Run the next piece: the warm-up, one pair, or the judgement. `None`:
     /// there is more to do. `stop` is asked at every token; once it says so
     /// the piece is dropped, to be run again, and the finished pairs stay.
-    /// `g` is on the ordinary step whenever this returns without a verdict.
+    /// `g` is on the ordinary step whenever this returns without a verdict,
+    /// unless a saved one had the captured step on.
     ///
     /// # Errors
     /// A decode fails: the step stays off and nothing is cached.
     pub fn advance(&mut self, g: &Graph, stop: &dyn Fn() -> bool) -> Result<Option<StaticVerdict>, String> {
         g.static_on.store(true, Ordering::Relaxed);
         let r = self.piece(g, stop);
-        if !matches!(r, Ok(Some(_))) {
+        if !matches!(r, Ok(Some(_))) && !self.on {
             g.static_on.store(false, Ordering::Relaxed);
         }
         match r {
@@ -815,6 +920,10 @@ impl Tuning {
             self.warmed = true;
             return Ok(None);
         }
+        if !self.launches.decided {
+            self.race_launches(g, stop)?;
+            return Ok((self.on && self.launches.decided).then_some(StaticVerdict { on: true, tok_s: None, cached: true }));
+        }
         let done = self.d.len() >= MAX_PAIRS || (self.d.len() >= MIN_PAIRS && Race::judge(&self.d, &self.c, NOISE_FLOOR).resolved);
         if !done && self.seed < 3 * MAX_PAIRS as u64 {
             let text = self.text(g, self.seed, stop)?;
@@ -899,9 +1008,15 @@ impl Tuning {
 fn saved(key: &str, ledger: &Ledger) -> Option<bool> {
     let v = crate::persist::read(key);
     let v = v.as_deref().map(str::trim);
-    let loss = v.and_then(|v| v.strip_prefix("1 ")).and_then(|l| l.parse::<f64>().ok()).filter(|&l| ledger.fits(CAPTURED_STEP, l));
+    let loss = v.and_then(|v| v.strip_prefix("1 ")).and_then(|l| l.parse::<f64>().ok()).filter(|&l| ledger.still_fits(CAPTURED_STEP, l));
     ledger.debit(CAPTURED_STEP, loss.unwrap_or(0.0));
     if v == Some("0") { Some(false) } else { loss.map(|_| true) }
+}
+
+/// Has `a` beaten `b` beyond the noise, by their seconds in rounds both ran?
+pub(crate) fn clearly_faster(a: &[f64], b: &[f64]) -> bool {
+    let r = Race::judge(b, a, 0.01);
+    r.resolved && r.captured_wins()
 }
 
 /// The static-step speed race over alternating pairs of per-token times.
@@ -994,7 +1109,7 @@ mod race_tests {
     fn race(name: &str) -> Tuning {
         let device = crate::backend::cpu_device();
         Tuning {
-            key: verdict_key(name, ""),
+            key: verdict_key(name, "", &device),
             ledger: Ledger::of(name, &device),
             prompt: Vec::new(),
             steps: 1,
@@ -1004,7 +1119,21 @@ mod race_tests {
             d: Vec::new(),
             c: Vec::new(),
             last: Default::default(),
+            launches: Launches::default(),
+            on: false,
         }
+    }
+
+    /// The same weights on two devices are raced on each.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_static_verdicts_are_per_device() {
+        let [cuda, wgpu] = [crate::backend::cuda_device(), crate::backend::wgpu_device()].map(|d| verdict_key("static-device", "", &d));
+        crate::persist::write(&cuda, "0");
+        let ledger = Ledger::of("static-device", &crate::backend::cpu_device());
+        assert_eq!((saved(&cuda, &ledger), saved(&wgpu, &ledger)), (Some(false), None));
+        crate::persist::remove(&cuda);
     }
 
     /// The race runs long after the others, in idle time: it is judged

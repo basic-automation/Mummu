@@ -10,7 +10,7 @@
 //! shortcuts of [`crate::nn::conv_moe`] ([`Levels`]).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use burn::nn::Linear;
 use burn::tensor::{Device, Tensor, TensorData};
@@ -95,13 +95,26 @@ pub struct ResStack {
     /// Host copies of `alpha1`/`alpha2`, for the int8 path.
     alpha_host: [Vec<Vec<f32>>; 2],
     /// Channel-expert form of each `(convs1[j], convs2[j])` pair.
-    moe: Vec<Option<ConvMoe>>,
+    moe: Vec<Option<Routed>>,
     /// Input-magnitude distributions of `convs1[j]` / `convs2[j]`.
     teal: Vec<[Teal; 2]>,
     /// While calibrating the knobs: per pair, expert and magnitude statistics.
     rec: Option<Vec<(Mutex<ConvMoeCalib>, [Mutex<Teal>; 2])>>,
     /// Per pair: column norms of `convs2[j]` (calibration only).
     w2norm: Vec<Vec<f32>>,
+}
+
+/// The channel experts of a pair of convs. Their int8 weights are a second
+/// copy of the pair's, so they are built when experts are first dropped.
+struct Routed {
+    spec: ConvMoeSpec,
+    built: OnceLock<ConvMoe>,
+}
+
+impl From<ConvMoeSpec> for Routed {
+    fn from(spec: ConvMoeSpec) -> Self {
+        Self { spec, built: OnceLock::new() }
+    }
 }
 
 /// Knob settings for one call of the vocoder's residual blocks at one
@@ -152,9 +165,9 @@ fn fast_sin(x: f32) -> f32 {
 }
 
 /// Upload a host `[c][t]` buffer as `[1, c, t]`.
-fn upload_ct(x: &[f32], c: usize, t: usize, device: &Device) -> Tensor<3> {
+fn upload_ct(x: Vec<f32>, c: usize, t: usize, device: &Device) -> Tensor<3> {
     Tensor::<1>::from_data(
-        TensorData::new(x.to_vec(), [c * t]),
+        TensorData::new(x, [c * t]),
         (device, crate::backend::float_dtype(device)),
     )
     .reshape([1, c, t])
@@ -260,7 +273,7 @@ impl ResStack {
         let run1 = run2.map(|r| dilate(r, 1));
         let in1 = run1.as_deref().map(|r| dilate(r, 1));
         for j in 0..self.convs1.len() {
-            let moe = self.moe[j].as_ref().filter(|_| ctx.moe_drop > 0.0);
+            let moe = if ctx.moe_drop > 0.0 { self.experts(j) } else { None };
             let (q1, q2) = match moe {
                 Some(m) => (&m.q1, &m.q2),
                 None => (
@@ -409,6 +422,16 @@ fn qconv(c: &MoeLayer<Conv>, w: &[f32], b: Option<&[f32]>, amax: Option<&[f32]>)
 }
 
 impl ResStack {
+    /// The channel experts of pair `j`, if it was calibrated for them.
+    fn experts(&self, j: usize) -> Option<&ConvMoe> {
+        self.moe[j].as_ref().map(|m| crate::init::once(&m.built, || self.build_moe(j, m.spec.clone())))
+    }
+
+    /// Build the channel experts now, not in the run that first drops some.
+    pub fn build_experts(&self) {
+        (0..self.moe.len()).for_each(|j| drop(self.experts(j)));
+    }
+
     /// Pair `j` as channel experts under `spec`.
     fn build_moe(&self, j: usize, spec: ConvMoeSpec) -> ConvMoe {
         let (c1, c2) = (&self.convs1[j], &self.convs2[j]);
@@ -527,7 +550,11 @@ impl Stacks {
         }
         let inv = 1.0 / share;
         acc.iter_mut().for_each(|a| *a *= inv);
-        upload_ct(&from_tm(&acc, c, t), c, t, &device)
+        // Each of these is the largest buffer of the sentence: not all at once.
+        drop(xh);
+        let y = from_tm(&acc, c, t);
+        drop(acc);
+        upload_ct(y, c, t, &device)
     }
 
     /// Record what the settings need on the following runs.
@@ -582,10 +609,19 @@ impl ResStack {
         convs.chain(self.adain1.iter().chain(&self.adain2).map(MoeLayer::pool))
     }
 
+    /// Is what a file has for it of its shape?
+    #[must_use]
+    pub fn takes(&self, moe: &[Option<ConvMoeSpec>], teal: &[[Teal; 2]]) -> bool {
+        moe.len() == self.convs1.len()
+            && teal.len() == moe.len()
+            && moe.iter().zip(&self.convs1).all(|(m, c)| m.as_ref().is_none_or(|m| m.fits(c.channels().1)))
+            && teal.iter().flatten().flat_map(|t| &t.dist).all(|v| v.is_finite())
+    }
+
     /// Install what [`Stacks::end_calibration`] gave.
     pub fn install(&mut self, c: &StackCalib) {
         self.teal.clone_from(&c.teal);
-        self.moe = c.moe.iter().enumerate().map(|(j, m)| m.clone().filter(|_| self.host()).map(|spec| self.build_moe(j, spec))).collect();
+        self.moe = c.moe.iter().map(|m| m.clone().filter(|_| self.host()).map(Routed::from)).collect();
     }
 
     fn end_calibration(&mut self) -> StackCalib {
@@ -624,7 +660,7 @@ impl ResStack {
             crate::auto::QuantSite::quantise(c, amax)?;
         }
         if let Some(spec) = self.moe[j].as_ref().map(|m| m.spec.clone()) {
-            self.moe[j] = Some(self.build_moe(j, spec));
+            self.moe[j] = Some(spec.into());
         }
         Ok((had, bias))
     }

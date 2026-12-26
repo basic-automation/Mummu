@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use burn::tensor::{Device, Int, Tensor, TensorData, Transaction};
 
-use super::ir::{Block, Graph, RoutedFfn, StateKind};
+use super::ir::{Block, ExpertLayer, Graph, StateKind};
 use super::run::{Exec, Slots};
 use super::static_step::{GraphStatic, StaticSteps};
 use crate::capture::{StaticState as _, lock};
@@ -204,21 +204,35 @@ impl Kept {
     pub(super) fn clear(&mut self) {
         self.parts.clear();
     }
+
+    /// Parts the newest step was recorded in.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn cuts(&self) -> usize {
+        self.parts.last().map_or(0, |(_, p)| p.parts.len())
+    }
+
+    /// Steps run op by op from here on: the card has no room for recordings.
+    pub(super) fn stop(&mut self) {
+        self.clear();
+        self.off = true;
+    }
 }
 
-fn routed_rows(g: &Graph) -> impl Iterator<Item = &RoutedFfn> {
-    g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None })
+fn routed_rows(g: &Graph) -> impl Iterator<Item = &ExpertLayer> {
+    g.nodes.iter().filter_map(|n| n.block.routed())
 }
 
 /// What a recording depends on besides the state's buffers.
 fn identity(g: &Graph) -> (usize, u64, usize) {
     let first = routed_rows(g).next();
-    (std::ptr::from_ref(g) as usize, first.map_or(0, |r| r.pool.moves()), first.map_or(0, |r| r.pool.top_k(r.top_k)))
+    // Of every pool: each count only grows, so the sum tells any change.
+    let moves = g.nodes.iter().map(|n| if let Block::Experts(p) = &n.block { p.pool.moves() } else { 0 }).sum();
+    (std::ptr::from_ref(g) as usize, moves, first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
 }
 
-/// Is the shared expert of `r`, if it has one, on `device`?
-pub(super) fn shared_on(r: &RoutedFfn, device: &Device) -> bool {
-    r.pool.whole_weights(r.layer).map_or(r.shared_gate.is_none(), |w| w.gate.val().device() == *device)
+/// Are the experts every token of `r` runs on `device`?
+pub(super) fn always_on(r: &ExpertLayer, device: &Device) -> bool {
+    r.pool.always(r.layer).iter().all(|a| a.on(device))
 }
 
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
@@ -240,12 +254,13 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
                 return Kind::Recorded;
             }
             match &n.block {
-                Block::Routed(r)
-                    if r.route.plain().is_some()
+                Block::Experts(r)
+                    if r.routed.is_some()
+                        && r.way().route.plain().is_some()
                         && n.device.as_ref().unwrap_or(device) == device
-                        && r.router.weight.val().device() == *device
+                        && r.way().router.weight.val().device() == *device
                         && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
-                        && shared_on(r, device) =>
+                        && always_on(r, device) =>
                 {
                     Kind::Split
                 }
@@ -284,13 +299,15 @@ fn live(g: &Graph, from: usize) -> Vec<bool> {
 fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> Recording<T> {
     for _ in 0..2 {
         let out = f();
-        let _ = Device::sync(device);
+        super::place::landed(device);
         drop(out);
     }
     let mut r = burn::tensor::capture(device, f);
+    // Nothing is replayed over memory the device could not give.
+    super::place::landed(device);
     // SAFETY: everything the closure read a moment ago is still there.
     unsafe { r.replay() };
-    let _ = Device::sync(device);
+    super::place::landed(device);
     r
 }
 
@@ -472,7 +489,7 @@ impl Parts {
                     };
                     logits = left.logits.clone();
                     if let (Some(s), Some(sent)) = (split.as_mut(), &left.routed) {
-                        let Block::Routed(r) = &g.nodes[s.node].block else { unreachable!("a split node routes") };
+                        let r = g.nodes[s.node].block.routed().expect("a split node routes");
                         s.middle(r, sent, device);
                     }
                 }
@@ -577,7 +594,7 @@ impl Parts {
                     }
                 });
                 let table = to.and_then(|n| {
-                    let Block::Routed(r) = &g.nodes[n].block else { unreachable!("a split node routes") };
+                    let r = g.nodes[n].block.routed().expect("a split node routes");
                     r.pool.bank(r.layer).and_then(|b| b.table().cloned())
                 });
                 let (u, tk, ps, st_in, d, last) = (Arc::clone(under), Arc::clone(&self.tokens), Arc::clone(&self.positions), Arc::clone(steps), device.clone(), leaving);
@@ -589,7 +606,7 @@ impl Parts {
                             let mut slots = slots_of(&reads);
                             if let Some((n, x, here, home)) = &behind {
                                 let node = &g.nodes[*n];
-                                let Block::Routed(r) = &node.block else { unreachable!("a split node routes") };
+                                let r = node.block.routed().expect("a split node routes");
                                 let y = joined(r, x, here.as_ref(), home);
                                 let w = y.dims()[1];
                                 slots[node.output] = Some(y.reshape([1, 1, w]));
@@ -608,7 +625,7 @@ impl Parts {
                     }),
                 );
                 let split = to.map(|node| {
-                    let Block::Routed(r) = &g.nodes[node].block else { unreachable!("a split node routes") };
+                    let r = g.nodes[node].block.routed().expect("a split node routes");
                     let sent = step.output().routed.as_ref().expect("it routed");
                     Split::new(r, node, sent, device)
                 });
@@ -637,7 +654,7 @@ impl Parts {
 /// Route the split layer `node` over `slots`.
 fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) -> Sent {
     let n = &g.nodes[node];
-    let Block::Routed(r) = &n.block else { unreachable!("a split node routes") };
+    let r = n.block.routed().expect("a split node routes");
     let x = slots[n.inputs[0]].clone().expect("slot written");
     let [b, t, e] = x.dims();
     // A buffer of its own: a slot's may be written again by a later piece.
@@ -645,10 +662,10 @@ fn route(g: &Graph, node: usize, slots: &Slots, table: Option<&Tensor<2, Int>>) 
 }
 
 /// `x`, `r`'s input, routed; `table`: its residents' ([`crate::nn::residency::RowBank::table`]).
-fn sent(r: &RoutedFfn, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
-    let k = r.pool.top_k(r.top_k);
-    let norm_topk_prob = r.route.plain().expect("checked by `kinds`");
-    let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.router, x.clone()), k, norm_topk_prob);
+fn sent(r: &ExpertLayer, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
+    let k = r.pool.top_k(r.way().top_k);
+    let norm_topk_prob = r.way().route.plain().expect("checked by `kinds`");
+    let route = crate::nn::kquant_gpu::moe_route(crate::nn::linear2(&r.way().router, x.clone()), k, norm_topk_prob);
     let here = table.map(|table| {
         // The bank's own table, which an exchange of experts rewrites.
         let e = table.dims()[1];
@@ -660,14 +677,14 @@ fn sent(r: &RoutedFfn, x: Tensor<2>, table: Option<&Tensor<2, Int>>) -> Sent {
     Sent { x, route, here }
 }
 
-/// A split layer's output from both sums, its shared expert's added.
-fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
+/// A split layer's output from both sums, its always-on experts' added.
+fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<Tensor<2>>) -> Tensor<2> {
     let home = lock(home).clone();
     let sum = match here {
         Some(y) => y.clone().add(home),
         None => home.add_scalar(0.0),
     };
-    super::run::with_shared(r, x.clone(), sum)
+    super::run::with_always(r, x.clone(), Some(sum), true)
 }
 
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
@@ -675,27 +692,19 @@ fn joined(r: &RoutedFfn, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex<T
 /// on the card and cut where the host comes in when some are not. The median
 /// of a few passes, `cold` run before each; `None`: no recorded step of this
 /// device holds this row.
-pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
+pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Option<f64> {
     let device = xs.first()?.device();
     let bank = r.pool.bank(r.layer);
-    let there = r.route.plain().is_some()
+    let there = r.way().route.plain().is_some()
         && !crate::backend::is_flex(&device)
         && crate::nn::kquant::supported(&device)
-        && r.router.weight.val().device() == device
+        && r.way().router.weight.val().device() == device
         && bank.as_ref().is_none_or(|b| b.native().is_some() && *b.device() == device)
-        && shared_on(r, &device);
+        && always_on(r, &device);
     if !there {
         return None;
     }
-    let r = Arc::new(RoutedFfn {
-        router: r.router.clone(),
-        n_experts: r.n_experts,
-        top_k: r.top_k,
-        route: r.route.clone(),
-        pool: Arc::clone(&r.pool),
-        layer: r.layer,
-        shared_gate: r.shared_gate.clone(),
-    });
+    let r = Arc::new(r.clone());
     let xs: Vec<Tensor<2>> = xs.iter().map(|x| x.clone().flatten(0, 1)).collect();
     let after = |x: &Tensor<2>, y: Tensor<2>| x.clone().add(y.cast(x.dtype()).mul_scalar(1e-12f32));
     let n = xs.len() as f64;
@@ -719,8 +728,8 @@ pub(super) fn time_row(r: &RoutedFfn, xs: &[Tensor<3>], cold: &dyn Fn()) -> Opti
                 let mut y = xs[0].clone().zeros_like();
                 for x in &xs {
                     let s = sent(&r, after(x, y), None);
-                    let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.top_k));
-                    y = super::run::with_shared(&r, s.x, sum);
+                    let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.way().top_k));
+                    y = super::run::with_always(&r, s.x, Some(sum), true);
                 }
                 y
             }),
@@ -779,8 +788,8 @@ fn residents(bank: &crate::nn::residency::RowBank, x: &Tensor<2>, route: &Tensor
 impl Split {
     /// The middle of the split layer `node`, behind the recording that made
     /// `sent`.
-    fn new(r: &RoutedFfn, node: usize, sent: &Sent, device: &Device) -> Self {
-        let k = r.pool.top_k(r.top_k);
+    fn new(r: &ExpertLayer, node: usize, sent: &Sent, device: &Device) -> Self {
+        let k = r.pool.top_k(r.way().top_k);
         let here = sent.here.clone().zip(r.pool.bank(r.layer)).map(|(route, bank)| {
             let x = sent.x.clone();
             // Borrowed: these parts outlive a request, and experts sent home
@@ -794,7 +803,7 @@ impl Split {
 
     /// The host's part of a split layer, between the piece that routed and
     /// the one that adds both sums.
-    fn middle(&mut self, r: &RoutedFfn, sent: &Sent, device: &Device) {
+    fn middle(&mut self, r: &ExpertLayer, sent: &Sent, device: &Device) {
         let read = {
             let _s = crate::prof::scope("moe.route");
             Transaction::default().register(sent.route.clone()).register(sent.x.clone()).execute()
@@ -861,6 +870,79 @@ mod tests {
             }
             assert_eq!(seen, (0..9).collect::<Vec<_>>(), "{ks:?}");
         }
+    }
+
+    fn pool(g: &Graph) -> Arc<crate::nn::ExpertPool> {
+        routed_rows(g).next().map(|r| Arc::clone(&r.pool)).expect("a routed toy")
+    }
+
+    /// What a model without saved picks gets: every knob at 0.
+    fn untuned(g: &mut Graph, device: &Device) {
+        crate::auto::graph_knobs(g, "untuned-toy", device).iter().for_each(|(_, set)| set(0));
+    }
+
+    /// Without a saved pick a pool's own race decides where it routes, before
+    /// it is over and after; a pick goes before it, and what was recorded
+    /// under another route is made again.
+    #[test]
+    fn a_pool_without_a_pick_routes_where_its_race_says() {
+        let g = super::super::toys::Toy::routed().graph(&crate::backend::cpu_device());
+        let pool = pool(&g);
+        let (_, set) = crate::auto::moe_route_knob(Arc::clone(&pool));
+        set(0);
+        assert!(pool.route_undecided(), "nobody has timed it");
+        let before = pool.moves();
+        set(1);
+        assert!(!pool.route_undecided() && pool.moves() == before + 1);
+        set(1);
+        assert_eq!(pool.moves(), before + 1, "nothing changed");
+        set(0);
+        assert!(pool.route_undecided() && pool.moves() == before + 2);
+    }
+
+    /// One row of two is wholly on the card. Routed on the host it cuts the
+    /// recorded step; a model that nothing has tuned races the route over its
+    /// first steps, and routed on the card the step has one part less.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_whole_row_of_an_untuned_split_model_is_recorded() {
+        use crate::capture::StaticDecode as _;
+        use burn::tensor::TensorData;
+        let device = crate::backend::cuda_device();
+        let path = super::super::toys::Toy::routed().endless().file(true);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &device).expect("the toy loads");
+        let g = &mut stored.graph;
+        g.static_on.store(true, Ordering::Relaxed);
+        let pool = pool(g);
+        pool.set_resident(0, &[0, 1, 2, 3], &device).expect("room for a toy");
+        pool.set_resident(1, &[1, 2], &device).expect("room for a toy");
+        let int = crate::backend::int_dtype(&device);
+        // `n` steps from the start; the parts the last one was recorded in.
+        let parts = |g: &Graph, n: i32| {
+            let mut st = g.static_state(1, 128, &device);
+            let mut cache = crate::models::CausalLm::new_cache(g);
+            let _ = crate::models::CausalLm::forward(g, &[3, 14, 15], 0, &mut cache, &device).into_data();
+            g.seed_static(&mut st, 0, &cache);
+            for i in 0..n {
+                let t = Tensor::<2, Int>::from_data(TensorData::new(vec![i % 30], [1, 1]), (&device, int));
+                let p = Tensor::<1, Int>::from_data(TensorData::new(vec![3 + i], [1]), (&device, int));
+                let y = g.step_static(&t, &p, &mut st, 128).into_data().convert::<f32>().try_into_vec::<f32>().expect("logits read back");
+                assert!(y.iter().all(|v| v.is_finite()));
+            }
+            st.kept.parts.last().map_or(0, |(_, p)| p.parts.len())
+        };
+        pool.set_device_routed(false);
+        let cut = parts(g, 2);
+        assert!(cut > 1, "the host has work in the step: {cut} parts");
+        untuned(g, &device);
+        assert!(pool.route_undecided(), "the knobs leave the race to the pool");
+        assert_eq!(parts(g, 2), 0, "nothing is recorded while it is open");
+        let raced = parts(g, 60);
+        assert!(!pool.route_undecided(), "the steps ended it");
+        assert_eq!(raced, cut - usize::from(pool.routes_on_device(0, &device)));
+        pool.set_device_routed(true);
+        assert_eq!(parts(g, 2), cut - 1, "the whole row is recorded with its neighbours");
     }
 
     /// What is made next reads a recording's outputs before its first replay

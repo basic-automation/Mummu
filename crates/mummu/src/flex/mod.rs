@@ -15,6 +15,7 @@ pub mod kernels;
 pub mod registry;
 pub mod switches;
 pub mod team;
+pub mod ways;
 
 /// Keeps the C allocator from handing a forward's large buffers back to the
 /// kernel after every op. A prompt's activations are tens of megabytes each,
@@ -39,6 +40,22 @@ pub(crate) fn keep_large_blocks() {
                 libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM);
             }
         });
+    }
+}
+
+/// The same numbers by two ways of computing them. To the bit on x86, where
+/// every kernel under test sums in one order; elsewhere the matrix crate
+/// picks another kernel by shape, so the last bits may differ.
+#[cfg(test)]
+pub(crate) fn assert_same(a: &[f32], b: &[f32], what: &str) {
+    assert_eq!(a.len(), b.len(), "{what}");
+    if cfg!(target_arch = "x86_64") {
+        assert_eq!(a, b, "{what}");
+        return;
+    }
+    let top = a.iter().fold(0f32, |m, v| m.max(v.abs()));
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!(x == y || (x - y).abs() <= 1e-6 * top, "{what} at {i}: {x} vs {y}");
     }
 }
 

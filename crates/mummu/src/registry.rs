@@ -38,6 +38,11 @@ pub enum Architecture {
     /// `rerank::Reranker` — a Qwen3-Reranker cross-encoder: the qwen3 causal
     /// LM scoring "yes" against "no" per (query, document) pair.
     Qwen3Rerank,
+    /// Any other language model [`crate::onboard`] takes: it is spoken to by
+    /// the chat template in its own file ([`ModelSpec::file`]).
+    Other,
+    /// Any other sentence embedder, pooled as its own file says.
+    Embedder,
 }
 
 /// What a model is for — which API surface can serve it.
@@ -53,12 +58,28 @@ pub enum Task {
 }
 
 impl Architecture {
+    /// The catalogue's word for a language model whose header says `arch`,
+    /// where it has one. Nothing depends on there being one: the rest is
+    /// read off the file.
+    pub(crate) fn generating(arch: &str) -> Self {
+        match arch {
+            "qwen2" => Self::Qwen2,
+            "qwen3" => Self::Qwen3,
+            "qwen35" => Self::Qwen35,
+            "lfm2" => Self::Lfm2,
+            "olmoe" => Self::Olmoe,
+            _ => Self::Other,
+        }
+    }
+
     /// The task every checkpoint of this architecture serves.
     #[must_use]
     pub const fn task(self) -> Task {
         match self {
-            Self::Qwen2 | Self::Qwen3 | Self::Lfm2 | Self::Olmoe | Self::Qwen35 => Task::Generate,
-            Self::MiniLm | Self::Qwen3Embed => Task::Embed,
+            Self::Qwen2 | Self::Qwen3 | Self::Lfm2 | Self::Olmoe | Self::Qwen35 | Self::Other => {
+                Task::Generate
+            },
+            Self::MiniLm | Self::Qwen3Embed | Self::Embedder => Task::Embed,
             Self::Qwen3Rerank => Task::Rerank,
         }
     }
@@ -80,6 +101,16 @@ pub enum WeightFormat {
     },
 }
 
+/// What a model found in the models folder says about itself (see
+/// [`crate::discover`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFacts {
+    /// `general.architecture`, or `model_type` of a `config.json`.
+    pub arch: String,
+    /// Its chat template and the tokens a template may name.
+    pub words: crate::tok_config::TokenizerConfig,
+}
+
 /// A declarative model manifest entry.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ModelSpec {
@@ -95,6 +126,10 @@ pub struct ModelSpec {
     pub format: WeightFormat,
     /// Rough on-disk size, for settings UIs and fit checks (0 = unknown).
     pub disk_bytes_estimate: u64,
+    /// Read off the files of a model found in the models folder; `None` for
+    /// a manifest entry.
+    #[serde(skip)]
+    pub file: Option<std::sync::Arc<FileFacts>>,
 }
 
 impl ModelSpec {
@@ -141,6 +176,27 @@ impl ModelSpec {
         self.architecture.task()
     }
 
+    /// The name of its architecture: the file's own word for a model found
+    /// in the models folder, else the catalogue's.
+    #[must_use]
+    pub fn family(&self) -> String {
+        self.file.as_ref().map_or_else(|| format!("{:?}", self.architecture).to_lowercase(), |f| f.arch.clone())
+    }
+
+    /// Are its files on disk?
+    #[must_use]
+    pub fn is_installed(&self, models_root: &Path) -> bool {
+        self.gguf_path(models_root).map_or_else(
+            || {
+                let has = |f: &str| self.dir(models_root).join(f).is_file();
+                (has("model.safetensors") || has("model.safetensors.index.json"))
+                    && has("config.json")
+                    && has("tokenizer.json")
+            },
+            |p| p.is_file(),
+        )
+    }
+
     /// The cache directory this model lives in under `models_root`.
     #[must_use]
     pub fn dir(&self, models_root: &Path) -> PathBuf {
@@ -154,6 +210,29 @@ impl ModelSpec {
             WeightFormat::Gguf { file } => Some(self.dir(models_root).join(file)),
             WeightFormat::Safetensors => None,
         }
+    }
+
+    /// The identity of the files its load reads. A file beside them that it
+    /// does not read changes nothing.
+    #[must_use]
+    pub fn source(&self, models_root: &Path) -> crate::source::SourceId {
+        let dir = self.dir(models_root);
+        let there = |wanted: &dyn Fn(&str) -> bool| {
+            let names = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+            let mut files: Vec<PathBuf> = names.filter(|n| wanted(n)).map(|n| dir.join(n)).collect();
+            files.sort();
+            files
+        };
+        let files = match &self.format {
+            WeightFormat::Gguf { file } => match crate::discover::shard(file) {
+                Some((set, _)) => there(&|n| crate::discover::shard(n).is_some_and(|(s, _)| s == set)),
+                None => vec![dir.join(file)],
+            },
+            WeightFormat::Safetensors => there(&|n| {
+                n.ends_with(".safetensors") || ["config.json", "tokenizer.json", crate::tok_config::FILE_NAME].contains(&n)
+            }),
+        };
+        crate::source::SourceId::of(&files)
     }
 
     /// Download this model into `models_root` (resumable, cache-first; see
@@ -224,6 +303,7 @@ fn dense_safetensors_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen2,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 3_100_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen2.5-0.5b-instruct".into(),
@@ -232,6 +312,7 @@ fn dense_safetensors_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen2,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 1_000_000_000,
+            file: None,
         },
         ModelSpec {
             name: "lfm2.5-1.2b".into(),
@@ -240,6 +321,7 @@ fn dense_safetensors_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Lfm2,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 2_400_000_000,
+            file: None,
         },
         ModelSpec {
             name: "lfm2.5-230m".into(),
@@ -248,6 +330,7 @@ fn dense_safetensors_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Lfm2,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 500_000_000,
+            file: None,
         },
     ]
 }
@@ -265,6 +348,7 @@ fn gguf_variant_entries() -> Vec<ModelSpec> {
                 file: "qwen2.5-1.5b-instruct-q4_k_m.gguf".into(),
             },
             disk_bytes_estimate: 1_120_000_000,
+            file: None,
         },
         ModelSpec {
             name: "lfm2.5-1.2b-q4km".into(),
@@ -275,6 +359,7 @@ fn gguf_variant_entries() -> Vec<ModelSpec> {
                 file: "LFM2.5-1.2B-Instruct-Q4_K_M.gguf".into(),
             },
             disk_bytes_estimate: 731_000_000,
+            file: None,
         },
     ]
 }
@@ -290,6 +375,7 @@ fn qwen3_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 1_500_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3-0.6b-q4km".into(),
@@ -300,6 +386,7 @@ fn qwen3_entries() -> Vec<ModelSpec> {
                 file: "Qwen3-0.6B-Q4_K_M.gguf".into(),
             },
             disk_bytes_estimate: 484_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3-4b".into(),
@@ -308,6 +395,7 @@ fn qwen3_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 8_100_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3-4b-q4km".into(),
@@ -318,6 +406,7 @@ fn qwen3_entries() -> Vec<ModelSpec> {
                 file: "Qwen3-4B-Q4_K_M.gguf".into(),
             },
             disk_bytes_estimate: 2_500_000_000,
+            file: None,
         },
     ]
 }
@@ -336,6 +425,7 @@ fn olmoe_entries() -> Vec<ModelSpec> {
                 file: "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf".into(),
             },
             disk_bytes_estimate: 4_210_000_000,
+            file: None,
         },
         // The same MoE from its HF source: 3 bf16 safetensors shards + an
         // index, with the 64 experts stored separately. They become rows
@@ -347,6 +437,7 @@ fn olmoe_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Olmoe,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 13_800_000_000,
+            file: None,
         },
     ]
 }
@@ -367,6 +458,7 @@ fn qwen35_entries() -> Vec<ModelSpec> {
                 file: "Qwen3.5-2B-BF16.gguf".into(),
             },
             disk_bytes_estimate: 4_500_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3.5-2b-q8".into(),
@@ -377,6 +469,7 @@ fn qwen35_entries() -> Vec<ModelSpec> {
                 file: "Qwen3.5-2B-Q8_0.gguf".into(),
             },
             disk_bytes_estimate: 2_400_000_000,
+            file: None,
         },
         // Ternary-Bonsai 2 27B (Prism ML): Qwen3.8-27B with end-to-end
         // ternary g128 weights (PQ2_0, id 142 — 2.13 bits/weight, 7.2 GB)
@@ -394,6 +487,7 @@ fn qwen35_entries() -> Vec<ModelSpec> {
                 file: "Ternary-Bonsai-2-27B-PQ2_0.gguf".into(),
             },
             disk_bytes_estimate: 7_206_168_928,
+            file: None,
         },
         // Qwen3.8-27B: the header parses and every tensor dequantizes (the
         // full IQ family shipped 2026-08-21), but a 27B at f32 is ~109 GB —
@@ -409,6 +503,7 @@ fn qwen35_entries() -> Vec<ModelSpec> {
                 file: "Qwen3.8-27B-UD-Q4_K_S.gguf".into(),
             },
             disk_bytes_estimate: 16_400_000_000,
+            file: None,
         },
     ]
 }
@@ -446,6 +541,7 @@ fn retrieval_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3Embed,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 1_210_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3-reranker-4b".into(),
@@ -454,6 +550,7 @@ fn retrieval_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3Rerank,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 8_050_000_000,
+            file: None,
         },
         ModelSpec {
             name: "qwen3-reranker-0.6b".into(),
@@ -462,6 +559,7 @@ fn retrieval_entries() -> Vec<ModelSpec> {
             architecture: Architecture::Qwen3Rerank,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 1_210_000_000,
+            file: None,
         },
         ModelSpec {
             name: "all-minilm-l6-v2".into(),
@@ -470,6 +568,7 @@ fn retrieval_entries() -> Vec<ModelSpec> {
             architecture: Architecture::MiniLm,
             format: WeightFormat::Safetensors,
             disk_bytes_estimate: 91_000_000,
+            file: None,
         },
     ]
 }

@@ -79,7 +79,7 @@ impl Reader<'_> {
     fn take(&mut self, name: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
         let i = self.at.remove(name).ok_or_else(|| format!("missing tensor `{name}`"))?;
         let t = &self.dict.tensors[i];
-        Ok((t.shape.clone(), self.dict.values(t)?))
+        Ok((t.shape.clone(), t.values()?))
     }
 
     fn up<const D: usize>(&self, shape: [usize; D], v: Vec<f32>) -> Tensor<D> {

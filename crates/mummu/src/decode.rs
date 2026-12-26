@@ -528,7 +528,7 @@ pub async fn generate_loop(
     on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
-    generate_loop_from(step, prompt_ids, 0, max_tokens, opts, is_eos, on_token, constraint).await
+    generate_loop_from(step, prompt_ids, 0, prefill_chunk_len(), max_tokens, opts, is_eos, on_token, constraint).await
 }
 
 /// What a decode step hands [`generate_loop_from`]: the last position's
@@ -547,7 +547,8 @@ impl From<Tensor<2>> for StepOut {
 
 /// [`generate_loop`] over a cache that already holds the prompt's first
 /// `start` positions (a resumed prefill, [`crate::reuse`]): the prefill
-/// runs `prompt_ids[start..]` only. `start < prompt_ids.len()`.
+/// runs `prompt_ids[start..]` only, `chunk` tokens at once.
+/// `start < prompt_ids.len()`.
 ///
 /// # Errors
 /// As [`generate_loop`].
@@ -559,6 +560,7 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
     mut step: impl FnMut(&[u32], usize, bool) -> Option<S>,
     prompt_ids: &[u32],
     start: usize,
+    chunk: usize,
     max_tokens: usize,
     opts: &SamplerOptions,
     is_eos: impl Fn(u32) -> bool,
@@ -583,7 +585,6 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
         // calls. Non-final chunks advance with `need_logits = false`, so a
         // model with a skip-head mode never computes their throwaway
         // lm_head projections (the 27B's host head is ~68 ms per chunk).
-        let chunk = prefill_chunk_len();
         let mut done = start;
         let mut last = None;
         while done < prompt_ids.len() {
@@ -745,11 +746,14 @@ pub fn spec_key<M: crate::models::CausalLm + ?Sized>(model: &M, vocab: usize, de
 /// tokens and the model verifies them in one
 /// [`crate::models::CausalLm::forward_rows`] pass. Greedy keeps the
 /// longest prefix that matches the per-row argmax plus the argmax after it,
-/// so the output is token-for-token the plain greedy output. Sampling keeps
+/// so the output is the plain greedy output up to near ties: a pass over
+/// several rows may round differently from one-row steps, and where two
+/// tokens are about equally likely the other one can come out. Sampling keeps
 /// draft `d` with probability `p(d)` under the sampler's exact (temperature,
 /// top-k, top-p) distribution and on rejection samples `p` without `d`
 /// renormalised — the standard speculative rule for a deterministic
-/// drafter, which leaves the output distribution unchanged.
+/// drafter, which leaves the output distribution unchanged but for the same
+/// rounding.
 ///
 /// Rejected positions are rewound with [`crate::spec::SpecCache`]: a KV
 /// cache is truncated; a recurrent state is restored from a snapshot and the
@@ -868,7 +872,9 @@ where
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
         let _s = crate::prof::scope("prefill");
-        let chunk = prefill_chunk_len();
+        // A drafter reads the rows of each chunk too, and nothing is reserved
+        // for it reading wider ones.
+        let chunk = if mtp.is_some() { prefill_chunk_len() } else { crate::reuse::prompt_piece(model, recorder.as_ref()) };
         let mut last = None;
         while done < prompt_ids.len() {
             if on_token.abandoned() {
@@ -896,7 +902,7 @@ where
         last.expect("non-empty prompt")
     };
     if let (Some(store), Some(r)) = (reuse, recorder.take()) {
-        store.keep(prompt_ids, r.points);
+        store.keep(prompt_ids, r.points());
     }
     let vocab = logits.dims()[1];
     let accept = match accept {
@@ -1004,7 +1010,7 @@ where
             let p = pending.len();
             let mut gate = |i: usize, q: f32| {
                 let c = chain * w.calibrated(f64::from(q));
-                if gated && !w.worth(p + i, c) {
+                if gated && !w.worth(p + i, c, t - i - 1) {
                     return false;
                 }
                 chain = c;
@@ -1164,6 +1170,7 @@ where
     };
     let busy = watch.is_none_or(|w| w.busy());
     for a in &arms {
+        a.window.note(if a.window.is_on() { "ends on" } else { "ends off" }, 0, 0, 0.0);
         a.window.save(busy);
     }
     // Only prefill-computed states are kept, never the decode's: a decode
@@ -1207,7 +1214,8 @@ impl Picker {
     /// sequence therefore samples the same tokens whichever way it is
     /// decoded — alone or in a batch, with speculative drafts verified or
     /// one token at a time (a verify draws exactly what the plain step at
-    /// that position would).
+    /// that position would), but where a wider pass rounds a near tie the
+    /// other way.
     fn rng_at(&self, at: usize) -> Pcg32 {
         Pcg32::new(self.opts.seed ^ (at as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15))
     }
@@ -1728,6 +1736,22 @@ mod tests {
         assert_eq!(out.ids.len(), 2, "break after the 2nd token stops the loop");
         assert_eq!(streamed, out.ids, "every emitted token was streamed");
         assert_eq!(out.finish, Finish::Cancelled);
+    }
+
+    /// A prompt is handed over in pieces of the size the model asked for.
+    #[tokio::test]
+    async fn a_prompt_goes_over_in_the_models_pieces() {
+        let device = crate::backend::cpu_device();
+        let mut model = toy_step(&device);
+        let mut fed = Vec::new();
+        let step = |ids: &[u32], past: usize, need_logits: bool| {
+            fed.push((past, ids.len(), need_logits));
+            model(ids, past, need_logits)
+        };
+        generate_loop_from(step, &[1; 5000], 100, 2048, 1, &SamplerOptions::greedy(), |_| false, |_: u32| ControlFlow::Continue(()), None)
+            .await
+            .unwrap();
+        assert_eq!(fed, [(100, 2048, false), (2148, 2048, false), (4196, 804, true)]);
     }
 
     /// A caller that goes away while the prompt is still being read stops the

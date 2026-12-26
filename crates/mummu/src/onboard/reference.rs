@@ -10,12 +10,12 @@ use burn::tensor::{Device, Int, Tensor, TensorData, activation};
 use super::ir::{AttnKind, Block, Graph, Head};
 use super::run::{GraphCache, NodeState, PleState};
 use crate::models::CausalLm;
-use crate::nn::{ExpertWeights, PositionTables, causal_mask};
+use crate::nn::{ExpertWeights, PositionTables, band_mask, causal_mask};
 
 /// A graph, run the plain way.
 pub struct Reference<'a>(pub &'a Graph);
 
-/// `down(silu(gate x) · up x)`, each projection on its own.
+/// `down(act(gate x) · up x)`, each projection on its own.
 fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::LayerHadamard>) -> Tensor<2> {
     use crate::nn::hadamard::Fold;
     let folded = |f: Fold, x: Tensor<2>| match had.filter(|h| h.folds.has(f)) {
@@ -23,7 +23,7 @@ fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::Lay
         None => x,
     };
     let mul = |p: &burn::module::Param<Tensor<2>>, x: Tensor<2>| crate::nn::linear2(&Linear { weight: p.clone(), bias: None }, x);
-    let gate = activation::silu(mul(&w.gate, folded(Fold::Gate, x.clone())));
+    let gate = w.act.apply(mul(&w.gate, folded(Fold::Gate, x.clone())));
     let up = mul(&w.up, folded(Fold::Up, x));
     mul(&w.down, folded(Fold::Down, gate.mul(up)))
 }
@@ -143,14 +143,35 @@ impl Reference<'_> {
                     });
                     crate::nn::linear(&attn.o_proj, Tensor::cat(heads.collect(), 1).reshape([1, t, shape.num_heads * d]))
                 }
-                Block::Attn { attn, shape, rope: Some(rope), state, had, .. } => {
+                Block::LayerRows(r) => {
+                    let x = x(0);
+                    let [_, t, _] = x.dims();
+                    let ids = Tensor::<1, Int>::from_data(TensorData::new(ids.iter().map(|&i| i32::try_from(i).unwrap()).collect::<Vec<_>>(), [t]), (device, crate::backend::int_dtype(device)));
+                    let rows = r.table.weight.val().select(0, ids).mul_scalar(r.scale);
+                    let y = crate::nn::linear(&r.proj, x);
+                    let (w, d) = (y.dims()[2], r.norm.gamma.dims()[0]);
+                    r.norm.forward(y.reshape([t, w / d, d])).reshape([1, t, w]).add(rows.reshape([1, t, w]))
+                }
+                Block::LayerInput(l) => {
+                    let gate = l.act.apply(crate::nn::linear(&l.down, x(0)));
+                    let d = gate.dims()[2];
+                    l.norm.forward(crate::nn::linear(&l.up, gate.mul(x(1).narrow(2, l.start, d))))
+                }
+                Block::Attn { attn, kind: AttnKind::Borrowed, shape, rope: Some(rope), state, window, .. } => {
+                    let (cos, sin) = rope.tables(t, past, device);
+                    let mask = band_mask(t, past, *window, device);
+                    let NodeState::Kv(kv) = &cache.states[*state] else { unreachable!() };
+                    attn.forward_borrowed(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: Some(&mask), causal_mask: false, window: None }, kv)
+                }
+                Block::Attn { attn, shape, rope: Some(rope), state, had, window, .. } => {
                     let (cos, sin) = rope.tables(t, past, device);
                     let sparse = kept.take();
-                    let causal = sparse.is_none();
-                    let mask = sparse.or_else(|| (t > 1).then(|| causal_mask(t, past, device)));
+                    // A window is a mask over the whole cache here.
+                    let causal = sparse.is_none() && window.is_none();
+                    let mask = sparse.or_else(|| (t > 1 || window.is_some()).then(|| band_mask(t, past, *window, device)));
                     let NodeState::Kv(kv) = &mut cache.states[*state] else { unreachable!() };
                     let had = had.as_ref().map(|h| h.on(device));
-                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: causal }, kv, had.as_ref())
+                    attn.forward_folded(x(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: causal, window: None }, kv, had.as_ref())
                 }
                 Block::Delta { net, cfg, state, had } => {
                     let NodeState::Delta(d) = &mut cache.states[*state] else { unreachable!() };
@@ -160,39 +181,39 @@ impl Reference<'_> {
                     let NodeState::Conv(c) = &mut cache.states[*state] else { unreachable!() };
                     conv.forward(x(0), *kernel, c)
                 }
-                Block::Ffn(p) if !p.pool.has_whole(p.layer) => {
-                    let x = flat(x(0));
-                    let [n, d] = x.dims();
-                    let v: Vec<f32> = x.into_data().convert::<f32>().try_into_vec().unwrap();
-                    row(Tensor::from_data(TensorData::new(p.pool.home(p.layer, 0).run(&v, n, d), [n, d]), (device, crate::backend::float_dtype(device))))
-                }
-                Block::Ffn(p) => {
-                    let whole = p.pool.whole_weights(p.layer).expect("a dense layer keeps its whole weights");
-                    row(swiglu(&whole, flat(x(0)), p.pool.whole_folds(p.layer).as_ref()))
-                }
-                Block::Routed(r) => {
+                Block::Experts(p) => {
                     let h = flat(x(0));
-                    let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
-                    let width = h.dims()[1];
+                    let [n, width] = h.dims();
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
-                    let mut sum = vec![0f32; all.len()];
-                    for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
-                        let at = |r: &i32| usize::try_from(*r).unwrap() * width;
-                        let mine: Vec<f32> = rows.iter().flat_map(|r| all[at(r)..at(r) + width].iter().copied()).collect();
-                        let out = r.pool.home(r.layer, e).run(&mine, rows.len(), width);
-                        for ((r, w), out) in rows.iter().zip(weights).zip(out.chunks_exact(width)) {
-                            sum[at(r)..at(r) + width].iter_mut().zip(out).for_each(|(s, o)| *s += w * o);
+                    let always = p.pool.always(p.layer);
+                    let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
+                    let mut y = p.routed.as_ref().map(|r| {
+                        let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
+                        let mut sum = vec![0f32; all.len()];
+                        for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
+                            let at = |r: &i32| usize::try_from(*r).unwrap() * width;
+                            let mine: Vec<f32> = rows.iter().flat_map(|r| all[at(r)..at(r) + width].iter().copied()).collect();
+                            let out = p.pool.home(p.layer, e).run(&mine, rows.len(), width);
+                            for ((r, w), out) in rows.iter().zip(weights).zip(out.chunks_exact(width)) {
+                                sum[at(r)..at(r) + width].iter_mut().zip(out).for_each(|(s, o)| *s += w * o);
+                            }
                         }
+                        back(sum)
+                    });
+                    if p.routed.is_none() && always.is_empty() {
+                        y = Some(back(p.pool.home(p.layer, 0).run(&all, n, width)));
                     }
-                    let mut y = Tensor::<2>::from_data(TensorData::new(sum, [h.dims()[0], width]), (device, crate::backend::float_dtype(device)));
-                    if let Some(whole) = r.pool.whole_weights(r.layer) {
-                        let mut shared = swiglu(&whole, h.clone(), None);
-                        if let Some(gate) = &r.shared_gate {
-                            shared = shared.mul(activation::sigmoid(h.matmul(gate.val().reshape([width, 1]))));
+                    for a in &always {
+                        let mut out = swiglu(&a.weights, h.clone(), a.folds.as_ref());
+                        if let Some(gate) = &a.gate {
+                            out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
                         }
-                        y = y.add(shared);
+                        y = Some(match y {
+                            Some(y) => y.add(out),
+                            None => out,
+                        });
                     }
-                    row(y)
+                    row(y.expect("a layer has experts"))
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),
@@ -224,13 +245,14 @@ impl Reference<'_> {
                 Block::Tap | Block::LogitSpan => x(0),
                 Block::Head(head) => {
                     let last = crate::models::logit_rows(x(0), g.hidden);
-                    return Ok(match head {
+                    let logits = match head {
                         Head::Linear(l) => crate::nn::linear2(l, last),
                         Head::Tied => {
                             let table = g.nodes.iter().find_map(|n| if let Block::Embed(e) = &n.block { Some(e) } else { None }).unwrap();
                             last.matmul(crate::nn::kquant::embed_table(&table.weight).swap_dims(0, 1))
                         }
-                    });
+                    };
+                    return Ok(crate::nn::soft_cap(logits, g.logit_cap));
                 }
                 other => panic!("the plain forward has no {}", other.name()),
             };

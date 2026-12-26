@@ -95,33 +95,50 @@ impl ShortConv {
     /// window (the static decode): `x` is `[k, 1, d]`. The window is written
     /// in place, so a captured step reads and rolls the same buffer on every
     /// replay. The same weighted sum as [`causal_conv`]'s decode branch.
-    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>) -> Tensor<3> {
+    /// `around`: what stands around the layer.
+    pub fn forward_static(&self, x: Tensor<3>, kernel_len: usize, window: &mut Tensor<3>, around: super::Around<'_>) -> Tensor<3> {
         let [k, t, d] = x.dims();
         assert_eq!(t, 1, "ShortConv::forward_static: one token per slot");
         let kk = kernel_len;
+        let taps = self.conv.weight.val();
+        let out = |y: Tensor<2>, plus| super::framed_gpu::linear(&self.out_proj, y, None, plus).reshape([k, 1, d]);
+        if k == 1 && [x.dtype(), taps.dtype()] == [burn::tensor::DType::F32; 2] && super::framed_gpu::conv_fits(&self.in_proj, window) {
+            // From the norm to the gated sum in one launch.
+            let mut y = None;
+            window.inplace(|w| {
+                let (out, rolled) = super::framed_gpu::conv(&self.in_proj, x.reshape([1, d]), around.norm, w, taps);
+                y = Some(out);
+                rolled
+            });
+            return out(y.expect("the step ran"), around.plus);
+        }
+        let x = match around.norm {
+            Some(n) => super::kquant_gpu::rms_norm(n, x),
+            None => x,
+        };
         let bcx = super::linear(&self.in_proj, x); // [k, 1, 3d]
         if bcx.dtype() == burn::tensor::DType::F32
-            && self.conv.weight.val().dtype() == burn::tensor::DType::F32
+            && taps.dtype() == burn::tensor::DType::F32
             && super::step_gpu::conv_supported(&window.device(), window.dtype())
         {
             // The same sum in one kernel, the window rolled in place.
             let mut y = None;
             window.inplace(|w| {
-                let (out, rolled) = super::step_gpu::conv_step(bcx.reshape([k, 3 * d]), w, self.conv.weight.val());
+                let (out, rolled) = super::step_gpu::conv_step(bcx.reshape([k, 3 * d]), w, taps);
                 y = Some(out);
                 rolled
             });
-            return super::linear(&self.out_proj, y.expect("the step ran").reshape([k, 1, d]));
+            return out(y.expect("the step ran"), around.plus);
         }
         let bb = bcx.clone().narrow(2, 0, d);
         let cc = bcx.clone().narrow(2, d, d);
         let xx = bcx.narrow(2, 2 * d, d);
         let bx = bb.mul(xx).swap_dims(1, 2); // [k, d, 1]
         let full = Tensor::cat(vec![window.clone().narrow(0, 0, k).cast(bx.dtype()), bx], 2); // [k, d, K]
-        let taps = self.conv.weight.val().reshape([1, d, kk]);
+        let taps = taps.reshape([1, d, kk]);
         let conv_out = full.clone().mul(taps).sum_dim(2); // [k, d, 1]
         super::static_kv::overwrite(window, full.narrow(2, 1, kk - 1));
-        super::linear(&self.out_proj, cc.mul(conv_out.swap_dims(1, 2)))
+        out(cc.mul(conv_out.swap_dims(1, 2)).reshape([k, d]), around.plus)
     }
 }
 
@@ -187,18 +204,13 @@ pub fn causal_conv(
         let len = combined.dims()[2];
         if len >= kk - 1 {
             let tail = combined.narrow(2, len - (kk - 1), kk - 1);
-            // Copied into a buffer of its own (×1.0 is bit-exact for every
-            // value). A narrow is a view: kept as the state, it pinned the
-            // whole span's `[b, d, t]` input — 42 MB per DeltaNet layer at a
-            // 1024-token chunk, ~2 GiB across the 27B's 48 when every layer
-            // is on the card, from the first prefill chunk until decode
-            // replaced it (measured 2026-10-10). The clone is held across
-            // the multiply on purpose: a sole owner lets the backend compute
-            // in place, into the very buffer to drop.
+            // A narrow is a view: kept as the state, it pinned the whole span's
+            // `[b, d, t]` input — 42 MB per DeltaNet layer at a 1024-token
+            // chunk, ~2 GiB across the 27B's 48 when every layer is on the
+            // card, from the first prefill chunk until decode replaced it
+            // (measured 2026-10-10). Every state a chat is kept in would too.
             if t > 1 {
-                let copy = tail.clone().mul_scalar(1.0);
-                drop(tail);
-                copy
+                super::static_kv::own(tail)
             } else {
                 tail
             }
@@ -409,6 +421,22 @@ fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
     Tensor::cat(parts, dim)
 }
 
+/// `x [b, c, t]` → `[b, t, c]`, fit to be multiplied. On an accelerator a
+/// transposed view keeps rows of `t` values in memory. The backend's tuner
+/// may pick a matrix kernel that copies rows by 16 bytes, which then refuses
+/// rows that do not fill them (cubecl 0.11.0-pre.3; Kokoro on CUDA,
+/// 2026-12-24). A `t` that does not fill 16 bytes is laid out anew.
+pub(crate) fn time_major(x: Tensor<3>) -> Tensor<3> {
+    let [b, c, t] = x.dims();
+    let (device, dtype) = (x.device(), x.dtype());
+    let y = x.swap_dims(1, 2);
+    if crate::backend::is_flex(&device) || t * dtype.size() % 16 == 0 {
+        return y;
+    }
+    // A concatenation is the one view-free copy every backend makes.
+    Tensor::cat(vec![y, Tensor::<3>::zeros([b, 1, c], (&device, dtype))], 1).narrow(1, 0, t)
+}
+
 /// The shifted-GEMM conv: `x [b, ci, t]` → `[b, co, n]`, padded `(l, r)`.
 fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l, r): (usize, usize)) -> Tensor<3> {
     let [b, ci, t] = x.dims();
@@ -446,7 +474,7 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
         Taps::Dense { taps, groups } => {
             let cig = ci / groups;
             // Time-major, padded: tap j's rows are a contiguous run.
-            let xp = pad_dim(x.swap_dims(1, 2), 1, l, r + tp - padded);
+            let xp = pad_dim(time_major(x), 1, l, r + tp - padded);
             let ys: Vec<Tensor<3>> = (0..b)
                 .map(|bi| {
                     let xb = xp.clone().narrow(0, bi, 1).reshape([tp / s, s * ci]);
@@ -817,6 +845,10 @@ impl crate::auto::QuantSite for Conv {
 
     fn calibration(&self) -> Option<Vec<f32>> {
         self.amax.clone()
+    }
+
+    fn fits(&self, amax: &[f32]) -> bool {
+        amax.len() == self.channels().0 && amax.iter().all(|a| a.is_finite() && *a >= 0.0)
     }
 
     fn release(&mut self) {
@@ -1239,6 +1271,45 @@ mod general_tests {
                 }
             }
         }
+    }
+
+    /// Whatever matrix kernel the tuner picks must run every length, whether
+    /// or not its rows fill 16 bytes (Kokoro crashed on CUDA at 161 frames,
+    /// 2026-12-24).
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_convs_run_every_length() {
+        let (ci, co, k) = (256, 256, 3);
+        let spec = ConvSpec::new(k).with_pad(Pad::Same);
+        let w = t3(&rand(co * ci * k, 5), [co, ci, k]);
+        let up = t3(&rand(ci * 64 * 10, 6), [ci, 64, 10]);
+        let card = crate::backend::cuda_device();
+        let (a, b) = (Conv::new(w.clone(), None, spec), Conv::new(w.to_device(&card), None, spec));
+        let (ua, ub) = (ConvT::new(up.clone(), None, 5, 2, 1, 1), ConvT::new(up.to_device(&card), None, 5, 2, 1, 1));
+        // The card may round both factors to 16 bits: half a unit in the last
+        // place each, over ci·k products of mean size 1/4. Wrong rows are off by ~10.
+        let limit = (ci * k) as f32 / 4.0 * 2.0 * 2.0f32.powi(-11);
+        let close = |what: &str, t: usize, p: Tensor<3>, q: Tensor<3>| {
+            assert_eq!(p.dims(), q.dims(), "{what}, {t} steps");
+            let (p, q) = (vec3(p), vec3(q));
+            let worst = p.iter().zip(&q).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let rms = (p.iter().zip(&q).map(|(p, q)| (p - q).powi(2)).sum::<f32>() / p.len() as f32).sqrt();
+            eprintln!("{what}, {t} steps: worst error {worst:.2e}, rms {rms:.2e}");
+            assert!(worst < limit, "{what}, {t} steps: off by {worst}, limit {limit}");
+        };
+        for t in [160, 161, 162, 163, 511, 512] {
+            let x = t3(&rand(ci * t, t as u64), [1, ci, t]);
+            let y = x.clone().to_device(&card);
+            close("conv", t, a.forward(x.clone()), b.forward(y.clone()));
+            close("transposed conv", t, ua.forward(x), ub.forward(y));
+        }
+        // The very shape that crashed: one tap, 514 to 1024 channels, 161 steps.
+        let (ci, co, t) = (514, 1024, 161);
+        let w = t3(&rand(co * ci, 7), [co, ci, 1]);
+        let x = t3(&rand(ci * t, 8), [1, ci, t]);
+        let (a, b) = (Conv::new(w.clone(), None, ConvSpec::new(1)), Conv::new(w.to_device(&card), None, ConvSpec::new(1)));
+        close("one-tap conv", t, a.forward(x.clone()), b.forward(x.to_device(&card)));
     }
 
     #[test]

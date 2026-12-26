@@ -23,6 +23,7 @@ use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{DType, FloatDType, Int, Tensor, TensorData};
 
 use super::kquant_gpu::GpuBank;
+use super::tile_gpu::Cores;
 
 /// Which row of a layer's input meets which slot of a stack.
 #[derive(Clone, Debug)]
@@ -103,7 +104,7 @@ pub fn route_plan(route: Tensor<2>, n: usize) -> Plan {
 /// `Σ_choices w · expert(x)` for the rows of `x [tokens, in]` → `[tokens,
 /// out]` f32. `None` when the shapes do not chain.
 #[must_use]
-pub fn experts(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], plan: &Plan, int: bool) -> Option<Tensor<2>> {
+pub fn experts(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], plan: &Plan, cores: Cores) -> Option<Tensor<2>> {
     let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
     if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp || plan.rows == 0 || !out.is_multiple_of(4) {
         return None;
@@ -119,7 +120,7 @@ pub fn experts(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], plan: &Plan, int: 
         [cg, cu, cd],
         [wide, out],
         [plan.k, plan.runs, plan.rows],
-        int,
+        cores,
     )))
 }
 
@@ -131,12 +132,13 @@ pub trait MoeTilesOps: Backend {
     fn moe_plan(route: FloatTensor<Self>, n: usize) -> IntTensor<Self>;
     /// See [`experts`]; `outs` = the experts' width, the output's; `sizes` =
     /// the plan's `k`, `runs`, `rows`.
-    fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], sizes: [usize; 3], int: bool) -> FloatTensor<Self>;
+    fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], sizes: [usize; 3], cores: Cores) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
 mod cube_impl {
     use super::MoeTilesOps;
+    use crate::nn::tile_gpu::Cores;
     use crate::nn::tile_gpu::cube_impl::{Group, product};
     use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -254,18 +256,19 @@ mod cube_impl {
             table
         }
 
-        fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], [k, runs, rows]: [usize; 3], int: bool) -> FloatTensor<Self> {
+        fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], [k, runs, rows]: [usize; 3], cores: Cores) -> FloatTensor<Self> {
             let (x, table, weights) = (into_contiguous(x), into_contiguous(table), into_contiguous(weights));
             let [tokens, inp] = x.meta.shape().dims::<2>();
             let routed = Group { table: table.clone(), runs, rows, runs_at: 2 * tokens * k, through: true };
             let placed = Group { through: false, ..routed.clone() };
             let (first, last) = ((codes[0], codes[1]), (codes[2], codes[2]));
-            let ys = if int {
+            let sums = cores == Cores::F16Sums;
+            let ys = if cores == Cores::Int {
                 let act = int_tiles::product(&int_tiles::quantize(&x), inp, &gate, Some(&up), Some(&routed), first, outs[0], DType::F16);
                 int_tiles::product(&int_tiles::quantize(&act), outs[0], &down, None, Some(&placed), last, outs[1], DType::F16)
             } else {
-                let act = product(&cast(x, DType::F16), &gate, Some(&up), Some(&routed), first, outs[0], DType::F16);
-                product(&act, &down, None, Some(&placed), last, outs[1], DType::F16)
+                let act = product(&cast(x, DType::F16), &gate, Some(&up), Some(&routed), first, sums, outs[0], DType::F16);
+                product(&act, &down, None, Some(&placed), last, sums, outs[1], DType::F16)
             };
             let out = empty_device_dtype(ys.client.clone(), ys.device.clone(), Shape::new([tokens, outs[1]]), DType::F32);
             let count = CubeCount::Static(u32::try_from(tokens).expect("rows fit u32"), 1, 1);
@@ -278,6 +281,7 @@ mod cube_impl {
 #[cfg(all(feature = "fusion", feature = "cuda"))]
 mod fusion_impl {
     use super::MoeTilesOps;
+    use crate::nn::tile_gpu::Cores;
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::{DType, Shape};
     use burn_fusion::{
@@ -306,7 +310,7 @@ mod fusion_impl {
         codes: [u32; 3],
         outs: [usize; 2],
         sizes: [usize; 3],
-        int: bool,
+        cores: Cores,
         _b: core::marker::PhantomData<B>,
     }
     impl<B1: FusionBackend + MoeTilesOps> Operation<B1::FusionRuntime> for Tiles<B1> {
@@ -314,7 +318,7 @@ mod fusion_impl {
             let ([x, gate, up, down, table, weights], [out]) = self.desc.as_fixed();
             let (x, weights) = (handles.get_float_tensor::<B1>(x), handles.get_float_tensor::<B1>(weights));
             let [gate, up, down, table] = [gate, up, down, table].map(|t| handles.get_int_tensor::<B1>(t));
-            let y = B1::moe_tiles(x, gate, up, down, table, weights, self.codes, self.outs, self.sizes, self.int);
+            let y = B1::moe_tiles(x, gate, up, down, table, weights, self.codes, self.outs, self.sizes, self.cores);
             handles.register_float_tensor::<B1>(&out.id, y);
         }
     }
@@ -327,11 +331,11 @@ mod fusion_impl {
             client.register(StreamId::current(), OperationIr::Custom(desc.clone()), MakePlan::<B> { desc, n, _b: core::marker::PhantomData }).output()
         }
 
-        fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], sizes: [usize; 3], int: bool) -> FloatTensor<Self> {
+        fn moe_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, table: IntTensor<Self>, weights: FloatTensor<Self>, codes: [u32; 3], outs: [usize; 2], sizes: [usize; 3], cores: Cores) -> FloatTensor<Self> {
             let client = x.client.clone();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([x.shape[0], outs[1]]), DType::F32);
             let desc = CustomOpIr::new("mummu_moe_tiles", &[x.into_ir(), gate.into_ir(), up.into_ir(), down.into_ir(), table.into_ir(), weights.into_ir()], &[o]);
-            client.register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, sizes, int, _b: core::marker::PhantomData }).output()
+            client.register(StreamId::current(), OperationIr::Custom(desc.clone()), Tiles::<B> { desc, codes, outs, sizes, cores, _b: core::marker::PhantomData }).output()
         }
     }
 }
@@ -340,7 +344,7 @@ mod fusion_impl {
 mod tests {
     use super::super::kquant::Kind;
     use super::super::kquant_gpu::{moe_route, tests::random_weight};
-    use super::super::tile_gpu::{FORCE, swiglu};
+    use super::super::tile_gpu::{Cores, FORCE, swiglu};
     use super::*;
 
     fn host(t: Tensor<2>) -> Vec<f32> {
@@ -386,15 +390,15 @@ mod tests {
             let stack = |p: usize, out, inp| (0..n).map(|e| random_weight(kinds[p], out, inp, (10 * p + e) as u64 + 1)).collect::<Vec<_>>();
             let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
             let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());
-            for int in [false, true] {
+            for cores in Cores::ALL {
                 // Every shape of both kernels once; the second set of kinds is
                 // about their mix.
-                for launch in 0..if kinds[0] != kinds[1] { 2 } else if int { 8 } else { 4 } {
+                for launch in 0..if kinds[0] != kinds[1] { 2 } else if cores == Cores::Int { 8 } else { 4 } {
                     *FORCE.lock().unwrap() = Some(launch);
                     let mut want = vec![0f32; tokens * inp];
                     for (e, (rows, ws)) in by_expert.iter().enumerate() {
                         let [g, u, d] = banks.each_ref().map(|b| b.member(e));
-                        let y = host(swiglu(x.clone(), &g, &u, &d, int).expect("the shapes chain"));
+                        let y = host(swiglu(x.clone(), &g, &u, &d, crate::nn::Activation::Silu, cores).expect("the shapes chain"));
                         for (&t, &w) in rows.iter().zip(ws) {
                             let t = t as usize * inp;
                             (0..inp).for_each(|i| want[t + i] += w * y[t + i]);
@@ -403,10 +407,10 @@ mod tests {
                     let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
                     assert!(peak > 0.0);
                     for (p, plan) in plans.iter().enumerate() {
-                        let got = host(experts(x.clone(), banks.each_ref().map(|b| &**b), plan, int).expect("the shapes chain"));
+                        let got = host(experts(x.clone(), banks.each_ref().map(|b| &**b), plan, cores).expect("the shapes chain"));
                         let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                         // The answers are summed from f16.
-                        assert!(worst <= 1e-3 * peak, "{kinds:?} int {int} launch {launch} plan {p}: {worst} of {peak}");
+                        assert!(worst <= 1e-3 * peak, "{kinds:?} {cores:?} launch {launch} plan {p}: {worst} of {peak}");
                     }
                     *FORCE.lock().unwrap() = None;
                 }

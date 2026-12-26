@@ -196,7 +196,7 @@ fn vector(f: &GgufFile, name: &str, n: usize, device: &Device) -> Result<Tensor<
 /// `y = x · Wᵀ + b` for `[tokens, in] · [out, in]ᵀ`.
 fn linear(x: Tensor<2>, w: &Tensor<2>, b: &Tensor<1>) -> Tensor<2> {
     let out = w.dims()[0];
-    x.matmul(w.clone().swap_dims(0, 1)) + b.clone().reshape([1, out])
+    crate::nn::product(x, w.clone().swap_dims(0, 1)) + b.clone().reshape([1, out])
 }
 
 /// `from * (1 - w) + to * w`, as two products and a sum.
@@ -429,6 +429,28 @@ impl VisionTower {
         };
         let projector = PlainMlp { up: projection("0", merged)?, down: projection("2", cfg.out_dim)?, act: Activation::Gelu };
         Ok(Self { cfg, patch_w, patch_b, pos, layers, projector })
+    }
+
+    /// Bytes [`Self::load`] puts on `device` for the mmproj at `path`, from
+    /// its header alone: what to keep free for a tower that is not there yet.
+    /// Blocks a native kernel runs keep their size; everything else becomes
+    /// floats of the device's own width, twice its size for an F16 file.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the file cannot be opened or its geometry is
+    /// refused, as [`Self::load`] does.
+    pub fn device_bytes(path: &std::path::Path, device: &Device) -> Result<u64, String> {
+        use crate::onboard::weights::{device_bytes, float_bytes, native_bytes};
+        let f = GgufFile::open(path).map_err(|e| format!("open mmproj {}: {e:?}", path.display()))?;
+        let layers = layers_header(&f, &VisionConfig::from_gguf(&f)?);
+        let own = f.tensors.iter().filter_map(|t| match t.name.as_str() {
+            "mm.0.weight" | "mm.2.weight" => Some(native_bytes(t, device).unwrap_or_else(|| float_bytes(t, device))),
+            "mm.0.bias" | "mm.2.bias" => Some(float_bytes(t, device)),
+            n if n.starts_with("v.patch_embd.") || n.starts_with("v.position_embd.") => Some(float_bytes(t, device)),
+            _ => None,
+        });
+        Ok(layers.tensors.iter().map(|t| device_bytes(t, device)).chain(own).sum())
     }
 
     /// Bilinearly resample the learned `[g, g]` position grid to `[gh, gw]`.
@@ -956,4 +978,87 @@ pub fn splice(x: Tensor<3>, past: usize, placed: &[Placed]) -> Tensor<3> {
         x = x.slice_assign([0..1, lo - past..hi - past, 0..hidden], src);
     }
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gguf::tests::TestGguf;
+
+    /// An mmproj of two layers, 64 wide, of tensor type `kind` where a row
+    /// can be: 1 (F16) or 8 (`Q8_0`).
+    fn mmproj(kind: u32) -> (Vec<u8>, u64) {
+        let (h, ffn, patch, merged) = (64u64, 128u64, 4u64, 256u64);
+        let mut f = TestGguf::new().kv_str("general.architecture", "clip").kv_str("clip.projector_type", "qwen3vl_merger").kv_bool("clip.has_vision_encoder", true);
+        for (k, v) in [("image_size", 16), ("patch_size", 4), ("embedding_length", 64), ("feed_forward_length", 128), ("block_count", 2), ("attention.head_count", 2), ("projection_dim", 32)] {
+            f = f.kv_u32(&format!("clip.vision.{k}"), v);
+        }
+        let mut payload: Vec<u8> = Vec::new();
+        let mut size = 0;
+        let mut add = |f: TestGguf, name: &str, dims: &[u64]| {
+            let n = dims.iter().product::<u64>();
+            // Convolutions and vectors are never in blocks.
+            let kind = if kind == 8 && dims.len() != 2 { 1 } else { kind };
+            let bytes = if kind == 8 { n / 32 * 34 } else { 2 * n };
+            payload.resize(payload.len().next_multiple_of(32), 0);
+            let f = f.tensor(name, dims, kind, payload.len() as u64);
+            payload.resize(payload.len() + usize::try_from(bytes).unwrap(), 0);
+            size += bytes;
+            f
+        };
+        f = add(f, "v.patch_embd.weight", &[patch, patch, 3, h]);
+        f = add(f, "v.patch_embd.weight.1", &[patch, patch, 3, h]);
+        f = add(f, "v.patch_embd.bias", &[h]);
+        f = add(f, "v.position_embd.weight", &[h, 16]);
+        for l in 0..2 {
+            for (n, inp, out) in [("attn_qkv", h, 3 * h), ("attn_out", h, h), ("ffn_up", h, ffn), ("ffn_down", ffn, h)] {
+                f = add(f, &format!("v.blk.{l}.{n}.weight"), &[inp, out]);
+                f = add(f, &format!("v.blk.{l}.{n}.bias"), &[out]);
+            }
+            for n in ["ln1", "ln2"] {
+                f = add(f, &format!("v.blk.{l}.{n}.weight"), &[h]);
+                f = add(f, &format!("v.blk.{l}.{n}.bias"), &[h]);
+            }
+        }
+        f = add(f, "v.post_ln.weight", &[h]);
+        f = add(f, "v.post_ln.bias", &[h]);
+        for (n, out) in [("0", merged), ("2", 32)] {
+            f = add(f, &format!("mm.{n}.weight"), &[merged, out]);
+            f = add(f, &format!("mm.{n}.bias"), &[out]);
+        }
+        (f.build_with_payload(&payload), size)
+    }
+
+    /// What is kept free for a tower is what its load then holds, whichever
+    /// form its file is in.
+    #[test]
+    fn the_reserve_of_a_tower_is_what_it_loads_as() {
+        use crate::onboard::rehome;
+        let device = crate::backend::cpu_device();
+        let dir = std::env::temp_dir().join(format!("mummu-tower-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (kind, name) in [(1u32, "f16"), (8, "q8")] {
+            let path = dir.join(format!("{name}.gguf"));
+            let (bytes, stored) = mmproj(kind);
+            std::fs::write(&path, bytes).unwrap();
+            let tower = VisionTower::load(&path, &device).unwrap();
+            let floats = |n: usize| 4 * n as u64;
+            let mut held = floats(tower.patch_w.dims().iter().product()) + floats(tower.patch_b.dims()[0]) + floats(tower.pos.dims().iter().product());
+            for l in [&tower.projector.up, &tower.projector.down] {
+                let w = kquant::site(&l.weight.id).map_or_else(|| floats(l.weight.val().dims().iter().product()), |s| s.device_bytes());
+                held += w + floats(l.bias.as_ref().unwrap().val().dims()[0]);
+            }
+            held += rehome::parts(&tower.layers).iter().map(|p| rehome::bytes(&tower.layers, p, &device)).sum::<u64>();
+            // The feed-forward parts are pool units, which a graph's parts do
+            // not count: two matrices of 64 x 128 and their biases a layer.
+            let ffn = if kind == 8 { 64 * 128 / 32 * 36 } else { floats(64 * 128) };
+            held += 2 * (2 * ffn + floats(64 + 128));
+            // The second patch kernel is there until it is added to the first.
+            let second = floats(4 * 4 * 3 * 64);
+            let reserved = VisionTower::device_bytes(&path, &device).unwrap();
+            assert_eq!(reserved, held + second, "{name}");
+            assert!(kind != 1 || reserved == 2 * stored, "{name}: f16 values become f32: {reserved} of {stored}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -226,15 +226,21 @@ impl KQuantWeight {
         // Transposed in parallel, a few input columns at a time (a straight
         // double loop misses the cache on every store).
         const COLS: usize = 16;
+        // Chunks between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 32;
         let rows = self.dequantize_out_in();
         let mut t = vec![0f32; rows.len()];
-        t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
-            for (o, row) in rows.chunks_exact(self.inp).enumerate() {
-                for (i, v) in row[b * COLS..].iter().take(COLS).enumerate() {
-                    dst[i * self.out + o] = *v;
+        for (l, t) in t.chunks_mut(self.out * COLS * LOOK).enumerate() {
+            crate::init::checkpoint();
+            t.par_chunks_mut(self.out * COLS).enumerate().for_each(|(b, dst)| {
+                let from = (l * LOOK + b) * COLS;
+                for (o, row) in rows.chunks_exact(self.inp).enumerate() {
+                    for (i, v) in row[from..].iter().take(COLS).enumerate() {
+                        dst[i * self.out + o] = *v;
+                    }
                 }
-            }
-        });
+            });
+        }
         t
     }
 
@@ -244,13 +250,16 @@ impl KQuantWeight {
     pub fn dequantize_out_in(&self) -> Vec<f32> {
         use rayon::prelude::*;
         let rb = self.row_bytes();
+        // Rows between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 8192;
         let mut v = vec![0f32; self.out * self.inp];
-        v.par_chunks_mut(self.inp)
-            .zip(self.bytes.par_chunks(rb))
-            .for_each(|(dst, src)| {
+        for (v, bytes) in v.chunks_mut(self.inp * LOOK).zip(self.bytes.chunks(rb * LOOK)) {
+            crate::init::checkpoint();
+            v.par_chunks_mut(self.inp).zip(bytes.par_chunks(rb)).for_each(|(dst, src)| {
                 let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
                 dst.copy_from_slice(&row);
             });
+        }
         v
     }
 
@@ -271,6 +280,12 @@ impl KQuantWeight {
             let tile =
                 crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb])
                     .expect("whole blocks");
+            #[cfg(target_vendor = "apple")]
+            // SAFETY: each task writes only columns [o0, o0+nt) of `y`.
+            unsafe {
+                crate::apple::product_into(x, &tile, [m, inp, nt], (yp as *mut f32).add(o0), out);
+            }
+            #[cfg(not(target_vendor = "apple"))]
             // SAFETY: each task writes only columns [o0, o0+nt) of `y`;
             // strides describe `x` [m, inp], `tile`ᵀ [inp, nt] and `y`.
             unsafe {
@@ -1605,7 +1620,8 @@ mod simd {
 /// `None`: a site does not run its file blocks on the host, or the shapes
 /// differ.
 #[must_use]
-pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32]) -> Option<Vec<f32>> {
+pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32], act: super::Activation) -> Option<Vec<f32>> {
+    let gate_row = crate::flex::elementwise::gate_row(act)?;
     let (hidden, mid, out) = (x.len(), sites.first()?[0].w.out, sites[0][2].w.out);
     let native = |s: &Site| s.gpu.is_none() && s.is_native();
     if !sites.iter().all(|[g, u, d]| native(g) && native(u) && native(d) && g.shape() == (mid, hidden) && u.shape() == (mid, hidden) && d.shape() == (out, mid)) {
@@ -1638,7 +1654,7 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32])
             let mut u = vec![0f32; n];
             simd::span(&gate.w, acts(gate.w.kind), o0, n, &mut |_, o, v| g[o - o0] = v);
             simd::span(&up.w, acts(up.w.kind), o0, n, &mut |_, o, v| u[o - o0] = v);
-            crate::flex::elementwise::silu_mul_row(g, &u);
+            gate_row(g, &u);
         });
     };
     crate::flex::grain::raced(shape(mid, 0..2), threads, first);
@@ -1689,16 +1705,17 @@ pub struct Site {
     /// shared by every site of the same shape, block kind and device (an
     /// expert bank's members, a model's repeated layers): the kernels'
     /// cost depends on nothing else, so one race answers for all of them.
-    /// 0..12: the exact arms; 12..24: with the f16 arms allowed; 24..36: with
-    /// the integer cores too.
-    route: Arc<[AtomicU8; 36]>,
+    /// 0..12: the exact arms; then twelve for each level the tiles may round to
+    /// ([`super::tile_gpu::Cores::of`]).
+    route: Arc<[AtomicU8; 48]>,
     device: Device,
     group: String,
     /// The blocks on the accelerator ([`super::kquant_gpu`]), when the
     /// site's device is one.
     gpu: Option<super::kquant_gpu::GpuWeight>,
-    /// The 3-bit copy of an output layer ([`coarse`]), once asked for.
-    coarse: OnceLock<coarse::Coarse>,
+    /// The 3-bit copy of an output layer ([`coarse`]), from the first call
+    /// that wants it until [`coarse::release`].
+    coarse: Mutex<Option<Arc<coarse::Coarse>>>,
     /// The rows of a host site a GPU in the host's memory computes ([`shared`]).
     share: shared::Share,
 }
@@ -1723,17 +1740,17 @@ pub fn supported(device: &Device) -> bool {
 
 /// The prefill route table shared by sites of `w`'s shape and kind on
 /// `device` ([`Site::route`]).
-fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 36]> {
+fn shared_route(w: &KQuantWeight, device: &Device) -> Arc<[AtomicU8; 48]> {
     // Keyed by value (shape, kind) and by device equality — no Debug strings.
     type Key = (usize, usize, Kind);
-    type Row = Vec<(Device, Arc<[AtomicU8; 36]>)>;
+    type Row = Vec<(Device, Arc<[AtomicU8; 48]>)>;
     static R: OnceLock<Mutex<HashMap<Key, Row>>> = OnceLock::new();
     let mut m = R.get_or_init(Mutex::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let row = m.entry((w.inp, w.out, w.kind)).or_default();
     if let Some((_, r)) = row.iter().find(|(d, _)| d == device) {
         return Arc::clone(r);
     }
-    let r: Arc<[AtomicU8; 36]> = Arc::new([const { AtomicU8::new(0) }; 36]);
+    let r: Arc<[AtomicU8; 48]> = Arc::new([const { AtomicU8::new(0) }; 48]);
     row.push((device.clone(), Arc::clone(&r)));
     r
 }
@@ -1818,10 +1835,38 @@ pub(crate) fn resident(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGua
     Ok((bank, ps))
 }
 
+impl AsRef<Self> for KQuantWeight {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl AsRef<KQuantWeight> for Site {
+    fn as_ref(&self) -> &KQuantWeight {
+        &self.w
+    }
+}
+
+/// [`resident`] for one batch of rows ([`super::kquant_gpu::GpuBank::lend`]):
+/// the homes serve on, so they keep their pages.
+///
+/// # Errors
+/// Unequal weights.
+pub(crate) fn lent(homes: &[Arc<Site>], device: &Device, guard: &mut SiteGuard) -> Result<(Arc<super::kquant_gpu::GpuBank>, Vec<Param<Tensor<2>>>), String> {
+    let bank = super::kquant_gpu::GpuBank::lend(homes.to_vec(), device)?;
+    let ph = placeholder(&homes[0].w, device);
+    let ps = homes.iter().zip(bank.members()).map(|(h, g)| copy_reader(h, g, &ph, device, guard)).collect();
+    Ok((bank, ps))
+}
+
 /// A param that reads `home`'s blocks from its copy `there`.
 fn reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
     // The upload read the blocks; the device serves them now.
     home.w.release_resident();
+    copy_reader(home, there, ph, device, guard)
+}
+
+fn copy_reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, device: &Device, guard: &mut SiteGuard) -> Param<Tensor<2>> {
     let id = ParamId::new();
     insert(id, home.w.clone(), Some(there), device, &home.group, home.mode.load(Ordering::Relaxed));
     guard.0.push(id);
@@ -1833,8 +1878,8 @@ fn reader(home: &Site, there: super::kquant_gpu::GpuWeight, ph: &Tensor<2>, devi
 ///
 /// # Errors
 /// `home` is not of the bank's kind and shape.
-pub(crate) fn resident_at(home: &Site, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
-    let done = bank.replace(slot, &home.w, device)?;
+pub(crate) fn resident_at(home: &Arc<Site>, bank: &super::kquant_gpu::GpuBank, slot: usize, device: &Device, guard: &mut SiteGuard) -> Result<(Param<Tensor<2>>, Tensor<1>), String> {
+    let done = bank.replace(slot, Arc::clone(home), device)?;
     let there = bank.member(slot);
     Ok((reader(home, there, &placeholder(&home.w, device), device, guard), done))
 }
@@ -1871,7 +1916,7 @@ fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight
         route,
         device: device.clone(),
         group: group.to_string(),
-        coarse: OnceLock::new(),
+        coarse: Mutex::new(None),
         share: shared::Share::default(),
     };
     if let Ok(mut r) = registry().write() {
@@ -1897,16 +1942,17 @@ pub fn param(w: KQuantWeight, device: &Device, group: &str) -> Param<Tensor<2>> 
     Param::initialized(id, ph)
 }
 
-/// `(silu(x · gate) ⊙ (x · up)) · down` over prompt rows with no
+/// `(act(x · gate) ⊙ (x · up)) · down` over prompt rows with no
 /// intermediate in f32 ([`super::tile_gpu::swiglu`]), where all three are
 /// native accelerator sites, the model's judge accepted half-precision
 /// prefill, and it beats the three projections' own routes (raced once per
 /// machine and shape). `None`: run them apart.
 #[must_use]
-pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Tensor<2>> {
+pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::Activation) -> Option<Tensor<2>> {
     use super::launch::{Later, Shape, Timer};
+    use super::tile_gpu::Cores;
     let [m, _] = x.dims();
-    if m == 1 || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
+    if m == 1 || !matches!(act, super::Activation::Silu | super::Activation::GeluTanh) || !crate::flex::switches::half_prefill_on() || super::refarith::enabled() {
         return None;
     }
     let sites = [site(&weights[0].id)?, site(&weights[1].id)?, site(&weights[2].id)?];
@@ -1915,39 +1961,38 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
     if !native || g.shape() != u.shape() || d.w.inp != g.w.out || x.dims()[1] != g.w.inp {
         return None;
     }
-    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, int: bool) -> Option<Tensor<2>> {
+    fn fused([g, u, d]: &[Arc<Site>; 3], x: Tensor<2>, act: super::Activation, cores: Cores) -> Option<Tensor<2>> {
         let _s = crate::prof::scope("kq.tiles.ffn");
-        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, int)
+        super::tile_gpu::swiglu(x, g.gpu_native()?, u.gpu_native()?, d.gpu_native()?, act, cores)
     }
-    // 0 without the integer cores, 1 with.
-    let int = crate::flex::switches::lossy_prefill() - 1;
+    let level = u32::from(crate::flex::switches::lossy_prefill());
     if crate::flex::switches::half_prefill_forced() {
-        return fused(&sites, x.clone(), int > 0);
+        return fused(&sites, x.clone(), act, Cores::of(level)?);
     }
-    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, int: u8, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
+    fn race(s: &[Arc<Site>; 3], x: &Tensor<2>, act: super::Activation, level: u32, t: &Timer<'_>) -> Option<(super::launch::Config, f64)> {
         let held = std::cell::RefCell::new(None);
         let run = |c: super::launch::Config| {
-            *held.borrow_mut() = if c[0] > 0 {
-                fused(s, x.clone(), c[0] == 2)
+            *held.borrow_mut() = if let Some(cores) = Cores::of(c[0]) {
+                fused(s, x.clone(), act, cores)
             } else {
-                Some(s[2].forward(burn::tensor::activation::silu(s[0].forward(x.clone())).mul(s[1].forward(x.clone()))))
+                Some(s[2].forward(act.gate(s[0].forward(x.clone()), s[1].forward(x.clone()))))
             };
         };
-        let best = t.fastest([[2, 0, 0], [1, 0, 0], [0, 0, 0]].into_iter().filter(|c| c[0] < 2 || int > 0), 1, &run, &|| {
+        let best = t.fastest((0..=level).rev().map(|a| [a, 0, 0]), 1, &run, &|| {
             let _ = burn::tensor::Device::sync(&s[0].device);
         })?;
         if crate::auto::trace_on() {
-            eprintln!("[mummu] k-quant SwiGLU [{} x {}] m={}: {} {:.3} ms", s[0].w.inp, s[0].w.out, x.dims()[0], ["three products", "one tiled op", "one tiled integer op"][best.0[0] as usize], best.1);
+            eprintln!("[mummu] k-quant SwiGLU [{} x {}] m={}: {} {:.3} ms", s[0].w.inp, s[0].w.out, x.dims()[0], Cores::of(best.0[0]).map_or_else(|| "three products".into(), |c| format!("one tiled op ({c:?})")), best.1);
         }
         Some(best)
     }
     let kinds = sites.iter().fold(0, |k, s| k * 8 + s.w.kind as usize);
     let shape = Shape {
-        kernel: "kq-swiglu-prefill-v2",
+        kernel: "kq-swiglu-prefill-v3",
         device: format!("{:?}", sites[0].device),
-        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), usize::from(int), 0, 0, 0],
+        dims: [sites[0].w.inp, sites[0].w.out, kinds, m.next_power_of_two(), level as usize, usize::from(act != super::Activation::Silu), 0, 0],
     };
-    let (c, _) = super::launch::pick(&shape, || [1 + u32::from(int), 0, 0], &|t| race(&sites, x, int, t), || {
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(&sites, x, act, level, t), || {
         // A waiting race keeps no weight alive.
         let weak = sites.each_ref().map(Arc::downgrade);
         let rows = x.dims();
@@ -1957,11 +2002,11 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3]) -> Option<Te
             race: Box::new(move |t| {
                 let s = [weak[0].upgrade()?, weak[1].upgrade()?, weak[2].upgrade()?];
                 let x = Tensor::ones(rows, (&s[0].device, crate::backend::float_dtype(&s[0].device)));
-                race(&s, &x, int, t)
+                race(&s, &x, act, level, t)
             }),
         }
     });
-    if c[0] > 0 { fused(&sites, x.clone(), c[0] == 2) } else { None }
+    fused(&sites, x.clone(), act, Cores::of(c[0])?)
 }
 
 /// The race key of a host site's prefill route (an accelerator's:
@@ -2079,7 +2124,7 @@ impl Site {
             1 => self.integer(x),
             2 => self.dequantized(x),
             3 => self.panels(x),
-            r @ (4..=6) => self.on_route(u32::from(r), x),
+            r @ (4..=7) => self.on_route(u32::from(r), x),
             _ if self.gpu.is_some() => self.accelerator_route(x, b, half),
             _ => {
                 let key = route_key(self.w.kind, self.w.inp, self.w.out, b, &self.device);
@@ -2161,10 +2206,9 @@ impl Site {
             // Outputs live until after the sync: a fusion backend may drop
             // work whose result is never held.
             let held = std::cell::RefCell::new(None);
-            let arms = [1u32, 2, 4, 5, 6].into_iter().filter(|a| match a {
+            let arms = (1..=2).chain(4..=4 + u32::from(half)).filter(|a| match a {
                 4 => half > 0 && s.half_fits(),
-                5 => half > 0 && s.tiled(),
-                6 => half > 1 && s.tiled(),
+                5.. => s.tiled(),
                 _ => true,
             });
             let arms = arms.map(|a| [a, 0, 0]);
@@ -2172,13 +2216,13 @@ impl Site {
                 let _ = burn::tensor::Device::sync(&s.device);
             })?;
             if crate::auto::trace_on() {
-                let arm = ["", "integer", "dequantized", "", "half", "tiled half", "tiled integer"][best.0[0] as usize];
+                let arm = ["", "integer", "dequantized", "", "half", "tiled half", "tiled half, half sums", "tiled integer"][best.0[0] as usize];
                 eprintln!("[mummu] k-quant prefill [{} x {}] m={}: {arm} {:.3} ms", s.w.inp, s.w.out, x.dims()[0], best.1);
             }
             Some(best)
         }
         let shape = Shape {
-            kernel: "kq-prefill-v2",
+            kernel: "kq-prefill-v3",
             device: format!("{:?}", self.device),
             dims: [self.w.inp, self.w.out, self.w.kind as usize, b, usize::from(half), 0, 0, 0],
         };
@@ -2206,9 +2250,10 @@ impl Site {
         match route {
             2 => self.dequantized(x),
             4 => self.half(x),
-            5 => self.tiles(x, false),
-            6 => self.tiles(x, true),
-            _ => self.integer(x),
+            r => match super::tile_gpu::Cores::of(r.saturating_sub(4)) {
+                Some(cores) => self.tiles(x, cores),
+                None => self.integer(x),
+            },
         }
     }
 
@@ -2350,11 +2395,11 @@ impl Site {
     }
 
     /// The half arm unpacked inside the multiply: the same rounding, and no
-    /// weight-sized transient. `int`: on the integer cores, `x` in i8.
-    fn tiles(&self, x: Tensor<2>, int: bool) -> Tensor<2> {
-        let _s = crate::prof::scope(if int { "kq.tiles.int" } else { "kq.tiles" });
+    /// weight-sized transient. Rounded further where `cores` do.
+    fn tiles(&self, x: Tensor<2>, cores: super::tile_gpu::Cores) -> Tensor<2> {
+        let _s = crate::prof::scope(if cores == super::tile_gpu::Cores::Int { "kq.tiles.int" } else { "kq.tiles" });
         match &self.gpu {
-            Some(g) => super::tile_gpu::matmul(x, g, int),
+            Some(g) => super::tile_gpu::matmul(x, g, cores),
             None => self.dequantized(x),
         }
     }
@@ -2413,29 +2458,47 @@ impl Site {
     /// The weight as `mode`'s tensor, made on first use: a site that never
     /// runs (the home of an expert resident elsewhere) holds nothing extra.
     fn materialized(&self, mode: u8) -> Tensor<2> {
-        let mut alt = self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, t)) = alt.as_ref().filter(|(m, _)| *m == mode) {
-            return t.clone();
+        let made = |alt: &Option<(u8, Tensor<2>)>| alt.as_ref().filter(|(m, _)| *m == mode).map(|(_, t)| t.clone());
+        let alt = || self.alt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        {
+            let mut alt = alt();
+            if let Some(t) = made(&alt) {
+                return t;
+            }
+            *alt = None; // drop the other materialization first
         }
-        *alt = None; // drop the other materialization first
+        // Made outside the lock: it is split among the pool's threads, and
+        // one that waits for the others may take up work that needs this very
+        // weight. Two that make it at once waste work, no more.
         let f = self.float();
         let t = if mode == Q8 && crate::quant::QuantPolicy::Q8.eligible(&f.dims()) {
             crate::quant::quantize_weight(crate::quant::QuantPolicy::Q8, f)
         } else {
             f
         };
-        *alt = Some((mode, t.clone()));
+        let mut alt = alt();
+        if let Some(t) = made(&alt) {
+            return t;
+        }
+        // Not kept for a mode that was left meanwhile.
+        if self.mode.load(Ordering::Relaxed) == mode {
+            *alt = Some((mode, t.clone()));
+        }
         t
     }
 
     #[doc(hidden)]
     pub fn set_mode(&self, mode: u8) {
+        // First, so that what is being made for the old one is not kept.
+        self.mode.store(mode, Ordering::Relaxed);
         if let Ok(mut alt) = self.alt.lock()
             && alt.as_ref().is_some_and(|(m, _)| *m != mode)
         {
             *alt = None;
         }
-        self.mode.store(mode, Ordering::Relaxed);
+        if mode != NATIVE {
+            self.release_coarse(); // read on native blocks only
+        }
     }
 }
 
@@ -2657,14 +2720,46 @@ pub(crate) mod tests {
                 let s = experts(kinds, n, hidden, mid);
                 let w: Vec<f32> = (0..n).map(|i| 1.0 / (i + 2) as f32).collect();
                 let want = one_by_one(&s, &w, &x);
-                assert_eq!(experts_step(&s, &w, &x).expect("native on the host"), want, "{kinds:?}, {n} experts");
+                assert_eq!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).expect("native on the host"), want, "{kinds:?}, {n} experts");
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x)));
+                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x, crate::nn::Activation::Silu)));
                 assert_eq!(teamed.unwrap(), want, "on a team");
                 s[0][1].set_mode(F32);
-                assert!(experts_step(&s, &w, &x).is_none());
+                assert!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).is_none());
             }
         }
+    }
+
+    /// Experts of one prompt run a part to a thread, and unpacking a weight
+    /// is itself split among the threads: whoever waits for the rest of it
+    /// takes up another part, maybe one that needs the same weight. No lock
+    /// may be held across that (all threads waited for each other, 2026-12-25).
+    #[test]
+    fn a_weight_unpacked_by_threads_that_need_it_does_not_hang() {
+        use rayon::prelude::*;
+        let (done, finished) = std::sync::mpsc::channel();
+        // Not joined: it would never return.
+        std::thread::spawn(move || {
+            let (hidden, mid) = (512, 256);
+            let sites = experts([Kind::Q5K, Kind::Q5K, Kind::Q6K], 4, hidden, mid);
+            let host = crate::backend::cpu_device();
+            let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+            let gate = |i: usize| {
+                let x = Tensor::<2>::from_data(TensorData::new(x.clone(), [1, hidden]), &host);
+                sites[i % sites.len()][0].forward(x).into_data().try_into_vec::<f32>().unwrap()
+            };
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+            for mode in [F32, Q8].into_iter().cycle().take(200) {
+                sites.iter().for_each(|s| s[0].set_mode(mode));
+                let y: Vec<Vec<f32>> = pool.install(|| (0..32usize).into_par_iter().map(gate).collect());
+                let want: Vec<Vec<f32>> = (0..sites.len()).map(gate).collect();
+                assert!(y.iter().enumerate().all(|(i, y)| *y == want[i % sites.len()]));
+                sites.iter().for_each(|s| s[0].set_mode(NATIVE));
+                assert!(sites.iter().all(|s| s[0].alt.lock().unwrap().is_none()), "kept after it was let go");
+            }
+            let _ = done.send(());
+        });
+        finished.recv_timeout(std::time::Duration::from_secs(120)).expect("the threads wait for each other, or one failed");
     }
 
     /// Rough, in process: one step of `n` cold-ish experts (a different set
@@ -2683,7 +2778,7 @@ pub(crate) mod tests {
                 let w = vec![0.125f32; n];
                 let t = std::time::Instant::now();
                 if r % 2 == 0 {
-                    std::hint::black_box(experts_step(&set, &w, &x));
+                    std::hint::black_box(experts_step(&set, &w, &x, crate::nn::Activation::Silu));
                 } else {
                     std::hint::black_box(set.par_iter().map(|s| one_by_one(std::slice::from_ref(s), &w[..1], &x)).collect::<Vec<_>>());
                 }

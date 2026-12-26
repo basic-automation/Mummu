@@ -16,9 +16,14 @@ pub mod hyper;
 pub mod ple;
 pub mod precision;
 pub mod qsa;
+pub mod framed_gpu;
+pub use framed_gpu::Around;
 pub mod gdn;
+mod gdn_gpu;
 pub mod lstm;
 mod linear;
+pub(crate) use linear::product;
+mod layer_rows;
 mod mlp;
 pub(crate) mod moe;
 mod norm;
@@ -29,7 +34,7 @@ mod rope;
 pub mod static_kv;
 
 pub use attention::{
-    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, causal_mask, kv_append, kv_append_as,
+    GqaAttention, GqaAttentionConfig, HeadShape, LayerKv, PositionTables, Sight, band_mask, causal_mask, in_reach, kv_append, kv_append_as, soft_cap,
     repeat_kv,
 };
 pub use conv::{
@@ -43,15 +48,20 @@ pub use linear::{linear, linear2, linear_copied_to, linear_from, project_param};
 /// The packed-aware projection, for [`crate::backend::gpu_race`]'s probe.
 pub(crate) use linear::project as project_for_race;
 pub use norm::{layer_norm_from, norm_last};
+pub(crate) use mlp::GELU_TANH;
+pub use layer_rows::{LayerInput, LayerRows};
 pub use mlp::{Activation, SwiGluMlp, SwiGluMlpConfig};
 pub mod hadamard;
 pub mod placement;
 pub mod residency;
 pub mod packed_gemv;
+pub mod fresh;
 pub mod kquant;
 pub mod kquant_gpu;
 pub mod launch;
 pub mod attn_gpu;
+pub mod full_gpu;
+pub mod early_read;
 pub mod heads_gpu;
 pub mod tile_gpu;
 pub mod moe_tiles_gpu;
@@ -62,7 +72,7 @@ pub mod refarith;
 #[cfg(test)]
 pub mod routing;
 pub use moe::{
-    DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, Routing, Score, SeqLayout, route_by, route_logits, softmax_route, SeqState,
+    AlwaysOn, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, Routing, Score, SeqLayout, route_by, route_logits, softmax_route, SeqState,
     route_check_tally, set_experts_only, set_route_check,
     coverage_route,
     trace_layer, trace_us,

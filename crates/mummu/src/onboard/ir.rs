@@ -45,6 +45,9 @@ pub use crate::nn::{Gate, Rope};
 pub enum AttnKind {
     /// Causal self-attention with a KV cache (decoders).
     Causal,
+    /// The same over the keys and values the attention that owns the state
+    /// made of this call's rows: it has no projection for either.
+    Borrowed,
     /// Full bidirectional, no cache, no `RoPE` (encoders).
     Bidirectional,
     /// The same with every row's q and k rotated by the cosines and sines of
@@ -55,13 +58,30 @@ pub enum AttnKind {
     Cross { memory: usize },
 }
 
-/// The dense→experts split of an FFN node (see [`super::moe`]): its row of
-/// the shared pool. A partitioned pack's remote clusters are the row's far
-/// tier ([`ExpertPool::has_far`]), run beside the near tier's whole layer.
-pub struct PartFfn {
+/// A feed-forward layer of any model: a row of an [`ExpertPool`] (see
+/// [`super::moe`]). What every token runs are the row's always-on experts
+/// ([`ExpertPool::always`]): the whole of a dense layer, or any number shared
+/// beside the routed ones, each with or without a gate of its own. A
+/// partitioned pack's remote clusters are the row's far tier
+/// ([`ExpertPool::has_far`]).
+#[derive(Clone)]
+pub struct ExpertLayer {
     pub pool: Arc<ExpertPool>,
-    /// This FFN's row in `pool`.
+    /// This layer's row in `pool`.
     pub layer: usize,
+    /// Its other experts are chosen per token; `None`: it has no router.
+    pub routed: Option<Routed>,
+}
+
+impl ExpertLayer {
+    /// How it routes.
+    ///
+    /// # Panics
+    /// Without a router ([`Block::routed`] tells).
+    #[must_use]
+    pub fn way(&self) -> &Routed {
+        self.routed.as_ref().expect("a routed layer")
+    }
 }
 
 /// A folded Hadamard basis's per-device constants (the source is the
@@ -93,23 +113,15 @@ impl Folds {
     }
 }
 
-/// A routed mixture — every native `MoE` — whose experts, routed AND
-/// shared, are one row of the shared [`ExpertPool`] (the same pool converted
-/// dense FFNs live in): the routed ones run over the router's top-k, the
-/// shared one (when present) is the row's whole weights (keep-all, fused),
-/// scaled per token by `sigmoid(x · shared_gate)`.
-pub struct RoutedFfn {
+/// How a layer chooses its routed experts, the units of its pool row.
+#[derive(Clone)]
+pub struct Routed {
     /// `hidden → n_experts`.
     pub router: Linear,
     pub n_experts: usize,
     /// The model's own top-k (the pool's knob may cap it).
     pub top_k: usize,
     pub route: Gate,
-    pub pool: Arc<ExpertPool>,
-    pub layer: usize,
-    /// The shared expert's per-token gate vector `[hidden]`; the shared
-    /// expert itself is `pool`'s whole weights of `layer`.
-    pub shared_gate: Option<burn::module::Param<burn::tensor::Tensor<1>>>,
 }
 
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
@@ -157,6 +169,8 @@ pub enum Block {
         state: usize,
         /// Folded projections, when the checkpoint stores some rotated.
         had: Option<Folds>,
+        /// It sees the last so many tokens only, its own among them.
+        window: Option<usize>,
     },
     Delta {
         net: GatedDeltaNet,
@@ -172,9 +186,9 @@ pub enum Block {
         kernel: usize,
         state: usize,
     },
-    /// A converted FFN: its row of the shared expert pool (the only FFN
-    /// path — see [`super::moe`]).
-    Ffn(PartFfn),
+    /// A feed-forward layer, dense or routed (the only FFN path, see
+    /// [`super::moe`]).
+    Experts(ExpertLayer),
     Add,
     Mul,
     /// The first input over the second.
@@ -252,14 +266,16 @@ pub enum Block {
     LogitSpan,
     /// The per-layer n-gram embedding.
     Ple(PleNode),
+    /// Token ids and the first layer's input → every layer's own rows.
+    LayerRows(crate::nn::LayerRows),
+    /// `(x, rows)` → what a layer adds to its output from its own.
+    LayerInput(crate::nn::LayerInput),
     /// The sparse-attention (QSA) indexer ahead of an attention node
     /// ([`crate::nn::qsa`]): caches its raw keys in state `state`, and
     /// when a query would keep fewer than every visible cell, hands the
     /// NEXT attention node a mask of the kept cells in place of the causal
     /// mask. Passes its input through.
     Indexer { indexer: Arc<crate::nn::qsa::QsaIndexer>, state: usize },
-    /// A routed mixture plus shared expert over the shared pool.
-    Routed(RoutedFfn),
     /// A multi-token-prediction head's input: the input row is
     /// `[embed(tok) (E) | h (S·E)]`; the output, per residual stream `s`,
     /// `eh_proj(cat(enorm(embed), hnorm(h)[s]))` → `[b, t, S·E]` (`S` = 1
@@ -298,7 +314,7 @@ impl Block {
             Self::Delta { .. } => "delta",
             Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
-            Self::Ffn(_) => "ffn",
+            Self::Experts(p) => if p.routed.is_some() { "routed_moe" } else { "ffn" },
             Self::Add => "add",
             Self::Mul => "mul",
             Self::Div => "div",
@@ -327,18 +343,31 @@ impl Block {
             Self::Narrow { .. } => "narrow",
             Self::LogitSpan => "logit_span",
             Self::Ple(_) => "ple",
+            Self::LayerRows(_) => "layer_rows",
+            Self::LayerInput(_) => "layer_input",
             Self::Indexer { .. } => "indexer",
-            Self::Routed(_) => "routed_moe",
             Self::MtpInput(_) => "mtp_input",
             Self::Tap => "tap",
         }
+    }
+
+    /// Its feed-forward layer, when that has a router.
+    #[must_use]
+    pub fn routed(&self) -> Option<&ExpertLayer> {
+        if let Self::Experts(p) = self { p.routed.is_some().then_some(p) } else { None }
+    }
+
+    /// Its feed-forward layer, when that has none.
+    #[must_use]
+    pub fn dense(&self) -> Option<&ExpertLayer> {
+        if let Self::Experts(p) = self { p.routed.is_none().then_some(p) } else { None }
     }
 
     /// The per-generation state this block carries, if any.
     #[must_use]
     pub const fn state(&self) -> Option<(usize, StateKind)> {
         match self {
-            Self::Attn { kind: AttnKind::Causal, state, .. } => Some((*state, StateKind::Kv)),
+            Self::Attn { kind: AttnKind::Causal | AttnKind::Borrowed, state, .. } => Some((*state, StateKind::Kv)),
             Self::Attn { kind: AttnKind::Cross { memory }, .. } => Some((*memory, StateKind::Memory)),
             Self::Delta { state, .. } => Some((*state, StateKind::Delta)),
             Self::ShortConv { state, .. } => Some((*state, StateKind::Conv)),
@@ -437,9 +466,15 @@ pub struct Graph {
     pub eos: Vec<u32>,
     /// Trained context length, when the checkpoint says.
     pub max_positions: Option<usize>,
+    /// Logits become `cap * tanh(logit / cap)`.
+    pub logit_cap: Option<f32>,
     /// The static (captured) decode step is allowed — set by
     /// [`super::static_step::tune`] when it measures faster.
     pub static_on: Arc<AtomicBool>,
+    /// A long prompt of a split model may go through a layer at a time
+    /// (`Graph::run_layers`). Off until a race measures it faster: on a full 16 GB card it made 4096-token
+    /// prompts of both 35B models two to three times slower.
+    pub layers_on: Arc<AtomicBool>,
     /// A drafting-only copy of the head (Q4 on the host), made on first
     /// use by a drafter ([`Self::draft_head`]); `None` inside when the head
     /// has no such copy. Never used for an output token.
@@ -468,6 +503,11 @@ pub struct Graph {
     /// decode step is bandwidth-bound, so their best thread counts differ.
     /// [`Self::pool`] until auto has raced it.
     pub prefill_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
+    /// The pool a step that verifies a draft runs on (two to
+    /// [`crate::spec::MAX_WINDOW`] plus one rows). Its products take several
+    /// rows at once, so it gains from more threads than a step of one row.
+    /// [`Self::pool`] until auto has raced it.
+    pub draft_pool: Arc<std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>>,
     /// Which of its weights a device holds, and why ([`super::place`]).
     pub placed: std::sync::Mutex<Option<super::place::State>>,
     /// The file its weights are read from when placement says where and at
@@ -490,14 +530,14 @@ impl Graph {
                 Block::Attn { attn, .. } => reg(attn, group),
                 Block::Delta { net, .. } => reg(net, group),
                 Block::ShortConv { conv, .. } => reg(&conv.in_proj, group),
-                Block::Ffn(p) if !pools.iter().any(|q| Arc::ptr_eq(q, &p.pool)) => pools.push(Arc::clone(&p.pool)),
+                Block::Experts(p) if !pools.iter().any(|q| Arc::ptr_eq(q, &p.pool)) => pools.push(Arc::clone(&p.pool)),
                 _ => {}
             }
         }
         for pool in pools {
             for l in 0..pool.num_layers() {
-                if let Some(w) = pool.whole_weights(l) {
-                    reg(&w, group);
+                for a in pool.always(l) {
+                    reg(&a.weights, group);
                 }
             }
         }
@@ -516,7 +556,9 @@ impl Graph {
             vocab,
             eos,
             max_positions: None,
+            logit_cap: None,
             static_on: Arc::new(AtomicBool::new(false)),
+            layers_on: Arc::new(AtomicBool::new(false)),
             draft_head: Arc::default(),
             trim_heads: Arc::default(),
             mtp: None,
@@ -524,6 +566,7 @@ impl Graph {
             decode_session: crate::capture::SessionSlot::default(),
             host: Arc::default(),
             prefill_pool: Arc::default(),
+            draft_pool: Arc::default(),
             placed: std::sync::Mutex::new(None),
             sources: None,
         }
@@ -628,14 +671,14 @@ impl Graph {
         out
     }
 
-    /// Indices of the FFN nodes, in order (their ordinal is the
+    /// Indices of the FFN nodes without a router, in order (their ordinal is the
     /// partition's layer index).
     #[must_use]
     pub fn ffn_nodes(&self) -> Vec<usize> {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| matches!(n.block, Block::Ffn(_)))
+            .filter(|(_, n)| n.block.dense().is_some())
             .map(|(i, _)| i)
             .collect()
     }

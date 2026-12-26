@@ -70,6 +70,8 @@ fn a_pooled_graph_still_gives_every_row() {
     let plain = pool().install(|| host(g.forward_rows(&ids, 0, &mut g.new_cache(), &device)));
     g.set_pool(&g.pool, pool());
     g.set_pool(&g.prefill_pool, pool());
+    g.set_pool(&g.draft_pool, pool());
+    g.host.set_draft_team(true);
     for w in [3, n] {
         let rows = g.forward_rows(&ids[..w], 0, &mut g.new_cache(), &device);
         assert_eq!(rows.dims()[0], w);
@@ -114,10 +116,10 @@ fn keep_all_is_bit_exact_with_the_dense_ffn() {
         let (mut ca, mut cb) = (r.new_cache(), g.new_cache());
         let a = host(r.forward(&prompt, 0, &mut ca, &device));
         let b = host(g.forward(&prompt, 0, &mut cb, &device));
-        assert_eq!(a, b, "prefill logits differ");
+        crate::flex::assert_same(&a, &b, "prefill logits");
         let a = host(r.forward(&[42], 5, &mut ca, &device));
         let b = host(g.forward(&[42], 5, &mut cb, &device));
-        assert_eq!(a, b, "decode logits differ");
+        crate::flex::assert_same(&a, &b, "decode logits");
     };
     exact(&g);
     super::moe::partition(&mut g, "", 2);
@@ -276,7 +278,7 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
     let device = crate::backend::cpu_device();
     let g = Toy::plain().graph(&device);
     let id = format!("race-in-pieces-{}", std::process::id());
-    forget(&id);
+    forget(&id, &device);
     let prompt: Vec<u32> = (1..13).collect();
     let mut race = Tuning::start(&g, &id, &prompt, 4, &device).expect_err("no verdict yet");
     assert!(!g.static_on.load(Relaxed), "the ordinary step serves meanwhile");
@@ -302,5 +304,108 @@ fn the_static_race_runs_in_pieces_and_gives_way() {
         let again = Tuning::start(&g, &id, &prompt, 4, &device).expect("cached");
         assert!(again.cached && again.on == verdict.on);
     }
-    forget(&id);
+    forget(&id, &device);
+}
+
+/// The race of how many prompt rows are walked at a time, on a served model:
+/// it gives way between forwards and leaves the setting as it was until it is
+/// over; its pick is there for the next load, and one timed on a busy machine
+/// is raced again on a quiet one.
+#[test]
+fn the_prompt_batch_race_gives_way_and_a_busy_pick_is_not_final() {
+    use crate::auto::BatchRace;
+    use std::cell::Cell;
+    let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = crate::backend::cpu_device();
+    let id = format!("batch-in-pieces-{}", std::process::id());
+    let load = || Toy::plain().graph(&device);
+    let g = load();
+    let before = 77; // no size it races
+    g.host.set_micro_batch(before);
+    let mut race = BatchRace::start_on(&g, &id, &[3, 1, 4, 1, 5], &device).expect("no pick yet");
+    assert_eq!(race.steps, [128, 256, 512], "no larger than the model's 512 positions");
+    assert!(race.key.contains(&format!("-{}-", crate::backend::runtime_name(&device))), "{}: a pick is one device's", race.key);
+    let (mut looks, mut gave_way) = (0, 0);
+    loop {
+        looks += 1;
+        assert!(looks < 1000, "it ends");
+        // Somebody wants the model after a few forwards of every other look.
+        let left = Cell::new(if looks % 2 == 1 { 3 } else { usize::MAX });
+        let stop = || {
+            left.set(left.get().saturating_sub(1));
+            left.get() == 0
+        };
+        if let Some(n) = race.advance(&g, &stop).expect("advance") {
+            assert_eq!(g.host.micro_batch(), n);
+            break;
+        }
+        gave_way += usize::from(left.get() == 0);
+        assert_eq!(g.host.micro_batch(), before, "as it was between looks");
+    }
+    assert!(gave_way >= 1, "a request interrupted it");
+    let pick = g.host.micro_batch();
+    assert!(race.steps.contains(&pick));
+    for (saved, again) in [("256", false), ("256 busy", true)] {
+        crate::persist::write(&race.key, saved);
+        let g = load();
+        assert_eq!(BatchRace::start_on(&g, &id, &[3], &device).is_some(), again, "{saved:?}");
+        assert_eq!(g.host.micro_batch(), 256, "{saved:?} serves meanwhile");
+    }
+    // That one waits for a quiet machine, and stays if it ends on a busy one.
+    let settle = |race: &mut BatchRace| while race.advance(&g, &|| false).expect("advance").is_none() {};
+    let busy = |load: f64| crate::auto::LOAD.set(Some(load));
+    let start = || BatchRace::start_on(&g, &id, &[3], &device).expect("a busy pick");
+    busy(1.0);
+    assert!(!start().ready());
+    let mut race = start();
+    settle(&mut race);
+    assert!(race.again() && crate::persist::read(&race.key).unwrap().ends_with(" busy"));
+    busy(0.0);
+    assert!(race.ready());
+    settle(&mut race);
+    assert!(!race.again() && !crate::persist::read(&race.key).unwrap().contains("busy"), "final");
+    crate::auto::LOAD.set(None);
+    crate::persist::remove(&race.key);
+}
+
+/// A model wholly on the card is fed pieces its narrowest prompt batch holds
+/// whole: nothing is raced, and a size an earlier version saved is not used.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_a_model_wholly_on_the_card_races_no_prompt_batch() {
+    let id = format!("batch-on-card-{}", std::process::id());
+    let device = crate::backend::cuda_device();
+    let mut g = Toy::plain().graph(&device);
+    g.max_positions = None;
+    assert!(crate::auto::BatchRace::start_on(&g, &id, &[3, 1, 4], &device).is_none());
+    assert_eq!(g.host.device_batch(), usize::MAX);
+}
+
+/// Tuning a graph whose output layer could run in two passes leaves the
+/// layer's 3-bit copy only if auto kept them.
+#[test]
+fn a_rejected_two_pass_head_leaves_no_copy() {
+    use super::ir::Head;
+    use crate::nn::kquant::coarse;
+    let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let device = crate::backend::cpu_device();
+    let mut toy = Toy::plain();
+    (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
+    let path = toy.file(true);
+    let stored = crate::disk::Stored::open_gguf(&path, &device).unwrap();
+    let g = &stored.graph;
+    let head = g.nodes.iter().find_map(|n| if let Block::Head(Head::Linear(l)) = &n.block { Some(l.weight.clone()) } else { None }).expect("a head of its own");
+    assert!(coarse::fits(&head) && !coarse::held(&head));
+    let knob = crate::flex::switches::two_pass_head_knob(&g.host).1;
+    let run = || drop(host(g.forward(&[3, 1, 4], 0, &mut g.new_cache(), &device)));
+    knob(1);
+    run();
+    g.settle_head();
+    assert!(coarse::held(&head), "kept: still read");
+    knob(0);
+    run();
+    assert!(coarse::held(&head), "between two arms of a race it stays");
+    g.settle_head();
+    assert!(!coarse::held(&head), "rejected: freed");
 }

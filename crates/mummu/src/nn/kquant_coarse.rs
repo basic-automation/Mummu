@@ -14,7 +14,7 @@
 //! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made
 //! both worse: the largest weight of a block is then cut off.
 
-use super::{Acts, KQuantWeight, Kind, OnceLock, Param, QK, Site, Tensor, TensorData, simd, site};
+use super::{Acts, Arc, KQuantWeight, Kind, OnceLock, Param, QK, Site, Tensor, TensorData, simd, site};
 
 /// Rows of the second pass per task.
 const ROWS: usize = 16;
@@ -178,12 +178,17 @@ fn products(blocks: &[Block], scales: &[f32], x: Row<'_>, y: &mut [f32]) {
 impl Coarse {
     fn of(w: &KQuantWeight) -> Self {
         use rayon::prelude::*;
+        // Rows between two looks at whether the tune this is for is wanted.
+        const LOOK: usize = 8192;
         let nb = w.inp / QK;
         let mut blocks = vec![Block { low: [0; QK / 4], high: [0; QK / 8] }; w.out * nb];
         let mut scales = vec![0f32; w.out * nb];
-        blocks.par_chunks_mut(nb).zip(scales.par_chunks_mut(nb)).zip(w.raw().par_chunks(w.row_bytes())).for_each(|((b, s), src)| {
-            encode(&crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks"), b, s);
-        });
+        for ((b, s), src) in blocks.chunks_mut(nb * LOOK).zip(scales.chunks_mut(nb * LOOK)).zip(w.raw().chunks(w.row_bytes() * LOOK)) {
+            crate::init::checkpoint();
+            b.par_chunks_mut(nb).zip(s.par_chunks_mut(nb)).zip(src.par_chunks(w.row_bytes())).for_each(|((b, s), src)| {
+                encode(&crate::gguf::dequantize(w.kind.ggml(), src).expect("whole blocks"), b, s);
+            });
+        }
         Self { nb, blocks, scales }
     }
 
@@ -287,9 +292,22 @@ fn best(y: &[f32], k: usize) -> Vec<usize> {
 impl Site {
     /// The blocks and their 3-bit copy, made on the first call; `None` where
     /// this site does not run natively on the host or has nothing to save.
-    fn coarse(&self) -> Option<(&KQuantWeight, &Coarse)> {
+    fn coarse(&self) -> Option<(&KQuantWeight, Arc<Coarse>)> {
         let w = self.host_native().filter(|w| saves(w))?;
-        Some((w, self.coarse.get_or_init(|| Coarse::of(w))))
+        let slot = || self.coarse.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kept = slot().clone();
+        // Made outside the lock, as [`Site::materialized`] is and why.
+        let c = kept.unwrap_or_else(|| {
+            let c = Arc::new(Coarse::of(w));
+            let mut slot = slot();
+            if self.is_native() { Arc::clone(slot.get_or_insert(c)) } else { c }
+        });
+        Some((w, c))
+    }
+
+    /// Free the copy; the next [`Self::coarse`] makes it again.
+    pub(super) fn release_coarse(&self) {
+        *self.coarse.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 
@@ -301,6 +319,20 @@ fn saves(w: &KQuantWeight) -> bool {
 /// Would [`head`] run the output layer of `p` in two passes?
 pub(crate) fn fits(p: &Param<Tensor<2>>) -> bool {
     site(&p.id).is_some_and(|s| s.host_native().is_some_and(saves))
+}
+
+/// Free the copy [`head`] made of `p`: for a graph that has settled on one
+/// pass. Not between two arms of a race, which would time its making.
+pub(crate) fn release(p: &Param<Tensor<2>>) {
+    if let Some(s) = site(&p.id) {
+        s.release_coarse();
+    }
+}
+
+/// Is a copy of `p` held?
+#[cfg(test)]
+pub(crate) fn held(p: &Param<Tensor<2>>) -> bool {
+    site(&p.id).is_some_and(|s| s.coarse.lock().is_ok_and(|c| c.is_some()))
 }
 
 /// The output layer `p` of `rows [n, hidden]` in two passes; `None` where it
@@ -434,7 +466,7 @@ mod tests {
             let x = [wave(inp, 0.1), wave(inp, 5.0)].concat();
             let want = [w.matmul(&x[..inp], 1), w.matmul(&x[inp..], 1)].concat();
             let p = super::super::param(w, &device, "test-coarse");
-            assert!(fits(&p));
+            assert!(fits(&p) && !held(&p));
             let rows = Tensor::<2>::from_data(TensorData::new(x, [2, inp]), &device);
             let got = head(&p, &rows).unwrap().into_data().try_into_vec::<f32>().unwrap();
             for (got, want) in got.chunks(out).zip(want.chunks(out)) {
@@ -445,6 +477,13 @@ mod tests {
                 let off = rms(&mut got.iter().zip(want).map(|(a, b)| a - b)) / rms(&mut want.iter().copied());
                 assert!(off < 0.25, "{kind:?}: off by {off}");
             }
+            assert!(held(&p));
+            release(&p);
+            assert!(!held(&p), "{kind:?}: freed");
+            let again = head(&p, &rows).unwrap().into_data().try_into_vec::<f32>().unwrap();
+            assert_eq!(again, got, "{kind:?}: made again when asked for");
+            site(&p.id).unwrap().set_mode(super::super::Q8);
+            assert!(!held(&p), "{kind:?}: nothing reads it beside other blocks");
         }
         let w = KQuantWeight::new(Kind::Q6K, 32, inp, blocks(Kind::Q6K, 32, inp)).unwrap();
         assert!(!fits(&super::super::param(w, &device, "test-coarse")), "nothing to save");

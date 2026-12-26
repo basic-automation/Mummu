@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/physics515/Mummu"
@@ -64,6 +64,9 @@ burn = { version = "0.22.0-pre.3", default-features = false, features = [
 # crates' own `=` pins then refuse to unify with.
 burn-cubecl = { version = "=0.22.0-pre.3", default-features = false }
 cubecl = { version = "=0.11.0-pre.3", default-features = false, features = ["wgpu"] }
+# The matrix kernels burn-cubecl launches, to choose one by its precision
+# (`nn::full_gpu`): the version and features burn-cubecl already builds.
+cubek = { version = "=0.3.0-pre.3", default-features = false, features = ["matmul", "matmul-multi-level", "stdlib"] }
 # The fusion wrapper for the same op (Fusion<B> re-enters the stream via
 # CustomOpIr) — only compiled under mummu's `fusion` feature.
 burn-fusion = { version = "=0.22.0-pre.3", default-features = false }
@@ -96,9 +99,9 @@ burn-flex = "0.22.0-pre.3"
 # `mummu-num` is the exact, `as`-free numeric conversions (see its crate
 # docs): the one thing every crate shares, the dependency-free schedulers
 # included.
-mummu-num = { version = "0.7.0", path = "crates/mummu-num" }
-mummu-mix = { version = "0.7.0", path = "crates/mummu-mix" }
-mummu-schedule = { version = "0.7.0", path = "crates/mummu-schedule" }
+mummu-num = { version = "0.9.0", path = "crates/mummu-num" }
+mummu-mix = { version = "0.9.0", path = "crates/mummu-mix" }
+mummu-schedule = { version = "0.9.0", path = "crates/mummu-schedule" }
 # Direct handle on burn-store (the same crate burn's `store` feature pulls) to
 # turn on its `pytorch` feature: .pth / pytorch_model.bin state-dict loading
 # for models never re-shipped as safetensors (feature-unified, no duplicate).

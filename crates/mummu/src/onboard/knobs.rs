@@ -187,6 +187,19 @@ pub fn end_calibration(graphs: &mut [&mut Graph]) -> Calib {
     Calib { gate, moe, teal, lstm }
 }
 
+/// Is `c`, from a file, of these graphs' shape?
+fn takes(graphs: &[&Graph], c: &Calib) -> bool {
+    let mut all: Vec<&ResStack> = stacks(graphs).flat_map(|s| &s.stacks).collect();
+    all.sort_by_key(|r| r.group);
+    let stats = |l: &MoeLayer<BiLstm>, s: &Option<LstmCalib>| s.as_ref().is_none_or(|s| [&s.mean, &s.var].iter().all(|v| v.len() == 2 * l.hidden() && v.iter().all(|x| x.is_finite())));
+    c.gate.len() <= GATE_QUANTILES.len()
+        && c.gate.iter().all(|v| v.is_finite())
+        && [c.moe.len(), c.teal.len()] == [all.len(); 2]
+        && all.iter().zip(&c.moe).zip(&c.teal).all(|((r, moe), teal)| r.takes(moe, teal))
+        && c.lstm.len() == lstms(graphs).count()
+        && lstms(graphs).zip(&c.lstm).all(|(l, s)| stats(l, s))
+}
+
 /// Install what [`end_calibration`] gave.
 pub fn install(graphs: &mut [&mut Graph], c: &Calib) {
     let mut all: Vec<&mut ResStack> = Vec::new();
@@ -306,7 +319,13 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
     fn load_knob(&mut self, knob: usize, setting: usize) -> Result<(), String> {
         match self.beyond(knob) {
             Some((name, last)) if setting == last => self.0.set_beyond(name, true),
-            _ => Ok(()),
+            _ => {
+                // A pool setting drops experts; the convs' are built for it.
+                if setting > 0 && matches!(self.all().get(knob), Some(Which::Pools(..))) {
+                    stacks(&self.0.graphs()).flat_map(|s| &s.stacks).for_each(ResStack::build_experts);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -320,7 +339,7 @@ impl<M: Sampled<N>, const N: usize> AutoModel for Tuner<'_, M, N> {
     }
 
     fn prepare_knobs(&mut self, cached: Option<&str>) -> Result<Option<String>, String> {
-        let calib = match cached.and_then(|c| serde_json::from_str::<Calib>(c).ok()) {
+        let calib = match cached.and_then(|c| serde_json::from_str::<Calib>(c).ok()).filter(|c| takes(&self.0.graphs(), c)) {
             Some(c) => c,
             None => {
                 let names: Vec<&str> = settings(&self.0.graphs()).iter().map(|s| s.name).collect();
@@ -434,6 +453,7 @@ mod tests {
             (s.set)(0);
             assert_eq!(run(&g), exact, "{}", s.name);
         }
-        assert_eq!(settings(&[&g]).iter().map(|s| s.name).collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
+        // ARM offers a choice of kernel on top.
+        assert_eq!(settings(&[&g]).iter().map(|s| s.name).filter(|n| *n != "host-conv-kernel").collect::<Vec<_>>(), ["conv.frame_gate", "conv.branch_drop", "conv.magnitude_threshold", "lstm.prune", "lstm.low_rank"]);
     }
 }

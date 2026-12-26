@@ -18,6 +18,21 @@ pub enum RopePairs {
     Adjacent,
 }
 
+/// Attention that sees the last so many tokens only in some layers, as far as
+/// the header leaves it out.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Windows {
+    /// Of so many layers in a row the last sees every token
+    /// (`attention.sliding_window_pattern`).
+    pub every: usize,
+    /// How many tokens the others see (`attention.sliding_window`); `None`:
+    /// without the key every layer sees all.
+    pub tokens: Option<usize>,
+    /// The others' rotary base (`rope.freq_base_swa`), which no scaling of
+    /// the header's touches; `None`: the model's one rotation.
+    pub theta: Option<f32>,
+}
+
 /// The facts of one architecture that its file leaves out.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Facts {
@@ -33,6 +48,36 @@ pub struct Facts {
     /// Between the two matrices of a feed-forward part without a gate, when
     /// the header does not say (`feed_forward.activation`).
     pub activation: Option<Activation>,
+    /// On the gate of a gated feed-forward part, when the header does not say.
+    pub gate: Activation,
+    /// Token rows are scaled by the square root of their width, when the
+    /// header does not say (`embedding_scale`).
+    pub scaled_rows: bool,
+    /// Its parts are normed before they run and again before they join the
+    /// residual. The tensors show it; that nothing else is hidden behind
+    /// them has been checked for the families that say so here.
+    pub normed_twice: bool,
+    /// Which layers see the last tokens only. A window in the header of a
+    /// family without this is refused.
+    pub windows: Option<Windows>,
+    /// The size with this many layers divides attention scores by the root of
+    /// `hidden / heads`, not of a head's width.
+    pub scores_by_share: Option<usize>,
+    /// Attention scores are `q.k` as it is.
+    pub plain_scores: bool,
+    /// Values are normed head by head, without a scale of their own.
+    pub normed_values: bool,
+    /// The bounds of its attention scores and of its logits, when the header
+    /// does not say (`attn_logit_softcapping`, `final_logit_softcapping`).
+    pub caps: [Option<f32>; 2],
+    /// The epsilon of norms that only divide by the root mean square, when the
+    /// header has none.
+    pub rms_eps: Option<f64>,
+    /// The rotary base when the header has none (`rope.freq_base`).
+    pub theta: f32,
+    /// A header that says nothing of its rotation leaves this out as well:
+    /// positions are divided by the first in the sizes with so many layers.
+    pub stretch: Option<(f64, &'static [usize])>,
     /// The epsilon of norms that remove the mean, when the header has none.
     pub layer_eps: Option<f64>,
     /// A file with fewer layers than its header counts runs each more than
@@ -41,6 +86,9 @@ pub struct Facts {
     /// Steps of the convolutions ahead of the layers, when the header does
     /// not say (`stem.strides`).
     pub stem_strides: &'static [usize],
+    /// A `SentencePiece` tokenizer puts a space before a text, when the header
+    /// does not say (`tokenizer.ggml.add_space_prefix`).
+    pub space_before: bool,
     /// The tool-call convention a chat template beside the weights must use.
     pub tool_calls: Option<ToolCallConvention>,
     /// Something it computes that no tensor or key shows and no block does.
@@ -49,7 +97,7 @@ pub struct Facts {
 
 impl Default for Facts {
     fn default() -> Self {
-        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, layer_eps: None, shares_layers: false, stem_strides: &[], tool_calls: None, unsupported: None }
+        Self { rope_pairs: RopePairs::Halves, delta_gate: GdnGate::Silu, renormalize: true, causal: true, activation: None, gate: Activation::Silu, scaled_rows: false, normed_twice: false, windows: None, scores_by_share: None, plain_scores: false, normed_values: false, caps: [None; 2], rms_eps: None, theta: 10_000.0, stretch: None, layer_eps: None, shares_layers: false, stem_strides: &[], space_before: true, tool_calls: None, unsupported: None }
     }
 }
 
@@ -71,11 +119,46 @@ pub fn facts(arch: &str) -> Facts {
         // Converted with q and k rows reordered for adjacent pairs.
         "llama" | "mistral3" | "internlm2" | "xverse" | "baichuan" | "ernie4_5" | "ernie4_5-moe" | "granite" | "granitemoe" | "minicpm"
         | "deepseek" | "arctic" | "bailingmoe" | "plm" => Facts { rope_pairs: RopePairs::Adjacent, ..d },
-        "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "gemma-embedding" => {
-            Facts { unsupported: Some("a GELU gate and token rows scaled by the square root of the width"), ..d }
-        }
-        "smollm3" => Facts { unsupported: Some("layers without rotary positions"), ..d },
-        "exaone4" | "cohere2" => Facts { unsupported: Some("attention windows that differ by layer"), ..d },
+        "gemma3" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            space_before: false,
+            windows: Some(Windows { every: 6, tokens: None, theta: Some(10_000.0) }),
+            scores_by_share: Some(62),
+            // Files from before the converters wrote these.
+            rms_eps: Some(1e-6),
+            theta: 1_000_000.0,
+            stretch: Some((8.0, &[34, 48, 62])),
+            ..d
+        },
+        "gemma2" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            space_before: false,
+            windows: Some(Windows { every: 2, tokens: Some(4096), theta: None }),
+            scores_by_share: Some(46),
+            caps: [Some(50.0), Some(30.0)],
+            ..d
+        },
+        // Every feature of it runs, but no file of it has been compared.
+        "gemma" => Facts { unsupported: Some("numerics that have not been compared with a real file"), space_before: false, ..d },
+        "gemma-embedding" => Facts { unsupported: Some("windows that reach both ways"), space_before: false, ..d },
+        "gemma4" => Facts {
+            gate: Activation::GeluTanh,
+            scaled_rows: true,
+            normed_twice: true,
+            space_before: false,
+            // Its header lists the layers.
+            windows: Some(Windows { every: 0, tokens: None, theta: Some(10_000.0) }),
+            plain_scores: true,
+            normed_values: true,
+            ..d
+        },
+        "gemma3n" => Facts { unsupported: Some("several residuals side by side, low-rank paths past its layers and gates that keep the largest activations only"), space_before: false, ..d },
+        "smollm3" | "exaone4" => Facts { unsupported: Some("layers without rotary positions"), ..d },
+        "cohere2" => Facts { unsupported: Some("layers without rotary positions, and attention beside the feed-forward part"), ..d },
         _ => d,
     }
 }

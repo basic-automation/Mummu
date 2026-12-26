@@ -203,11 +203,19 @@ pub enum Arm {
     Trunk,
     /// No row on a device.
     Host,
+    /// Half of [`Arm::Whole`]'s rows whole, the room of the others shared
+    /// evenly by every split row, and their experts follow the last tokens
+    /// ([`super::fresh`]).
+    Fresh,
 }
 
-/// The arms auto times, in a fixed order (their place is what it saves).
-/// The first allows every option, so it is the best by prediction.
-pub const RACED: [Arm; 5] = [Arm::Mixed, Arm::Whole, Arm::Hot, Arm::Trunk, Arm::Host];
+/// The arms auto times, in a fixed order (their place is what it saves). The
+/// first is what runs until they were: whole rows. A split row is priced by
+/// runs of that row alone, which leaves out what a stop at both places costs
+/// among the layers around it: on Qwen4-35B the plan with split rows was
+/// forecast 2% faster, wrote 4 to 9% slower and took twice as long for a
+/// 4096-token prompt. So split rows have to win end to end.
+pub const RACED: [Arm; 6] = [Arm::Whole, Arm::Mixed, Arm::Hot, Arm::Trunk, Arm::Host, Arm::Fresh];
 
 /// Where every row goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -357,6 +365,9 @@ impl Problem<'_> {
         if let (Arm::All, Some(p)) = (arm, self.all()) {
             return p;
         }
+        if arm == Arm::Fresh {
+            return self.solve_fresh(rates);
+        }
         if !self.links.is_empty() {
             return self.solve_links(arm, rates);
         }
@@ -380,6 +391,38 @@ impl Problem<'_> {
         }
         let predicted_s = predict(self.rows, rates, &held);
         Plan { arm: if arm == Arm::All { Arm::Mixed } else { arm }, rows: held, predicted_s }
+    }
+
+    /// [`Arm::Fresh`]: parts are not chosen by what is counted so far, that
+    /// is what they follow. Where nothing can be split it is [`Arm::Whole`]'s
+    /// plan.
+    fn solve_fresh(&self, rates: &[Rates]) -> Plan {
+        let mut plan = self.solve(Arm::Whole, rates);
+        plan.arm = Arm::Fresh;
+        let [room] = *self.rooms else { return plan };
+        // A row can be split where its part of the trunk is on the device.
+        let there = |i: usize| self.links.iter().find(|l| l.row == Some(i)).is_none_or(|l| plan.rows[l.part].is_some());
+        let routed: Vec<usize> = (0..self.rows.len()).filter(|&i| self.rows[i].units > 1 && self.rows[i].levels.is_empty() && there(i)).collect();
+        let able = |i: usize| rates[self.rows[i].class].mixed[0] < f64::MAX;
+        let whole: Vec<usize> = routed.iter().copied().filter(|&i| plan.rows[i].is_some()).collect();
+        let split: Vec<usize> = routed.iter().copied().filter(|&i| able(i) && !whole[..whole.len() / 2].contains(&i)).collect();
+        let mut rows = plan.rows.clone();
+        split.iter().for_each(|&i| rows[i] = None);
+        let left = room.saturating_sub(held_bytes(&rows, self.rows, 0));
+        let each = usize::try_from(left / split.iter().map(|&i| self.rows[i].unit_bytes).sum::<u64>().max(1)).unwrap_or(usize::MAX);
+        if split.is_empty() || split.iter().any(|&i| each < self.rows[i].k || each >= self.rows[i].units) {
+            return plan;
+        }
+        for &i in &split {
+            let r = &self.rows[i];
+            let mut on = every(r);
+            on.sort_by(|&x, &y| r.p(usize::from(y)).total_cmp(&r.p(usize::from(x))).then(x.cmp(&y)));
+            on.truncate(each);
+            on.sort_unstable();
+            rows[i] = Some((0, on));
+        }
+        let predicted_s = self.predict(rates, &rows);
+        Plan { arm: Arm::Fresh, rows, predicted_s }
     }
 
     /// [`Self::solve`] when the trunk is placed too: one item per step of
@@ -504,16 +547,16 @@ impl Problem<'_> {
         out
     }
 
-    /// The plans worth timing, the best predicted first ([`RACED`]'s order):
+    /// The plans worth timing in [`RACED`]'s order:
     /// without those that put the same experts in the same places as an
     /// earlier one, and without the host's when it is predicted slower than
-    /// [`HOST_MARGIN`] times the best.
+    /// [`HOST_MARGIN`] times the best of the others.
     #[must_use]
     pub fn candidates(&self, rates: &[Rates]) -> Vec<Plan> {
         let mut out: Vec<Plan> = Vec::new();
         for arm in RACED {
             let p = self.solve(arm, rates);
-            let far = arm == Arm::Host && out.first().is_some_and(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
+            let far = arm == Arm::Host && out.iter().any(|b| p.predicted_s > b.predicted_s * HOST_MARGIN);
             if !far && out.iter().all(|q| q.rows != p.rows) {
                 out.push(p);
             }
@@ -858,9 +901,11 @@ mod tests {
         let hot = vec![skewed(16, 4, 8, 0.98, 3); 4];
         let p = Problem { rows: &hot, links: &[], cross_s: 0.0, rooms: &room };
         let c = p.candidates(&[rates()]);
-        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (0, 32), "{:?}", c[0]);
-        assert!(c.iter().any(|x| x.whole(&hot) == 2), "whole rows are raced too");
-        let e = &c[0].rows[0].as_ref().unwrap().1;
+        assert_eq!((c[0].whole(&hot), c[0].slots(&hot)), (2, 0), "whole rows until split ones were raced: {:?}", c[0]);
+        let split = c.iter().find(|x| x.arm == Arm::Mixed).expect("split rows are raced");
+        assert_eq!((split.whole(&hot), split.slots(&hot)), (0, 32), "{split:?}");
+        assert!(split.predicted_s < c[0].predicted_s, "a better forecast alone does not split rows");
+        let e = &split.rows[0].as_ref().unwrap().1;
         assert_eq!(e, &(3..11).collect::<Vec<u16>>(), "the used ones");
     }
 
@@ -902,11 +947,14 @@ mod tests {
         let room = [16 * MIB];
         let first = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room }.candidates(&[rates()])[0].clone();
         assert_eq!(first.whole(&rows), 1);
-        // Counts arrive: the hottest half of both rows beats one whole row.
+        // Counts arrive: the hottest half of both rows beats one whole row,
+        // which is still what runs until split rows won a race.
         usage.fold(&counts(0..8), &[200, 200]);
         let rows = to_rows(&usage);
         let p = Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &room };
-        let then = p.candidates(&[rates()])[0].clone();
+        let c = p.candidates(&[rates()]);
+        assert_eq!((c[0].arm, c[0].whole(&rows)), (Arm::Whole, 1));
+        let then = c.iter().find(|p| p.arm == Arm::Mixed).expect("split rows are raced").clone();
         assert!(then.predicted_s < predict(&rows, &[rates()], &first.rows), "use improves the plan");
         assert_eq!(then.slots(&rows), 16);
         let (mut f, mut held) = (Fake::new(&room, &rows), Vec::new());
@@ -960,6 +1008,22 @@ mod tests {
         }
     }
 
+    /// A part between two on the card stays there when its row's experts are
+    /// at home: that saves less than the two crossings it adds. A run of them
+    /// at the end pays those once. Prices of Qwen3.6-35B, whose routing parts
+    /// were left at home one by one.
+    #[test]
+    fn a_part_alone_at_home_pays_its_crossings() {
+        let part = |class| Row { unit_bytes: MIB, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let rows = [part(0), part(1), part(0), part(1), part(0)];
+        let links: Vec<Link> = (0..rows.len()).map(|part| Link { part, row: None }).collect();
+        let on = |full_s, host_s| Rates { full_s, host_s, ..Rates::UNKNOWN };
+        let rates = [on(0.3e-3, 3e-3), on(0.05e-3, 0.03e-3)];
+        let homes = |cross_s| Problem { rows: &rows, links: &links, cross_s, rooms: &[64 * MIB] }.solve(Arm::Mixed, &rates).rows.iter().filter(|h| h.is_none()).count();
+        assert_eq!(homes(30e-6), 0);
+        assert_eq!(homes(1e-6), 2);
+    }
+
     /// A few hundred tokens' favourites do not break up whole rows; the same
     /// favourites over many tokens do, where a part then costs less. The rates
     /// are Qwen3.6-35B's: a quarter of a row beats whole rows for its bytes
@@ -981,6 +1045,21 @@ mod tests {
         };
         assert_eq!(plan(256), (1, 0), "one answer");
         assert_eq!(plan(1 << 20).0, 0, "a lasting pattern");
+    }
+
+    /// Half the whole rows stay whole, the others share their room evenly
+    /// and fill it no further; where a part would be smaller than what a
+    /// token runs, nothing is split.
+    #[test]
+    fn rows_that_follow_the_tokens_share_the_room_of_half_the_whole_ones() {
+        let rows = vec![row(64, 8); 10];
+        let solve = |room: u64, arm| Problem { rows: &rows, links: &[], cross_s: 0.0, rooms: &[room * MIB] }.solve(arm, &[rates()]);
+        let p = solve(4 * 64 + 30, Arm::Fresh);
+        assert_eq!((p.arm, p.whole(&rows)), (Arm::Fresh, 2));
+        let parts: Vec<usize> = p.rows.iter().flatten().map(|(_, e)| e.len()).filter(|n| *n < 64).collect();
+        assert_eq!(parts, [(2 * 64 + 30) / 8; 8]);
+        assert!(held_bytes(&p.rows, &rows, 0) <= (4 * 64 + 30) * MIB);
+        assert_eq!(solve(40, Arm::Fresh).rows, solve(40, Arm::Whole).rows, "4 of 64 catch less than a token's 8");
     }
 
     /// The time this thread has computed for: other work on the machine does

@@ -43,6 +43,7 @@ use mummu::capture::{StaticDecode, StepMode};
 use mummu::constrain::Constraint;
 use mummu::decode::{Cancel, Finish, SamplerOptions};
 use mummu::onboard::Graph;
+use mummu::source::SourceId;
 use tokenizers::Tokenizer;
 
 use super::{BackendChoice, Loaded, device_of, evict_held, recovery};
@@ -102,6 +103,8 @@ pub(super) enum Update {
 #[derive(Clone)]
 pub(super) struct SessionInfo {
     pub key: PathBuf,
+    /// What the model was loaded from ([`Loaded::source`]).
+    pub source: SourceId,
     pub tokenizer: Arc<Tokenizer>,
     pub devices: Vec<DeviceKey>,
     pub backend: BackendChoice,
@@ -172,6 +175,7 @@ pub(super) fn start(
 ) -> SessionInfo {
     let info = SessionInfo {
         key: key.to_path_buf(),
+        source: guard.source.clone(),
         tokenizer: Arc::clone(&guard.tokenizer),
         devices: guard.devices.clone(),
         backend: guard.backend,
@@ -208,20 +212,24 @@ pub(super) fn subscribe() -> tokio::sync::watch::Receiver<u64> {
     starts().subscribe()
 }
 
-/// The running session on model `key`, if it is admitting.
-pub(super) fn session(key: &Path) -> Option<SessionInfo> {
-    let r = registry();
-    r.info
-        .as_ref()
-        .filter(|i| r.accepting && i.key == key)
-        .cloned()
+impl Registry {
+    /// The session on model `key`, loaded from `source`, if it is admitting.
+    fn on(&self, key: &Path, source: &SourceId) -> Option<&SessionInfo> {
+        self.info.as_ref().filter(|i| self.accepting && i.key == key && i.source == *source)
+    }
 }
 
-/// Join the running session on model `key` with `job`. `Err(job)` when it
+/// The running session on model `key`, loaded from `source`, if it is
+/// admitting.
+pub(super) fn session(key: &Path, source: &SourceId) -> Option<SessionInfo> {
+    registry().on(key, source).cloned()
+}
+
+/// Join the running session ([`session`]) with `job`. `Err(job)` when it
 /// stopped admitting in the meantime — the request then queues for the slot.
-pub(super) fn join(key: &Path, job: Job) -> Result<(), Job> {
+pub(super) fn join(key: &Path, source: &SourceId, job: Job) -> Result<(), Job> {
     let r = registry();
-    if !(r.accepting && r.info.as_ref().is_some_and(|i| i.key == key)) {
+    if r.on(key, source).is_none() {
         return Err(job);
     }
     // Sent under the registry lock: the thread decides a session is over
@@ -971,6 +979,36 @@ mod tests {
     /// An eager readback's report of a failed device (`mummu::decode::argmax_id`).
     const READBACK_ERR: &str = "argmax readback: ServerUnhealthy { errors: [\"The server is in \
                                 an invalid state\"] }";
+
+    /// A session is joined by requests for the files its model was loaded
+    /// from, and by no others for the same folder.
+    #[test]
+    fn a_session_is_not_joined_once_its_files_were_replaced() {
+        let id = |text: &str| {
+            let f = std::env::temp_dir().join(format!("mummu-session-{text}-{}", std::process::id()));
+            std::fs::write(&f, text).expect("written");
+            let id = SourceId::of(std::slice::from_ref(&f));
+            let _ = std::fs::remove_file(&f);
+            id
+        };
+        let (key, old, new) = (Path::new("models/m"), id("old"), id("new"));
+        let mut r = Registry {
+            info: Some(SessionInfo {
+                key: key.to_path_buf(),
+                source: old.clone(),
+                tokenizer: Arc::new(Tokenizer::new(tokenizers::models::bpe::BPE::default())),
+                devices: Vec::new(),
+                backend: BackendChoice::Cpu,
+                context: 1,
+            }),
+            accepting: true,
+        };
+        assert!(r.on(key, &old).is_some());
+        assert!(r.on(key, &new).is_none());
+        assert!(r.on(Path::new("models/other"), &old).is_none());
+        r.accepting = false;
+        assert!(r.on(key, &old).is_none());
+    }
 
     /// The batch of 2026-10-08, replayed on the CPU: cubecl's out-of-memory
     /// on `DSD-0-0`, raised and swallowed there, under a call that returns

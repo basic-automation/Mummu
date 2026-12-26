@@ -1,6 +1,7 @@
 //! Competitor-matrix workload for one GGUF on one device, emitting JSON.
 //!
-//! `compete <gguf> <cpu|cuda> [ppl <text-file>]`
+//! `compete <gguf> <cpu|cuda> [ppl <text-file> | prompt <text>]` (`prompt`: what
+//! `tg128` continues, in place of its usual text; long prompts are not timed)
 //!
 //! Runs the same workloads `llama-bench` does (`tg128`, `pp128`, `pp512`,
 //! `pp4096`) on a graph tuned by [`mummu::auto::tune_graph`] exactly as real
@@ -13,6 +14,7 @@
 //! `llama-perplexity -c 512` does: 512-token chunks, the text tokenized with BOS, first token of each chunk replaced by BOS,
 //! positions `ctx/2..ctx-2` scored (token-aligned with llama.cpp; `xkl` checks it).
 
+use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
 use mummu::models::CausalLm;
@@ -90,6 +92,8 @@ fn main() {
         "cuda" => mummu::backend::cuda_device(),
         _ => panic!("device must be cpu or cuda"),
     };
+    let only_tg = a.get(3).map(String::as_str) == Some("prompt");
+    let start = if only_tg { a[4].clone() } else { "Once upon a time".to_string() };
     let ppl_file = (a.get(3).map(String::as_str) == Some("ppl")).then(|| a[4].clone());
 
     let t = now();
@@ -103,7 +107,8 @@ fn main() {
     let tune_s = t.elapsed().as_secs_f64();
 
     // Warm: compile / autotune every shape once (llama-bench warms too).
-    for n in [128, 512, 4096] {
+    let sizes: &[usize] = if only_tg { &[128] } else { &[128, 512, 4096] };
+    for &n in sizes {
         prefill(&g, n, &dev);
     }
     tg(&g, 8, &dev);
@@ -125,7 +130,7 @@ fn main() {
     let ttft128 = ttft(128);
     let ttft512 = ttft(512);
 
-    let pp: Vec<(usize, f64)> = [128usize, 512, 4096].iter().map(|&n| (n, n as f64 / prefill(&g, n, &dev))).collect();
+    let pp: Vec<(usize, f64)> = sizes.iter().map(|&n| (n, n as f64 / prefill(&g, n, &dev))).collect();
     // tg128 through the real decode driver (what a user's generation runs),
     // timed from the first token to the last; EOS can end it early, so the
     // rate is over the tokens actually produced.
@@ -133,19 +138,24 @@ fn main() {
     // server's first request does); the second is the steady state a server
     // serves (llama-bench likewise discards a warm-up run).
     let tg_driver_run = || {
-        let p = tok.encode("Once upon a time", false).unwrap().get_ids().to_vec();
+        let p = tok.encode(start.as_str(), false).unwrap().get_ids().to_vec();
         let mut t0 = None;
         let mut n = 0usize;
-        rt.block_on(mummu::capture::generate_auto(&g, &p, 129, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+        let mut text = std::hash::DefaultHasher::new();
+        mummu::decode::take_spec_stats();
+        rt.block_on(mummu::capture::generate_auto(&g, &p, 129, &mummu::decode::SamplerOptions::greedy(), &dev, |id: u32| {
             t0.get_or_insert_with(now);
             n += 1;
+            id.hash(&mut text);
             std::ops::ControlFlow::Continue(())
         }, None))
         .ok();
-        (n.saturating_sub(1)) as f64 / t0.map_or(f64::NAN, |t| t.elapsed().as_secs_f64())
+        let tps = (n.saturating_sub(1)) as f64 / t0.map_or(f64::NAN, |t| t.elapsed().as_secs_f64());
+        let (drafted, kept) = mummu::decode::take_spec_stats();
+        (tps, serde_json::json!({ "tokens": n, "drafted": drafted, "kept": kept, "text": format!("{:016x}", text.finish()) }))
     };
-    let tg_driver_first = tg_driver_run();
-    let tg_driver = tg_driver_run();
+    let (tg_driver_first, drafts_first) = tg_driver_run();
+    let (tg_driver, drafts) = tg_driver_run();
     let tg128 = 128.0 / tg(&g, 128, &dev);
     let ppl = ppl_file.map(|f| {
         let text = std::fs::read_to_string(&f).expect("ppl text");
@@ -198,9 +208,10 @@ fn main() {
         "tg128_tps": tg_driver,
         "tg128_first_request_tps": tg_driver_first,
         "tg128_forward_tps": tg128,
+        "tg128_drafts": [drafts_first, drafts],
         "pp128_tps": pp[0].1,
-        "pp512_tps": pp[1].1,
-        "pp4096_tps": pp[2].1,
+        "pp512_tps": pp.get(1).map(|p| p.1),
+        "pp4096_tps": pp.get(2).map(|p| p.1),
         "ttft128_ms": ttft128 * 1e3,
         "ttft512_ms": ttft512 * 1e3,
         "peak_rss_mib": vm_hwm_mib(),

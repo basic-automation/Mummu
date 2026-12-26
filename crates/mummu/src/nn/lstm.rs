@@ -271,7 +271,7 @@ impl BiLstm {
     pub fn dir_from(&self, x: Tensor<2>, d: usize, init: Option<(Vec<f32>, Vec<f32>)>) -> (Vec<f32>, (Vec<f32>, Vec<f32>)) {
         let (t, hh) = (x.dims()[0], self.h);
         let h4 = 4 * hh;
-        let xw = host(x.matmul(self.wih.clone().narrow(1, d * h4, h4)) + self.b.clone().narrow(0, d * h4, h4).unsqueeze::<2>());
+        let xw = host(super::linear::product(x.clone(), self.wih.clone().narrow(1, d * h4, h4)) + self.b.clone().narrow(0, d * h4, h4).unsqueeze::<2>());
         let seq: Vec<f32> = if d == 1 { (0..t).rev().flat_map(|s| xw[s * h4..(s + 1) * h4].iter().copied()).collect() } else { xw };
         let (y, hc) = lstm_dir_from(&seq, &self.whh[d * hh * h4..(d + 1) * hh * h4], hh, init);
         let y = if d == 1 { (0..t).rev().flat_map(|s| y[s * hh..(s + 1) * hh].iter().copied()).collect() } else { y };
@@ -310,12 +310,12 @@ impl BiLstm {
         let (k, xw, whh) = match &reduced {
             Some(r) => {
                 let p = match &r.wih_lr {
-                    Some((q, b)) => x.matmul(q.clone()).matmul(b.clone()),
-                    None => x.matmul(r.wih.clone()),
+                    Some((q, b)) => super::linear::product(super::linear::product(x.clone(), q.clone()), b.clone()),
+                    None => super::linear::product(x.clone(), r.wih.clone()),
                 };
                 (r.keep[0].len(), host(p + r.b.clone().unsqueeze::<2>()), &r.whh[..])
             }
-            None => (hh, host(x.matmul(self.wih.clone()) + self.b.clone().unsqueeze::<2>()), &self.whh[..]),
+            None => (hh, host(super::linear::product(x.clone(), self.wih.clone()) + self.b.clone().unsqueeze::<2>()), &self.whh[..]),
         };
         let k4 = 4 * k;
         let dir = |d: usize| {

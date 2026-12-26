@@ -54,6 +54,12 @@ impl Ledger {
         crate::persist::read(&self.key).and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default()
     }
 
+    /// What `choice` is entered at (0: not at all).
+    #[must_use]
+    pub fn entry(&self, choice: &str) -> f64 {
+        self.entries().get(choice).copied().unwrap_or(0.0)
+    }
+
     /// What `choice` may lose: the budget less every other entry. Ratios of
     /// perplexity multiply (each choice is measured against the ones before
     /// it), so the entries do too.
@@ -67,6 +73,12 @@ impl Ledger {
     #[must_use]
     pub fn fits(&self, choice: &str, loss: f64) -> bool {
         fits(loss, self.left(choice))
+    }
+
+    /// Does the saved `choice`, let in at `loss` before, still fit?
+    #[must_use]
+    pub fn still_fits(&self, choice: &str, loss: f64) -> bool {
+        still_fits(loss, self.left(choice))
     }
 
     /// `choice` is in effect and loses `loss` (0: it is exact, or not in
@@ -99,9 +111,38 @@ pub(crate) fn fits(loss: f64, left: f64) -> bool {
     loss <= 0.0 || loss <= left + 1e-9
 }
 
+/// [`fits`] for a choice that was let in before. Each choice made after it
+/// may have used the slack as well: a load must not find the first of them
+/// over by that, and race again what is settled.
+#[must_use]
+pub(crate) fn still_fits(loss: f64, left: f64) -> bool {
+    fits(loss, left + 1e-7)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever the order they were made in, choices that were each let in
+    /// stay in, also where the budget is spent to the last digit.
+    #[test]
+    fn what_was_let_in_stays_in() {
+        let l = Ledger::of("ledger-order", &crate::backend::cpu_device());
+        let all = [KNOBS, CAPTURED_STEP, KV_CACHE, ACCEPTANCE, LEVELS, PLACEMENT];
+        for first in 0..all.len() {
+            all.iter().for_each(|c| l.debit(c, 0.0));
+            for i in 0..all.len() {
+                let c = all[(first + i) % all.len()];
+                let loss = l.left(c) + 0.9e-9;
+                assert!(l.fits(c, loss));
+                l.debit(c, loss);
+            }
+            for (c, loss) in l.entries() {
+                assert!(l.still_fits(&c, loss), "{c} at {loss}, made {first}th");
+            }
+        }
+        assert!(!l.still_fits(KNOBS, 0.0301), "the budget is as it was");
+    }
 
     #[test]
     fn entries_share_one_budget_and_replace_themselves() {

@@ -19,7 +19,7 @@ use burn::tensor::{Device, Tensor, TensorData, activation::silu};
 use mummu::gguf::GgufFile;
 use mummu::models::CausalLm;
 use mummu::onboard::watch::{ExpertFloats, LayerRows, expert_floats, watching};
-use mummu::onboard::{Block, Options, onboard_gguf};
+use mummu::onboard::{Options, onboard_gguf};
 use mummu_bench::redundancy::{Choice, Expert, quantile, rounded};
 use mummu_num::f64_from_usize;
 
@@ -157,7 +157,7 @@ fn main() -> Result<(), String> {
     let file = GgufFile::open_sharded(path).map_err(|e| e.to_string())?;
     let tok = model.tokenizer.ok_or("the file has no tokenizer this reads")?;
     let g = model.graph;
-    let routed: Vec<usize> = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r.layer) } else { None }).collect();
+    let routed: Vec<usize> = g.nodes.iter().filter_map(|n| n.block.routed().map(|p| p.layer)).collect();
     let (Some(first), Some(last)) = (routed.first(), routed.last()) else { return Err("no layer of this model routes".into()) };
     let mut layers = a.layers.unwrap_or_else(|| vec![*first, routed[routed.len() / 2], *last]);
     layers.sort_unstable();

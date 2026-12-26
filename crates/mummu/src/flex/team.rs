@@ -13,18 +13,23 @@
 //! code nested inside a task). Same tasks, same results: whether a graph
 //! opens a team is auto's race ([`crate::auto::tune_graph`]). That verdict
 //! is a quiet machine's: a spinning worker whose core another process took
-//! holds up every kernel, so a graph runs plain rayon calls while the
-//! machine is loaded ([`crate::spec::loaded_now`]).
+//! holds up every kernel, so the steps themselves keep checking it
+//! ([`super::ways`]).
 //!
-//! One owner per pool at a time: a team keeps the pool's other workers until
-//! it closes, so a second [`scoped`] on the same pool gets only the workers
-//! that are free. Two owners that each steal rayon work while waiting could
-//! in theory pick up each other's `serve` and wait on one another; callers
-//! that share a pool must not run decode steps on it concurrently
-//! (mummu-serve runs one generation at a time).
+//! Nothing may wait on a worker for ever. A worker takes up `serve` as a
+//! rayon job, and rayon hands jobs also to a worker that waits in the middle
+//! of another one: the task below it then rests until `serve` returns. When
+//! that task is a piece of a plain rayon call the owner makes inside the
+//! step, the owner waits for the worker and the worker for the owner (seen
+//! 2026-12-24: the owner asleep, every other worker serving). So a worker
+//! leaves a team that has had nothing new for [`PATIENCE`]. An owner that
+//! waits posts nothing, hence every such wait ends, also with two owners on
+//! one pool or a broadcast inside a step. The owner needs no worker to get
+//! its tasks done, so one that left costs time and nothing else.
 
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 type Job = *const (dyn Fn(usize) + Sync);
 
@@ -34,6 +39,11 @@ const MAX_TASKS: usize = u16::MAX as usize;
 /// Spins before an idle worker starts yielding its core: about a
 /// millisecond, longer than any gap between the kernels of a step.
 const SPINS: u32 = 1 << 15;
+
+/// How long a worker waits for a team's next job before it leaves. Longer
+/// than an owner that lost its core is usually away; what a wait that would
+/// not end otherwise costs.
+const PATIENCE: Duration = Duration::from_millis(20);
 
 struct Team {
     /// `generation << 32 | tasks << 16 | next task`. One word, so a claim
@@ -98,16 +108,25 @@ impl Team {
         usize::try_from(tasks(t) - (t & 0xffff).min(tasks(t))).expect("16 bits")
     }
 
+    /// Works on the owner's jobs until the team closes or has had none for
+    /// [`PATIENCE`]: this may be running on top of a task the owner waits
+    /// for (see the module docs), so it must end by itself.
     fn serve(&self) {
         let mut idle = 0u32;
+        let mut since: Option<Instant> = None;
+        let mut seen = self.ticket.load(Ordering::Relaxed);
         while !self.closed.load(Ordering::Acquire) {
-            if self.work() {
-                idle = 0;
+            let worked = self.work();
+            let ticket = self.ticket.load(Ordering::Relaxed);
+            if worked || ticket != seen {
+                (idle, since, seen) = (0, None, ticket);
             } else if idle < SPINS {
                 idle += 1;
                 std::hint::spin_loop();
-            } else {
+            } else if since.get_or_insert_with(Instant::now).elapsed() < PATIENCE {
                 std::thread::yield_now();
+            } else {
+                return;
             }
         }
     }
@@ -130,8 +149,16 @@ impl Team {
                 // Unwinding: drop the tasks nobody has claimed yet, so the
                 // wait is only for those already running.
                 let dropped = if std::thread::panicking() { self.0.exhaust() } else { 0 };
+                let mut idle = 0u32;
                 while self.0.done.load(Ordering::Acquire) + dropped < self.1 {
-                    std::hint::spin_loop();
+                    // Past any task's length the thread awaited has lost its
+                    // core, perhaps to this one.
+                    if idle < SPINS {
+                        idle += 1;
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                 }
             }
         }
@@ -255,6 +282,87 @@ mod tests {
             });
         });
         assert_eq!(sum.into_inner(), 16 * 28);
+    }
+
+    /// `f` on a thread of its own; fails when it takes over 20 s, which
+    /// leaves the thread behind.
+    fn within_time(what: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(20)).is_ok(), "{what} hangs or panicked");
+    }
+
+    /// The deadlock of 2026-12-24, step by step: a worker waits inside a task
+    /// the owner needs, and takes up the team's service there.
+    #[test]
+    fn a_worker_serving_on_top_of_a_task_the_owner_needs_goes_back_to_it() {
+        let [started, opened, stolen, done] = [const { AtomicBool::new(false) }; 4];
+        let is = |b: &AtomicBool| b.load(Ordering::Acquire);
+        let spin = |b: &AtomicBool| while !is(b) { std::thread::yield_now(); };
+        let finished = pool(2).install(|| {
+            rayon::in_place_scope(|s| {
+                s.spawn(|_| {
+                    started.store(true, Ordering::Release);
+                    spin(&opened);
+                    // The owner takes the second half. Waiting for it, this
+                    // worker finds the team's broadcast.
+                    rayon::join(
+                        || spin(&stolen),
+                        || {
+                            stolen.store(true, Ordering::Release);
+                            std::thread::sleep(Duration::from_millis(50));
+                        },
+                    );
+                    done.store(true, Ordering::Release);
+                });
+                spin(&started);
+                scoped(|| {
+                    opened.store(true, Ordering::Release);
+                    while !is(&stolen) {
+                        rayon::yield_now();
+                    }
+                    let start = Instant::now();
+                    while !is(&done) && start.elapsed() < Duration::from_secs(10) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    is(&done)
+                })
+            })
+        });
+        assert!(finished, "the worker served for 10 s while the owner waited for it");
+    }
+
+    #[test]
+    fn a_step_that_needs_every_worker_gets_them() {
+        within_time("a broadcast inside a step", || {
+            pool(4).install(|| scoped(|| assert_eq!(rayon::broadcast(|c| c.index()).len(), 4)));
+        });
+    }
+
+    #[test]
+    fn two_owners_on_one_pool_both_finish() {
+        within_time("two owners", || {
+            let p = pool(4);
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        for _ in 0..200 {
+                            p.install(|| {
+                                scoped(|| {
+                                    use rayon::prelude::*;
+                                    let sum: usize = (0..256usize).into_par_iter().with_max_len(1).sum();
+                                    assert_eq!(sum, 256 * 255 / 2);
+                                    each(16, |_| std::hint::spin_loop());
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        });
     }
 
     #[test]

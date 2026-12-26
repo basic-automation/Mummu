@@ -47,6 +47,8 @@ pub struct StaticKvConfig {
     /// Leading dims of each head `RoPE` rotates (`head_dim` for a full
     /// rotation; qwen35 rotates a prefix and passes the rest through).
     pub rope: Rope,
+    /// A step sees the last so many keys only, its own among them.
+    pub window: Option<usize>,
 }
 
 /// The smallest bucket, keys.
@@ -54,6 +56,30 @@ pub struct StaticKvConfig {
 /// Small enough that a short chat attends to few masked keys (the cost of a
 /// bucket is its masked tail); buckets above it double (see [`bucket`]).
 pub const BUCKET: usize = 256;
+
+/// An input only the ops that stand in for a missing fused kernel read:
+/// made at once where those run, and where the fused attention does
+/// ([`super::step_gpu::attention_supported`]) by whoever asks after all. Not
+/// kept: a step recorded in parts must not find a tensor of another step.
+#[derive(Clone)]
+pub enum Late<T> {
+    Made(T),
+    Ask(std::sync::Arc<dyn Fn() -> T + Send + Sync>),
+}
+
+impl<T: Clone> Late<T> {
+    fn new(now: bool, make: impl Fn() -> T + Send + Sync + 'static) -> Self {
+        if now { Self::Made(make()) } else { Self::Ask(std::sync::Arc::new(make)) }
+    }
+
+    #[must_use]
+    pub fn get(&self) -> T {
+        match self {
+            Self::Made(t) => t.clone(),
+            Self::Ask(make) => make(),
+        }
+    }
+}
 
 /// Per-step tensors every layer shares, derived on the device from the
 /// positions buffer (see [`StaticKv::step_inputs`]).
@@ -63,10 +89,10 @@ pub struct StepInputs {
     pub cos: Tensor<4>,
     pub sin: Tensor<4>,
     /// Flattened cache row each slot's new k/v lands in, `[slots * kv_heads]`.
-    pub write_rows: Tensor<1, Int>,
+    pub write_rows: Late<Tensor<1, Int>>,
     /// Additive mask over the bucket, `[slots, 1, 1, len]`: 0 for keys at or
-    /// before the slot's position, `-1e4` after.
-    pub mask: Tensor<4>,
+    /// before the slot's position (within the window), `-1e4` for the rest.
+    pub mask: Late<Tensor<4>>,
     /// Keys attended this step (the bucket).
     pub len: usize,
     /// Each stepped slot's position, `[slots]`.
@@ -74,6 +100,8 @@ pub struct StepInputs {
     /// `mask` hides exactly the keys past each slot's position (false: a
     /// sparse indexer dropped others too, and only `mask` says which).
     pub causal: bool,
+    /// The window, where it can hide a key of the bucket.
+    pub window: Option<usize>,
 }
 
 /// The preallocated cache and constants of a static decode.
@@ -229,23 +257,35 @@ impl StaticKv {
             .clone()
             .select(0, positions.clone())
             .reshape([slots, 1, 1, rope_dim]);
-        let write_rows = positions
-            .clone()
-            .reshape([slots, 1])
-            .repeat_dim(1, kv_heads)
-            .reshape([slots * kv_heads])
-            .add(self.row_base.clone().narrow(0, 0, slots * kv_heads));
-        let after = self
-            .key_index
-            .clone()
-            .narrow(1, 0, len)
-            .repeat_dim(0, slots)
-            .greater(positions.clone().reshape([slots, 1]).repeat_dim(1, len));
-        let mask = after
-            .float()
-            .cast(self.dtype)
-            .mul_scalar(-1e4)
-            .reshape([slots, 1, 1, len]);
+        let now = !super::step_gpu::attention_supported(&positions.device(), self.cfg.head_dim, 1, self.dtype);
+        let (at, base) = (positions.clone(), self.row_base.clone());
+        let write_rows = Late::new(now, move || {
+            at.clone()
+                .reshape([slots, 1])
+                .repeat_dim(1, kv_heads)
+                .reshape([slots * kv_heads])
+                .add(base.clone().narrow(0, 0, slots * kv_heads))
+        });
+        let (at, keys, dtype) = (positions.clone(), self.key_index.clone(), self.dtype);
+        let window = self.cfg.window.filter(|w| len > *w);
+        let mask = Late::new(now, move || {
+            let after = keys
+                .clone()
+                .narrow(1, 0, len)
+                .repeat_dim(0, slots)
+                .greater(at.clone().reshape([slots, 1]).repeat_dim(1, len));
+            let hidden = match window {
+                // Behind it: `key + w <= position`.
+                Some(w) => {
+                    let w = i32::try_from(w).expect("a window under the context fits i32");
+                    let keys = keys.clone().narrow(1, 0, len).repeat_dim(0, slots);
+                    let reach = at.clone().sub_scalar(w).reshape([slots, 1]).repeat_dim(1, len);
+                    after.bool_or(keys.lower_equal(reach))
+                }
+                None => after,
+            };
+            hidden.float().cast(dtype).mul_scalar(-1e4).reshape([slots, 1, 1, len])
+        });
         StepInputs {
             cos,
             sin,
@@ -254,6 +294,7 @@ impl StaticKv {
             len,
             positions: positions.clone(),
             causal: true,
+            window,
         }
     }
 
@@ -416,6 +457,16 @@ pub fn copy_of<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
     copy
 }
 
+/// `t` in a buffer of its own size, for a view that outlives what it was cut
+/// from. Written into a new buffer, not multiplied by one: a fused step may
+/// put its result where its input was, and a joined window laid out column by
+/// column let it, so the "copy" kept the whole joined buffer (2026-12-25).
+#[must_use]
+pub fn own<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+    let dims = t.dims();
+    Tensor::zeros(dims, (&t.device(), t.dtype())).slice_assign(dims.map(|n| 0..n), t)
+}
+
 /// Overwrite the leading rows of `dst` (along dim 0) with `src`, in place.
 ///
 /// `dst` keeps its buffer, which is what a captured graph recorded and reads
@@ -551,6 +602,7 @@ mod tests {
             kv_heads: 2,
             head_dim: 4,
             rope: Rope::plain(4, 1e4),
+            window: None,
         }
     }
 
@@ -582,7 +634,7 @@ mod tests {
         let device = crate::backend::cpu_device();
         let kv = StaticKv::new(cfg(2), &device);
         let step = kv.step_inputs(&ints(&[3, 0], &device), 8);
-        let mask = vec4(step.mask);
+        let mask = vec4(step.mask.get());
         let open = |slot: usize| (0..8).filter(|&j| mask[slot * 8 + j] == 0.0).count();
         assert_eq!((open(0), open(1)), (4, 1));
         assert!(mask[4] <= -1e4 + 1.0, "key 4 is after slot 0's position");
@@ -593,6 +645,7 @@ mod tests {
         assert_eq!(&sin[..4], &vec4(want_sin)[..]);
         let rows = step
             .write_rows
+            .get()
             .into_data()
             .convert::<i64>()
             .try_to_vec::<i64>()
@@ -614,7 +667,7 @@ mod tests {
             kv.layer_mut(0),
             new.clone(),
             new.mul_scalar(2.0),
-            &step.write_rows,
+            &step.write_rows.get(),
             8,
         );
         let k = vec4(keys);
@@ -638,7 +691,7 @@ mod tests {
         let step = kv.step_inputs(&ints(&[2, 599], &device), 600);
         let dtype = crate::backend::float_dtype(&device);
         let new = Tensor::<4>::ones([2, 2, 1, 4], (&device, dtype));
-        let _ = write_and_view(kv.layer_mut(0), new.clone(), new, &step.write_rows, 600);
+        let _ = write_and_view(kv.layer_mut(0), new.clone(), new, &step.write_rows.get(), 600);
         kv.grow(1000);
         assert_eq!(kv.config().max_ctx, 1000);
         let (k, _) = kv.layer_mut(0).clone().expect("in place");

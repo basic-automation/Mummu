@@ -21,10 +21,10 @@ use std::sync::Arc;
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{DType, Device, Tensor};
 
-use super::ir::{Block, Graph, Head, MtpInput, PleNode, RoutedFfn};
+use super::ir::{Block, ExpertLayer, Graph, Head, MtpInput, PleNode, Routed};
 use super::source::Sources;
 use crate::nn::hadamard::LayerHadamard;
-use crate::nn::{ExpertPool, ExpertWeights};
+use crate::nn::{AlwaysOn, ExpertPool};
 use crate::nn::kquant::{self, SiteGuard};
 use crate::quant::SchemeExt;
 
@@ -42,8 +42,8 @@ pub struct Part {
 /// What a part's nodes held before [`send`].
 enum Home {
     Block(usize, Block),
-    /// The whole weights of a pool row ([`crate::nn::ExpertPool::set_whole`]).
-    Row(usize, ExpertWeights),
+    /// The always-on experts of a pool row ([`crate::nn::ExpertPool::always`]).
+    Row(usize, Vec<AlwaysOn>),
 }
 
 /// A part that is away: its home, and the device sites that go with it.
@@ -69,7 +69,7 @@ fn tied(g: &Graph) -> bool {
 pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
-            Block::Ffn(p) => p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
+            Block::Experts(p) => p.routed.is_some() || p.pool.has_always(p.layer) && !p.pool.has_far(p.layer),
             Block::PosEmbed { .. } | Block::PosSlice(_) => false,
             // Their experts are views of weights a move would leave behind.
             Block::Linear(_) | Block::Conv { .. } | Block::ConvT(_) | Block::Lstm { .. } | Block::AdaIn(_) | Block::AdaNorm(_) | Block::Stacks(_) => false,
@@ -87,7 +87,9 @@ pub fn movable(g: &Graph) -> Result<(), String> {
 /// tied one goes with the head that computes with it.
 #[must_use]
 pub fn parts(g: &Graph) -> Vec<Part> {
-    // A cut is where exactly one slot is read later.
+    // A cut is where exactly one slot is read later. Rows every layer reads
+    // are no part of that: each takes them where they are.
+    let side: Vec<usize> = g.nodes.iter().filter(|n| matches!(n.block, Block::LayerRows(_))).map(|n| n.output).collect();
     let mut live = vec![false; g.num_slots];
     let mut cut = vec![false; g.nodes.len() + 1];
     cut[0] = true;
@@ -98,7 +100,7 @@ pub fn parts(g: &Graph) -> Vec<Part> {
         // Before node `i`: an attention mask made by the node ahead of it
         // travels beside the slots.
         let beside = i > 0 && matches!(g.nodes[i - 1].block, Block::Indexer { .. });
-        cut[i] = i == 0 || (!beside && live.iter().filter(|l| **l).count() == 1);
+        cut[i] = i == 0 || (!beside && live.iter().enumerate().filter(|(s, l)| **l && !side.contains(s)).count() == 1);
     }
     let table = g.nodes.iter().position(|n| matches!(n.block, Block::Embed(_)));
     let tied = tied(g);
@@ -112,7 +114,7 @@ pub fn parts(g: &Graph) -> Vec<Part> {
         let head = nodes.clone().any(|i| matches!(g.nodes[i].block, Block::Head(Head::Tied)));
         let part = Part {
             table: table.filter(|_| head),
-            row: nodes.clone().find_map(|i| if let Block::Routed(r) = &g.nodes[i].block { Some(r.layer) } else { None }),
+            row: nodes.clone().find_map(|i| g.nodes[i].block.routed().map(|r| r.layer)),
             nodes,
         };
         let weightless = part.table.is_none() && part.nodes.clone().all(|i| !weighs(&g.nodes[i].block) || Some(i) == table && tied);
@@ -190,6 +192,8 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
         Block::ShortConv { conv, .. } => conv.visit(v),
         Block::HcMix(m) => m.visit(v),
         Block::Ple(p) => p.block.visit(v),
+        Block::LayerRows(m) => m.visit(v),
+        Block::LayerInput(m) => m.visit(v),
         Block::Indexer { indexer, .. } => {
             indexer.q_proj.visit(v);
             indexer.k_proj.visit(v);
@@ -199,16 +203,11 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
             m.enorm.visit(v);
             m.hnorm.visit(v);
         }
-        Block::Ffn(p) => {
-            if let Some(w) = p.pool.whole_weights(p.layer) {
-                w.visit(v);
+        Block::Experts(p) => {
+            if let Some(r) = &p.routed {
+                r.router.visit(v);
             }
-        }
-        Block::Routed(r) => {
-            r.router.visit(v);
-            if let Some(w) = r.pool.whole_weights(r.layer) {
-                w.visit(v);
-            }
+            p.pool.always(p.layer).iter().for_each(|a| a.visit(v));
         }
         _ => {}
     }
@@ -316,7 +315,7 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut m = Send { to, sites: SiteGuard::default(), copies, failed: None };
         let mut new: Vec<(usize, Block)> = Vec::new();
-        let mut rows: Vec<(usize, ExpertWeights)> = Vec::new();
+        let mut rows: Vec<(usize, Vec<AlwaysOn>)> = Vec::new();
         for i in part.nodes.clone().chain(part.table) {
             // A tied table inside the part's own run stays with the head's part.
             if part.table != Some(i) && matches!(g.nodes[i].block, Block::Embed(_)) && tied(g) {
@@ -325,14 +324,12 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
             if let Some(b) = moved(&g.nodes[i].block, &mut m) {
                 new.push((i, b));
             }
-            let row = match &g.nodes[i].block {
-                Block::Ffn(p) => Some((&p.pool, p.layer)),
-                Block::Routed(r) => Some((&r.pool, r.layer)),
-                _ => None,
-            };
-            if let Some((l, w)) = row.and_then(|(p, l)| Some((l, p.whole_weights(l)?))) {
+            if let Block::Experts(p) = &g.nodes[i].block
+                && p.pool.has_always(p.layer)
+            {
                 debug_assert!(rows.is_empty(), "one pool row a part");
-                rows.push((l, w.map(&mut m)));
+                let folds = folds_on(g, &p.pool, p.layer, to);
+                rows.push((p.layer, p.pool.always(p.layer).iter().zip(folds).map(|(a, f)| a.map(&mut m, f)).collect::<Vec<_>>()));
             }
         }
         if let Some(e) = m.failed.take() {
@@ -350,8 +347,8 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     let mut home = Vec::new();
     for (l, w) in rows {
         let pool = pool_at(g, part).expect("the row came from it");
-        home.push(Home::Row(l, pool.whole_weights(l).expect("it has whole weights")));
-        pool.move_whole(l, w, folds_on(g, &pool, l, to));
+        home.push(Home::Row(l, pool.always(l)));
+        pool.move_always(l, w);
     }
     for (i, b) in new {
         home.push(Home::Block(i, std::mem::replace(&mut g.nodes[i].block, b)));
@@ -368,8 +365,7 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
             Home::Block(i, b) => g.nodes[i].block = b,
             Home::Row(l, w) => {
                 if let Some(pool) = pool_at(g, part) {
-                    let folds = folds_on(g, &pool, l, &crate::backend::cpu_device());
-                    pool.move_whole(l, w, folds);
+                    pool.move_always(l, w);
                 }
             }
         }
@@ -377,14 +373,16 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
     run_on(g, part, &crate::backend::cpu_device());
 }
 
-/// Row `l`'s folded basis with its constants on `device`.
-fn folds_on(g: &Graph, pool: &ExpertPool, l: usize, device: &Device) -> Option<LayerHadamard> {
-    let f = pool.whole_folds(l)?;
-    let rot = g.nodes.iter().find_map(|n| match &n.block {
-        Block::Attn { had: Some(h), .. } | Block::Delta { had: Some(h), .. } => Some(&h.rot),
-        _ => None,
-    })?;
-    Some(LayerHadamard { consts: rot.on(device), folds: f.folds })
+/// The folded bases of row `l`'s always-on experts with their constants on
+/// `device`.
+fn folds_on(g: &Graph, pool: &ExpertPool, l: usize, device: &Device) -> Vec<Option<LayerHadamard>> {
+    let rot = || {
+        g.nodes.iter().find_map(|n| match &n.block {
+            Block::Attn { had: Some(h), .. } | Block::Delta { had: Some(h), .. } => Some(&h.rot),
+            _ => None,
+        })
+    };
+    pool.always(l).iter().map(|a| Some(LayerHadamard { folds: a.folds.as_ref()?.folds, consts: rot()?.on(device) })).collect()
 }
 
 /// Reads weights from a file with several levels, onto `to` at `rank`; any
@@ -429,12 +427,12 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
         let new: Vec<(usize, Block)> =
             part.nodes.clone().chain(part.table).filter(|i| !theirs(*i)).filter_map(|i| Some((i, moved(&g.nodes[i].block, &mut m)?))).collect();
         let row = part.nodes.clone().find_map(|i| {
-            let (p, l) = match &g.nodes[i].block {
-                Block::Ffn(p) => (&p.pool, p.layer),
-                Block::Routed(r) => (&r.pool, r.layer),
-                _ => return None,
-            };
-            Some((Arc::clone(p), l, p.whole_weights(l)?.map(&mut m)))
+            let Block::Experts(p) = &g.nodes[i].block else { return None };
+            if !p.pool.has_always(p.layer) {
+                return None;
+            }
+            let folds = folds_on(g, &p.pool, p.layer, to);
+            Some((Arc::clone(&p.pool), p.layer, p.pool.always(p.layer).iter().zip(folds).map(|(a, f)| a.map(&mut m, f)).collect::<Vec<_>>()))
         });
         if let Some(e) = m.failed.take() {
             return Err(e);
@@ -447,8 +445,7 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
     }))
     .map_err(|_| "the upload failed on the device".to_string())??;
     if let Some((pool, l, w)) = row {
-        let folds = folds_on(g, &pool, l, to);
-        pool.move_whole(l, w, folds);
+        pool.move_always(l, w);
     }
     for (i, b) in new {
         g.nodes[i].block = b;
@@ -505,11 +502,7 @@ pub fn run_on(g: &mut Graph, part: &Part, device: &Device) {
 }
 
 fn pool_at(g: &Graph, part: &Part) -> Option<Arc<ExpertPool>> {
-    part.nodes.clone().find_map(|i| match &g.nodes[i].block {
-        Block::Ffn(p) => Some(Arc::clone(&p.pool)),
-        Block::Routed(r) => Some(Arc::clone(&r.pool)),
-        _ => None,
-    })
+    part.nodes.clone().find_map(|i| if let Block::Experts(p) = &g.nodes[i].block { Some(Arc::clone(&p.pool)) } else { None })
 }
 
 /// The node's own weights on the mapper's device; `None`: it has none.
@@ -519,7 +512,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
         Block::RmsNorm(n) => Block::RmsNorm(n.clone().map(m)),
         Block::LayerNorm(n) => Block::LayerNorm(n.clone().map(m)),
         Block::Head(Head::Linear(l)) => Block::Head(Head::Linear(l.clone().map(m))),
-        Block::Attn { attn, kind, shape, rope, output_gate, state, had } => Block::Attn {
+        Block::Attn { attn, kind, shape, rope, output_gate, state, had, window } => Block::Attn {
             attn: attn.clone().map(m),
             kind: *kind,
             shape: *shape,
@@ -527,10 +520,13 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             output_gate: *output_gate,
             state: *state,
             had: had.clone(),
+            window: *window,
         },
         Block::Delta { net, cfg, state, had } => Block::Delta { net: net.clone().map(m), cfg: cfg.clone(), state: *state, had: had.clone() },
         Block::ShortConv { conv, kernel, state } => Block::ShortConv { conv: conv.clone().map(m), kernel: *kernel, state: *state },
         Block::HcMix(h) => Block::HcMix(h.clone().map(m)),
+        Block::LayerRows(r) => Block::LayerRows(r.clone().map(m)),
+        Block::LayerInput(l) => Block::LayerInput(l.clone().map(m)),
         Block::Ple(p) => Block::Ple(PleNode { block: p.block.clone().map(m), input: Arc::clone(&p.input), state: p.state, advance: p.advance }),
         Block::Indexer { indexer, state } => {
             let mut x = (**indexer).clone();
@@ -545,14 +541,15 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             streams: i.streams,
             hidden: i.hidden,
         }),
-        Block::Routed(r) => Block::Routed(RoutedFfn {
-            router: r.router.clone().map(m),
-            n_experts: r.n_experts,
-            top_k: r.top_k,
-            route: crate::nn::Gate { bias: r.route.bias.clone().map(|p| m.map_float(p)), ..r.route },
-            pool: Arc::clone(&r.pool),
-            layer: r.layer,
-            shared_gate: r.shared_gate.clone().map(|p| m.map_float(p)),
+        Block::Experts(ExpertLayer { pool, layer, routed: Some(r) }) => Block::Experts(ExpertLayer {
+            pool: Arc::clone(pool),
+            layer: *layer,
+            routed: Some(Routed {
+                router: r.router.clone().map(m),
+                n_experts: r.n_experts,
+                top_k: r.top_k,
+                route: crate::nn::Gate { bias: r.route.bias.clone().map(|p| m.map_float(p)), ..r.route },
+            }),
         }),
         _ => return None,
     })
@@ -578,7 +575,9 @@ fn check(b: &Block) -> Result<(), String> {
         Block::Delta { net, .. } => net.visit(&mut c),
         Block::ShortConv { conv, .. } => conv.visit(&mut c),
         Block::HcMix(m) => m.visit(&mut c),
-        Block::Routed(r) => r.router.visit(&mut c),
+        Block::LayerRows(m) => m.visit(&mut c),
+        Block::LayerInput(m) => m.visit(&mut c),
+        Block::Experts(ExpertLayer { routed: Some(r), .. }) => r.router.visit(&mut c),
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }

@@ -66,8 +66,9 @@ struct State {
     noted: VecDeque<Noted>,
     /// Defaults handed out, until the shape's race is run.
     defaults: HashMap<Shape, Config>,
-    /// What a race that gave way had timed.
-    times: HashMap<Shape, Vec<(Config, f64)>>,
+    /// What a race that gave way had timed: a variant's first runs as one,
+    /// then its run of each later round.
+    times: HashMap<Shape, Vec<(Config, Vec<f64>)>>,
 }
 
 type Stop = fn() -> bool;
@@ -98,18 +99,47 @@ impl<'a> Timer<'a> {
     /// batches of `reps` runs (one stall must not lose a race). `None`:
     /// somebody wants the device, give way; what was timed is kept.
     pub fn time(&self, config: Config, reps: u32, run: &dyn Fn(), sync: &dyn Fn()) -> Option<f64> {
-        if let Some(ms) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)).map(|t| t.1) {
-            return Some(ms);
+        let warm = || {
+            run();
+            sync();
+        };
+        self.three(config, &warm, &|| Some(Self::once(reps, run, sync)), least).map(|ms| ms[0])
+    }
+
+    /// Does somebody want the device? Then the race ends, with what it has.
+    fn give_way(&self) -> bool {
+        let stop = self.of.stopped();
+        self.gave_way.set(self.gave_way.get() || stop);
+        stop
+    }
+
+    /// What `of` makes of three batches, `once` each, after `warm`; then the
+    /// later rounds' times a race that gave way got to.
+    fn three(&self, config: Config, warm: &dyn Fn(), once: &dyn Fn() -> Option<f64>, of: fn(&[f64]) -> f64) -> Option<Vec<f64>> {
+        if let Some(t) = self.of.state().times.get(self.shape).and_then(|t| t.iter().find(|(c, _)| *c == config)) {
+            return Some(t.1.clone());
         }
-        if self.of.stopped() {
-            self.gave_way.set(true);
+        if self.give_way() {
             return None;
         }
-        run();
-        sync();
-        let ms = (0..3).map(|_| Self::once(reps, run, sync)).fold(f64::INFINITY, f64::min);
-        self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms));
+        warm();
+        let mut three = [0.0; 3];
+        for ms in &mut three {
+            if self.give_way() {
+                return None;
+            }
+            *ms = once()?;
+        }
+        let ms = vec![of(&three)];
+        self.of.state().times.entry(self.shape.clone()).or_default().push((config, ms.clone()));
         Some(ms)
+    }
+
+    /// One more run of a variant [`Self::three`] timed.
+    fn again(&self, config: Config, ms: f64) {
+        if let Some(t) = self.of.state().times.get_mut(self.shape).and_then(|t| t.iter_mut().find(|(c, _)| *c == config)) {
+            t.1.push(ms);
+        }
     }
 
     /// Milliseconds a run takes in one batch of `reps`.
@@ -126,30 +156,191 @@ impl<'a> Timer<'a> {
     /// just then. (`OLMoE`'s expert weights lost their fastest arms that way
     /// for as long as the cache lived: 40% of a 128-token prompt's speed.)
     pub fn fastest(&self, configs: impl IntoIterator<Item = Config>, reps: u32, run: &dyn Fn(Config), sync: &dyn Fn()) -> Option<(Config, f64)> {
+        let warm = |c| {
+            run(c);
+            sync();
+        };
+        self.fastest_by(configs, &warm, &|c| Some(Self::once(reps, &|| run(c), sync)), least)
+    }
+
+    /// [`Self::fastest`] for launches that mostly run from a recorded step,
+    /// by what they take on the device alone. Submitting one costs the host
+    /// more than a small kernel runs for, so timed as they are submitted
+    /// all variants of it look alike, and one launch more costs what it
+    /// does not in a recording. Here they queue behind a kernel that keeps
+    /// the device busy until the last of them is submitted. What is left
+    /// after that kernel's own time errs both ways: the median counts.
+    pub(crate) fn fastest_queued<R: burn_cubecl::CubeRuntime>(
+        &self,
+        client: &cubecl::prelude::ComputeClient<R>,
+        configs: impl IntoIterator<Item = Config>,
+        run: &dyn Fn(Config),
+    ) -> Option<(Config, f64)> {
+        let plug = queue::Plug::new(client);
+        let warm = |c| {
+            run(c);
+            plug.sync();
+        };
+        self.fastest_by(configs, &warm, &|c| plug.once(&|| run(c), &|| self.give_way()), median)
+    }
+
+    fn fastest_by(&self, configs: impl IntoIterator<Item = Config>, warm: &dyn Fn(Config), once: &dyn Fn(Config) -> Option<f64>, of: fn(&[f64]) -> f64) -> Option<(Config, f64)> {
         let mut times = Vec::new();
         for c in configs {
-            times.push((c, self.time(c, reps, &|| run(c), sync)?));
+            times.push((c, self.three(c, &|| warm(c), &|| once(c), of)?));
         }
-        let least = |t: &[(Config, f64)]| t.iter().copied().reduce(|a, b| if b.1 < a.1 { b } else { a });
-        let best = least(&times)?.1;
-        times.retain(|t| t.1 <= best * Self::CLOSE);
+        let best = |t: &[(Config, Vec<f64>)]| t.iter().map(|(c, ms)| (*c, of(ms))).reduce(|a, b| if b.1 < a.1 { b } else { a });
+        // Something else on the device can make a difference of two timings
+        // ([`queue::Plug::once`]) come out at nothing or below: then nothing is
+        // known yet about any of them, and all run again.
+        let close = Some(best(&times)?.1).filter(|ms| *ms > 0.0).map_or(f64::INFINITY, |ms| ms * Self::CLOSE);
+        times.retain(|t| of(&t.1) <= close);
         if times.len() > 1 {
-            for _ in 0..Self::ROUNDS {
-                if self.of.stopped() {
-                    self.gave_way.set(true);
-                    return None;
-                }
-                for (c, ms) in &mut times {
-                    *ms = ms.min(Self::once(reps, &|| run(*c), sync));
+            for round in 1..=Self::ROUNDS {
+                // Those a race that gave way had already run are kept, or one
+                // longer than its caller's patience would never end.
+                for (c, ms) in times.iter_mut().filter(|t| t.1.len() <= round) {
+                    if self.give_way() {
+                        return None;
+                    }
+                    let t = once(*c)?;
+                    self.again(*c, t);
+                    ms.push(t);
                 }
             }
         }
-        least(&times)
+        best(&times)
     }
 
     /// Variants up to this many times slower than the fastest are timed again.
     const CLOSE: f64 = 2.0;
     const ROUNDS: usize = 8;
+}
+
+fn least(ms: &[f64]) -> f64 {
+    ms.iter().copied().fold(f64::INFINITY, f64::min)
+}
+
+fn median(ms: &[f64]) -> f64 {
+    let mut ms = ms.to_vec();
+    ms.sort_by(f64::total_cmp);
+    ms[ms.len() / 2]
+}
+
+/// What holds a device while a batch is submitted.
+pub(crate) mod queue {
+    use cubecl::prelude::*;
+    use std::cell::Cell;
+
+    /// One unit busy for `steps` multiplications, each on the last's result.
+    #[cube(launch)]
+    fn busy_kernel(out: &mut [f32], steps: u32) {
+        let mut v = out[0];
+        for _ in 0..steps {
+            v = v * 0.5f32 + 1.0f32;
+        }
+        out[0] = v;
+    }
+
+    pub(crate) struct Plug<R: Runtime> {
+        client: ComputeClient<R>,
+        out: cubecl::server::Handle,
+        steps: Cell<u32>,
+        /// Runs in a batch.
+        reps: Cell<u32>,
+    }
+
+    impl<R: Runtime> Plug<R> {
+        const MOST: u32 = 1 << 24;
+        const MOST_REPS: u32 = 1 << 12;
+
+        pub(crate) fn new(client: &ComputeClient<R>) -> Self {
+            let out = client.create_from_slice(f32::as_bytes(&[1.0]));
+            Self { client: client.clone(), out, steps: Cell::new(1 << 15), reps: Cell::new(1) }
+        }
+
+        pub(crate) fn sync(&self) {
+            let _ = cubecl::future::block_on(self.client.sync());
+        }
+
+        /// Milliseconds the kernel takes with `runs` of `run` behind it, and
+        /// those until the last of them was submitted.
+        fn behind(&self, runs: u32, run: &dyn Fn()) -> (f64, f64) {
+            let t = std::time::Instant::now();
+            // SAFETY: one float, as created.
+            let out = unsafe { BufferArg::from_raw_parts(self.out.clone(), 1) };
+            busy_kernel::launch::<R>(&self.client, CubeCount::Static(1, 1, 1), CubeDim::new_1d(1), out, self.steps.get());
+            (0..runs).for_each(|_| run());
+            // Submitting goes on another thread; this waits for it.
+            let _ = self.client.flush();
+            let submitted = t.elapsed().as_secs_f64() * 1e3;
+            self.sync();
+            (t.elapsed().as_secs_f64() * 1e3, submitted)
+        }
+
+        /// Milliseconds one run takes on the device. Both timings are made
+        /// here, one right after the other: a card changes its clocks.
+        /// `None`: `stop` said so before it had one.
+        pub(crate) fn once(&self, run: &dyn Fn(), stop: &dyn Fn() -> bool) -> Option<f64> {
+            let mut before = Next::Done;
+            loop {
+                let (steps, reps) = (self.steps.get(), self.reps.get());
+                self.sync();
+                let alone = self.behind(0, run).0;
+                let (all, submitted) = self.behind(reps, run);
+                let runs = all - alone;
+                let next = next(alone, submitted, runs);
+                match next {
+                    // A stall looks the same once: only what a second timing
+                    // confirms makes this and every later one longer.
+                    _ if next != Next::Done && next != before => before = next,
+                    Next::Longer if steps < Self::MOST => {
+                        self.steps.set(steps * 2);
+                        before = Next::Done;
+                    }
+                    Next::More if reps < Self::MOST_REPS => {
+                        self.reps.set(reps * 2);
+                        before = Next::Done;
+                    }
+                    _ => return Some(runs / f64::from(reps)),
+                }
+                if stop() {
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// What a timing asks for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Next {
+        Done,
+        /// The device ran dry before the last run came.
+        Longer,
+        /// Too short to be told from the noise.
+        More,
+    }
+
+    /// Runs that take this many milliseconds are told from the noise
+    /// whatever the kernel before them takes. Without it, runs that take
+    /// less than half as long to run as to submit never end: more of them
+    /// need a longer kernel, and that needs more of them.
+    const ENOUGH: f64 = 1.0;
+    /// A kernel or a batch of this many milliseconds gets no longer: what is
+    /// still lost in the noise then, the later rounds' median has to find.
+    const LONGEST: f64 = 20.0;
+
+    pub(super) fn next(alone: f64, submitted: f64, runs: f64) -> Next {
+        if alone.max(submitted) >= LONGEST {
+            Next::Done
+        } else if submitted >= alone {
+            Next::Longer
+        } else if runs < (alone / 2.0).min(ENOUGH) {
+            Next::More
+        } else {
+            Next::Done
+        }
+    }
 }
 
 /// What [`settle`] did.
@@ -346,6 +537,7 @@ pub fn forget() {
 
 /// A buffer like another one, made when a race needs it: a waiting race holds
 /// no weight on the device.
+#[derive(Clone)]
 pub(crate) struct Like<R: burn_cubecl::CubeRuntime> {
     client: cubecl::prelude::ComputeClient<R>,
     device: R::Device,
@@ -363,11 +555,65 @@ impl<R: burn_cubecl::CubeRuntime> Like<R> {
         ((last + 1) * self.dtype.size()) as u64
     }
 
+    /// The first `rows` rows of a matrix like `t`.
+    pub(crate) fn rows(t: &burn_cubecl::tensor::CubeTensor<R>, rows: usize) -> Self {
+        let mut it = Self::new(t);
+        let shape = [rows, it.meta.shape()[1]];
+        let strides = [it.meta.strides()[0], it.meta.strides()[1]];
+        it.meta = cubecl::zspace::metadata::Metadata::new(shape, strides);
+        it
+    }
+
     /// Unwritten: no kernel raced here takes longer for one number than for
     /// another.
     pub(crate) fn make(&self) -> burn_cubecl::tensor::CubeTensor<R> {
         let handle = self.client.empty(self.bytes() as usize);
         burn_cubecl::tensor::CubeTensor::new(self.client.clone(), handle, self.meta.clone(), self.device.clone(), self.dtype)
+    }
+}
+
+/// Weights for a race to read as a model's step reads them: from the device's
+/// memory. A race launches a kernel hundreds of times over; on the same few
+/// megabytes each time it reads the device's cache instead (an RTX 4070 Ti
+/// SUPER: 2300 GB/s against 590), and the launch that is best there was up to
+/// 11% slower in a step than the best one. So every run reads the next stretch
+/// of [`Self::BYTES`].
+pub(crate) struct Cold<R: burn_cubecl::CubeRuntime> {
+    like: Vec<Like<R>>,
+    all: std::cell::OnceCell<cubecl::server::Handle>,
+    at: std::cell::Cell<u64>,
+}
+
+impl<R: burn_cubecl::CubeRuntime> Cold<R> {
+    /// More than twice the largest cache of a card to date.
+    pub(crate) const BYTES: u64 = 128 << 20;
+    /// Strides between weights a card may ask for.
+    const ALIGN: u64 = 256;
+
+    fn stride(like: &[Like<R>]) -> u64 {
+        like.iter().map(|l| l.bytes().next_multiple_of(Self::ALIGN)).sum()
+    }
+
+    /// `None` for weights that push themselves out of a cache already.
+    pub(crate) fn new(like: Vec<Like<R>>) -> Option<Self> {
+        (!like.is_empty() && Self::stride(&like) * 2 <= Self::BYTES).then(|| Self { like, all: std::cell::OnceCell::new(), at: std::cell::Cell::new(0) })
+    }
+
+    /// The weights of the next run. Unwritten, like [`Like::make`]'s.
+    pub(crate) fn next(&self) -> Vec<burn_cubecl::tensor::CubeTensor<R>> {
+        let all = self.all.get_or_init(|| self.like[0].client.empty(Self::BYTES as usize));
+        let mut at = self.at.get();
+        if at + Self::stride(&self.like) > Self::BYTES {
+            at = 0;
+        }
+        let made = self.like.iter().map(|l| {
+            let handle = all.clone().offset_start(at);
+            at += l.bytes().next_multiple_of(Self::ALIGN);
+            burn_cubecl::tensor::CubeTensor::new(l.client.clone(), handle, l.meta.clone(), l.device.clone(), l.dtype)
+        });
+        let made = made.collect();
+        self.at.set(at);
+        made
     }
 }
 
@@ -380,6 +626,29 @@ mod tests {
 
     fn shape(kernel: &'static str) -> Shape {
         Shape { kernel, device: "toy".into(), dims: [1; 8] }
+    }
+
+    /// Runs that submit in four times what they take to run: the kernel
+    /// before them and their number settle, at a few milliseconds.
+    #[test]
+    fn runs_slower_to_submit_than_to_run_are_timed_in_milliseconds() {
+        use queue::Next;
+        let (mut alone, mut reps) = (0.13, 1.0);
+        for _ in 0..40 {
+            match queue::next(alone, reps * 0.16, reps * 0.04) {
+                Next::Longer => alone *= 2.0,
+                Next::More => reps *= 2.0,
+                Next::Done => break,
+            }
+        }
+        assert_eq!(queue::next(alone, reps * 0.16, reps * 0.04), Next::Done);
+        assert!(alone < 10.0 && reps < 64.0, "{alone} ms, {reps} runs");
+        // Whatever the noise says, neither grows past a few times the longest.
+        let (mut alone, mut reps) = (0.13, 1.0);
+        while queue::next(alone, reps * 0.16, -1.0) != Next::Done {
+            if reps * 0.16 >= alone { alone *= 2.0 } else { reps *= 2.0 }
+        }
+        assert!(alone < 50.0 && reps < 512.0, "{alone} ms, {reps} runs");
     }
 
     const CONFIGS: [Config; 3] = [[1, 0, 0], [2, 0, 0], [3, 0, 0]];
@@ -468,13 +737,68 @@ mod tests {
         let (l, s, timed) = (Launches::default(), shape("toy-stop"), Arc::default());
         l.later.store(true, Ordering::Relaxed);
         ask(&l, &s, &timed);
-        // Asked once before the race and once before each variant.
-        LEFT.set(4);
+        // Asked once before the race, before each variant and each of its runs.
+        LEFT.set(10);
         assert_eq!(l.settle(10, true, stop), Settled { raced: 0, changed: false, done: false });
         assert_eq!(timed.load(Ordering::Relaxed), 8, "two of three variants");
         assert_eq!(ask(&l, &s, &timed), ([3, 0, 0], false), "still the default");
         assert_eq!(l.settle(10, true, || false), Settled { raced: 1, changed: true, done: true });
         assert_eq!(timed.load(Ordering::Relaxed), 12, "the third, and no variant twice");
+    }
+
+    /// Something else on the device makes a difference of two timings come out
+    /// below nothing: the race still ends with a pick, by its later rounds.
+    #[test]
+    fn timings_below_nothing_do_not_lose_the_race() {
+        let (l, s, runs) = (Launches::default(), shape("toy-negative"), Cell::new(0));
+        let once = |c: Config| {
+            let noisy = runs.replace(runs.get() + 1) < 9;
+            let ms = [3.0, 1.0, 2.0][c[0] as usize - 1];
+            Some(if noisy { ms - 5.0 } else { ms })
+        };
+        let best = Timer::new(&l, &s).fastest_by(CONFIGS, &|_| (), &once, median);
+        assert_eq!(best, Some(([2, 0, 0], 1.0)));
+        // However noisy it stays.
+        let s = shape("toy-negative-always");
+        let best = Timer::new(&l, &s).fastest_by(CONFIGS, &|_| (), &|c| Some(-f64::from(c[0])), median);
+        assert_eq!(best, Some(([3, 0, 0], -3.0)));
+    }
+
+    /// However short each look is at a race, it ends, and no run is lost.
+    #[test]
+    fn a_race_longer_than_every_slice_ends() {
+        fn stop() -> bool {
+            LEFT.set(LEFT.get().saturating_sub(1));
+            LEFT.get() == 0
+        }
+        let (l, s, timed) = (Launches::default(), shape("toy-slices"), Arc::new(AtomicUsize::new(0)));
+        l.later.store(true, Ordering::Relaxed);
+        let count = Arc::clone(&timed);
+        // All three are close: every one runs in every round.
+        let race = move |t: &Timer<'_>| {
+            t.fastest(CONFIGS, 1, &|c| {
+                count.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(u64::from(10 + c[0].abs_diff(2))));
+            }, &|| ())
+        };
+        l.pick(&s, || [3, 0, 0], &|_| None, || Later { race: Box::new(race), bytes: 0, long: false });
+        let mut slices = 0;
+        loop {
+            slices += 1;
+            assert!(slices < 40, "it never ends");
+            // Room for a variant's first runs, or for seven of the rounds'.
+            LEFT.set(8);
+            let was = timed.load(Ordering::Relaxed);
+            let s = l.settle(10, true, stop);
+            if s.done {
+                assert_eq!(s.raced, 1);
+                break;
+            }
+            assert!(timed.load(Ordering::Relaxed) > was);
+        }
+        assert!(slices > 3, "it was stopped in its rounds");
+        // The first runs of a variant are only kept whole.
+        assert!(timed.load(Ordering::Relaxed) < 3 * (4 + Timer::ROUNDS) + 4 * slices);
     }
 
     #[test]

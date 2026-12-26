@@ -53,14 +53,18 @@ pub fn converted(id: &ParamId) -> Option<Tensor<2>> {
     s.packed.lock().ok()?.clone()
 }
 
+/// Is weight `w` of param `id` worth converting (see [`register`])?
+fn worth<const D: usize>(id: &ParamId, w: &Tensor<D>) -> bool {
+    matches!(w.dtype(), DType::F32 | DType::BF16 | DType::F16) && QuantPolicy::Q4.eligible(&w.dims()) && super::kquant::site(id).is_none()
+}
+
 /// Register weight `w` (`[in, out]`) of param `id` under `group` when it
 /// is worth converting: a float dtype, a Q8/Q4-eligible shape, not a
 /// native k-quant site (idempotent).
 pub fn register(id: ParamId, w: Tensor<2>, group: &str) {
-    if !(matches!(w.dtype(), DType::F32 | DType::BF16 | DType::F16) && QuantPolicy::Q4.eligible(&w.dims()) && super::kquant::site(&id).is_none()) {
-        return;
-    }
-    if let Ok(mut r) = registry().write() {
+    if worth(&id, &w)
+        && let Ok(mut r) = registry().write()
+    {
         r.entry(id).or_insert_with(|| Arc::new(Site { w, group: group.to_string(), mode: AtomicU8::new(FLOAT), packed: Mutex::new(None) }));
     }
 }
@@ -82,6 +86,11 @@ pub fn register_module<M: Module>(m: &M, group: &str) {
         fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
             if D == 2 {
                 let t = param.val();
+                // Before the reshape: it writes out the placeholder of a
+                // native weight, 2 s of them in a 1.2B model.
+                if !worth(&param.id, &t) {
+                    return;
+                }
                 let d = t.dims();
                 register(param.id, t.reshape([d[0], d[1]]), self.0);
             }
@@ -108,14 +117,17 @@ fn extra_bytes(sites: &[Arc<Site>], mode: u8) -> u64 {
 impl Site {
     fn set_mode(&self, mode: u8) {
         let was = self.mode.load(Ordering::Relaxed);
-        let mut packed = self.packed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let packed = || self.packed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if mode == FLOAT {
-            *packed = None;
-        } else if was != mode || packed.is_none() {
-            *packed = None; // drop the other conversion first
+            *packed() = None;
+        } else if was != mode || packed().is_none() {
+            *packed() = None; // drop the other conversion first
+            // Converted outside the lock: the pool's threads share that work,
+            // and one that waits for this lock does none.
             let policy = if mode == Q8 { QuantPolicy::Q8 } else { QuantPolicy::Q4 };
             let f = if self.w.dtype() == DType::F32 { self.w.clone() } else { self.w.clone().cast(DType::F32) };
-            *packed = Some(crate::quant::quantize_weight(policy, f));
+            let q = crate::quant::quantize_weight(policy, f);
+            *packed() = Some(q);
         }
         self.mode.store(mode, Ordering::Relaxed);
         match (was == FLOAT, mode == FLOAT) {

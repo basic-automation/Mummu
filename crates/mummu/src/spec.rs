@@ -20,6 +20,11 @@
 //! Exactness: greedy output is the greedy output (the kept prefix is what
 //! argmax would have picked anyway), and sampling uses the standard
 //! speculative acceptance rule, so the output distribution is unchanged.
+//! That is up to rounding: a pass over several rows need not round like the
+//! one-row steps it replaces, so drafting may flip a near tie. The text is as
+//! good, not always the same: on a 1.2B model on the host one pass of 2 to 5
+//! rows moved the gap between two close logits by up to 0.26, where the median
+//! gap between a text's best two was 2.0.
 
 use crate::ledger::{ACCEPTANCE, Ledger};
 use crate::nn::LayerKv;
@@ -237,10 +242,34 @@ const EMA: f64 = 0.1;
 const SHADOW: usize = 4;
 /// Share of the decoding time a shadowed window's probes may lose.
 const PROBE_SHARE: f64 = 0.01;
+/// Weight of a pass that was faster than thought: other work on the machine
+/// can only slow one down.
+const FASTER: f64 = 0.3;
+/// A pass counts for at most this many times what its shape is known to take.
+const BLIP: f64 = 2.0;
+/// Plain steps of what drafting has won that it may lose again before it stops.
+const SURPLUS: f64 = 4.0;
+/// Drafts' worth of evidence that saved acceptance counts for. It is another
+/// text's: at its full weight four drafts in a row that this one rejected
+/// still left drafting on.
+const PRIOR: f64 = 2.0;
+
+/// `old` seconds after a pass that took `secs`.
+fn blend(old: Option<f64>, secs: f64, slower: f64) -> f64 {
+    old.map_or(secs, |c| c + if secs < c { FASTER.max(slower) } else { slower } * (secs.min(BLIP * c) - c))
+}
 
 /// Seconds of plain decoding a shadowed window's next probe may draw on, per
 /// key: requests shorter than a probe is worth add up.
 static CREDIT: std::sync::Mutex<std::collections::BTreeMap<String, f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Pass shapes this process has run, per window key; [`REMEASURED`] once the
+/// key's saved costs were doubted and measured again.
+static SEEN: std::sync::Mutex<std::collections::BTreeSet<(String, usize)>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+const REMEASURED: usize = 0;
+/// Verifying `rows` tokens at once does no more than `rows` steps would. A
+/// saved cost this many times that is of something else: a compile.
+const DOUBTED: f64 = 2.0;
 
 /// Window sizes a probe cycles through while speculation is off, so the
 /// cost of more than one pass shape is measured.
@@ -267,6 +296,9 @@ pub struct Window {
     per_row: Option<f64>,
     /// Measured seconds of a pass over `rows` tokens, by `rows`.
     rows_cost: [Option<f64>; MAX_WINDOW + 2],
+    /// Which of them this window measured. The others are from another time,
+    /// and only their ratio to `c1` is believed ([`Self::known`]).
+    measured: [bool; MAX_WINDOW + 2],
     since_probe: usize,
     /// The start-up test phase is over (it runs once per window).
     tested: bool,
@@ -282,9 +314,11 @@ pub struct Window {
     probes: usize,
     /// Verify passes measured (probes included).
     samples: usize,
-    /// Auto: speculating now (only after a measured gain; off again on the
-    /// first measured loss).
+    /// Auto: speculating now (only after a measured gain; off again when it
+    /// has lost what it won).
     on: bool,
+    /// Seconds won since drafting went on, up to [`SURPLUS`].
+    won: f64,
     dirty: bool,
     /// The drafter costs nothing and this machine's pass costs are known, so
     /// acceptance is learnt from drafts that are never run
@@ -294,6 +328,9 @@ pub struct Window {
     draft: Option<(usize, Vec<u32>)>,
     /// Plain decoding seconds since the last verify pass.
     credit: f64,
+    /// The saved costs were [`DOUBTED`]: what is measured now replaces them,
+    /// also on a busy machine.
+    doubted: bool,
 }
 
 impl Window {
@@ -310,6 +347,7 @@ impl Window {
             c1: None,
             per_row: None,
             rows_cost: [None; MAX_WINDOW + 2],
+            measured: [false; MAX_WINDOW + 2],
             since_probe: 0,
             tested: false,
             probe_every: PROBE_EVERY,
@@ -319,10 +357,12 @@ impl Window {
             probes: 0,
             samples: 0,
             on: false,
+            won: 0.0,
             dirty: false,
             shadowed: false,
             draft: None,
             credit: 0.0,
+            doubted: false,
         };
         if let Some(v) = w.key.as_deref().and_then(crate::persist::read) {
             let f: Vec<f64> = v
@@ -330,8 +370,9 @@ impl Window {
                 .filter_map(|x| x.parse().ok())
                 .collect();
             if let [a, r, c1, pr, ref rest @ ..] = f[..] {
-                w.accepted = a;
-                w.rejected = r;
+                let share = (PRIOR / (a + r).max(1e-9)).min(1.0);
+                w.accepted = a * share;
+                w.rejected = r * share;
                 w.c1 = Some(c1);
                 w.per_row = Some(pr);
                 for (slot, &c) in w.rows_cost.iter_mut().skip(2).zip(rest) {
@@ -345,9 +386,50 @@ impl Window {
                 // and hold auto off forever on stale numbers. Leaving it
                 // below MIN_SAMPLES lets this session's first steps re-measure;
                 // the hysteresis in `observe_verify` corrects any bad prior.
+                //
+                // A pass that compiled its kernels was once saved as that
+                // shape's cost (1.4 s for three rows where a step takes
+                // 17 ms), and no probe is worth such a price: forget it, and
+                // the start-up test measures afresh, once a process.
+                let doubted = pr > DOUBTED * c1 || w.rows_cost.iter().enumerate().any(|(r, c)| c.is_some_and(|c| c > DOUBTED * r as f64 * c1));
+                if doubted && !w.seen(REMEASURED) {
+                    w.per_row = None;
+                    w.rows_cost = [None; MAX_WINDOW + 2];
+                    w.doubted = true;
+                }
+                // One row cannot take longer than several: it did on a busier
+                // machine than they did.
+                w.c1 = w.rows_cost.iter().flatten().copied().chain([c1]).reduce(f64::min);
             }
         }
         w
+    }
+
+    /// `MUMMU_AUTO=trace`: why drafting starts or stops.
+    pub(crate) fn note(&self, what: &str, rows: usize, kept: usize, secs: f64) {
+        if crate::auto::trace_on() {
+            let ms = |c: Option<f64>| c.map_or(-1.0, |c| (c * 1e4).round() / 10.0);
+            let costs: Vec<f64> = (1..=MAX_WINDOW + 1).map(|r| ms(self.cost(r))).collect();
+            eprintln!(
+                "mummu::spec: {what} (alpha {:.3}, gain {:.2}, {} samples; pass of {rows} rows kept {kept} in {:.1} ms; ms by rows {costs:?})",
+                self.alpha(),
+                self.score().unwrap_or(0.0),
+                self.samples,
+                secs * 1e3
+            );
+        }
+    }
+
+    /// Has this process noted `shape` under the window's key?
+    fn seen(&self, shape: usize) -> bool {
+        self.key.as_ref().is_some_and(|k| SEEN.lock().is_ok_and(|s| s.contains(&(k.clone(), shape))))
+    }
+
+    /// Notes a pass over `rows` tokens. `true` for the first of its shape in
+    /// this process: it may have compiled its kernels, or raced how they are
+    /// launched, so what it took is not what such a pass costs.
+    fn first_of_shape(&self, rows: usize) -> bool {
+        self.key.as_ref().is_some_and(|k| SEEN.lock().is_ok_and(|mut s| s.insert((k.clone(), rows))))
     }
 
     /// For a drafter that costs nothing to ask (prompt lookup): where the
@@ -418,6 +500,18 @@ impl Window {
         self.accepted / (self.accepted + self.rejected).max(1e-9)
     }
 
+    /// Seconds a pass over just `rows` tokens was measured to take. One saved
+    /// earlier is held between a single row's and as many single rows': what
+    /// is outside came from two different loads, and only a pass corrects it.
+    fn known(&self, rows: usize) -> Option<f64> {
+        let c1 = self.c1?;
+        if rows == 1 {
+            return Some(c1);
+        }
+        let c = self.rows_cost.get(rows).copied().flatten()?;
+        Some(if self.measured[rows] { c } else { c.clamp(c1, c1 * rows as f64) })
+    }
+
     /// Seconds for a pass over `rows` tokens: measured, else interpolated
     /// between the nearest measured shapes, else the linear fallback.
     fn cost(&self, rows: usize) -> Option<f64> {
@@ -425,16 +519,10 @@ impl Window {
         if rows <= 1 {
             return Some(c1);
         }
-        if let Some(c) = self.rows_cost.get(rows).copied().flatten() {
+        if let Some(c) = self.known(rows) {
             return Some(c);
         }
-        let at = |r: usize| {
-            if r == 1 {
-                Some(c1)
-            } else {
-                self.rows_cost.get(r).copied().flatten()
-            }
-        };
+        let at = |r: usize| self.known(r);
         let lo = (1..rows).rev().find_map(|r| Some((r, at(r)?)))?;
         if let Some(hi) = (rows + 1..self.rows_cost.len()).find_map(|r| Some((r, at(r)?))) {
             let f = (rows - lo.0) as f64 / (hi.0 - lo.0) as f64;
@@ -484,8 +572,11 @@ impl Window {
                 }
                 if !self.on && self.samples >= MIN_SAMPLES && best.0 >= MIN_GAIN {
                     self.on = true;
+                    self.won = 0.0;
+                    self.note("on", 0, 0, 0.0);
                 } else if self.on && best.0 < MIN_GAIN {
                     self.on = false;
+                    self.note("off, no gain expected", 0, 0, 0.0);
                 }
                 if self.on {
                     best.1
@@ -520,9 +611,20 @@ impl Window {
 
     /// A plain one-step pass over `rows` tokens took `secs`.
     pub fn observe_plain(&mut self, rows: usize, secs: f64) {
+        if self.first_of_shape(rows) {
+            return;
+        }
         self.credit += secs;
         if rows == 1 {
-            self.c1 = Some(self.c1.map_or(secs, |c| c + EMA * (secs - c)));
+            let c1 = blend(self.c1, secs, EMA);
+            // A machine that got busier or freed since they were saved did so
+            // for every shape.
+            if let Some(was) = self.c1.filter(|&c| c > 0.0) {
+                for (c, _) in self.rows_cost.iter_mut().zip(&self.measured).filter(|(_, m)| !**m) {
+                    *c = c.map(|c| c * c1 / was);
+                }
+            }
+            self.c1 = Some(c1);
             self.dirty = true;
         }
     }
@@ -530,28 +632,54 @@ impl Window {
     /// A verify pass over `rows` tokens, `drafted` of them drafts and
     /// `kept` of those accepted, took `secs`.
     pub fn observe_verify(&mut self, rows: usize, drafted: usize, kept: usize, secs: f64) {
+        if self.first_of_shape(rows) {
+            // What it kept counts, not its time nor as a sample; the next
+            // probe is the same one again.
+            self.observe_kept(drafted, kept);
+            self.samples -= 1;
+            if !self.on {
+                self.probes = self.probes.saturating_sub(1);
+                self.since_probe = self.probe_every;
+            }
+            return;
+        }
+        if self.doubted && let (Some(k), Ok(mut s)) = (&self.key, SEEN.lock()) {
+            s.insert((k.clone(), REMEASURED));
+        }
         self.credit = 0.0;
         // A probe (speculation off) backs off on a loss, resets on a win.
         if !self.on
             && let Some(c1) = self.c1
         {
-            self.probe_every = if secs > c1 * (kept + 1) as f64 {
-                (self.probe_every * 2).min(PROBE_EVERY * MAX_BACKOFF)
+            if secs > c1 * (kept + 1) as f64 {
+                self.probe_every = (self.probe_every * 2).min(PROBE_EVERY * MAX_BACKOFF);
             } else {
-                PROBE_EVERY
-            };
+                // It paid for itself: the next may follow at once.
+                self.probe_every = PROBE_EVERY;
+                self.since_probe = PROBE_EVERY;
+            }
         }
         self.observe_kept(drafted, kept);
-        // The first measured loss turns speculation off: this pass emitted
-        // kept + 1 tokens in `secs`, plain would have cost c1 per token.
+        // This pass emitted kept + 1 tokens in `secs`, plain would have cost
+        // c1 per token. Drafting stops when it has lost more than it won: one
+        // slow pass among good ones is the machine's doing, and learning
+        // again what drafts are worth takes some 20 plain steps.
         if self.on
             && let Some(c1) = self.c1
-            && secs > c1 * (kept + 1) as f64
         {
-            self.on = false;
-            self.since_probe = 0;
-            // Re-learn from fresh probes before turning on again.
-            self.samples = 0;
+            let usual = self.rows_cost.get(rows).copied().flatten();
+            // Every draft kept: slower than usual is the machine's doing, and
+            // the measured cost follows if it lasts.
+            let most = if kept == drafted { 1.0 } else { BLIP };
+            let took = usual.map_or(secs, |c| secs.min(most * c));
+            self.won = (self.won + c1 * (kept + 1) as f64 - took).min(SURPLUS * c1);
+            if self.won < 0.0 {
+                self.on = false;
+                self.note("off, it lost", rows, kept, secs);
+                self.since_probe = 0;
+                // Re-learn from fresh probes before turning on again.
+                self.samples = 0;
+            }
         }
         if let Some(c1) = self.c1
             && rows > 1
@@ -563,7 +691,8 @@ impl Window {
         // cached on a busy machine does not hold for long.
         let weight = if self.shadowed && !self.on { 0.5 } else { EMA };
         if let Some(c) = self.rows_cost.get_mut(rows) {
-            *c = Some(c.map_or(secs, |c| c + weight * (secs - c)));
+            *c = Some(blend(*c, secs, weight));
+            self.measured[rows] = true;
         }
     }
 
@@ -583,11 +712,13 @@ impl Window {
     /// Confidence `q` (the drafter's own) mapped onto measured acceptance:
     /// scaled by measured acceptance over mean confidence, so a drafter
     /// that is over- or under-confident on this model is read at its real
-    /// hit rate.
+    /// hit rate. Until it has drafted there is no scale, and the measured
+    /// acceptance stands for it: taken as it is, a low `q` would keep the
+    /// first draft, which measures the scale, from ever running.
     #[must_use]
     pub fn calibrated(&self, q: f64) -> f64 {
         if self.conf_n < 1.0 || self.conf <= 0.0 {
-            return q;
+            return if self.samples > 0 { self.alpha() } else { q };
         }
         let scale = (self.alpha() / (self.conf / self.conf_n)).clamp(0.25, 4.0);
         (q * scale).min(1.0)
@@ -596,16 +727,22 @@ impl Window {
     /// Is one more draft worth its cost? Drafting a token that every
     /// earlier draft must also be accepted for adds `chain` expected tokens
     /// (each worth a plain step, `c1`), and costs one more verify row over
-    /// `rows` plus the drafter's own per-token time — the linear stop rule
-    /// of "The Limits of Speculation" (ΔE\[cost\]/ΔE\[accepted\] against a
-    /// plain step), on this device's measured per-row costs. `true` while
-    /// unmeasured.
+    /// `rows` plus the drafter's own per-token time — the stop rule of "The
+    /// Limits of Speculation" (ΔE\[cost\]/ΔE\[accepted\] against a plain
+    /// step), on this device's measured costs. Up to `more` drafts can follow
+    /// it, kept as often as drafts are, and any number of them may pay for it:
+    /// the first extra row of a pass can cost most of a step and the rest
+    /// little, and a rule that asks each row to pay for itself then never
+    /// drafts at all. `true` while unmeasured.
     #[must_use]
-    pub fn worth(&self, rows: usize, chain: f64) -> bool {
-        let (Some(c1), Some(a), Some(b)) = (self.c1, self.cost(rows), self.cost(rows + 1)) else {
-            return true;
-        };
-        chain * c1 >= (b - a).max(0.0) + self.draft_cost.unwrap_or(0.0)
+    pub fn worth(&self, rows: usize, chain: f64, more: usize) -> bool {
+        let (Some(c1), Some(a)) = (self.c1, self.cost(rows)) else { return true };
+        let (mut tokens, mut p) = (0.0, chain);
+        (1..=more + 1).any(|n| {
+            tokens += p;
+            p *= self.alpha();
+            self.cost(rows + n).is_none_or(|c| tokens * c1 >= (c - a).max(0.0) + n as f64 * self.draft_cost.unwrap_or(0.0))
+        })
     }
 
     /// Persist what was measured (best effort; Auto mode only), unless the
@@ -618,7 +755,7 @@ impl Window {
         {
             m.insert(k.clone(), self.credit);
         }
-        if self.mode != Mode::Auto || !self.dirty || busy {
+        if self.mode != Mode::Auto || !self.dirty || busy && !self.doubted {
             return;
         }
         if let (Some(k), Some(c1), Some(pr)) = (&self.key, self.c1, self.per_row) {
@@ -643,7 +780,7 @@ impl Window {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn busy_between_counts_only_others_on_the_given_cpus() {
         let a = [(0, (0, 0)), (1, (0, 0)), (2, (0, 0))].into_iter().collect();
@@ -838,8 +975,155 @@ mod tests {
         assert!(lost < 0.02 * plain, "{lost} s lost in {plain}");
     }
 
+    /// Both shapes' first passes compile for a second. The costs learnt, and
+    /// saved, are those of the passes after them.
+    #[test]
+    fn a_first_pass_that_compiles_is_not_its_shapes_cost() {
+        let key = "spec-first-pass".to_owned();
+        let mut w = Window::new(Mode::Auto, Some(key.clone()));
+        w.observe_plain(1, 1.0);
+        assert_eq!(w.c1, None);
+        w.observe_plain(1, 0.010);
+        let mut compiled = std::collections::BTreeSet::new();
+        let mut passes = 0;
+        while w.samples < MIN_SAMPLES {
+            let t = w.next(100);
+            assert!(t > 0, "the start-up test probes until it has its samples");
+            let secs = if compiled.insert(t) { 1.4 } else { 0.010 + 0.001 * t as f64 };
+            w.observe_verify(t + 1, t, 0, secs);
+            passes += 1;
+        }
+        assert_eq!(passes, MIN_SAMPLES + PROBE_WINDOWS.len());
+        for t in PROBE_WINDOWS {
+            assert!(w.rows_cost[t + 1].is_some_and(|c| c < 0.02), "{t}: {:?}", w.rows_cost);
+        }
+        w.save(false);
+        let w = Window::new(Mode::Auto, Some(key));
+        assert!(!w.doubted && w.shadowed().shadowed, "costs worth keeping");
+    }
+
+    /// The costs an RTX 4070 Ti SUPER was left with on 2026-12-24: no probe
+    /// would have been worth taking for minutes of decoding.
+    #[test]
+    fn a_saved_cost_no_pass_can_have_is_measured_again_once() {
+        let key = "spec-doubted".to_owned();
+        let bad = "13.4 7.6 0.0169 0.205 1.436 -1 -1 0.314 -1 -1 -1 -1";
+        crate::persist::write(&key, bad);
+        let open = || Window::new(Mode::Auto, Some(key.clone())).shadowed();
+        let mut w = open();
+        assert!(w.doubted && !w.shadowed, "tested from the start");
+        for _ in 0..2 {
+            let t = w.next(100);
+            assert!(t > 0);
+            w.observe_verify(t + 1, t, t, 0.018);
+        }
+        assert!(w.cost(2).is_some_and(|c| c < 0.02), "{:?}", w.rows_cost);
+        // On a busy machine too: any real pass is nearer than a compile.
+        w.save(true);
+        let w = open();
+        assert!(!w.doubted && w.shadowed);
+        // A shape that does cost this much is not tested in every request.
+        crate::persist::write(&key, bad);
+        let w = open();
+        assert!(!w.doubted && w.shadowed);
+    }
+
+    /// Decodes `text` as the driver does, with passes over `cost` ms by rows
+    /// that take `slow(step)` times as long: (tokens drafted, seconds, what
+    /// plain steps would have taken meanwhile).
+    fn decode(w: &mut Window, text: &[u32], cost: &[f64], mut slow: impl FnMut() -> f64) -> (usize, f64, f64) {
+        let (mut at, mut drafted, mut took, mut plain) = (8, 0, 0.0, 0.0);
+        let mut d = PromptLookup::default();
+        while at < text.len() {
+            let h = &text[..at];
+            w.shadow(h, |n| d.propose(h, n));
+            let t = w.next(text.len() - at);
+            let gated = w.is_on();
+            let (mut chain, mut conf) = (1.0, 0.0);
+            let draft = d.propose_gated(h, t, &mut |i, q| {
+                let c = chain * w.calibrated(f64::from(q));
+                if gated && !w.worth(1 + i, c, t - i - 1) {
+                    return false;
+                }
+                chain = c;
+                conf += f64::from(q);
+                true
+            });
+            w.observe_draft(draft.len(), conf, 0.0);
+            let by = slow() * 1e-3;
+            let secs = cost[draft.len()] * by;
+            took += secs;
+            if draft.is_empty() {
+                w.observe_plain(1, secs);
+                plain += secs;
+                at += 1;
+                continue;
+            }
+            let kept = draft.iter().zip(&text[at..]).take_while(|(a, b)| a == b).count();
+            w.observe_verify(1 + draft.len(), draft.len(), kept, secs);
+            drafted += draft.len();
+            plain += cost[0] * by * (kept + 1) as f64;
+            at += kept + 1;
+        }
+        (drafted, took, plain)
+    }
+
+    /// Measured ms by rows of a 1.2B model on eight host threads, and what a
+    /// busy hour left on record for it (its second request drafted nothing).
+    const COSTS: [f64; 9] = [16.0, 19.8, 23.0, 28.9, 34.8, 42.0, 49.3, 56.6, 63.8];
+    const BUSY: [f64; 9] = [33.4, 64.0, 76.5, -1.0, 94.9, -1.0, 127.0, -1.0, 161.8];
+    /// The same, its single steps timed at the worst moment.
+    const MIXED: [f64; 9] = [78.1, 62.5, 89.1, 118.2, 147.2, 176.1, 205.0, 229.2, 268.2];
+
+    /// Each a process of its own: a key of its own holding `saved`.
+    fn opened(name: &str, seed: u64, saved: &[f64; 9]) -> Window {
+        let key = format!("test-steady-{name}-{seed}-{}", std::process::id());
+        let ms: Vec<String> = saved.iter().map(|c| if *c < 0.0 { "-1".into() } else { (c * 1e-3).to_string() }).collect();
+        crate::persist::write(&key, &format!("60 0.2 {} 0.006 {}", ms[0], ms[1..].join(" ")));
+        let w = Window::new(Mode::Auto, Some(key.clone())).shadowed();
+        crate::persist::remove(&key);
+        w
+    }
+
+    /// One pass in eight takes up to eight times as long.
+    fn blips(seed: u64) -> impl FnMut() -> f64 {
+        let mut r = crate::decode::Pcg32::new(seed);
+        move || {
+            let x = r.next_u32();
+            if x % 8 == 0 { f64::from(2 + (x >> 8) % 7) } else { 1.0 }
+        }
+    }
+
+    #[test]
+    fn a_text_that_repeats_is_drafted_in_every_process() {
+        let text: Vec<u32> = (0..137).map(|i| i % 13).collect();
+        for (name, saved) in [("quiet", &COSTS), ("busy", &BUSY), ("mixed", &MIXED)] {
+            for seed in 0..40 {
+                let mut w = opened(name, seed, saved);
+                let (drafted, took, plain) = decode(&mut w, &text, &COSTS, blips(seed));
+                assert!(drafted >= 60, "{name} {seed}: drafted {drafted}, {took:.2} s against {plain:.2} s");
+            }
+        }
+    }
+
+    #[test]
+    fn a_text_that_does_not_repeat_loses_next_to_nothing() {
+        for (name, saved) in [("quiet-no", &COSTS), ("busy-no", &BUSY), ("mixed-no", &MIXED)] {
+            let (mut took, mut plain) = (0.0, 0.0);
+            for seed in 0..40 {
+                // Few words: pairs of them recur all the time, what follows does not.
+                let mut r = crate::decode::Pcg32::new(1000 + seed);
+                let text: Vec<u32> = (0..137).map(|_| r.next_u32() % 12).collect();
+                let (_, t, p) = decode(&mut opened(name, seed, saved), &text, &COSTS, blips(seed));
+                took += t;
+                plain += p;
+            }
+            assert!(took <= 1.02 * plain, "{name}: {took:.2} s against {plain:.2} s");
+        }
+    }
+
     /// Asking a watch takes no sample of its own, however short the work was.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn a_load_watch_does_not_wait() {
         let t = std::time::Instant::now();
@@ -870,11 +1154,11 @@ mod tests {
         w.observe_verify(2, 1, 1, 0.015);
         w.observe_verify(3, 2, 2, 0.020);
         // One more row costs 5 ms: worth it at a 60% chain, not at 40%.
-        assert!(w.worth(2, 0.6));
-        assert!(!w.worth(2, 0.4));
+        assert!(w.worth(2, 0.6, 0));
+        assert!(!w.worth(2, 0.4, 0));
         // A drafter's own per-token cost counts too.
         w.observe_draft(1, 1.0, 0.004);
-        assert!(!w.worth(2, 0.6));
+        assert!(!w.worth(2, 0.6, 0));
     }
 
     #[test]
@@ -1018,7 +1302,7 @@ pub fn machine_busy() -> bool {
 /// [`machine_busy`] over a stretch of work rather than a sample of its own:
 /// two readings of the counters, no sleep.
 pub struct LoadWatch {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     start: (std::time::Instant, std::collections::HashMap<usize, (u64, u64)>, u64),
 }
 
@@ -1026,7 +1310,7 @@ impl LoadWatch {
     #[must_use]
     pub fn start() -> Self {
         Self {
-            #[cfg(any(target_os = "linux", target_os = "android"))]
+            #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
             start: (std::time::Instant::now(), cpu_jiffies(), self_jiffies()),
         }
     }
@@ -1036,14 +1320,28 @@ impl LoadWatch {
     /// worth keeping.
     #[must_use]
     pub fn busy(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
-            let (at, cpus, own) = &self.start;
-            at.elapsed() < std::time::Duration::from_millis(100) || busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies())).is_some_and(|f| f > 0.9)
+            self.start.0.elapsed() < std::time::Duration::from_millis(100) || self.share().is_some_and(|f| f > 0.9)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
             false
+        }
+    }
+
+    /// The share of these CPUs other work took since the start; `None` where
+    /// it cannot be read.
+    #[must_use]
+    pub fn share(&self) -> Option<f64> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            let (_, cpus, own) = &self.start;
+            busy_between(&allowed_cpus(), (cpus, *own), (&cpu_jiffies(), self_jiffies()))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        {
+            None
         }
     }
 }
@@ -1055,7 +1353,7 @@ impl LoadWatch {
 /// until there is one, and where the counters cannot be read.
 #[must_use]
 pub fn loaded_now() -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
@@ -1081,7 +1379,7 @@ pub fn loaded_now() -> bool {
         }
         LOADED.load(Ordering::Relaxed)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         false
     }
@@ -1089,7 +1387,7 @@ pub fn loaded_now() -> bool {
 
 /// Fraction of `cpus` other processes kept busy between two readings of
 /// ([`cpu_jiffies`], [`self_jiffies`]); `None` when no time passed.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn busy_between(
     cpus: &[usize],
     (a, sa): (&std::collections::HashMap<usize, (u64, u64)>, u64),
@@ -1150,6 +1448,22 @@ fn self_jiffies() -> u64 {
         .unwrap_or(0)
 }
 
+/// Apple systems count all CPUs together and pin no process: one "CPU".
+#[cfg(target_vendor = "apple")]
+fn allowed_cpus() -> Vec<usize> {
+    vec![0]
+}
+
+#[cfg(target_vendor = "apple")]
+fn cpu_jiffies() -> std::collections::HashMap<usize, (u64, u64)> {
+    crate::apple::cpu_ticks().map(|t| (0, t)).into_iter().collect()
+}
+
+#[cfg(target_vendor = "apple")]
+fn self_jiffies() -> u64 {
+    crate::apple::own_ticks()
+}
+
 /// Fraction (0..=1) of the CPUs this process may run on that other work
 /// kept busy over a short sample — measured on exactly those cores (its
 /// affinity mask, per-CPU `/proc/stat`), not the whole machine's load
@@ -1158,7 +1472,7 @@ fn self_jiffies() -> u64 {
 /// others, nor by its own threads. `None` where it cannot be read.
 #[must_use]
 pub fn others_busy() -> Option<f64> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         let cpus = allowed_cpus();
         if cpus.is_empty() {
@@ -1169,7 +1483,7 @@ pub fn others_busy() -> Option<f64> {
         let (b, sb) = (cpu_jiffies(), self_jiffies());
         busy_between(&cpus, (&a, sa), (&b, sb))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     {
         None
     }
@@ -1300,7 +1614,7 @@ pub fn lazy_head_pick(spec_key: &str) -> bool {
     if let Some(v) = LAZY_OVERRIDE.with(std::cell::Cell::get) {
         return v;
     }
-    crate::persist::read(&lazy_key(spec_key)).is_some_and(|v| v.trim() == "1")
+    crate::persist::read(&lazy_key(spec_key)).is_some_and(|v| v.split_whitespace().next() == Some("1"))
 }
 
 /// Auto's choice of the lazy verify head (Lever): the verify pass stops
@@ -1334,15 +1648,25 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
     let mut cache = m.new_cache();
     let vocab = m.forward(&prompt[..1], 0, &mut cache, device).dims()[1];
     let key = lazy_key(&crate::decode::spec_key(m, vocab, device));
-    if let Some(v) = crate::persist::read(&key) {
-        return Ok(v.trim() == "1");
+    if let Some(v) = crate::persist::read(&key)
+        && crate::auto::settled(v.trim().ends_with("busy"))
+    {
+        return Ok(v.split_whitespace().next() == Some("1"));
     }
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .map_err(|e| e.to_string())?;
     let opts = crate::decode::SamplerOptions::greedy();
+    // Also when a run is stopped: this thread goes on to serve.
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LAZY_OVERRIDE.with(|c| c.set(None));
+        }
+    }
     let run = |lazy: bool| -> Result<(f64, Vec<u32>), String> {
         LAZY_OVERRIDE.with(|c| c.set(Some(lazy)));
+        let _restore = Restore;
         let t = std::time::Instant::now();
         let g = rt.block_on(crate::decode::speculative_loop_with(
             m,
@@ -1354,19 +1678,20 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
             Mode::Fixed(2),
             Some(0),
         ));
-        LAZY_OVERRIDE.with(|c| c.set(None));
         let g = g?;
         Ok((g.ids.len().max(1) as f64 / t.elapsed().as_secs_f64(), g.ids))
     };
     let _ = run(false)?; // warm
     let (mut te, mut tl) = (0f64, 0f64);
     let mut same = true;
+    let mut load = crate::auto::Load::watch();
     for _ in 0..3 {
         let (a, ia) = run(false)?;
         let (b, ib) = run(true)?;
         te = te.max(a);
         tl = tl.max(b);
         same &= ia == ib;
+        load.look();
     }
     let on = same && crate::auto::take_faster(tl / te - 1.0, None, 0.0);
     if trace {
@@ -1375,9 +1700,7 @@ pub fn tune_lazy_head<M: crate::models::CausalLm + ?Sized>(
             if on { "on" } else { "off" }
         );
     }
-    if !machine_busy() {
-        crate::persist::write(&key, if on { "1" } else { "0" });
-    }
+    crate::persist::write(&key, &format!("{}{}", u8::from(on), load.mark()));
     Ok(on)
 }
 
@@ -1409,16 +1732,21 @@ impl Acceptance {
         Self { ledger: Ledger::of(id, device), key: format!("{drivers}-{id}"), drivers }
     }
 
-    /// The saved setting in effect, if its loss fits beside the model's
-    /// other choices. One saved without a loss (before there was a ledger,
+    /// The saved setting in effect, if it is [`crate::auto::settled`] and
+    /// its loss fits beside the model's other choices. One saved without a loss (before there was a ledger,
     /// or for other weights of this shape) is measured by `loss_of` first.
     /// One that does not fit is taken out of use.
     fn saved(&self, loss_of: impl FnOnce(usize) -> Result<f64, String>) -> Result<Option<usize>, String> {
         let own = crate::persist::read(&self.key).and_then(|v| {
-            let (s, l) = v.trim().split_once(' ')?;
-            Some((s.parse::<usize>().ok()?.min(ACCEPT_STEPS.len() - 1), l.parse::<f64>().ok()?))
+            let mut it = v.split_whitespace();
+            let (s, l) = (it.next()?, it.next()?);
+            Some((s.parse::<usize>().ok()?.min(ACCEPT_STEPS.len() - 1), l.parse::<f64>().ok()?, it.next().is_some()))
         });
-        let (s, loss) = match own {
+        let busy = own.is_some_and(|o| o.2);
+        if !crate::auto::settled(busy) {
+            return Ok(None);
+        }
+        let (s, loss) = match own.map(|(s, l, _)| (s, l)) {
             Some(own) => own,
             None => {
                 let shared = crate::persist::read(&self.drivers).and_then(|v| v.trim().parse::<usize>().ok());
@@ -1429,8 +1757,8 @@ impl Acceptance {
                 (s, if s == 0 { 0.0 } else { loss_of(s)? })
             }
         };
-        if self.ledger.fits(ACCEPTANCE, loss) {
-            self.keep(s, loss);
+        if self.ledger.still_fits(ACCEPTANCE, loss) {
+            self.keep(s, loss, if busy { " busy" } else { "" });
             return Ok(Some(s));
         }
         crate::persist::remove(&self.key);
@@ -1439,9 +1767,10 @@ impl Acceptance {
         Ok(None)
     }
 
-    /// Put setting `s`, measured to lose `loss`, in effect.
-    fn keep(&self, s: usize, loss: f64) {
-        crate::persist::write(&self.key, &format!("{s} {loss}"));
+    /// Put setting `s`, measured to lose `loss`, in effect; `mark`: see
+    /// [`crate::auto::Load::mark`].
+    fn keep(&self, s: usize, loss: f64, mark: &str) {
+        crate::persist::write(&self.key, &format!("{s} {loss}{mark}"));
         crate::persist::write(&self.drivers, &s.to_string());
         self.ledger.debit(ACCEPTANCE, loss);
     }
@@ -1539,13 +1868,16 @@ pub fn tune_acceptance<M: crate::models::CausalLm + ?Sized>(
         return Ok(s);
     }
     let _ = run(0)?; // warm
-    let (s, loss) = accept.race(run)?;
+    let load = std::cell::RefCell::new(crate::auto::Load::watch());
+    let (s, loss) = accept.race(|s| {
+        let r = run(s);
+        load.borrow_mut().look();
+        r
+    })?;
     if crate::auto::trace_on() {
         eprintln!("mummu::auto: spec-accept -> {}", ACCEPT_STEPS[s]);
     }
-    if !machine_busy() {
-        accept.keep(s, loss);
-    }
+    accept.keep(s, loss, load.borrow().mark());
     Ok(s)
 }
 
@@ -1579,7 +1911,7 @@ mod acceptance_tests {
     fn a_saved_setting_that_no_longer_fits_is_not_kept() {
         let measured = |_| -> Result<f64, String> { panic!("its loss is on record") };
         let a = accept("accept-saved");
-        a.keep(2, 0.02);
+        a.keep(2, 0.02, "");
         // Another process: only what is on disk.
         let a = accept("accept-saved");
         assert_eq!(a.saved(measured).unwrap(), Some(2));
@@ -1604,11 +1936,11 @@ mod acceptance_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
 mod busy_tests {
     #[test]
     fn others_busy_reads_own_cores() {
-        let f = super::others_busy().expect("readable on linux");
+        let f = super::others_busy().expect("readable here");
         assert!((0.0..=1.0).contains(&f), "{f}");
     }
 }

@@ -59,6 +59,31 @@ fn a_prompt_in_any_pieces_is_one_prompt() {
     }
 }
 
+/// Rows nobody reads end behind the last node that keeps state: the last
+/// row's logits, and what comes after, are those of a walk of every row.
+#[test]
+fn rows_nobody_reads_change_nothing() {
+    let _path = steady();
+    let d = crate::backend::cpu_device();
+    for t in Toy::all() {
+        let g = t.graph(&d);
+        let (mut a, mut b, mut c) = (g.new_cache(), g.new_cache(), g.new_cache());
+        let last = vec2(g.forward(&IDS, 0, &mut a, &d));
+        let every = vec2(g.forward_rows(&IDS, 0, &mut b, &d));
+        near(t.name, &every[every.len() - last.len()..], &last);
+        g.forward_advance(&IDS, 0, &mut c, &d);
+        let next = [&mut a, &mut b, &mut c].map(|c| vec2(g.forward(&[5], IDS.len(), c, &d)));
+        near(t.name, &next[1], &next[0]);
+        near(t.name, &next[1], &next[2]);
+    }
+    // A model whose every layer keeps something is walked as it always was.
+    assert_eq!(Toy::plain().graph(&d).tail(), None);
+    // Three of its six layers keep nothing.
+    let g = Toy::borrowing().graph(&d);
+    let from = g.tail().expect("each row on its own behind the last keys");
+    assert_eq!(g.nodes[from..].iter().filter(|n| n.block.dense().is_some()).count(), 4);
+}
+
 /// A prompt long enough for the chunked recurrence and past every sparse
 /// indexer's dense window, then single steps.
 #[test]
@@ -211,6 +236,23 @@ fn settings_are_offered_by_what_a_graph_has() {
         assert_eq!(has("ffn-keep"), dense, "{}: {names:?}", t.name);
         assert!(has("host-prefill-int"), "{}: {names:?}", t.name);
         assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len(), "{}: one of each", t.name);
+    }
+}
+
+/// Running part of an FFN is offered where its weights can be read in part:
+/// a layer of native blocks is always read whole, and no part of it is faster
+/// (on a card each token's choice built kernels of its own: a tune of Gemma 3
+/// 4B stood still in that race for eleven minutes).
+#[test]
+fn a_part_of_an_ffn_is_only_offered_where_it_can_be_faster() {
+    let cpu = crate::backend::cpu_device();
+    for blocks in [false, true] {
+        let mut g = super::onboard_gguf(&Toy::plain().file(blocks), &cpu, super::Options::default()).unwrap().graph;
+        let pool = super::moe::ffn_pool(&g).expect("a dense FFN");
+        let native = crate::nn::kquant::site(&pool.always(0)[0].weights.gate.id).is_some();
+        assert_eq!(native, blocks);
+        let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-parts", &cpu).into_iter().map(|(k, _)| k.name).collect();
+        assert_eq!(names.iter().any(|n| n.starts_with("ffn-")), !blocks, "{names:?}");
     }
 }
 
@@ -713,14 +755,14 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
     let packed = |t: Toy| super::build::build(&t.x, &mut Packed(t.weights(&host))).unwrap();
     let folded = super::loader_tests::folded().1;
     let folded = super::onboard_gguf(&folded, &host, super::Options::default()).unwrap().graph;
-    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded)] {
+    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded), ("windowed", Toy::windowed().graph(&host)), ("capped", Toy::capped().graph(&host)), ("borrowing", Toy::borrowing().graph(&host))] {
         rehome::movable(&g).expect("every block of it moves");
         let parts = rehome::parts(&g);
         assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");
         assert_eq!(parts.last().unwrap().nodes.end, g.nodes.len());
         let ahead = &g.nodes[..parts[0].nodes.start];
         assert!(ahead.iter().all(|n| matches!(n.block, Block::Embed(_))), "{name}: only the gather stays out");
-        assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| matches!(n.block, Block::Routed(_))).count());
+        assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| n.block.routed().is_some()).count());
         let run = |g: &Graph, on: &Device| -> Vec<Vec<f32>> {
             let mut c = g.new_cache();
             [(vec![3u32, 14, 15, 9], 0usize), (vec![7], 4), (vec![1], 5)]

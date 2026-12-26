@@ -1,10 +1,17 @@
-//! Kokoro-82M speed: `kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu|igpu [SPEED]`.
+//! Kokoro-82M speed: `kokoro-bench PTH VOICE.f32 IDS.txt cpu|gpu|cuda|igpu [SPEED]`.
 //!
 //! `IDS.txt`: one sentence of phoneme ids per line (Tang's G2P output); the
 //! first line is the warm-up, the rest are timed — the same protocol as Tang's
 //! `kokoro_bench` (load, first-sentence latency, RTF = synth s / audio s).
 //! Precision, int8 calibration and threads are Mummu's own choice
-//! ([`Kokoro::load`] tunes once per machine and caches it).
+//! (tuned once per machine, before the first run, and cached).
+//!
+//! Every sentence is timed `KOKORO_REPS` times (default 1), round by round.
+//! The last line, `TTS_JSON {...}`, has the fields `bench/llama-tts-bench.cpp`
+//! prints for llama.cpp on the same `IDS.txt`; `secs[0]` is the first time the
+//! process meets that length. `KOKORO_RAW=1` leaves the output stage out and
+//! `KOKORO_PCM_DIR=dir` saves `s{i}.pcm.f32`, for comparing samples;
+//! `KOKORO_SEED=n` fixes the noise (default: the sentence's number).
 
 use std::path::Path;
 use std::time::Instant;
@@ -32,16 +39,25 @@ fn main() {
         mummu::backend::gpu_device()
     } else if a[4] == "igpu" {
         mummu::backend::integrated_gpu_device()
+    } else if a[4] == "cuda" {
+        #[cfg(feature = "cuda")]
+        let d = mummu::backend::cuda_device();
+        #[cfg(not(feature = "cuda"))]
+        let d = panic!("built without the cuda feature");
+        d
     } else {
         mummu::backend::cpu_device()
     };
-    let mut model = Kokoro::load(Path::new(&a[1]), &device).expect("load");
+    let mut model = mummu::init::tuning_first(|| Kokoro::load(Path::new(&a[1]), &device)).expect("load");
     // `KOKORO_VOCODER=default|variant`: force the vocoder either way
     // (otherwise Mummu's own choice); the variant brings its cleanup chain.
     match std::env::var("KOKORO_VOCODER").as_deref() {
         Ok("variant") => model.set_vocoder_variant(true).expect("variant"),
         Ok("default") => model.set_vocoder_variant(false).expect("default"),
         _ => {}
+    }
+    if std::env::var_os("KOKORO_RAW").is_some() {
+        model.set_post_processing(false);
     }
     let model = model;
     let voice = read_voice(Path::new(&a[2])).expect("voice");
@@ -63,7 +79,11 @@ fn main() {
     let (mut synth, mut audio, mut first, mut first_audio) = (0.0, 0.0, 0.0, 0.0);
     // `KOKORO_STREAM=N`: stream the vocoder, first window N steps.
     let stream: Option<usize> = std::env::var("KOKORO_STREAM").ok().map(|v| v.parse().expect("KOKORO_STREAM"));
-    for (i, ids) in lines[1..].iter().enumerate() {
+    let reps: usize = std::env::var("KOKORO_REPS").ok().map_or(1, |v| v.parse().expect("KOKORO_REPS"));
+    let seed: Option<u64> = std::env::var("KOKORO_SEED").ok().map(|v| v.parse().expect("KOKORO_SEED"));
+    let mut rows = vec![Row::default(); lines.len() - 1];
+    for (rep, (i, ids)) in (0..reps).flat_map(|r| lines[1..].iter().enumerate().map(move |l| (r, l))) {
+        let noise = Some(seed.unwrap_or(i as u64));
         let t = Instant::now();
         let mut first_chunk = None;
         let (s, tm) = match stream {
@@ -71,7 +91,7 @@ fn main() {
                 ids,
                 Kokoro::style_row(&voice, ids.len()),
                 speed,
-                Some(i as u64),
+                noise,
                 n,
                 |_| {
                     first_chunk.get_or_insert_with(|| t.elapsed().as_secs_f64());
@@ -81,12 +101,21 @@ fn main() {
                 ids,
                 Kokoro::style_row(&voice, ids.len()),
                 speed,
-                Some(i as u64),
+                noise,
             ),
         }
         .expect("synth");
         let dt = t.elapsed().as_secs_f64();
         let secs = s.pcm.len() as f64 / f64::from(SAMPLE_RATE);
+        if rep == 0 && let Some(d) = std::env::var_os("KOKORO_PCM_DIR") {
+            let bytes: Vec<u8> = s.pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(Path::new(&d).join(format!("s{i}.pcm.f32")), bytes).expect("write pcm");
+        }
+        let row = &mut rows[i];
+        (row.tokens, row.audio_s) = (ids.len(), secs);
+        row.secs.push(dt);
+        row.first_audio_s.push(first_chunk.unwrap_or(dt));
+        row.stages.push([tm.durations, tm.prosody, tm.vocoder]);
         // `KOKORO_WAV_DIR=dir`: save each sentence as `dir/s{i}.wav`.
         if let Some(d) = std::env::var_os("KOKORO_WAV_DIR") {
             write_wav(&Path::new(&d).join(format!("s{i}.wav")), &s.pcm);
@@ -98,7 +127,7 @@ fn main() {
             tm.prosody,
             tm.vocoder
         );
-        if i == 0 {
+        if i == 0 && rep == 0 {
             first = dt;
             first_audio = first_chunk.unwrap_or(dt);
         }
@@ -113,6 +142,25 @@ fn main() {
         peak_rss(),
         std::fs::read_to_string("/proc/loadavg").ok().and_then(|l| l.split_whitespace().next().map(str::to_string)).unwrap_or_default()
     );
+    let rss = peak_rss().split_whitespace().next().and_then(|v| v.parse::<u64>().ok()).map(|k| k / 1024);
+    println!(
+        "TTS_JSON {}",
+        serde_json::json!({
+            "engine": "mummu", "device": a[4], "vocoder": if model.vocoder_variant() { "variant" } else { "default" },
+            "load_s": load, "warm_s": warm, "peak_rss_mib": rss, "sentences": rows,
+        })
+    );
+}
+
+/// One sentence of the `TTS_JSON` line; a value per round.
+#[derive(Default, Clone, serde::Serialize)]
+struct Row {
+    tokens: usize,
+    audio_s: f64,
+    secs: Vec<f64>,
+    first_audio_s: Vec<f64>,
+    /// Durations, prosody + decoder, vocoder.
+    stages: Vec<[f64; 3]>,
 }
 
 /// `KOKORO_PIPELINE=N`: sentence i+1's front end runs on an N-thread pool

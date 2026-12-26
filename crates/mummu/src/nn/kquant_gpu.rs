@@ -32,6 +32,9 @@ use burn::backend::tensor::{FloatTensor, IntTensor};
 #[cfg(feature = "cuda")]
 use burn::backend::Cuda;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+use cubecl_environment::bytes::{AccessError, AccessPolicy, AllocationController, AllocationProperty, Bytes};
+use std::mem::MaybeUninit;
+use std::sync::Arc;
 
 use super::kquant::{KQuantWeight, Kind};
 
@@ -74,39 +77,42 @@ fn word(b: &[u8]) -> u32 {
     u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
-/// Q4_K/Q5_K's 6-bit scale and min of sub-block `j`.
-fn scale_min_k4(s: &[u8], j: usize) -> (u8, u8) {
-    if j < 4 {
-        (s[j] & 63, s[j + 4] & 63)
-    } else {
-        ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+/// Little-endian words of `b` into `to`, one for every four bytes.
+fn words_into(b: &[u8], to: &mut [u32]) {
+    debug_assert_eq!(b.len(), to.len() * 4);
+    for (w, b) in to.iter_mut().zip(b.as_chunks::<4>().0) {
+        *w = u32::from_le_bytes(*b);
     }
 }
 
-/// The device words of one file block.
-fn push_block(code: u32, b: &[u8], out: &mut Vec<u32>) {
+/// The device words of one file block, all of `to`. A model's upload and
+/// every expert that moves goes through here, so it is copies and a few
+/// operations on whole words.
+fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
     match code {
         0 | 1 => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.push(f16_bits_to_f32_bits(&b[2..4]));
-            let (mut sc, mut mn) = ([0u8; 8], [0u8; 8]);
-            for j in 0..8 {
-                (sc[j], mn[j]) = scale_min_k4(&b[4..16], j);
-            }
-            out.extend(sc.chunks(4).map(word));
-            out.extend(mn.chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            to[1] = f16_bits_to_f32_bits(&b[2..4]);
+            // Eight 6-bit scales and mins: four bytes' low bits each, the
+            // other halves' low 4 bits in the third word and their high 2 in
+            // the first two words' top bits.
+            let (a, m, low) = (word(&b[4..8]), word(&b[8..12]), word(&b[12..16]));
+            to[2] = a & 0x3F3F_3F3F;
+            to[3] = (low & 0x0F0F_0F0F) | ((a >> 2) & 0x3030_3030);
+            to[4] = m & 0x3F3F_3F3F;
+            to[5] = ((low >> 4) & 0x0F0F_0F0F) | ((m >> 2) & 0x3030_3030);
             // Q5_K: qh[32] then qs[128]; Q4_K: qs[128].
-            out.extend(b[16..].chunks(4).map(word));
+            words_into(&b[16..], &mut to[6..]);
         }
         2 => {
-            out.push(f16_bits_to_f32_bits(&b[208..210]));
-            out.extend(b[192..208].chunks(4).map(word)); // scales (i8 x16)
-            out.extend(b[128..192].chunks(4).map(word)); // qh
-            out.extend(b[0..128].chunks(4).map(word)); // ql
+            to[0] = f16_bits_to_f32_bits(&b[208..210]);
+            words_into(&b[192..208], &mut to[1..5]); // scales (i8 x16)
+            words_into(&b[128..192], &mut to[5..21]); // qh
+            words_into(&b[0..128], &mut to[21..]); // ql
         }
         _ => {
-            out.push(f16_bits_to_f32_bits(&b[0..2]));
-            out.extend(b[2..34].chunks(4).map(word));
+            to[0] = f16_bits_to_f32_bits(&b[0..2]);
+            words_into(&b[2..34], &mut to[1..]);
         }
     }
 }
@@ -124,8 +130,14 @@ pub struct GpuWeight {
 /// Device bytes of `w`'s blocks ([`GpuWeight::upload`]).
 #[must_use]
 pub fn device_bytes(w: &KQuantWeight) -> u64 {
-    let c = code(w.kind);
-    (w.out * w.inp / block_values(c) * block_words(c) * 4) as u64
+    blocks_bytes(w.kind, (w.out * w.inp) as u64)
+}
+
+/// Device bytes of `n` values in blocks of `kind`.
+#[must_use]
+pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
+    let c = code(kind);
+    n / block_values(c) as u64 * block_words(c) as u64 * 4
 }
 
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
@@ -147,22 +159,113 @@ fn rows_of(words: Vec<u32>, rows: usize, row: usize, device: &Device) -> Tensor<
     Tensor::<1, Int>::from_data(TensorData::new(words, [n]), (device, DType::U32)).reshape([rows, row])
 }
 
+/// Device words of a row of `w`.
+fn row_words(w: &KQuantWeight) -> usize {
+    let code = code(w.kind);
+    w.inp / block_values(code) * block_words(code)
+}
+
 /// The device words of equal weights `ws` back to back, and words per row.
 fn layout_words(ws: &[&KQuantWeight]) -> (Vec<u32>, usize) {
+    let row = row_words(ws[0]);
+    let mut words = vec![0u32; ws.len() * ws[0].out * row];
+    layout_into(ws, &mut words);
+    (words, row)
+}
+
+/// [`layout_words`] into `words`, which has room for exactly that.
+fn layout_into(ws: &[&KQuantWeight], words: &mut [u32]) {
     use rayon::prelude::*;
-    let w = ws[0];
+    let (w, row) = (ws[0], row_words(ws[0]));
     let code = code(w.kind);
-    let row = w.inp / block_values(code) * block_words(code);
     let row_bytes = w.inp / block_values(code) * w.kind.block_bytes();
-    let mut words = vec![0u32; ws.len() * w.out * row];
+    assert_eq!(words.len(), ws.len() * w.out * row, "room for the weights");
     words.par_chunks_mut(w.out * row).zip(ws.par_iter()).for_each(|(dst, w)| {
         dst.par_chunks_mut(row * 64).zip(w.raw().par_chunks(row_bytes * 64)).for_each(|(dst, src)| {
-            let mut v = Vec::with_capacity(dst.len());
-            src.chunks(w.kind.block_bytes()).for_each(|b| push_block(code, b, &mut v));
-            dst.copy_from_slice(&v);
+            let blocks = src.chunks_exact(w.kind.block_bytes());
+            dst.chunks_exact_mut(block_words(code)).zip(blocks).for_each(|(to, b)| lay_block(code, b, to));
         });
     });
-    (words, row)
+}
+
+/// Equal weights as the bytes of their device words, laid out when somebody
+/// reads them: the card's upload does, straight into the page-locked memory it
+/// copies from. Laid out before, they are copied once more on the way there,
+/// or, past 100 MB, sent from ordinary memory, which is slower still.
+struct Laid<W> {
+    ws: Vec<Arc<W>>,
+    /// Made only for a reader that wants to see them where they are.
+    words: std::sync::OnceLock<Vec<u32>>,
+}
+
+impl<W: AsRef<KQuantWeight> + Send + Sync + 'static> Laid<W> {
+    /// The words of `ws` as bytes to upload.
+    fn bytes(ws: Vec<Arc<W>>) -> Bytes {
+        let laid = Self { ws, words: std::sync::OnceLock::new() };
+        let len = laid.capacity();
+        // SAFETY: `memory` and `copy_into` give `capacity` initialized bytes.
+        unsafe { Bytes::from_controller(Box::new(laid), len) }
+    }
+
+    fn weights(&self) -> Vec<&KQuantWeight> {
+        self.ws.iter().map(|w| W::as_ref(w)).collect()
+    }
+
+    fn words(&self) -> &Vec<u32> {
+        self.words.get_or_init(|| layout_words(&self.weights()).0)
+    }
+}
+
+impl<W: AsRef<KQuantWeight> + Send + Sync + 'static> AllocationController for Laid<W> {
+    fn alloc_align(&self) -> usize {
+        align_of::<u32>()
+    }
+
+    /// Like a file's bytes, these are not in memory yet: an upload reads them
+    /// into its own, whatever their size.
+    fn property(&self) -> AllocationProperty {
+        AllocationProperty::File
+    }
+
+    fn capacity(&self) -> usize {
+        let w = W::as_ref(&self.ws[0]);
+        self.ws.len() * w.out * row_words(w) * size_of::<u32>()
+    }
+
+    unsafe fn memory_mut(&mut self, _: AccessPolicy) -> Result<&mut [MaybeUninit<u8>], AccessError> {
+        self.words();
+        let words = self.words.get_mut().expect("just made");
+        // SAFETY: any bytes are a u32, and the caller writes initialized ones.
+        Ok(unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), size_of_val(words.as_slice())) })
+    }
+
+    fn memory(&self, _: AccessPolicy) -> Result<&[MaybeUninit<u8>], AccessError> {
+        let words = self.words();
+        // SAFETY: initialized u32s, read as bytes for as long as `self` lives.
+        Ok(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words.as_slice())) })
+    }
+
+    unsafe fn copy_into(&self, buf: &mut [u8]) {
+        if let Some(words) = self.words.get() {
+            // SAFETY: u32s are bytes.
+            buf.copy_from_slice(unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words.as_slice())) });
+            return;
+        }
+        // SAFETY: any bytes are a u32.
+        let (before, words, after) = unsafe { buf.align_to_mut::<u32>() };
+        assert!(before.is_empty() && after.is_empty(), "an upload's memory is aligned to words");
+        // Threads of its own: this runs on the device's thread, and the
+        // shared ones may all be waiting for that.
+        static THREADS: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+            let n = std::thread::available_parallelism().map_or(1, usize::from).div_ceil(4).clamp(1, 8);
+            rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("upload-{i}")).build().ok()
+        });
+        let ws = self.weights();
+        match &*THREADS {
+            Some(pool) => pool.install(|| layout_into(&ws, words)),
+            None => layout_into(&ws, words),
+        }
+    }
 }
 
 impl GpuWeight {
@@ -248,10 +351,16 @@ impl GpuWeight {
         Some([Tensor::from_dispatch(q), Tensor::from_dispatch(k), Tensor::from_dispatch(v)])
     }
 
-    /// `silu(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
-    /// weights streamed once). `None` when the shapes differ.
+    /// `act(x · self) ⊙ (x · up)` in one kernel (one pass over `x`, both
+    /// weights streamed once). `None` when the shapes differ or no kernel has
+    /// the activation.
     #[must_use]
-    pub fn swiglu(&self, up: &Self, x: Tensor<2>) -> Option<Tensor<2>> {
+    pub fn swiglu(&self, up: &Self, x: Tensor<2>, act: crate::nn::Activation) -> Option<Tensor<2>> {
+        let act = match act {
+            crate::nn::Activation::Silu => 0u32,
+            crate::nn::Activation::GeluTanh => 1,
+            _ => return None,
+        };
         if (self.out, self.inp) != (up.out, up.inp) {
             return None;
         }
@@ -260,7 +369,7 @@ impl GpuWeight {
             x.into_dispatch(),
             self.w().into_dispatch(),
             up.w().into_dispatch(),
-            self.code | (up.code << 4),
+            self.code | (up.code << 4) | (act << 8),
             self.out,
         )))
     }
@@ -288,7 +397,7 @@ impl GpuWeight {
     /// half-precision prefill arm; only where auto's judge accepted it).
     #[must_use]
     pub fn half(&self, x: Tensor<2>) -> Tensor<2> {
-        let x = x.cast(burn::tensor::FloatDType::F32);
+        let x = x.cast(burn::tensor::FloatDType::F32).mul_scalar(1.0 / HALF_RANGE);
         Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_matmul_half(
             x.into_dispatch(),
             self.w().into_dispatch(),
@@ -310,7 +419,7 @@ impl GpuWeight {
     fn dequantized_by(&self, x: Tensor<2>, rows: usize) -> Tensor<2> {
         let x = x.cast(burn::tensor::FloatDType::F32);
         if self.out <= rows {
-            return x.matmul(self.dequantize_out_in().transpose());
+            return super::linear::product(x, self.dequantize_out_in().transpose());
         }
         let words = self.w();
         let ys = (0..self.out)
@@ -319,7 +428,7 @@ impl GpuWeight {
                 let r1 = (r0 + rows).min(self.out);
                 let part = words.clone().slice([r0..r1]);
                 let slab = Self { words: part, code: self.code, out: r1 - r0, inp: self.inp };
-                x.clone().matmul(slab.dequantize_out_in().transpose())
+                super::linear::product(x.clone(), slab.dequantize_out_in().transpose())
             })
             .collect();
         Tensor::cat(ys, 1)
@@ -370,6 +479,24 @@ impl GpuBank {
         }
     }
 
+    /// [`Self::upload`] for one batch of rows: in the memory a prompt works
+    /// in, given back after it, and not read back: a failed one fails the
+    /// batch, as any of its activations would.
+    ///
+    /// # Errors
+    /// Unequal weights.
+    pub(crate) fn lend<W: AsRef<KQuantWeight> + Send + Sync + 'static>(ws: Vec<Arc<W>>, device: &Device) -> Result<Arc<Self>, String> {
+        let f = W::as_ref(ws.first().ok_or("an empty bank")?);
+        let (kind, out, inp, row) = (f.kind, f.out, f.inp, row_words(f));
+        if ws.iter().map(|w| W::as_ref(w)).any(|w| (w.kind, w.out, w.inp) != (kind, out, inp)) {
+            return Err("experts of one row differ in kind or shape".into());
+        }
+        let rows = ws.len() * out;
+        let data = TensorData::from_bytes(Laid::bytes(ws), [rows * row], DType::U32);
+        let words = Tensor::<1, Int>::from_data(data, (device, DType::U32)).reshape([rows, row]);
+        Ok(std::sync::Arc::new(Self { words, code: code(kind), out, inp }))
+    }
+
     /// The bank's weights, each a zero-copy row view of it.
     #[must_use]
     pub fn members(&self) -> Vec<GpuWeight> {
@@ -391,12 +518,14 @@ impl GpuBank {
     ///
     /// # Errors
     /// `w` is not of the bank's kind and shape.
-    pub fn replace(&self, slot: usize, w: &KQuantWeight, device: &Device) -> Result<Tensor<1>, String> {
-        if (code(w.kind), w.out, w.inp) != (self.code, self.out, self.inp) || (slot + 1) * self.out > self.words.dims()[0] {
+    pub(crate) fn replace<W: AsRef<KQuantWeight> + Send + Sync + 'static>(&self, slot: usize, w: Arc<W>, device: &Device) -> Result<Tensor<1>, String> {
+        let f = W::as_ref(&w);
+        let (kind, out, inp, row) = (f.kind, f.out, f.inp, row_words(f));
+        if (code(kind), out, inp) != (self.code, self.out, self.inp) || (slot + 1) * self.out > self.words.dims()[0] {
             return Err("not of this bank's kind and shape".into());
         }
-        let (words, row) = layout_words(&[w]);
-        let new = rows_of(words, w.out, row, device);
+        let data = TensorData::from_bytes(Laid::bytes(vec![w]), [out * row], DType::U32);
+        let new = Tensor::<1, Int>::from_data(data, (device, DType::U32)).reshape([out, row]);
         Ok(write_rows(&self.words, new, slot * self.out))
     }
 
@@ -497,6 +626,12 @@ pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D
     y.reshape(dims)
 }
 
+/// The half-precision arm divides activations by this and multiplies the
+/// weights by it: the products are the same, and rows of a few million
+/// (a GELU gate's output reaches past f16's 65504) stay finite. A power
+/// of two rounds nothing.
+const HALF_RANGE: f32 = 64.0;
+
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),
 /// `code` its kind ([`code`]).
@@ -505,7 +640,8 @@ pub trait KQuantGpuOps: Backend {
     fn kq_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
     /// [`Self::kq_gemv`] `+ bias` (`[out]` f32) in the same kernel.
     fn kq_gemv_bias(x: FloatTensor<Self>, w: IntTensor<Self>, bias: FloatTensor<Self>, code: u32, n_out: usize) -> FloatTensor<Self>;
-    /// `silu(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4.
+    /// `act(x · gate) ⊙ (x · up)` in one kernel; `codes` = gate | up << 4 |
+    /// act << 8, act 0 silu and 1 GELU's tanh form.
     fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self>;
     /// [`GpuWeight::gemv3`]: `codes` = a | b << 4 | c << 8, bit `i` of `has`
     /// whether weight `i` has a bias, `outs` the three output widths.
@@ -547,14 +683,15 @@ pub trait KQuantGpuOps: Backend {
     #[allow(clippy::too_many_arguments)]
     fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self>;
     /// `x [m, inp] · wᵀ` → `[m, n_out]` f32 on the tensor cores: the
-    /// weight decoded to an f16 transient, `x` rounded to f16, products
-    /// accumulated and written in f32.
+    /// weight times [`HALF_RANGE`] decoded to an f16 transient, `x` (over the
+    /// same) rounded to f16, products accumulated and written in f32.
     fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
-mod cube_impl {
-    use super::{KQuantGpuOps, block_values, block_words};
+pub(super) mod cube_impl {
+    use crate::nn::GELU_TANH;
+    use super::{HALF_RANGE, KQuantGpuOps, block_values, block_words};
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
@@ -571,7 +708,7 @@ mod cube_impl {
     /// `pos[i]` within the block. 8 values for the 256-blocks (lane in
     /// 0..32), 4 for Q8_0 (lane in 0..8).
     #[cube]
-    fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
+    pub(in crate::nn) fn decode(w: &Tensor<u32>, blk: usize, t: usize, vals: &mut Array<f32>, pos: &mut Array<usize>, #[comptime] code: u32) {
         if comptime!(code == 0 || code == 1) {
             let d = f32::reinterpret(w[blk]);
             let dmin = f32::reinterpret(w[blk + 1]);
@@ -754,8 +891,9 @@ mod cube_impl {
     /// `out[m, row] = epi(Σ_k x[m, k] · w[row, k])`: one plane per row
     /// (`UNIT_POS_Y` within the workgroup), `CUBE_POS_Y` the row of `x`.
     /// `epi` 0: plain; 1: `+ aux[row]` (a bias); 2: SwiGLU,
-    /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`).
-    #[cube(launch)]
+    /// `silu(x·w) · (x·w2)` (gate and up in one pass over `x`); 5: the same
+    /// with GELU's tanh form.
+    #[cube(launch_unchecked)]
     fn kq_gemv_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
@@ -777,13 +915,13 @@ mod cube_impl {
         let mut acc2 = 0.0f32;
         if row < n_out {
             acc = row_dot::<N>(w, x, row, xrow, code, unroll);
-            if comptime!(epi == 2) {
+            if comptime!(epi == 2 || epi == 5) {
                 acc2 = row_dot::<N>(w2, x, row, xrow, code2, unroll);
             }
         }
         let total = plane_sum(acc);
         let mut total2 = 0.0f32;
-        if comptime!(epi == 2) {
+        if comptime!(epi == 2 || epi == 5) {
             total2 = plane_sum(acc2);
         }
         let out_row = m * out.stride(0);
@@ -795,12 +933,16 @@ mod cube_impl {
             if comptime!(epi == 2) {
                 y = total / (1.0f32 + f32::exp(-total)) * total2;
             }
+            if comptime!(epi == 5) {
+                let inner = (total + total * total * total * 0.044_715f32) * GELU_TANH;
+                y = 0.5f32 * total * (1.0f32 + f32::tanh(inner)) * total2;
+            }
             out[out_row + row] = y;
         }
     }
 
     /// [`KQuantGpuOps::kq_moe_route`]: one plane per router row.
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     fn moe_route_kernel(logits: &Tensor<f32>, out: &mut Tensor<f32>, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] norm: u32) {
         let r = usize::cast_from(CUBE_POS_X);
         let lane = usize::cast_from(UNIT_POS_X);
@@ -875,14 +1017,16 @@ mod cube_impl {
     }
 
     /// [`KQuantGpuOps::kq_moe_gemv`]: one plane per output row,
-    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4.
-    #[cube(launch)]
+    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4. A
+    /// choice made over NaNs is no expert: `last` is the bank's last.
+    #[cube(launch_unchecked)]
     fn kq_moe_kernel<N: Size>(
         w: &Tensor<u32>,
         w2: &Tensor<u32>,
         route: &Tensor<f32>,
         x: &Tensor<Vector<f32, N>>,
         out: &mut Tensor<f32>,
+        last: u32,
         #[comptime] code: u32,
         #[comptime] code2: u32,
         #[comptime] epi: u32,
@@ -898,7 +1042,7 @@ mod cube_impl {
         if comptime!(epi == 3) {
             let token = cy / kk;
             let slot = cy % kk;
-            let id = usize::cast_from(u32::cast_from(route[token * route.stride(0) + kk + slot]));
+            let id = usize::cast_from(u32::min(u32::cast_from(route[token * route.stride(0) + kk + slot]), last));
             let xrow = token * x.stride(0);
             let mut acc = 0.0f32;
             let mut acc2 = 0.0f32;
@@ -917,7 +1061,7 @@ mod cube_impl {
             let mut total = 0.0f32;
             #[unroll]
             for s in 0..kk {
-                let id = usize::cast_from(u32::cast_from(route[rr + kk + s]));
+                let id = usize::cast_from(u32::min(u32::cast_from(route[rr + kk + s]), last));
                 let wt = route[rr + s];
                 let mut acc = 0.0f32;
                 if row < n_out {
@@ -934,7 +1078,7 @@ mod cube_impl {
 
     /// Three GEMVs over one `x` at once: rows `0..na` are `a`'s, the next
     /// `b`'s, the rest `c`'s, one plane each as in [`kq_gemv_kernel`].
-    #[cube(launch)]
+    #[cube(launch_unchecked)]
     #[allow(clippy::too_many_arguments)]
     fn kq_gemv3_kernel<N: Size>(
         a: &Tensor<u32>,
@@ -985,13 +1129,15 @@ mod cube_impl {
     }
 
     /// One workgroup (256 units, 8 planes) per row of `x`.
-    #[cube(launch)]
-    fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32) {
-        let d = x.shape(1);
+    #[cube(launch_unchecked)]
+    fn rms_norm_kernel(x: &Tensor<f32>, gamma: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, d: u32, pitch: u32) {
+        // Sizes as arguments: a shape is read from the card's memory, one
+        // more wait before the first load.
+        let d = usize::cast_from(d);
         let r = usize::cast_from(CUBE_POS_X);
         let u = usize::cast_from(UNIT_POS_X);
-        let xr = r * x.stride(0);
-        let or = r * out.stride(0);
+        let xr = r * d;
+        let or = r * usize::cast_from(pitch);
         let mut acc = 0.0f32;
         let mut i = u;
         while i < d {
@@ -1092,8 +1238,8 @@ mod cube_impl {
         }
     }
 
-    /// [`kq_dequant_kernel`] writing f16 (the half-precision prefill arm's
-    /// weight transient).
+    /// [`kq_dequant_kernel`] writing f16 times [`HALF_RANGE`] (the
+    /// half-precision prefill arm's weight transient).
     #[cube(launch)]
     fn kq_dequant_half_kernel(w: &Tensor<u32>, out: &mut Tensor<half::f16>, #[comptime] code: u32) {
         let k_len = out.shape(1);
@@ -1115,7 +1261,7 @@ mod cube_impl {
             let base = row * pitch + b * bv;
             #[unroll]
             for i in 0..nv {
-                out[base + pos[i]] = half::f16::cast_from(vals[i]);
+                out[base + pos[i]] = half::f16::cast_from(vals[i] * HALF_RANGE);
             }
         }
     }
@@ -1151,12 +1297,10 @@ mod cube_impl {
             return c;
         }
         let (device, n_out, k_len, kinds, many) = key;
-        let shape = launch::Shape { kernel: "kq-gemv-v1", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
+        let shape = launch::Shape { kernel: "kq-gemv-v4", device, dims: [n_out, k_len, kinds as usize, many as usize, 0, 0, 0, 0] };
         let race = move |client: &ComputeClient<R>, t: &launch::Timer<'_>, run: &dyn Fn(u32)| {
             let configs = [1u32, 2, 4, 8].into_iter().flat_map(|r| [1u32, 2, 4].map(|u| r | (u << CFG_UNROLL_SHIFT))).flat_map(|c| [c, c | CFG_VEC4]);
-            let best = t.fastest(configs.map(|c| [c, 0, 0]), 6, &|c| run(c[0]), &|| {
-                let _ = cubecl::future::block_on(client.sync());
-            })?;
+            let best = t.fastest_queued(client, configs.map(|c| [c, 0, 0]), &|c| run(c[0]))?;
             let c = best.0[0];
             eprintln!(
                 "[mummu] k-quant gemv [{k_len} x {n_out}] kinds {kinds:#x}: {} rows/workgroup x {} blocks/step, x{} loads at {:.3} ms",
@@ -1180,6 +1324,22 @@ mod cube_impl {
     /// Allocates a launch's buffers and returns the launch over them.
     type MakeRun = Box<dyn Fn() -> Box<dyn Fn(u32)> + Send>;
 
+    /// The kernels here run without bounds checks, a `min` on 64 bits before
+    /// every load. Holds a launch's tensors against what it reads of them:
+    /// `rows` of `w` in blocks of `code` over rows of `x`.
+    fn check<R: CubeRuntime>(w: &CubeTensor<R>, code: u32, rows: usize, x: &CubeTensor<R>) {
+        let [m, inp] = x.meta.shape().dims::<2>();
+        let [have, row] = w.meta.shape().dims::<2>();
+        let (blocks, len) = (block_values(code), block_words(code));
+        assert!(m == 1 || x.meta.strides()[0] == inp, "x is contiguous");
+        assert!(have >= rows && inp % blocks == 0 && row >= inp / blocks * len, "{have} rows of {row} words for {rows} of {inp} values");
+    }
+
+    /// `n` values one behind the other.
+    fn check_row<R: CubeRuntime>(t: &CubeTensor<R>, n: usize) {
+        assert!(t.meta.shape().num_elements() >= n && t.meta.strides().last() == Some(&1), "{:?} for {n} values", t.meta);
+    }
+
     /// One [`kq_gemv_kernel`] launch: `x` contiguous.
     #[allow(clippy::too_many_arguments)]
     fn launch_gemv<R: CubeRuntime>(x: &CubeTensor<R>, w: &CubeTensor<R>, w2: &CubeTensor<R>, aux: &CubeTensor<R>, out: &CubeTensor<R>, codes: (u32, u32), epi: u32, config: u32) {
@@ -1195,22 +1355,31 @@ mod cube_impl {
         debug_assert_eq!(x.meta.strides()[0], k_len, "x is contiguous");
         let vs = if cfg_vec4(config) && k_len % 4 == 0 && x.meta.strides()[0] % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-        kq_gemv_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            w.clone().into_tensor_arg(),
-            w2.clone().into_tensor_arg(),
-            aux.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            codes.0,
-            codes.1,
-            epi,
-            rows,
-            unroll,
-        );
+        check(w, codes.0, n_out, x);
+        match epi {
+            1 => check_row(aux, n_out),
+            2 => check(w2, codes.1, n_out, x),
+            _ => {}
+        }
+        // SAFETY: just checked.
+        unsafe {
+            kq_gemv_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(cubes, u32::try_from(m).expect("m fits u32"), 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                w.clone().into_tensor_arg(),
+                w2.clone().into_tensor_arg(),
+                aux.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                codes.0,
+                codes.1,
+                epi,
+                rows,
+                unroll,
+            );
+        }
     }
 
     /// One GEMV with epilogue `epi` (see [`kq_gemv_kernel`]); `w2`/`aux`
@@ -1253,26 +1422,44 @@ mod cube_impl {
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let [a, b, c, ba, bb, bc] = w;
         let [oa, ob, oc] = outs;
-        kq_gemv3_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            a.clone().into_tensor_arg(),
-            b.clone().into_tensor_arg(),
-            c.clone().into_tensor_arg(),
-            ba.clone().into_tensor_arg(),
-            bb.clone().into_tensor_arg(),
-            bc.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            oa.clone().into_tensor_arg(),
-            ob.clone().into_tensor_arg(),
-            oc.clone().into_tensor_arg(),
-            [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
-            has,
-            rows,
-            unroll,
-        );
+        for (i, (w, code)) in [a, b, c].into_iter().zip([codes & 0xF, (codes >> 4) & 0xF, codes >> 8]).enumerate() {
+            let n = outs[i].meta.shape()[1];
+            check(w, code, n, x);
+            if has & (1 << i) != 0 {
+                check_row([ba, bb, bc][i], n);
+            }
+        }
+        // SAFETY: just checked.
+        unsafe {
+            kq_gemv3_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(u32::try_from(total.div_ceil(rows as usize)).expect("rows fit u32"), 1, 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                a.clone().into_tensor_arg(),
+                b.clone().into_tensor_arg(),
+                c.clone().into_tensor_arg(),
+                ba.clone().into_tensor_arg(),
+                bb.clone().into_tensor_arg(),
+                bc.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                oa.clone().into_tensor_arg(),
+                ob.clone().into_tensor_arg(),
+                oc.clone().into_tensor_arg(),
+                [codes & 0xF, (codes >> 4) & 0xF, codes >> 8],
+                has,
+                rows,
+                unroll,
+            );
+        }
+    }
+
+    /// [`launch_gemv3`] for [`crate::nn::framed_gpu`]: `rows` per workgroup,
+    /// `unroll` blocks per step.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::nn) fn launch_heads<R: CubeRuntime>(x: &CubeTensor<R>, w: &[CubeTensor<R>; 6], outs: &[CubeTensor<R>; 3], codes: [u32; 3], has: u32, rows: u32, unroll: u32, vec4: bool) {
+        let config = rows | (unroll << CFG_UNROLL_SHIFT) | if vec4 { CFG_VEC4 } else { 0 };
+        launch_gemv3(x, w, outs, codes[0] | (codes[1] << 4) | (codes[2] << 8), has, config);
     }
 
     /// One [`kq_moe_kernel`] launch.
@@ -1283,23 +1470,35 @@ mod cube_impl {
         let (rows, unroll) = (cfg_rows(config), cfg_unroll(config));
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
-        kq_moe_kernel::launch::<R>(
-            &x.client,
-            CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
-            CubeDim::new_2d(32, rows),
-            vs,
-            w.clone().into_tensor_arg(),
-            w2.clone().into_tensor_arg(),
-            route.clone().into_tensor_arg(),
-            x.clone().into_tensor_arg(),
-            out.clone().into_tensor_arg(),
-            codes & 0xF,
-            codes >> 4,
-            epi,
-            rows,
-            unroll,
-            u32::try_from(k).expect("k fits u32"),
-        );
+        // Every expert's rows; a choice past the last is read as the last.
+        let banks = if epi == 3 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
+        banks.iter().for_each(|(w, code)| check(w, *code, n_out, x));
+        let last = banks.iter().map(|(w, _)| w.meta.shape()[0] / n_out).min().expect("a bank") - 1;
+        let [tokens, wide] = route.meta.shape().dims::<2>();
+        // `epi` 3 answers a row per choice from one of `x` per token, 4 the reverse.
+        let (routed, xs) = if epi == 3 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
+        assert!(wide >= 2 * k && tokens >= routed && x.meta.shape()[0] >= xs, "{:?} for {rows_out} rows of {k} experts", route.meta);
+        // SAFETY: just checked.
+        unsafe {
+            kq_moe_kernel::launch_unchecked::<R>(
+                &x.client,
+                CubeCount::Static(cubes, u32::try_from(rows_out).expect("rows fit u32"), 1),
+                CubeDim::new_2d(32, rows),
+                vs,
+                w.clone().into_tensor_arg(),
+                w2.clone().into_tensor_arg(),
+                route.clone().into_tensor_arg(),
+                x.clone().into_tensor_arg(),
+                out.clone().into_tensor_arg(),
+                u32::try_from(last).expect("experts fit u32"),
+                codes & 0xF,
+                codes >> 4,
+                epi,
+                rows,
+                unroll,
+                u32::try_from(k).expect("k fits u32"),
+            );
+        }
     }
 
     impl<R: CubeRuntime> KQuantGpuOps for CubeBackend<R> {
@@ -1313,7 +1512,7 @@ mod cube_impl {
         }
 
         fn kq_swiglu(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, codes: u32, n_out: usize) -> FloatTensor<Self> {
-            gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4), 2, n_out)
+            gemv(x, &gate, Some(&up), None, (codes & 0xF, codes >> 4 & 0xF), if codes >> 8 == 1 { 5 } else { 2 }, n_out)
         }
 
         fn kq_gemv3(
@@ -1357,15 +1556,21 @@ mod cube_impl {
             let [r, d] = x.meta.shape().dims::<2>();
             let client = x.client.clone();
             let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([r, d]));
-            rms_norm_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
-                CubeDim::new_1d(256),
-                x.into_tensor_arg(),
-                gamma.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                eps,
-            );
+            assert_eq!(gamma.meta.shape().num_elements(), d, "a norm as wide as its rows");
+            // SAFETY: `x`, `out` `[r, d]` and `gamma [d]`, all the kernel reads.
+            unsafe {
+                rms_norm_kernel::launch_unchecked::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(r).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_1d(256),
+                    x.into_tensor_arg(),
+                    gamma.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    eps,
+                    u32::try_from(d).expect("width fits u32"),
+                    u32::try_from(out.meta.strides()[0]).expect("width fits u32"),
+                );
+            }
             out
         }
 
@@ -1374,16 +1579,20 @@ mod cube_impl {
             let [t, e] = logits.meta.shape().dims::<2>();
             let client = logits.client.clone();
             let out = empty_device::<R, f32>(client.clone(), logits.device.clone(), Shape::new([t, 2 * k]));
-            moe_route_kernel::launch::<R>(
-                &client,
-                CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
-                CubeDim::new_1d(32),
-                logits.into_tensor_arg(),
-                out.clone().into_tensor_arg(),
-                u32::try_from(e).expect("experts fit u32"),
-                u32::try_from(k).expect("k fits u32"),
-                norm,
-            );
+            assert!(k <= e, "{k} of {e} experts");
+            // SAFETY: rows of `e` logits and `2k` answers, all the kernel reads.
+            unsafe {
+                moe_route_kernel::launch_unchecked::<R>(
+                    &client,
+                    CubeCount::Static(u32::try_from(t).expect("rows fit u32"), 1, 1),
+                    CubeDim::new_1d(32),
+                    logits.into_tensor_arg(),
+                    out.clone().into_tensor_arg(),
+                    u32::try_from(e).expect("experts fit u32"),
+                    u32::try_from(k).expect("k fits u32"),
+                    norm,
+                );
+            }
             out
         }
 
@@ -1799,11 +2008,11 @@ mod fusion_impl {
 }
 
 #[cfg(all(test, feature = "cuda"))]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Random file blocks of `kind` with sane f16 headers.
-    pub(in crate::nn) fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
+    pub(crate) fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
@@ -1843,7 +2052,7 @@ pub(super) mod tests {
         let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs.clone(), [m, inp]), &device);
         let q = Tensor::<4>::random([1, 6, m, 32], burn::tensor::Distribution::Default, &device);
-        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, true).reshape([6 * m, 32]);
+        let attend = || attn_gpu::attention(q.clone(), q.clone(), q.clone(), 0.2, crate::nn::Sight::CAUSAL).reshape([6 * m, 32]);
         launch::race_later(true);
         let first = (host(site.forward(x.clone())), host(site.forward(x.clone().slice([0..1]))), host(attend()));
         assert!(launch::waiting(), "noted, not raced");
@@ -1896,6 +2105,22 @@ pub(super) mod tests {
         }
     }
 
+    /// Activations past f16's largest number keep their products.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_kquant_half_holds_activations_past_f16() {
+        let device = crate::backend::cuda_device();
+        let (m, out, inp) = (32, 72, 512);
+        let g = GpuWeight::upload(&random_weight(Kind::Q4K, out, inp, 5), &device);
+        let x = |by: f32| {
+            let xs: Vec<f32> = (0..m * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0 * by).collect();
+            Tensor::<2>::from_data(TensorData::new(xs, [m, inp]), &device)
+        };
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
+        let (small, large) = (read(g.half(x(1.0))), read(g.half(x(1_048_576.0))));
+        assert!(small.iter().zip(&large).all(|(a, b)| (a * 1_048_576.0 - b).abs() <= 1e-3 * b.abs().max(1e3)), "a scaled input is a scaled output");
+    }
+
     /// Dequantize is exact to the host's decode; the GEMV matches the
     /// host's dequantize-then-matmul to summation order.
     #[test]
@@ -1908,10 +2133,7 @@ pub(super) mod tests {
             let host = w.dequantize_out_in();
             let g = GpuWeight::upload(&w, &device);
             let back: Vec<u32> = g.w().into_data().convert::<u32>().try_into_vec().unwrap();
-            let mut want_words = Vec::new();
-            for b in w.raw().chunks(kind.block_bytes()) {
-                push_block(code(kind), b, &mut want_words);
-            }
+            let (want_words, _) = layout_words(&[&w]);
             // The device rows may be pitched: compare row by row.
             let rw = want_words.len() / out;
             let pitch = back.len() / out;
@@ -1971,13 +2193,18 @@ pub(super) mod tests {
             let yb: Vec<f32> = g.gemv_bias(x.clone(), Tensor::<1>::from_data(TensorData::new(bias.clone(), [out]), &device)).into_data().convert::<f32>().try_into_vec().unwrap();
             let up = random_weight(Kind::Q4K, out, inp, 99);
             let uh = up.dequantize_out_in();
-            let ys: Vec<f32> = g.swiglu(&GpuWeight::upload(&up, &device), x).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            let up = GpuWeight::upload(&up, &device);
+            let [ys, yg] = [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh].map(|act| -> Vec<f32> { g.swiglu(&up, x.clone(), act).unwrap().into_data().convert::<f32>().try_into_vec().unwrap() });
+            assert!(g.swiglu(&up, x, crate::nn::Activation::Gelu).is_none(), "the exact form has no kernel");
             for o in 0..out {
                 let want = dot(&host, o) + bias[o];
                 assert!((want - yb[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} bias [{o}] {want} vs {}", yb[o]);
                 let gv = dot(&host, o);
                 let want = gv / (1.0 + (-gv).exp()) * dot(&uh, o);
                 assert!((want - ys[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} swiglu [{o}] {want} vs {}", ys[o]);
+                let gelu = 0.5 * gv * (1.0 + (crate::nn::GELU_TANH * (gv + 0.044_715 * gv * gv * gv)).tanh());
+                let want = gelu * dot(&uh, o);
+                assert!((want - yg[o]).abs() <= 1e-3 * want.abs().max(1.0), "{kind:?} geglu [{o}] {want} vs {}", yg[o]);
             }
         }
     }
@@ -2018,7 +2245,7 @@ pub(super) mod tests {
             let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
             let mut want = vec![0f32; hidden];
             for (j, &i) in top.iter().enumerate() {
-                let act = g[i].swiglu(&u[i], x.clone()).unwrap();
+                let act = g[i].swiglu(&u[i], x.clone(), crate::nn::Activation::Silu).unwrap();
                 let yi: Vec<f32> = d[i].gemv(act).into_data().convert::<f32>().try_into_vec().unwrap();
                 for (w, v) in want.iter_mut().zip(&yi) {
                     *w += rv[j] * v;
@@ -2071,6 +2298,91 @@ pub(super) mod tests {
         let got: Vec<f32> = rms_norm(&m, x).into_data().convert::<f32>().try_into_vec().unwrap();
         for (a, b) in want.iter().zip(&got) {
             assert!((a - b).abs() <= 1e-5 * a.abs().max(1.0), "{a} vs {b}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    /// Weights laid out where an upload wants them are the words laid out
+    /// before it, for every kind of block, and so are they for a reader.
+    #[test]
+    fn weights_laid_out_on_the_way_are_the_same_words() {
+        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64)] {
+            let out = 130;
+            let ws: Vec<Arc<KQuantWeight>> = (0..3)
+                .map(|i| {
+                    let mut b = crate::nn::kquant::tests::blocks(kind, out, inp);
+                    b.rotate_left(i * kind.block_bytes());
+                    Arc::new(KQuantWeight::new(kind, out, inp, b).unwrap())
+                })
+                .collect();
+            let (want, _) = layout_words(&ws.iter().map(|w| &**w).collect::<Vec<_>>());
+            let want: Vec<u8> = want.iter().flat_map(|w| w.to_ne_bytes()).collect();
+            let laid = Laid::bytes(ws);
+            assert_eq!(laid.len(), want.len(), "{kind:?}");
+            let mut there = Bytes::from_elems(vec![0u32; want.len() / 4]);
+            laid.copy_into(&mut there);
+            assert!(there[..] == want[..], "{kind:?}: laid out on the way");
+            assert!(laid[..] == want[..], "{kind:?}: read where they are");
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    /// A sub-block's scale and min, byte by byte as the file format has them.
+    fn scale_min(s: &[u8], j: usize) -> (u8, u8) {
+        if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4)) }
+    }
+
+    #[test]
+    fn a_block_is_laid_out_as_the_kernels_read_it() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let code = code(kind);
+            let mut seed = 7u32;
+            let b: Vec<u8> = (0..kind.block_bytes())
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 24) as u8
+                })
+                .collect();
+            let words = |b: &[u8]| b.chunks(4).map(word).collect::<Vec<_>>();
+            let f = f16_bits_to_f32_bits;
+            let want: Vec<u32> = match code {
+                0 | 1 => {
+                    let (sc, mn): (Vec<u8>, Vec<u8>) = (0..8).map(|j| scale_min(&b[4..16], j)).unzip();
+                    [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
+                }
+                2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
+                _ => [vec![f(&b[0..2])], words(&b[2..34])].concat(),
+            };
+            let mut got = vec![0; block_words(code)];
+            lay_block(code, &b, &mut got);
+            assert_eq!(got, want, "{kind:?}");
+        }
+    }
+
+    /// `cargo test --release -- --ignored --nocapture how_fast_a_block`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_fast_a_block_is_laid_out() {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+            let (code, n) = (code(kind), 4096);
+            let b = vec![0x35u8; n * kind.block_bytes()];
+            let mut to = vec![0u32; n * block_words(code)];
+            let mut best = f64::MAX;
+            for _ in 0..200 {
+                let t = std::time::Instant::now();
+                to.chunks_exact_mut(block_words(code)).zip(b.chunks_exact(kind.block_bytes())).for_each(|(to, b)| lay_block(code, b, to));
+                best = best.min(t.elapsed().as_secs_f64());
+                std::hint::black_box(&mut to);
+            }
+            println!("{kind:?}: {:.1} GB/s on one thread", b.len() as f64 / best / 1e9);
         }
     }
 }
