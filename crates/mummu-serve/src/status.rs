@@ -89,14 +89,12 @@ pub struct HostMemory {
     pub total: u64,
 }
 
-/// Host memory, or `None` off linux.
+/// Host memory, or `None` off Linux and macOS.
 ///
 /// # Not available elsewhere
 ///
-/// Both readings come from `/proc`, which is a linux interface. Windows has
-/// `GlobalMemoryStatusEx` and macOS has `host_statistics64`, and neither is
-/// worth an FFI declaration here: the deployment this exists for is a linux
-/// container, and the desktop shell renders "RAM n/a" from the same `null`
+/// The readings come from `/proc`, on macOS from [`mummu::apple`]. Windows
+/// has `GlobalMemoryStatusEx`, which nobody reads here: the desktop shell renders "RAM n/a" from the same `null`
 /// the VRAM field already uses when nothing will say. An honest absence beats
 /// a number from a third code path nobody runs.
 #[must_use]
@@ -116,6 +114,14 @@ pub fn host_memory() -> Option<HostMemory> {
 /// every 5 seconds forever. Reading the file twice to get two numbers out of
 /// it would double that for nothing.
 fn meminfo() -> Option<(u64, u64)> {
+    #[cfg(target_vendor = "apple")]
+    return Some((mummu::apple::mem_available()?, mummu::apple::mem_total()?));
+    #[cfg(not(target_vendor = "apple"))]
+    proc_meminfo()
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn proc_meminfo() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let field = |name: &str| -> Option<u64> {
         text.lines()
@@ -139,6 +145,11 @@ pub fn mem_available_bytes() -> Option<u64> {
     meminfo().map(|(available, _)| available)
 }
 
+#[cfg(target_vendor = "apple")]
+fn rss_bytes() -> Option<u64> {
+    mummu::apple::mem_resident()
+}
+
 /// This process's resident set size in bytes.
 ///
 /// From `/proc/self/statm`, not `/proc/self/status`: statm is two numbers on
@@ -151,6 +162,7 @@ pub fn mem_available_bytes() -> Option<u64> {
 /// for. A hypothetical 16 KiB-page host would read 4x low — visible, wrong in
 /// the safe direction (it under-claims), and not worth an FFI call to
 /// `sysconf` to rule out.
+#[cfg(not(target_vendor = "apple"))]
 fn rss_bytes() -> Option<u64> {
     const PAGE: u64 = 4096;
     let text = std::fs::read_to_string("/proc/self/statm").ok()?;

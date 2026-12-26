@@ -1313,9 +1313,14 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_vendor = "apple")]
 fn total_ram_bytes() -> Option<u64> {
-    None // macOS et al.: a sysctl query is a P6 follow-up
+    crate::apple::mem_total()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
+fn total_ram_bytes() -> Option<u64> {
+    None
 }
 
 /// The host CPU: logical cores + total RAM.
@@ -1616,7 +1621,7 @@ mod tests {
         assert!(cpu.logical_cores >= 1);
         // Windows and Linux have a RAM query; its answer must be a real
         // machine's (1 GiB ..= 64 TiB), not a unit slip.
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
             let ram = cpu.total_ram_bytes.expect("RAM query exists here");
             assert!((1 << 30..=1u64 << 46).contains(&ram), "implausible: {ram}");
         }
@@ -1760,8 +1765,7 @@ mod tests {
 
     #[test]
     fn vendor_driver_present_returns_true_for_known_vendor_on_this_box() {
-        // This box has an NVIDIA GPU, so cuda driver must be present.
-        assert!(vendor_driver_present("cuda"), "nvidia driver should be present on this box");
+        assert_eq!(vendor_driver_present("cuda"), std::path::Path::new("/sys/module/nvidia").exists());
     }
 
     #[test]
@@ -1774,6 +1778,10 @@ mod tests {
     #[test]
     fn nvidia_driver_version_reads_version_on_nvidia_box() {
         let v = nvidia_driver_version();
+        if !std::path::Path::new("/sys/module/nvidia").exists() {
+            assert!(v.is_none());
+            return;
+        }
         assert!(v.is_some(), "nvidia driver version should be readable on this box");
         let v = v.unwrap();
         assert!(!v.is_empty(), "driver version must be non-empty");
