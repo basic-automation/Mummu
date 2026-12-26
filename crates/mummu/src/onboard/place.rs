@@ -2791,8 +2791,26 @@ mod tests {
         }
         let _ = Device::sync(&card);
         let after = reserved();
-        // Less is as good: what an earlier use left may go meanwhile.
-        assert!(after.0 <= before.0 && after.1 <= before.1, "no more of the card: {after:?}, before {before:?}");
+        // The pool for passing tensors is as large as it was. Beside the
+        // weights the other number counts what recordings hold, a few hundred
+        // bytes more or less from run to run: half of one expert is allowed,
+        // of the dozens that were sent.
+        let slack = pool.unit_device_bytes(0) / 2;
+        let more = |now: (Option<u64>, Option<u64>), was: (Option<u64>, Option<u64>)| now.0 > was.0 || now.1 > was.1.map(|b| b + slack);
+        println!("[mummu] card memory {before:?}, then {after:?}, half an expert is {slack} bytes");
+        assert!(!more(after, before), "no more of the card: {after:?}, before {before:?}, allowed {slack}");
+        // One expert left behind is seen.
+        {
+            let words = usize::try_from(pool.unit_device_bytes(0) / 4).expect("a toy's");
+            let left = crate::backend::persistent(&card, || {
+                let t = Tensor::<1>::from_data(TensorData::new(vec![1f32; words], [words]), &card);
+                let _ = Device::sync(&card);
+                t
+            });
+            let now = reserved();
+            assert!(more(now, after), "an expert left behind goes unseen: {now:?}, before {after:?}, allowed {slack}");
+            drop(left);
+        }
         // Whatever comes next finds nobody on the way.
         let there = with(g, |_, st| {
             assert!(st.fresh.sent.is_none());
