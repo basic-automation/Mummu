@@ -176,3 +176,31 @@ mod tests {
         assert!(busy2 >= busy + 5 && all2 - all >= busy2 - busy, "{busy} {busy2} of {all} {all2}");
     }
 }
+
+fn text(name: &std::ffi::CStr) -> Option<String> {
+    let mut v = [0u8; 128];
+    let mut len = v.len();
+    // SAFETY: `len` is the size of `v`; no more than that is written.
+    let r = unsafe { libc::sysctlbyname(name.as_ptr(), v.as_mut_ptr().cast(), &raw mut len, std::ptr::null_mut(), 0) };
+    let s = std::ffi::CStr::from_bytes_until_nul(&v).ok()?.to_str().ok()?.trim();
+    (r == 0 && !s.is_empty()).then(|| s.to_string())
+}
+
+/// The core types (the processor's family and the level's name, `Performance`
+/// or `Efficiency`) and what the processor calls itself, with the cores of
+/// each level.
+#[must_use]
+pub fn processor() -> Option<(Vec<String>, String)> {
+    let mut family = 0u32;
+    let mut len = size_of::<u32>();
+    // SAFETY: `family` and `len` are valid for the call.
+    let r = unsafe { libc::sysctlbyname(c"hw.cpufamily".as_ptr(), (&raw mut family).cast(), &raw mut len, std::ptr::null_mut(), 0) };
+    let name = text(c"machdep.cpu.brand_string")?;
+    let levels = [c"hw.perflevel0.name", c"hw.perflevel1.name", c"hw.perflevel2.name"].into_iter().map_while(text);
+    let mut types: Vec<String> = levels.map(|l| format!("Apple {family:#x} {l}")).collect();
+    if types.is_empty() {
+        types.push(format!("Apple {family:#x}"));
+    }
+    let cores: Vec<String> = crate::backend::core_tiers().iter().map(ToString::to_string).collect();
+    (r == 0 && family != 0).then(|| (types, format!("{name} {}", cores.join("+"))))
+}
