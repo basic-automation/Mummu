@@ -300,7 +300,7 @@ pub(crate) fn carry_over(dir: &Path) {
 }
 
 /// Plain values that end in a mark when they are to be raced again.
-const DRAFTS: [&str; 5] = ["decode-team-", "draft-steps-", "kv-cache-", "prompt-batch-", "specdec-"];
+const DRAFTS: [&str; 6] = ["decode-team-", "draft-steps-", "kv-cache-", "prompt-batch-", "prompt-piece-", "specdec-"];
 
 /// `v`, to be used until it has been raced here. `near`: the race may start
 /// from it.
@@ -360,7 +360,7 @@ fn kind(t: &str) -> Option<Kind> {
             (h, "-{cpu}") if h.starts_with("draft-steps-") => host(true, |v| words(v, |n| (1..=4096).contains(&n), &["busy", "team", "idle"])),
             (h, "-{cpu}") if h.starts_with("kv-cache-") => host(true, kv_cache),
             (h, t) if h.starts_with("prompt-batch-") && t.ends_with("-host-{cpu}") => host(true, |v| words(v, |n| (1..=1 << 20).contains(&n), &["busy"])),
-            (h, t) if h.starts_with("prompt-batch-") && t.ends_with(MACHINE) => card(true, |v| words(v, |n| (1..=1 << 20).contains(&n), &["busy"])),
+            (h, t) if h.starts_with("prompt-piece-") && t.ends_with(MACHINE) => card(true, |v| words(v, |n| (1..=1 << 20).contains(&n), &["busy"])),
             (h, t) if h.starts_with("onboard-static-") && t.ends_with(MACHINE) => card(false, |v| v == "0" || v.strip_prefix("1 ").is_some_and(loss)),
             // Not timed at all: how the layers were cut, for any hardware.
             (h, t) if h.starts_with("onboard-blocks-") && t.starts_with("-c") => host(true, permutation),
@@ -907,6 +907,7 @@ mod tests {
         assert!(!ok(&k, &picks(2, "0.5")) && !ok(&k, &picks(2, "-1")) && !ok(&k, &picks(9999, "0.0")) && !ok(&k, "7"));
         assert!(ok("threads-graph-v3-{weights}-{cpu}", "8 busy normal"));
         assert!(!ok("threads-graph-v3-{weights}-{cpu}", "0") && !ok("threads-graph-v3-{weights}-{cpu}", "99999999") && !ok("threads-graph-v3-{weights}-{cpu}", "8 x"));
+        assert!(ok("prompt-piece-v1-{weights}-2048-cuda-{machine}", "2048 busy") && !ok("prompt-piece-v1-{weights}-2048-cuda-{machine}", "0"));
         assert!(ok("kv-cache-v1-{weights}-{cpu}", &format!("{} 0", usize::MAX)) && !ok("kv-cache-v1-{weights}-{cpu}", "0 NaN"));
         assert!(ok("specdec-Graph1-DeviceFlexCpu-{cpu}-accept-{weights}", "2 0.01") && !ok("specdec-Graph1-DeviceFlexCpu-{cpu}-accept-{weights}", "2"));
         assert!(ok("onboard-blocks-v4-{weights}-c2-l0", "[1,0,2]") && !ok("onboard-blocks-v4-{weights}-c2-l0", "[1,1,2]") && !ok("onboard-blocks-v4-{weights}-c2-l0", "[1,3,2]"));
