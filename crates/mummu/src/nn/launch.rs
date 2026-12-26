@@ -190,7 +190,10 @@ impl<'a> Timer<'a> {
             times.push((c, self.three(c, &|| warm(c), &|| once(c), of)?));
         }
         let best = |t: &[(Config, Vec<f64>)]| t.iter().map(|(c, ms)| (*c, of(ms))).reduce(|a, b| if b.1 < a.1 { b } else { a });
-        let close = best(&times)?.1 * Self::CLOSE;
+        // Something else on the device can make a difference of two timings
+        // ([`queue::Plug::once`]) come out at nothing or below: then nothing is
+        // known yet about any of them, and all run again.
+        let close = Some(best(&times)?.1).filter(|ms| *ms > 0.0).map_or(f64::INFINITY, |ms| ms * Self::CLOSE);
         times.retain(|t| of(&t.1) <= close);
         if times.len() > 1 {
             for round in 1..=Self::ROUNDS {
@@ -249,6 +252,8 @@ pub(crate) mod queue {
 
     impl<R: Runtime> Plug<R> {
         const MOST: u32 = 1 << 24;
+        /// Runs in a batch where the kernel is as long as it gets.
+        const MOST_REPS: u32 = 1 << 12;
 
         pub(crate) fn new(client: &ComputeClient<R>) -> Self {
             let out = client.create_from_slice(f32::as_bytes(&[1.0]));
@@ -288,7 +293,7 @@ pub(crate) mod queue {
                 if submitted >= alone && !most {
                     // The device ran dry before the last one came.
                     self.steps.set(self.steps.get() * 2);
-                } else if runs < alone / 2.0 && !most {
+                } else if runs < alone / 2.0 && (!most || reps < Self::MOST_REPS) {
                     // Too short beside the kernel to be told from its noise.
                     self.reps.set(reps * 2);
                 } else {
