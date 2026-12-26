@@ -83,9 +83,53 @@ pub fn own_ticks() -> u64 {
     (us(r.ru_utime) + us(r.ru_stime)) * HZ / 1_000_000
 }
 
+/// `y[m, n] = x[m, k] · wᵀ`, `w` as `[n, k]`, by the system's matrix library:
+/// it uses the matrix unit of Apple chips, which no stable instruction set
+/// reaches. Rows of `y` are `stride` apart.
+///
+/// # Safety
+/// `y` must be valid for writes of `n` values at each of `m` rows, which
+/// nothing else touches meanwhile.
+pub(crate) unsafe fn product_into(x: &[f32], w: &[f32], [m, k, n]: [usize; 3], y: *mut f32, stride: usize) {
+    #[link(name = "Accelerate", kind = "framework")]
+    unsafe extern "C" {
+        #[allow(clippy::too_many_arguments)]
+        fn cblas_sgemm(order: i32, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32, a: *const f32, lda: i32, b: *const f32, ldb: i32, beta: f32, c: *mut f32, ldc: i32);
+    }
+    /// `CblasRowMajor`, `CblasNoTrans`, `CblasTrans`.
+    const ROWS: i32 = 101;
+    const AS_IS: i32 = 111;
+    const TURNED: i32 = 112;
+    assert!(x.len() >= m * k && w.len() >= n * k && stride >= n, "a product's shape");
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let i = |v: usize| i32::try_from(v).expect("a matrix side fits 31 bits");
+    // SAFETY: the lengths were checked; `y` is the caller's promise.
+    unsafe { cblas_sgemm(ROWS, AS_IS, TURNED, i(m), i(n), i(k), 1.0, x.as_ptr(), i(k), w.as_ptr(), i(k), 0.0, y, i(stride)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_product_writes_its_columns_and_no_others() {
+        for [m, k, n] in [[1, 1, 1], [3, 256, 64], [70, 33, 5]] {
+            let v = |n: usize, s: f32| -> Vec<f32> { (0..n).map(|i| (i as f32 * s).sin()).collect() };
+            let (x, w, stride) = (v(m * k, 0.7), v(n * k, 0.3), n + 2);
+            let mut y = vec![9f32; m * stride];
+            // SAFETY: `y` holds `m` rows of `stride` values, and is ours.
+            unsafe { product_into(&x, &w, [m, k, n], y.as_mut_ptr().add(1), stride) };
+            for (r, row) in y.chunks(stride).enumerate() {
+                assert!(row[0] == 9.0 && row[n + 1] == 9.0, "a neighbour was overwritten");
+                for c in 0..n {
+                    let want: f64 = (0..k).map(|i| f64::from(x[r * k + i]) * f64::from(w[c * k + i])).sum();
+                    assert!((f64::from(row[c + 1]) - want).abs() < 1e-4, "{m} {k} {n} at {r} {c}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn memory_readings_fit_the_machine() {
