@@ -1172,7 +1172,7 @@ impl Graph {
                     let l = y.dims()[0];
                     y.reshape([1, 1, l])
                 }
-                Block::Transpose => arg(0).swap_dims(1, 2),
+                Block::Transpose => crate::nn::conv::time_major(arg(0)),
                 Block::PosSlice(table) => {
                     let x = arg(0);
                     let t = x.dims()[1];

@@ -421,6 +421,22 @@ fn pad_dim(x: Tensor<3>, dim: usize, l: usize, r: usize) -> Tensor<3> {
     Tensor::cat(parts, dim)
 }
 
+/// `x [b, c, t]` → `[b, t, c]`, fit to be multiplied. On an accelerator a
+/// transposed view keeps rows of `t` values in memory. The backend's tuner
+/// may pick a matrix kernel that copies rows by 16 bytes, which then refuses
+/// rows that do not fill them (cubecl 0.11.0-pre.3; Kokoro on CUDA,
+/// 2026-12-24). A `t` that does not fill 16 bytes is laid out anew.
+pub(crate) fn time_major(x: Tensor<3>) -> Tensor<3> {
+    let [b, c, t] = x.dims();
+    let (device, dtype) = (x.device(), x.dtype());
+    let y = x.swap_dims(1, 2);
+    if crate::backend::is_flex(&device) || t * dtype.size() % 16 == 0 {
+        return y;
+    }
+    // A concatenation is the one view-free copy every backend makes.
+    Tensor::cat(vec![y, Tensor::<3>::zeros([b, 1, c], (&device, dtype))], 1).narrow(1, 0, t)
+}
+
 /// The shifted-GEMM conv: `x [b, ci, t]` → `[b, co, n]`, padded `(l, r)`.
 fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l, r): (usize, usize)) -> Tensor<3> {
     let [b, ci, t] = x.dims();
@@ -458,7 +474,7 @@ fn run(x: Tensor<3>, taps: &Taps, bias: Option<&Tensor<1>>, spec: &ConvSpec, (l,
         Taps::Dense { taps, groups } => {
             let cig = ci / groups;
             // Time-major, padded: tap j's rows are a contiguous run.
-            let xp = pad_dim(x.swap_dims(1, 2), 1, l, r + tp - padded);
+            let xp = pad_dim(time_major(x), 1, l, r + tp - padded);
             let ys: Vec<Tensor<3>> = (0..b)
                 .map(|bi| {
                     let xb = xp.clone().narrow(0, bi, 1).reshape([tp / s, s * ci]);
@@ -1251,6 +1267,44 @@ mod general_tests {
                 }
             }
         }
+    }
+
+    /// Whatever matrix kernel the tuner picks must run every length, whether
+    /// or not its rows fill 16 bytes (Kokoro crashed on CUDA at 161 frames,
+    /// 2026-12-24).
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_convs_run_every_length() {
+        let (ci, co, k) = (256, 256, 3);
+        let spec = ConvSpec::new(k).with_pad(Pad::Same);
+        let w = t3(&rand(co * ci * k, 5), [co, ci, k]);
+        let up = t3(&rand(ci * 64 * 10, 6), [ci, 64, 10]);
+        let card = crate::backend::cuda_device();
+        let (a, b) = (Conv::new(w.clone(), None, spec), Conv::new(w.to_device(&card), None, spec));
+        let (ua, ub) = (ConvT::new(up.clone(), None, 5, 2, 1, 1), ConvT::new(up.to_device(&card), None, 5, 2, 1, 1));
+        // The card may round both factors to 16 bits: half a unit in the last
+        // place each, over ci·k products of mean size 1/4. Wrong rows are off by ~10.
+        let limit = (ci * k) as f32 / 4.0 * 2.0 * 2.0f32.powi(-11);
+        let close = |what: &str, t: usize, p: Tensor<3>, q: Tensor<3>| {
+            assert_eq!(p.dims(), q.dims(), "{what}, {t} steps");
+            let (p, q) = (vec3(p), vec3(q));
+            let worst = p.iter().zip(&q).map(|(p, q)| (p - q).abs()).fold(0.0, f32::max);
+            let rms = (p.iter().zip(&q).map(|(p, q)| (p - q).powi(2)).sum::<f32>() / p.len() as f32).sqrt();
+            eprintln!("{what}, {t} steps: worst error {worst:.2e}, rms {rms:.2e}");
+            assert!(worst < limit, "{what}, {t} steps: off by {worst}, limit {limit}");
+        };
+        for t in [160, 161, 162, 163, 511, 512] {
+            let x = t3(&rand(ci * t, t as u64), [1, ci, t]);
+            let y = x.clone().to_device(&card);
+            close("conv", t, a.forward(x.clone()), b.forward(y.clone()));
+            close("transposed conv", t, ua.forward(x), ub.forward(y));
+        }
+        // The very shape that crashed: one tap, 514 to 1024 channels, 161 steps.
+        let (ci, co, t) = (514, 1024, 161);
+        let w = t3(&rand(co * ci, 7), [co, ci, 1]);
+        let x = t3(&rand(ci * t, 8), [1, ci, t]);
+        let (a, b) = (Conv::new(w.clone(), None, ConvSpec::new(1)), Conv::new(w.to_device(&card), None, ConvSpec::new(1)));
+        close("one-tap conv", t, a.forward(x.clone()), b.forward(x.to_device(&card)));
     }
 
     #[test]
