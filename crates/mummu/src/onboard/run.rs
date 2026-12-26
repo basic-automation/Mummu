@@ -1572,7 +1572,7 @@ impl Graph {
                 let table = self.embed_weight();
                 let out = rows.device();
                 let td = table.device();
-                rows.to_device(&td).matmul(table.swap_dims(0, 1)).to_device(&out)
+                crate::nn::product(rows.to_device(&td), table.swap_dims(0, 1)).to_device(&out)
             }
         }
     }
@@ -1691,12 +1691,12 @@ impl Graph {
             .expect("head_rows: the graph has no head");
         let logits = match head {
             // burn's Linear stores [d_in, d_out] = [hidden, vocab].
-            Head::Linear(l) => hidden.matmul(l.weight.val().select(1, idx)),
+            Head::Linear(l) => crate::nn::product(hidden, l.weight.val().select(1, idx)),
             Head::Tied => {
                 let table = self.embed_weight();
                 let (out, td) = (hidden.device(), table.device());
                 let idx = idx.to_device(&td);
-                hidden.to_device(&td).matmul(table.select(0, idx).swap_dims(0, 1)).to_device(&out)
+                crate::nn::product(hidden.to_device(&td), table.select(0, idx).swap_dims(0, 1)).to_device(&out)
             }
         };
         crate::nn::soft_cap(logits, self.logit_cap)

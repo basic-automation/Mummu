@@ -419,7 +419,7 @@ impl DeviceConsts {
             "Hadamard block {n} does not divide activation width {width}"
         );
         let rows = dims.iter().product::<usize>() / n;
-        x.reshape([rows, n]).matmul(self.h.clone()).reshape(dims)
+        super::linear::product(x.reshape([rows, n]), self.h.clone()).reshape(dims)
     }
 
     /// The fold's input-side transform: signs, then the blockwise

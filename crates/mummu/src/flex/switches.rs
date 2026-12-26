@@ -381,6 +381,8 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
 /// pick the f16 tensor-core arm, 2 its f16 sums, 3 the integer one as well.
+/// From 1 on the backend's tuner may also round a float product's factors
+/// ([`crate::nn::full_gpu`]).
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);

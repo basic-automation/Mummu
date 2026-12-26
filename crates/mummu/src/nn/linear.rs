@@ -128,6 +128,8 @@ pub fn project(x: Tensor<2>, weight: Tensor<2>) -> Tensor<2> {
 /// to the next 16 bytes: added to both factors they change nothing, and the
 /// added columns of the result are cut off. A transposed view keeps the rows
 /// it had: [`super::conv::time_major`] lays those out.
+///
+/// An f32 product stays f32 there ([`super::full_gpu`]).
 pub(crate) fn product<const D: usize>(x: Tensor<D>, w: Tensor<D>) -> Tensor<D> {
     if crate::backend::is_flex(&x.device()) || matches!(w.dtype(), DType::QFloat(_)) {
         return x.matmul(w);
@@ -140,7 +142,8 @@ fn padded_product<const D: usize>(x: Tensor<D>, w: Tensor<D>) -> Tensor<D> {
     let wide = |n: usize, t: &Tensor<D>| n.next_multiple_of((16 / t.dtype().size()).max(1));
     let (k, n) = (w.dims()[D - 2], w.dims()[D - 1]);
     let (kp, np) = (wide(k, &x), wide(n, &w));
-    let y = zeros_after(x, D - 1, kp - k).matmul(zeros_after(zeros_after(w, D - 2, kp - k), D - 1, np - n));
+    let (x, w) = (zeros_after(x, D - 1, kp - k), zeros_after(zeros_after(w, D - 2, kp - k), D - 1, np - n));
+    let y = if super::full_gpu::applies(&x, &w) { super::full_gpu::product(x, w) } else { x.matmul(w) };
     if np == n { y } else { y.narrow(D - 1, 0, n) }
 }
 

@@ -58,5 +58,17 @@ fn main() {
         for &n in &lens {
             println!("{pass} n {n}: ttft {:.1} ms", ttft(n));
         }
+        // A step of the same driver: 65 tokens less the first.
+        let (p, t) = (synth(lens[0]), Instant::now());
+        let (mut n, mut first) = (0, 0.0);
+        rt.block_on(mummu::capture::generate_auto(&g, &p, 65, &mummu::decode::SamplerOptions::greedy(), &dev, |_| {
+            n += 1;
+            if n == 1 {
+                first = t.elapsed().as_secs_f64();
+            }
+            std::ops::ControlFlow::Continue(())
+        }, None))
+        .expect("generate_auto");
+        println!("{pass} decode: {:.2} ms a token over {n}", (t.elapsed().as_secs_f64() - first) * 1e3 / f64::from((n - 1).max(1)));
     }
 }

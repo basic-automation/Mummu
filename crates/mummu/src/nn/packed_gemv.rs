@@ -198,7 +198,7 @@ fn kblock_matmul(x: &Tensor<2>, w: &Tensor<2>, m: usize) -> Tensor<2> {
                     count,
                 ),
             );
-            x.clone().matmul(wf)
+            super::linear::product(x.clone(), wf)
         })
         .collect();
     if parts.len() == 1 {
@@ -322,7 +322,7 @@ pub fn project_ranges(x: Tensor<2>, w: &Tensor<2>, ranges: &[std::ops::Range<usi
     };
     let parts: Vec<Tensor<2>> = ranges.iter().map(|r| wf.clone().narrow(axis, r.start, r.len())).collect();
     let wsel = if parts.len() == 1 { parts.into_iter().next().expect("one range") } else { Tensor::cat(parts, axis) };
-    x.matmul(wsel)
+    super::linear::product(x, wsel)
 }
 
 /// [`project_ranges`] against a `Param`: a native k-quant site

@@ -196,7 +196,7 @@ fn vector(f: &GgufFile, name: &str, n: usize, device: &Device) -> Result<Tensor<
 /// `y = x · Wᵀ + b` for `[tokens, in] · [out, in]ᵀ`.
 fn linear(x: Tensor<2>, w: &Tensor<2>, b: &Tensor<1>) -> Tensor<2> {
     let out = w.dims()[0];
-    x.matmul(w.clone().swap_dims(0, 1)) + b.clone().reshape([1, out])
+    crate::nn::product(x, w.clone().swap_dims(0, 1)) + b.clone().reshape([1, out])
 }
 
 /// `from * (1 - w) + to * w`, as two products and a sum.

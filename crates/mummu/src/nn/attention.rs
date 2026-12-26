@@ -819,10 +819,7 @@ impl GqaAttention {
         // The f32 island, as in `forward`; the mask `[b, 1, 1, len]`
         // broadcasts over the kv heads and their groups.
         let scale = 1.0 / f32_from_usize(hd).sqrt();
-        let scores = query
-            .cast(DType::F32)
-            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale);
+        let scores = super::linear::product(query.cast(DType::F32), keys.cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale);
         let scores = soft_cap(scores, self.score_cap).add(step.mask.get().cast(DType::F32));
         let probs = activation::softmax(scores, 3).cast(ambient);
         super::linear::product(probs, values.cast(ambient)).reshape([b, 1, nh, hd])
@@ -873,10 +870,7 @@ impl GqaAttention {
         let keys = repeat_kv(k_all, group);
         let values = repeat_kv(v_all, group).cast(ambient);
         let scale = 1.0 / f32_from_usize(hd).sqrt();
-        let mut scores = query
-            .cast(DType::F32)
-            .matmul(keys.cast(DType::F32).swap_dims(2, 3))
-            .mul_scalar(scale);
+        let mut scores = super::linear::product(query.cast(DType::F32), keys.cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale);
         scores = soft_cap(scores, self.score_cap);
         if let Some(mask) = mask {
             scores = scores.add(mask.clone().cast(DType::F32));
@@ -958,7 +952,7 @@ const SCORE_BUDGET_BYTES: usize = 64 << 20;
 /// most [`SCORE_BUDGET_BYTES`] of scores each.
 fn attend_scaled(query: Tensor<4>, keys: Tensor<4>, values: Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, cap: Option<f32>, ambient: DType) -> Tensor<4> {
     let one = |q: Tensor<4>, m: Option<Tensor<4>>| {
-        let mut scores = soft_cap(q.cast(DType::F32).matmul(keys.clone().cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale), cap);
+        let mut scores = soft_cap(super::linear::product(q.cast(DType::F32), keys.clone().cast(DType::F32).swap_dims(2, 3)).mul_scalar(scale), cap);
         if let Some(m) = m {
             scores = scores.add(m.cast(DType::F32));
         }
@@ -1009,7 +1003,8 @@ impl Call {
 
     fn materialised(&self) -> Tensor<4> {
         let group = self.query.dims()[1] / self.keys.dims()[1];
-        materialised(self.query.clone(), self.keys.clone(), self.values.clone(), self.mask.as_ref(), self.scale, self.sight.cap, group, self.query.dtype())
+        // In f32 whatever this model's judge allows: the pick is every model's.
+        crate::flex::switches::scoped(None, || materialised(self.query.clone(), self.keys.clone(), self.values.clone(), self.mask.as_ref(), self.scale, self.sight.cap, group, self.query.dtype()))
     }
 
     /// Milliseconds of `f` as `config` (see [`Timer::time`]).
@@ -1071,7 +1066,7 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
     if crate::flex::switches::half_prefill_forced() {
         return true;
     }
-    let shape = path_shape("attention-mma-v2", query, k_all, mask.is_some(), sight);
+    let shape = path_shape("attention-mma-v3", query, k_all, mask.is_some(), sight);
     path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), false, |c, t| {
         let exact_fused = fused_wins(&c.query, &c.keys, &c.values, c.mask.as_ref(), c.scale, c.sight);
         // NaN or overflow anywhere makes the f32 sum non-finite.
@@ -1095,13 +1090,12 @@ fn mma_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Optio
 /// attention, and it is one kernel to compile where the other path is several
 /// matmuls to tune.
 fn fused_wins(query: &Tensor<4>, k_all: &Tensor<4>, v_all: &Tensor<4>, mask: Option<&Tensor<4>>, scale: f32, sight: Sight) -> bool {
-    let shape = path_shape("attention-path-v1", query, k_all, mask.is_some(), sight);
+    let shape = path_shape("attention-path-v2", query, k_all, mask.is_some(), sight);
     path_wins(&shape, (query, k_all, v_all, mask), (scale, sight), true, |c, t| {
         // Quality first, judged against an exact (f64, host) reference on
         // sampled rows: the fused path races only if it is as good as or
         // better than the materialised path on those rows. (The materialised
-        // path is not the reference: its CUDA matmuls may run TF32, which on
-        // large attention logits moves outputs by percent.)
+        // path is not the reference: each of the two rounds in its own way.)
         let (mat_out, fused_out) = (c.materialised(), c.fused().cast(c.query.dtype()));
         let (err_f, err_m) = sampled_errors(&c.query, &c.keys, &c.values, &fused_out, &mat_out, c.scale, c.sight);
         let d = path_shape("", &c.query, &c.keys, c.mask.is_some(), c.sight).dims;
