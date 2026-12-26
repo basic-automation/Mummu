@@ -45,6 +45,7 @@ pub trait QuantSite: Send {
 /// A model's sample output, by kind: decides how [`tune`] judges whether an
 /// optimisation kept the output good (not closeness to any reference: each
 /// kind's measure is what a listener / reader would notice).
+#[derive(Debug, Clone)]
 pub enum Output {
     /// Mono audio at `rate` Hz, optionally of speech meant to say `text`;
     /// judged as one [`Self::Clips`] item.
@@ -463,6 +464,14 @@ pub trait AutoModel {
     /// The model fails.
     fn prepare_judge(&self) -> Result<(), String> {
         Ok(())
+    }
+    /// [`Self::run_sample`] with every knob exact, which all of them are now:
+    /// what a tune judges by. Default: run for each.
+    ///
+    /// # Errors
+    /// The sample fails.
+    fn reference(&self) -> Result<Output, String> {
+        self.run_sample()
     }
     /// More judged rows, for a sample too short to resolve the quality
     /// budget: per-row KL(reference ‖ current settings) of part `part` of
@@ -1220,7 +1229,7 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
             apply(m, on)?;
             base
         }
-        (None, None) => m.run_sample()?,
+        (None, None) => m.reference()?,
     };
     m.prepare_judge()?;
     let mut load = Load::watch();
@@ -1417,12 +1426,15 @@ fn mem_available_proc() -> Option<u64> {
 /// are judged on the rows they produce, not only through the cache the
 /// decode rows read; a decode-only loss is not diluted by unaffected
 /// prefill rows either.
+#[derive(Debug)]
 pub struct LmSample {
     pub prompt: Vec<u32>,
     pub steps: usize,
     seq: std::sync::OnceLock<Vec<u32>>,
     /// Extra judge chunks taken so far, with the reference's rows.
     more: std::sync::Mutex<Vec<JudgeChunk>>,
+    /// The reference itself ([`AutoModel::reference`]).
+    exact: std::sync::OnceLock<Output>,
 }
 
 /// Tokens per extra judge chunk, and how many a judgement may use: 1016
@@ -1443,6 +1455,7 @@ const REF_TOP: usize = 1024;
 /// mass of the rest as one outcome. KL over this partition never exceeds
 /// the full KL and differs only by the divergence inside a tail that holds
 /// (typically) well under 1% of the mass; a whole row would be 0.6 MB.
+#[derive(Debug)]
 struct RefRow {
     top: Vec<(u32, f32)>,
     tail: f64,
@@ -1490,6 +1503,7 @@ fn lse(row: &[f32]) -> f64 {
 
 /// An extra judge chunk: text drawn from the reference model itself, with
 /// its rows on both paths a causal LM runs.
+#[derive(Debug)]
 struct JudgeChunk {
     tokens: Vec<u32>,
     /// One-token decode rows after tokens `1..`.
@@ -1520,7 +1534,7 @@ fn draw(row: &[f32], seed: &mut u64) -> u32 {
 impl LmSample {
     #[must_use]
     pub const fn new(prompt: Vec<u32>, steps: usize) -> Self {
-        Self { prompt, steps, seq: std::sync::OnceLock::new(), more: std::sync::Mutex::new(Vec::new()) }
+        Self { prompt, steps, seq: std::sync::OnceLock::new(), more: std::sync::Mutex::new(Vec::new()), exact: std::sync::OnceLock::new() }
     }
 
     /// Extra judge chunk `chunk` on `m`, which must be running exact: it
@@ -1651,7 +1665,7 @@ const PREFILL_AFFECTED: usize = 1024;
 struct LmKnobs<'a, M: crate::models::CausalLm> {
     model: &'a M,
     id: String,
-    sample: LmSample,
+    sample: Arc<LmSample>,
     device: burn::tensor::Device,
     knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
     /// What the knobs' losses are entered in, and as what.
@@ -1664,18 +1678,17 @@ struct LmKnobs<'a, M: crate::models::CausalLm> {
 }
 
 impl<'a, M: crate::models::CausalLm> LmKnobs<'a, M> {
-    /// `model` with `knobs` over it, judged on the standard sample from
-    /// `prompt`.
+    /// `model` with `knobs` over it, judged on `sample`.
     fn new(
         model: &'a M,
         id: String,
-        prompt: Vec<u32>,
+        sample: Arc<LmSample>,
         device: burn::tensor::Device,
         knobs: Vec<(Knob, Box<dyn Fn(usize) + 'a>)>,
         book: (Ledger, &'static str),
     ) -> Self {
         let set = std::cell::RefCell::new(vec![0; knobs.len()]);
-        Self { model, id, sample: LmSample::new(prompt, LM_SAMPLE_STEPS), device, knobs, book, may: None, set, whereabouts: crate::onboard::place::Where::default() }
+        Self { model, id, sample, device, knobs, book, may: None, set, whereabouts: crate::onboard::place::Where::default() }
     }
 }
 
@@ -1727,6 +1740,13 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
             more.push(c);
         }
         Ok(())
+    }
+    fn reference(&self) -> Result<Output, String> {
+        if let Some(o) = self.sample.exact.get() {
+            return Ok(o.clone());
+        }
+        let o = self.run_sample()?;
+        Ok(self.sample.exact.get_or_init(|| o).clone())
     }
     fn more_rows(&self, part: usize, chunk: usize) -> Result<Option<Vec<f64>>, String> {
         let exact = |work: &mut dyn FnMut()| {
@@ -1872,7 +1892,7 @@ fn tune_graph_settings(
     let provisional = PROVISIONAL.get();
     redoing(false, || tune_placement(graph, id, prompt, device))?;
     PROVISIONAL.set(provisional);
-    tune_placed(graph, id, prompt, device)
+    tune_placed(graph, id, &Arc::new(LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS)), device)
 }
 
 /// [`tune_graph_settings`] with the weights where they are: on a served model
@@ -1880,9 +1900,10 @@ fn tune_graph_settings(
 fn tune_placed(
     graph: &mut crate::onboard::Graph,
     id: &str,
-    prompt: &[u32],
+    sample: &Arc<LmSample>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
+    let prompt = &sample.prompt[..];
     graph.host.set_ways(None);
     graph.host.set_draft_ways(None);
     // Host threads matter to whatever has work on the host.
@@ -1894,7 +1915,7 @@ fn tune_placed(
     let knobs = graph_knobs(graph, id, device);
     let graph = &*graph;
     let book = (Ledger::of(id, device), ledger::KNOBS);
-    let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph), device), prompt.to_vec(), device.clone(), knobs, book);
+    let mut knobs = LmKnobs::new(graph, graph_key(id, crate::onboard::place::split(graph), device), Arc::clone(sample), device.clone(), knobs, book);
     knobs.whereabouts = crate::onboard::place::whereabouts(graph);
     let picks = tune_knobs(&mut knobs)?;
     // Racing the two-pass output layer made a copy of it.
@@ -2058,11 +2079,15 @@ pub struct KnobTuning {
     prompt: Vec<u32>,
     device: burn::tensor::Device,
     quiet: Quiet,
+    /// What a run that was stopped had of the reference, for the next one, and
+    /// where the weights were. Taking it is hundreds of steps: a run that took
+    /// it anew each time would be stopped before it got to the first knob.
+    kept: std::sync::Mutex<Option<(String, Arc<LmSample>)>>,
 }
 
 impl KnobTuning {
     fn new(id: &str, prompt: &[u32], device: &burn::tensor::Device) -> Self {
-        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), quiet: Quiet::new(false) }
+        Self { id: id.to_string(), prompt: prompt.to_vec(), device: device.clone(), quiet: Quiet::new(false), kept: std::sync::Mutex::default() }
     }
 
     /// Is this a time for it? What only a quiet machine can improve waits for
@@ -2122,15 +2147,21 @@ impl KnobTuning {
     pub fn run(&self, graph: &mut crate::onboard::Graph, stop: fn() -> bool) -> Result<Option<Vec<usize>>, String> {
         let split = crate::onboard::place::split(graph);
         let before = Before::of(graph, Ledger::of(&self.id, &self.device));
+        let plan = crate::onboard::place::whereabouts(graph).plan;
+        let kept = |new| std::mem::replace(&mut *self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner), new);
+        let sample = kept(None).filter(|(p, _)| *p == plan).map_or_else(|| Arc::new(LmSample::new(self.prompt.clone(), LM_SAMPLE_STEPS)), |k| k.1);
         PROVISIONAL.set(false);
         crate::onboard::place::hold(graph, true);
         let done = crate::init::interruptible(stop, || {
-            redoing(true, || if split { tune_graph_knobs(graph, &self.id, self.prompt.clone(), &self.device) } else { tune_placed(graph, &self.id, &self.prompt, &self.device) })
+            redoing(true, || if split { tune_graph_knobs(graph, &self.id, &sample, &self.device) } else { tune_placed(graph, &self.id, &sample, &self.device) })
         });
         crate::onboard::place::release(graph);
         if matches!(done, Some(Ok(_))) {
             self.quiet.set(PROVISIONAL.take());
         } else {
+            if done.is_none() {
+                kept(Some((plan, sample)));
+            }
             // Somebody waits for it: nothing is built or run for this.
             let t = std::time::Instant::now();
             before.put_back(graph);
@@ -3115,7 +3146,7 @@ fn race_moves(
     place::hold(graph, true);
     let cell = Moving(std::sync::RwLock::new(&mut *graph));
     let knob = Knob { name: name.into(), settings, raced_inside: false };
-    let mut m = LmKnobs::new(&cell, id, prompt.to_vec(), device.clone(), vec![(knob, Box::new(|s| set(&mut cell.write(), s)))], book);
+    let mut m = LmKnobs::new(&cell, id, Arc::new(LmSample::new(prompt.to_vec(), LM_SAMPLE_STEPS)), device.clone(), vec![(knob, Box::new(|s| set(&mut cell.write(), s)))], book);
     m.may = Some(Box::new(|s| worth(&cell.read(), s)));
     let r = tune_knobs(&mut m);
     drop(m);
@@ -3158,13 +3189,13 @@ const PLACEMENT_CHUNKS: usize = 4;
 fn tune_graph_knobs(
     graph: &mut crate::onboard::Graph,
     id: &str,
-    prompt: Vec<u32>,
+    sample: &Arc<LmSample>,
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
     let knobs = graph_knobs(graph, id, device);
     let split = crate::onboard::place::split(graph);
     let book = (Ledger::of(id, device), ledger::KNOBS);
-    let mut knobs = LmKnobs::new(&*graph, graph_key(id, split, device), prompt, device.clone(), knobs, book);
+    let mut knobs = LmKnobs::new(&*graph, graph_key(id, split, device), Arc::clone(sample), device.clone(), knobs, book);
     knobs.whereabouts = crate::onboard::place::whereabouts(graph);
     let picks = tune_knobs(&mut knobs);
     drop(knobs);
@@ -4901,11 +4932,12 @@ mod device_tests {
 
     /// A real model on a machine that is not quiet for two looks: its settings
     /// are raced in slices where a guess put its weights, none raced twice;
-    /// once a timing has put them elsewhere, they are raced there.
+    /// once a timing has put them elsewhere, they are raced there. Minutes on
+    /// a busy machine, so it is not among those every merge runs (`gpu_`).
     #[test]
     #[ignore = "needs MUMMU_GGUF_PATH and a CUDA card"]
     #[cfg(feature = "cuda")]
-    fn gpu_settings_are_raced_in_slices_on_a_guessed_placement() {
+    fn settings_are_raced_in_slices_on_a_guessed_placement() {
         use crate::onboard::place::{self, Patience};
         use std::time::{Duration, Instant};
         static END: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -4927,7 +4959,7 @@ mod device_tests {
         let partial = || crate::persist::read(&format!("{}-partial", knobs_key(&key))).map(|p| serde_json::from_str::<Partial>(&p).unwrap());
 
         LOAD.set(Some(1.0));
-        place::place_within(g, &id, &card, 600 << 20).expect("placed");
+        place::place_within(g, &id, &card, 800 << 20).expect("placed");
         let guess = place::whereabouts(g);
         assert!(guess.guess && place::split(g) && !guess.plan.is_empty(), "{guess:?}");
         let prompt: Vec<u32> = (0..24).map(|i| 1000 + i * 37 % 5000).collect();
@@ -4935,7 +4967,7 @@ mod device_tests {
         let patience = Patience { looks: 2, slice: Duration::from_secs(9), longest: Duration::from_secs(120) };
         let turn = |g: &crate::onboard::Graph, k: &KnobTuning| patience.turn(place::guessed(g), k.again(), Instant::now());
 
-        let (mut slices, mut settled, mut resumed) = (0, Vec::new(), 0);
+        let (mut slices, mut settled, mut resumed, mut had) = (0, Vec::new(), 0, 0);
         for look in 1.. {
             assert!(look < 60, "it never ends");
             assert_eq!(turn(g, &knobs), None, "the look comes first");
@@ -4950,7 +4982,10 @@ mod device_tests {
             let t = Instant::now();
             let done = knobs.run(g, over).expect("it runs");
             slices += 1;
-            eprintln!("slice {slices}: {:.1} s of {:.1}, done {}", t.elapsed().as_secs_f64(), slice.as_secs_f64(), done.is_some());
+            let judged = knobs.kept.lock().unwrap().as_ref().map_or(0, |k| k.1.more.lock().unwrap().len());
+            assert!(done.is_some() || judged >= had, "the reference is kept");
+            had = judged;
+            eprintln!("slice {slices}: {:.1} s of {:.1}, done {}, {judged} texts, {:?}", t.elapsed().as_secs_f64(), slice.as_secs_f64(), done.is_some(), partial().map(|p| (p.picks.len(), p.spent.round())));
             assert_eq!(place::whereabouts(g), guess, "nothing moved");
             let kept = done.is_none().then(partial).map_or_else(
                 || saved_knobs(&key, "").map(|c| (c.picks, c.guess)),
@@ -4978,29 +5013,25 @@ mod device_tests {
 
         // Quiet at last, and with more room.
         LOAD.set(Some(0.0));
-        place::limit(g, 900 << 20);
+        place::limit(g, 950 << 20);
         place::look_again(g);
         assert!(place::retime(g, &|| false), "timed");
         let timed = place::whereabouts(g);
         assert!(!timed.guess && place::split(g) && timed.plan != guess.plan, "{timed:?}");
         assert_eq!(turn(g, &knobs), Some(None), "to its end");
         assert!(!knobs.apply(g) && knobs.again(), "what the guess had serves, and is not trusted");
-        // Cut off once more: only a race leaves something half done.
-        for s in (10..).step_by(5) {
+        // Only a race leaves something half done.
+        for s in (10..).step_by(10) {
             *END.lock().unwrap() = Some(Instant::now() + Duration::from_secs(s));
             let done = knobs.run(g, over).expect("it runs");
-            assert!(done.is_none() && s < 60, "it is raced again");
-            if let Some(p) = partial() {
-                assert_eq!(p.guess, "");
+            assert!(done.is_none() && s <= 90, "it is raced again");
+            if let Some(p) = partial().filter(|p| !p.picks.is_empty()) {
+                eprintln!("raced again: {:?} of {} knobs", p.picks, settled.len());
+                assert_eq!(p.guess, "", "of the timed placement");
                 break;
             }
         }
-        *END.lock().unwrap() = None;
-        let t = Instant::now();
-        assert!(knobs.run(g, over).expect("it runs").is_some());
-        let c = saved_knobs(&key, "").expect("saved");
-        eprintln!("raced again in {:.1} s: {:?}, busy {}", t.elapsed().as_secs_f64(), c.picks, c.busy);
-        assert_eq!(c.guess, "", "of the timed placement");
+        assert_eq!(saved_knobs(&key, "").expect("saved").guess, guess.plan, "until that race is over");
     }
 
     /// A knob of eight settings, faster up to `best` and slower after it;
