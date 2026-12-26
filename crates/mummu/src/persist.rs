@@ -66,9 +66,14 @@ pub fn read(key: &str) -> Option<String> {
 /// Store `value` under `key` (best effort). Not from a background tune that
 /// was cancelled: what it concludes from then on was not measured.
 pub fn write(key: &str, value: &str) {
-    if crate::init::stopped() {
-        return;
+    if !crate::init::stopped() {
+        note(key, value);
     }
+}
+
+/// [`write`] also from a tune that is being stopped, for what holds whatever
+/// it was in the middle of (the time it took).
+pub(crate) fn note(key: &str, value: &str) {
     let p = path(key);
     let Some(d) = p.parent() else { return };
     if std::fs::create_dir_all(d).is_err() {

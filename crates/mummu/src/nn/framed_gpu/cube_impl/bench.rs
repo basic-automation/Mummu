@@ -62,7 +62,7 @@ fn bench_framed() {
     let median = |f: &dyn Fn()| {
         f();
         plug.sync();
-        let mut v: Vec<f64> = (0..15).map(|_| plug.once(f)).collect();
+        let mut v: Vec<f64> = (0..15).filter_map(|_| plug.once(f, &|| false)).collect();
         v.sort_by(f64::total_cmp);
         v[7]
     };
