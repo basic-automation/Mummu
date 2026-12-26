@@ -609,6 +609,15 @@ impl ResStack {
         convs.chain(self.adain1.iter().chain(&self.adain2).map(MoeLayer::pool))
     }
 
+    /// Is what a file has for it of its shape?
+    #[must_use]
+    pub fn takes(&self, moe: &[Option<ConvMoeSpec>], teal: &[[Teal; 2]]) -> bool {
+        moe.len() == self.convs1.len()
+            && teal.len() == moe.len()
+            && moe.iter().zip(&self.convs1).all(|(m, c)| m.as_ref().is_none_or(|m| m.fits(c.channels().1)))
+            && teal.iter().flatten().flat_map(|t| &t.dist).all(|v| v.is_finite())
+    }
+
     /// Install what [`Stacks::end_calibration`] gave.
     pub fn install(&mut self, c: &StackCalib) {
         self.teal.clone_from(&c.teal);

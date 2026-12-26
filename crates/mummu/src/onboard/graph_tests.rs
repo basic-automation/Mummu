@@ -239,6 +239,23 @@ fn settings_are_offered_by_what_a_graph_has() {
     }
 }
 
+/// Running part of an FFN is offered where its weights can be read in part:
+/// a layer of native blocks is always read whole, and no part of it is faster
+/// (on a card each token's choice built kernels of its own: a tune of Gemma 3
+/// 4B stood still in that race for eleven minutes).
+#[test]
+fn a_part_of_an_ffn_is_only_offered_where_it_can_be_faster() {
+    let cpu = crate::backend::cpu_device();
+    for blocks in [false, true] {
+        let mut g = super::onboard_gguf(&Toy::plain().file(blocks), &cpu, super::Options::default()).unwrap().graph;
+        let pool = super::moe::ffn_pool(&g).expect("a dense FFN");
+        let native = crate::nn::kquant::site(&pool.whole_weights(0).unwrap().gate.id).is_some();
+        assert_eq!(native, blocks);
+        let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-parts", &cpu).into_iter().map(|(k, _)| k.name).collect();
+        assert_eq!(names.iter().any(|n| n.starts_with("ffn-")), !blocks, "{names:?}");
+    }
+}
+
 /// `DeltaNet`, attention, `DeltaNet`: both kinds of state, a mixer of each
 /// ahead of the other.
 fn hybrid() -> Toy {

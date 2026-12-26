@@ -10,36 +10,70 @@ pub(crate) type Stop = Arc<AtomicBool>;
 thread_local! {
     /// The one of the tune this thread runs.
     static STOP: std::cell::RefCell<Option<Stop>> = const { std::cell::RefCell::new(None) };
-    /// What the tune this thread runs on a served model asks
-    /// ([`interruptible`]).
-    static ASK: std::cell::Cell<Option<fn() -> bool>> = const { std::cell::Cell::new(None) };
+    /// What may end the tune this thread runs ([`interruptible`],
+    /// [`within`]).
+    static ASK: std::cell::Cell<Ask> = const { std::cell::Cell::new(Ask { stop: None, until: None }) };
 }
 
-/// Has the tune this thread runs been cancelled ([`cancel`])? `false` on
-/// every thread that runs none.
+/// What may end a stretch of a tune before it is done.
+#[derive(Clone, Copy)]
+pub(crate) struct Ask {
+    /// Somebody wants the model.
+    stop: Option<fn() -> bool>,
+    /// Its time is up.
+    until: Option<std::time::Instant>,
+}
+
+/// Is the tune this thread runs no longer wanted?
+fn unwanted() -> bool {
+    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))) || ASK.get().stop.is_some_and(|ask| ask())
+}
+
+/// Is this thread's stretch out of time ([`within`])?
+fn late() -> bool {
+    ASK.get().until.is_some_and(|t| std::time::Instant::now() >= t)
+}
+
+/// Has the tune this thread runs been cancelled ([`cancel`]), or is its time
+/// up? `false` on every thread that runs none.
 pub(crate) fn stopped() -> bool {
-    STOP.with_borrow(|s| s.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))) || ASK.get().is_some_and(|ask| ask())
+    unwanted() || late()
 }
 
 /// Run the tune `f` until `stop` says so ([`checkpoint`]); `None`: it was
 /// stopped, wherever it was, and what it borrowed is as it left it.
 pub(crate) fn interruptible<T>(stop: fn() -> bool, f: impl FnOnce() -> T) -> Option<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asking(Some(stop), f))) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asking(Ask { stop: Some(stop), ..ASK.get() }, f))) {
         Ok(t) => Some(t),
         Err(p) if p.is::<Cancelled>() => None,
         Err(p) => std::panic::resume_unwind(p),
     }
 }
 
+/// Run `f` for `limit` at most; `None`: its time was up at a [`checkpoint`],
+/// and what it borrowed is as it left it. Whoever wants the model still ends
+/// the whole tune.
+pub(crate) fn within<T>(limit: std::time::Duration, f: impl FnOnce() -> T) -> Option<T> {
+    let mine = std::time::Instant::now() + limit;
+    let ask = ASK.get();
+    let ask = Ask { until: Some(ask.until.map_or(mine, |t| t.min(mine))), ..ask };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| asking(ask, f))) {
+        Ok(t) => Some(t),
+        // Around it, time may be up as well: then it ends there.
+        Err(p) if p.downcast_ref::<Cancelled>().is_some_and(|c| c.late) && !late() => None,
+        Err(p) => std::panic::resume_unwind(p),
+    }
+}
+
 /// What may stop the tune this thread runs, for the thread of a pool that
 /// goes on with it ([`asking`]).
-pub(crate) fn asked() -> Option<fn() -> bool> {
+pub(crate) fn asked() -> Ask {
     ASK.get()
 }
 
 /// Run `f` with `ask` as what this thread's tune asks.
-pub(crate) fn asking<T>(ask: Option<fn() -> bool>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<fn() -> bool>);
+pub(crate) fn asking<T>(ask: Ask, f: impl FnOnce() -> T) -> T {
+    struct Restore(Ask);
     impl Drop for Restore {
         fn drop(&mut self) {
             ASK.set(self.0);
@@ -63,14 +97,20 @@ pub(crate) fn once<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> T) -
 }
 
 /// What a cancelled tune unwinds with.
-pub(crate) struct Cancelled;
+pub(crate) struct Cancelled {
+    /// Nobody wants the model: the time was up ([`within`]).
+    late: bool,
+}
 
 /// Where a tune can end early: unwinds to its start, dropping its copy of the
 /// weights on the way, once it was cancelled. A graph asks before every node,
 /// a knob before it changes a weight.
 pub(crate) fn checkpoint() {
-    if stopped() {
-        std::panic::resume_unwind(Box::new(Cancelled));
+    if unwanted() {
+        std::panic::resume_unwind(Box::new(Cancelled { late: false }));
+    }
+    if late() {
+        std::panic::resume_unwind(Box::new(Cancelled { late: true }));
     }
 }
 
@@ -79,7 +119,8 @@ pub(crate) fn checkpoint() {
 /// it there once asked: it ends unseen, and what it made is dropped.
 pub(crate) fn leaving<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     use std::sync::mpsc::RecvTimeoutError::Timeout;
-    if asked().is_none() {
+    // A limit alone waits for it: a background tune keeps to its own pool.
+    if asked().stop.is_none() {
         return f();
     }
     checkpoint();
@@ -156,8 +197,8 @@ impl InitModel {
     /// The persisted entries a finished tune leaves.
     fn tuned(&self, id: &str) -> bool {
         match self {
-            Self::Kokoro(_) => crate::auto::tune_cached(id),
-            Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")),
+            Self::Kokoro(_) => crate::auto::tune_cached(id) && !crate::auto::borrowed(id),
+            Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")) && !crate::auto::borrowed(&format!("graph-{id}")),
         }
     }
 
@@ -361,6 +402,29 @@ mod tests {
         assert_eq!((out, steps), (None, 3));
         assert!(!super::stopped(), "nothing asks afterwards");
         assert_eq!(super::interruptible(|| false, || 7), Some(7));
+    }
+
+    /// A stretch past its time ends alone; one somebody wants the model from
+    /// ends the tune around it, whichever thread it went on.
+    #[test]
+    fn a_stretch_ends_when_its_time_is_up() {
+        use std::time::Duration;
+        let forever = || loop {
+            super::checkpoint();
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let short = Duration::from_millis(20);
+        assert_eq!(super::within(short, forever), None::<()>);
+        assert!(!super::stopped(), "nothing is late afterwards");
+        assert_eq!(super::within(short, || 7), Some(7));
+        assert_eq!(super::within(short, || super::within(Duration::from_secs(60), forever)), None::<Option<()>>, "the nearer end counts");
+        assert_eq!(super::interruptible(|| false, || super::within(short, forever)), Some(None::<()>));
+        assert_eq!(super::interruptible(|| true, || super::within(Duration::from_secs(60), forever)), None::<Option<()>>);
+        let elsewhere = || {
+            let ask = super::asked();
+            std::thread::scope(|s| s.spawn(move || super::asking(ask, forever)).join()).unwrap_or_else(|p| std::panic::resume_unwind(p))
+        };
+        assert_eq!(super::within(short, elsewhere), None::<()>);
     }
 
     /// A long stretch does not keep whoever asks waiting; one that nobody
