@@ -3329,23 +3329,34 @@ pub fn tune<M: AutoModel>(m: &mut M, cpu: bool) -> Result<Tuned, String> {
     }
     let redo = redo_borrowed(&m.weights_id());
     let (on, reference) = redoing(redo, || calibrate_with_reference(m, &ckey))?;
+    untimed_threads(&tkey, bg.is_some(), borrowed(&m.weights_id()));
     let ranked = crate::backend::cpus_ranked();
     if bg.is_none() {
         let model = std::cell::RefCell::new(&mut *m);
         let set = |p: &Arc<rayon::ThreadPool>| model.borrow_mut().set_pool(Some(Arc::clone(p)));
         let (n, normal) = race_threads(&set, &tkey, "sample", &|| model.borrow().run_sample().map(drop))?;
         set(&Arc::new(pool_of_with(&ranked, n, !normal)?));
-    } else if crate::persist::read(&tkey).is_none() {
-        // Background: the fast cluster's size (a timing on the slow cores
-        // says nothing about the fast ones, see BG_POOL). Of the machine's
-        // cores, whichever of them this process has now.
-        let ranked = crate::backend::all_cpus_ranked();
-        crate::persist::write(&tkey, &format!("{} normal", fast_cluster(&ranked).max(2)));
     }
     redoing(redo, || tune_knobs_with(m, Some(&on), reference))?;
     // Borrowed picks serve until the background has gone over them.
     let waits = bg.is_none() && background_pending(&m.weights_id()) && borrowed(&m.weights_id());
     Ok(if waits { Tuned::Deferred } else { Tuned::Done })
+}
+
+/// The thread count under `key` where it cannot be timed: in the background
+/// (a timing on the slow cores says nothing about the fast ones, see
+/// [`BG_POOL`]), and in front of a model that came with known picks but no
+/// count, which is to answer at once. One lent by similar hardware stays,
+/// as this machine's own from here on; else it is the fast cluster's size, of
+/// all the machine's cores, whichever of them this process has now.
+fn untimed_threads(key: &str, background: bool, borrowed: bool) {
+    match crate::persist::read(key) {
+        Some(v) if background && v.contains(" near") => crate::persist::write(key, &v.replace(" near", "")),
+        None if background || borrowed => {
+            crate::persist::write(key, &format!("{} normal", fast_cluster(&crate::backend::all_cpus_ranked()).max(2)));
+        }
+        _ => {}
+    }
 }
 
 /// CPUs in the fastest frequency cluster (all of them when uniform).
@@ -4731,6 +4742,18 @@ mod device_tests {
         assert!(Quiet::new(true).ready());
         redoing(true, || race("threads-test-some"));
         assert!(!crate::persist::read("threads-test-some").unwrap().contains("busy"));
+        // Where none can be timed: one lent stays and is its own, so that it
+        // is handed on; none at all is no reason to keep the first answer.
+        let read = || crate::persist::read("threads-test-lent");
+        crate::persist::write("threads-test-lent", "2 normal busy near");
+        untimed_threads("threads-test-lent", false, true);
+        assert_eq!(read().as_deref(), Some("2 normal busy near"));
+        untimed_threads("threads-test-lent", true, true);
+        assert_eq!(read().as_deref(), Some("2 normal busy"));
+        untimed_threads("threads-test-bare", false, false);
+        assert!(crate::persist::read("threads-test-bare").is_none(), "timed, as ever");
+        untimed_threads("threads-test-bare", false, true);
+        assert!(crate::persist::read("threads-test-bare").unwrap().ends_with(" normal"));
         // Borrowed: raced, whatever is right here, and its own then.
         crate::persist::write("threads-test-near", "2 busy near");
         redoing(true, || race("threads-test-near"));
