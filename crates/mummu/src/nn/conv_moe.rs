@@ -235,6 +235,20 @@ impl ConvMoeSpec {
         Some(Self { perm, group, shared: 1, router, fill_y })
     }
 
+    /// Could [`Self::build`] have made this for that many middle channels?
+    /// Asked of one that comes from a file.
+    #[must_use]
+    pub fn fits(&self, channels: usize) -> bool {
+        let mut seen = vec![false; channels];
+        self.group == LANE
+            && self.shared == 1
+            && (self.router.len() + 1) * LANE == channels
+            && self.router.iter().flatten().chain(&self.fill_y).all(|v| v.is_finite())
+            && self.fill_y.len() == channels
+            && self.perm.len() == channels
+            && self.perm.iter().all(|&c| seen.get_mut(c).is_some_and(|s| !std::mem::replace(s, true)))
+    }
+
     /// Routed groups.
     #[must_use]
     pub fn routed(&self) -> usize {

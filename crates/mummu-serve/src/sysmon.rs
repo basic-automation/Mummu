@@ -138,6 +138,14 @@ fn parse_psi_some(text: &str) -> Option<f64> {
         .ok()
 }
 
+#[cfg(target_vendor = "apple")]
+fn read_cpu() -> Option<CpuTicks> {
+    let (busy, total) = mummu::apple::cpu_ticks()?;
+    let cores = std::thread::available_parallelism().ok()?.get();
+    Some(CpuTicks { total, idle: total - busy, ours: mummu::apple::own_ticks(), cores })
+}
+
+#[cfg(not(target_vendor = "apple"))]
 fn read_cpu() -> Option<CpuTicks> {
     let (total, idle, cores) = parse_proc_stat(&std::fs::read_to_string("/proc/stat").ok()?)?;
     let ours = parse_self_stat(&std::fs::read_to_string("/proc/self/stat").ok()?)?;

@@ -552,10 +552,35 @@ fn pin_to(cpus: &[usize]) {
     }
 }
 
-/// CPUs fastest first: by max frequency, then by last-level cache size
-/// (a V-cache CCD beats its twin), then by index. Empty where unreadable.
+/// The CPUs this process may use now (its main thread's affinity: a pool's
+/// threads are pinned to fewer). Empty where unknown.
+#[must_use]
+pub(crate) fn process_cpus() -> Vec<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a zeroed cpu_set_t is valid; the syscall writes at most its size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &raw mut set) == 0 {
+            return (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The CPUs this process may use, fastest first ([`all_cpus_ranked`]): an app
+/// in the background has fewer, and a thread cannot be pinned to the others.
 #[must_use]
 pub fn cpus_ranked() -> Vec<usize> {
+    let (all, mine) = (all_cpus_ranked(), process_cpus());
+    let usable: Vec<usize> = all.iter().copied().filter(|c| mine.contains(c)).collect();
+    if usable.is_empty() { all } else { usable }
+}
+
+/// The machine's CPUs fastest first: by max frequency, then by last-level
+/// cache size (a V-cache CCD beats its twin), then by index. Empty where
+/// unreadable.
+#[must_use]
+pub(crate) fn all_cpus_ranked() -> Vec<usize> {
     let rd = |p: String| std::fs::read_to_string(p).ok();
     let llc = |c: usize| -> u64 {
         (0..8)
@@ -1313,9 +1338,14 @@ fn total_ram_bytes() -> Option<u64> {
     Some(kib * 1024)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_vendor = "apple")]
 fn total_ram_bytes() -> Option<u64> {
-    None // macOS et al.: a sysctl query is a P6 follow-up
+    crate::apple::mem_total()
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_vendor = "apple")))]
+fn total_ram_bytes() -> Option<u64> {
+    None
 }
 
 /// The host CPU: logical cores + total RAM.
@@ -1616,7 +1646,7 @@ mod tests {
         assert!(cpu.logical_cores >= 1);
         // Windows and Linux have a RAM query; its answer must be a real
         // machine's (1 GiB ..= 64 TiB), not a unit slip.
-        if cfg!(any(windows, target_os = "linux")) {
+        if cfg!(any(windows, target_os = "linux", target_vendor = "apple")) {
             let ram = cpu.total_ram_bytes.expect("RAM query exists here");
             assert!((1 << 30..=1u64 << 46).contains(&ram), "implausible: {ram}");
         }
@@ -1760,8 +1790,7 @@ mod tests {
 
     #[test]
     fn vendor_driver_present_returns_true_for_known_vendor_on_this_box() {
-        // This box has an NVIDIA GPU, so cuda driver must be present.
-        assert!(vendor_driver_present("cuda"), "nvidia driver should be present on this box");
+        assert_eq!(vendor_driver_present("cuda"), std::path::Path::new("/sys/module/nvidia").exists());
     }
 
     #[test]
@@ -1774,6 +1803,10 @@ mod tests {
     #[test]
     fn nvidia_driver_version_reads_version_on_nvidia_box() {
         let v = nvidia_driver_version();
+        if !std::path::Path::new("/sys/module/nvidia").exists() {
+            assert!(v.is_none());
+            return;
+        }
         assert!(v.is_some(), "nvidia driver version should be readable on this box");
         let v = v.unwrap();
         assert!(!v.is_empty(), "driver version must be non-empty");
