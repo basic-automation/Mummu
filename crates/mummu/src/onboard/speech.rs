@@ -23,7 +23,7 @@ use super::ir::{Block, Graph, Modality, Origin, Slot};
 use super::layers::{self, EXPERTS, MoeLayer};
 use super::styled::{Layer, Levels, ResStack, Stacks};
 use crate::gguf::GgufValue;
-use crate::nn::conv::{Conv, ConvSpec, ConvT, Pad};
+use crate::nn::conv::{Conv, ConvSpec, ConvT, Pad, Reload};
 use crate::nn::lstm::BiLstm;
 use crate::nn::stft::Stft;
 use crate::nn::{Activation, layer_norm_from, linear_from};
@@ -120,27 +120,36 @@ impl Reader<'_> {
         Ok(layers::linear(linear_from(self.matrix(&format!("{of}.weight"))?, bias), EXPERTS))
     }
 
-    /// A conv's weight, a weight norm (`g v / |v|`) folded in.
-    fn conv_weight(&mut self, of: &str) -> Result<Tensor<3>, String> {
+    /// A conv's weight, a weight norm (`g v / |v|`) folded in, and how to
+    /// read it again.
+    fn conv_weight(&mut self, of: &str) -> Result<(Tensor<3>, Reload), String> {
         let plain = format!("{of}.weight");
-        if self.has(&plain) {
-            return self.tensor(&plain);
-        }
-        let (gs, g) = self.take(&format!("{of}.weight_g"))?;
-        let (vs, mut v) = self.take(&format!("{of}.weight_v"))?;
-        let [out, inp, k] = vs[..] else { return Err(format!("`{of}`: expected rank 3, got {vs:?}")) };
-        if gs.iter().product::<usize>() != out {
-            return Err(format!("`{of}`: weight-norm shapes {gs:?} / {vs:?}"));
-        }
-        crate::nn::conv::fold_weight_norm(&g, &mut v);
-        Ok(self.up([out, inp, k], v))
+        let names = if self.has(&plain) { vec![plain] } else { vec![format!("{of}.weight_g"), format!("{of}.weight_v")] };
+        let entries = names
+            .iter()
+            .map(|n| self.at.remove(&n[..]).map(|i| self.dict.tensors[i].clone()).ok_or_else(|| format!("missing tensor `{n}`")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let device = self.device.clone();
+        let read: Reload = Arc::new(move || {
+            let (last, norm) = entries.split_last().expect("one or two");
+            let mut v = last.values()?;
+            let shape: [usize; 3] = last.shape.clone().try_into().map_err(|s| format!("`{}`: expected rank 3, got {s:?}", last.name))?;
+            if let Some(g) = norm.first() {
+                if g.shape.iter().product::<usize>() != shape[0] {
+                    return Err(format!("`{}`: weight-norm shapes {:?} / {shape:?}", last.name, g.shape));
+                }
+                crate::nn::conv::fold_weight_norm(&g.values()?, &mut v);
+            }
+            Ok(Tensor::from_data(TensorData::new(v, shape), (&device, crate::backend::float_dtype(&device))))
+        });
+        Ok((read()?, read))
     }
 
     fn conv(&mut self, of: &str, stride: usize, pad: usize, dilation: usize) -> Result<MoeLayer<Conv>, String> {
         let bias = self.bias(of)?;
-        let w = self.conv_weight(of)?;
+        let (w, again) = self.conv_weight(of)?;
         let spec = ConvSpec::new(w.dims()[2]).with_stride(stride).with_dilation(dilation).with_pad(Pad::Explicit(pad, pad));
-        Ok(layers::conv(Conv::new(w, bias, spec), EXPERTS))
+        Ok(layers::conv(Conv::new(w, bias, spec).with_reload(again), EXPERTS))
     }
 
     /// A conv that keeps the length.
@@ -152,7 +161,7 @@ impl Reader<'_> {
 
     fn conv_t(&mut self, of: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Result<Block, String> {
         let bias = self.bias(of)?;
-        Ok(Block::ConvT(layers::conv_t(ConvT::new(self.conv_weight(of)?, bias, stride, pad, pad_out, groups), EXPERTS)))
+        Ok(Block::ConvT(layers::conv_t(ConvT::new(self.conv_weight(of)?.0, bias, stride, pad, pad_out, groups), EXPERTS)))
     }
 
     /// A bidirectional LSTM of one layer.

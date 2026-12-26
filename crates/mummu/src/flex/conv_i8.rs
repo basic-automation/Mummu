@@ -53,8 +53,9 @@ pub struct QConv1d {
     in_mul: Vec<f32>,
     /// `[co_padded][ci]`: dequantised weights summed over taps (in the
     /// quantised input's space), for the constant a dropped input group
-    /// contributes ([`Plan::in_fill`]).
-    wsum: Vec<f32>,
+    /// contributes ([`Plan::in_fill`]). Made for the first such plan: at
+    /// three taps it is larger than the weights.
+    wsum: std::sync::OnceLock<Vec<f32>>,
     /// `[cip]`: L2 norm of each input channel's dequantised weights (in the
     /// quantised input's space; 0 for padding).
     col_norm: Vec<f32>,
@@ -144,13 +145,6 @@ impl QConv1d {
             }
         }
         col_norm.iter_mut().for_each(|v| *v = v.sqrt());
-        let mut wsum = vec![0.0f32; cop * ci];
-        for o in 0..co {
-            for c in 0..ci {
-                let s: i32 = (0..k).map(|j| i32::from(wq[(j * cop + o) * cip + c])).sum();
-                wsum[o * ci + c] = w_scale[o] * s as f32;
-            }
-        }
         #[cfg(target_arch = "aarch64")]
         let wp = {
             let blocks = cip / 8;
@@ -179,7 +173,7 @@ impl QConv1d {
             w_scale,
             bias,
             in_mul: Vec::new(),
-            wsum,
+            wsum: std::sync::OnceLock::new(),
             col_norm,
         }
     }
@@ -227,6 +221,21 @@ impl QConv1d {
         let mut q = Self::new(&ws, bias, co, ci, k, dil, pad);
         q.in_mul = s.iter().map(|v| 1.0 / v).collect();
         q
+    }
+
+    /// See the field.
+    fn wsum(&self) -> &[f32] {
+        self.wsum.get_or_init(|| {
+            let (ci, cip, cop) = (self.ci, self.cip, self.co_padded());
+            let mut sums = vec![0.0f32; cop * ci];
+            for o in 0..self.co {
+                for c in 0..ci {
+                    let s: i32 = (0..self.k).map(|j| i32::from(self.w[(j * cop + o) * cip + c])).sum();
+                    sums[o * ci + c] = self.w_scale[o] * s as f32;
+                }
+            }
+            sums
+        })
     }
 
     /// Output length for an input of `t` steps.
@@ -468,6 +477,7 @@ impl QConv1d {
                 // Dropped input lanes: the constant they are taken to hold.
                 let mut corr = vec![0.0f32; cop];
                 if let (Some(fill), false) = (plan.in_fill, dense) {
+                    let wsum = self.wsum();
                     for c in 0..self.ci {
                         if imask >> (c / LANE) & 1 == 1 {
                             continue;
@@ -475,7 +485,7 @@ impl QConv1d {
                         let v = fill[c] * self.in_mul.get(c).copied().unwrap_or(1.0);
                         if v != 0.0 {
                             for (o, cr) in corr.iter_mut().enumerate().take(self.co) {
-                                *cr += v * self.wsum[o * self.ci + c];
+                                *cr += v * wsum[o * self.ci + c];
                             }
                         }
                     }
