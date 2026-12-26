@@ -20,6 +20,9 @@ repository = "https://github.com/physics515/Mummu"
 [workspace.dependencies]
 # Image payloads arrive base64-encoded on both API surfaces.
 base64 = "0.22"
+# Compiled kernels in a file of known tunes (mummu::known) are 4 MB of text
+# for one model; packed, a tenth of that. In the tree already (image).
+flate2 = "1.1"
 # Image decoding for the vision tower (mummu::vision). Only the formats a
 # phone or a browser actually sends are enabled — the default feature set
 # pulls in a dozen codecs (TIFF, EXR, AVIF, ...) that no vision request has

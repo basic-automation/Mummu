@@ -5103,6 +5103,7 @@ name = "mummu"
 version = "0.9.0"
 dependencies = [
  "ash",
+ "base64 0.22.1",
  "burn",
  "burn-cubecl",
  "burn-flex",
@@ -5115,6 +5116,7 @@ dependencies = [
  "cubek",
  "cudarc",
  "derive-new",
+ "flate2",
  "gemm",
  "half",
  "hf-chat-template",
