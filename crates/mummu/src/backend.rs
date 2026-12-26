@@ -542,10 +542,35 @@ fn pin_to(cpus: &[usize]) {
     }
 }
 
-/// CPUs fastest first: by max frequency, then by last-level cache size
-/// (a V-cache CCD beats its twin), then by index. Empty where unreadable.
+/// The CPUs this process may use now (its main thread's affinity: a pool's
+/// threads are pinned to fewer). Empty where unknown.
+#[must_use]
+pub(crate) fn process_cpus() -> Vec<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: a zeroed cpu_set_t is valid; the syscall writes at most its size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(libc::getpid(), std::mem::size_of::<libc::cpu_set_t>(), &raw mut set) == 0 {
+            return (0..libc::CPU_SETSIZE as usize).filter(|&c| libc::CPU_ISSET(c, &set)).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The CPUs this process may use, fastest first ([`all_cpus_ranked`]): an app
+/// in the background has fewer, and a thread cannot be pinned to the others.
 #[must_use]
 pub fn cpus_ranked() -> Vec<usize> {
+    let (all, mine) = (all_cpus_ranked(), process_cpus());
+    let usable: Vec<usize> = all.iter().copied().filter(|c| mine.contains(c)).collect();
+    if usable.is_empty() { all } else { usable }
+}
+
+/// The machine's CPUs fastest first: by max frequency, then by last-level
+/// cache size (a V-cache CCD beats its twin), then by index. Empty where
+/// unreadable.
+#[must_use]
+pub(crate) fn all_cpus_ranked() -> Vec<usize> {
     let rd = |p: String| std::fs::read_to_string(p).ok();
     let llc = |c: usize| -> u64 {
         (0..8)

@@ -156,8 +156,8 @@ impl InitModel {
     /// The persisted entries a finished tune leaves.
     fn tuned(&self, id: &str) -> bool {
         match self {
-            Self::Kokoro(_) => crate::auto::tune_cached(id),
-            Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")),
+            Self::Kokoro(_) => crate::auto::tune_cached(id) && !crate::auto::borrowed(id),
+            Self::Lm(_) => crate::auto::knobs_cached(&format!("graph-{id}")) && !crate::auto::borrowed(&format!("graph-{id}")),
         }
     }
 

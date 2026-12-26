@@ -189,6 +189,9 @@ impl crate::auto::QuantSite for MoeLayer<Conv> {
     fn calibration(&self) -> Option<Vec<f32>> {
         self.dense.calibration()
     }
+    fn fits(&self, amax: &[f32]) -> bool {
+        self.dense.fits(amax)
+    }
     fn release(&mut self) {
         self.dense.release();
         self.rebuild();
