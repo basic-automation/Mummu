@@ -173,9 +173,11 @@ fn main() {
     }
     // Rows of experts may be split between the card and the host, which a
     // plan does by itself only where that won a race.
-    if a.iter().any(|s| s == "split") {
-        let mixed = mummu::nn::placement::RACED.iter().position(|a| *a == mummu::nn::placement::Arm::Mixed).expect("raced");
-        mummu::onboard::place::set_arm(&mut m, mixed);
+    // `whole`, `fresh`: that arm, whichever won here.
+    use mummu::nn::placement::{Arm, RACED};
+    for (_, arm) in [("split", Arm::Mixed), ("whole", Arm::Whole), ("fresh", Arm::Fresh)].into_iter().filter(|(name, _)| a.iter().any(|s| s == name)) {
+        mummu::onboard::place::set_arm(&mut m, RACED.iter().position(|a| *a == arm).expect("raced"));
+        eprintln!("[q4exp-bench] placed {}", mummu::onboard::place::describe_placement(&m).unwrap_or_default());
     }
     eprintln!("[q4exp-bench] loaded in {load_s:.1} s, free VRAM {:?} MiB", mummu::vram::memory().map(|v| v.free >> 20));
     for q in ["What is the capital of France?", "What is the largest planet in our solar system?", "Which color do you get when you mix blue and yellow paint?"] {

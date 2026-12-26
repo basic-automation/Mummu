@@ -205,6 +205,12 @@ impl Kept {
         self.parts.clear();
     }
 
+    /// Parts the newest step was recorded in.
+    #[cfg(all(test, feature = "cuda"))]
+    pub(super) fn cuts(&self) -> usize {
+        self.parts.last().map_or(0, |(_, p)| p.parts.len())
+    }
+
     /// Steps run op by op from here on: the card has no room for recordings.
     pub(super) fn stop(&mut self) {
         self.clear();
