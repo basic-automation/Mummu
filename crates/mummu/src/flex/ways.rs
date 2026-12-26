@@ -8,6 +8,10 @@
 //! timed against the current way's steps around it, and a way that is faster
 //! by a margin takes over. The same kernels run in all of them.
 //!
+//! Steps that verify a draft choose for themselves. They are two to nine rows
+//! wide and take longer the wider they are, so each is measured in what a
+//! step of its width usually takes.
+//!
 //! What trying costs is bounded: ways are tried once when a graph starts to
 //! decode, again when its steps have become much slower than they were, and
 //! otherwise only as far as [`SHARE`] of the time pays for.
@@ -145,24 +149,71 @@ struct Way {
     team: bool,
 }
 
+/// What a step of one width takes: the median of its first [`TRIES`] times
+/// the current way.
+#[derive(Debug, Default)]
+struct Width {
+    seen: Vec<f64>,
+    usual: Option<f64>,
+}
+
+impl Width {
+    fn learn(&mut self, secs: f64) {
+        self.seen.push(secs);
+        if self.seen.len() >= TRIES {
+            self.usual = Some(median(&self.seen));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    choice: Choice,
+    /// By rows.
+    widths: std::collections::BTreeMap<usize, Width>,
+}
+
+impl State {
+    fn new(ways: usize) -> Self {
+        Self { choice: Choice::new(ways), widths: std::collections::BTreeMap::new() }
+    }
+
+    /// The way a step of `rows` rows runs. A width not known yet cannot tell
+    /// two ways apart.
+    fn next(&self, rows: usize) -> usize {
+        let known = self.widths.get(&rows).is_some_and(|w| w.usual.is_some());
+        if known { self.choice.next() } else { self.choice.now }
+    }
+
+    /// Such a step took `secs` on `way`.
+    fn took(&mut self, rows: usize, way: usize, secs: f64) {
+        let width = self.widths.entry(rows).or_default();
+        match width.usual {
+            Some(usual) => self.choice.took(way, secs / usual),
+            None => width.learn(secs),
+        }
+    }
+}
+
 /// The ways one graph's decode steps can run, and the one they do.
 pub struct Ways {
     ways: Vec<Way>,
-    choice: Mutex<Choice>,
+    state: Mutex<State>,
 }
 
 impl std::fmt::Debug for Ways {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Ways").field("choice", &self.choice).finish_non_exhaustive()
+        f.debug_struct("Ways").field("state", &self.state).finish_non_exhaustive()
     }
 }
 
 impl Ways {
     /// The ways around auto's pick, `pool` with or without a `team`: the
     /// other of the two on the same threads, and a thread fewer on the same
-    /// CPUs, which leaves the scheduler one to give away.
+    /// CPUs, which leaves the scheduler one to give away. And rayon calls on
+    /// an `other` pool, for a machine that has changed more than that.
     #[must_use]
-    pub fn around(pool: &Arc<rayon::ThreadPool>, team: bool, fewer: Option<Arc<rayon::ThreadPool>>) -> Self {
+    pub fn around(pool: &Arc<rayon::ThreadPool>, team: bool, fewer: Option<Arc<rayon::ThreadPool>>, other: Option<Arc<rayon::ThreadPool>>) -> Self {
         let mut ways = vec![Way { pool: Arc::clone(pool), team }];
         if pool.current_num_threads() > 1 {
             ways.push(Way { pool: Arc::clone(pool), team: !team });
@@ -170,27 +221,28 @@ impl Ways {
         if let Some(pool) = fewer {
             ways.push(Way { team: pool.current_num_threads() > 1, pool });
         }
-        let choice = Mutex::new(Choice::new(ways.len()));
-        Self { ways, choice }
+        ways.extend(other.map(|pool| Way { team: false, pool }));
+        let state = Mutex::new(State::new(ways.len()));
+        Self { ways, state }
     }
 
-    /// Runs `step(pool, team)` the way that is fastest now.
-    pub fn run<R>(&self, step: impl FnOnce(&rayon::ThreadPool, bool) -> R) -> R {
-        let choice = || self.choice.lock().unwrap_or_else(PoisonError::into_inner);
-        let way = choice().next();
+    /// Runs `step(pool, team)`, `rows` rows wide, the way that is fastest now.
+    pub fn run<R>(&self, rows: usize, step: impl FnOnce(&rayon::ThreadPool, bool) -> R) -> R {
+        let state = || self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let way = state().next(rows);
         let start = Instant::now();
         let out = step(&self.ways[way].pool, self.ways[way].team);
         let secs = start.elapsed().as_secs_f64();
-        let mut choice = choice();
-        let before = choice.now;
-        choice.took(way, secs);
-        if choice.now != before && crate::auto::trace_on() {
-            let w = &self.ways[choice.now];
+        let mut state = state();
+        let before = state.choice.now;
+        state.took(rows, way, secs);
+        if state.choice.now != before && crate::auto::trace_on() {
+            let w = &self.ways[state.choice.now];
             eprintln!(
-                "auto: decode steps move to {} threads{}: {:.1} ms a step",
+                "auto: steps of {rows} rows move to {} threads{}: {:.1} ms a step",
                 w.pool.current_num_threads(),
                 if w.team { " as a team" } else { "" },
-                median(&choice.recent) * 1e3
+                secs * 1e3
             );
         }
         out
@@ -261,20 +313,39 @@ mod tests {
         assert_eq!(c.now, 0);
     }
 
+    /// Drafts of every length in turn: how wide a step is moves nothing, a
+    /// lost core does, as soon as with steps of one width.
+    #[test]
+    fn steps_of_changing_width_are_compared_width_by_width() {
+        let widths = [3, 9, 2, 5, 9, 4];
+        let mut s = State::new(3);
+        let mut play = |steps: usize, cost: [f64; 3]| {
+            for i in 0..steps {
+                let rows = widths[(i * 7 + i / 5) % widths.len()];
+                let way = s.next(rows);
+                s.took(rows, way, cost[way] * (1.0 + 0.2 * rows as f64));
+            }
+            s.choice.now
+        };
+        assert_eq!(play(400, [0.020, 0.021, 0.024]), 0);
+        assert_eq!(play(40, [0.080, 0.060, 0.026]), 2, "within 40 steps");
+        assert_eq!(play(800, [0.020, 0.021, 0.024]), 0);
+    }
+
     #[test]
     fn every_way_runs_the_step() {
         let pool = |n| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
-        let ways = Ways::around(&pool(3), true, Some(pool(2)));
+        let ways = Ways::around(&pool(3), true, Some(pool(2)), Some(pool(4)));
         let seen = Mutex::new(std::collections::BTreeSet::new());
         for i in 0..100 {
-            let got = ways.run(|p, team| {
+            let got = ways.run(1 + i % 3, |p, team| {
                 seen.lock().unwrap().insert((p.current_num_threads(), team));
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 i
             });
             assert_eq!(got, i);
         }
-        assert_eq!(seen.into_inner().unwrap().into_iter().collect::<Vec<_>>(), [(2, true), (3, false), (3, true)]);
-        assert_eq!(Ways::around(&pool(1), false, None).ways.len(), 1);
+        assert_eq!(seen.into_inner().unwrap().into_iter().collect::<Vec<_>>(), [(2, true), (3, false), (3, true), (4, false)]);
+        assert_eq!(Ways::around(&pool(1), false, None, None).ways.len(), 1);
     }
 }
