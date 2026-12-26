@@ -2513,6 +2513,33 @@ impl<const WAYS: usize> Quicker<WAYS> {
 /// an expert is copied to the card for; `None`: all work at home.
 const LENT_FROM: [Option<usize>; 3] = [None, Some(16), Some(1)];
 
+thread_local! {
+    /// The way of [`LENT_FROM`] this thread's last prompt went, and the one
+    /// its prompts have to go ([`lent_as`]).
+    static WENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static GO: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The way the experts of the prompt this thread just read went, for
+/// [`lent_as`]. `None`: no prompt since the last call had a choice.
+pub(crate) fn way_lent() -> Option<usize> {
+    WENT.take()
+}
+
+/// Run `f` with the experts of its prompts going `way`, not the race's pick
+/// (`None`: the pick). The ways round differently, so what is to be compared
+/// with a prompt read before has to go as that one went.
+pub(crate) fn lent_as<R>(way: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<usize>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            GO.set(self.0);
+        }
+    }
+    let _back = Back(GO.replace(way));
+    f()
+}
+
 /// The race of [`LENT_FROM`], on the prompts themselves and by the time a
 /// token takes. A long prompt takes half a minute, so a race costs as few of
 /// them as it can: one way has all its turns first, one that is then far
@@ -2731,7 +2758,8 @@ impl ExpertPool {
         if first && let Some(known) = crate::persist::read(key).and_then(|j| serde_json::from_str(&j).ok()) {
             *race() = known;
         }
-        let way = race().way(tokens, first);
+        let way = GO.get().unwrap_or_else(|| race().way(tokens, first));
+        WENT.set(Some(way));
         let back = Back(self);
         self.set_lend(LENT_FROM[way]);
         let t = std::time::Instant::now();
