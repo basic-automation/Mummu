@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use burn::tensor::{Device, Tensor, TensorData};
 use rayon::prelude::*;
 
-use super::ir::{Block, Graph, RoutedFfn};
+use super::ir::{Block, ExpertLayer, Graph};
 use super::rehome::{self, Away, Copies, Part};
 use super::source::{self, Sources};
 use crate::nn::ExpertPool;
@@ -620,8 +620,8 @@ fn pool_of(g: &Graph) -> Option<Arc<ExpertPool>> {
     routed(g).next().map(|r| Arc::clone(&r.pool))
 }
 
-fn routed(g: &Graph) -> impl Iterator<Item = &RoutedFfn> {
-    g.nodes.iter().chain(g.mtp.iter().flat_map(|m| &m.nodes)).filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None })
+fn routed(g: &Graph) -> impl Iterator<Item = &ExpertLayer> {
+    g.nodes.iter().chain(g.mtp.iter().flat_map(|m| &m.nodes)).filter_map(|n| n.block.routed())
 }
 
 /// The class of `key`, a new one when it was not seen.
@@ -636,10 +636,10 @@ fn class_of(classes: &mut Vec<String>, key: String) -> usize {
 /// main graph runs every token and 0 (until measured) for the others: a
 /// drafting graph's.
 fn describe_rows(g: &Graph, pool: &Arc<ExpertPool>, classes: &mut Vec<String>) -> Vec<Row> {
-    let main = |l: usize| g.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.layer == l));
+    let main = |l: usize| g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.layer == l));
     (0..pool.num_layers())
         .map(|l| {
-            let k = routed(g).find(|r| r.layer == l).map_or(1, |r| r.top_k);
+            let k = routed(g).find(|r| r.layer == l).map_or(1, |r| r.way().top_k);
             let (unit_bytes, units) = (pool.unit_device_bytes(l), pool.routed_len(l));
             let kinds = pool.home(l, 0).kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
             let class = class_of(classes, format!("row {unit_bytes} {units} {k} {kinds}"));
@@ -680,7 +680,7 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
 /// empties the host's caches: a token runs every other row between two visits
 /// to this one, but the passes here ask for the same experts again, and the few
 /// a partly resident row leaves at home would all still be there.
-fn time_row(r: &RoutedFfn, hidden: usize, device: &Device, steps: bool, cold: &dyn Fn()) -> (f64, Vec<u64>) {
+fn time_row(r: &ExpertLayer, hidden: usize, device: &Device, steps: bool, cold: &dyn Fn()) -> (f64, Vec<u64>) {
     const STEPS: usize = 12;
     let mut seed = 0x9e37_79b9u32;
     let xs: Vec<Tensor<3>> = (0..STEPS)
@@ -1283,7 +1283,7 @@ pub fn place_within(g: &mut Graph, id: &str, device: &Device, most: u64) -> Resu
         rehome::movable(g)?;
         parts.extend(rehome::parts(g).into_iter().map(|p| (Of::Main, p)));
         if let Some(m) = g.mtp.as_deref().filter(|m| rehome::movable(m).is_ok()) {
-            let row = m.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some(r.layer) } else { None });
+            let row = m.nodes.iter().find_map(|n| n.block.routed().map(|r| r.layer));
             parts.push((Of::Mtp, Part { nodes: 0..m.nodes.len(), table: None, row }));
         }
         parts.iter().filter(|p| p.0 == Of::Main).for_each(|(_, p)| rehome::run_on(g, p, device));
@@ -1461,7 +1461,7 @@ fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Resul
 pub(super) fn place_loaded(g: &mut Graph) {
     let Some((device, id)) = routed(g).next().map(|r| {
         let id = r.pool.home(r.layer, 0).kquant_sites().map_or_else(|| "float".to_string(), |s| s[0].group().to_string());
-        (r.router.weight.val().device(), id)
+        (r.way().router.weight.val().device(), id)
     }) else {
         return;
     };

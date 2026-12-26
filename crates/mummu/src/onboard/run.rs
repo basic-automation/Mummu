@@ -297,7 +297,7 @@ impl Graph {
         let alone = |b: &Block| {
             matches!(
                 b,
-                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Ffn(_) | Block::Routed(_) | Block::Add | Block::Mul | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
+                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Experts(_) | Block::Add | Block::Mul | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
                     | Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }
             )
         };
@@ -389,7 +389,7 @@ impl Graph {
         // Experts at home gain nothing from more rows at once: only prompts
         // that lend them go this way (or a measurement that asks for it).
         let layers = |p: &crate::nn::ExpertPool| p.lends() || self.layers_on.load(std::sync::atomic::Ordering::Relaxed);
-        if self.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if layers(&r.pool) && r.pool.away(r.layer, device))) {
+        if self.nodes.iter().any(|n| n.block.routed().is_some_and(|r| layers(&r.pool) && r.pool.away(r.layer, device))) {
             return self.run_layers(ids, past, cache, device, until, chunk);
         }
         // A long prefill whose one-shot transients would not fit the
@@ -452,7 +452,7 @@ impl Graph {
             let mut taps = Vec::new();
             let mut from = 0;
             while from < self.nodes.len() {
-                let routed = self.nodes[from..].iter().position(|n| matches!(n.block, Block::Routed(_))).map(|n| from + n);
+                let routed = self.nodes[from..].iter().position(|n| n.block.routed().is_some()).map(|n| from + n);
                 let to = routed.unwrap_or(self.nodes.len());
                 for l in &mut lanes {
                     let pos = std::mem::replace(&mut l.pos, Positions::none());
@@ -468,8 +468,8 @@ impl Graph {
                 }
                 let Some(ni) = routed else { break };
                 let n = &self.nodes[ni];
-                let Block::Routed(r) = &n.block else { unreachable!("found above") };
-                let batch = r.pool.prompt_batch(r.layer, r.pool.top_k(r.top_k), device).max(chunk);
+                let r = n.block.routed().expect("found above");
+                let batch = r.pool.prompt_batch(r.layer, r.pool.top_k(r.way().top_k), device).max(chunk);
                 for lanes in lanes.chunks_mut((batch / chunk).max(1)) {
                     let rows = lanes.iter_mut().map(|l| if n.take[0] { l.slots[n.inputs[0]].take() } else { l.slots[n.inputs[0]].clone() }.expect("slot written")).collect();
                     let mut slots: Slots = vec![None; self.num_slots];
@@ -510,14 +510,15 @@ impl Graph {
                         kv += 2 * shape.num_kv_heads * shape.head_dim;
                     }
                 }
-                Block::Ffn(p) => {
-                    let width = p.pool.whole_weights(p.layer).map_or(0, |w| w.gate.val().dims()[1]);
-                    ffn = ffn.max(activation_peak_per_token_bytes(width));
-                }
-                Block::Routed(r) => {
-                    let width = r.pool.home(r.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
-                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
-                    routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
+                Block::Experts(p) => {
+                    for a in p.pool.always(p.layer) {
+                        ffn = ffn.max(activation_peak_per_token_bytes(a.weights.gate.val().dims()[1]));
+                    }
+                    if let Some(r) = &p.routed {
+                        let width = p.pool.home(p.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
+                        let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
+                        routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
+                    }
                 }
                 _ => {}
             }
@@ -851,6 +852,7 @@ impl Graph {
                 }
             }
             let framed = matches!(cx, Exec::Static { .. }) && diag.seen.is_none() && !super::teacher::active() && !super::diag::trace_enabled();
+            let takes_all = framed && n.inputs.first().and_then(|&i| slots[i].as_ref()).is_some_and(one_row) && self.takes(ni, nd).0;
             // What this node does of its neighbours' work.
             let mut around = crate::nn::Around { norm: inside.take_if(|(at, _)| *at == ni).map(|i| i.1), plus: None };
             if framed
@@ -1052,13 +1054,13 @@ impl Graph {
                     }
                     Exec::Static { st, .. } => conv.forward_static(arg(0), *kernel, st.conv(*state), around),
                 },
-                Block::Ffn(p) if around.norm.is_some() || around.plus.is_some() => {
+                Block::Experts(p) if takes_all => {
                     let x = arg(0);
                     let d = x.dims()[2];
-                    let w = p.pool.whole_weights(p.layer).expect("takes: whole weights");
-                    crate::nn::framed_gpu::swiglu([&w.gate, &w.up, &w.down], w.act, x.reshape([1, d]), around.norm, around.plus).reshape([1, 1, d])
+                    framed_layer(p, x.reshape([1, d]), around).reshape([1, 1, d])
                 }
-                Block::Ffn(p) => {
+                Block::Experts(p) if p.routed.is_some() => routed(p, arg(0), matches!(cx, Exec::Static { .. })),
+                Block::Experts(p) => {
                     let x = arg(0);
                     // The residual the FFN adds onto (a remote FFN's second
                     // input): the residual probe and lookahead verify read it.
@@ -1079,11 +1081,11 @@ impl Graph {
                     match pending {
                     None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
                     Some(pending) => {
-                    let local = p.pool.run_near(p.layer, xt.clone()).expect("a far tier sits beside whole weights");
+                    let local = p.pool.run_always(p.layer, &xt).expect("a far tier sits beside whole weights");
                     if super::diag::lookahead_verify()
                         && let Some(resid) = &resid
                         && let Exec::Dynamic { ids, past, cache, pos, side, .. } = &mut *cx
-                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| matches!(m.block, Block::Ffn(_))).map(|k| ni + 1 + k)
+                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| m.block.dense().is_some()).map(|k| ni + 1 + k)
                     {
                         // RADIAL LOOKAHEAD: the next layer's trunk on the
                         // near prefix, on scratch state, while the far tier
@@ -1295,12 +1297,6 @@ impl Graph {
                     }
                     x
                 }
-                Block::Routed(r) if around.norm.is_some() || around.plus.is_some() => {
-                    let x = arg(0);
-                    let d = x.dims()[2];
-                    r.pool.run_routed_framed(r.layer, &r.router, x.reshape([1, d]), r.pool.top_k(r.top_k), r.route.plain() == Some(true), around).reshape([1, 1, d])
-                }
-                Block::Routed(r) => routed(r, arg(0), matches!(cx, Exec::Static { .. })),
                 Block::MtpInput(m) => {
                     let x = arg(0);
                     let [b, t, _] = x.dims();
@@ -1388,12 +1384,14 @@ impl Graph {
                 (qkv, fits(&attn.o_proj.weight, device))
             }
             Block::ShortConv { conv, .. } => (conv_fits_weight(&conv.in_proj, device), fits(&conv.out_proj.weight, device)),
-            Block::Ffn(p) if p.pool.keep_fraction() >= 1.0 && !p.pool.has_far(p.layer) && p.pool.whole_folds(p.layer).is_none() => {
-                p.pool.whole_weights(p.layer).map_or((false, false), |w| (crate::nn::framed_gpu::gated(w.act) && all_fit(&[&w.gate, &w.up], device), fits(&w.down, device)))
-            }
-            Block::Routed(r) => {
-                let here = crate::nn::framed_gpu::on() && r.route.plain().is_some() && r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() && r.pool.routes_on_device(r.layer, device);
-                (here && !WITHOUT_EXPERTS.get(), here && !WITHOUT_EXPERTS.get())
+            Block::Experts(p) => {
+                // All of its launches or none: one description, one form.
+                let routed = match &p.routed {
+                    Some(r) => r.route.plain().is_some() && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get(),
+                    None => p.pool.keep_fraction() >= 1.0 && p.pool.has_always(p.layer) && !p.pool.has_far(p.layer),
+                };
+                let here = routed && framed_here(p, device);
+                (here, here)
             }
             Block::Head(h) => (!self.host.two_pass_head() && self.head_param(h).is_some_and(|p| fits(&p, device)), false),
             _ => (false, false),
@@ -1854,49 +1852,71 @@ fn token_ids(cx: &Exec<'_>, device: &Device) -> Tensor<2, Int> {
     }
 }
 
-/// A [`Block::Routed`] over `x [b, t, E]`: the router's top-k experts plus
-/// the shared expert ([`with_shared`]). `step`: `b` sequences' next tokens,
+/// Do the always-on experts of `p` run in framed launches on `device`?
+fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
+    crate::nn::framed_gpu::on() && p.pool.framed() && p.pool.always(p.layer).iter().all(|a| crate::nn::framed_gpu::always_fits(a, device))
+}
+
+/// One decode row `x [1, E]` through a layer that [`Graph::takes`] its
+/// neighbours' work: every group of experts adds to what the one before it
+/// left, the first to the residual.
+fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, around: crate::nn::Around<'_>) -> Tensor<2> {
+    let crate::nn::Around { norm, mut plus } = around;
+    if let Some(r) = &p.routed {
+        let around = crate::nn::Around { norm, plus: plus.take() };
+        plus = Some(p.pool.run_routed_framed(p.layer, &r.router, x.clone(), p.pool.top_k(r.top_k), r.route.plain() == Some(true), around));
+    }
+    for a in p.pool.always(p.layer) {
+        plus = Some(crate::nn::framed_gpu::always(&a, x.clone(), norm, plus));
+    }
+    plus.expect("a layer has experts")
+}
+
+/// A layer with a router over `x [b, t, E]`: its top-k experts plus the ones
+/// every token runs ([`with_always`]). `step`: `b` sequences' next tokens,
 /// one each, not a prompt.
-pub(super) fn routed(r: &super::ir::RoutedFfn, x: Tensor<3>, step: bool) -> Tensor<3> {
+pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, step: bool) -> Tensor<3> {
+    let r = p.way();
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     if WITHOUT_EXPERTS.get() {
         drop(crate::nn::linear2(&r.router, xt.clone()));
-        return with_shared(r, xt.clone(), xt).reshape([b, t, e]);
+        return with_always(p, xt.clone(), Some(xt), step).reshape([b, t, e]);
     }
-    let k = r.pool.top_k(r.top_k);
+    let k = p.pool.top_k(r.top_k);
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
-        if let Some(y) = r.route.plain().and_then(|norm| r.pool.run_routed_split(r.layer, &r.router, &xt, k, norm)) {
+        if let Some(y) = r.route.plain().and_then(|norm| p.pool.run_routed_split(p.layer, &r.router, &xt, k, norm)) {
             return y;
         }
         let routing = {
             let _s = crate::prof::scope("moe.route");
             crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, xt.clone()), r.n_experts, k)
         };
-        r.pool.run_layer(r.layer, xt, &routing)
+        p.pool.run_layer(p.layer, xt, &routing)
     };
     let routed = match r.route.plain() {
-        Some(norm) => r.pool.run_routed_device(r.layer, &r.router, xt.clone(), k, norm, step, &per_expert),
+        Some(norm) => p.pool.run_routed_device(p.layer, &r.router, xt.clone(), k, norm, step, &per_expert),
         None => per_expert(xt.clone()),
     };
-    with_shared(r, xt, routed.reshape([b * t, e])).reshape([b, t, e])
+    with_always(p, xt, Some(routed.reshape([b * t, e])), step).reshape([b, t, e])
 }
 
-/// `routed` (the experts' sum over `xt [rows, E]`) plus the shared expert
-/// (the pool row's whole weights, when it has them), scaled by its gate when
-/// there is one.
-pub(super) fn with_shared(r: &super::ir::RoutedFfn, xt: Tensor<2>, routed: Tensor<2>) -> Tensor<2> {
-    if r.shared_gate.is_none() && r.pool.whole_weights(r.layer).is_none() {
-        return routed;
+/// `sum` plus the experts every row of `xt [rows, E]` runs. `step`: as
+/// [`routed`]'s; only such a row is worth framed launches.
+///
+/// # Panics
+/// Without a sum and without such experts.
+pub(super) fn with_always(p: &super::ir::ExpertLayer, xt: Tensor<2>, sum: Option<Tensor<2>>, step: bool) -> Tensor<2> {
+    if step && xt.dims()[0] == 1 && xt.dtype() == burn::tensor::DType::F32 && framed_here(p, &xt.device()) {
+        return p.pool.always(p.layer).iter().fold(sum, |sum, a| Some(crate::nn::framed_gpu::always(a, xt.clone(), None, sum))).expect("a layer has experts");
     }
-    let e = xt.dims()[1];
-    let shared = r.pool.run_dense(r.layer, xt.clone(), None).expect("the shared expert is the row's whole weights");
-    let Some(gate) = &r.shared_gate else { return routed.add(shared) };
-    let sgate = burn::tensor::activation::sigmoid(xt.matmul(gate.val().reshape([e, 1])));
-    routed.add(shared.mul(sgate))
+    match (sum, p.pool.run_always(p.layer, &xt)) {
+        (Some(sum), Some(more)) => sum.add(more),
+        (sum, more) => sum.or(more).expect("a layer has experts"),
+    }
 }
 
 #[cfg(test)]
@@ -1955,7 +1975,7 @@ mod chunk_tests {
             if !g.advances_in_pieces() {
                 continue;
             }
-            routed += usize::from(g.nodes.iter().any(|n| matches!(n.block, super::Block::Routed(_))));
+            routed += usize::from(g.nodes.iter().any(|n| n.block.routed().is_some()));
             assert!(!g.layers_on.load(std::sync::atomic::Ordering::Relaxed), "only a measurement turns it on");
             let ids = ids(41);
             let (mut a, mut b) = (g.fresh_cache(), g.fresh_cache());
@@ -2034,5 +2054,197 @@ mod chunk_tests {
         eprintln!("{}: chunked vs one-shot max|Δ| {d:.3e}, argmax same {same}", path.display());
         assert!(same, "argmax differs (max|Δ| {d})");
         assert!(d < 5e-2, "max|Δ| {d}");
+    }
+}
+
+/// One layer of every mix of experts against the same sums on the host.
+#[cfg(all(test, feature = "cuda"))]
+mod layer_tests {
+    use super::{framed_here, framed_layer, routed, with_always};
+    use crate::nn::kquant::{Kind, bank_params, param};
+    use crate::nn::kquant_gpu::tests::random_weight;
+    use crate::nn::{Activation, AlwaysOn, Around, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+    use crate::onboard::ir::{ExpertLayer, Routed};
+    use burn::module::Param;
+    use burn::tensor::{DType, Tensor, TensorData};
+    use std::sync::Arc;
+
+    const E: usize = 512;
+    const MID: usize = 256;
+
+    fn values(n: usize, seed: usize) -> Vec<f32> {
+        (0..n).map(|i| ((i * 37 + seed * 11) % 101) as f32 / 50.0 - 1.0).collect()
+    }
+
+    /// `w [out, in]` times `x`, in f64.
+    fn times(w: &[f32], x: &[f64]) -> Vec<f64> {
+        w.chunks_exact(x.len()).map(|r| r.iter().zip(x).map(|(w, x)| f64::from(*w) * x).sum()).collect()
+    }
+
+    /// `[gate, up, down]` as the host has them.
+    type Plain = [Vec<f32>; 3];
+
+    fn swiglu(w: &Plain, x: &[f64]) -> Vec<f64> {
+        let mid: Vec<f64> = times(&w[0], x).iter().zip(times(&w[1], x)).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+        times(&w[2], &mid)
+    }
+
+    fn softmax_top(logits: &[f64], k: usize, renorm: bool) -> Vec<(usize, f64)> {
+        let top = logits.iter().copied().fold(f64::MIN, f64::max);
+        let sum: f64 = logits.iter().map(|l| (l - top).exp()).sum();
+        let mut p: Vec<(usize, f64)> = logits.iter().map(|l| (l - top).exp() / sum).enumerate().collect();
+        p.sort_by(|a, b| b.1.total_cmp(&a.1));
+        p.truncate(k);
+        let kept: f64 = p.iter().map(|p| p.1).sum();
+        if renorm { p.into_iter().map(|(e, w)| (e, w / kept)).collect() } else { p }
+    }
+
+    /// 0, 1 and many routed experts (all on the card, some, none), 0, 1 and 2
+    /// that every token runs, with and without a gate: framed launches, the
+    /// separate ones, and the ordinary step all answer the host's sums, and
+    /// the framed kernels ran where the layer says they do.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_every_mix_of_experts_answers_as_the_host() {
+        let (gpu, host) = (crate::backend::cuda_device(), crate::backend::cpu_device());
+        let kinds = [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80];
+        let row = |v: &[f32]| Tensor::<2>::from_data(TensorData::new(v.to_vec(), [1, v.len()]), (&gpu, DType::F32));
+        let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("reads back");
+        let (x, plus, gamma) = (values(E, 1), values(E, 9), values(E, 5).iter().map(|v| v + 1.5).collect::<Vec<_>>());
+        let mut norm = crate::nn::rms_norm(E, 1e-5, &gpu);
+        norm.gamma = Param::from_tensor(Tensor::<1>::from_data(TensorData::new(gamma.clone(), [E]), &gpu));
+        let rms = (x.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / E as f64 + 1e-5).sqrt();
+        let normed: Vec<f64> = x.iter().zip(&gamma).map(|(x, g)| f64::from(*x) / rms * f64::from(*g)).collect();
+        let normed32: Vec<f32> = normed.iter().map(|v| *v as f32).collect();
+        // The launch shapes are raced, and compared, elsewhere.
+        struct Pinned;
+        impl Drop for Pinned {
+            fn drop(&mut self) {
+                crate::nn::framed_gpu::pin(None);
+            }
+        }
+        let _pinned = Pinned;
+        crate::nn::framed_gpu::pin(Some([4, 2, 1]));
+        let mut seed = 0u64;
+        for (n, k, renorm) in [(0usize, 0usize, false), (1, 1, false), (2, 1, true), (12, 4, false), (40, 8, true)] {
+            for gates in [&[][..], &[false], &[true], &[true, false], &[true, true]] {
+                if n == 0 && gates.is_empty() {
+                    continue;
+                }
+                seed += 1;
+                let kind = |i: u64| kinds[((n as u64 + i) % 4) as usize];
+                // The routed ones, home on the host.
+                let mut plain: Vec<Plain> = vec![Default::default(); n];
+                let mut stacks = Vec::new();
+                for (part, (out, inp)) in [(MID, E), (MID, E), (E, MID)].into_iter().enumerate().take(if n == 0 { 0 } else { 3 }) {
+                    // One layout for gate and up, as a file has them.
+                    let w = random_weight(kind(u64::from(part == 2)), n * out, inp, seed * 100 + part as u64);
+                    for (e, w) in w.dequantize_out_in().chunks_exact(out * inp).enumerate() {
+                        plain[e][part] = w.to_vec();
+                    }
+                    stacks.push(bank_params(&w, n, "every-mix").into_iter().collect::<Vec<_>>());
+                }
+                let tier = crate::tier::Tier { device: 0, precision: crate::tier::Precision::Q4 };
+                let units: Vec<Arc<dyn ExpertExec>> = (0..n)
+                    .map(|e| {
+                        let [gate, up, down] = [0, 1, 2].map(|i| stacks[i][e].clone());
+                        Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: Activation::Silu }, host.clone(), tier, 1)) as Arc<dyn ExpertExec>
+                    })
+                    .collect();
+                let pool = Arc::new(ExpertPool::new(vec![units]));
+                // The host's own rounding is not what is compared; a copy on
+                // the card runs as its home does when it is made.
+                let homes = |mode: u8| (0..n).for_each(|e| pool.home(0, e).kquant_sites().expect("native").iter().for_each(|s| s.set_mode(mode)));
+                // The ones every token runs, on the card.
+                let mut always = Vec::new();
+                let mut beside: Vec<(Plain, Option<Vec<f32>>)> = Vec::new();
+                for (i, gated) in gates.iter().enumerate() {
+                    let ws = [(MID, E), (MID, E), (E, MID)].map(|(out, inp)| random_weight(kind(2 + u64::from(inp == MID)), out, inp, seed * 1000 + (i * 3 + out + inp) as u64));
+                    let gate = gated.then(|| values(E, 40 + i).iter().map(|v| v / 16.0).collect::<Vec<_>>());
+                    beside.push((ws.each_ref().map(|w| w.dequantize_out_in()), gate.clone()));
+                    let [g, u, d] = ws.map(|w| param(w, &gpu, "every-mix"));
+                    always.push(AlwaysOn {
+                        weights: ExpertWeights { gate: g, up: u, down: d, act: Activation::Silu },
+                        folds: None,
+                        gate: gate.map(|g| Param::from_tensor(Tensor::<1>::from_data(TensorData::new(g, [E]), &gpu))),
+                    });
+                }
+                pool.set_always(0, always);
+                let rw: Vec<f32> = values(E * n, 21).iter().map(|v| v / 16.0).collect();
+                let layer = ExpertLayer {
+                    pool: Arc::clone(&pool),
+                    layer: 0,
+                    routed: (n > 0).then(|| Routed {
+                        router: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
+                        n_experts: n,
+                        top_k: k,
+                        route: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None },
+                    }),
+                };
+                // On the host, in f64.
+                let mut want = vec![0f64; E];
+                if n > 0 {
+                    let logits: Vec<f64> = (0..n).map(|e| (0..E).map(|i| normed[i] * f64::from(rw[i * n + e])).sum()).collect();
+                    for (e, w) in softmax_top(&logits, k, renorm) {
+                        want.iter_mut().zip(swiglu(&plain[e], &normed)).for_each(|(s, y)| *s += w * y);
+                    }
+                }
+                for (w, gate) in &beside {
+                    let s = gate.as_ref().map_or(1.0, |g| 1.0 / (1.0 + (-g.iter().zip(&normed).map(|(g, x)| f64::from(*g) * x).sum::<f64>()).exp()));
+                    want.iter_mut().zip(swiglu(w, &normed)).for_each(|(o, y)| *o += s * y);
+                }
+                let scale = want.iter().fold(1f64, |m, v| m.max(v.abs()));
+                let what = format!("{n} routed (top {k}), {gates:?} always");
+                // The ordinary product with a router may round to f16 on a
+                // card, and a softmax makes that visible; the framed is exact.
+                let loose = if n > 0 { 2e-2 } else { 3e-4 };
+                let near = |how: &str, got: &[f32], plus: Option<&[f32]>, by: f64| {
+                    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                        let w = w + plus.map_or(0.0, |p| f64::from(p[i]));
+                        assert!((f64::from(*g) - w).abs() <= by * scale, "{what}, {how} [{i}]: {g} for {w}");
+                    }
+                };
+                let count = crate::nn::framed_gpu::launched;
+                // Every expert on the card, routed there.
+                if n > 0 {
+                    let all: Vec<u16> = (0..n as u16).collect();
+                    pool.set_resident(0, &all, &gpu).expect("room for a toy");
+                    pool.set_device_routed(true);
+                    assert!(pool.routes_on_device(0, &gpu), "{what}: a native bank");
+                }
+                assert!(framed_here(&layer, &gpu), "{what}: has framed launches");
+                // Route, gate and up, down; a gate, gate and up, down.
+                let launches: u64 = if n > 0 { 3 } else { 0 } + gates.iter().map(|g| 2 + u64::from(*g)).sum::<u64>();
+                let before = count();
+                let got = read(framed_layer(&layer, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
+                assert!(count() >= before + launches, "{what}: {} framed launches, {launches} expected", count() - before);
+                near("framed", &got, Some(&plus), 3e-4);
+                let got = read(framed_layer(&layer, row(&normed32), Around::default()));
+                near("framed, alone", &got, None, 3e-4);
+                // The same in separate launches, which is what auto may pick.
+                pool.set_framed(false);
+                assert!(!framed_here(&layer, &gpu));
+                let step = |step: bool| {
+                    let x = row(&normed32);
+                    read(if n > 0 { routed(&layer, x.reshape([1, 1, E]), step).reshape([1, E]) } else { with_always(&layer, x, None, step) })
+                };
+                let before = count();
+                near("separate", &step(true), None, loose);
+                assert_eq!(count(), before, "{what}: no framed launch");
+                pool.set_framed(true);
+                // Some of them at home, then all.
+                if n > 0 {
+                    for on in [(0..n as u16).step_by(2).collect::<Vec<_>>(), Vec::new()] {
+                        homes(crate::nn::kquant::NATIVE);
+                        pool.set_resident(0, &on, &gpu).expect("room for a toy");
+                        homes(crate::nn::kquant::F32);
+                        let before = count();
+                        near(&format!("{} on the card", on.len()), &step(true), None, loose);
+                        assert!(gates.is_empty() || count() > before, "{what}: the experts beside the split row are framed");
+                        near(&format!("{} on the card, not a step", on.len()), &step(false), None, loose);
+                    }
+                }
+            }
+        }
     }
 }

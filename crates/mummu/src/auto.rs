@@ -3140,7 +3140,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         .chain(sides.into_iter().flat_map(|side| crate::flex::switches::host_knobs(&graph.host, side, has_gdn)))
         .chain(graph.two_pass_head_fits().then(|| crate::flex::switches::two_pass_head_knob(&graph.host)))
         .collect();
-    let routed = graph.nodes.iter().find_map(|n| if let Block::Routed(r) = &n.block { Some((Arc::clone(&r.pool), r.top_k)) } else { None });
+    let routed = graph.nodes.iter().find_map(|n| n.block.routed().map(|r| (Arc::clone(&r.pool), r.way().top_k)));
     if let Some((pool, k)) = routed {
         knobs.extend(pool_knobs(&pool, Some(k), device));
     }
@@ -3148,7 +3148,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
     // one unit per layer. So does one of native k-quant blocks: they are only
     // read whole ([`crate::nn::kquant::Site::forward_ranges`]), so a part of
     // the layer takes as long as all of it, and choosing it comes on top.
-    let blocks = |w: crate::nn::ExpertWeights| {
+    let blocks = |w: &crate::nn::ExpertWeights| {
         if [&w.gate, &w.up, &w.down].iter().any(|p| crate::nn::kquant::site(&p.id).is_some()) {
             return false;
         }
@@ -3156,7 +3156,7 @@ pub(crate) fn graph_knobs(graph: &mut crate::onboard::Graph, id: &str, device: &
         width > 0 && width.is_multiple_of(moe::CLUSTER_BLOCK)
     };
     // Once: a graph whose knobs are raced again has its clusters.
-    if moe::ffn_pool(graph).is_some_and(|p| p.experts_per_layer() == 1 && p.num_layers() > 0 && (0..p.num_layers()).all(|l| p.whole_weights(l).is_some_and(blocks))) {
+    if moe::ffn_pool(graph).is_some_and(|p| p.experts_per_layer() == 1 && p.num_layers() > 0 && (0..p.num_layers()).all(|l| matches!(&p.always(l)[..], [a] if blocks(&a.weights)))) {
         moe::partition(graph, id, GRAPH_CLUSTERS);
     }
     if let Some(pool) = moe::ffn_pool(graph) {
@@ -3179,9 +3179,17 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
     )
 }
 
+/// The launches of a decode step's experts on an accelerator: framed (0), or
+/// separate ones ([`crate::nn::ExpertPool::set_framed`]).
+#[must_use]
+pub fn expert_launches_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
+    (Knob { name: "expert-launches".into(), settings: 2, raced_inside: false }, Box::new(move |s| pool.set_framed(s == 0)))
+}
+
 /// Every auto knob a shared expert pool gets — the same set for every
 /// model, offered by what the pool can do:
 ///
+/// - pools on an accelerator with the framed kernels: whether they run them;
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
 ///   accelerator, where the routing runs;
 /// - pools with more than one unit per layer on the dense path: the
@@ -3196,6 +3204,9 @@ pub fn pool_knobs(
     device: &burn::tensor::Device,
 ) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
     let mut knobs = Vec::new();
+    if crate::nn::kquant_gpu::supported(device) {
+        knobs.push(expert_launches_knob(Arc::clone(pool)));
+    }
     match top_k {
         Some(k) => {
             if !crate::backend::is_flex(device) {

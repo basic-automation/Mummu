@@ -131,4 +131,24 @@ fn main() {
     for (i, name) in ["apart", "framed"].iter().enumerate() {
         println!("STEP_PROFILE bucket {len} {name}: uncaptured step {:.3} ms, captured replay {:.3} ms", un[i], took[i]);
     }
+
+    // Replays queued behind one another: what a further one adds is the time
+    // the device works on a step, the rest of a single one's is spent around it.
+    for (i, name) in ["apart", "framed"].iter().enumerate() {
+        let mut batch = |n: usize| {
+            med((0..30)
+                .map(|_| {
+                    let _ = Device::sync(&dev);
+                    let t = Instant::now();
+                    // SAFETY: as above.
+                    (0..n).for_each(|_| drop(unsafe { graphs[i].replay() }.clone()));
+                    let handed = t.elapsed().as_secs_f64() * 1e3;
+                    let _ = Device::sync(&dev);
+                    if n == 1 { handed } else { t.elapsed().as_secs_f64() * 1e3 }
+                })
+                .collect())
+        };
+        let (handed, two, ten) = (batch(1), batch(2), batch(10));
+        println!("STEP_PROFILE bucket {len} {name}: device time {:.3} ms a step, around one {:.3} ms, submitting one {handed:.3} ms", (ten - two) / 8.0, two - (ten - two) / 4.0);
+    }
 }

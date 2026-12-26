@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use burn::module::{Module, Param, ParamId};
+use burn::module::{Param, ParamId};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 
 use crate::decode::{Generated, OnToken, SamplerOptions};
@@ -26,6 +26,7 @@ use crate::nn::ple::PleInput;
 use crate::onboard::features::{Features, Kind};
 use crate::onboard::source::Sources;
 use crate::onboard::weights::{Rows, Weights};
+use crate::onboard::ir::ExpertLayer;
 use crate::onboard::{Block, Graph};
 use crate::pack::{ImportAction, Pack, Precision, Role, TensorEntry};
 use crate::tier::Tier;
@@ -171,11 +172,7 @@ impl Stored {
     pub fn pools(&self) -> Vec<Arc<ExpertPool>> {
         let mut out: Vec<Arc<ExpertPool>> = Vec::new();
         for n in &self.graph.nodes {
-            let p = match &n.block {
-                Block::Ffn(p) => &p.pool,
-                Block::Routed(r) => &r.pool,
-                _ => continue,
-            };
+            let Block::Experts(ExpertLayer { pool: p, .. }) = &n.block else { continue };
             if !out.iter().any(|q| Arc::ptr_eq(p, q)) {
                 out.push(Arc::clone(p));
             }
@@ -209,9 +206,7 @@ impl Drop for Stored {
         }
         for pool in self.pools() {
             for l in 0..pool.num_layers() {
-                if let Some(w) = pool.whole_weights(l) {
-                    w.visit(&mut ids);
-                }
+                pool.always(l).iter().for_each(|a| a.visit(&mut ids));
                 for e in 0..pool.row_len(l) {
                     ids.0.extend(pool.home(l, e).param_ids());
                 }

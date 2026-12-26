@@ -81,7 +81,7 @@ fn rows_nobody_reads_change_nothing() {
     // Three of its six layers keep nothing.
     let g = Toy::borrowing().graph(&d);
     let from = g.tail().expect("each row on its own behind the last keys");
-    assert_eq!(g.nodes[from..].iter().filter(|n| matches!(n.block, Block::Ffn(_))).count(), 4);
+    assert_eq!(g.nodes[from..].iter().filter(|n| n.block.dense().is_some()).count(), 4);
 }
 
 /// A prompt long enough for the chunked recurrence and past every sparse
@@ -249,7 +249,7 @@ fn a_part_of_an_ffn_is_only_offered_where_it_can_be_faster() {
     for blocks in [false, true] {
         let mut g = super::onboard_gguf(&Toy::plain().file(blocks), &cpu, super::Options::default()).unwrap().graph;
         let pool = super::moe::ffn_pool(&g).expect("a dense FFN");
-        let native = crate::nn::kquant::site(&pool.whole_weights(0).unwrap().gate.id).is_some();
+        let native = crate::nn::kquant::site(&pool.always(0)[0].weights.gate.id).is_some();
         assert_eq!(native, blocks);
         let names: Vec<String> = crate::auto::graph_knobs(&mut g, "toy-parts", &cpu).into_iter().map(|(k, _)| k.name).collect();
         assert_eq!(names.iter().any(|n| n.starts_with("ffn-")), !blocks, "{names:?}");
@@ -762,7 +762,7 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
         assert_eq!(parts.last().unwrap().nodes.end, g.nodes.len());
         let ahead = &g.nodes[..parts[0].nodes.start];
         assert!(ahead.iter().all(|n| matches!(n.block, Block::Embed(_))), "{name}: only the gather stays out");
-        assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| matches!(n.block, Block::Routed(_))).count());
+        assert_eq!(parts.iter().filter(|p| p.row.is_some()).count(), g.nodes.iter().filter(|n| n.block.routed().is_some()).count());
         let run = |g: &Graph, on: &Device| -> Vec<Vec<f32>> {
             let mut c = g.new_cache();
             [(vec![3u32, 14, 15, 9], 0usize), (vec![7], 4), (vec![1], 5)]
