@@ -196,6 +196,9 @@ impl crate::auto::QuantSite for MoeLayer<Conv> {
         self.dense.release();
         self.rebuild();
     }
+    fn settle(&mut self) {
+        self.dense.settle();
+    }
 }
 
 const fn host_tier() -> Tier {

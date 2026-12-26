@@ -60,11 +60,35 @@ pub(crate) fn assert_same(a: &[f32], b: &[f32], what: &str) {
 }
 
 /// Hands the C allocator's free blocks back to the system: after a model or
-/// a copy of one is dropped, which [`keep_large_blocks`] would keep.
+/// a copy of one is dropped, which [`keep_large_blocks`] would keep, and
+/// after a load. Changes no setting of the allocator, which is the app's.
 pub fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: takes a plain integer and locks internally.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "android")]
+    {
+        unsafe extern "C" {
+            fn mallopt(param: libc::c_int, value: libc::c_int) -> libc::c_int;
+        }
+        /// bionic's `M_PURGE` (`malloc.h`, API 28): an action, not a setting.
+        const M_PURGE: libc::c_int = -101;
+        // SAFETY: takes plain integers and locks internally; an older
+        // system does not know the number and returns 0.
+        unsafe {
+            mallopt(M_PURGE, 0);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: no zone means all of them, no goal as much as there is.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
