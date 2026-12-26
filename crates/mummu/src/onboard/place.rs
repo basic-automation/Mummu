@@ -1787,6 +1787,15 @@ pub(crate) fn short_of_memory(e: &str) -> bool {
 pub(super) fn make_room_after_failure(g: &Graph) -> bool {
     let mut slot = lock(g);
     let Some(st) = slot.as_mut() else { return false };
+    // Whatever was on its way may be among what failed, and says so only to
+    // a queue whose errors are gone: those rows go home unread.
+    if let (Some(sent), Some(pool)) = (st.fresh.sent.take(), pool_of(g)) {
+        let t = st.parts.len();
+        for l in sent.rows() {
+            let _ = on_stream(st.stream, || pool.set_resident(l, &[], &st.device));
+            st.held[t + l] = None;
+        }
+    }
     if st.piece > widest_piece() {
         // At once: whoever tries again has few tries.
         st.wide = widest_piece();
@@ -1800,15 +1809,6 @@ pub(super) fn make_room_after_failure(g: &Graph) -> bool {
         return true;
     }
     st.reserve += need;
-    // Whatever was on its way may be among what failed, and says so only to
-    // a queue whose errors are gone: those rows go home unread.
-    if let (Some(sent), Some(pool)) = (st.fresh.sent.take(), pool_of(g)) {
-        let t = st.parts.len();
-        for l in sent.rows() {
-            let _ = on_stream(st.stream, || pool.set_resident(l, &[], &st.device));
-            st.held[t + l] = None;
-        }
-    }
     let sent = pool_of(g).is_some_and(|pool| send_home(st, &pool, need));
     on_stream(st.stream, || crate::backend::return_memory(&st.device));
     sent
