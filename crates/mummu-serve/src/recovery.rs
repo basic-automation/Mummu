@@ -1353,11 +1353,6 @@ fn who_failed(devices: &[DeviceKey], labels: &str) -> String {
     }
 }
 
-/// The client-facing sentence for a decision.
-///
-/// Worded to be true whether the failure hit a resident model or a load that
-/// never finished: "unloaded the model" told a client whose FIRST load failed
-/// that something had been unloaded when nothing was ever resident.
 /// Did the device fail in a way no reload in this process cures? CUDA's
 /// context keeps such an error until the process ends (module header).
 fn is_for_good(cause: &str) -> bool {
@@ -1366,6 +1361,11 @@ fn is_for_good(cause: &str) -> bool {
         .any(|s| cause.contains(s))
 }
 
+/// The client-facing sentence for a decision.
+///
+/// Worded to be true whether the failure hit a resident model or a load that
+/// never finished: "unloaded the model" told a client whose FIRST load failed
+/// that something had been unloaded when nothing was ever resident.
 fn decision_message(decision: Decision, who: &str, cause: &str) -> String {
     match decision {
         Decision::Reload => format!(
