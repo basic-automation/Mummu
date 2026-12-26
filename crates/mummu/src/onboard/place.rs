@@ -2842,6 +2842,7 @@ mod memory_tests {
         let narrow = logits(g);
         assert_eq!(feed(g, 2048), Some(2048));
         assert_eq!(g.piece_within(4096, 0, u64::MAX), 2048);
+        assert_eq!(g.prompt_piece(), 2048, "what the drivers hand over");
         let peak = narrow.iter().fold(0f32, |m, v| m.max(v.abs()));
         assert!(logits(g).iter().zip(&narrow).all(|(a, b)| (a - b).abs() < 1e-2 * peak));
         // The weights alone fit: the piece gives way, no weight does.
@@ -2859,6 +2860,7 @@ mod memory_tests {
         assert!(make_room_after_failure(g));
         before_request(g, 64, 0);
         assert_eq!(piece(g), Some(widest_piece()), "it ran out of memory once");
+        assert_eq!(g.prompt_piece(), widest_piece());
         assert_eq!(lock(g).as_ref().expect("placed").held, held);
     }
 
