@@ -280,6 +280,12 @@ impl KQuantWeight {
             let tile =
                 crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb])
                     .expect("whole blocks");
+            #[cfg(target_vendor = "apple")]
+            // SAFETY: each task writes only columns [o0, o0+nt) of `y`.
+            unsafe {
+                crate::apple::product_into(x, &tile, [m, inp, nt], (yp as *mut f32).add(o0), out);
+            }
+            #[cfg(not(target_vendor = "apple"))]
             // SAFETY: each task writes only columns [o0, o0+nt) of `y`;
             // strides describe `x` [m, inp], `tile`ᵀ [inp, nt] and `y`.
             unsafe {
