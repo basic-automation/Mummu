@@ -854,7 +854,7 @@ mod tests {
         let mut r = s.recorder(5, 2, &toy(0));
         [2, 4, 5].into_iter().for_each(|n| r.at(n, 5, &toy(n)));
         while r.points.lock().unwrap().as_mut().unwrap().drop_oldest(true) {}
-        assert_eq!(r.points(), [(5, toy(5))]);
+        assert_eq!(r.points().into_iter().map(|(p, k)| (p, k.cache)).collect::<Vec<_>>(), [(5, toy(5))]);
     }
 
     /// A chat whose history writes another opening than the one a reply was
@@ -877,7 +877,7 @@ mod tests {
             }
             let points = r.points();
             let at: Vec<usize> = points.iter().map(|p| p.0).collect();
-            keep(&s, p, points);
+            s.keep(p, points);
             at
         };
         assert_eq!(read(&first), [5], "nothing known yet");
