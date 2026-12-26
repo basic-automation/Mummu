@@ -1775,20 +1775,6 @@ pub const LM_SAMPLE_STEPS: usize = 49;
 /// Keep-fractions the FFN router knob steps through (setting 0 exact).
 pub const FFN_KEEP_STEPS: [f32; 7] = [1.0, 0.97, 0.94, 0.9, 0.85, 0.8, 0.7];
 
-/// Gate sample strides the FFN router-sample knob steps through (setting 0
-/// the whole gate, exact routing): the router estimates each unit's gate
-/// energy from `1/stride` of its gate ([`crate::nn::ExpertPool::set_probe_stride`]).
-pub const FFN_PROBE_STEPS: [usize; 4] = [1, 2, 4, 8];
-
-/// The FFN router's gate-sample knob over `pool` (views of whole layers).
-#[must_use]
-pub fn ffn_probe_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (
-        Knob { name: "ffn-router-sample".into(), settings: FFN_PROBE_STEPS.len(), raced_inside: false },
-        Box::new(move |s| pool.set_probe_stride(FFN_PROBE_STEPS[s.min(FFN_PROBE_STEPS.len() - 1)])),
-    )
-}
-
 /// The shared FFN-router knob over `pool`.
 #[must_use]
 pub fn ffn_router_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
@@ -3274,9 +3260,6 @@ pub fn pool_knobs(
         }
         None if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1) => {
             knobs.push(ffn_router_knob(Arc::clone(pool)));
-            if (0..pool.num_layers()).any(|l| pool.row_len(l) > 1 && pool.get(l, 0).view_ranges().is_some()) {
-                knobs.push(ffn_probe_knob(Arc::clone(pool)));
-            }
         }
         None => {}
     }

@@ -187,12 +187,11 @@ impl Toy {
         t
     }
 
-    /// A layer ahead of the routed ones, then experts scored each on its own, with a bias on the
-    /// choice; the rotation's divisors in the file.
+    /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
         let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { score: Score::Sigmoid, renormalize: true, biased: true }, shared: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, FeedForward::Leading { width: 128, act: Activation::Silu }), layer(attn, ffn)]);
+        let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
         t
     }
@@ -351,7 +350,7 @@ impl Toy {
     pub fn wide(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
             match &mut l.ffn {
-                FeedForward::Leading { width, .. } | FeedForward::Tower { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
+                FeedForward::Unrouted { width } | FeedForward::Tower { width, .. } | FeedForward::Routed { width, .. } => *width = 1024,
             }
         }
         self
@@ -362,7 +361,7 @@ impl Toy {
     #[cfg(test)]
     pub fn dense(mut self) -> Self {
         for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
-            l.ffn = FeedForward::Leading { width: 128, act: Activation::Silu };
+            l.ffn = FeedForward::Unrouted { width: 128 };
         }
         self
     }
@@ -401,7 +400,7 @@ impl Toy {
             .kv_f32(&k(if x.norm == NormKind::Rms { "attention.layer_norm_rms_epsilon" } else { "attention.layer_norm_epsilon" }), x.eps as f32)
             .kv_f32(&k("rope.freq_base"), x.rope.theta)
             .kv_u32(&k("rope.dimension_count"), n(x.rope.dim));
-        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Leading { width, .. } = l.ffn { Some(width) } else { None }) {
+        if let Some(width) = x.layers.iter().find_map(|l| if let FeedForward::Unrouted { width } = l.ffn { Some(width) } else { None }) {
             g = g.kv_u32(&k("feed_forward_length"), n(width));
         }
         if let Some(&e) = x.eos.first() {

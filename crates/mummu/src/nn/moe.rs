@@ -182,20 +182,17 @@ impl SparseMoe {
     }
 }
 
-/// An expert every token of a layer runs: a dense FFN's whole, or one shared
-/// beside the routed ones.
+/// An expert every token of a layer runs, shared beside the routed ones.
 #[derive(Clone)]
 pub struct AlwaysOn {
     pub weights: ExpertWeights,
-    /// Which projections are stored in a folded Hadamard basis.
-    pub folds: Option<super::hadamard::LayerHadamard>,
     /// `[hidden]`: scales the output per token by `sigmoid(x · gate)`.
     pub gate: Option<Param<Tensor<1>>>,
 }
 
 impl From<ExpertWeights> for AlwaysOn {
     fn from(weights: ExpertWeights) -> Self {
-        Self { weights, folds: None, gate: None }
+        Self { weights, gate: None }
     }
 }
 
@@ -203,21 +200,7 @@ impl AlwaysOn {
     /// Its output over the rows `xt [n, hidden]`.
     #[must_use]
     pub fn run(&self, xt: Tensor<2>) -> Tensor<2> {
-        let w = &self.weights;
-        let y = match &self.folds {
-            None => w.swiglu(xt.clone()),
-            Some(h) => {
-                use super::hadamard::Fold;
-                use super::linear::project_param as project;
-                let f = h.folds;
-                let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
-                let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
-                let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
-                let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
-                project(act, &w.down)
-            }
-        };
+        let y = self.weights.swiglu(xt.clone());
         let Some(gate) = &self.gate else { return y };
         let e = xt.dims()[1];
         y.mul(activation::sigmoid(xt.matmul(gate.val().reshape([e, 1]))))
@@ -229,11 +212,11 @@ impl AlwaysOn {
         self.weights.gate.val().device() == *device && self.gate.as_ref().is_none_or(|g| g.val().device() == *device)
     }
 
-    /// Its weights through `m`; `folds`: the folded basis where they go.
+    /// Its weights through `m`.
     #[must_use]
-    pub fn map<M: burn::module::ModuleMapper>(&self, m: &mut M, folds: Option<super::hadamard::LayerHadamard>) -> Self {
+    pub fn map<M: burn::module::ModuleMapper>(&self, m: &mut M) -> Self {
         use burn::module::Module as _;
-        Self { weights: self.weights.clone().map(m), folds, gate: self.gate.clone().map(|g| m.map_float(g)) }
+        Self { weights: self.weights.clone().map(m), gate: self.gate.clone().map(|g| m.map_float(g)) }
     }
 
     pub fn visit<V: burn::module::ModuleVisitor>(&self, v: &mut V) {
@@ -1623,7 +1606,7 @@ impl ExpertPool {
     }
 
     /// The grouped partial path of [`Self::run_dense`]: when every unit is
-    /// a view into the layer's whole weights (no Hadamard folds, nothing
+    /// a view into the layer's whole weights (nothing
     /// staged elsewhere), the active units of all rows run as ONE call per
     /// projection over their coalesced neuron ranges. The gate runs once
     /// for the whole layer (the router needs every unit's gate energy
@@ -1640,7 +1623,7 @@ impl ExpertPool {
         skip: Option<(f32, &[f32])>,
         keep: f32,
     ) -> Option<Tensor<2>> {
-        let [AlwaysOn { weights: w, folds: None, gate: None }] = &self.always(layer)[..] else { return None };
+        let [AlwaysOn { weights: w, gate: None }] = &self.always(layer)[..] else { return None };
         let views: Vec<Vec<std::ops::Range<usize>>> =
             execs.iter().map(|e| e.view_ranges().map(<[_]>::to_vec)).collect::<Option<_>>()?;
         if views.iter().flatten().map(std::ops::Range::len).sum::<usize>() != w.gate.val().dims()[1] {
@@ -3823,6 +3806,27 @@ mod tests {
         let (kept, offered) = pool.take_dense_rows();
         assert!(kept < offered, "{kept} of {offered}");
         assert_ne!(skipped, dense);
+    }
+
+    /// No cap makes a router pick more than the model's own k, which is less
+    /// than its experts ([`crate::onboard`] refuses any other model): neither
+    /// one set by hand nor any setting of auto's knob, saved ones out of range
+    /// included.
+    #[test]
+    fn nothing_raises_the_models_own_top_k() {
+        let device = crate::backend::cpu_device();
+        let pool = std::sync::Arc::new(router_pool(&device).0);
+        for k in 1..EXPERTS {
+            for cap in [0, 1, k, k + 1, EXPERTS, usize::MAX] {
+                pool.set_top_k_cap(cap);
+                assert!((1..=k).contains(&pool.top_k(k)), "k {k} cap {cap}");
+            }
+            let (knob, set) = crate::auto::moe_top_k_knob(std::sync::Arc::clone(&pool), k);
+            for s in 0..knob.settings {
+                set(s);
+                assert!((1..=k).contains(&pool.top_k(k)), "k {k} setting {s}");
+            }
+        }
     }
 
     #[test]

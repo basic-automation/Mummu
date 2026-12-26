@@ -560,12 +560,6 @@ pub enum Fold {
     Z,
     /// `ssm_out`.
     Out,
-    /// `ffn_gate`.
-    Gate,
-    /// `ffn_up`.
-    Up,
-    /// `ffn_down`.
-    Down,
 }
 
 /// Which of one layer's projections are Hadamard-folded.
@@ -590,9 +584,6 @@ impl LayerFolds {
             Fold::Qkv => 1 << 4,
             Fold::Z => 1 << 5,
             Fold::Out => 1 << 6,
-            Fold::Gate => 1 << 7,
-            Fold::Up => 1 << 8,
-            Fold::Down => 1 << 9,
         }
     }
 

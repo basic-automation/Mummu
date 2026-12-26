@@ -16,16 +16,11 @@ use crate::nn::{ExpertWeights, PositionTables, band_mask, causal_mask};
 pub struct Reference<'a>(pub &'a Graph);
 
 /// `down(act(gate x) · up x)`, each projection on its own.
-fn swiglu(w: &ExpertWeights, x: Tensor<2>, had: Option<&crate::nn::hadamard::LayerHadamard>) -> Tensor<2> {
-    use crate::nn::hadamard::Fold;
-    let folded = |f: Fold, x: Tensor<2>| match had.filter(|h| h.folds.has(f)) {
-        Some(h) => h.consts.forward(x),
-        None => x,
-    };
+fn swiglu(w: &ExpertWeights, x: Tensor<2>) -> Tensor<2> {
     let mul = |p: &burn::module::Param<Tensor<2>>, x: Tensor<2>| crate::nn::linear2(&Linear { weight: p.clone(), bias: None }, x);
-    let gate = w.act.apply(mul(&w.gate, folded(Fold::Gate, x.clone())));
-    let up = mul(&w.up, folded(Fold::Up, x));
-    mul(&w.down, folded(Fold::Down, gate.mul(up)))
+    let gate = w.act.apply(mul(&w.gate, x.clone()));
+    let up = mul(&w.up, x);
+    mul(&w.down, gate.mul(up))
 }
 
 impl CausalLm for Reference<'_> {
@@ -204,7 +199,7 @@ impl Reference<'_> {
                         y = Some(back(p.pool.home(p.layer, 0).run(&all, n, width)));
                     }
                     for a in &always {
-                        let mut out = swiglu(&a.weights, h.clone(), a.folds.as_ref());
+                        let mut out = swiglu(&a.weights, h.clone());
                         if let Some(gate) = &a.gate {
                             out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
                         }

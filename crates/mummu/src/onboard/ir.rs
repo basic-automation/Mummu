@@ -59,17 +59,16 @@ pub enum AttnKind {
 /// A feed-forward layer of any model: a row of an [`ExpertPool`] (see
 /// [`super::moe`]). What every token runs are the row's always-on experts
 /// ([`ExpertPool::always`]): any number shared beside the routed ones, each with
-/// or without a gate of its own, or the only one of a layer ahead of the routed
-/// layers. A
-/// partitioned pack's remote clusters are the row's far tier
+/// or without a gate of its own. A partitioned pack's remote clusters are the row's far tier
 /// ([`ExpertPool::has_far`]).
 #[derive(Clone)]
 pub struct ExpertLayer {
     pub pool: Arc<ExpertPool>,
     /// This layer's row in `pool`.
     pub layer: usize,
-    /// Its other experts are chosen per token; `None`: it has no router.
-    pub routed: Option<Routed>,
+    /// How its other experts are chosen per token. No loader makes a layer
+    /// without a router, and no other crate can.
+    pub(crate) routed: Option<Routed>,
 }
 
 impl ExpertLayer {

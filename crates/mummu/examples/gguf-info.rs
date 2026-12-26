@@ -30,7 +30,7 @@ fn check(path: &str) -> String {
             Mixer::DeltaNet => "deltanet".into(),
         };
         let ffn = match l.ffn {
-            FeedForward::Leading { .. } => "leading, no router".into(),
+            FeedForward::Unrouted { .. } => "no router".into(),
             FeedForward::Tower { .. } => "image tower".into(),
             FeedForward::Routed { experts, top_k, shared, .. } => format!("top {top_k} of {experts}, shared {}", shared.is_some()),
         };

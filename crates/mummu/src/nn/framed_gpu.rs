@@ -199,7 +199,7 @@ pub fn param(p: &Param<Tensor<2>>, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
 #[must_use]
 pub fn always_fits(a: &super::AlwaysOn, device: &Device) -> bool {
     let w = &a.weights;
-    a.folds.is_none() && gated(w.act) && all_fit(&[&w.gate, &w.up], device) && fits(&w.down, device) && a.gate.as_ref().is_none_or(|g| g.val().device() == *device)
+    gated(w.act) && all_fit(&[&w.gate, &w.up], device) && fits(&w.down, device) && a.gate.as_ref().is_none_or(|g| g.val().device() == *device)
 }
 
 /// `plus + s · expert(n)` for a decode row `x [1, in]` over `n = norm(x)`,

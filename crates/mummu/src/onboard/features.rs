@@ -97,9 +97,9 @@ pub struct Route {
 /// A layer's feed-forward part.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
-    /// Three matrices, `act` on the gate, ahead of a mixture's routed layers
-    /// ([`super::mixture`]): one expert that every token runs.
-    Leading { width: usize, act: Activation },
+    /// One gated part for every token. Read only to be refused by name
+    /// ([`super::mixture`]): no block here runs it.
+    Unrouted { width: usize },
     /// An image tower's ([`Features::of_tower`]): two matrices and an
     /// activation between them.
     Tower { width: usize, act: Activation, bias: bool },
@@ -333,14 +333,13 @@ pub struct Want {
 /// that share it, in row order (the order [`Features::tensors`] lists them
 /// in). The last two have a name some layers use for one matrix alone
 /// ([`Names::stacks`]).
-const STACKED: [(&str, &[&str]); 7] = [
+const STACKED: [(&str, &[&str]); 6] = [
     ("hc_attn_down_inject.weight", &["hc_attn_down.weight", "hc_attn_inject.weight"]),
     ("hc_ffn_down_inject.weight", &["hc_ffn_down.weight", "hc_ffn_inject.weight"]),
     ("attn_qkv_gate.weight", &["attn_qkv.weight", "attn_gate.weight"]),
     ("ssm_beta_alpha.weight", &["ssm_beta.weight", "ssm_alpha.weight"]),
     ("attn_qkv.weight", &["attn_q.weight", "attn_k.weight", "attn_v.weight"]),
     ("attn_qkv.bias", &["attn_q.bias", "attn_k.bias", "attn_v.bias"]),
-    ("ffn_up.weight", &["ffn_gate.weight", "ffn_up.weight"]),
 ];
 
 /// Names of layer tensors some converters write, and the ones used here.
@@ -628,14 +627,11 @@ impl<'a> Names<'a> {
     }
 
     /// Whether `whole` of block `l`, which is there, is the stack: a
-    /// `DeltaNet` has one projection named like an attention's three, and a
-    /// feed-forward part's `up` holds its gate only when it is alone and
-    /// twice as high as `down` is wide.
+    /// `DeltaNet` has one projection named like an attention's three.
     fn stacks(&self, l: usize, whole: &str) -> bool {
         let there = |field: &str| self.index.contains_key(format!("blk.{l}.{field}").as_str());
         match whole {
             "attn_qkv.weight" | "attn_qkv.bias" => !there("ssm_a"),
-            "ffn_up.weight" => !there("ffn_gate.weight") && self.dim(l, whole, 1).is_some_and(|h| self.dim(l, "ffn_down.weight", 0).is_some_and(|w| h == 2 * w)),
             _ => true,
         }
     }
@@ -643,8 +639,9 @@ impl<'a> Names<'a> {
     /// A layer's experts: their count and width, from a stacked bank or from
     /// one tensor an expert.
     fn experts(&self, l: usize) -> Option<(usize, usize)> {
-        if let Some(n) = self.dim(l, "ffn_gate_exps.weight", 2) {
-            return Some((n, self.dim(l, "ffn_gate_exps.weight", 1)?));
+        // A header leaves out a last size of one.
+        if let Some(width) = self.dim(l, "ffn_gate_exps.weight", 1) {
+            return Some((self.dim(l, "ffn_gate_exps.weight", 2).unwrap_or(1), width));
         }
         let width = self.dim(l, "ffn_gate_exps.0.weight", 1)?;
         Some(((0..).take_while(|e| self.has(l, &format!("ffn_gate_exps.{e}.weight"))).count(), width))
@@ -1093,7 +1090,7 @@ impl Features {
                 t(&format!("ffn_down{suffix}.weight"), Matrix, &[width, e]);
             };
             match layer.ffn {
-                FeedForward::Leading { width, .. } => ffn(&mut t, "", width),
+                FeedForward::Unrouted { width } => ffn(&mut t, "", width),
                 FeedForward::Tower { width, bias, .. } => {
                     for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
                         t(&format!("ffn_{n}.weight"), Matrix, &dims);
@@ -1272,9 +1269,8 @@ impl Features {
                 ("attn_qkv.weight", Mixer::DeltaNet, _) => Fold::Qkv,
                 ("attn_gate.weight", Mixer::DeltaNet, _) => Fold::Z,
                 ("ssm_out.weight", Mixer::DeltaNet, _) => Fold::Out,
-                ("ffn_gate.weight", _, FeedForward::Leading { .. }) => Fold::Gate,
-                ("ffn_up.weight", _, FeedForward::Leading { .. }) => Fold::Up,
-                ("ffn_down.weight", _, FeedForward::Leading { .. }) => Fold::Down,
+                // The whole model is refused for this layer.
+                ("ffn_gate.weight" | "ffn_up.weight" | "ffn_down.weight", _, FeedForward::Unrouted { .. }) => continue,
                 _ => return Err(elsewhere()),
             };
             layers[l].insert(fold);
@@ -1365,10 +1361,7 @@ impl Look<'_> {
         let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
-            (true, None) => {
-                let act = says.map_or(Ok(self.facts.gate), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
-                FeedForward::Leading { width, act }
-            }
+            (true, None) => FeedForward::Unrouted { width },
             (false, None) if has("ffn_up.weight") && has("ffn_down.weight") => {
                 // Without a tower it is refused whatever its activation is.
                 let act = says.map_or_else(|| self.facts.activation.or((!self.tower).then_some(Activation::Gelu)).ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
@@ -1380,7 +1373,7 @@ impl Look<'_> {
             }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
-                if self.m.size("expert_count").is_some_and(|n| n != experts) || experts < 2 || !(1..=experts).contains(&top_k) {
+                if self.m.size("expert_count").is_some_and(|n| n != experts) || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
                 let shared = self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") });

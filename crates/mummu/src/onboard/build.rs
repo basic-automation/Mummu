@@ -51,11 +51,10 @@ enum Mix {
 }
 
 /// A layer's feed-forward part, loaded: a router (and the bias on its choice)
-/// with the experts every token runs, each with its gate; the only expert of a
-/// layer ahead of those; or an image tower's two matrices.
+/// with the experts every token runs, each with its gate, or an image tower's two
+/// matrices.
 #[derive(Clone)]
 enum Ffn {
-    Leading(SwiGluMlp),
     Tower { up: Linear, down: Linear, act: Activation },
     Routed { router: Linear, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Param<Tensor<1>>> },
 }
@@ -122,12 +121,12 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    fn mlp(&mut self, l: usize, suffix: &str, act: Activation) -> Result<SwiGluMlp, String> {
+    fn mlp(&mut self, l: usize, suffix: &str) -> Result<SwiGluMlp, String> {
         Ok(SwiGluMlp {
             gate_proj: self.linear(&format!("blk.{l}.ffn_gate{suffix}.weight"))?,
             up_proj: self.linear(&format!("blk.{l}.ffn_up{suffix}.weight"))?,
             down_proj: self.linear(&format!("blk.{l}.ffn_down{suffix}.weight"))?,
-            act,
+            act: Activation::Silu,
         })
     }
 
@@ -225,13 +224,13 @@ impl Reader<'_> {
         };
         let cross = layer.cross.map(|a| Ok::<_, String>((self.residual_norm(&b(CROSS_NORM))?, self.projections(&b("cross_attn"), &a)?))).transpose()?;
         let ffn = match layer.ffn {
-            FeedForward::Leading { act, .. } => Ffn::Leading(self.mlp(l, "", act)?),
+            FeedForward::Unrouted { .. } => return Err(format!("blk.{l} has no router")),
             FeedForward::Tower { act, bias, .. } => Ffn::Tower { up: self.biased(&b("ffn_up"), bias)?, down: self.biased(&b("ffn_down"), bias)?, act },
             FeedForward::Routed { shared, route, .. } => Ffn::Routed {
                 router: self.linear(&b("ffn_gate_inp.weight"))?,
                 shared: shared
                     .iter()
-                    .map(|x| Ok::<_, String>((self.mlp(l, "_shexp", Activation::Silu)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
+                    .map(|x| Ok::<_, String>((self.mlp(l, "_shexp")?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
                     .collect::<Result<_, _>>()?,
                 bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
             },
@@ -683,9 +682,7 @@ impl Fed {
 }
 
 /// Every block's feed-forward part. The routed layers' experts are the rows
-/// of one pool, the experts all its tokens share beside them. The layers ahead
-/// of them have nothing but such a shared expert, in a pool of their own: the
-/// rows of the first are what placement moves expert by expert.
+/// of one pool, the experts all its tokens share beside them.
 fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Result<Vec<Fed>, String> {
     let routed: Vec<usize> = x.blocks().filter(|(_, l)| matches!(l.ffn, FeedForward::Routed { .. })).map(|(l, _)| l).collect();
     let experts: Vec<usize> = x.blocks().filter_map(|(_, l)| if let FeedForward::Routed { experts, .. } = l.ffn { Some(experts) } else { None }).collect();
@@ -698,20 +695,10 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             Some(Arc::new(super::moe::with_shared(rows, shared)))
         }
     };
-    let mut lead = Vec::new();
-    for (l, p) in parts.iter().enumerate() {
-        if let Ffn::Leading(m) = &p.ffn {
-            let folded = x.folded.as_ref().and_then(|f| Some(Folds { rot: f.rot.clone(), folds: *f.layers.get(l)? }));
-            lead.push((m.clone(), folded.map(|f| f.on(&m.gate_proj.weight.val().device()))));
-        }
-    }
-    let lead = Arc::new(super::moe::leading(lead));
-    let mut row = 0..;
     parts
         .iter()
         .zip(x.blocks())
         .map(|(p, (l, layer))| match (&p.ffn, layer.ffn) {
-            (Ffn::Leading(_), _) => Ok(Fed::Experts(ExpertLayer { pool: Arc::clone(&lead), layer: row.next().ok_or("one row a leading layer")?, routed: None })),
             (Ffn::Tower { up, down, act }, _) => Ok(Fed::Tower { up: up.clone(), down: down.clone(), act: *act }),
             (Ffn::Routed { router, bias, .. }, FeedForward::Routed { experts, top_k, route, .. }) => Ok(Fed::Experts(ExpertLayer {
                 pool: Arc::clone(pool.as_ref().ok_or("routed layers have a pool")?),

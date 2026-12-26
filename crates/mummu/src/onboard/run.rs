@@ -2168,7 +2168,6 @@ mod layer_tests {
                     let [g, u, d] = ws.map(|w| param(w, &gpu, "every-mix"));
                     always.push(AlwaysOn {
                         weights: ExpertWeights { gate: g, up: u, down: d, act: Activation::Silu },
-                        folds: None,
                         gate: gate.map(|g| Param::from_tensor(Tensor::<1>::from_data(TensorData::new(g, [E]), &gpu))),
                     });
                 }

@@ -14,7 +14,6 @@ use burn::module::Param;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
 use super::ir::{Block, ExpertLayer, Graph};
-use crate::nn::hadamard::LayerHadamard;
 use crate::nn::{AlwaysOn, ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
 
 /// One expert: a set of neurons of a layer's whole weights.
@@ -126,10 +125,9 @@ fn only(pool: &ExpertPool, layer: usize) -> AlwaysOn {
 
 /// One pool over `layers`: per layer its views (the near tier, covered by
 /// the whole weights) then its `far` units (clusters held elsewhere).
-fn pool_of_folded(
+fn pool_of(
     layers: &[ExpertWeights],
     views: &[Vec<Vec<usize>>],
-    folds: &[Option<LayerHadamard>],
     far: &[Vec<Arc<dyn ExpertExec>>],
 ) -> Arc<ExpertPool> {
     let slots = layers
@@ -145,7 +143,7 @@ fn pool_of_folded(
         .collect();
     let pool = Arc::new(ExpertPool::new(slots));
     for (l, w) in layers.iter().enumerate() {
-        pool.set_always(l, vec![AlwaysOn { weights: w.clone(), folds: folds[l].clone(), gate: None }]);
+        pool.set_always(l, vec![AlwaysOn { weights: w.clone(), gate: None }]);
         pool.set_near(l, views[l].len());
     }
     pool
@@ -158,8 +156,7 @@ pub(crate) fn attach_far(g: &mut Graph, far: &[Vec<Arc<dyn ExpertExec>>]) {
     let n = old.num_layers();
     let layers: Vec<ExpertWeights> = (0..n).map(|l| only(&old, l).weights).collect();
     let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
-    let folds: Vec<Option<LayerHadamard>> = (0..n).map(|l| only(&old, l).folds).collect();
-    let pool = pool_of_folded(&layers, &views, &folds, far);
+    let pool = pool_of(&layers, &views, far);
     for (l, ni) in g.ffn_nodes().into_iter().enumerate() {
         g.nodes[ni].block = Block::Experts(ExpertLayer { pool: Arc::clone(&pool), layer: l, routed: None });
         if pool.has_far(l) && g.nodes[ni].inputs.len() == 1 {
@@ -187,17 +184,7 @@ pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: Vec<Vec<(SwiGlu
     assert_eq!(slots.len(), shared.len(), "one list of shared experts a routed layer");
     let pool = ExpertPool::new(slots);
     for (l, experts) in shared.into_iter().enumerate() {
-        pool.set_always(l, experts.into_iter().map(|(m, gate)| AlwaysOn { weights: whole_of(&m), folds: None, gate }).collect());
-    }
-    pool
-}
-
-/// A pool whose layers have no other expert than the one given, with its folds
-/// ([`crate::nn::hadamard`]): the layers ahead of a mixture's routed ones.
-pub(super) fn leading(layers: Vec<(SwiGluMlp, Option<LayerHadamard>)>) -> ExpertPool {
-    let pool = ExpertPool::new(layers.iter().map(|_| Vec::new()).collect());
-    for (l, (m, folds)) in layers.into_iter().enumerate() {
-        pool.set_always(l, vec![AlwaysOn { weights: whole_of(&m), folds, gate: None }]);
+        pool.set_always(l, experts.into_iter().map(|(m, gate)| AlwaysOn { weights: whole_of(&m), gate }).collect());
     }
     pool
 }
@@ -236,7 +223,7 @@ mod tests {
             })
             .collect();
         let remote = ExpertPool::new(vec![far.clone()]);
-        let pool = pool_of_folded(std::slice::from_ref(&local), &[vec![(0..near).collect()]], &[None], &[far]);
+        let pool = pool_of(std::slice::from_ref(&local), &[vec![(0..near).collect()]], &[far]);
         assert_eq!((pool.near(0), pool.row_len(0), pool.has_far(0)), (1, 3, true));
         for rows in [1, 3] {
             let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
@@ -265,7 +252,7 @@ mod tests {
             let w = mlp(hidden, inter, q4, &dev);
             // 16 views of 32 neurons, interleaved so coalescing matters.
             let views: Vec<Vec<usize>> = (0..16).map(|u| ((u % 2) * 8 + u / 2) * 32).map(|s| (s..s + 32).collect()).collect();
-            let pool = pool_of_folded(std::slice::from_ref(&w), &[views], &[None], &[]);
+            let pool = pool_of(std::slice::from_ref(&w), &[views], &[]);
             for rows in [1, 4] {
                 let x = Tensor::<2>::random([rows, hidden], Distribution::Uniform(-1.0, 1.0), &dev);
                 let whole = pool.run_dense(0, x.clone(), None).expect("whole");

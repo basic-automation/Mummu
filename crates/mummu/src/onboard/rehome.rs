@@ -23,7 +23,6 @@ use burn::tensor::{DType, Device, Tensor};
 
 use super::ir::{Block, ExpertLayer, Graph, Head, MtpInput, PleNode, Routed};
 use super::source::Sources;
-use crate::nn::hadamard::LayerHadamard;
 use crate::nn::{AlwaysOn, ExpertPool};
 use crate::nn::kquant::{self, SiteGuard};
 use crate::quant::SchemeExt;
@@ -328,8 +327,7 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
                 && p.pool.has_always(p.layer)
             {
                 debug_assert!(rows.is_empty(), "one pool row a part");
-                let folds = folds_on(g, &p.pool, p.layer, to);
-                rows.push((p.layer, p.pool.always(p.layer).iter().zip(folds).map(|(a, f)| a.map(&mut m, f)).collect::<Vec<_>>()));
+                rows.push((p.layer, p.pool.always(p.layer).iter().map(|a| a.map(&mut m)).collect::<Vec<_>>()));
             }
         }
         if let Some(e) = m.failed.take() {
@@ -371,18 +369,6 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
         }
     }
     run_on(g, part, &crate::backend::cpu_device());
-}
-
-/// The folded bases of row `l`'s always-on experts with their constants on
-/// `device`.
-fn folds_on(g: &Graph, pool: &ExpertPool, l: usize, device: &Device) -> Vec<Option<LayerHadamard>> {
-    let rot = || {
-        g.nodes.iter().find_map(|n| match &n.block {
-            Block::Attn { had: Some(h), .. } | Block::Delta { had: Some(h), .. } => Some(&h.rot),
-            _ => None,
-        })
-    };
-    pool.always(l).iter().map(|a| Some(LayerHadamard { folds: a.folds.as_ref()?.folds, consts: rot()?.on(device) })).collect()
 }
 
 /// Reads weights from a file with several levels, onto `to` at `rank`; any
@@ -431,8 +417,7 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
             if !p.pool.has_always(p.layer) {
                 return None;
             }
-            let folds = folds_on(g, &p.pool, p.layer, to);
-            Some((Arc::clone(&p.pool), p.layer, p.pool.always(p.layer).iter().zip(folds).map(|(a, f)| a.map(&mut m, f)).collect::<Vec<_>>()))
+            Some((Arc::clone(&p.pool), p.layer, p.pool.always(p.layer).iter().map(|a| a.map(&mut m)).collect::<Vec<_>>()))
         });
         if let Some(e) = m.failed.take() {
             return Err(e);

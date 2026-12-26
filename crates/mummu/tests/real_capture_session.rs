@@ -213,7 +213,7 @@ fn trunk_at_home(g: &Graph, mode: u8) -> usize {
     for n in &g.nodes {
         match &n.block {
             Block::Attn { attn, .. } => attn.visit(&mut v),
-            Block::Experts(r) => r.routed.iter().for_each(|r| r.router.visit(&mut v)),
+            Block::Experts(r) => r.way().router.visit(&mut v),
             Block::Head(Head::Linear(m)) => m.visit(&mut v),
             _ => {}
         }

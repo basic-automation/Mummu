@@ -6,8 +6,6 @@ use burn::module::Module;
 use burn::nn::{Linear, LinearConfig};
 use burn::tensor::{Device, Tensor, activation};
 
-use super::hadamard::{Fold, LayerFolds, LayerHadamard, pick};
-
 /// A function of each value on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Activation {
@@ -114,50 +112,16 @@ impl SwiGluMlp {
     /// `[b, t, hidden]` → `[b, t, hidden]`.
     #[must_use]
     pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        self.forward_parts(&x, None).1
-    }
-
-    /// The block with its intermediates: `(silu(gate(x)), down(silu(gate(x)) ⊙ up(x)))`
-    /// — the activated gate is what a partitioned FFN's skip path scores.
-    ///
-    /// `had` names the projections whose weights are stored in a folded
-    /// Hadamard basis ([`super::hadamard`]): each takes the transformed
-    /// input, computed once for gate/up. Three profiler scopes because
-    /// gate/up multiply `[t,h]x[h,inter]` while down multiplies
-    /// `[t,inter]x[inter,h]` — if one shape hits a slow kernel path, the
-    /// graph says which.
-    #[must_use]
-    pub fn forward_parts(
-        &self,
-        x: &Tensor<3>,
-        had: Option<&LayerHadamard>,
-    ) -> (Tensor<3>, Tensor<3>) {
-        let folds = had.map_or_else(LayerFolds::default, |h| h.folds);
-        let xr = had
-            .filter(|_| folds.has(Fold::Gate) || folds.has(Fold::Up))
-            .map(|h| h.consts.forward(x.clone()));
         let gate = {
             let _s = crate::prof::scope("mlp.gate");
-            self.act.apply(super::linear(
-                &self.gate_proj,
-                pick(folds.has(Fold::Gate), xr.as_ref(), x),
-            ))
+            self.act.apply(super::linear(&self.gate_proj, x.clone()))
         };
         let up = {
             let _s = crate::prof::scope("mlp.up");
-            super::linear(&self.up_proj, pick(folds.has(Fold::Up), xr.as_ref(), x))
+            super::linear(&self.up_proj, x)
         };
-        drop(xr);
-        let out = {
-            let _s = crate::prof::scope("mlp.down");
-            let act = gate.clone().mul(up);
-            let act = match had {
-                Some(h) if folds.has(Fold::Down) => h.consts.forward(act),
-                _ => act,
-            };
-            super::linear(&self.down_proj, act)
-        };
-        (gate, out)
+        let _s = crate::prof::scope("mlp.down");
+        super::linear(&self.down_proj, gate.mul(up))
     }
 }
 

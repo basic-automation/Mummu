@@ -2,9 +2,9 @@
 //! passes it, a file's header in [`Features::of`] and a pack's manifest in
 //! [`crate::disk`], before a weight is read.
 //!
-//! A layer counts as split when a router picks some of its experts for each
-//! token. A layer without a router is taken only ahead of the routed ones, in
-//! a model that mostly routes: some mixtures are trained with such a start.
+//! Every layer, a draft layer too, needs a router that picks some of its
+//! experts for each token, never all of them. Mixtures trained with layers
+//! without a router ahead of the routed ones are refused as well.
 
 use super::features::{Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
@@ -28,11 +28,12 @@ fn named(f: &GgufFile) -> String {
 /// # Errors
 /// It is not; the message names it and the first layer that is not split.
 pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
-    let lead = x.layers.iter().take_while(|l| matches!(l.ffn, FeedForward::Leading { .. })).count();
-    // The draft layer is the last block, after every routed one.
-    let odd = x.blocks().skip(lead).find(|(_, l)| !matches!(l.ffn, FeedForward::Routed { .. })).map(|(l, _)| l);
-    let first = if x.layers.len() < 2 * lead { Some(0) } else { odd };
-    first.map_or(Ok(()), |l| Err(dense(&named(f), &format!("no router picks experts in blk.{l}'s feed-forward part"))))
+    let whole = x.blocks().find_map(|(l, layer)| match layer.ffn {
+        FeedForward::Routed { experts, top_k, .. } if top_k < experts => None,
+        FeedForward::Routed { experts, .. } => Some(format!("the router of blk.{l} picks all {experts} experts for every token")),
+        FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
+    });
+    whole.map_or(Ok(()), |why| Err(dense(&named(f), &why)))
 }
 
 /// Is `pack` one this crate runs, as far as its manifest says? Its header
