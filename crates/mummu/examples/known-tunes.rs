@@ -26,7 +26,11 @@ fn main() -> Result<(), String> {
     let t0 = Instant::now();
     if let Some(p) = after("--take") {
         let text = std::fs::read_to_string(p).map_err(|e| e.to_string())?;
-        println!("starts from {:?} ({:.3} s)", mummu::known::import(&text)?, t0.elapsed().as_secs_f64());
+        match mummu::known::import(&text) {
+            Ok(start) => println!("starts from {start:?} ({:.3} s)", t0.elapsed().as_secs_f64()),
+            // As an app would: the model answers without it.
+            Err(e) => println!("left out: {e}"),
+        }
     }
     let tune = a.iter().any(|x| x == "--tune");
     match a[1].as_str() {
