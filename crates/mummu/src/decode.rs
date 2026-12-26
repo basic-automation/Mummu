@@ -528,7 +528,7 @@ pub async fn generate_loop(
     on_token: impl OnToken,
     constraint: Option<&mut dyn Constraint>,
 ) -> Result<Generated, String> {
-    generate_loop_from(step, prompt_ids, 0, max_tokens, opts, is_eos, on_token, constraint).await
+    generate_loop_from(step, prompt_ids, 0, prefill_chunk_len(), max_tokens, opts, is_eos, on_token, constraint).await
 }
 
 /// What a decode step hands [`generate_loop_from`]: the last position's
@@ -547,7 +547,8 @@ impl From<Tensor<2>> for StepOut {
 
 /// [`generate_loop`] over a cache that already holds the prompt's first
 /// `start` positions (a resumed prefill, [`crate::reuse`]): the prefill
-/// runs `prompt_ids[start..]` only. `start < prompt_ids.len()`.
+/// runs `prompt_ids[start..]` only, `chunk` tokens at once.
+/// `start < prompt_ids.len()`.
 ///
 /// # Errors
 /// As [`generate_loop`].
@@ -559,6 +560,7 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
     mut step: impl FnMut(&[u32], usize, bool) -> Option<S>,
     prompt_ids: &[u32],
     start: usize,
+    chunk: usize,
     max_tokens: usize,
     opts: &SamplerOptions,
     is_eos: impl Fn(u32) -> bool,
@@ -583,7 +585,6 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
         // calls. Non-final chunks advance with `need_logits = false`, so a
         // model with a skip-head mode never computes their throwaway
         // lm_head projections (the 27B's host head is ~68 ms per chunk).
-        let chunk = prefill_chunk_len();
         let mut done = start;
         let mut last = None;
         while done < prompt_ids.len() {
@@ -871,7 +872,9 @@ where
     // Chunked prefill, exactly as `generate_loop`.
     let logits = {
         let _s = crate::prof::scope("prefill");
-        let chunk = prefill_chunk_len();
+        // A drafter reads the rows of each chunk too, and nothing is reserved
+        // for it reading wider ones.
+        let chunk = if mtp.is_some() { prefill_chunk_len() } else { crate::reuse::prompt_piece(model, recorder.as_ref()) };
         let mut last = None;
         while done < prompt_ids.len() {
             if on_token.abandoned() {
@@ -1733,6 +1736,22 @@ mod tests {
         assert_eq!(out.ids.len(), 2, "break after the 2nd token stops the loop");
         assert_eq!(streamed, out.ids, "every emitted token was streamed");
         assert_eq!(out.finish, Finish::Cancelled);
+    }
+
+    /// A prompt is handed over in pieces of the size the model asked for.
+    #[tokio::test]
+    async fn a_prompt_goes_over_in_the_models_pieces() {
+        let device = crate::backend::cpu_device();
+        let mut model = toy_step(&device);
+        let mut fed = Vec::new();
+        let step = |ids: &[u32], past: usize, need_logits: bool| {
+            fed.push((past, ids.len(), need_logits));
+            model(ids, past, need_logits)
+        };
+        generate_loop_from(step, &[1; 5000], 100, 2048, 1, &SamplerOptions::greedy(), |_| false, |_: u32| ControlFlow::Continue(()), None)
+            .await
+            .unwrap();
+        assert_eq!(fed, [(100, 2048, false), (2148, 2048, false), (4196, 804, true)]);
     }
 
     /// A caller that goes away while the prompt is still being read stops the
