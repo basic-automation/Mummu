@@ -19,6 +19,12 @@ use std::time::Instant;
 use mummu::models::kokoro::{Kokoro, SAMPLE_RATE, read_voice};
 
 fn main() {
+    // `KOKORO_KNOWN=tunes.json`: as an app that ships one (`known-tunes card`).
+    if let Some(p) = std::env::var_os("KOKORO_KNOWN") {
+        let t = std::time::Instant::now();
+        let taken = mummu::known::import_with_kernels(&std::fs::read_to_string(p).expect("known tunes")).expect("known tunes");
+        println!("known tunes taken: {taken:?} in {:.2} s", t.elapsed().as_secs_f64());
+    }
     let a: Vec<String> = std::env::args().collect();
     assert!(
         a.len() >= 5,
