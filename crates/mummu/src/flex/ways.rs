@@ -21,6 +21,8 @@ use std::time::Instant;
 
 /// Steps the current way's time is the median of.
 const WINDOW: usize = 9;
+/// Of those, the last ones a try is held against.
+const LATELY: usize = 5;
 /// Timed steps of a way before it can take over, after one untimed step
 /// (its threads wake, its kernels' own races start).
 const TRIES: usize = 3;
@@ -33,6 +35,10 @@ const HOPELESS: f64 = 1.5;
 const CHANGED: f64 = 1.3;
 /// Share of the decoding time that trying slower ways may take.
 const SHARE: f64 = 0.01;
+/// The same while the steps do not run auto's pick, the fastest way on a
+/// quiet machine: it is likely to be that again, and steps on few threads
+/// do not show when the cores are back.
+const SHARE_AWAY: f64 = 0.03;
 /// The same where the steps have become slower: a machine that is never the
 /// same for long would otherwise compare all the time.
 const SHARE_CHANGED: f64 = 0.1;
@@ -90,6 +96,12 @@ impl Choice {
         (self.recent.len() > TRIES).then(|| median(&self.recent))
     }
 
+    /// Its time just now, which is what a try is held against: the machine
+    /// may have become faster or slower a few steps ago.
+    fn lately(&self) -> f64 {
+        median(&self.recent[self.recent.len().saturating_sub(LATELY)..])
+    }
+
     /// Way `way` took `secs` for a step.
     fn took(&mut self, way: usize, secs: f64) {
         self.since += secs;
@@ -103,13 +115,19 @@ impl Choice {
                 && let Some(usual) = self.usual()
                 && self.due(usual)
             {
-                self.left = (0..self.ways).rev().filter(|w| *w != self.now).collect();
+                // The last of them runs first: auto's pick, which was the
+                // fastest once, then few threads, the way out of the worst
+                // that can have happened.
+                self.left = (1..self.ways).chain([0]).filter(|w| *w != self.now).collect();
                 self.then = Some(usual);
                 (self.lost, self.since) = (0.0, 0.0);
             }
             return;
         }
-        let Some(usual) = self.usual() else { return };
+        if self.recent.len() <= TRIES {
+            return;
+        }
+        let usual = self.lately();
         self.lost += (secs - usual).max(0.0);
         // Turn by turn, so a disturbance does not fall on one of the two.
         self.pause = true;
@@ -135,7 +153,7 @@ impl Choice {
     fn due(&self, usual: f64) -> bool {
         // A comparison that lost nothing still had its price in doubt.
         let price = self.lost.max(usual);
-        let paid = self.since * SHARE >= price;
+        let paid = self.since * if self.now == 0 { SHARE } else { SHARE_AWAY } >= price;
         // Much slower than before: something changed, and a wrong way can
         // cost more than a round does.
         let changed = self.then.is_none_or(|t| usual > CHANGED * t) && self.since * SHARE_CHANGED >= self.lost;
@@ -210,10 +228,14 @@ impl std::fmt::Debug for Ways {
 impl Ways {
     /// The ways around auto's pick, `pool` with or without a `team`: the
     /// other of the two on the same threads, and a thread fewer on the same
-    /// CPUs, which leaves the scheduler one to give away. And rayon calls on
-    /// an `other` pool, for a machine that has changed more than that.
+    /// CPUs, which leaves the scheduler one to give away. Then rayon calls on
+    /// an `other` pool, for a machine that has changed more than that, and
+    /// teams of `few`: more threads than the cores they may use take several
+    /// times as long, as every kernel waits for a thread that waits for a
+    /// core. Android moves an app to two or three slow cores just so. The
+    /// last way is tried first.
     #[must_use]
-    pub fn around(pool: &Arc<rayon::ThreadPool>, team: bool, fewer: Option<Arc<rayon::ThreadPool>>, other: Option<Arc<rayon::ThreadPool>>) -> Self {
+    pub fn around(pool: &Arc<rayon::ThreadPool>, team: bool, fewer: Option<Arc<rayon::ThreadPool>>, other: Option<Arc<rayon::ThreadPool>>, few: Vec<Arc<rayon::ThreadPool>>) -> Self {
         let mut ways = vec![Way { pool: Arc::clone(pool), team }];
         if pool.current_num_threads() > 1 {
             ways.push(Way { pool: Arc::clone(pool), team: !team });
@@ -222,6 +244,7 @@ impl Ways {
             ways.push(Way { team: pool.current_num_threads() > 1, pool });
         }
         ways.extend(other.map(|pool| Way { team: false, pool }));
+        ways.extend(few.into_iter().map(|pool| Way { team: true, pool }));
         let state = Mutex::new(State::new(ways.len()));
         Self { ways, state }
     }
@@ -281,6 +304,31 @@ mod tests {
         assert_eq!(c.now, 0);
     }
 
+    /// All threads on two cores for a while, times as measured: 4 as a team,
+    /// as calls, 3, 8 as calls, 2.
+    #[test]
+    fn a_model_squeezed_onto_two_cores_goes_to_two_threads_and_back() {
+        let quiet = [0.018, 0.019, 0.020, 0.017, 0.031];
+        let squeezed = [0.092, 0.080, 0.075, 0.110, 0.034];
+        let mut c = Choice::new(5);
+        play(&mut c, 400, |_, w| quiet[w]);
+        assert_eq!(c.now, 0);
+        let (mut secs, mut steps) = (0.0, 0);
+        while c.now != 4 {
+            secs += play(&mut c, 1, |_, w| squeezed[w]);
+            steps += 1;
+            assert!(steps < 100, "stays at {}", c.now);
+        }
+        assert!(secs < 1.2, "{secs} s");
+        play(&mut c, 40, |_, w| squeezed[w]);
+        assert_eq!(c.now, 4);
+        let mut secs = 0.0;
+        while c.now == 4 {
+            secs += play(&mut c, 1, |_, w| quiet[w]);
+            assert!(secs < 30.0, "stays on two threads");
+        }
+    }
+
     #[test]
     fn trying_ways_that_stay_slower_costs_about_a_hundredth() {
         let cost = [0.050, 0.070, 0.140];
@@ -335,7 +383,7 @@ mod tests {
     #[test]
     fn every_way_runs_the_step() {
         let pool = |n| Arc::new(rayon::ThreadPoolBuilder::new().num_threads(n).build().unwrap());
-        let ways = Ways::around(&pool(3), true, Some(pool(2)), Some(pool(4)));
+        let ways = Ways::around(&pool(3), true, Some(pool(2)), Some(pool(4)), vec![pool(5)]);
         let seen = Mutex::new(std::collections::BTreeSet::new());
         for i in 0..100 {
             let got = ways.run(1 + i % 3, |p, team| {
@@ -345,7 +393,7 @@ mod tests {
             });
             assert_eq!(got, i);
         }
-        assert_eq!(seen.into_inner().unwrap().into_iter().collect::<Vec<_>>(), [(2, true), (3, false), (3, true), (4, false)]);
-        assert_eq!(Ways::around(&pool(1), false, None, None).ways.len(), 1);
+        assert_eq!(seen.into_inner().unwrap().into_iter().collect::<Vec<_>>(), [(2, true), (3, false), (3, true), (4, false), (5, true)]);
+        assert_eq!(Ways::around(&pool(1), false, None, None, Vec::new()).ways.len(), 1);
     }
 }

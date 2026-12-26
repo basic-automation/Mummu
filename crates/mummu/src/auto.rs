@@ -1679,6 +1679,15 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
             .transpose()
             .map_err(|e| format!("thread pool: {e}"))
     };
+    // Half the threads, and two.
+    let few = |pool: &rayon::ThreadPool, other: &Option<Arc<rayon::ThreadPool>>| {
+        let n = pool.current_num_threads();
+        let mut sizes = vec![n / 2, 2];
+        sizes.dedup();
+        sizes.retain(|&k| k >= 2 && k + 1 < n && other.as_ref().is_none_or(|p| p.current_num_threads() != k));
+        let idle = pool.install(crate::backend::demoted);
+        sizes.into_iter().map(|k| pool_of_with(&crate::backend::cpus_ranked(), k, idle).map(Arc::new)).collect::<Result<Vec<_>, _>>()
+    };
     let Some(pool) = held(&graph.pool) else { return Ok(()) };
     let less = fewer(&pool)?;
     // Another number of threads is on other cores too: four that lost one of
@@ -1687,11 +1696,13 @@ fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Re
         others.into_iter().flatten().find(|p| p.current_num_threads() != pool.current_num_threads())
     };
     let other = beside(&pool, [held(&graph.draft_pool), held(&graph.prefill_pool)]);
-    graph.host.set_ways(Some(Arc::new(Ways::around(&pool, graph.host.team(), less.clone(), other))));
+    let small = few(&pool, &other)?;
+    graph.host.set_ways(Some(Arc::new(Ways::around(&pool, graph.host.team(), less.clone(), other, small))));
     let Some(draft) = held(&graph.draft_pool) else { return Ok(()) };
     let less = if Arc::ptr_eq(&draft, &pool) { less } else { fewer(&draft)? };
     let other = beside(&draft, [held(&graph.prefill_pool), Some(pool)]);
-    graph.host.set_draft_ways(Some(Arc::new(Ways::around(&draft, graph.host.draft_team(), less, other))));
+    let small = few(&draft, &other)?;
+    graph.host.set_draft_ways(Some(Arc::new(Ways::around(&draft, graph.host.draft_team(), less, other, small))));
     Ok(())
 }
 
