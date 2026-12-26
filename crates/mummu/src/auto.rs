@@ -1611,6 +1611,7 @@ fn tune_graph_settings(
 ) -> Result<Vec<usize>, String> {
     part_shared_picks(id);
     graph.host.set_ways(None);
+    graph.host.set_draft_ways(None);
     // Where the weights run comes first: every later race times the model as
     // it will be served.
     let provisional = PROVISIONAL.get();
@@ -1628,6 +1629,7 @@ fn tune_placed(
     device: &burn::tensor::Device,
 ) -> Result<Vec<usize>, String> {
     graph.host.set_ways(None);
+    graph.host.set_draft_ways(None);
     // Host threads matter to whatever has work on the host.
     if crate::backend::is_flex(device) {
         tune_graph_threads(graph, id, prompt, device)?;
@@ -1643,6 +1645,7 @@ fn tune_placed(
     graph.settle_head();
     if crate::backend::is_flex(device) {
         tune_team(graph, id, prompt, device)?;
+        tune_draft_steps(graph, id, prompt, device)?;
         // On the threads decode runs with.
         tune_kv_cache(graph, id, prompt, device, (knobs, &picks))?;
     }
@@ -1657,23 +1660,49 @@ fn tune_placed(
     Ok(picks)
 }
 
-/// From here on the graph's decode steps check the picked threads and team
-/// themselves ([`crate::flex::ways`]).
+/// From here on the graph's decode steps, and those that verify a draft,
+/// check the picked threads and team themselves ([`crate::flex::ways`]).
 fn keep_ways(graph: &crate::onboard::Graph, device: &burn::tensor::Device) -> Result<(), String> {
+    use crate::flex::ways::Ways;
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
-    let Some(pool) = graph.pool.read().ok().and_then(|p| p.clone()) else { return Ok(()) };
     if off || !crate::backend::is_flex(device) || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
         return Ok(());
     }
-    let n = pool.current_num_threads();
-    let fewer = (n > 2)
-        .then(|| {
-            let cpus = crate::backend::cpus_ranked().into_iter().take(n).collect();
-            crate::backend::pool_on(cpus, n - 1, pool.install(crate::backend::demoted)).map(Arc::new)
-        })
-        .transpose()
-        .map_err(|e| format!("thread pool: {e}"))?;
-    graph.host.set_ways(Some(Arc::new(crate::flex::ways::Ways::around(&pool, graph.host.team(), fewer))));
+    let held = |slot: &std::sync::RwLock<Option<Arc<rayon::ThreadPool>>>| slot.read().ok().and_then(|p| p.clone());
+    let fewer = |pool: &rayon::ThreadPool| {
+        let n = pool.current_num_threads();
+        (n > 2)
+            .then(|| {
+                let cpus = crate::backend::cpus_ranked().into_iter().take(n).collect();
+                crate::backend::pool_on(cpus, n - 1, pool.install(crate::backend::demoted)).map(Arc::new)
+            })
+            .transpose()
+            .map_err(|e| format!("thread pool: {e}"))
+    };
+    // Half the threads, and two.
+    let few = |pool: &rayon::ThreadPool, other: &Option<Arc<rayon::ThreadPool>>| {
+        let n = pool.current_num_threads();
+        let mut sizes = vec![n / 2, 2];
+        sizes.dedup();
+        sizes.retain(|&k| k >= 2 && k + 1 < n && other.as_ref().is_none_or(|p| p.current_num_threads() != k));
+        let idle = pool.install(crate::backend::demoted);
+        sizes.into_iter().map(|k| pool_of_with(&crate::backend::cpus_ranked(), k, idle).map(Arc::new)).collect::<Result<Vec<_>, _>>()
+    };
+    let Some(pool) = held(&graph.pool) else { return Ok(()) };
+    let less = fewer(&pool)?;
+    // Another number of threads is on other cores too: four that lost one of
+    // theirs have nowhere to go among themselves.
+    let beside = |pool: &rayon::ThreadPool, others: [Option<Arc<rayon::ThreadPool>>; 2]| {
+        others.into_iter().flatten().find(|p| p.current_num_threads() != pool.current_num_threads())
+    };
+    let other = beside(&pool, [held(&graph.draft_pool), held(&graph.prefill_pool)]);
+    let small = few(&pool, &other)?;
+    graph.host.set_ways(Some(Arc::new(Ways::around(&pool, graph.host.team(), less.clone(), other, small))));
+    let Some(draft) = held(&graph.draft_pool) else { return Ok(()) };
+    let less = if Arc::ptr_eq(&draft, &pool) { less } else { fewer(&draft)? };
+    let other = beside(&draft, [held(&graph.prefill_pool), Some(pool)]);
+    let small = few(&draft, &other)?;
+    graph.host.set_draft_ways(Some(Arc::new(Ways::around(&draft, graph.host.draft_team(), less, other, small))));
     Ok(())
 }
 
@@ -1711,7 +1740,7 @@ pub fn tune_served(
         left.knobs = (!knobs.apply(graph)).then_some(knobs);
     } else if saved_knobs(&graph_key(id, false, device), crate::backend::runtime_name(device)).is_some() {
         PROVISIONAL.set(false);
-        tune_graph_settings(graph, id, &prompt, device)?;
+        at_load(|| tune_graph_settings(graph, id, &prompt, device))?;
         left.knobs = PROVISIONAL.take().then(|| KnobTuning { quiet: Quiet::new(true), ..KnobTuning::new(id, &prompt, device) });
         left.batch = BatchRace::start(graph, id, &prompt, device);
     } else if !crate::backend::is_flex(device) {
@@ -1864,11 +1893,14 @@ impl KnobTuning {
 struct Before {
     pool: Option<Arc<rayon::ThreadPool>>,
     prefill_pool: Option<Arc<rayon::ThreadPool>>,
+    draft_pool: Option<Arc<rayon::ThreadPool>>,
     team: bool,
+    draft_team: bool,
     kv_half_from: usize,
     /// What that cache loses, in the ledger it is entered in.
     kv_loss: (Ledger, f64),
     ways: Option<Arc<crate::flex::ways::Ways>>,
+    draft_ways: Option<Arc<crate::flex::ways::Ways>>,
 }
 
 impl Before {
@@ -1877,20 +1909,26 @@ impl Before {
         Self {
             pool: pool(&graph.pool),
             prefill_pool: pool(&graph.prefill_pool),
+            draft_pool: pool(&graph.draft_pool),
             team: graph.host.team(),
+            draft_team: graph.host.draft_team(),
             kv_half_from: graph.host.kv_half_from(),
             kv_loss: { let loss = ledger.entry(ledger::KV_CACHE); (ledger, loss) },
             ways: graph.host.ways(),
+            draft_ways: graph.host.draft_ways(),
         }
     }
 
     fn put_back(self, graph: &crate::onboard::Graph) {
         *graph.pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.pool;
         *graph.prefill_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prefill_pool;
+        *graph.draft_pool.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.draft_pool;
         graph.host.set_team(self.team);
+        graph.host.set_draft_team(self.draft_team);
         graph.host.set_kv_half_from(self.kv_half_from);
         self.kv_loss.0.debit(ledger::KV_CACHE, self.kv_loss.1);
         graph.host.set_ways(self.ways);
+        graph.host.set_draft_ways(self.draft_ways);
     }
 }
 
@@ -1918,7 +1956,11 @@ fn tune_graph_threads(
     let (n, normal) = race_threads(&|p| graph.use_pool(&graph.pool, p), &format!("threads-graph-v3-{id}-{fp}"), "graph decode", &|| {
         sample.run(graph, device).map(|_| ())
     })?;
-    graph.set_pool(&graph.pool, pool_of_with(&ranked, n, !normal)?);
+    let pool = Arc::new(pool_of_with(&ranked, n, !normal)?);
+    graph.use_pool(&graph.pool, &pool);
+    // Until they are timed themselves ([`tune_draft_steps`]).
+    graph.use_pool(&graph.draft_pool, &pool);
+    graph.host.set_draft_team(false);
     // A prompt of PREFILL_SAMPLE tokens (the sample prompt repeated): the
     // shape whose throughput prefill needs.
     let long: Vec<u32> = prompt.iter().copied().cycle().take(PREFILL_SAMPLE).collect();
@@ -1938,19 +1980,119 @@ fn tune_graph_threads(
     Ok(())
 }
 
+/// One way of sharing a step's work out, as raced and as saved: `<threads>`,
+/// then `team` (one parallel region, [`crate::flex::team`]) and `idle` (the
+/// idle priority) where they hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepWay {
+    threads: usize,
+    team: bool,
+    idle: bool,
+}
+
+impl StepWay {
+    fn parse(v: &str) -> Option<Self> {
+        let mut it = v.split_whitespace();
+        let threads = it.next()?.parse().ok().filter(|n| *n > 0)?;
+        let words: Vec<&str> = it.collect();
+        Some(Self { threads, team: words.contains(&"team"), idle: words.contains(&"idle") })
+    }
+}
+
+impl std::fmt::Display for StepWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}{}", self.threads, if self.team { " team" } else { "" }, if self.idle { " idle" } else { "" })
+    }
+}
+
+/// Ways this close to the fastest are as fast: a race on a machine in use
+/// tells no less apart.
+const STEP_TIE: f64 = 0.03;
+
+/// Of `ways` with their times: the fastest, or one on fewer threads that is
+/// as fast ([`STEP_TIE`]). It leaves other programs more cores, and loses
+/// less when one of them is taken: every kernel waits for the slowest thread.
+/// On as many threads rayon calls go before a team, which spins.
+fn best_step_way(ways: &[StepWay], times: &[f64]) -> usize {
+    let best = times.iter().copied().fold(f64::MAX, f64::min);
+    (0..ways.len()).filter(|&i| times[i] <= best * (1.0 + STEP_TIE)).min_by_key(|&i| (ways[i].threads, ways[i].team)).unwrap_or(0)
+}
+
+/// Thread counts a team is raced at: a region's cost per kernel does not
+/// grow with its width, so its best one can differ from that of rayon calls.
+fn team_sizes() -> impl Iterator<Item = usize> {
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(move |n| *n < all).chain([all])
+}
+
+/// Each arm's best time for its steps of `widths` rows after the prompt, with
+/// what the load was meanwhile. `set` puts an arm on the graph. In turns,
+/// there and back, so what else the machine does falls on all of them; one
+/// that is hopeless is not run again.
+fn time_steps(
+    graph: &crate::onboard::Graph,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+    widths: &[usize],
+    (arms, set): (usize, &dyn Fn(usize)),
+) -> Result<(Vec<f64>, Load), String> {
+    use crate::{models::CausalLm as _, spec::SpecCache as _};
+    const ROUNDS: usize = 4;
+    /// Rounds that do not count: threads start, and the kernels race their
+    /// own variants per thread count, which took a fast arm three times as
+    /// long as it takes afterwards.
+    const COLD: usize = 1;
+    /// Slower than the best by this: out.
+    const HOPELESS: f64 = 1.5;
+    let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+    let ids: Vec<u32> = prompt.iter().copied().cycle().take(prompt.len() + crate::spec::MAX_WINDOW + 1).collect();
+    set(0);
+    let mut filled = graph.new_cache();
+    host(graph.forward(prompt, 0, &mut filled, device))?;
+    let run = || -> Result<f64, String> {
+        let mut c = filled.snapshot();
+        let (mut at, mut secs) = (prompt.len(), 0.0);
+        // The first step wakes the threads and copies the cache.
+        for (i, &rows) in widths[..1].iter().chain(widths).enumerate() {
+            let ids = &ids[i % prompt.len()..][..rows];
+            let t = std::time::Instant::now();
+            host(if rows == 1 { graph.forward(ids, at, &mut c, device) } else { graph.forward_rows(ids, at, &mut c, device) })?;
+            if i > 0 {
+                secs += t.elapsed().as_secs_f64();
+            }
+            at += rows;
+        }
+        Ok(secs)
+    };
+    let mut times = vec![f64::MAX; arms];
+    let mut load = Load::watch();
+    for round in 0..COLD + ROUNDS {
+        let best = times.iter().copied().fold(f64::MAX, f64::min);
+        for i in 0..arms {
+            let i = if round % 2 == 0 { i } else { arms - 1 - i };
+            if round <= COLD || times[i] < best * HOPELESS {
+                set(i);
+                let secs = run()?;
+                if round >= COLD {
+                    times[i] = times[i].min(secs);
+                }
+            }
+        }
+        load.look();
+    }
+    Ok((times, load))
+}
+
 /// Race one parallel region per decode step ([`crate::flex::team`]) against
 /// separate rayon calls: the calls on the raced decode pool, the region at
-/// every thread count that race had (a region's cost per kernel does not
-/// grow with its width, so the best width can differ). Same kernels, same
-/// results, so time alone decides, by [`KNOB_SPEED_MARGIN`]. Cached like the
-/// thread counts.
+/// every one of [`team_sizes`]. Same kernels, same results, so time alone
+/// decides ([`best_step_way`]). Cached like the thread counts.
 fn tune_team(
     graph: &crate::onboard::Graph,
     id: &str,
     prompt: &[u32],
     device: &burn::tensor::Device,
 ) -> Result<(), String> {
-    use crate::models::CausalLm as _;
     /// Decode steps per timed run.
     const STEPS: usize = 16;
     let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
@@ -1973,43 +2115,101 @@ fn tune_team(
         }
     }
     let raced = graph.pool.read().ok().and_then(|p| p.clone());
-    let run = || -> Result<f64, String> {
-        let mut c = graph.new_cache();
-        let host = |t: burn::tensor::Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
-        host(graph.forward(prompt, 0, &mut c, device))?;
-        let t = std::time::Instant::now();
-        for i in 0..STEPS {
-            host(graph.forward(&prompt[i % prompt.len()..][..1], prompt.len() + i, &mut c, device))?;
-        }
-        Ok(t.elapsed().as_secs_f64())
-    };
-    // (threads, pool); 0 threads: rayon calls on the raced pool.
-    let mut arms: Vec<(usize, Option<Arc<rayon::ThreadPool>>)> = vec![(0, raced.clone())];
-    for n in std::iter::successors(Some(4usize), |n| n.checked_mul(2)).take_while(|n| *n < all).chain([all]) {
-        arms.push((n, Some(Arc::new(pool_of(&ranked, n)?))));
+    let calls = raced.as_ref().map_or(all, |p| p.current_num_threads());
+    let mut ways = vec![StepWay { threads: calls, team: false, idle: false }];
+    let mut pools = vec![raced];
+    for threads in team_sizes() {
+        ways.push(StepWay { threads, team: true, idle: false });
+        pools.push(Some(Arc::new(pool_of(&ranked, threads)?)));
     }
-    let set = |(n, pool): &(usize, Option<Arc<rayon::ThreadPool>>)| {
+    let set = |i: usize| {
         if let Ok(mut g) = graph.pool.write() {
-            g.clone_from(pool);
+            g.clone_from(&pools[i]);
         }
-        graph.host.set_team(*n > 0);
+        graph.host.set_team(ways[i].team);
     };
-    let mut times = vec![f64::MAX; arms.len()];
-    let mut load = Load::watch();
-    for _ in 0..3 {
-        for (arm, t) in arms.iter().zip(&mut times) {
-            set(arm);
-            *t = t.min(run()?);
-        }
-        load.look();
-    }
-    let i = (1..arms.len()).min_by(|&a, &b| times[a].total_cmp(&times[b])).unwrap_or(0);
-    let i = if take_faster(times[0] / times[i] - 1.0, None, 0.0) { i } else { 0 };
-    set(&arms[i]);
+    let (times, load) = time_steps(graph, prompt, device, &[1; STEPS], (ways.len(), &set))?;
+    let i = best_step_way(&ways, &times);
+    set(i);
     if trace_on() {
-        eprintln!("auto: decode team (threads, s; 0 = rayon calls) {:?} -> {}", arms.iter().map(|a| a.0).zip(&times).collect::<Vec<_>>(), arms[i].0);
+        eprintln!("auto: decode steps {} -> {}", trace_ways(&ways, &times), ways[i]);
     }
-    crate::persist::write(&key, &format!("{}{}", arms[i].0, load.mark()));
+    // 0: rayon calls on the raced pool.
+    crate::persist::write(&key, &format!("{}{}", if i > 0 { ways[i].threads } else { 0 }, load.mark()));
+    Ok(())
+}
+
+fn trace_ways(ways: &[StepWay], times: &[f64]) -> String {
+    ways.iter().zip(times).map(|(w, t)| format!("[{w}: {:.1} ms]", t * 1e3)).collect::<Vec<_>>().join(" ")
+}
+
+/// Race the threads and the team of the steps that verify a draft. A step of
+/// one row is over once memory has delivered the weights, on four threads
+/// about as soon as on eight; one of several rows computes more on the same
+/// bytes and takes half as long again on the four (LFM2.5 and qwen2.5 on eight
+/// cores, 2026-12-25). Racing only the former gave the latter its threads too.
+///
+/// Rayon calls on the raced decode pool, and calls and a team at each of
+/// [`team_sizes`]; [`best_step_way`] decides. A load never waits for this: a
+/// tune saved before there was such a race goes on with the decode pool until
+/// the server is idle. Cached like the thread counts.
+fn tune_draft_steps(
+    graph: &crate::onboard::Graph,
+    id: &str,
+    prompt: &[u32],
+    device: &burn::tensor::Device,
+) -> Result<(), String> {
+    /// Rows of the timed steps: short drafts are the common ones.
+    const WIDTHS: [usize; 9] = [2, 3, 5, 2, 3, 5, 2, 3, 5];
+    let off = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
+    if off || prompt.is_empty() || std::thread::current().name().is_some_and(|n| n.starts_with("mummu-init")) {
+        return Ok(());
+    }
+    let key = format!("draft-steps-v1-{id}-{}", crate::persist::cpu_fingerprint());
+    let all = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let ranked = crate::backend::cpus_ranked();
+    // The same threads as plain steps have where it is the same way: they
+    // stay awake from one step to the next.
+    let pool = |w: &StepWay| -> Result<Arc<rayon::ThreadPool>, String> {
+        let plain = graph.pool.read().ok().and_then(|p| p.clone());
+        match plain.filter(|p| p.current_num_threads() == w.threads && p.install(crate::backend::demoted) == w.idle) {
+            Some(p) => Ok(p),
+            None => pool_of_with(&ranked, w.threads, w.idle).map(Arc::new),
+        }
+    };
+    if let Some(v) = crate::persist::read(&key)
+        && let Some(way) = StepWay::parse(&v).filter(|w| w.threads <= all)
+    {
+        if settled(v.ends_with(" busy")) {
+            graph.use_pool(&graph.draft_pool, &pool(&way)?);
+            graph.host.set_draft_team(way.team);
+            return Ok(());
+        }
+    } else if AT_LOAD.get() {
+        PROVISIONAL.set(true);
+        return Ok(());
+    }
+    let raced = graph.draft_pool.read().ok().and_then(|p| p.clone());
+    // Their priority is the decode pool's, as raced; a team has the normal one.
+    let idle = raced.as_ref().is_some_and(|p| p.install(crate::backend::demoted));
+    let mut ways: Vec<StepWay> = team_sizes().flat_map(|threads| [StepWay { threads, team: false, idle }, StepWay { threads, team: true, idle: false }]).collect();
+    if let Some(p) = &raced
+        && !team_sizes().any(|n| n == p.current_num_threads())
+    {
+        ways.push(StepWay { threads: p.current_num_threads(), team: false, idle });
+    }
+    let pools = ways.iter().map(pool).collect::<Result<Vec<_>, _>>()?;
+    let set = |i: usize| {
+        graph.use_pool(&graph.draft_pool, &pools[i]);
+        graph.host.set_draft_team(ways[i].team);
+    };
+    let (times, load) = time_steps(graph, prompt, device, &WIDTHS, (ways.len(), &set))?;
+    let i = best_step_way(&ways, &times);
+    set(i);
+    if trace_on() {
+        eprintln!("auto: steps that verify a draft {} -> {}", trace_ways(&ways, &times), ways[i]);
+    }
+    crate::persist::write(&key, &format!("{}{}", ways[i], load.mark()));
     Ok(())
 }
 
@@ -3141,6 +3341,21 @@ thread_local! {
     static REDO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// A provisional choice was put to use on this thread.
     static PROVISIONAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread loads a model that somebody waits for ([`tune_served`]).
+    static AT_LOAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with [`AT_LOAD`] on.
+fn at_load<T>(f: impl FnOnce() -> T) -> T {
+    struct Off;
+    impl Drop for Off {
+        fn drop(&mut self) {
+            AT_LOAD.set(false);
+        }
+    }
+    AT_LOAD.set(true);
+    let _off = Off;
+    f()
 }
 
 /// Is a saved choice to be used as it is? One timed on a busy machine
@@ -3732,6 +3947,61 @@ mod knob_tests {
         }
         LOAD.set(None);
         assert_eq!((batch, kept), (true, vec![true, false]), "batch, knobs from a busy and a quiet tune");
+    }
+
+    #[test]
+    fn near_ties_go_to_the_smaller_team() {
+        let way = |threads, team| StepWay { threads, team, idle: false };
+        let ways = [way(4, false), way(4, true), way(8, false), way(8, true)];
+        // LFM2.5's steps of one row and of five, in ms.
+        assert_eq!(best_step_way(&ways, &[17.1, 15.7, 15.5, 15.4]), 1);
+        assert_eq!(best_step_way(&ways, &[42.9, 43.5, 27.9, 26.5]), 3);
+        assert_eq!(best_step_way(&ways, &[43.0, 43.5, 27.0, 26.5]), 2, "a team spins");
+        assert_eq!(best_step_way(&ways, &[f64::MAX; 4]), 0);
+    }
+
+    #[test]
+    fn a_step_way_is_saved_and_read_back() {
+        for threads in [1, 6] {
+            for (team, idle) in [(false, false), (true, false), (false, true)] {
+                let w = StepWay { threads, team, idle };
+                assert_eq!(StepWay::parse(&w.to_string()), Some(w));
+                assert_eq!(StepWay::parse(&format!("{w} busy")), Some(w));
+            }
+        }
+        for bad in ["", "0", "team 4", "-1 team", "{}"] {
+            assert_eq!(StepWay::parse(bad), None, "{bad}");
+        }
+    }
+
+    /// A finished tune from before drafted steps had a race: the load does not
+    /// wait for it, the idle server runs that one and no other.
+    #[test]
+    fn a_tune_without_drafted_steps_races_only_those_when_idle() {
+        const ID: &str = "drafts-missing";
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let prompt = vec![3u32, 1, 4, 1, 5];
+        let toy = || crate::onboard::toys::Toy::plain().graph(&device);
+        LOAD.set(Some(0.0));
+        tune_graph(&mut toy(), ID, prompt.clone(), &device).unwrap();
+        let fp = crate::persist::cpu_fingerprint();
+        let (drafts, team) = (format!("draft-steps-v1-{ID}-{fp}"), format!("decode-team-v2-{ID}-{fp}"));
+        assert!(crate::persist::read(&drafts).is_some(), "raced with the others");
+        // Nothing else may touch what is final: a pick no race would write.
+        crate::persist::write(&team, "0 ");
+        let _ = std::fs::remove_file(crate::persist::dir().join(&drafts));
+        let mut g = toy();
+        let knobs = tune_served(&mut g, ID, prompt.clone(), &device, || panic!("tuned")).unwrap().knobs.expect("left for idle time");
+        assert!(crate::persist::read(&drafts).is_none(), "not at the load");
+        assert!(g.draft_pool.read().unwrap().is_some() && g.host.draft_ways().is_some(), "runs meanwhile, and is checked");
+        assert!(knobs.run(&mut g, || false).unwrap().is_some());
+        assert!(!knobs.again() && crate::persist::read(&drafts).is_some());
+        assert_eq!(std::fs::read_to_string(crate::persist::dir().join(&team)).unwrap(), "0 ");
+        // One this version cannot read is raced again, not trusted.
+        crate::persist::write(&drafts, "garbage");
+        assert!(tune_served(&mut toy(), ID, prompt, &device, || panic!("tuned")).unwrap().knobs.is_some());
+        LOAD.set(None);
     }
 
     /// A redo that gives way in the race of the f16 cache leaves the cache as
