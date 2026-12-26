@@ -74,6 +74,12 @@ impl QsaState {
         self.raw.len() / dim + self.waiting()
     }
 
+    /// Bytes the keys take, read back or not.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        4 * (self.raw.len() + self.pooled.len()) as u64 + self.pending.iter().map(crate::spec::tensor_bytes).sum::<u64>()
+    }
+
     fn waiting(&self) -> usize {
         self.pending.iter().map(|k| k.dims()[1]).sum()
     }

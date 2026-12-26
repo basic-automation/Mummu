@@ -351,7 +351,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             }
         }
         if let (Some(store), Some(r)) = (reuse, recorder) {
-            store.keep(prompt_ids, r.points);
+            store.keep(prompt_ids, r.points());
         }
         let logits = logits.expect("a non-empty prompt");
         self.secured(model, |b| {
