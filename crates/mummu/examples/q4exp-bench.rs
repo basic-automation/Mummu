@@ -52,8 +52,10 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
     let bos = tok.encode("", true).ok().and_then(|e| e.get_ids().first().copied());
     let int = mummu::backend::int_dtype(dev);
     let (mut sums, mut n, mut took) = ([0f64; 3], 0usize, [0f64; 3]);
-    let mut st = g.static_state(1, CTX, dev);
-    let framed = mummu::nn::framed_gpu::experts_launched();
+    // A state each: a recording belongs to its state, and one made in one arm
+    // would be replayed in the other.
+    let mut states = [g.static_state(1, CTX, dev), g.static_state(1, CTX, dev)];
+    let mut framed = [0u64; 2];
     for (c, chunk) in ids.chunks_exact(CTX).enumerate().skip(first).take(chunks) {
         let mut t = chunk.to_vec();
         if let Some(b) = bos {
@@ -66,27 +68,33 @@ fn perplexity(g: &mummu::onboard::Graph, tok: &tokenizers::Tokenizer, text: &str
         // The ordinary step writes the cache the others start from: last.
         for arm in [2, 1, 0] {
             if arm > 0 {
-                g.seed_static(&mut st, 0, &cache);
+                g.seed_static(&mut states[arm - 1], 0, &cache);
             }
+            let before = mummu::nn::framed_gpu::launched();
             let at = Instant::now();
             for i in half + 1..CTX - 1 {
                 of[arm] += if arm > 0 {
                     let one = Tensor::<2, Int>::from_data(TensorData::new(vec![i32::try_from(t[i]).unwrap()], [1, 1]), (dev, int));
                     let pos = Tensor::<1, Int>::from_data(TensorData::new(vec![i32::try_from(i).unwrap()], [1]), (dev, int));
-                    let mut step = || g.forward_static(&one, &pos, &mut st, CTX);
+                    let st = &mut states[arm - 1];
+                    let step = || g.forward_static(&one, &pos, st, CTX);
                     nll(if arm == 2 { mummu::nn::framed_gpu::without(step) } else { step() }, t[i + 1])
                 } else {
                     nll(g.forward(&t[i..=i], i, &mut cache, dev), t[i + 1])
                 };
             }
             took[arm] += at.elapsed().as_secs_f64();
+            if arm > 0 {
+                framed[arm - 1] += mummu::nn::framed_gpu::launched() - before;
+            }
         }
         n += CTX - 1 - half;
         (0..3).for_each(|i| sums[i] += of[i]);
         let ppl = sums.map(|s| (s / n as f64).exp());
         let speed = took.map(|s| n as f64 / s);
         println!("PPL chunk {}: ordinary {:.4} ({:.1} tok/s), recorded {:.4} ({:.1} tok/s), {:+.3}%, apart {:.4} ({:.1} tok/s), {:+.3}%", c + 1, ppl[0], speed[0], ppl[1], speed[1], 100.0 * (ppl[1] / ppl[0] - 1.0), ppl[2], speed[2], 100.0 * (ppl[2] / ppl[0] - 1.0));
-        println!("PPL_SUM chunk {} scored {n} nll ordinary {:.6} recorded {:.6} apart {:.6}, {} framed expert kernels", c + 1, sums[0], sums[1], sums[2], mummu::nn::framed_gpu::experts_launched() - framed);
+        println!("PPL_SUM chunk {} scored {n} nll ordinary {:.6} recorded {:.6} apart {:.6}, framed kernels launched or recorded: {} in recorded, {} in apart, {} of experts so far", c + 1, sums[0], sums[1], sums[2], framed[0], framed[1], mummu::nn::framed_gpu::experts_launched());
+        assert!(framed[0] > framed[1], "the arms do not differ in what they are to compare");
     }
 }
 

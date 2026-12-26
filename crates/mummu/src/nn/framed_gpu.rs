@@ -94,6 +94,15 @@ pub fn experts_launched() -> u64 {
 
 static EXPERTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Framed kernels of every kind launched in this process, counted like
+/// [`experts_launched`].
+#[must_use]
+pub fn launched() -> u64 {
+    ALL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static ALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Not inside [`without`].
 #[must_use]
 pub fn on() -> bool {
@@ -1439,6 +1448,7 @@ mod cube_impl {
             let (width_of, pitch) = (|t: &CubeTensor<R>| u(t.meta.shape()[1]), |t: &CubeTensor<R>| u(t.meta.strides()[0]));
             let inp = width_of(x);
             self.check();
+            super::ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // SAFETY, for every launch here: `check` has just held each
             // tensor against what the kernel reads and writes of it.
             match self.kind {
