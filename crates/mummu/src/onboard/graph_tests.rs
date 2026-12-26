@@ -10,7 +10,7 @@ use super::features::Output;
 use super::ir::Block;
 use super::toys::Toy;
 use super::weights::{Made, Rows, Weights};
-use super::{Graph, StateKind};
+use super::{Graph, ir::StateKind};
 use crate::models::CausalLm;
 use crate::nn::{GdnGate, GdnL2};
 

@@ -342,11 +342,10 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
 pub(super) type Routed<'a> = (usize, &'a (Vec<i32>, Vec<f32>));
 
 impl ExpertPool {
-    /// Routed units of `layer` (a shared expert joined to the row is a view
-    /// of its whole weights and never routed to).
+    /// The experts `layer` routes to.
     #[must_use]
     pub fn routed_len(&self, layer: usize) -> usize {
-        (0..self.row_len(layer)).take_while(|&e| self.home(layer, e).view_ranges().is_none()).count()
+        self.row_len(layer)
     }
 
     /// Say how much of a card's memory is kept for prompts (0: all that is

@@ -172,14 +172,11 @@
 //! device/handle/channel.rs:898-907`); it does not make a panic a failure.
 //!
 //! That rule is deliberate, and mummu's own code is why. mummu catches some
-//! device panics on purpose and retries: `mummu::nn::moe::native_qmatmul_ok`
-//! (moe.rs:572, "any panic means no"), `run_readback_with_fallback`
-//! (moe.rs:1012, whose kernel-gap panic is documented as raised on the device
-//! server and re-raised on the reading thread) and `run_with_native_fallback`
-//! (moe.rs:1040). What they catch is a kernel-expansion assert — `quantized
+//! device panics on purpose and retries: `mummu::nn::linear::native_qmatmul_ok`
+//! ("any panic means no"). What it catches is a kernel-expansion assert — `quantized
 //! view float vector size … must be a positive multiple of num_quants …`
-//! (`cubecl-std quant/view.rs:340`) — after which "the device server
-//! measurably survives it" (moe.rs:1033). Counting any device-thread panic
+//! (`cubecl-std quant/view.rs:340`), which the device server
+//! survives. Counting any device-thread panic
 //! would mark a healthy server poisoned there: a 503, a forced reload of a
 //! 27B, and a step toward a restart, for a panic mummu handled. Marking the
 //! expected-panic windows instead cannot work cleanly: the panic lands on the

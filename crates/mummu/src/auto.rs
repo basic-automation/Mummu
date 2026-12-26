@@ -3239,8 +3239,8 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
 ///
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
 ///   accelerator, where the routing runs;
-/// - pools with more than one unit per layer on the dense path: the
-///   router's keep-fraction (lossy);
+/// - a speech model's sequence layers, with more than one expert each: the
+///   keep-fraction (lossy);
 ///
 /// Every lossy setting is judged by the model's own sample through the
 /// standard judge ([`Output::acceptable`]); nothing bypasses it.

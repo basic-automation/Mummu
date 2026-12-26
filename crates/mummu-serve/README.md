@@ -85,19 +85,6 @@ loads are a copy at whatever level the planner picked, never a
 re-quantization. Pre-import with `cargo run --release --example pack-import
 -- <model.gguf> <model dir>/pack`. The import is atomic (temp dir + rename).
 
-**Dense models tier too (P9 stage 3c).** A dense qwen35 pack gets its
-FFNs **partitioned** into neuron clusters on import (or on first load of an
-older pack) — exact, the neurons are only reordered in place, so the dense
-loader is unchanged — and the same planner then places clusters: a local
-slab on the main backend at the planned level, the rest on the other
-devices at theirs (`tiers: N FFN clusters on cpu @ Q8 …`). Every cluster
-always runs, so this is the same model. **Skipping** clusters per token
-(gate-energy router, training-free) is a separate, opt-in, *measured*
-trade that `mummu::auto` makes: the pool's keep-fraction is a knob judged
-on the model's own sample by the standard text judge and kept only when it
-is measurably faster (`pack-calibrate` still writes its skip table for
-analysis). Packing, expert tiers and the disk cache are likewise automatic.
-
 **Tiered experts (P9 stage 3b).** For an MoE pack the experts are not all
 loaded onto one backend at one level: `mummu::tier::plan_tiers` places each
 expert on a device (CPU, and the wgpu/CUDA GPU when present) at the

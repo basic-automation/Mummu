@@ -110,7 +110,7 @@ const GOLDEN: [(&str, [f32; 4]); 3] = [
 /// The last hidden states of an encoder, the logits of a decoder over some
 /// memory; `plain`: by the plain forward.
 fn answers(g: &Graph, plain: bool) -> Vec<f32> {
-    use super::Modality;
+    use super::ir::Modality;
     use super::reference::Reference;
     let made = |seed: u64, shape: [usize; 3]| {
         let mut s = seed;

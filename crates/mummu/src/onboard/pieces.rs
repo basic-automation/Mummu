@@ -255,8 +255,7 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
             }
             match &n.block {
                 Block::Experts(r)
-                    if r.routed.is_some()
-                        && r.way().route.plain().is_some()
+                    if r.way().route.plain().is_some()
                         && n.device.as_ref().unwrap_or(device) == device
                         && r.way().router.weight.val().device() == *device
                         && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
@@ -684,7 +683,7 @@ fn joined(r: &ExpertLayer, x: &Tensor<2>, here: Option<&Tensor<2>>, home: &Mutex
         Some(y) => y.clone().add(home),
         None => home.add_scalar(0.0),
     };
-    super::run::with_always(r, x.clone(), Some(sum), true)
+    super::run::with_always(r, x.clone(), sum, true)
 }
 
 /// Seconds `r` takes a token as a recorded step runs it: over `xs` in a row,
@@ -729,7 +728,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
                 for x in &xs {
                     let s = sent(&r, after(x, y), None);
                     let sum = residents(&bank, &s.x, &s.route, r.pool.top_k(r.way().top_k));
-                    y = super::run::with_always(&r, s.x, Some(sum), true);
+                    y = super::run::with_always(&r, s.x, sum, true);
                 }
                 y
             }),

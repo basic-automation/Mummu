@@ -21,7 +21,7 @@
 //! * **`kernel_gap`** — the panic mummu handles on purpose: the device
 //!   thread panics on a cubecl kernel-expansion assert, the reading thread
 //!   re-raises it, and the reader catches it once and retries — the contract
-//!   of `mummu::nn::moe`'s `run_readback_with_fallback` (moe.rs:1012). The
+//!   of `mummu::nn::linear`'s `native_qmatmul_ok`. The
 //!   generation then completes. It must not poison anything.
 //! * **`kernel_gap_oom`** — the same window, but what the device thread
 //!   raised is an out-of-memory. Caught and retried just the same — and it
@@ -32,7 +32,7 @@
 //!   recovery hook sees it, by moving the fault epoch. Charged to the device
 //!   the thread names.
 //! * **`caught_oom`** — the same failure raised and caught on the request's
-//!   own thread, as `mummu::nn::moe::native_qmatmul_ok` catches any panic
+//!   own thread, as `mummu::nn::linear::native_qmatmul_ok` catches any panic
 //!   ("any panic means no"), the generation again going on. No device thread
 //!   names it, so it is charged to the model's own devices — the ones its
 //!   tokens vouch for; the host, in a test.
@@ -250,7 +250,7 @@ pub fn during_load() {
     }
 }
 
-/// A handled kernel-gap window, as `run_readback_with_fallback` sees one:
+/// A handled kernel-gap window, as `mummu` sees one:
 /// the device thread raises `device_message`, the reading thread re-raises
 /// it, and the reader catches that ONCE and retries.
 fn catch_and_retry_window(device_message: &'static str) {
@@ -259,7 +259,7 @@ fn catch_and_retry_window(device_message: &'static str) {
     debug_assert!(reraised.is_err());
     eprintln!(
         "[mummu-serve] fault injection: a device panic was caught once and retried, as \
-         mummu::nn::moe::run_readback_with_fallback does"
+         mummu::nn::linear::native_qmatmul_ok does"
     );
 }
 

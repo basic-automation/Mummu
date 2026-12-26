@@ -74,7 +74,7 @@ async fn olmoe_safetensors_fuses_and_decodes_on_cpu() {
     // Liveness: a real forward, checked for finiteness / width / spread.
     let probe: Vec<u32> = vec![100, 200, 300, 400];
     let smoke = loaded
-        .sanity_check(&probe, loaded.vocab, &device)
+        .sanity_check(&probe, loaded.vocab(), &device)
         .await
         .expect("a fused load computes a live distribution");
     println!("sanity: top {} spread {:.1}", smoke.top_id, smoke.spread);

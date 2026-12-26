@@ -68,7 +68,6 @@ fn tied(g: &Graph) -> bool {
 pub fn movable(g: &Graph) -> Result<(), String> {
     for n in &g.nodes {
         let ok = match &n.block {
-            Block::Experts(p) => p.routed.is_some() || p.pool.has_always(p.layer) && !p.pool.has_far(p.layer),
             Block::PosEmbed { .. } | Block::PosSlice(_) => false,
             // Their experts are views of weights a move would leave behind.
             Block::Linear(_) | Block::Conv { .. } | Block::ConvT(_) | Block::Lstm { .. } | Block::AdaIn(_) | Block::AdaNorm(_) | Block::Stacks(_) => false,
@@ -138,7 +137,6 @@ fn weighs(b: &Block) -> bool {
     !matches!(
         b,
         Block::Add
-            | Block::Mul
             | Block::Div
             | Block::Act(_)
             | Block::Sum
@@ -203,9 +201,7 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
             m.hnorm.visit(v);
         }
         Block::Experts(p) => {
-            if let Some(r) = &p.routed {
-                r.router.visit(v);
-            }
+            p.routed.router.visit(v);
             p.pool.always(p.layer).iter().for_each(|a| a.visit(v));
         }
         _ => {}
@@ -346,7 +342,7 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     for (l, w) in rows {
         let pool = pool_at(g, part).expect("the row came from it");
         home.push(Home::Row(l, pool.always(l)));
-        pool.move_always(l, w);
+        pool.set_always(l, w);
     }
     for (i, b) in new {
         home.push(Home::Block(i, std::mem::replace(&mut g.nodes[i].block, b)));
@@ -363,7 +359,7 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
             Home::Block(i, b) => g.nodes[i].block = b,
             Home::Row(l, w) => {
                 if let Some(pool) = pool_at(g, part) {
-                    pool.move_always(l, w);
+                    pool.set_always(l, w);
                 }
             }
         }
@@ -430,7 +426,7 @@ pub fn read_in(g: &mut Graph, from: &Sources, part: &Part, to: &Device, rank: u1
     }))
     .map_err(|_| "the upload failed on the device".to_string())??;
     if let Some((pool, l, w)) = row {
-        pool.move_always(l, w);
+        pool.set_always(l, w);
     }
     for (i, b) in new {
         g.nodes[i].block = b;
@@ -526,15 +522,15 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             streams: i.streams,
             hidden: i.hidden,
         }),
-        Block::Experts(ExpertLayer { pool, layer, routed: Some(r) }) => Block::Experts(ExpertLayer {
+        Block::Experts(ExpertLayer { pool, layer, routed: r }) => Block::Experts(ExpertLayer {
             pool: Arc::clone(pool),
             layer: *layer,
-            routed: Some(Routed {
+            routed: Routed {
                 router: r.router.clone().map(m),
                 n_experts: r.n_experts,
                 top_k: r.top_k,
                 route: crate::nn::Gate { bias: r.route.bias.clone().map(|p| m.map_float(p)), ..r.route },
-            }),
+            },
         }),
         _ => return None,
     })
@@ -562,7 +558,7 @@ fn check(b: &Block) -> Result<(), String> {
         Block::HcMix(m) => m.visit(&mut c),
         Block::LayerRows(m) => m.visit(&mut c),
         Block::LayerInput(m) => m.visit(&mut c),
-        Block::Experts(ExpertLayer { routed: Some(r), .. }) => r.router.visit(&mut c),
+        Block::Experts(p) => p.routed.router.visit(&mut c),
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }

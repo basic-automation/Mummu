@@ -136,7 +136,7 @@ fn main() {
     // the ordinary step.
     let int = mummu::backend::int_dtype(&dev);
     let with_static = !mummu::backend::is_flex(&dev) && {
-        g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        g.static_on().store(true, std::sync::atomic::Ordering::Relaxed);
         g.static_ok(&dev)
     };
     let (mut dynamic, mut stat) = (Arm::default(), Arm::default());

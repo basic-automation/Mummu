@@ -9,11 +9,8 @@
 //! | `teacher=<dir>` | teacher forcing against a llama.cpp dump at tagged nodes |
 //! | `teacher-compare` | with `teacher`: compare only, never replace |
 //! | `pool` | accelerator pool reserved / in-use peaks per prefill span |
-//! | `residual` | residual geometry at each remote FFN merge |
-//! | `lookahead` | radial lookahead verify at remote FFN merges |
-//! | `timeline=<layer>` | enqueue / worker / join timestamps for one layer |
 //!
-//! Example: `MUMMU_TRACE=graph,teacher=/tmp/dump,timeline=12`.
+//! Example: `MUMMU_TRACE=graph,teacher=/tmp/dump`.
 
 use std::sync::OnceLock;
 

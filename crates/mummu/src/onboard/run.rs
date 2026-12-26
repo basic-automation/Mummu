@@ -297,7 +297,7 @@ impl Graph {
         let alone = |b: &Block| {
             matches!(
                 b,
-                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Experts(_) | Block::Add | Block::Mul | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
+                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Experts(_) | Block::Add | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
                     | Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }
             )
         };
@@ -516,11 +516,10 @@ impl Graph {
                     for a in p.pool.always(p.layer) {
                         ffn = ffn.max(activation_peak_per_token_bytes(a.weights.gate.val().dims()[1]));
                     }
-                    if let Some(r) = &p.routed {
-                        let width = p.pool.home(p.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
-                        let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
-                        routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
-                    }
+                    let r = &p.routed;
+                    let width = p.pool.home(p.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
+                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
+                    routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
                 }
                 _ => {}
             }
@@ -726,9 +725,6 @@ impl Graph {
         if let (Some(p), Exec::Dynamic { ids, past, .. }) = (diag.pools.as_mut(), &*cx) {
             p.report(ids.len(), *past);
         }
-        if let Some(t) = &diag.tally {
-            t.report();
-        }
         out.unwrap_or_else(|| Err(slots[diag.last].take().expect("graph wrote its last slot")))
     }
 
@@ -843,16 +839,6 @@ impl Graph {
             let n = &self.nodes[ni];
             let _s = crate::prof::scope(n.block.name());
             let nd = n.device.as_ref().unwrap_or(device);
-            // Lookahead verify: this FFN's input was predicted while the
-            // previous remote FFN drained — score the prediction.
-            if let Some((at, spec)) = diag.spec.take() {
-                if at == ni {
-                    let exact = slots[n.inputs[0]].as_ref().expect("slot written");
-                    diag.tally.get_or_insert_with(Default::default).add(&spec, exact);
-                } else {
-                    diag.spec = Some((at, spec));
-                }
-            }
             let framed = matches!(cx, Exec::Static { .. }) && diag.seen.is_none() && !super::teacher::active() && !super::diag::trace_enabled();
             let takes_all = framed && n.inputs.first().and_then(|&i| slots[i].as_ref()).is_some_and(one_row) && self.takes(ni, nd).0;
             // What this node does of its neighbours' work.
@@ -1061,82 +1047,7 @@ impl Graph {
                     let d = x.dims()[2];
                     framed_layer(p, x.reshape([1, d]), around).reshape([1, 1, d])
                 }
-                Block::Experts(p) if p.routed.is_some() => routed(p, arg(0), matches!(cx, Exec::Static { .. })),
-                Block::Experts(p) => {
-                    let x = arg(0);
-                    // The residual the FFN adds onto (a remote FFN's second
-                    // input): the residual probe and lookahead verify read it.
-                    let resid = (n.inputs.len() > 1).then(|| arg(1));
-                    let [b, tt, h] = x.dims();
-                    let xt = x.reshape([b * tt, h]);
-                    // ENQUEUE-FIRST (keep-all): the far tier goes to its
-                    // devices before the near tier's whole layer runs, so
-                    // they overlap; the join comes after. With the router
-                    // skipping, the pool routes every unit of the row.
-                    let pending = {
-                        let _s = crate::prof::scope("ffn.enqueue");
-                        if crate::nn::trace_layer() == Some(p.layer) && tt == 1 && p.pool.has_far(p.layer) {
-                            eprintln!("[tl] enqueue {}", crate::nn::trace_us());
-                        }
-                        p.pool.far_pending(p.layer, &xt)
-                    };
-                    match pending {
-                    None => p.pool.run_dense(p.layer, xt, None).expect("a layer has experts").reshape([b, tt, h]),
-                    Some(pending) => {
-                    let local = p.pool.run_always(p.layer, &xt).expect("a far tier sits beside whole weights");
-                    if super::diag::lookahead_verify()
-                        && let Some(resid) = &resid
-                        && let Exec::Dynamic { ids, past, cache, pos, side, .. } = &mut *cx
-                        && let Some(next) = self.nodes[ni + 1..].iter().position(|m| m.block.unrouted().is_some()).map(|k| ni + 1 + k)
-                    {
-                        // RADIAL LOOKAHEAD: the next layer's trunk on the
-                        // near prefix, on scratch state, while the far tier
-                        // drains.
-                        let _s = crate::prof::scope("spec.trunk");
-                        let mut snap = cache.snapshot();
-                        let mut spec_slots = slots.to_vec();
-                        spec_slots[n.output] = Some(local.clone().reshape([b, tt, h]));
-                        for (k, &s) in n.inputs.iter().enumerate() {
-                            if spec_slots[s].is_none() {
-                                spec_slots[s] = Some(if k == 0 { xt.clone().reshape([b, tt, h]) } else { resid.clone() });
-                            }
-                        }
-                        let mut scx = Exec::Dynamic { ids: *ids, past: *past, cache: &mut snap, pos: pos.clone(), embeds: None, side };
-                        let mut sd = Diag::default();
-                        let _ = self.walk_span(&mut scx, device, &Until::Hidden, &mut spec_slots, ni + 1..next, &mut sd);
-                        if let Some(spec) = spec_slots[self.nodes[next].inputs[0]].take() {
-                            diag.spec = Some((next, spec));
-                        }
-                    }
-                    let remote = {
-                        let _s = crate::prof::scope("glue.merge");
-                        let tl = crate::nn::trace_layer() == Some(p.layer) && tt == 1;
-                        if tl {
-                            eprintln!("[tl] join-start {}", crate::nn::trace_us());
-                        }
-                        let r = pending.resolve();
-                        if tl {
-                            eprintln!("[tl] join-done {}", crate::nn::trace_us());
-                        }
-                        r
-                    };
-                    let mut y = local;
-                    if let Some(more) = remote {
-                        let yd = y.device();
-                        let more = more.to_device(&yd);
-                        if super::diag::residual_probe()
-                            && tt == 1
-                            && let Some(resid) = &resid
-                        {
-                            let a = resid.clone().to_device(&yd).add(y.clone().reshape([b, tt, h]));
-                            super::diag::residual_probe_report(p.layer, a, &more.clone().reshape([b, tt, h]));
-                        }
-                        y = y.add(more);
-                    }
-                    y.reshape([b, tt, h])
-                    }
-                    }
-                }
+                Block::Experts(p) => routed(p, arg(0), matches!(cx, Exec::Static { .. })),
                 Block::Features => match cx {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
                     Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
@@ -1338,7 +1249,6 @@ impl Graph {
                         _ => crate::flex::elementwise::add(a, b),
                     }
                 }
-                Block::Mul => arg(0).mul(arg(1)),
                 Block::Head(head) => {
                     let x = arg(0);
                     if !matches!(until, Until::Logits) {
@@ -1388,10 +1298,7 @@ impl Graph {
             Block::ShortConv { conv, .. } => (conv_fits_weight(&conv.in_proj, device), fits(&conv.out_proj.weight, device)),
             Block::Experts(p) => {
                 // All of its launches or none: one description, one form.
-                let routed = match &p.routed {
-                    Some(r) => r.route.plain().is_some() && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get(),
-                    None => p.pool.keep_fraction() >= 1.0 && p.pool.has_always(p.layer) && !p.pool.has_far(p.layer),
-                };
+                let routed = p.routed.route.plain().is_some() && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
                 let here = routed && framed_here(p, device);
                 (here, here)
             }
@@ -1721,9 +1628,6 @@ struct Diag<'a> {
     /// Given every named node's output.
     seen: Option<Seen<'a>>,
     pools: Option<super::diag::PoolTrace>,
-    /// Lookahead verify: the predicted input of FFN node `.0`.
-    spec: Option<(usize, Tensor<3>)>,
-    tally: Option<super::diag::LookaheadTally>,
 }
 
 /// A tagged node's output through the diagnostics (teacher forcing, graph
@@ -1863,15 +1767,9 @@ pub(super) fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
 /// neighbours' work: every group of experts adds to what the one before it
 /// left, the first to the residual.
 fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, around: crate::nn::Around<'_>) -> Tensor<2> {
-    let crate::nn::Around { norm, mut plus } = around;
-    if let Some(r) = &p.routed {
-        let around = crate::nn::Around { norm, plus: plus.take() };
-        plus = Some(p.pool.run_routed_framed(p.layer, &r.router, x.clone(), p.pool.top_k(r.top_k), r.route.plain() == Some(true), around));
-    }
-    for a in p.pool.always(p.layer) {
-        plus = Some(crate::nn::framed_gpu::always(&a, x.clone(), norm, plus));
-    }
-    plus.expect("a layer has experts")
+    let (norm, r) = (around.norm, &p.routed);
+    let sum = p.pool.run_routed_framed(p.layer, &r.router, x.clone(), p.pool.top_k(r.top_k), r.route.plain() == Some(true), around);
+    p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, x.clone(), norm, Some(sum)))
 }
 
 /// A layer with a router over `x [b, t, E]`: its top-k experts plus the ones
@@ -1883,7 +1781,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, step: bool) -> Te
     let xt = x.reshape([b * t, e]);
     if WITHOUT_EXPERTS.get() {
         drop(crate::nn::linear2(&r.router, xt.clone()));
-        return with_always(p, xt.clone(), Some(xt), step).reshape([b, t, e]);
+        return with_always(p, xt.clone(), xt, step).reshape([b, t, e]);
     }
     let k = p.pool.top_k(r.top_k);
     // Router on the run device through the shared linear path; the members
@@ -1903,21 +1801,18 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, step: bool) -> Te
         Some(norm) => p.pool.run_routed_device(p.layer, &r.router, xt.clone(), k, norm, step, &per_expert),
         None => per_expert(xt.clone()),
     };
-    with_always(p, xt, Some(routed.reshape([b * t, e])), step).reshape([b, t, e])
+    with_always(p, xt, routed.reshape([b * t, e]), step).reshape([b, t, e])
 }
 
 /// `sum` plus the experts every row of `xt [rows, E]` runs. `step`: as
 /// [`routed`]'s; only such a row is worth framed launches.
-///
-/// # Panics
-/// Without a sum and without such experts.
-pub(super) fn with_always(p: &super::ir::ExpertLayer, xt: Tensor<2>, sum: Option<Tensor<2>>, step: bool) -> Tensor<2> {
+pub(super) fn with_always(p: &super::ir::ExpertLayer, xt: Tensor<2>, sum: Tensor<2>, step: bool) -> Tensor<2> {
     if step && xt.dims()[0] == 1 && xt.dtype() == burn::tensor::DType::F32 && framed_here(p, &xt.device()) {
-        return p.pool.always(p.layer).iter().fold(sum, |sum, a| Some(crate::nn::framed_gpu::always(a, xt.clone(), None, sum))).expect("a layer has experts");
+        return p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, xt.clone(), None, Some(sum)));
     }
-    match (sum, p.pool.run_always(p.layer, &xt)) {
-        (Some(sum), Some(more)) => sum.add(more),
-        (sum, more) => sum.or(more).expect("a layer has experts"),
+    match p.pool.run_always(p.layer, &xt) {
+        Some(more) => sum.add(more),
+        None => sum,
     }
 }
 
@@ -2063,7 +1958,7 @@ mod chunk_tests {
 /// One layer of every mix of experts against the same sums on the host.
 #[cfg(all(test, feature = "cuda"))]
 mod layer_tests {
-    use super::{framed_here, framed_layer, routed, with_always};
+    use super::{framed_here, framed_layer, routed};
     use crate::nn::kquant::{Kind, bank_params, param};
     use crate::nn::kquant_gpu::tests::random_weight;
     use crate::nn::{Activation, AlwaysOn, Around, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
@@ -2102,7 +1997,7 @@ mod layer_tests {
         if renorm { p.into_iter().map(|(e, w)| (e, w / kept)).collect() } else { p }
     }
 
-    /// 0, 1 and many routed experts (all on the card, some, none), 0, 1 and 2
+    /// One and many routed experts (all on the card, some, none), 0, 1 and 2
     /// that every token runs, with and without a gate: framed launches, the
     /// separate ones, and the ordinary step all answer the host's sums, and
     /// the framed kernels ran where the layer says they do.
@@ -2129,17 +2024,14 @@ mod layer_tests {
         let _pinned = Pinned;
         crate::nn::framed_gpu::pin(Some([4, 2, 1]));
         let mut seed = 0u64;
-        for (n, k, renorm) in [(0usize, 0usize, false), (1, 1, false), (2, 1, true), (12, 4, false), (40, 8, true)] {
+        for (n, k, renorm) in [(1usize, 1usize, false), (2, 1, true), (12, 4, false), (40, 8, true)] {
             for gates in [&[][..], &[false], &[true], &[true, false], &[true, true]] {
-                if n == 0 && gates.is_empty() {
-                    continue;
-                }
                 seed += 1;
                 let kind = |i: u64| kinds[((n as u64 + i) % 4) as usize];
                 // The routed ones, home on the host.
                 let mut plain: Vec<Plain> = vec![Default::default(); n];
                 let mut stacks = Vec::new();
-                for (part, (out, inp)) in [(MID, E), (MID, E), (E, MID)].into_iter().enumerate().take(if n == 0 { 0 } else { 3 }) {
+                for (part, (out, inp)) in [(MID, E), (MID, E), (E, MID)].into_iter().enumerate() {
                     // One layout for gate and up, as a file has them.
                     let w = random_weight(kind(u64::from(part == 2)), n * out, inp, seed * 100 + part as u64);
                     for (e, w) in w.dequantize_out_in().chunks_exact(out * inp).enumerate() {
@@ -2176,16 +2068,16 @@ mod layer_tests {
                 let layer = ExpertLayer {
                     pool: Arc::clone(&pool),
                     layer: 0,
-                    routed: (n > 0).then(|| Routed {
+                    routed: Routed {
                         router: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
                         n_experts: n,
                         top_k: k,
                         route: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None },
-                    }),
+                    },
                 };
                 // On the host, in f64.
                 let mut want = vec![0f64; E];
-                if n > 0 {
+                {
                     let logits: Vec<f64> = (0..n).map(|e| (0..E).map(|i| normed[i] * f64::from(rw[i * n + e])).sum()).collect();
                     for (e, w) in softmax_top(&logits, k, renorm) {
                         want.iter_mut().zip(swiglu(&plain[e], &normed)).for_each(|(s, y)| *s += w * y);
@@ -2199,7 +2091,7 @@ mod layer_tests {
                 let what = format!("{n} routed (top {k}), {gates:?} always");
                 // The ordinary product with a router may round to f16 on a
                 // card, and a softmax makes that visible; the framed is exact.
-                let loose = if n > 0 { 2e-2 } else { 3e-4 };
+                let loose = 2e-2;
                 let near = |how: &str, got: &[f32], plus: Option<&[f32]>, by: f64| {
                     for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                         let w = w + plus.map_or(0.0, |p| f64::from(p[i]));
@@ -2208,7 +2100,7 @@ mod layer_tests {
                 };
                 let count = crate::nn::framed_gpu::launched;
                 // Every expert on the card, routed there.
-                if n > 0 {
+                {
                     let all: Vec<u16> = (0..n as u16).collect();
                     pool.set_resident(0, &all, &gpu).expect("room for a toy");
                     pool.set_device_routed(true);
@@ -2216,7 +2108,7 @@ mod layer_tests {
                 }
                 assert!(framed_here(&layer, &gpu), "{what}: has framed launches");
                 // Route, gate and up, down; a gate, gate and up, down.
-                let launches: u64 = if n > 0 { 3 } else { 0 } + gates.iter().map(|g| 2 + u64::from(*g)).sum::<u64>();
+                let launches: u64 = 3 + gates.iter().map(|g| 2 + u64::from(*g)).sum::<u64>();
                 let before = count();
                 let got = read(framed_layer(&layer, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
                 assert!(count() >= before + launches, "{what}: {} framed launches, {launches} expected", count() - before);
@@ -2228,14 +2120,14 @@ mod layer_tests {
                 assert!(!framed_here(&layer, &gpu));
                 let step = |step: bool| {
                     let x = row(&normed32);
-                    read(if n > 0 { routed(&layer, x.reshape([1, 1, E]), step).reshape([1, E]) } else { with_always(&layer, x, None, step) })
+                    read(routed(&layer, x.reshape([1, 1, E]), step).reshape([1, E]))
                 };
                 let before = count();
                 near("separate", &step(true), None, loose);
                 assert_eq!(count(), before, "{what}: no framed launch");
                 pool.set_framed(true);
                 // Some of them at home, then all.
-                if n > 0 {
+                {
                     for on in [(0..n as u16).step_by(2).collect::<Vec<_>>(), Vec::new()] {
                         homes(crate::nn::kquant::NATIVE);
                         pool.set_resident(0, &on, &gpu).expect("room for a toy");

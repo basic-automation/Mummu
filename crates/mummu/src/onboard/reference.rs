@@ -182,7 +182,8 @@ impl Reference<'_> {
                     let all: Vec<f32> = h.clone().into_data().convert::<f32>().try_into_vec().unwrap();
                     let always = p.pool.always(p.layer);
                     let back = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v, [n, width]), (device, crate::backend::float_dtype(device)));
-                    let mut y = p.routed.as_ref().map(|r| {
+                    let mut y = {
+                        let r = &p.routed;
                         let routing = crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, h.clone()), r.n_experts, r.top_k);
                         let mut sum = vec![0f32; all.len()];
                         for (e, (rows, weights)) in routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()) {
@@ -194,21 +195,15 @@ impl Reference<'_> {
                             }
                         }
                         back(sum)
-                    });
-                    if p.routed.is_none() && always.is_empty() {
-                        y = Some(back(p.pool.home(p.layer, 0).run(&all, n, width)));
-                    }
+                    };
                     for a in &always {
                         let mut out = swiglu(&a.weights, h.clone());
                         if let Some(gate) = &a.gate {
                             out = out.mul(activation::sigmoid(h.clone().matmul(gate.val().reshape([width, 1]))));
                         }
-                        y = Some(match y {
-                            Some(y) => y.add(out),
-                            None => out,
-                        });
+                        y = y.add(out);
                     }
-                    row(y.expect("a layer has experts"))
+                    row(y)
                 }
                 Block::Add => x(0).add(x(1)),
                 Block::Scale(by) => x(0).mul_scalar(*by),

@@ -136,7 +136,7 @@ async fn olmoe_gguf_loads_and_decodes_on_cpu() {
 
     // Liveness first: finite, vocab-wide, non-degenerate logits.
     let smoke = loaded
-        .sanity_check(&prompt, loaded.vocab, &device)
+        .sanity_check(&prompt, loaded.vocab(), &device)
         .await
         .expect("sanity smoke");
     eprintln!("[real_olmoe] sanity: {smoke:?}");

@@ -76,7 +76,7 @@ fn main() {
     let sample = ob.tokenizer.expect("tokenizer").encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
     mummu::auto::tune_graph(&mut g, &mummu::auto::file_id(&path), sample.clone(), &dev).expect("tune");
     let threads = |p: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| p.read().unwrap().as_ref().map(|p| p.current_num_threads());
-    println!("plain {:?} team {}, drafted {:?} team {}", threads(&g.pool), g.host.team(), threads(&g.draft_pool), g.host.draft_team());
+    println!("plain {:?} team {}, drafted {:?} team {}", threads(g.threads()), g.host().team(), threads(g.draft_threads()), g.host().draft_team());
     let prompt: Vec<u32> = sample.iter().copied().cycle().take(160).collect();
     let mut base = g.new_cache();
     let _ = g.forward(&prompt, 0, &mut base, &dev).into_data();

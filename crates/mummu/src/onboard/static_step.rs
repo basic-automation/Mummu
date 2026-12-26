@@ -9,7 +9,7 @@
 //! - short conv, PLE, cross-attention memory, QSA indexer: the dynamic
 //!   state kept per slot, each slot's row run on its own (op by op: not
 //!   capturable);
-//! - stateless nodes (routed / native `MoE`, remote FFN shares, rotations,
+//! - stateless nodes (experts and their routers, rotations,
 //!   folds, sliced positions, …) run batched over the slots, reading
 //!   positions from the step's own inputs.
 //!
@@ -292,10 +292,10 @@ impl Graph {
                 Block::Embed(e) => e.weight.val().device() == *device,
                 Block::LayerRows(r) => r.table.weight.val().device() == *device,
                 // What the host has a part in stays out of a recording: an
-                // expert at home, a far unit, a choice made there.
+                // expert at home, a choice made there.
                 Block::Experts(r) => {
                     super::pieces::always_on(r, device)
-                        && if r.routed.is_some() { r.pool.routes_on_device(r.layer, device) } else { r.pool.keep_fraction() >= 1.0 && r.pool.has_always(r.layer) && !r.pool.has_far(r.layer) }
+                        && r.pool.routes_on_device(r.layer, device)
                 }
                 Block::PosSlice(_) | Block::Expand { .. } => false,
                 _ => true,
@@ -612,7 +612,7 @@ fn set_framed(g: &Graph, on: bool) {
 /// experts?
 fn can_frame(g: &Graph, device: &Device) -> bool {
     g.nodes.iter().any(|n| {
-        matches!(&n.block, Block::Experts(p) if (p.routed.is_none() || p.pool.routes_on_device(p.layer, device)) && super::run::framed_here(p, device))
+        matches!(&n.block, Block::Experts(p) if p.pool.routes_on_device(p.layer, device) && super::run::framed_here(p, device))
     })
 }
 

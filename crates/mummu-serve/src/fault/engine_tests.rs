@@ -701,7 +701,7 @@ async fn the_exit_waits_for_open_responses_before_it_goes() {
 }
 
 /// MINOR 6: mummu catches some device-thread panics on purpose — the kernel
-/// gap `run_readback_with_fallback` retries around — and one of those must
+/// gap `native_qmatmul_ok` probes for — and one of those must
 /// not poison a healthy server: the chat completes, nothing is reloaded,
 /// health stays 200. An OOM in the very same window still poisons the
 /// device, and fails the chat it happened under, whose generation went on

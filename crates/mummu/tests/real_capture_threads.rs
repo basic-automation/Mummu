@@ -55,7 +55,7 @@ fn a_model_answers_on_any_thread() {
             HOME.run(|| {
                 let dev = mummu::backend::cuda_device();
                 let ob = mummu::onboard::onboard_gguf(std::path::Path::new(&path), &dev, mummu::onboard::Options::default()).expect("load");
-                ob.graph.static_on.store(true, Ordering::Relaxed);
+                ob.graph.static_on().store(true, Ordering::Relaxed);
                 Box::new(ob.graph)
             })
         })

@@ -637,8 +637,9 @@ fn load_any(
     };
     let ends = spec.file.as_ref().and_then(|f| turn_end(f, &tokenizer));
     for id in eot.into_iter().chain(ends) {
-        if !lm.graph.eos.contains(&id) {
-            lm.graph.eos.push(id);
+        if !lm.graph.eos().contains(&id) {
+            let all = [lm.graph.eos(), &[id]].concat();
+            lm.graph.set_eos(all);
         }
     }
     let prompt = tokenizer
@@ -668,8 +669,8 @@ fn load_any(
     // A model split across devices batches whatever the static step's race
     // said: that raced one sequence, and here several share each host layer's
     // weight read, which is where a split model's token goes.
-    if lm.graph.nodes.iter().any(|n| n.device.as_ref().is_some_and(|d| d != device)) {
-        lm.graph.static_on.store(true, SeqCst);
+    if lm.graph.leaves(device) {
+        lm.graph.static_on().store(true, SeqCst);
         racing.step = None;
     }
     Ok((lm, tokenizer, racing, background))
@@ -2547,7 +2548,7 @@ fn encode_images(
     if req.images.is_empty() {
         return Ok(Vec::new());
     }
-    if !takes_images(req.spec, req.models_root, m.lm.graph.hidden) {
+    if !takes_images(req.spec, req.models_root, m.lm.graph.width()) {
         return Err(format!(
             "{} has no vision tower for its width beside its weights and cannot take images",
             req.spec.name

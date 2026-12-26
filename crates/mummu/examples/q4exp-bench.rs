@@ -173,7 +173,7 @@ fn main() {
     // `tuned` what it would race while idle.
     let sample = tok.encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
     let races = mummu::auto::tune_served(&mut m, &mummu::auto::file_id(&path), sample, &device, || ()).expect("tune");
-    m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
+    m.static_on().store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(knobs) = races.knobs.filter(|_| a.iter().any(|s| s == "tuned")) {
         let t = Instant::now();
         let picks = knobs.run(&mut m, || false).expect("tune");
@@ -213,7 +213,7 @@ fn main() {
         // or in parts), marginal over the first token.
         let mut texts = Vec::new();
         for on in [false, true] {
-            m.static_on.store(on, std::sync::atomic::Ordering::Relaxed);
+            m.static_on().store(on, std::sync::atomic::Ordering::Relaxed);
             let greedy = mummu::decode::SamplerOptions::greedy();
             let run = |n: usize| {
                 let t = Instant::now();
@@ -240,7 +240,7 @@ fn main() {
                 eprintln!("[q4exp-bench] host scopes from {from:.2} to {to:.2} (self time, us):\n{}", mummu::prof::folded());
             }
         }
-        m.static_on.store(false, std::sync::atomic::Ordering::Relaxed);
+        m.static_on().store(false, std::sync::atomic::Ordering::Relaxed);
         let same = texts[0].iter().zip(&texts[1]).take_while(|(a, b)| a == b).count();
         eprintln!("[q4exp-bench] talk ordinary {:.1} static {:.1} tok/s, same first {same} of {}: {:?}", talk[talk.len() - 2], talk[talk.len() - 1], texts[0].len(), tok.decode(&texts[1], false).unwrap_or_default().chars().take(160).collect::<String>());
         let _ = mummu::onboard::place::after_request(&mut m);
@@ -258,7 +258,7 @@ fn main() {
         });
         let text = std::fs::read_to_string(file).expect("the text");
         // The answers' own recorded step would take the room of this one's.
-        m.decode_session.clear();
+        m.forget_recorded();
         mummu::backend::return_memory(&device);
         perplexity(&m, &tok, &text, chunks, &device);
         return;
@@ -272,7 +272,7 @@ fn main() {
         return;
     }
     // Long prompts a layer at a time, which nothing turns on by itself.
-    m.layers_on.store(a.iter().any(|s| s == "layers"), std::sync::atomic::Ordering::Relaxed);
+    m.layers_on().store(a.iter().any(|s| s == "layers"), std::sync::atomic::Ordering::Relaxed);
     // Prompt `turn` of `n` tokens. Users send new ones: a repeated prompt asks
     // for the experts, pages and kernels the one before it just used.
     let ids_of = |n: usize, turn: usize| (0..n).map(|i| 1000 + ((i * (7919 + 2 * turn) + turn * 911) % 20000) as u32).collect::<Vec<u32>>();
@@ -334,7 +334,7 @@ fn main() {
     // which a server runs a split model's single chat with. `tg` above stays
     // what it always was, the ordinary step alone. The first pass records.
     let served = |m: &mummu::onboard::Graph, recorded: bool| {
-        m.static_on.store(recorded, std::sync::atomic::Ordering::Relaxed);
+        m.static_on().store(recorded, std::sync::atomic::Ordering::Relaxed);
         let greedy = mummu::decode::SamplerOptions::greedy();
         let run = |n: usize| {
             let t = Instant::now();
@@ -357,7 +357,7 @@ fn main() {
     // Two chats at once: a server steps them together, and a split model's
     // step is not recorded then. Tokens of both a second.
     let two = {
-        m.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        m.static_on().store(true, std::sync::atomic::Ordering::Relaxed);
         let q: Vec<u32> = p.iter().rev().copied().collect();
         let run = |n: usize| {
             let t = Instant::now();

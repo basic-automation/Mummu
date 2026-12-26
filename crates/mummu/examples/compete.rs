@@ -134,7 +134,7 @@ fn main() {
     // tg128 through the real decode driver (what a user's generation runs),
     // timed from the first token to the last. An end token does not end it, as
     // in llama-bench: one model ends its answer to this bare text at once.
-    let ends = std::mem::take(&mut g.eos);
+    let ends = g.set_eos(Vec::new());
     // Run twice: the first request pays the decode graph's recording (as a
     // server's first request does); the second is the steady state a server
     // serves (llama-bench likewise discards a warm-up run).
@@ -157,7 +157,7 @@ fn main() {
     };
     let (tg_driver_first, drafts_first) = tg_driver_run();
     let (tg_driver, drafts) = tg_driver_run();
-    g.eos = ends;
+    g.set_eos(ends);
     let tg128 = 128.0 / tg(&g, 128, &dev);
     let ppl = ppl_file.map(|f| {
         let text = std::fs::read_to_string(&f).expect("ppl text");

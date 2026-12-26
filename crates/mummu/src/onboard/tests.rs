@@ -96,7 +96,7 @@ fn finalize_moves_last_reads_and_clones_the_rest() {
 
 #[test]
 fn finalize_rejects_a_read_before_write() {
-    let mut g = Graph::new(super::Modality::CausalLm, 4, 4, Vec::new());
+    let mut g = Graph::new(super::ir::Modality::CausalLm, 4, 4, Vec::new());
     g.push(Block::Add, &[0, 1], 0, Origin::Exact);
     assert!(g.finalize().unwrap_err().contains("before any write"));
 }

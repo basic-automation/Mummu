@@ -366,7 +366,7 @@ mod tests {
     use crate::nn::conv::{Conv, ConvSpec, Pad};
     use crate::onboard::layers;
     use crate::onboard::styled::{Layer, Levels};
-    use crate::onboard::{Modality, Origin};
+    use crate::onboard::ir::{Modality, Origin};
 
     fn made<const D: usize>(shape: [usize; D], seed: u64) -> Tensor<D> {
         let mut s = seed;

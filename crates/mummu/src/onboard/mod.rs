@@ -3,8 +3,7 @@
 //! 1. [`ir`] — the block IR: a [`Graph`] of [`Node`]s over the canonical
 //!    `nn` blocks (linear, GQA attention incl. bidirectional / output-gate,
 //!    Gated `DeltaNet`, `SwiGLU`, `MoE`/expert pool, short conv, norms,
-//!    embedding, head, elementwise), each with its [`Origin`] (exact /
-//!    distilled).
+//!    embedding, head, elementwise), each with its origin.
 //! 2. [`features`] — what a language model is made of, read off its header;
 //!    [`build`] turns that into a graph over some [`weights`].
 //!    One path for every architecture: names appear in [`arch`] alone. An
@@ -23,7 +22,7 @@ pub mod build;
 pub mod diag;
 pub mod features;
 pub mod hf;
-pub mod ir;
+pub(crate) mod ir;
 pub mod knobs;
 pub mod layers;
 pub mod moe;
@@ -43,7 +42,8 @@ pub mod run;
 pub mod weights;
 
 pub(crate) use mixture::check_pack;
-pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
+pub(crate) use ir::Block;
+pub use ir::Graph;
 pub use run::{GraphCache, NodeState, PleState};
 
 use std::path::Path;

@@ -160,7 +160,7 @@ A feature is generalised when any model can use it without new code. Ask:
 | Came from | Feature | Now shared as |
 |---|---|---|
 | qwen35 | Hadamard folds | node property; folded keep-all path in the pool |
-| qwen35 | remote FFN pool | `ExpertPool` far tier; where whole parts and experts run is `onboard::place`'s call |
+| qwen35 | remote FFN pool | `ExpertPool`; where whole parts and experts run is `onboard::place`'s call |
 | qwen35 | remote/local FFN overlap | pool feature for every tiered MoE |
 | qwen35 | host-staged clusters (`StagedExpert`) | pool staging (`ExpertPool::stage_unit`, `ExpertExec::copy_to`) for every expert kind |
 | qwen35 | `ffn_skip_tau` | the pool's keep-fraction, an auto knob for every pool with more than one unit per layer (`auto::pool_knobs`) |
