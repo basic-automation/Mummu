@@ -839,7 +839,7 @@ mod tests {
                 let mut all: Vec<_> = std::fs::read_dir(crate::persist::dir())
                     .unwrap()
                     .map(|e| e.unwrap().file_name().into_string().unwrap())
-                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "kv-cache-", "knobs-", "prompt-batch-", "specdec-"].iter().any(|k| n.starts_with(k)))
+                    .filter(|n| n.contains(&id) && ["threads-", "decode-team-", "draft-steps-", "kv-cache-", "knobs-", "prompt-batch-", "specdec-"].iter().any(|k| n.starts_with(k)))
                     .chain([format!("{driver}-lazyhead")])
                     .filter_map(|n| Some((n.clone(), crate::persist::read(&n)?)))
                     .collect();
@@ -852,7 +852,7 @@ mod tests {
                 crate::persist::write(&name, &v);
             }
             let before = saved();
-            assert!(before.len() >= 7, "{arch}: {before:?}");
+            assert!(before.len() >= 8, "{arch}: {before:?}");
             crate::auto::tune_graph(&mut load().graph, &id, prompt.clone(), &host).unwrap();
             assert_eq!(saved(), before, "{arch}: nothing is raced twice");
             // An idle server goes over them; stopped, it is as it was.
@@ -869,7 +869,7 @@ mod tests {
                 let found = |g: &crate::onboard::Graph| {
                     let pool = |s: &std::sync::RwLock<Option<std::sync::Arc<rayon::ThreadPool>>>| s.read().unwrap().as_ref().map(std::sync::Arc::as_ptr);
                     let h = &g.host;
-                    (pool(&g.pool), pool(&g.prefill_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.team(), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
+                    (pool(&g.pool), pool(&g.prefill_pool), pool(&g.draft_pool), h.ways().map(|w| std::sync::Arc::as_ptr(&w)), h.draft_ways().map(|w| std::sync::Arc::as_ptr(&w)), (h.team(), h.draft_team()), h.kv_half_from(), h.vnni_limit().to_bits(), h.two_pass_head())
                 };
                 let was = found(&idle.graph);
                 ASKED.store(after, std::sync::atomic::Ordering::SeqCst);
