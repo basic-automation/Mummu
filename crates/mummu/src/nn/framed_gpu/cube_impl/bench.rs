@@ -66,8 +66,13 @@ fn bench_framed() {
         v.sort_by(f64::total_cmp);
         v[7]
     };
+    // `BENCH_ONLY=down`: only the cases with that in their name.
+    let only = std::env::var("BENCH_ONLY").unwrap_or_default();
     println!("ceiling: MB, rows per workgroup, loads in flight, cold us and GB/s, warm us and GB/s");
     for (rows, row) in [(16384usize, 152usize), (16384, 212), (32768, 304), (1536, 35 * 38), (1536, 35 * 53), (17920, 6 * 38)] {
+        if !only.is_empty() {
+            break;
+        }
         let mb = (rows * row * 4) as f64 / 1e6;
         for (per, loads) in [(1u32, 4u32), (4, 4), (8, 2), (8, 4), (8, 8)] {
             let run = |cold: bool| {
@@ -97,6 +102,9 @@ fn bench_framed() {
     ];
     const K: usize = 8;
     for (name, routed, inp, n, code, has) in cases {
+        if !name.contains(&only) {
+            continue;
+        }
         let row = inp / block_values(code) * block_words(code);
         let two = has & PAIR != 0;
         // Eight experts next to each other: which ones they are does not

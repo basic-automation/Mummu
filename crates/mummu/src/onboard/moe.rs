@@ -3,7 +3,7 @@
 //! path there is.
 //!
 //! **Exact by construction.** The pool keeps the layer's own weights whole
-//! ([`ExpertPool::set_whole`]) and its experts are *views* into them — sets
+//! ([`ExpertPool::always`]) and its experts are *views* into them — sets
 //! of neuron columns of `gate`/`up` and rows of `down`, never copies. So:
 //!
 //! - no second rounding: every quantized block is the loader's own;
@@ -21,13 +21,12 @@
 
 use std::sync::Arc;
 
-#[cfg(test)]
 use burn::module::Param;
 use burn::tensor::{DType, Int, Tensor, TensorData};
 
-use super::ir::{Block, Graph, PartFfn};
+use super::ir::{Block, ExpertLayer, Graph};
 use crate::nn::hadamard::LayerHadamard;
-use crate::nn::{ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
+use crate::nn::{AlwaysOn, ExpertExec, ExpertPool, ExpertWeights, SwiGluMlp};
 
 /// Bump when the clustering or its cache format changes.
 const PASS_VERSION: u32 = 2;
@@ -137,6 +136,11 @@ fn whole_of(m: &SwiGluMlp) -> ExpertWeights {
     }
 }
 
+/// The whole of the dense `layer`.
+fn only(pool: &ExpertPool, layer: usize) -> AlwaysOn {
+    pool.always(layer).pop().expect("a converted layer keeps its whole weights")
+}
+
 /// One pool over `layers`: per layer its views (the near tier, covered by
 /// the whole weights) then its `far` units (clusters held elsewhere).
 fn pool_of_folded(
@@ -158,7 +162,7 @@ fn pool_of_folded(
         .collect();
     let pool = Arc::new(ExpertPool::new(slots));
     for (l, w) in layers.iter().enumerate() {
-        pool.set_whole_folded(l, w.clone(), folds[l].clone());
+        pool.set_always(l, vec![AlwaysOn { weights: w.clone(), folds: folds[l].clone(), gate: None }]);
         pool.set_near(l, views[l].len());
     }
     pool
@@ -169,12 +173,12 @@ fn pool_of_folded(
 pub(crate) fn attach_far(g: &mut Graph, far: &[Vec<Arc<dyn ExpertExec>>]) {
     let Some(old) = pool(g) else { return };
     let n = old.num_layers();
-    let layers: Vec<ExpertWeights> = (0..n).map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights")).collect();
+    let layers: Vec<ExpertWeights> = (0..n).map(|l| only(&old, l).weights).collect();
     let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
-    let folds: Vec<Option<LayerHadamard>> = (0..n).map(|l| old.whole_folds(l)).collect();
+    let folds: Vec<Option<LayerHadamard>> = (0..n).map(|l| only(&old, l).folds).collect();
     let pool = pool_of_folded(&layers, &views, &folds, far);
     for (l, ni) in g.ffn_nodes().into_iter().enumerate() {
-        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
+        g.nodes[ni].block = Block::Experts(ExpertLayer { pool: Arc::clone(&pool), layer: l, routed: None });
         if pool.has_far(l) && g.nodes[ni].inputs.len() == 1 {
             // A far tier also reads the residual the FFN adds onto.
             let residual = g.nodes[ni + 1].inputs[0];
@@ -189,7 +193,7 @@ pub(crate) fn attach_far(g: &mut Graph, far: &[Vec<Arc<dyn ExpertExec>>]) {
 /// all-neuron view per layer until [`partition`] clusters them. The
 /// returned parts go into the graph's FFN nodes.
 #[must_use]
-pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
+pub fn convert(mlps: &[SwiGluMlp]) -> Vec<ExpertLayer> {
     convert_folded(mlps, &vec![None; mlps.len()])
 }
 
@@ -198,7 +202,7 @@ pub fn convert(mlps: &[SwiGluMlp]) -> Vec<PartFfn> {
 /// A layer with a folded `down` keeps one all-neuron view (its rotation
 /// mixes every neuron, so no subset is a valid expert).
 #[must_use]
-pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Vec<PartFfn> {
+pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Vec<ExpertLayer> {
     convert_tiered(mlps, folds, &[])
 }
 
@@ -206,11 +210,11 @@ pub fn convert_folded(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>]) -> Ve
 /// (`far[layer]`, e.g. a partitioned pack's remote share) joined to its row
 /// as the far tier: one pool, one row per FFN.
 #[must_use]
-pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: &[Vec<Arc<dyn ExpertExec>>]) -> Vec<PartFfn> {
+pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: &[Vec<Arc<dyn ExpertExec>>]) -> Vec<ExpertLayer> {
     let layers: Vec<ExpertWeights> = mlps.iter().map(whole_of).collect();
     let views: Vec<Vec<Vec<usize>>> = layers.iter().map(|w| vec![(0..w.gate.val().dims()[1]).collect()]).collect();
     let pool = pool_of_folded(&layers, &views, folds, far);
-    (0..layers.len()).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
+    (0..layers.len()).map(|layer| ExpertLayer { pool: Arc::clone(&pool), layer, routed: None }).collect()
 }
 
 /// The pool `g` runs its experts on: its routed mixtures' (one row per
@@ -220,20 +224,14 @@ pub fn convert_tiered(mlps: &[SwiGluMlp], folds: &[Option<LayerHadamard>], far: 
 pub fn pool(g: &Graph) -> Option<Arc<ExpertPool>> {
     g.nodes
         .iter()
-        .find_map(|n| match &n.block {
-            Block::Routed(r) => Some(Arc::clone(&r.pool)),
-            _ => None,
-        })
+        .find_map(|n| n.block.routed().map(|r| Arc::clone(&r.pool)))
         .or_else(|| ffn_pool(g))
 }
 
 /// The pool of `g`'s converted dense FFNs (all FFN nodes share one).
 #[must_use]
 pub fn ffn_pool(g: &Graph) -> Option<Arc<ExpertPool>> {
-    g.nodes.iter().find_map(|n| match &n.block {
-        Block::Ffn(p) => Some(Arc::clone(&p.pool)),
-        _ => None,
-    })
+    g.nodes.iter().find_map(|n| n.block.dense().map(|p| Arc::clone(&p.pool)))
 }
 
 fn host(t: Tensor<2>) -> Vec<f32> {
@@ -295,9 +293,9 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
     let ffns = g.ffn_nodes();
     let Some(old) = ffn_pool(g) else { return };
     let layers: Vec<ExpertWeights> = (0..old.num_layers())
-        .map(|l| old.whole_weights(l).expect("a converted layer keeps its whole weights"))
+        .map(|l| only(&old, l).weights)
         .collect();
-    let folds: Vec<Option<LayerHadamard>> = (0..layers.len()).map(|l| old.whole_folds(l)).collect();
+    let folds: Vec<Option<LayerHadamard>> = (0..layers.len()).map(|l| only(&old, l).folds).collect();
     let views: Vec<Vec<Vec<usize>>> = layers
         .iter()
         .enumerate()
@@ -316,29 +314,19 @@ pub fn partition(g: &mut Graph, id: &str, want: usize) {
     pool.set_keep_fraction(old.keep_fraction());
     pool.set_probe_stride(old.probe_stride());
     for (l, &ni) in ffns.iter().enumerate() {
-        g.nodes[ni].block = Block::Ffn(PartFfn { pool: Arc::clone(&pool), layer: l });
+        g.nodes[ni].block = Block::Experts(ExpertLayer { pool: Arc::clone(&pool), layer: l, routed: None });
     }
 }
 
-/// A routed pool (`slots`, `[layer][expert]`) with each layer's shared
-/// expert (`shared[layer]`) joined as one more unit of the same row: an
-/// all-neuron view whose whole weights run fused at keep-all
-/// ([`ExpertPool::run_dense`]) — routed and shared experts in one pool.
+/// A routed pool (`slots`, `[layer][expert]`) with the experts every token of
+/// a layer runs beside those it is routed to (`shared[layer]`: each with its
+/// gate, if it has one).
 #[must_use]
-pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: &[SwiGluMlp]) -> ExpertPool {
-    assert_eq!(slots.len(), shared.len(), "one shared expert per routed layer");
-    let wholes: Vec<ExpertWeights> = shared.iter().map(whole_of).collect();
-    let slots = slots
-        .into_iter()
-        .zip(&wholes)
-        .map(|(mut row, w)| {
-            row.push(Arc::new(ClusterView::new(w, &(0..w.gate.val().dims()[1]).collect::<Vec<_>>())) as Arc<dyn ExpertExec>);
-            row
-        })
-        .collect();
+pub fn with_shared(slots: Vec<Vec<Arc<dyn ExpertExec>>>, shared: Vec<Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>>) -> ExpertPool {
+    assert_eq!(slots.len(), shared.len(), "one list of shared experts a routed layer");
     let pool = ExpertPool::new(slots);
-    for (l, w) in wholes.into_iter().enumerate() {
-        pool.set_whole(l, w);
+    for (l, experts) in shared.into_iter().enumerate() {
+        pool.set_always(l, experts.into_iter().map(|(m, gate)| AlwaysOn { weights: whole_of(&m), folds: None, gate }).collect());
     }
     pool
 }
@@ -391,10 +379,10 @@ impl ExpertExec for PlainMlp {
 /// Dense FFNs without a gate as rows of one shared pool, one whole-layer
 /// unit each.
 #[must_use]
-pub fn convert_plain(mlps: Vec<PlainMlp>) -> Vec<PartFfn> {
+pub fn convert_plain(mlps: Vec<PlainMlp>) -> Vec<ExpertLayer> {
     let n = mlps.len();
     let pool = Arc::new(ExpertPool::new(mlps.into_iter().map(|m| vec![Arc::new(m) as Arc<dyn ExpertExec>]).collect()));
-    (0..n).map(|layer| PartFfn { pool: Arc::clone(&pool), layer }).collect()
+    (0..n).map(|layer| ExpertLayer { pool: Arc::clone(&pool), layer, routed: None }).collect()
 }
 
 #[cfg(test)]

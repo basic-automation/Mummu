@@ -291,9 +291,13 @@ impl Graph {
             && match &n.block {
                 Block::Embed(e) => e.weight.val().device() == *device,
                 Block::LayerRows(r) => r.table.weight.val().device() == *device,
-                Block::Routed(r) => r.pool.routes_on_device(r.layer, device) && super::pieces::shared_on(r, device),
+                // What the host has a part in stays out of a recording: an
+                // expert at home, a far unit, a choice made there.
+                Block::Experts(r) => {
+                    super::pieces::always_on(r, device)
+                        && if r.routed.is_some() { r.pool.routes_on_device(r.layer, device) } else { r.pool.keep_fraction() >= 1.0 && r.pool.has_always(r.layer) && !r.pool.has_far(r.layer) }
+                }
                 Block::PosSlice(_) | Block::Expand { .. } => false,
-                Block::Ffn(p) => p.pool.keep_fraction() >= 1.0 && p.pool.has_whole(p.layer) && !p.pool.has_far(p.layer),
                 _ => true,
             }
     }
@@ -571,7 +575,7 @@ pub fn forget(id: &str, device: &Device) {
 
 /// The part of a [`verdict_key`] that says how the step would be recorded.
 fn cut_of(g: &Graph, device: &Device) -> &'static str {
-    let mut rows = g.nodes.iter().filter_map(|n| if let Block::Routed(r) = &n.block { Some(r) } else { None }).peekable();
+    let mut rows = g.nodes.iter().filter_map(|n| n.block.routed()).peekable();
     // All of them on the device: recorded whole once the route is settled.
     if rows.peek().is_some() && rows.all(|r| r.pool.bank(r.layer).is_some_and(|b| b.whole())) {
         "routed-"
@@ -585,7 +589,7 @@ fn cut_of(g: &Graph, device: &Device) -> &'static str {
 /// Is it still being raced where a routed layer of `g` routes that has all its
 /// experts on `device`?
 fn route_open(g: &Graph, device: &Device) -> bool {
-    g.nodes.iter().any(|n| matches!(&n.block, Block::Routed(r) if r.route.plain().is_some() && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())))
+    g.nodes.iter().any(|n| n.block.routed().is_some_and(|r| r.way().route.plain().is_some() && r.pool.route_undecided() && r.pool.bank(r.layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())))
 }
 
 /// Have the race of where `g`'s routed layers route

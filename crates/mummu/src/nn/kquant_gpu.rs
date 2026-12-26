@@ -2008,11 +2008,11 @@ mod fusion_impl {
 }
 
 #[cfg(all(test, feature = "cuda"))]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Random file blocks of `kind` with sane f16 headers.
-    pub(in crate::nn) fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
+    pub(crate) fn random_weight(kind: Kind, out: usize, inp: usize, seed: u64) -> KQuantWeight {
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);

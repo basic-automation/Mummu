@@ -182,6 +182,69 @@ impl SparseMoe {
     }
 }
 
+/// An expert every token of a layer runs: a dense FFN's whole, or one shared
+/// beside the routed ones.
+#[derive(Clone)]
+pub struct AlwaysOn {
+    pub weights: ExpertWeights,
+    /// Which projections are stored in a folded Hadamard basis.
+    pub folds: Option<super::hadamard::LayerHadamard>,
+    /// `[hidden]`: scales the output per token by `sigmoid(x · gate)`.
+    pub gate: Option<Param<Tensor<1>>>,
+}
+
+impl From<ExpertWeights> for AlwaysOn {
+    fn from(weights: ExpertWeights) -> Self {
+        Self { weights, folds: None, gate: None }
+    }
+}
+
+impl AlwaysOn {
+    /// Its output over the rows `xt [n, hidden]`.
+    #[must_use]
+    pub fn run(&self, xt: Tensor<2>) -> Tensor<2> {
+        let w = &self.weights;
+        let y = match &self.folds {
+            None => w.swiglu(xt.clone()),
+            Some(h) => {
+                use super::hadamard::Fold;
+                use super::linear::project_param as project;
+                let f = h.folds;
+                let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
+                let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
+                let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
+                let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
+                let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
+                project(act, &w.down)
+            }
+        };
+        let Some(gate) = &self.gate else { return y };
+        let e = xt.dims()[1];
+        y.mul(activation::sigmoid(xt.matmul(gate.val().reshape([e, 1]))))
+    }
+
+    /// Is all of it on `device`?
+    #[must_use]
+    pub fn on(&self, device: &Device) -> bool {
+        self.weights.gate.val().device() == *device && self.gate.as_ref().is_none_or(|g| g.val().device() == *device)
+    }
+
+    /// Its weights through `m`; `folds`: the folded basis where they go.
+    #[must_use]
+    pub fn map<M: burn::module::ModuleMapper>(&self, m: &mut M, folds: Option<super::hadamard::LayerHadamard>) -> Self {
+        use burn::module::Module as _;
+        Self { weights: self.weights.clone().map(m), folds, gate: self.gate.clone().map(|g| m.map_float(g)) }
+    }
+
+    pub fn visit<V: burn::module::ModuleVisitor>(&self, v: &mut V) {
+        use burn::module::Module as _;
+        self.weights.visit(v);
+        if let Some(g) = &self.gate {
+            v.visit_float(g);
+        }
+    }
+}
+
 /// One expert's `SwiGLU` weights stored **separately** in Linear layout
 /// (`[in, out]`), so each expert quantizes independently (its own block
 /// scales) and only routed experts are touched at all.
@@ -613,7 +676,7 @@ pub trait ExpertExec: Send + Sync {
         vec![f32::INFINITY; rows]
     }
     /// A view expert's neuron ranges in its layer's whole weights
-    /// ([`ExpertPool::set_whole`]), ascending: what the grouped path gathers
+    /// ([`ExpertPool::set_always`]), ascending: what the grouped path gathers
     /// to run every active expert of a layer in one call. `None` for an
     /// expert that holds weights of its own (or a staged copy).
     /// The pool's router gate sample stride, for a unit that computes its
@@ -863,12 +926,14 @@ pub struct ExpertPool {
     energy: Vec<Vec<std::sync::atomic::AtomicU64>>,
     /// Dense-path rows offered / computed (skip accounting).
     dense_rows: [std::sync::atomic::AtomicU64; 2],
-    /// Per layer, the layer's whole (unsplit) `SwiGLU` weights when its
-    /// units are views into them (a converted dense FFN): keep-all then
-    /// runs them as ONE matmul per projection — bit-exact with the dense
-    /// FFN (same weights, same summation order), no routing. `None` for
-    /// pools of separately stored experts.
-    whole: Vec<std::sync::RwLock<Option<(ExpertWeights, Option<super::hadamard::LayerHadamard>)>>>,
+    /// Per layer, the experts every token runs ([`AlwaysOn`]), each one fused
+    /// `SwiGLU`: beside a router the shared ones; of a converted dense FFN
+    /// the layer's whole weights, its units being views into them (keep-all
+    /// is then bit-exact with the dense FFN: same weights, same summation
+    /// order).
+    always: Vec<std::sync::RwLock<Vec<AlwaysOn>>>,
+    /// The launches of a decode step auto picked ([`Self::set_framed`]).
+    apart: std::sync::atomic::AtomicBool,
     /// Per layer, how many leading units the whole weights cover (the near
     /// tier); the units after them are the far tier: clusters held on other
     /// devices (a partitioned pack's remote share), run beside the whole
@@ -945,11 +1010,12 @@ impl ExpertPool {
         };
         let hits = counters();
         let energy = counters();
-        let whole = (0..slots.len()).map(|_| std::sync::RwLock::new(None)).collect();
+        let always = (0..slots.len()).map(|_| std::sync::RwLock::default()).collect();
         let near = slots.iter().map(|l| std::sync::atomic::AtomicUsize::new(l.len())).collect();
         Self {
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
-            whole,
+            always,
+            apart: std::sync::atomic::AtomicBool::new(false),
             near,
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             probe_stride: std::sync::atomic::AtomicUsize::new(1),
@@ -1001,83 +1067,59 @@ impl ExpertPool {
         (self.near(layer)..self.row_len(layer)).map(|e| self.home(layer, e)).collect()
     }
 
-    /// Give `layer` its whole `SwiGLU` weights (its units being views into
-    /// them): keep-all then runs one fused matmul per projection.
-    pub fn set_whole(&self, layer: usize, weights: ExpertWeights) {
-        self.set_whole_folded(layer, weights, None);
+    /// The experts every token of `layer` runs.
+    #[must_use]
+    pub fn always(&self, layer: usize) -> Vec<AlwaysOn> {
+        self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// [`Self::set_whole`] for weights stored partly in a folded Hadamard
-    /// basis: the fused run transforms each folded projection's input, as
-    /// [`super::SwiGluMlp::forward_parts`] does.
-    pub fn set_whole_folded(&self, layer: usize, weights: ExpertWeights, had: Option<super::hadamard::LayerHadamard>) {
-        *self.whole[layer]
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((weights, had));
+    /// Has `layer` an expert every token runs?
+    #[must_use]
+    pub fn has_always(&self, layer: usize) -> bool {
+        !self.always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
     }
 
-    /// `layer`'s whole weights are `weights` now, the same neurons on another
-    /// device or at another level, folded as `had` says; its views follow.
-    pub fn move_whole(&self, layer: usize, weights: ExpertWeights, had: Option<super::hadamard::LayerHadamard>) {
-        for slot in &self.slots[layer] {
-            let mut u = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(v) = u.follow(&weights) {
-                *u = v;
+    /// Every token of `layer` runs `experts`. Units of the row that are views
+    /// ([`ExpertExec::view_ranges`]) are views into the only one.
+    pub fn set_always(&self, layer: usize, experts: Vec<AlwaysOn>) {
+        *self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+    }
+
+    /// `layer`'s always-on experts are `experts` now, the same neurons on
+    /// another device or at another level; views into the only one follow.
+    pub fn move_always(&self, layer: usize, experts: Vec<AlwaysOn>) {
+        if let [one] = &experts[..] {
+            for slot in &self.slots[layer] {
+                let mut u = slot.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(v) = u.follow(&one.weights) {
+                    *u = v;
+                }
             }
         }
-        self.set_whole_folded(layer, weights, had);
+        self.set_always(layer, experts);
     }
 
-    /// `layer`'s fold argument, when its whole weights are folded.
+    /// The sum of `layer`'s always-on experts over `xt` (`None`: it has
+    /// none).
     #[must_use]
-    pub fn whole_folds(&self, layer: usize) -> Option<super::hadamard::LayerHadamard> {
-        self.whole[layer]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .and_then(|(_, h)| h.clone())
-    }
-
-    /// `layer`'s whole weights, when its units are views into them.
-    #[must_use]
-    pub fn whole_weights(&self, layer: usize) -> Option<ExpertWeights> {
-        self.whole[layer]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(w, _)| w.clone())
-    }
-
-    /// The near tier of `layer` at keep-all: its whole weights, fused
-    /// (`None` without whole weights).
-    #[must_use]
-    pub fn run_near(&self, layer: usize, xt: Tensor<2>) -> Option<Tensor<2>> {
-        let guard = self.whole[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (w, had) = guard.as_ref()?;
+    pub fn run_always(&self, layer: usize, xt: &Tensor<2>) -> Option<Tensor<2>> {
         let _s = crate::prof::scope("dense.whole");
-        Some(match had {
-            None => w.swiglu(xt),
-            Some(h) => {
-                use super::hadamard::Fold;
-                use super::linear::project_param as project;
-                let f = h.folds;
-                let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
-                let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
-                let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
-                let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
-                project(act, &w.down)
-            }
-        })
+        self.always(layer).iter().map(|a| a.run(xt.clone())).reduce(Tensor::add)
     }
 
-    /// Does `layer` run fused at keep-all?
+    /// A decode step's experts on a card in framed launches, the work of
+    /// their neighbours in them ([`super::framed_gpu`]), or in separate ones:
+    /// the same sums. A step recorded with the other does not hold after it.
+    pub fn set_framed(&self, on: bool) {
+        if self.apart.swap(!on, std::sync::atomic::Ordering::Relaxed) == on {
+            self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// See [`Self::set_framed`]; framed until auto says otherwise.
     #[must_use]
-    pub fn has_whole(&self, layer: usize) -> bool {
-        self.whole[layer]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+    pub fn framed(&self) -> bool {
+        !self.apart.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Output energy accumulated per executor since the last call (flat,
@@ -1475,7 +1517,7 @@ impl ExpertPool {
         skip: Option<(f32, &[f32])>,
     ) -> Option<Tensor<2>> {
         let n = self.row_len(layer);
-        if n == 0 {
+        if n == 0 && !self.has_always(layer) {
             return None;
         }
         let [bt, h] = xt.dims();
@@ -1488,12 +1530,15 @@ impl ExpertPool {
         // the host. This is the path a dense model takes, and it removes the
         // per-layer round trip that dominated the 27B's decode.
         let keep = self.keep_fraction();
-        if skip.is_none() && keep >= 1.0 && self.has_far(layer) && self.has_whole(layer) {
-            // Keep-all with a far tier: the far units go to their devices
-            // first, the near tier's whole layer runs meanwhile, and the
-            // far share is summed onto it.
-            let far = self.far_pending(layer, &xt);
-            let near = self.run_near(layer, xt)?;
+        let always = self.always(layer);
+        // Only the views of one ungated expert can be picked from.
+        let whole = keep >= 1.0 || always.len() > 1 || always.iter().any(|a| a.gate.is_some());
+        if skip.is_none() && whole && !always.is_empty() {
+            // Keep-all: the far units, if any, go to their devices first, the
+            // always-on experts run meanwhile, each fused, and the far share
+            // is summed onto them.
+            let far = self.has_far(layer).then(|| self.run_units_pending(layer, &xt, self.near(layer))).flatten();
+            let near = self.run_always(layer, &xt)?;
             return Some(match far.and_then(PendingRemote::resolve) {
                 Some(more) => {
                     let d = near.device();
@@ -1503,28 +1548,6 @@ impl ExpertPool {
             });
         }
         if skip.is_none() && keep >= 1.0 {
-            // Keep-all over a converted dense FFN: the whole layer, fused.
-            if let Some((w, had)) = self.whole[layer]
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .as_ref()
-            {
-                let _s = crate::prof::scope("dense.whole");
-                return Some(match had {
-                    None => w.swiglu(xt),
-                    Some(h) => {
-                        use super::hadamard::Fold;
-                        use super::linear::project_param as project;
-                        let f = h.folds;
-                        let xr = (f.has(Fold::Gate) || f.has(Fold::Up)).then(|| h.consts.forward(xt.clone()));
-                        let pick = |on: bool| if on { xr.clone().expect("rotated input") } else { xt.clone() };
-                        let g = w.act.apply(project(pick(f.has(Fold::Gate)), &w.gate));
-                        let act = g.mul(project(pick(f.has(Fold::Up)), &w.up));
-                        let act = if f.has(Fold::Down) { h.consts.forward(act) } else { act };
-                        project(act, &w.down)
-                    }
-                });
-            }
             let _s = crate::prof::scope("dense.exact");
             return self.run_dense_exact(layer, &execs, &xt);
         }
@@ -1617,13 +1640,7 @@ impl ExpertPool {
         skip: Option<(f32, &[f32])>,
         keep: f32,
     ) -> Option<Tensor<2>> {
-        let (w, had) = self.whole[layer]
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
-        if had.is_some() {
-            return None;
-        }
+        let [AlwaysOn { weights: w, folds: None, gate: None }] = &self.always(layer)[..] else { return None };
         let views: Vec<Vec<std::ops::Range<usize>>> =
             execs.iter().map(|e| e.view_ranges().map(<[_]>::to_vec)).collect::<Option<_>>()?;
         if views.iter().flatten().map(std::ops::Range::len).sum::<usize>() != w.gate.val().dims()[1] {
@@ -2035,8 +2052,8 @@ impl ExpertPool {
             && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
     }
 
-    /// [`Self::run_routed_device`]'s step for one row `x [1, in]` of a layer
-    /// that [`Self::routes_on_device`], with what stands `around` the layer.
+    /// The routed experts of a layer that [`Self::routes_on_device`] for one
+    /// row `x [1, in]`, with what stands `around` them.
     #[must_use]
     pub fn run_routed_framed(&self, layer: usize, router: &burn::nn::Linear, x: Tensor<2>, k: usize, norm_topk_prob: bool, around: super::Around<'_>) -> Tensor<2> {
         let bank = self.bank(layer).expect("routes on the device");
