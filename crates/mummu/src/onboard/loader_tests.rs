@@ -582,6 +582,11 @@ fn experts_in_tensors_of_their_own_are_the_same_rows() {
 
 /// `t` as a Hugging Face checkpoint in two shards.
 fn checkpoint(t: &Toy, config: &str) -> super::toys::WrittenDir {
+    checkpoint_of(t, stored(t), config)
+}
+
+/// The same with `tensors` for its own.
+fn checkpoint_of(t: &Toy, tensors: Vec<(String, Vec<u64>, Vec<f32>)>, config: &str) -> super::toys::WrittenDir {
     let hf = |n: &str| -> String {
         let n = match n {
             "token_embd.weight" => return "model.embed_tokens.weight".into(),
@@ -601,7 +606,7 @@ fn checkpoint(t: &Toy, config: &str) -> super::toys::WrittenDir {
         experts_named(n).replace(".ffn_gate_inp.", ".mlp.gate.").replace(".shortconv.conv.", ".conv.conv.").replace(".shortconv.", ".conv.")
     };
     let dir = write(t.header(), [], false).into_dir();
-    let all = unstacked(stored(t));
+    let all = unstacked(tensors);
     let half = all.len() / 2;
     let mut index = serde_json::Map::new();
     for (i, part) in [&all[..half], &all[half..]].into_iter().enumerate() {
@@ -971,11 +976,193 @@ fn borrowing_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
     xs.iter().map(|x| m.times("token_embd.weight", &m.normed("output_norm.weight", x)).into_iter().map(|v| 30.0 * (v / 30.0).tanh()).collect()).collect()
 }
 
-/// Windows, two rotations, second norms, scaled rows and capped
-/// logits: a text read whole, in pieces and token by token, on the growing
+/// The logits of [`Toy::tied`], [`Toy::conv`] and [`Toy::delta`] over `ids`,
+/// in f64 from the papers' formulas: a layer at a time over the whole text.
+#[allow(clippy::cast_precision_loss)]
+fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
+    const D: usize = 32;
+    let silu = |v: f64| v / (1.0 + (-v).exp());
+    let sigmoid = |v: f64| 1.0 / (1.0 + (-v).exp());
+    let hidden = super::toys::HIDDEN;
+    let mut xs: Vec<Vec<f64>> = ids.iter().map(|&i| m.of["token_embd.weight"][i as usize * hidden..][..hidden].to_vec()).collect();
+    // Channel `c` of `rows` at `at`: this token's value and the ones before
+    // it, by the last taps; nothing before the text.
+    let mixed = |taps: &[f64], rows: &[Vec<f64>], at: usize, c: usize| -> f64 {
+        let k = taps.len() / rows[0].len();
+        (0..k.min(at + 1)).map(|back| taps[c * k + k - 1 - back] * rows[at - back][c]).sum()
+    };
+    for (l, layer) in m.t.x.layers.iter().enumerate() {
+        let b = |f: &str| format!("blk.{l}.{f}");
+        let all = |p: &str, xs: &[Vec<f64>]| -> Vec<Vec<f64>> { xs.iter().map(|x| m.times(&b(p), x)).collect() };
+        let normed: Vec<_> = xs.iter().map(|x| m.normed(&b(layer.attn_norm), x)).collect();
+        let added: Vec<Vec<f64>> = match layer.mixer {
+            Mixer::ShortConv { .. } => {
+                let gates = all("shortconv.in_proj.weight", &normed);
+                let fed: Vec<Vec<f64>> = gates.iter().map(|g| (0..hidden).map(|c| g[c] * g[2 * hidden + c]).collect()).collect();
+                let taps = &m.of[&b("shortconv.conv.weight")];
+                let out: Vec<Vec<f64>> = (0..xs.len()).map(|at| (0..hidden).map(|c| gates[at][hidden + c] * mixed(taps, &fed, at, c)).collect()).collect();
+                all("shortconv.out_proj.weight", &out)
+            }
+            Mixer::Attention(a) => {
+                // One pair of keys and values for both heads; the first
+                // `turn` numbers of a head turn with the position.
+                let turn = m.t.x.rope.dim;
+                let turned = |mut x: Vec<f64>, at: usize| {
+                    for k in 0..turn / 2 {
+                        let (s, c) = (at as f64 / 1e4f64.powf(2.0 * k as f64 / turn as f64)).sin_cos();
+                        let (u, v) = (x[k], x[k + turn / 2]);
+                        (x[k], x[k + turn / 2]) = (u * c - v * s, v * c + u * s);
+                    }
+                    x
+                };
+                let [q, k, v] = ["attn_q.weight", "attn_k.weight", "attn_v.weight"].map(|p| all(p, &normed));
+                let keys: Vec<_> = k.iter().enumerate().map(|(j, k)| turned(m.normed(&b("attn_k_norm.weight"), k), j)).collect();
+                let step = if a.output_gate { 2 * D } else { D };
+                let one = |at: usize| -> Vec<f64> {
+                    let head = |h: usize| {
+                        let mine = turned(m.normed(&b("attn_q_norm.weight"), &q[at][h * step..][..D]), at);
+                        let share: Vec<f64> = keys[..=at].iter().map(|k| (mine.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt()).exp()).collect();
+                        let sum: f64 = share.iter().sum();
+                        let read: Vec<f64> = (0..D).map(|d| share.iter().zip(&v).map(|(s, v)| s / sum * v[d]).sum()).collect();
+                        let gate: Vec<f64> = if a.output_gate { q[at][h * step + D..][..D].iter().map(|g| sigmoid(*g)).collect() } else { vec![1.0; D] };
+                        read.into_iter().zip(gate).map(|(r, g)| r * g).collect::<Vec<_>>()
+                    };
+                    [head(0), head(1)].concat()
+                };
+                all("attn_output.weight", &(0..xs.len()).map(one).collect::<Vec<_>>())
+            }
+            Mixer::DeltaNet => {
+                // Two heads of queries and keys, four of values: value head
+                // `h` reads key head `h % 2`.
+                let c = m.t.x.delta.unwrap();
+                let (qkv, z) = (all("attn_qkv.weight", &normed), all("attn_gate.weight", &normed));
+                let (beta, alpha) = (all("ssm_beta.weight", &normed), all("ssm_alpha.weight", &normed));
+                let taps = &m.of[&b("ssm_conv1d.weight")];
+                let (bias, a) = (&m.of[&b("ssm_dt.bias")], &m.of[&b("ssm_a")]);
+                let mut memory = vec![vec![0.0; D * D]; c.n_v_heads];
+                let one = |at: usize| -> Vec<f64> {
+                    let row: Vec<f64> = (0..qkv[at].len()).map(|c| silu(mixed(taps, &qkv, at, c))).collect();
+                    let unit = |x: &[f64]| -> Vec<f64> {
+                        let len = (x.iter().map(|v| v * v).sum::<f64>() + 1e-6).sqrt();
+                        x.iter().map(|v| v / len).collect()
+                    };
+                    let mut out = Vec::new();
+                    for (h, s) in memory.iter_mut().enumerate() {
+                        let q = unit(&row[h % c.n_k_heads * D..][..D]);
+                        let k = unit(&row[(c.n_k_heads + h % c.n_k_heads) * D..][..D]);
+                        let v = &row[(2 * c.n_k_heads + h) * D..][..D];
+                        // It fades, then what it says of `k` moves toward `v`.
+                        let fade = ((1.0 + (alpha[at][h] + bias[h]).exp()).ln() * a[h]).exp();
+                        s.iter_mut().for_each(|s| *s *= fade);
+                        let said: Vec<f64> = (0..D).map(|j| (0..D).map(|i| s[i * D + j] * k[i]).sum()).collect();
+                        for i in 0..D {
+                            for j in 0..D {
+                                s[i * D + j] += k[i] * sigmoid(beta[at][h]) * (v[j] - said[j]);
+                            }
+                        }
+                        let read: Vec<f64> = (0..D).map(|j| (0..D).map(|i| s[i * D + j] * q[i]).sum::<f64>() / (D as f64).sqrt()).collect();
+                        out.extend(m.normed(&b("ssm_norm.weight"), &read).iter().zip(&z[at][h * D..]).map(|(o, z)| o * silu(*z)));
+                    }
+                    out
+                };
+                all("ssm_out.weight", &(0..xs.len()).map(one).collect::<Vec<_>>())
+            }
+        };
+        for (x, a) in xs.iter_mut().zip(added) {
+            x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+            let a = m.routed(l, &m.normed(&b(layer.ffn_norm), x));
+            x.iter_mut().zip(a).for_each(|(x, a)| *x += a);
+        }
+    }
+    let last = m.t.x.out_norm.unwrap();
+    xs.iter().map(|x| m.times("token_embd.weight", &m.normed(last, x))).collect()
+}
+
+/// `t`'s logits at every position of `ids`, by hand.
+fn by_hand(t: &Toy, ids: &[u32]) -> Vec<Vec<f64>> {
+    let m = ByHand::new(t);
+    match t.arch {
+        "gemma2" | "gemma3" => m.logits(ids),
+        "gemma4" => borrowing_by_hand(&m, ids),
+        _ => mixers_by_hand(&m, ids),
+    }
+}
+
+/// How far `got` is from `want`, as a share of `want`'s largest.
+fn off(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    let peak = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+    got.iter().zip(want).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max) / peak
+}
+
+/// A `DeltaNet` prompt on the host, by its fused step and by the tensor form
+/// (long enough for its chunks), then tokens from each state: both are what
+/// the numbers say.
+#[test]
+fn a_host_prompt_and_a_tensor_prompt_are_what_the_numbers_say() {
+    let _path = crate::flex::gdn::TOGGLE_LOCK.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            crate::flex::gdn::force_disable(false);
+        }
+    }
+    let _back = Back;
+    let t = Toy::delta();
+    let ids: Vec<u32> = (0..152u32).map(|i| (i * 7 + i / 9 + 3) % 90).collect();
+    let want = by_hand(&t, &ids);
+    let g = t.graph(&host());
+    for tensor in [false, true] {
+        crate::flex::gdn::force_disable(tensor);
+        let mut c = g.new_cache();
+        for (at, piece) in std::iter::once((0, &ids[..149])).chain(ids[149..].chunks(1).enumerate().map(|(i, p)| (149 + i, p))) {
+            let y = values(g.forward(piece, at, &mut c, &host()));
+            let last = at + piece.len() - 1;
+            let by = off(&y[y.len() - super::toys::VOCAB..], &want[last]);
+            assert!(by < 2e-4, "tensor {tensor}, position {last}: apart by {by}");
+        }
+    }
+}
+
+/// Set in the process [`gpu_half_precision_is_what_the_numbers_say`] starts.
+const HALF: &str = "MUMMU_TEST_HALF";
+
+/// The card in f16. A device keeps its first float width as long as the
+/// process lives, so this runs in one of its own. Where the router's scores
+/// nearly tie, f16 may pick another expert: nine positions in ten must hold.
+#[test]
+#[ignore = "needs a GPU with f16"]
+fn gpu_half_precision_is_what_the_numbers_say() {
+    if std::env::var_os(HALF).is_none() {
+        let name = "onboard::loader_tests::gpu_half_precision_is_what_the_numbers_say";
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--ignored", "--nocapture"]).env(HALF, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
+    let d = crate::backend::gpu_device_f16().expect("a card that computes in f16");
+    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed()] {
+        let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+        let want = by_hand(&t, &ids);
+        let g = onboard_gguf(&t.file(false), &d, Options::default()).unwrap().graph;
+        let mut c = g.new_cache();
+        let mut apart: Vec<f64> = Vec::new();
+        for (at, n) in [(0, 4)].into_iter().chain((4..23).map(|at| (at, 1))) {
+            let y = values(g.forward(&ids[at..at + n], at, &mut c, &d));
+            assert!(y.iter().all(|v| v.is_finite()), "{}", t.arch);
+            apart.push(off(&y[y.len() - super::toys::VOCAB..], &want[at + n - 1]));
+        }
+        apart.sort_by(f64::total_cmp);
+        eprintln!("{} in f16: middle {:.1e}, 9 of 10 {:.1e}, worst {:.1e}", t.arch, apart[10], apart[18], apart[19]);
+        assert!(apart[18] < 3e-2, "{}: {apart:?}", t.arch);
+    }
+}
+
+/// A tied head, a short convolution, a `DeltaNet`, windows, two rotations,
+/// second norms, scaled rows and capped logits: a text read whole, in pieces and token by token, on the growing
 /// cache and by the fixed-shape step, against loops over the file's numbers.
 #[test]
-fn a_windowed_model_is_what_its_numbers_say() {
+fn a_model_is_what_its_numbers_say() {
     let _path = steady();
     what_its_numbers_say(&host(), 2e-4);
 }
@@ -983,7 +1170,7 @@ fn a_windowed_model_is_what_its_numbers_say() {
 /// The same on the accelerators: CUDA's own kernels, and the portable path.
 #[test]
 #[ignore = "needs a CUDA device"]
-fn gpu_a_windowed_model_is_what_its_numbers_say() {
+fn gpu_a_model_is_what_its_numbers_say() {
     let _path = steady();
     what_its_numbers_say(&crate::backend::wgpu_device(), 5e-4);
     // CUDA's plain products run in f32 or in TF32, whichever autotune timed
@@ -994,14 +1181,12 @@ fn gpu_a_windowed_model_is_what_its_numbers_say() {
 }
 
 fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
-    for t in [Toy::windowed(), Toy::capped(), Toy::borrowing()] {
+    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed(), Toy::capped(), Toy::borrowing()] {
         let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
-        let hand = ByHand::new(&t);
-        let want = if t.arch == "gemma4" { borrowing_by_hand(&hand, &ids) } else { hand.logits(&ids) };
+        let want = by_hand(&t, &ids);
         let same = |what: &str, at: usize, got: &[f32]| {
-            let worst = got.iter().zip(&want[at]).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max);
-            let peak = want[at].iter().fold(0f64, |m, v| m.max(v.abs()));
-            assert!(got.len() == want[at].len() && worst < within * peak, "{what}, position {at}: apart by {worst} (peak {peak})");
+            let by = off(got, &want[at]);
+            assert!(by < within, "{}, {what}, position {at}: apart by {by}", t.arch);
         };
         let g = onboard_gguf(&t.file(false), d, Options::default()).unwrap().graph;
         for cuts in [vec![23], vec![4, 1, 1, 1, 1, 1, 9, 5], vec![1; 23], vec![17, 2, 2, 2]] {
@@ -1114,14 +1299,14 @@ fn one_layer_without_a_router_refuses_the_model() {
     not_split(&refused(t.header(), stored(&t)));
 }
 
-/// A router that picks every expert for every token picks none: a dense layer
-/// cut in pieces, whether the pieces are one or many, with an expert beside
-/// them or not.
+/// A router that picks more than half of the experts is refused, down to one
+/// that picks them all: a dense layer cut in pieces, whether the pieces are
+/// one or many, with an expert beside them or not.
 #[test]
-fn a_router_that_picks_every_expert_is_refused() {
+fn a_router_that_picks_more_than_half_is_refused() {
     for t in Toy::all() {
-        for experts in [1, 4] {
-            let t = picking(t.clone(), experts, experts);
+        for (experts, top_k) in [(1, 1), (4, 4), (4, 3), (5, 3)] {
+            let t = picking(t.clone(), experts, top_k);
             let path = t.file(false);
             for e in [
                 super::open(&path, &host()).err(),
@@ -1130,10 +1315,12 @@ fn a_router_that_picks_every_expert_is_refused() {
             ] {
                 let e = e.expect("refused");
                 not_split(&e);
-                assert!(e.contains(&format!("picks all {experts} experts")), "{}: {e}", t.name);
+                assert!(e.contains(&format!("picks {top_k} of {experts} experts")), "{}: {e}", t.name);
             }
         }
     }
+    // Half is a choice.
+    load(&picking(Toy::routed(), 5, 2).file(false));
     // The draft layer alone, which no header can say.
     let t = Toy::delta_routed_draft();
     let path = t.file(false);
@@ -1150,6 +1337,83 @@ fn a_router_that_picks_every_expert_is_refused() {
     not_split(&onboard_dir(&dir, &host()).err().expect("refused").to_string());
     not_split(&onboard_trunk(&dir, &host()).err().expect("refused").to_string());
     not_split(&crate::disk::Stored::open_dir(&dir, &host()).err().expect("refused"));
+}
+
+/// Experts every token runs may be as wide as what the router picks beside
+/// them, not wider: a dense layer with a few routed neurons next to it.
+#[test]
+fn more_always_on_than_routed_is_refused() {
+    let shared = |t: &Toy, wide: usize| {
+        let mut t = t.clone();
+        for l in t.x.layers.iter_mut().chain(&mut t.x.draft) {
+            if let FeedForward::Routed { shared: Some(s), .. } = &mut l.ffn {
+                s.width = wide;
+            }
+        }
+        t
+    };
+    // Two experts of 32 are picked. With a gate on the shared one or none.
+    for t in [Toy::delta_routed_draft(), Toy::mixture()] {
+        load(&shared(&t, 64).file(false));
+        let wide = shared(&t, 96);
+        let path = wide.file(false);
+        for e in [super::open(&path, &host()).err(), crate::disk::Stored::open_gguf(&path, &host()).err()] {
+            let e = e.expect("refused");
+            not_split(&e);
+            assert!(e.contains("runs 96 neurons") && e.contains("picks only 64"), "{e}");
+        }
+    }
+}
+
+/// `t`'s tensors, those whose name ends in `name` rewritten by `f` (given
+/// how many values a row has).
+fn rewritten(t: &Toy, name: &str, f: impl Fn(&mut [f32], usize)) -> Vec<(String, Vec<u64>, Vec<f32>)> {
+    let mut all = stored(t);
+    let mut found = false;
+    for (_, d, v) in all.iter_mut().filter(|(n, ..)| n.ends_with(name)) {
+        f(v, usize::try_from(d[0]).unwrap());
+        found = true;
+    }
+    assert!(found, "{name}");
+    all
+}
+
+/// A router that gives every token the same experts is refused when its
+/// weights say so: all zero, a row for every expert alike, or a bias no score
+/// makes up for. In a file, a pack and a checkpoint directory.
+#[test]
+fn a_router_that_cannot_choose_is_refused() {
+    let alike = |v: &mut [f32], n: usize| {
+        let first = v[..n].to_vec();
+        v.chunks_mut(n).for_each(|r| r.copy_from_slice(&first));
+    };
+    for t in Toy::all() {
+        for f in [&(|v: &mut [f32], _| v.fill(0.0)) as &dyn Fn(&mut [f32], usize), &alike] {
+            let e = refused(t.header().kv_str("general.name", "Some Model"), rewritten(&t, "ffn_gate_inp.weight", f));
+            not_split(&e);
+            assert!(e.contains("'Some Model'") && e.contains("scores every expert alike"), "{}: {e}", t.name);
+        }
+    }
+    // One layer is enough.
+    let t = Toy::routed();
+    let one = || rewritten(&t, "blk.1.ffn_gate_inp.weight", alike);
+    assert!(refused(t.header(), one()).contains("blk.1"));
+    let path = write(t.header(), one(), false);
+    not_split(&crate::disk::Stored::open_gguf(&path, &host()).err().expect("refused"));
+    let hf = checkpoint_of(&t, one(), &config(&t, ""));
+    not_split(&onboard_dir(&hf, &host()).err().expect("refused").to_string());
+    let trunk = crate::disk::trunk_layers(&GgufFile::open(&path).unwrap()).unwrap();
+    let dir = path.parent().unwrap().join("pack");
+    crate::pack::import_gguf(&path, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, trunk), |_, _, _| {}).expect("import");
+    not_split(&crate::disk::Stored::open_pack(&dir, "a pack", &host()).err().expect("refused"));
+    not_split(&crate::disk::Stored::read_pack(&dir, &host(), &|_| crate::pack::Precision::F32).err().expect("refused"));
+    // A bias: the second best a whole score ahead of the third, or not.
+    let t = Toy::biased();
+    let with = |b: [f32; 4]| rewritten(&t, "exp_probs_b.bias", |v, _| v.copy_from_slice(&b));
+    let e = refused(t.header(), with([0.5, 3.0, -0.5, 1.5]));
+    not_split(&e);
+    assert!(e.contains("picks the same 2 experts"), "{e}");
+    load(&write(t.header(), with([0.5, 3.0, -0.5, 1.4]), false));
 }
 
 /// What a header says about experts makes none: the tensors decide, and a
