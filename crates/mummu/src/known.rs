@@ -117,6 +117,8 @@ impl Hardware {
         MINE.get_or_init(|| {
             let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
             let (core_types, processors) = Self::cores_of(&cpuinfo);
+            #[cfg(target_vendor = "apple")]
+            let (core_types, processors) = crate::apple::processor().map_or((core_types, processors), |(t, p)| (t, vec![p]));
             let present = std::fs::read_to_string("/sys/devices/system/cpu/present").map(|s| cpu_list(&s).len());
             Self {
                 arch: std::env::consts::ARCH.into(),
@@ -983,6 +985,10 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"weights");
         // Another machine like it: an empty cache.
         saved.iter().for_each(|(k, _)| crate::persist::remove(k));
+        if Hardware::mine().core_types.is_empty() {
+            assert_eq!(import(&text), Ok(Start::Nothing), "it cannot be told from others");
+            return;
+        }
         assert_eq!(import(&text), Ok(Start::Exact));
         for (k, v) in &saved[1..] {
             let want = (!k.contains("-v2-")).then_some(v.as_str());
@@ -1035,7 +1041,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A system that does not say what its processor is (macOS, Windows): its
+    /// A system that does not say what its processor is (Windows): its
     /// own tunes serve, nobody else's do, as before there was this file.
     #[test]
     fn a_processor_without_a_name_borrows_nothing() {
@@ -1044,6 +1050,15 @@ mod tests {
         unnamed.core_types.clear();
         let b = bundle(id, vec![entry(id, unnamed.clone(), &[])]);
         assert_eq!(here(unnamed).take(&b), Start::Nothing);
+    }
+
+    #[test]
+    fn linux_and_macos_say_what_the_processor_is() {
+        let me = Hardware::mine();
+        eprintln!("{me:?}");
+        if cfg!(any(target_os = "linux", target_vendor = "apple")) {
+            assert!(!me.core_types.is_empty() && !me.processors.is_empty() && me.cores > 0);
+        }
     }
 
     #[test]
