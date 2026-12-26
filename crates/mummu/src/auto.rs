@@ -4904,6 +4904,8 @@ mod device_tests {
     /// where they were, if it does not.
     #[test]
     fn picks_of_a_guessed_placement_are_raced_again_on_another() {
+        // Whoever else is at work beside the tests.
+        LOAD.set(Some(0.0));
         let tune = |id, plan: &str, guess, redo| {
             let at = crate::onboard::place::Where { plan: plan.into(), guess };
             let mut m = Placed { id, on: "a", s: 0, samples: std::cell::Cell::new(0), at };
@@ -4928,6 +4930,7 @@ mod device_tests {
         crate::persist::write(&format!("{}-partial", knobs_key("guess-moved")), &serde_json::to_string(&partial).unwrap());
         assert_eq!(tune("guess-moved", "y", true, true).0, 1);
         assert_eq!(mark("guess-moved"), SEVERAL);
+        LOAD.set(None);
     }
 
     /// A real model on a machine that is not quiet for two looks: its settings
