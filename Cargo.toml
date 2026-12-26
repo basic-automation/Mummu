@@ -64,6 +64,9 @@ burn = { version = "0.22.0-pre.3", default-features = false, features = [
 # crates' own `=` pins then refuse to unify with.
 burn-cubecl = { version = "=0.22.0-pre.3", default-features = false }
 cubecl = { version = "=0.11.0-pre.3", default-features = false, features = ["wgpu"] }
+# The matrix kernels burn-cubecl launches, to choose one by its precision
+# (`nn::full_gpu`): the version and features burn-cubecl already builds.
+cubek = { version = "=0.3.0-pre.3", default-features = false, features = ["matmul", "matmul-multi-level", "stdlib"] }
 # The fusion wrapper for the same op (Fusion<B> re-enters the stream via
 # CustomOpIr) — only compiled under mummu's `fusion` feature.
 burn-fusion = { version = "=0.22.0-pre.3", default-features = false }
