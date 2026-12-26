@@ -1079,7 +1079,9 @@ impl Graph {
                         p.pool.far_pending(p.layer, &xt)
                     };
                     match pending {
-                    None => p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts").reshape([b, tt, h]),
+                    None => super::watch::instead(p.layer, &xt)
+                        .unwrap_or_else(|| p.pool.run_dense(p.layer, xt, None).expect("a converted FFN has experts"))
+                        .reshape([b, tt, h]),
                     Some(pending) => {
                     let local = p.pool.run_always(p.layer, &xt).expect("a far tier sits beside whole weights");
                     if super::diag::lookahead_verify()
@@ -1884,6 +1886,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, step: bool) -> Te
         return with_always(p, xt.clone(), Some(xt), step).reshape([b, t, e]);
     }
     let k = p.pool.top_k(r.top_k);
+    super::watch::see(p, &xt, k);
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.

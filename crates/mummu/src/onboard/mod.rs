@@ -39,6 +39,7 @@ pub mod static_step;
 pub mod styled;
 pub mod teacher;
 pub mod run;
+pub mod watch;
 pub mod weights;
 
 pub use ir::{AttnKind, Block, Graph, Head, Modality, Node, Origin, Slot, StateKind};
