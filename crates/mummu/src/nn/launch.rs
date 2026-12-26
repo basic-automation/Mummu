@@ -200,7 +200,7 @@ fn median(ms: &[f64]) -> f64 {
 }
 
 /// What holds a device while a batch is submitted.
-mod queue {
+pub(crate) mod queue {
     use cubecl::prelude::*;
     use std::cell::Cell;
 
@@ -214,7 +214,7 @@ mod queue {
         out[0] = v;
     }
 
-    pub(super) struct Plug<R: Runtime> {
+    pub(crate) struct Plug<R: Runtime> {
         client: ComputeClient<R>,
         out: cubecl::server::Handle,
         steps: Cell<u32>,
@@ -225,12 +225,12 @@ mod queue {
     impl<R: Runtime> Plug<R> {
         const MOST: u32 = 1 << 24;
 
-        pub(super) fn new(client: &ComputeClient<R>) -> Self {
+        pub(crate) fn new(client: &ComputeClient<R>) -> Self {
             let out = client.create_from_slice(f32::as_bytes(&[1.0]));
             Self { client: client.clone(), out, steps: Cell::new(1 << 15), reps: Cell::new(1) }
         }
 
-        pub(super) fn sync(&self) {
+        pub(crate) fn sync(&self) {
             let _ = cubecl::future::block_on(self.client.sync());
         }
 
@@ -251,7 +251,7 @@ mod queue {
 
         /// Milliseconds one run takes on the device. Both timings are made
         /// here, one right after the other: a card changes its clocks.
-        pub(super) fn once(&self, run: &dyn Fn()) -> f64 {
+        pub(crate) fn once(&self, run: &dyn Fn()) -> f64 {
             loop {
                 let reps = self.reps.get();
                 self.sync();
