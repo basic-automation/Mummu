@@ -3179,17 +3179,9 @@ pub fn moe_route_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usi
     )
 }
 
-/// The launches of a decode step's experts on an accelerator: framed (0), or
-/// separate ones ([`crate::nn::ExpertPool::set_framed`]).
-#[must_use]
-pub fn expert_launches_knob(pool: Arc<crate::nn::ExpertPool>) -> (Knob, Box<dyn Fn(usize)>) {
-    (Knob { name: "expert-launches".into(), settings: 2, raced_inside: false }, Box::new(move |s| pool.set_framed(s == 0)))
-}
-
 /// Every auto knob a shared expert pool gets — the same set for every
 /// model, offered by what the pool can do:
 ///
-/// - pools on an accelerator with the framed kernels: whether they run them;
 /// - routed pools (`top_k` = the model's k): the top-k cap (lossy) and, on an
 ///   accelerator, where the routing runs;
 /// - pools with more than one unit per layer on the dense path: the
@@ -3204,9 +3196,6 @@ pub fn pool_knobs(
     device: &burn::tensor::Device,
 ) -> Vec<(Knob, Box<dyn Fn(usize)>)> {
     let mut knobs = Vec::new();
-    if crate::nn::kquant_gpu::supported(device) {
-        knobs.push(expert_launches_knob(Arc::clone(pool)));
-    }
     match top_k {
         Some(k) => {
             if !crate::backend::is_flex(device) {
