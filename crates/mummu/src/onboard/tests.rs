@@ -164,12 +164,12 @@ fn a_decoder_over_a_memory_steps_statically_as_it_does_dynamically() {
     assert!(worst < 1e-4, "static logits drift {worst}");
 }
 
-/// A real language model (`MUMMU_GGUF_PATH`) against the plain forward:
+/// A real language model (`MUMMU_OLMOE_GGUF`) against the plain forward:
 /// a prompt and greedy steps fed from its argmax.
 #[test]
-#[ignore = "needs MUMMU_GGUF_PATH (any language model)"]
+#[ignore = "needs MUMMU_OLMOE_GGUF (a mixture)"]
 fn real_graph_matches_the_plain_forward() {
-    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
     let device = crate::backend::cpu_device();
     let g = super::open(&path, &device).unwrap();
     let r = Reference(&g);

@@ -4898,7 +4898,7 @@ mod device_tests {
     /// once a timing has put them elsewhere, they are raced there. Minutes on
     /// a busy machine, so it is not among those every merge runs (`gpu_`).
     #[test]
-    #[ignore = "needs MUMMU_GGUF_PATH and a CUDA card"]
+    #[ignore = "needs MUMMU_OLMOE_GGUF and a CUDA card"]
     #[cfg(feature = "cuda")]
     fn settings_are_raced_in_slices_on_a_guessed_placement() {
         use crate::onboard::place::{self, Patience};
@@ -4913,7 +4913,7 @@ mod device_tests {
         }
         let over = || END.lock().unwrap().is_some_and(|t| Instant::now() >= t);
         let _restore = Restore(KNOB_LIMIT.replace(Duration::from_secs(10)));
-        let path = std::path::PathBuf::from(std::env::var("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+        let path = std::path::PathBuf::from(std::env::var("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
         let (host, card) = (crate::backend::cpu_device(), crate::backend::cuda_device());
         let id = format!("sliced-{}", std::process::id());
         let mut stored = crate::disk::Stored::open_gguf(&path, &host).expect("the model loads");
@@ -4978,7 +4978,7 @@ mod device_tests {
 
         // Quiet at last, and with more room.
         LOAD.set(Some(0.0));
-        place::limit(g, 1000 << 20);
+        place::limit(g, 1500 << 20);
         place::look_again(g);
         assert!(place::retime(g, &|| false), "timed");
         let timed = place::whereabouts(g);

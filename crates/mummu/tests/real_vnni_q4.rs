@@ -1,20 +1,17 @@
 //! Real-weights gate for the packed-nibble VNNI host GEMV (SPEC 1): a real
-//! checkpoint tensor (llama.cpp-quantized Qwen2.5-1.5B's widest FFN
-//! projection), dequantized and re-quantized onto the device grid exactly
+//! checkpoint tensor (one expert's gate of OLMoE as llama.cpp quantized
+//! it), dequantized and re-quantized onto the device grid exactly
 //! the way a keep-quantized load does, then driven through `try_q4s_gemv`
 //! on the flex backend with the packed twin off and on.
 //!
 //! What this pins that the synthetic kernel tests cannot: real weight
 //! STATISTICS (outlier structure, per-block dynamic range) through the
 //! whole dispatch stack — twin build, registry hit, error bounds — plus
-//! the timing of both paths on a production-shaped tensor. The full-model
-//! behavior gate for the twin is the 27B through mummu-serve (qwen35's
-//! `qlinear` is the production caller); this is the largest real-weights
-//! gate that runs from the local fixture cache. Ignored by default; run
+//! the timing of both paths on a production-shaped tensor. Ignored by default; run
 //! with
 //!
 //! ```text
-//! MUMMU_GGUF_PATH=path/to/qwen2.5-1.5b-instruct-q4_k_m.gguf \
+//! MUMMU_OLMOE_GGUF=path/to/olmoe-1b-7b-0125-instruct-q4_k_m.gguf \
 //!   cargo test -p mummu --release --test real_vnni_q4 -- --ignored --nocapture
 //! ```
 
@@ -26,27 +23,28 @@ use burn::tensor::{Tensor, TensorData};
 use mummu_num::f32_from_usize;
 
 fn gguf_path() -> Option<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH")?);
+    let p = PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF")?);
     p.is_file().then_some(p)
 }
 
 #[test]
-#[ignore = "needs a local GGUF model file (MUMMU_GGUF_PATH)"]
+#[ignore = "needs a local GGUF model file (MUMMU_OLMOE_GGUF)"]
 fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
     let Some(path) = gguf_path() else {
-        panic!("set MUMMU_GGUF_PATH to a local .gguf model file");
+        panic!("set MUMMU_OLMOE_GGUF to a local .gguf model file");
     };
     let gguf = mummu::gguf::GgufFile::open(&path).expect("gguf opens");
-    // The widest projection of the model — the shape class that dominates a
-    // host layer's decode cost.
-    let name = "blk.0.ffn_gate.weight";
+    // An expert's projection: the shape class that dominates a host layer's
+    // decode cost.
+    let name = "blk.0.ffn_gate_exps.weight";
     let info = gguf.tensor(name).expect("gate tensor exists");
-    // ggml dims are fastest-varying first: [in, out] reversed.
+    // ggml dims are fastest-varying first: [in, out, experts].
     let (out_w, in_w) = (
         usize::try_from(info.dims[1]).expect("out dim fits usize"),
         usize::try_from(info.dims[0]).expect("in dim fits usize"),
     );
-    let vals = gguf.read_tensor_f32(name).expect("dequantizes"); // row-major [out, in]
+    let mut vals = gguf.read_tensor_f32(name).expect("dequantizes"); // row-major [out, in]
+    vals.truncate(out_w * in_w); // the first expert
     drop(gguf);
 
     // The keep-quantized load path: transpose to Linear's [in, out] and

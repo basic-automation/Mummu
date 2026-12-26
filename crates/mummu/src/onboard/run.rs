@@ -1938,13 +1938,13 @@ mod chunk_tests {
         assert!(bad.is_empty(), "held for a state of: {bad:?}");
     }
 
-    /// The same on CUDA with a real GGUF (`MUMMU_GGUF_PATH`): a 600-token
+    /// The same on CUDA with a real GGUF (`MUMMU_OLMOE_GGUF`): a 600-token
     /// prefill in 128-token pieces vs one shot.
     #[cfg(feature = "cuda")]
     #[test]
-    #[ignore = "needs CUDA and MUMMU_GGUF_PATH"]
+    #[ignore = "needs CUDA and MUMMU_OLMOE_GGUF"]
     fn real_chunked_prefill_matches_one_shot_cuda() {
-        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_GGUF_PATH").expect("MUMMU_GGUF_PATH"));
+        let path = std::path::PathBuf::from(std::env::var_os("MUMMU_OLMOE_GGUF").expect("MUMMU_OLMOE_GGUF"));
         let device = crate::backend::cuda_device();
         let g = crate::onboard::onboard_gguf(&path, &device, crate::onboard::Options::default()).expect("onboard").graph;
         let ids: Vec<u32> = (0..600u32).map(|i| (i * 7919 + 11) % 20000 + 100).collect();
