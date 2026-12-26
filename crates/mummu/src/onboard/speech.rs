@@ -120,9 +120,9 @@ impl Reader<'_> {
         Ok(layers::linear(linear_from(self.matrix(&format!("{of}.weight"))?, bias), EXPERTS))
     }
 
-    /// A conv's weight, a weight norm (`g v / |v|`) folded in, and how to
-    /// read it again.
-    fn conv_weight(&mut self, of: &str) -> Result<(Tensor<3>, Reload), String> {
+    /// A conv's weight `[co, ci/g, k]`: its shape, and how to read it, a
+    /// weight norm (`g v / |v|`) folded in.
+    fn conv_weight(&mut self, of: &str) -> Result<([usize; 3], Reload), String> {
         let plain = format!("{of}.weight");
         let names = if self.has(&plain) { vec![plain] } else { vec![format!("{of}.weight_g"), format!("{of}.weight_v")] };
         let entries = names
@@ -130,38 +130,47 @@ impl Reader<'_> {
             .map(|n| self.at.remove(&n[..]).map(|i| self.dict.tensors[i].clone()).ok_or_else(|| format!("missing tensor `{n}`")))
             .collect::<Result<Vec<_>, _>>()?;
         let device = self.device.clone();
+        let (last, norm) = entries.split_last().expect("one or two");
+        let shape: [usize; 3] = last.shape.clone().try_into().map_err(|s| format!("`{}`: expected rank 3, got {s:?}", last.name))?;
+        if let Some(g) = norm.first().filter(|g| g.shape.iter().product::<usize>() != shape[0]) {
+            return Err(format!("`{}`: weight-norm shapes {:?} / {shape:?}", last.name, g.shape));
+        }
         let read: Reload = Arc::new(move || {
             let (last, norm) = entries.split_last().expect("one or two");
             let mut v = last.values()?;
-            let shape: [usize; 3] = last.shape.clone().try_into().map_err(|s| format!("`{}`: expected rank 3, got {s:?}", last.name))?;
             if let Some(g) = norm.first() {
-                if g.shape.iter().product::<usize>() != shape[0] {
-                    return Err(format!("`{}`: weight-norm shapes {:?} / {shape:?}", last.name, g.shape));
-                }
                 crate::nn::conv::fold_weight_norm(&g.values()?, &mut v);
             }
             Ok(Tensor::from_data(TensorData::new(v, shape), (&device, crate::backend::float_dtype(&device))))
         });
-        Ok((read()?, read))
+        Ok((shape, read))
     }
 
     fn conv(&mut self, of: &str, stride: usize, pad: usize, dilation: usize) -> Result<MoeLayer<Conv>, String> {
+        self.conv_site(of, stride, pad, dilation, false)
+    }
+
+    /// `site`: the tune decides whether it runs in int8 and reads its
+    /// weights for it, on the host.
+    fn conv_site(&mut self, of: &str, stride: usize, pad: usize, dilation: usize, site: bool) -> Result<MoeLayer<Conv>, String> {
         let bias = self.bias(of)?;
-        let (w, again) = self.conv_weight(of)?;
-        let spec = ConvSpec::new(w.dims()[2]).with_stride(stride).with_dilation(dilation).with_pad(Pad::Explicit(pad, pad));
-        Ok(layers::conv(Conv::new(w, bias, spec).with_reload(again), EXPERTS))
+        let ([co, ci, k], read) = self.conv_weight(of)?;
+        let spec = ConvSpec::new(k).with_stride(stride).with_dilation(dilation).with_pad(Pad::Explicit(pad, pad));
+        let lazy = site && crate::backend::is_flex(self.device);
+        let c = if lazy { Conv::unread([co, ci], bias, spec, read) } else { Conv::new(read()?, bias, spec).with_reload(read) };
+        Ok(layers::conv(c, EXPERTS))
     }
 
     /// A conv that keeps the length.
-    fn same(&mut self, of: &str, dilation: usize) -> Result<MoeLayer<Conv>, String> {
+    fn same(&mut self, of: &str, dilation: usize, site: bool) -> Result<MoeLayer<Conv>, String> {
         let name = [".weight_v", ".weight"].map(|s| format!("{of}{s}")).into_iter().find(|n| self.has(n)).ok_or_else(|| format!("missing tensor `{of}`"))?;
         let k = self.shape(&name)?.get(2).copied().unwrap_or(1);
-        self.conv(of, 1, (k * dilation - dilation) / 2, dilation)
+        self.conv_site(of, 1, (k * dilation - dilation) / 2, dilation, site)
     }
 
     fn conv_t(&mut self, of: &str, stride: usize, pad: usize, pad_out: usize, groups: usize) -> Result<Block, String> {
         let bias = self.bias(of)?;
-        Ok(Block::ConvT(layers::conv_t(ConvT::new(self.conv_weight(of)?.0, bias, stride, pad, pad_out, groups), EXPERTS)))
+        Ok(Block::ConvT(layers::conv_t(ConvT::new((self.conv_weight(of)?.1)()?, bias, stride, pad, pad_out, groups), EXPERTS)))
     }
 
     /// A bidirectional LSTM of one layer.
@@ -221,12 +230,12 @@ impl Wire {
             y = self.node(r.conv_t(&part("pool"), 2, 1, 1, groups)?, &[y]);
             short = self.node(Block::Repeat(2), &[short]);
         }
-        y = self.node(Block::Conv { layer: r.same(&part("conv1"), 1)?, site }, &[y]);
+        y = self.node(Block::Conv { layer: r.same(&part("conv1"), 1, site.is_some())?, site }, &[y]);
         y = self.node(Block::AdaIn(r.linear(&part("norm2.fc"))?), &[y, style]);
         y = self.act(slope, y);
-        y = self.node(Block::Conv { layer: r.same(&part("conv2"), 1)?, site }, &[y]);
+        y = self.node(Block::Conv { layer: r.same(&part("conv2"), 1, site.is_some())?, site }, &[y]);
         if [".weight_v", ".weight"].iter().any(|s| r.has(&format!("{of}.conv1x1{s}"))) {
-            short = self.node(Block::Conv { layer: r.conv(&part("conv1x1"), 1, 0, 1)?, site }, &[short]);
+            short = self.node(Block::Conv { layer: r.conv_site(&part("conv1x1"), 1, 0, 1, site.is_some())?, site }, &[short]);
         }
         let sum = self.node(Block::Add, &[y, short]);
         Ok((self.node(Block::Scale(std::f32::consts::FRAC_1_SQRT_2), &[sum]), doubles))
@@ -313,7 +322,7 @@ impl Speaker {
         for i in 0..r.count("text_encoder.cnn") {
             let of = |n: &str| format!("text_encoder.cnn.{i}.{n}");
             x = w.node(Block::Transpose, &[x]);
-            x = w.node(Block::Conv { layer: r.same(&of("0"), 1)?, site: None }, &[x]);
+            x = w.node(Block::Conv { layer: r.same(&of("0"), 1, false)?, site: None }, &[x]);
             x = w.node(Block::Transpose, &[x]);
             let ln = layer_norm_from(r.vector(&of("1.gamma"))?, Some(r.vector(&of("1.beta"))?), 1e-5);
             x = w.node(Block::LayerNorm(ln), &[x]);
@@ -379,7 +388,7 @@ impl Speaker {
             x = w.node(Block::Stacks(Stacks::new(several, Arc::clone(&levels), Some(stages - i))), &[x, voice, energy]);
         }
         x = w.act(Activation::Leaky(0.01), x);
-        x = w.node(Block::Conv { layer: r.same(&format!("{G}.conv_post"), 1)?, site: None }, &[x]);
+        x = w.node(Block::Conv { layer: r.same(&format!("{G}.conv_post"), 1, false)?, site: None }, &[x]);
         x = w.node(last, &[x]);
         w.end(vec![x])
     }
@@ -388,7 +397,7 @@ impl Speaker {
 fn stack(r: &mut Reader<'_>, of: &str, facts: &Facts, group: usize) -> Result<ResStack, String> {
     let layer = |(j, &d): (usize, &usize)| -> Result<Layer, String> {
         Ok(Layer {
-            convs: [r.same(&format!("{of}.convs1.{j}"), d)?, r.same(&format!("{of}.convs2.{j}"), 1)?],
+            convs: [r.same(&format!("{of}.convs1.{j}"), d, true)?, r.same(&format!("{of}.convs2.{j}"), 1, true)?],
             norms: [r.linear(&format!("{of}.adain1.{j}.fc"))?, r.linear(&format!("{of}.adain2.{j}.fc"))?],
             slopes: [r.tensor(&format!("{of}.alpha1.{j}"))?, r.tensor(&format!("{of}.alpha2.{j}"))?],
         })

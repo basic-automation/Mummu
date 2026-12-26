@@ -3525,6 +3525,7 @@ fn calibrate_with_reference<M: AutoModel>(m: &mut M, key: &str) -> Result<(Vec<b
             if !on {
                 s.release();
             }
+            s.settle();
             Ok::<_, String>(())
         })?;
         return Ok((c.on, None));
