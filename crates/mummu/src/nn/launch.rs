@@ -224,6 +224,7 @@ pub(crate) mod queue {
 
     impl<R: Runtime> Plug<R> {
         const MOST: u32 = 1 << 24;
+        const MOST_REPS: u32 = 1 << 10;
 
         pub(crate) fn new(client: &ComputeClient<R>) -> Self {
             let out = client.create_from_slice(f32::as_bytes(&[1.0]));
@@ -252,23 +253,55 @@ pub(crate) mod queue {
         /// Milliseconds one run takes on the device. Both timings are made
         /// here, one right after the other: a card changes its clocks.
         pub(crate) fn once(&self, run: &dyn Fn()) -> f64 {
+            let mut before = Next::Done;
             loop {
-                let reps = self.reps.get();
+                let (steps, reps) = (self.steps.get(), self.reps.get());
                 self.sync();
                 let alone = self.behind(0, run).0;
                 let (all, submitted) = self.behind(reps, run);
                 let runs = all - alone;
-                let most = self.steps.get() >= Self::MOST;
-                if submitted >= alone && !most {
-                    // The device ran dry before the last one came.
-                    self.steps.set(self.steps.get() * 2);
-                } else if runs < alone / 2.0 && !most {
-                    // Too short beside the kernel to be told from its noise.
-                    self.reps.set(reps * 2);
-                } else {
-                    return runs / f64::from(reps);
+                let next = next(alone, submitted, runs);
+                match next {
+                    // A stall looks the same once: only what a second timing
+                    // confirms makes this and every later one longer.
+                    _ if next != Next::Done && next != before => before = next,
+                    Next::Longer if steps < Self::MOST => {
+                        self.steps.set(steps * 2);
+                        before = Next::Done;
+                    }
+                    Next::More if reps < Self::MOST_REPS => {
+                        self.reps.set(reps * 2);
+                        before = Next::Done;
+                    }
+                    _ => return runs / f64::from(reps),
                 }
             }
+        }
+    }
+
+    /// What a timing asks for.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Next {
+        Done,
+        /// The device ran dry before the last run came.
+        Longer,
+        /// Too short to be told from the noise.
+        More,
+    }
+
+    /// Runs that take this many milliseconds are told from the noise
+    /// whatever the kernel before them takes. Without it, runs that take
+    /// less than half as long to run as to submit never end: more of them
+    /// need a longer kernel, and that needs more of them.
+    const ENOUGH: f64 = 1.0;
+
+    pub(super) fn next(alone: f64, submitted: f64, runs: f64) -> Next {
+        if submitted >= alone {
+            Next::Longer
+        } else if runs < (alone / 2.0).min(ENOUGH) {
+            Next::More
+        } else {
+            Next::Done
         }
     }
 }
@@ -501,6 +534,23 @@ mod tests {
 
     fn shape(kernel: &'static str) -> Shape {
         Shape { kernel, device: "toy".into(), dims: [1; 8] }
+    }
+
+    /// Runs that submit in four times what they take to run: the kernel
+    /// before them and their number settle, at a few milliseconds.
+    #[test]
+    fn runs_slower_to_submit_than_to_run_are_timed_in_milliseconds() {
+        use queue::Next;
+        let (mut alone, mut reps) = (0.13, 1.0);
+        for _ in 0..40 {
+            match queue::next(alone, reps * 0.16, reps * 0.04) {
+                Next::Longer => alone *= 2.0,
+                Next::More => reps *= 2.0,
+                Next::Done => break,
+            }
+        }
+        assert_eq!(queue::next(alone, reps * 0.16, reps * 0.04), Next::Done);
+        assert!(alone < 10.0 && reps < 64.0, "{alone} ms, {reps} runs");
     }
 
     const CONFIGS: [Config; 3] = [[1, 0, 0], [2, 0, 0], [3, 0, 0]];
