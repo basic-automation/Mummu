@@ -297,7 +297,7 @@ impl Graph {
         let alone = |b: &Block| {
             matches!(
                 b,
-                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Experts(_) | Block::Add | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
+                Block::RmsNorm(_) | Block::LayerNorm(_) | Block::Rotate { .. } | Block::Experts(_) | Block::Route(_) | Block::Add | Block::Scale(_) | Block::LayerInput(_) | Block::Head(_)
                     | Block::Attn { kind: AttnKind::Borrowed | AttnKind::Cross { .. }, .. }
             )
         };
@@ -473,9 +473,13 @@ impl Graph {
                 let r = n.block.routed().expect("found above");
                 let batch = r.pool.prompt_batch(r.layer, r.pool.top_k(r.way().top_k), device).max(chunk);
                 for lanes in lanes.chunks_mut((batch / chunk).max(1)) {
-                    let rows = lanes.iter_mut().map(|l| if n.take[0] { l.slots[n.inputs[0]].take() } else { l.slots[n.inputs[0]].clone() }.expect("slot written")).collect();
                     let mut slots: Slots = vec![None; self.num_slots];
-                    slots[n.inputs[0]] = Some(Tensor::cat(rows, 1));
+                    // The rows, and the choice made for them if they come
+                    // with one.
+                    for (&s, take) in n.inputs.iter().zip(&n.take) {
+                        let rows = lanes.iter_mut().map(|l| if *take { l.slots[s].take() } else { l.slots[s].clone() }.expect("slot written")).collect();
+                        slots[s] = Some(Tensor::cat(rows, 1));
+                    }
                     let mut cx = Exec::Dynamic { ids: lanes[0].ids, past: lanes[0].past, cache: &mut *cache, pos: Positions::none(), embeds: None, side: &[] };
                     let _ = self.walk_span(&mut cx, device, until, &mut slots, ni..ni + 1, &mut Diag { whole: true, ..Diag::default() });
                     let y = slots[n.output].take().expect("the experts answered");
@@ -1045,9 +1049,15 @@ impl Graph {
                 Block::Experts(p) if takes_all => {
                     let x = arg(0);
                     let d = x.dims()[2];
-                    framed_layer(p, x.reshape([1, d]), around).reshape([1, 1, d])
+                    let route = (n.inputs.len() > 1).then(|| arg(1).flatten(0, 1));
+                    framed_layer(p, x.reshape([1, d]), route.as_ref(), around).reshape([1, 1, d])
                 }
-                Block::Experts(p) => routed(p, arg(0), matches!(cx, Exec::Static { .. })),
+                Block::Experts(p) => {
+                    let x = arg(0);
+                    let route = (n.inputs.len() > 1).then(|| arg(1));
+                    routed(p, x, route, matches!(cx, Exec::Static { .. }))
+                }
+                Block::Route(r) => r.forward(arg(0)),
                 Block::Features => match cx {
                     Exec::Dynamic { embeds, .. } => embeds.take().expect("a features graph runs on features"),
                     Exec::Static { .. } => unreachable!("static_form_ok refuses feature-fed graphs: no token step"),
@@ -1298,7 +1308,7 @@ impl Graph {
             Block::ShortConv { conv, .. } => (conv_fits_weight(&conv.in_proj, device), fits(&conv.out_proj.weight, device)),
             Block::Experts(p) => {
                 // All of its launches or none: one description, one form.
-                let routed = p.routed.route.plain().is_some() && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
+                let routed = p.routed.router().is_none_or(|r| r.gate.plain().is_some()) && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
                 let here = routed && framed_here(p, device);
                 (here, here)
             }
@@ -1766,39 +1776,48 @@ pub(super) fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
 /// One decode row `x [1, E]` through a layer that [`Graph::takes`] its
 /// neighbours' work: every group of experts adds to what the one before it
 /// left, the first to the residual.
-fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, around: crate::nn::Around<'_>) -> Tensor<2> {
-    let (norm, r) = (around.norm, &p.routed);
-    let sum = p.pool.run_routed_framed(p.layer, &r.router, x.clone(), p.pool.top_k(r.top_k), r.route.plain() == Some(true), around);
+fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, route: Option<&Tensor<2>>, around: crate::nn::Around<'_>) -> Tensor<2> {
+    let norm = around.norm;
+    let choice = p.routed.choice(&p.pool, route).expect("checked by `takes`");
+    let sum = p.pool.run_routed_framed(p.layer, choice, x.clone(), around);
     p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, x.clone(), norm, Some(sum)))
 }
 
 /// A layer with a router over `x [b, t, E]`: its top-k experts plus the ones
-/// every token runs ([`with_always`]). `step`: `b` sequences' next tokens,
+/// every token runs ([`with_always`]). `route [b, t, 2k]`: the choice made
+/// for these rows ([`Block::Route`]), for a layer that follows. `step`: `b` sequences' next tokens,
 /// one each, not a prompt.
-pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, step: bool) -> Tensor<3> {
+pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Tensor<3>>, step: bool) -> Tensor<3> {
     let r = p.way();
     let [b, t, e] = x.dims();
     let xt = x.reshape([b * t, e]);
     if WITHOUT_EXPERTS.get() {
-        drop(crate::nn::linear2(&r.router, xt.clone()));
+        if let Some(r) = r.router() {
+            drop(crate::nn::linear2(&r.linear, xt.clone()));
+        }
         return with_always(p, xt.clone(), xt, step).reshape([b, t, e]);
     }
-    let k = p.pool.top_k(r.top_k);
+    let route: Option<Tensor<2>> = route.map(|r| r.flatten(0, 1));
+    let choice = r.choice(&p.pool, route.as_ref());
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
     let per_expert = |xt: Tensor<2>| {
-        if let Some(y) = r.route.plain().and_then(|norm| p.pool.run_routed_split(p.layer, &r.router, &xt, k, norm)) {
+        if let Some(y) = choice.and_then(|c| p.pool.run_routed_split(p.layer, c, &xt)) {
             return y;
         }
         let routing = {
             let _s = crate::prof::scope("moe.route");
-            crate::nn::route_by(&r.route, crate::nn::linear2(&r.router, xt.clone()), r.n_experts, k)
+            match (choice, r.router()) {
+                (Some(c), _) => c.read(&xt, r.n_experts),
+                (None, Some(own)) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, xt.clone()), r.n_experts, p.pool.top_k(r.top_k)),
+                (None, None) => unreachable!("a layer that follows has a choice"),
+            }
         };
         p.pool.run_layer(p.layer, xt, &routing)
     };
-    let routed = match r.route.plain() {
-        Some(norm) => p.pool.run_routed_device(p.layer, &r.router, xt.clone(), k, norm, step, &per_expert),
+    let routed = match choice {
+        Some(c) => p.pool.run_routed_device(p.layer, c, xt.clone(), step, &per_expert),
         None => per_expert(xt.clone()),
     };
     with_always(p, xt, routed.reshape([b * t, e]), step).reshape([b, t, e])
@@ -1962,7 +1981,7 @@ mod layer_tests {
     use crate::nn::kquant::{Kind, bank_params, param};
     use crate::nn::kquant_gpu::tests::random_weight;
     use crate::nn::{Activation, AlwaysOn, Around, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
-    use crate::onboard::ir::{ExpertLayer, Routed};
+    use crate::onboard::ir::{By, ExpertLayer, Routed, Router};
     use burn::module::Param;
     use burn::tensor::{DType, Tensor, TensorData};
     use std::sync::Arc;
@@ -2069,10 +2088,12 @@ mod layer_tests {
                     pool: Arc::clone(&pool),
                     layer: 0,
                     routed: Routed {
-                        router: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
                         n_experts: n,
                         top_k: k,
-                        route: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None },
+                        by: By::Router(Router {
+                            linear: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
+                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None },
+                        }),
                     },
                 };
                 // On the host, in f64.
@@ -2110,17 +2131,17 @@ mod layer_tests {
                 // Route, gate and up, down; a gate, gate and up, down.
                 let launches: u64 = 3 + gates.iter().map(|g| 2 + u64::from(*g)).sum::<u64>();
                 let before = count();
-                let got = read(framed_layer(&layer, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
+                let got = read(framed_layer(&layer, row(&x), None, Around { norm: Some(&norm), plus: Some(row(&plus)) }));
                 assert!(count() >= before + launches, "{what}: {} framed launches, {launches} expected", count() - before);
                 near("framed", &got, Some(&plus), 3e-4);
-                let got = read(framed_layer(&layer, row(&normed32), Around::default()));
+                let got = read(framed_layer(&layer, row(&normed32), None, Around::default()));
                 near("framed, alone", &got, None, 3e-4);
                 // The same in separate launches, which is what auto may pick.
                 pool.set_framed(false);
                 assert!(!framed_here(&layer, &gpu));
                 let step = |step: bool| {
                     let x = row(&normed32);
-                    read(routed(&layer, x.reshape([1, 1, E]), step).reshape([1, E]))
+                    read(routed(&layer, x.reshape([1, 1, E]), None, step).reshape([1, E]))
                 };
                 let before = count();
                 near("separate", &step(true), None, loose);

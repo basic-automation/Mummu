@@ -475,29 +475,7 @@ pub fn route_logits(logits: Tensor<2>, e: usize, top_k: usize, norm_topk_prob: b
 #[must_use]
 pub fn route_by(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> Routing {
     let [bt, _] = logits.dims();
-    assert!(
-        (1..=e).contains(&top_k),
-        "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
-    );
-
-    let logits = logits.cast(DType::F32);
-    let probs = match gate.score {
-        Score::Softmax => activation::softmax(logits, 1),
-        Score::Sigmoid => activation::sigmoid(logits),
-    };
-    let (vals, idx) = match &gate.bias {
-        None => probs.topk_with_indices(top_k, 1), // both [bt, k]
-        Some(b) => {
-            let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
-            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
-            (probs.gather(1, idx.clone()), idx)
-        }
-    };
-    let vals = if gate.renormalize {
-        vals.clone().div(vals.sum_dim(1))
-    } else {
-        vals
-    };
+    let (vals, idx) = picked(gate, logits, e, top_k);
 
     // Host routing: which tokens each expert serves, with what weight (one
     // read for both: on an accelerator each read waits for the device).
@@ -526,12 +504,131 @@ pub fn route_by(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> Routi
     }
 }
 
+/// The weights `[bt, k]` and the ids `[bt, k]` of the experts `gate` picks.
+fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>, Tensor<2, burn::tensor::Int>) {
+    assert!(
+        (1..=e).contains(&top_k),
+        "MoE forward: top_k ({top_k}) must be in 1..=num_experts ({e})"
+    );
+
+    let logits = logits.cast(DType::F32);
+    let probs = match gate.score {
+        Score::Softmax => activation::softmax(logits, 1),
+        Score::Sigmoid => activation::sigmoid(logits),
+    };
+    let (vals, idx) = match &gate.bias {
+        None => probs.topk_with_indices(top_k, 1), // both [bt, k]
+        Some(b) => {
+            let b = b.val().to_device(&probs.device()).cast(DType::F32).reshape([1, e]);
+            let (_, idx) = probs.clone().add(b).topk_with_indices(top_k, 1);
+            (probs.gather(1, idx.clone()), idx)
+        }
+    };
+    let vals = if gate.renormalize {
+        vals.clone().div(vals.sum_dim(1))
+    } else {
+        vals
+    };
+    (vals, idx)
+}
+
+/// The choice of `gate` for the rows `xt` as a tensor on their device, for
+/// layers that run it without choosing themselves ([`Choice::Made`]):
+/// `[rows, 2k]` f32, the weights, then the ids.
+#[must_use]
+pub fn route_rows(router: &Linear, gate: &Gate, xt: Tensor<2>, e: usize, top_k: usize) -> Tensor<2> {
+    let device = xt.device();
+    let logits = super::linear2(router, xt);
+    match gate.plain() {
+        Some(renorm) if super::kquant::supported(&device) && !crate::backend::is_flex(&device) && !super::refarith::enabled() => super::kquant_gpu::moe_route(logits, top_k, renorm),
+        _ => {
+            let (vals, idx) = picked(gate, logits, e, top_k);
+            Tensor::cat(vec![vals, idx.float().cast(DType::F32)], 1)
+        }
+    }
+}
+
+/// Which experts the rows of one call run.
+#[derive(Clone, Copy, Debug)]
+pub enum Choice<'a> {
+    /// The best `k` by this router's softmax, summing to one again when
+    /// `renorm` says so.
+    Router { router: &'a Linear, k: usize, renorm: bool },
+    /// Chosen already, for these very rows, by the layer this one follows:
+    /// `[rows, 2k]`, the weights, then the ids ([`route_rows`]).
+    Made(&'a Tensor<2>),
+}
+
+impl Choice<'_> {
+    /// Experts a row.
+    #[must_use]
+    pub fn k(&self) -> usize {
+        match self {
+            Self::Router { k, .. } => *k,
+            Self::Made(route) => route.dims()[1] / 2,
+        }
+    }
+
+    /// For the rows `xt` on their card, `[rows, 2k]`.
+    pub(crate) fn on_card(&self, xt: &Tensor<2>) -> Tensor<2> {
+        match *self {
+            Self::Router { router, k, renorm } => super::kquant_gpu::moe_route(super::linear2(router, xt.clone()), k, renorm),
+            Self::Made(route) => {
+                assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
+                route.clone()
+            }
+        }
+    }
+
+    /// Read back, over a layer of `n` experts.
+    #[must_use]
+    pub fn read(&self, xt: &Tensor<2>, n: usize) -> Routing {
+        match *self {
+            Self::Router { router, k, renorm } => softmax_route(router, xt.clone(), n, k, renorm),
+            Self::Made(route) => {
+                assert_eq!(route.dims()[0], xt.dims()[0], "a choice is of the rows it was made for");
+                Routing::of(route.clone(), n)
+            }
+        }
+    }
+}
+
 /// One batch's routing decision, host-side: for every expert, the token
 /// rows (into the flattened `[b·t, h]` input) it serves and their weights.
 #[derive(Debug, Clone)]
 pub struct Routing {
     pub tokens: usize,
     pub per_expert: Vec<(Vec<i32>, Vec<f32>)>,
+}
+
+impl Routing {
+    /// `route` ([`route_rows`]) over a layer of `n` experts, read back.
+    ///
+    /// # Panics
+    /// A readback failure.
+    #[must_use]
+    pub fn of(route: Tensor<2>, n: usize) -> Self {
+        let [tokens, wide] = route.dims();
+        let v = route.into_data().convert::<f32>().try_into_vec::<f32>().expect("the route reads back");
+        Self::from_rows(&v, tokens, wide / 2, n)
+    }
+
+    /// `route` as numbers: a row each of `k` weights and `k` ids.
+    fn from_rows(route: &[f32], tokens: usize, k: usize, n: usize) -> Self {
+        let mut per_expert = vec![(Vec::new(), Vec::new()); n];
+        for (t, row) in route.chunks_exact(2 * k).enumerate() {
+            for (&w, &id) in row[..k].iter().zip(&row[k..]) {
+                // An id is exact in f32; a NaN row's is out of range and the
+                // caller's logits say so.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                if let Some((rows, ws)) = per_expert.get_mut(id as usize) {
+                    rows.push(i32::try_from(t).expect("token row fits i32"));
+                    ws.push(w);
+                }
+            }
+        }
+        Self { tokens, per_expert }
+    }
 }
 
 // ===========================================================================
@@ -598,6 +695,12 @@ pub trait ExpertExec: Send + Sync {
     /// on the host over packed weights: the pool's one-token decode then
     /// runs every such active expert in one grouped call per stage.
     fn host_twins(&self) -> Option<[std::sync::Arc<crate::flex::kernels::PackedQ4>; 3]> {
+        None
+    }
+
+    /// The activation of its gate, for whoever runs its weights beside
+    /// others' in one kernel. `None`: it has no gate, or only runs itself.
+    fn act(&self) -> Option<super::Activation> {
         None
     }
 
@@ -789,6 +892,10 @@ where
         }
         let t = |p: &Param<Tensor<2>>| super::packed_gemv::host_twin(&p.val());
         Some([t(&self.weights.gate)?, t(&self.weights.up)?, t(&self.weights.down)?])
+    }
+
+    fn act(&self) -> Option<super::Activation> {
+        Some(self.weights.act)
     }
 
     fn kquant_sites(&self) -> Option<[std::sync::Arc<super::kquant::Site>; 3]> {
@@ -1069,28 +1176,18 @@ impl ExpertPool {
     ///
     /// `None`: not one token, or no accelerator that has the kernel.
     #[must_use]
-    pub fn run_routed_split(&self, layer: usize, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm_topk_prob: bool) -> Option<Tensor<2>> {
+    pub fn run_routed_split(&self, layer: usize, choice: Choice<'_>, xt: &Tensor<2>) -> Option<Tensor<2>> {
         if xt.dims()[0] != 1 || !super::kquant::supported(&xt.device()) || crate::backend::is_flex(&xt.device()) || super::refarith::enabled() || experts_only() {
             return None;
         }
-        let logits = super::linear2(router, xt.clone());
-        let e = logits.dims()[1];
         let read = {
             let _s = crate::prof::scope("moe.route");
-            burn::tensor::Transaction::default().register(super::kquant_gpu::moe_route(logits, k, norm_topk_prob)).register(xt.clone()).execute()
+            burn::tensor::Transaction::default().register(choice.on_card(xt)).register(xt.clone()).execute()
         };
         let mut read = read.into_iter().map(|d| d.convert::<f32>().try_into_vec::<f32>().expect("the route and its input read back"));
         let (route, x) = (read.next()?, read.next()?);
-        let mut per_expert = vec![(Vec::new(), Vec::new()); e];
-        for (&w, &id) in route[..k].iter().zip(&route[k..]) {
-            // An id is exact in f32; a NaN row's is out of range and the
-            // caller's logits say so.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            if let Some(slot) = per_expert.get_mut(id as usize) {
-                *slot = (vec![0], vec![w]);
-            }
-        }
-        Some(self.run_layer_read(layer, xt.clone(), &Routing { tokens: 1, per_expert }, Some(x)))
+        let routing = Routing::from_rows(&route, 1, choice.k(), self.row_len(layer));
+        Some(self.run_layer_read(layer, xt.clone(), &routing, Some(x)))
     }
 
     /// The experts of one token's `route` (`k` weights, then `k` ids) whose
@@ -1139,10 +1236,10 @@ impl ExpertPool {
     /// The routed experts of a layer that [`Self::routes_on_device`] for one
     /// row `x [1, in]`, with what stands `around` them.
     #[must_use]
-    pub fn run_routed_framed(&self, layer: usize, router: &burn::nn::Linear, x: Tensor<2>, k: usize, norm_topk_prob: bool, around: super::Around<'_>) -> Tensor<2> {
+    pub fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
         let bank = self.bank(layer).expect("routes on the device");
         let [g, u, d] = bank.native().expect("routes on the device");
-        super::framed_gpu::experts(router, [g, u, d], x, k, norm_topk_prob, around).expect("a bank's shapes fit")
+        super::framed_gpu::experts(choice, [g, u, d], bank.act(), x, around).expect("a bank's shapes fit")
     }
 
     /// Count `n` routed rows on `(layer, e)` (what a run records).
@@ -1181,17 +1278,15 @@ impl ExpertPool {
     pub fn run_routed_device(
         &self,
         layer: usize,
-        router: &burn::nn::Linear,
+        choice: Choice<'_>,
         xt: Tensor<2>,
-        k: usize,
-        norm_topk_prob: bool,
         step: bool,
         per_expert: &dyn Fn(Tensor<2>) -> Tensor<2>,
     ) -> Tensor<2> {
         let verdict = self.grouped.verdict();
         let [bt, _] = xt.dims();
         if bt > 1 && !step && !experts_only() && !super::refarith::enabled() {
-            return self.run_prompt_on_card(layer, router, &xt, k, norm_topk_prob).unwrap_or_else(|| per_expert(xt));
+            return self.run_prompt_on_card(layer, choice, &xt).unwrap_or_else(|| per_expert(xt));
         }
         if verdict == 2 || (bt != 1 && !(step && verdict == 1)) || super::refarith::enabled() {
             return per_expert(xt);
@@ -1199,9 +1294,8 @@ impl ExpertPool {
         let Some(bank) = self.bank(layer).filter(|b| b.whole() && *b.device() == xt.device()) else { return per_expert(xt) };
         let Some(banks) = bank.native() else { return per_expert(xt) };
         let device_routed = |x: Tensor<2>| {
-            let logits = super::linear2(router, x.clone());
-            let route = super::kquant_gpu::moe_route(logits, k, norm_topk_prob);
-            super::kquant_gpu::moe_swiglu(&banks[0], &banks[1], &banks[2], x, &route, k)
+            let route = choice.on_card(&x);
+            super::kquant_gpu::moe_swiglu(&banks[0], &banks[1], &banks[2], bank.act(), x, &route, choice.k())
         };
         if verdict == 1 {
             return device_routed(xt.clone()).unwrap_or_else(|| per_expert(xt));
@@ -1407,9 +1501,12 @@ impl ExpertPool {
         // gate/up GEMVs in one grouped call, then their down GEMVs in one —
         // the per-expert `swiglu`'s kernels and activation ops, so the same
         // bits (the `set_experts_only` hook runs them one by one instead).
+        // The kernels of a whole step gate all of its experts alike.
+        let act = execs.first().and_then(|e| e.act()).filter(|a| execs.iter().all(|e| e.act() == Some(*a)));
         if bt == 1
             && !experts_only()
             && !super::refarith::enabled()
+            && let Some(act) = act
             && let Some(twins) = execs.iter().map(|e| e.host_twins()).collect::<Option<Vec<_>>>()
         {
             // The activation on the host too: an accelerator caller's
@@ -1420,7 +1517,7 @@ impl ExpertPool {
             let up1 = |v: &[f32]| Tensor::<2>::from_data(burn::tensor::TensorData::new(v.to_vec(), [1, v.len()]), (&cpu, crate::backend::float_dtype(&cpu)));
             let acts: Vec<Vec<f32>> = gu
                 .chunks(2)
-                .map(|p| activation::silu(up1(&p[0])).mul(up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
+                .map(|p| act.gate(up1(&p[0]), up1(&p[1])).into_data().convert::<f32>().try_to_vec::<f32>().expect("act"))
                 .collect();
             let jobs: Vec<(&crate::flex::kernels::PackedQ4, &[f32])> = twins.iter().zip(&acts).map(|(t, a)| (&*t[2], &a[..])).collect();
             let ys = crate::flex::kernels::gemv_q4n_auto_multi(&jobs);
@@ -1439,10 +1536,11 @@ impl ExpertPool {
         if bt == 1
             && !experts_only()
             && !super::refarith::enabled()
+            && let Some(act) = act
             && let Some(sites) = execs.iter().map(|e| e.kquant_sites()).collect::<Option<Vec<_>>>()
         {
             let weights: Vec<f32> = active.iter().map(|(_, (_, w))| w[0]).collect();
-            let step = || super::kquant::experts_step(&sites, &weights, host, super::Activation::Silu);
+            let step = || super::kquant::experts_step(&sites, &weights, host, act);
             let run = || if rayon::current_thread_index().is_some() { step() } else { expert_cpu_pool().install(step) };
             let y = HOME_STEP.pick(active.len(), |way| {
                 (way == 0).then(run).flatten().unwrap_or_else(|| Self::run_homes_each(host, [bt, h], active, execs))

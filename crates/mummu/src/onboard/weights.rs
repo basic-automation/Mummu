@@ -13,6 +13,7 @@ use super::features::{Features, Kind, Mixer, Places, Want};
 use crate::gguf::{GgufFile, GgufTensorInfo};
 use crate::nn::ExpertExec;
 use crate::nn::kquant::{self, KQuantWeight};
+use crate::nn::Activation;
 use crate::nn::ple::{PleHash, PleInput, PleTable};
 use crate::quant::QuantPolicy;
 
@@ -49,11 +50,12 @@ pub trait Weights {
     /// As [`Self::matrix`].
     fn vector(&mut self, name: &str) -> Result<Tensor<1>, String>;
 
-    /// The experts of `layers`, one row each, `n` in a row.
+    /// The experts of `layers`, one row each, `n` in a row, `act` on their
+    /// gates.
     ///
     /// # Errors
     /// As [`Self::matrix`].
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String>;
+    fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String>;
 
     /// The n-gram rows and their hash, for a layer that mixes in `width`
     /// values a token.
@@ -281,16 +283,16 @@ impl Weights for FileWeights<'_> {
         Ok(crate::import::device_tensor(v, [n], self.device))
     }
 
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+    fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String> {
         let mut out = Vec::with_capacity(layers.len());
         for &l in layers {
-            // A router reads the rows its experts do; the table's may be narrower.
-            let hidden = self.wants.get(&format!("blk.{l}.ffn_gate_inp.weight")).map_or(0, |w| w.dims[0]);
+            // What they read: the table's may be narrower.
+            let hidden = self.wants.get(&format!("blk.{l}.ffn_gate_exps.weight")).map_or(0, |w| w.dims[0]);
             let hidden = usize::try_from(hidden).map_err(|e| e.to_string())?;
             // A draft layer may have a prefix of its own.
             let gate = &self.f.tensors[self.places[&format!("blk.{l}.ffn_gate_exps.weight")].0].name;
             let layer = gate.split_once(".ffn_").ok_or_else(|| format!("'{gate}' names no layer"))?.0;
-            out.push(super::bank::expert_row(self.f, layer, n, hidden, self.repack)?);
+            out.push(super::bank::expert_row(self.f, layer, n, hidden, act, self.repack)?);
             for p in ["gate", "up", "down"] {
                 let at = self.places[&format!("blk.{l}.ffn_{p}_exps.weight")].0;
                 self.step(self.f.tensors[at].byte_len());
@@ -426,7 +428,7 @@ impl Weights for Made {
         Ok(crate::import::device_tensor(v, [n], &self.device))
     }
 
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
+    fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String> {
         use crate::nn::{DeviceExpert, ExpertWeights};
         let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
         let mut out = Vec::new();
@@ -440,7 +442,7 @@ impl Weights for Made {
                     self.matrix_of(&v[e * len..(e + 1) * len], d)
                 });
                 let bytes = banks.iter().map(|(_, v)| 4 * (v.len() / n) as u64).sum();
-                Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, self.device.clone(), tier, bytes)) as Arc<dyn ExpertExec>
+                Arc::new(DeviceExpert::new(ExpertWeights { gate, up, down, act }, self.device.clone(), tier, bytes)) as Arc<dyn ExpertExec>
             };
             out.push((0..n).map(one).collect());
         }

@@ -279,8 +279,8 @@ impl Weights for Packed {
     fn vector(&mut self, name: &str) -> Result<Tensor<1>, String> {
         self.0.vector(name)
     }
-    fn experts(&mut self, layers: &[usize], n: usize) -> Result<Rows, String> {
-        self.0.experts(layers, n)
+    fn experts(&mut self, layers: &[usize], n: usize, act: crate::nn::Activation) -> Result<Rows, String> {
+        self.0.experts(layers, n, act)
     }
     fn ngram(&mut self, width: usize) -> Result<crate::nn::ple::PleInput, String> {
         self.0.ngram(width)
@@ -742,7 +742,7 @@ fn a_trunk_in_parts_computes_the_same_wherever_they_are() {
     let packed = |t: Toy| super::build::build(&t.x, &mut Packed(t.weights(&host))).unwrap();
     let folded = super::loader_tests::folded().1;
     let folded = super::onboard_gguf(&folded, &host, super::Options::default()).unwrap().graph;
-    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded), ("windowed", Toy::windowed().graph(&host)), ("capped", Toy::capped().graph(&host)), ("borrowing", Toy::borrowing().graph(&host))] {
+    for (name, mut g) in [("dense", toy_model()), ("routed", Toy::delta_routed_draft().graph(&host)), ("packed", packed(hybrid().wide())), ("folded", folded), ("windowed", Toy::windowed().graph(&host)), ("capped", Toy::capped().graph(&host)), ("borrowing", Toy::borrowing().graph(&host)), ("pairs", Toy::pairs().graph(&host)), ("converted", Toy::converted().graph(&host)), ("gelu_borrowing", Toy::gelu_borrowing().graph(&host))] {
         rehome::movable(&g).expect("every block of it moves");
         let parts = rehome::parts(&g);
         assert!(parts.windows(2).all(|w| w[0].nodes.end == w[1].nodes.start), "{name}: a gap");
@@ -889,6 +889,54 @@ fn a_split_model_batches_each_sequence_as_alone() {
     assert!(m.static_bytes(2, 512, &host) > 0);
     let batch = Batcher::new(&m, &card, 4, StepMode::Captured).expect("static path");
     assert!(batch.charge_host(&m, 5, 100) > 0, "the host layers' state");
+}
+
+/// Sequences that share a step each run the experts chosen for them: layers
+/// that follow another's choice, all on the host, and with the block cut
+/// between the card and the host.
+#[test]
+fn a_batch_keeps_every_sequences_own_choice() {
+    use crate::batch::{Planned, run};
+    use crate::capture::{StepMode, greedy_decode};
+    use crate::decode::SamplerOptions;
+    let host = crate::backend::cpu_device();
+    let p = |at, prompt, max_tokens| Planned { at, prompt, max_tokens, opts: SamplerOptions::greedy(), cancel_at: None };
+    let plan = [p(0, &[3u32, 14, 15][..], 12), p(1, &[9, 26, 5, 35], 5), p(2, &[1, 2], 9), p(4, &[7, 7, 1, 30, 31], 9)];
+    for t in Toy::shared_choices() {
+        let mut g = served(t.clone().endless());
+        let mut devices = vec![host.clone()];
+        if crate::backend::inventory().has_gpu() {
+            devices.push(crate::backend::gpu_device());
+        }
+        for on in devices {
+            let parts = super::rehome::parts(&g);
+            let mut copies = super::rehome::Copies::default();
+            let away: Vec<_> = if on == host {
+                Vec::new()
+            } else {
+                // Placement moves a draft layer; only the trunk is moved here.
+                g.mtp = None;
+                (0..parts.len())
+                    .filter_map(|i| {
+                        // Every other part, so that choices cross both ways.
+                        if i % 2 == 0 {
+                            Some((i, super::rehome::send(&mut g, &parts[i], &on, &mut copies).expect("it fits")))
+                        } else {
+                            super::rehome::run_on(&mut g, &parts[i], &host);
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let got = run(&g, &on, 4, StepMode::Static, &plan);
+            for (pl, g_) in plan.iter().zip(&got) {
+                assert_eq!(*g_, greedy_decode(&g, pl.prompt, pl.max_tokens, &on, StepMode::Dynamic), "{} on {on:?}", t.name);
+            }
+            for (i, a) in away {
+                super::rehome::recall(&mut g, &parts[i], a);
+            }
+        }
+    }
 }
 
 /// What a batch is charged before it admits a sequence is exactly what

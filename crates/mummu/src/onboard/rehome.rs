@@ -21,7 +21,7 @@ use std::sync::Arc;
 use burn::module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId};
 use burn::tensor::{DType, Device, Tensor};
 
-use super::ir::{Block, ExpertLayer, Graph, Head, MtpInput, PleNode, Routed};
+use super::ir::{Block, By, ExpertLayer, Graph, Head, MtpInput, PleNode, RouteLayer, Routed};
 use super::source::Sources;
 use crate::nn::{AlwaysOn, ExpertPool};
 use crate::nn::kquant::{self, SiteGuard};
@@ -86,8 +86,9 @@ pub fn movable(g: &Graph) -> Result<(), String> {
 #[must_use]
 pub fn parts(g: &Graph) -> Vec<Part> {
     // A cut is where exactly one slot is read later. Rows every layer reads
-    // are no part of that: each takes them where they are.
-    let side: Vec<usize> = g.nodes.iter().filter(|n| matches!(n.block, Block::LayerRows(_))).map(|n| n.output).collect();
+    // are no part of that, nor is a choice of experts the layers of a block
+    // read: each takes them where they are.
+    let side: Vec<usize> = g.nodes.iter().filter(|n| matches!(n.block, Block::LayerRows(_) | Block::Route(_))).map(|n| n.output).collect();
     let mut live = vec![false; g.num_slots];
     let mut cut = vec![false; g.nodes.len() + 1];
     cut[0] = true;
@@ -201,9 +202,12 @@ pub(crate) fn visit(b: &Block, v: &mut impl ModuleVisitor) {
             m.hnorm.visit(v);
         }
         Block::Experts(p) => {
-            p.routed.router.visit(v);
+            if let Some(r) = p.routed.router() {
+                r.linear.visit(v);
+            }
             p.pool.always(p.layer).iter().for_each(|a| a.visit(v));
         }
+        Block::Route(r) => r.router.linear.visit(v),
         _ => {}
     }
 }
@@ -526,12 +530,15 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
             pool: Arc::clone(pool),
             layer: *layer,
             routed: Routed {
-                router: r.router.clone().map(m),
                 n_experts: r.n_experts,
                 top_k: r.top_k,
-                route: crate::nn::Gate { bias: r.route.bias.clone().map(|p| m.map_float(p)), ..r.route },
+                by: match &r.by {
+                    By::Router(own) => By::Router(own.map(m)),
+                    By::Block { leader } => By::Block { leader: *leader },
+                },
             },
         }),
+        Block::Route(r) => Block::Route(RouteLayer { router: r.router.map(m), ..r.clone() }),
         _ => return None,
     })
 }
@@ -558,7 +565,8 @@ fn check(b: &Block) -> Result<(), String> {
         Block::HcMix(m) => m.visit(&mut c),
         Block::LayerRows(m) => m.visit(&mut c),
         Block::LayerInput(m) => m.visit(&mut c),
-        Block::Experts(p) => p.routed.router.visit(&mut c),
+        Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(&mut c)),
+        Block::Route(r) => r.router.linear.visit(&mut c),
         _ => {}
     }
     if c.0 { Ok(()) } else { Err("a float weight did not land on the device".into()) }

@@ -2638,12 +2638,12 @@ pub(crate) mod tests {
     }
 
     /// The layer's experts one after another, as the pool ran them.
-    fn one_by_one(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32]) -> Vec<f32> {
+    fn one_by_one(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32], gate: crate::nn::Activation) -> Vec<f32> {
         let host = crate::backend::cpu_device();
         let mut y = vec![0f32; x.len()];
         for (s, &w) in sites.iter().zip(weights) {
             let t = |v: Vec<f32>| Tensor::<2>::from_data(TensorData::new(v.clone(), [1, v.len()]), &host);
-            let act = crate::flex::elementwise::silu_mul(t(s[0].w.matmul(x, 1)), t(s[1].w.matmul(x, 1)));
+            let act = gate.gate(t(s[0].w.matmul(x, 1)), t(s[1].w.matmul(x, 1)));
             let act = act.into_data().try_into_vec::<f32>().unwrap();
             for (y, v) in y.iter_mut().zip(s[2].w.matmul(&act, 1)) {
                 let scaled = w * v;
@@ -2664,11 +2664,14 @@ pub(crate) mod tests {
             for n in [1usize, 3, 8] {
                 let s = experts(kinds, n, hidden, mid);
                 let w: Vec<f32> = (0..n).map(|i| 1.0 / (i + 2) as f32).collect();
-                let want = one_by_one(&s, &w, &x);
-                assert_eq!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).expect("native on the host"), want, "{kinds:?}, {n} experts");
-                let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-                let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x, crate::nn::Activation::Silu)));
-                assert_eq!(teamed.unwrap(), want, "on a team");
+                for act in [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh] {
+                    let want = one_by_one(&s, &w, &x, act);
+                    assert_eq!(experts_step(&s, &w, &x, act).expect("native on the host"), want, "{kinds:?}, {n} experts, {act:?}");
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+                    let teamed = pool.install(|| crate::flex::team::scoped(|| experts_step(&s, &w, &x, act)));
+                    assert_eq!(teamed.unwrap(), want, "on a team");
+                }
+                assert!(experts_step(&s, &w, &x, crate::nn::Activation::Gelu).is_none(), "the exact form has no kernel");
                 s[0][1].set_mode(F32);
                 assert!(experts_step(&s, &w, &x, crate::nn::Activation::Silu).is_none());
             }
@@ -2725,7 +2728,7 @@ pub(crate) mod tests {
                 if r % 2 == 0 {
                     std::hint::black_box(experts_step(&set, &w, &x, crate::nn::Activation::Silu));
                 } else {
-                    std::hint::black_box(set.par_iter().map(|s| one_by_one(std::slice::from_ref(s), &w[..1], &x)).collect::<Vec<_>>());
+                    std::hint::black_box(set.par_iter().map(|s| one_by_one(std::slice::from_ref(s), &w[..1], &x, crate::nn::Activation::Silu)).collect::<Vec<_>>());
                 }
                 best[r % 2].push(t.elapsed().as_secs_f64() * 1e3);
             }

@@ -94,6 +94,16 @@ pub struct Route {
     pub biased: bool,
 }
 
+/// Where a routed layer's choice of experts comes from: every one has a
+/// router of its own, or runs what the first layer of its block chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chosen {
+    Router(Route),
+    /// By layer `leader`, for the same token: the same experts, in the same
+    /// shares.
+    Block { leader: usize },
+}
+
 /// A layer's feed-forward part.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FeedForward {
@@ -103,7 +113,8 @@ pub enum FeedForward {
     /// An image tower's ([`Features::of_tower`]): two matrices and an
     /// activation between them.
     Tower { width: usize, act: Activation, bias: bool },
-    Routed { width: usize, experts: usize, top_k: usize, route: Route, shared: Option<SharedExpert> },
+    /// `act`: on the gate of all its experts, those every token runs too.
+    Routed { width: usize, experts: usize, top_k: usize, by: Chosen, act: Activation, shared: Option<SharedExpert> },
 }
 
 /// An n-gram embedding mixed into the residual ahead of a layer.
@@ -360,7 +371,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 68] = [
+const UNDERSTOOD: [&str; 69] = [
     "attention.shared_kv_layers",
     "attention.key_length_swa",
     "attention.value_length_swa",
@@ -378,6 +389,7 @@ const UNDERSTOOD: [&str; 68] = [
     "expert_count",
     "expert_used_count",
     "expert_shared_count",
+    "expert_route_block",
     "expert_feed_forward_length",
     "expert_shared_feed_forward_length",
     "expert_weights_norm",
@@ -839,6 +851,9 @@ impl Features {
         let look = Look { m: &m, names: &names, hidden, heads, head_dim, near_dim, own, trunk, tower, facts, windows };
         let layers = (0..trunk).map(|l| look.layer(l)).collect::<Result<Vec<_>, _>>()?;
         let draft = (drafts > 0).then(|| look.layer(trunk)).transpose()?;
+        if passes > 1 && layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Block { .. }, .. })) {
+            return Err("layers that run more than once and share a choice of experts are not implemented".into());
+        }
         let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
         // Without learned positions to norm, some call the final norm the
@@ -1099,10 +1114,12 @@ impl Features {
                         }
                     }
                 }
-                FeedForward::Routed { width, experts, shared, route, .. } => {
-                    t("ffn_gate_inp.weight", Matrix, &[e, experts]);
-                    if route.biased {
-                        t("exp_probs_b.bias", Vector, &[experts]);
+                FeedForward::Routed { width, experts, shared, by, .. } => {
+                    if let Chosen::Router(route) = by {
+                        t("ffn_gate_inp.weight", Matrix, &[e, experts]);
+                        if route.biased {
+                            t("exp_probs_b.bias", Vector, &[experts]);
+                        }
                     }
                     t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                     t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
@@ -1341,6 +1358,28 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
+    /// Who chooses the experts of layer `l`: `expert_route_block` says how
+    /// many layers in a row run one choice, that of the first of them.
+    fn chosen(&self, l: usize, route: Route) -> Result<Chosen, String> {
+        const KEY: &str = "expert_route_block";
+        let block = match self.m.get(KEY) {
+            None => 1,
+            Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0).ok_or_else(|| format!("{KEY} {v:?} is no number of layers"))?,
+        };
+        let leader = l - l % block;
+        // The first layer's router is wanted like any other tensor.
+        if leader == l {
+            return Ok(Chosen::Router(route));
+        }
+        if self.names.has(l, "ffn_gate_inp.weight") {
+            return Err(format!("blk.{l} has a router of its own, but {KEY} {block} says it runs what blk.{leader} chose"));
+        }
+        if l >= self.trunk && leader < self.trunk {
+            return Err(format!("{KEY} {block}: blk.{l} is a draft layer, which runs without blk.{leader} of the trunk, whose choice it would need"));
+        }
+        Ok(Chosen::Block { leader })
+    }
+
     fn layer(&self, l: usize) -> Result<Layer, String> {
         let has = |field: &str| self.names.has(l, field);
         let kinds = [has("attn_q.weight"), has("shortconv.conv.weight"), has("ssm_a")];
@@ -1357,7 +1396,7 @@ impl Look<'_> {
             [false, false, false] => return Err(format!("blk.{l} has no token mixer any block here is ({})", self.fields(l))),
             _ => return Err(format!("blk.{l} has more than one token mixer ({})", self.fields(l))),
         };
-        let says = self.m.get("feed_forward.activation").and_then(GgufValue::as_str);
+        let says = self.m.get("feed_forward.activation").map(|v| v.as_str().ok_or_else(|| format!("feed_forward.activation {v:?} names no activation"))).transpose()?;
         let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ffn = match (has("ffn_gate.weight"), self.names.experts(l)) {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
@@ -1367,16 +1406,14 @@ impl Look<'_> {
                 let act = says.map_or_else(|| self.facts.activation.or((!self.tower).then_some(Activation::Gelu)).ok_or_else(|| "the header does not say which activation its layers of two matrices have".to_string()), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
                 FeedForward::Tower { width, act, bias: has("ffn_up.bias") }
             }
-            // What the header says goes before what its family usually has.
-            (false, Some(_)) if says.map_or(self.facts.gate, |a| Activation::named(a).unwrap_or(Activation::Gelu)) != Activation::Silu => {
-                return Err(format!("blk.{l}'s experts have another gate than silu, which is not implemented ({})", says.unwrap_or("what this architecture has when its header is silent")));
-            }
             (false, Some((experts, width))) => {
                 let top_k = self.m.need("expert_used_count")?;
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
                 let shared = self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") });
+                // What the header says goes before what its family usually has.
+                let act = says.map_or(Ok(self.facts.gate), |s| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented")))?;
                 let route = Route {
                     // llama.cpp's numbers.
                     score: match self.m.size("expert_gating_func") {
@@ -1387,7 +1424,7 @@ impl Look<'_> {
                     renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.facts.renormalize),
                     biased: has("exp_probs_b.bias"),
                 };
-                FeedForward::Routed { width, experts, top_k, route, shared }
+                FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared }
             }
             _ => return Err(format!("blk.{l} has no feed-forward part any block here is ({})", self.fields(l))),
         };

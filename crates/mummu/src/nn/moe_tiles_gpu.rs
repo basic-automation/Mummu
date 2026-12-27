@@ -102,13 +102,20 @@ pub fn route_plan(route: Tensor<2>, n: usize) -> Plan {
 }
 
 /// `Σ_choices w · expert(x)` for the rows of `x [tokens, in]` → `[tokens,
-/// out]` f32. `None` when the shapes do not chain.
+/// out]` f32. `act` is on their gates. `None` when the shapes
+/// do not chain or no tile has the activation.
 #[must_use]
-pub fn experts(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], plan: &Plan, cores: Cores) -> Option<Tensor<2>> {
+pub fn experts(x: Tensor<2>, [gate, up, down]: [&GpuBank; 3], act: super::Activation, plan: &Plan, cores: Cores) -> Option<Tensor<2>> {
     let ((g, cg, wide, inp), (u, cu, uo, ui), (d, cd, out, di)) = (gate.parts(), up.parts(), down.parts());
     if (wide, inp) != (uo, ui) || di != wide || x.dims()[1] != inp || plan.rows == 0 || !out.is_multiple_of(4) {
         return None;
     }
+    let cu = cu
+        | match act {
+            super::Activation::Silu => 0,
+            super::Activation::GeluTanh => super::tile_gpu::GELU,
+            _ => return None,
+        };
     let x = x.cast(FloatDType::F32);
     Some(Tensor::from_dispatch(<burn::backend::Dispatch as MoeTilesOps>::moe_tiles(
         x.into_dispatch(),
@@ -390,7 +397,7 @@ mod tests {
             let stack = |p: usize, out, inp| (0..n).map(|e| random_weight(kinds[p], out, inp, (10 * p + e) as u64 + 1)).collect::<Vec<_>>();
             let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
             let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());
-            for cores in Cores::ALL {
+            for (act, cores) in [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh].into_iter().flat_map(|a| Cores::ALL.into_iter().map(move |c| (a, c))) {
                 // Every shape of both kernels once; the second set of kinds is
                 // about their mix.
                 for launch in 0..if kinds[0] != kinds[1] { 2 } else if cores == Cores::Int { 8 } else { 4 } {
@@ -398,7 +405,7 @@ mod tests {
                     let mut want = vec![0f32; tokens * inp];
                     for (e, (rows, ws)) in by_expert.iter().enumerate() {
                         let [g, u, d] = banks.each_ref().map(|b| b.member(e));
-                        let y = host(swiglu(x.clone(), &g, &u, &d, crate::nn::Activation::Silu, cores).expect("the shapes chain"));
+                        let y = host(swiglu(x.clone(), &g, &u, &d, act, cores).expect("the shapes chain"));
                         for (&t, &w) in rows.iter().zip(ws) {
                             let t = t as usize * inp;
                             (0..inp).for_each(|i| want[t + i] += w * y[t + i]);
@@ -407,10 +414,10 @@ mod tests {
                     let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
                     assert!(peak > 0.0);
                     for (p, plan) in plans.iter().enumerate() {
-                        let got = host(experts(x.clone(), banks.each_ref().map(|b| &**b), plan, cores).expect("the shapes chain"));
+                        let got = host(experts(x.clone(), banks.each_ref().map(|b| &**b), act, plan, cores).expect("the shapes chain"));
                         let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                         // The answers are summed from f16.
-                        assert!(worst <= 1e-3 * peak, "{kinds:?} {cores:?} launch {launch} plan {p}: {worst} of {peak}");
+                        assert!(worst <= 1e-3 * peak, "{kinds:?} {act:?} {cores:?} launch {launch} plan {p}: {worst} of {peak}");
                     }
                     *FORCE.lock().unwrap() = None;
                 }

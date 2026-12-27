@@ -14,13 +14,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use burn::nn::{Embedding, LayerNorm, Linear, RmsNorm};
+use burn::tensor::Tensor;
 
 use super::layers::MoeLayer;
 use super::styled::Stacks;
 use crate::nn::lstm::BiLstm;
 use crate::nn::stft::Stft;
 use crate::nn::{
-    Activation, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
+    Activation, Choice, ConvT, ExpertPool, GatedDeltaNet, GatedDeltaNetConfig, GqaAttention, HeadShape, ShortConv,
 };
 
 /// A value slot index.
@@ -66,6 +67,98 @@ pub struct ExpertLayer {
     pub routed: Routed,
 }
 
+/// Where a layer's choice of experts comes from: every layer has one.
+#[derive(Clone)]
+pub enum By {
+    /// A router of its own.
+    Router(Router),
+    /// The choice a [`Block::Route`] made for these rows in this run, its
+    /// second input: that of row `leader`, the first layer of its block.
+    Block { leader: usize },
+}
+
+/// How a layer chooses its routed experts, the units of its pool row.
+#[derive(Clone)]
+pub struct Routed {
+    pub n_experts: usize,
+    /// The model's own top-k (the pool's knob may cap it).
+    pub top_k: usize,
+    pub by: By,
+}
+
+impl Routed {
+    /// Its own router, unless it follows another layer.
+    #[must_use]
+    pub const fn router(&self) -> Option<&Router> {
+        match &self.by {
+            By::Router(r) => Some(r),
+            By::Block { .. } => None,
+        }
+    }
+
+    /// What the pool's kernels choose this layer's experts by: `route`, the
+    /// choice made for the rows of the call, or its own router. `None`: they
+    /// do not know what its router does to the scores.
+    ///
+    /// # Panics
+    /// It follows another layer and `route` is `None`.
+    #[must_use]
+    pub fn choice<'a>(&'a self, pool: &ExpertPool, route: Option<&'a Tensor<2>>) -> Option<Choice<'a>> {
+        match &self.by {
+            By::Router(r) => r.gate.plain().map(|renorm| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), renorm }),
+            By::Block { .. } => Some(Choice::Made(route.expect("a layer that follows is given the choice of its rows"))),
+        }
+    }
+
+    /// Can `device` run this layer without the host having to choose: the
+    /// choice comes to it, or its router is there and one the kernels know.
+    #[must_use]
+    pub fn chosen_on(&self, device: &burn::tensor::Device) -> bool {
+        self.router().is_none_or(|r| r.gate.plain().is_some() && r.linear.weight.val().device() == *device)
+    }
+}
+
+/// A router: a score an expert, and what becomes of the scores.
+#[derive(Clone)]
+pub struct Router {
+    /// `hidden → n_experts`.
+    pub linear: Linear,
+    pub gate: Gate,
+}
+
+impl Router {
+    pub(super) fn map(&self, m: &mut impl burn::module::ModuleMapper) -> Self {
+        use burn::module::Module as _;
+        let bias = self.gate.bias.clone().map(|p| m.map_float(p));
+        Self { linear: self.linear.clone().map(m), gate: Gate { bias, ..self.gate } }
+    }
+}
+
+/// The choice a block of layers shares, made from what goes into the first of
+/// them: `[b, t, 2k]`, a token's weights, then the experts' ids. It is a
+/// value like any other of a run, so a layer that follows can only read the
+/// one made for its own rows.
+#[derive(Clone)]
+pub struct RouteLayer {
+    pub pool: Arc<ExpertPool>,
+    /// The first layer's row in `pool`.
+    pub layer: usize,
+    pub router: Router,
+    pub n_experts: usize,
+    pub top_k: usize,
+}
+
+impl RouteLayer {
+    /// The choice for `x [b, t, E]`.
+    #[must_use]
+    pub fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let _s = crate::prof::scope("moe.route");
+        let [b, t, e] = x.dims();
+        let k = self.pool.top_k(self.top_k);
+        crate::nn::route_rows(&self.router.linear, &self.router.gate, x.reshape([b * t, e]), self.n_experts, k).reshape([b, t, 2 * k])
+    }
+}
+
 impl ExpertLayer {
     /// How it routes.
     #[must_use]
@@ -101,17 +194,6 @@ impl Folds {
     pub fn on(&self, device: &burn::tensor::Device) -> crate::nn::hadamard::LayerHadamard {
         crate::nn::hadamard::LayerHadamard { consts: self.rot.on(device), folds: self.folds }
     }
-}
-
-/// How a layer chooses its routed experts, the units of its pool row.
-#[derive(Clone)]
-pub struct Routed {
-    /// `hidden → n_experts`.
-    pub router: Linear,
-    pub n_experts: usize,
-    /// The model's own top-k (the pool's knob may cap it).
-    pub top_k: usize,
-    pub route: Gate,
 }
 
 /// An n-gram per-layer embedding (PLE) block: hashed rows of an on-demand
@@ -178,6 +260,9 @@ pub enum Block {
     },
     /// A feed-forward layer's experts and its router ([`super::moe`]).
     Experts(ExpertLayer),
+    /// The choice of experts the [`Self::Experts`] of a block read as their
+    /// second input.
+    Route(RouteLayer),
     Add,
     /// The first input over the second.
     Div,
@@ -303,6 +388,7 @@ impl Block {
             Self::Rotate { .. } => "rotate",
             Self::ShortConv { .. } => "short_conv",
             Self::Experts(_) => "routed_moe",
+            Self::Route(_) => "route",
             Self::Add => "add",
             Self::Div => "div",
             Self::Head(_) => "head",
@@ -576,7 +662,8 @@ impl Graph {
         for n in &self.nodes {
             match &n.block {
                 Block::Attn { attn, .. } => attn.visit(v),
-                Block::Experts(p) => p.routed.router.visit(v),
+                Block::Experts(p) => p.routed.router().into_iter().for_each(|r| r.linear.visit(v)),
+                Block::Route(r) => r.router.linear.visit(v),
                 Block::Head(Head::Linear(m)) => m.visit(v),
                 _ => {}
             }
@@ -667,12 +754,15 @@ impl Graph {
 
     /// Compute the move-vs-clone flags and check the graph is runnable:
     /// every input slot is written before it is read, state indices are in
-    /// range and of the kind their node needs.
+    /// range and of the kind their node needs, and a layer that follows
+    /// another's choice of experts reads that layer's.
     ///
     /// # Errors
     /// The first violation found.
     pub(crate) fn finalize(&mut self) -> Result<(), String> {
         let mut written = vec![false; self.num_slots];
+        // The choice a slot holds, by the node that made it.
+        let mut choices: Vec<Option<&RouteLayer>> = vec![None; self.num_slots];
         for (i, n) in self.nodes.iter().enumerate() {
             for &s in &n.inputs {
                 if !written[s] {
@@ -684,6 +774,19 @@ impl Graph {
             {
                 return Err(format!("node {i} ({}) names state {idx} of the wrong kind", n.block.name()));
             }
+            if let Block::Experts(p) = &n.block {
+                let right = match (&p.routed.by, &n.inputs[..]) {
+                    (By::Router(_), [_]) => true,
+                    (By::Block { leader }, &[_, s]) => choices[s].is_some_and(|c| {
+                        c.layer == *leader && Arc::ptr_eq(&c.pool, &p.pool) && (c.n_experts, c.top_k) == (p.routed.n_experts, p.routed.top_k)
+                    }),
+                    _ => false,
+                };
+                if !right {
+                    return Err(format!("node {i} ({}) has no choice of experts made for it", n.block.name()));
+                }
+            }
+            choices[n.output] = if let Block::Route(r) = &n.block { Some(r) } else { None };
             written[n.output] = true;
         }
         // Backward pass: a read is the last one when no later node reads

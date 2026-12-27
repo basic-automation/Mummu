@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Caps, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -47,7 +47,7 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
-    FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: SOFTMAX, shared }
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared }
 }
 
 const EXPERTS: FeedForward = routed(None);
@@ -121,7 +121,7 @@ impl Toy {
 
     /// Routed experts, q/k norms over the projection.
     pub fn routed() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { renormalize: false, ..SOFTMAX }, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None };
         Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
     }
 
@@ -189,7 +189,7 @@ impl Toy {
 
     /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, route: Route { score: Score::Sigmoid, renormalize: true, biased: true }, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, biased: true }), act: Activation::Silu, shared: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
@@ -307,6 +307,78 @@ impl Toy {
         [enc, dec]
     }
 
+    /// Every `n` layers run the experts the first of them chooses.
+    fn blocks_of(mut self, n: usize) -> Self {
+        for (l, layer) in self.x.layers.iter_mut().chain(&mut self.x.draft).enumerate() {
+            if let FeedForward::Routed { by, .. } = &mut layer.ffn
+                && l % n != 0
+            {
+                *by = Chosen::Block { leader: l - l % n };
+            }
+        }
+        self
+    }
+
+    /// `GELU`'s tanh form on the gate of every expert.
+    fn gelu(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            if let FeedForward::Routed { act, .. } = &mut l.ffn {
+                *act = Activation::GeluTanh;
+            }
+        }
+        self
+    }
+
+    /// An expert without a gate beside every layer's routed ones.
+    fn sharing(mut self) -> Self {
+        for l in self.x.layers.iter_mut().chain(&mut self.x.draft) {
+            if let FeedForward::Routed { shared, .. } = &mut l.ffn {
+                *shared = Some(SharedExpert { width: 64, gated: false });
+            }
+        }
+        self
+    }
+
+    /// Two blocks of two layers, `SiLU`.
+    pub fn pairs() -> Self {
+        let mut t = Self::tied();
+        t.x.layers.extend(t.x.layers.clone());
+        t.blocks_of(2)
+    }
+
+    /// One choice for the whole trunk, `SiLU`; the draft layer has a router
+    /// of its own.
+    pub fn one_choice() -> Self {
+        Self::hybrid("qwen35moe", routed(SHARED), GdnGate::Silu).drafting().blocks_of(2)
+    }
+
+    /// A router a layer, `GELU`.
+    pub fn gelu_routed() -> Self {
+        Self::tied().sharing().gelu()
+    }
+
+    /// Two layers a choice, `GELU`, over windows.
+    pub fn gelu_pairs() -> Self {
+        Self::windowed().gelu().blocks_of(2)
+    }
+
+    /// One choice for every layer, `GELU`, an always-on expert beside each:
+    /// what the converter writes.
+    pub fn converted() -> Self {
+        Self::windowed().sharing().gelu().blocks_of(4)
+    }
+
+    /// Two layers a choice where the last layers keep no keys: the choice is
+    /// made ahead of them, for more rows than they are given.
+    pub fn gelu_borrowing() -> Self {
+        Self::borrowing().gelu().blocks_of(2)
+    }
+
+    /// Layers that share a router or have another gate than `SiLU`.
+    pub fn shared_choices() -> Vec<Self> {
+        Self::all().into_iter().skip_while(|t| t.name != "pairs").collect()
+    }
+
     /// A draft layer shaped like the last one.
     fn drafting(mut self) -> Self {
         let last = *self.x.layers.last().expect("a layer");
@@ -317,7 +389,7 @@ impl Toy {
 
     /// One of each.
     pub fn all() -> Vec<Self> {
-        let all: [(&str, fn() -> Self); 14] = [
+        let all: [(&str, fn() -> Self); 20] = [
             ("plain", Self::plain),
             ("tied", Self::tied),
             ("conv", Self::conv),
@@ -332,6 +404,12 @@ impl Toy {
             ("windowed", Self::windowed),
             ("capped", Self::capped),
             ("borrowing", Self::borrowing),
+            ("pairs", Self::pairs),
+            ("one_choice", Self::one_choice),
+            ("gelu_routed", Self::gelu_routed),
+            ("gelu_pairs", Self::gelu_pairs),
+            ("converted", Self::converted),
+            ("gelu_borrowing", Self::gelu_borrowing),
         ];
         all.into_iter().map(|(name, make)| Self { name, ..make() }).collect()
     }
@@ -424,11 +502,17 @@ impl Toy {
             g = g.kv_u32(&k("expert_count"), n(experts)).kv_u32(&k("expert_used_count"), n(top_k));
             g = g.kv_u32(&k("expert_feed_forward_length"), n(width)).kv_u32(&k("expert_shared_feed_forward_length"), n(width));
         }
-        // Experts have this gate, whatever the family's dense layers had.
-        if super::arch::facts(self.arch).gate != Activation::Silu {
-            g = g.kv_str(&k("feed_forward.activation"), "silu");
+        // What the family has is not said again.
+        let act = x.layers.iter().find_map(|l| if let FeedForward::Routed { act, .. } = l.ffn { Some(act) } else { None }).unwrap_or(Activation::Silu);
+        if super::arch::facts(self.arch).gate != act {
+            g = g.kv_str(&k("feed_forward.activation"), if act == Activation::Silu { "silu" } else { "gelu_pytorch_tanh" });
         }
-        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { route: Route { score: Score::Sigmoid, .. }, .. })) {
+        let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
+        let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
+        if block > 1 {
+            g = g.kv_u32(&k("expert_route_block"), n(block));
+        }
+        if x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { by: Chosen::Router(Route { score: Score::Sigmoid, .. }), .. })) {
             g = g.kv_u32(&k("expert_gating_func"), 2);
         }
         if let Some(w) = x.layers.iter().find_map(|l| if let Mixer::Attention(a) = l.mixer { a.window } else { None }) {

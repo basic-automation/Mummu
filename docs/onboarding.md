@@ -24,9 +24,12 @@ generalised so that every other model gets it too.**
 2. **Every feed-forward layer is routed.** Its experts are rows of the
    `ExpertPool`, and its router picks at most half of them for each token.
    Experts every token runs may stand beside the routed ones, no wider than
-   what the router picks. A layer without a router cannot be written down
-   (`ir::ExpertLayer` holds one), and nothing at load time turns a dense layer
-   into experts.
+   what the router picks. Layers in a row may share one router when the
+   header's `<arch>.expert_route_block` says how many: the first of them
+   chooses, the others run its choice, which reaches them as a value of the
+   run (`ir::Block::Route`), a row a token. A layer without either cannot be
+   written down (`ir::By`), and nothing at load time turns a dense layer into
+   experts.
 3. **Generalise, don't keep or drop.** When a model has something no other
    model has, it becomes a shared block, a pool feature or a runner feature,
    so every model can use it. The only things left model-specific are weight

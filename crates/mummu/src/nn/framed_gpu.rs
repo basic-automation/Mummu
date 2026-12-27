@@ -328,34 +328,40 @@ pub fn linear3(lins: [&Linear; 3], x: &Tensor<2>, norm: &RmsNorm) -> Option<[Ten
 }
 
 /// A routed layer's experts on one card for a decode row `x [1, in]`:
-/// `plus + Σ weight · expert(n)` over the top `k` that `router` picks for
-/// `n = norm(x)` ([`super::kquant_gpu::moe_route`],
+/// `plus + Σ weight · expert(n)`, `act` on the experts' gates, over the ones
+/// `choice` names for `n = norm(x)` ([`super::kquant_gpu::moe_route`],
 /// [`super::kquant_gpu::moe_swiglu`]). `banks`: gate, up and down of every
-/// expert. `None` where the shapes do not fit.
+/// expert. `None` where the shapes do not fit or no kernel has `act`.
 #[must_use]
-pub fn experts(router: &Linear, banks: [&GpuBank; 3], x: Tensor<2>, k: usize, renorm: bool, around: Around<'_>) -> Option<Tensor<2>> {
+pub fn experts(choice: super::Choice<'_>, banks: [&GpuBank; 3], act: Activation, x: Tensor<2>, around: Around<'_>) -> Option<Tensor<2>> {
     let [g, u, d] = banks.map(GpuBank::parts);
     let inp = x.dims()[1];
     if !one_f32_row(&x) || (g.2, g.3) != (u.2, u.3) || d.3 != g.2 || g.3 != inp {
         return None;
     }
-    let w = router.weight.val();
-    let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+    let (bits, k) = (gate_bits(act)?, choice.k());
     let (gamma, eps) = gamma_of(around.norm, inp).unzip();
     let eps = eps.unwrap_or(0.0);
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
-    let route = if whole {
-        Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
-            x.clone().into_dispatch(),
-            w.into_dispatch(),
-            gamma.clone().into_dispatch(),
-            eps,
-            has,
-            k,
-            renorm,
-        ))
-    } else {
-        super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, renorm)
+    let route = match choice {
+        super::Choice::Made(route) => route.clone(),
+        super::Choice::Router { router, k, renorm } => {
+            let w = router.weight.val();
+            let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
+            if whole {
+                Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_route(
+                    x.clone().into_dispatch(),
+                    w.into_dispatch(),
+                    gamma.clone().into_dispatch(),
+                    eps,
+                    has,
+                    k,
+                    renorm,
+                ))
+            } else {
+                super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, renorm)
+            }
+        }
     };
     let acts = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_experts(
         x.clone().into_dispatch(),
@@ -365,7 +371,7 @@ pub fn experts(router: &Linear, banks: [&GpuBank; 3], x: Tensor<2>, k: usize, re
         gamma.into_dispatch(),
         eps,
         [g.1, u.1],
-        has | PAIR,
+        has | bits,
         g.2,
         k,
     ));
@@ -2138,24 +2144,30 @@ mod tests {
                 let nh = host(nx.clone());
                 let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
                 let route = moe_route(two(&logits, &device), k, renorm);
-                let want = host(moe_swiglu(&g, &u, &d, nx, &route, k).expect("shapes") + plus.clone());
+                for act in [Activation::Silu, Activation::GeluTanh] {
+                let choice = crate::nn::Choice::Router { router: &router, k, renorm };
+                let want = host(moe_swiglu(&g, &u, &d, act, nx.clone(), &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
                 for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])).map(Some).chain([None]) {
                     // `None`: whichever wins the race.
                     *cube_impl::FORCE.lock().unwrap() = c;
-                    let got = experts(&router, [&g, &u, &d], x.clone(), k, renorm, Around { norm: n, plus: Some(plus.clone()) }).map(host);
+                    let got = experts(choice, [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host);
+                    // The same, chosen before.
+                    let made = experts(crate::nn::Choice::Made(&route), [&g, &u, &d], act, x.clone(), Around { norm: n, plus: Some(plus.clone()) }).map(host).expect("shapes");
+                    assert!(made.iter().zip(&want).all(|(a, b)| (a - b).abs() <= 1e-4 * scale), "{ne} experts, chosen before");
                     *cube_impl::FORCE.lock().unwrap() = None;
                     for (i, (a, b)) in got.expect("shapes").iter().zip(&want).enumerate() {
-                        assert!((a - b).abs() <= 1e-4 * scale, "{ne} experts {c:?} [{i}]: {a} for {b}");
+                        assert!((a - b).abs() <= 1e-4 * scale, "{ne} experts {act:?} {c:?} [{i}]: {a} for {b}");
                     }
                 }
                 // Nothing is checked on the card: a choice over NaNs has to
                 // stay inside the banks.
                 let nan = two(&vec![f32::NAN; inp], &device);
                 *cube_impl::FORCE.lock().unwrap() = Some([4, 2, 1]);
-                let got = host(experts(&router, [&g, &u, &d], nan, k, renorm, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
+                let got = host(experts(choice, [&g, &u, &d], act, nan, Around { norm: n, plus: Some(plus.clone()) }).expect("shapes"));
                 *cube_impl::FORCE.lock().unwrap() = None;
                 assert!(got.iter().all(|v| v.is_nan()));
+                }
             }
         }
     }

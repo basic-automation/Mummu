@@ -694,11 +694,12 @@ fn time_row(r: &ExpertLayer, hidden: usize, device: &Device, steps: bool, cold: 
             Tensor::<3>::from_data(TensorData::new(v, [1, 1, hidden]), (device, crate::backend::float_dtype(device)))
         })
         .collect();
+    let made: Vec<Option<Tensor<3>>> = (0..STEPS).map(|i| super::pieces::made_for(r, 1, i, device).map(|m| m.unsqueeze_dim(0))).collect();
     let pass = || {
         let t = std::time::Instant::now();
         let mut y = xs[0].clone().zeros_like();
-        for x in &xs {
-            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), false);
+        for (x, made) in xs.iter().zip(&made) {
+            y = super::run::routed(r, x.clone().add(y.mul_scalar(1e-12f32)), made.clone(), false);
         }
         let _ = y.into_data();
         t.elapsed().as_secs_f64() / STEPS as f64
@@ -1544,9 +1545,14 @@ fn bring_home(g: &mut Graph, st: &mut State, at: impl Fn(usize) -> u16) -> Resul
 /// [`place`] for a graph whose weights were loaded onto a device: its
 /// experts, by the weights id their file's blocks are registered under.
 pub(super) fn place_loaded(g: &mut Graph) {
-    let Some((device, id)) = routed(g).next().map(|r| {
+    // The first routed layer has a router, its own or its block's.
+    let router = g.nodes.iter().find_map(|n| match &n.block {
+        Block::Route(r) => Some(&r.router),
+        b => b.routed().and_then(|r| r.way().router()),
+    });
+    let Some((device, id)) = routed(g).next().zip(router).map(|(r, router)| {
         let id = r.pool.home(r.layer, 0).kquant_sites().map_or_else(|| "float".to_string(), |s| s[0].group().to_string());
-        (r.way().router.weight.val().device(), id)
+        (router.linear.weight.val().device(), id)
     }) else {
         return;
     };
@@ -2588,13 +2594,13 @@ mod tests {
         let r = routed(&g).next().expect("a routed row");
         let x = Tensor::<3>::ones([1, 1, g.hidden], (&host, crate::backend::float_dtype(&host)));
         let runs = || r.pool.take_uses().0.iter().flatten().sum::<u64>();
-        let before = super::super::run::routed(r, x.clone(), false).into_data();
+        let before = super::super::run::routed(r, x.clone(), None, false).into_data();
         assert!(runs() > 0);
         let all = 0..g.nodes.len();
         let (took, slots) = g.time_spans(std::slice::from_ref(&all), &host, 2);
         assert!(took[0].iter().all(|s| *s > 0.0) && g.time_span(&all, &slots[0], &host, 2) > 0.0);
         assert_eq!(runs(), 0, "no expert ran");
-        assert_eq!(super::super::run::routed(r, x, false).into_data(), before);
+        assert_eq!(super::super::run::routed(r, x, None, false).into_data(), before);
         assert!(runs() > 0);
     }
 

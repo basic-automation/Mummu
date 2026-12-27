@@ -18,7 +18,8 @@ use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use super::fresh::Swap;
 use super::kquant::SiteGuard;
 use super::kquant_gpu::GpuBank;
-use super::moe::{DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
+use super::Activation;
+use super::moe::{Choice, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights};
 
 /// Who is in a bank.
 struct Members {
@@ -39,6 +40,8 @@ pub struct RowBank {
     /// The three projections' stacked blocks, when the experts are native
     /// k-quants: one launch reads any slot.
     banks: Option<[Arc<GpuBank>; 3]>,
+    /// Of every expert's gate.
+    act: Activation,
     bytes: u64,
 }
 
@@ -102,10 +105,18 @@ impl RowBank {
         self.members().slot_of.iter().enumerate().all(|(e, s)| s.map(usize::from) == Some(e))
     }
 
-    /// The stacked blocks, while the experts run at the file's precision.
+    /// The activation of its experts' gates: whatever runs its blocks takes
+    /// it along.
+    #[must_use]
+    pub const fn act(&self) -> Activation {
+        self.act
+    }
+
+    /// The stacked blocks, while the experts run at the file's precision and
+    /// the grouped kernels have their gates' activation.
     #[must_use]
     pub fn native(&self) -> Option<&[Arc<GpuBank>; 3]> {
-        self.banks.as_ref().filter(|_| self.members().slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
+        self.banks.as_ref().filter(|_| super::kquant_gpu::gates(self.act)).filter(|_| self.members().slots.first().and_then(|x| x.kquant_sites()).is_some_and(|s| s.iter().all(|x| x.is_native())))
     }
 }
 
@@ -228,13 +239,13 @@ fn race_prompt(t: &super::launch::Timer<'_>, device: &Device, arms: &[u32], what
 pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>]) -> Tensor<2> {
     use super::launch::Later;
     type Owned = Vec<(usize, (Vec<i32>, Vec<f32>))>;
-    fn run(arm: u32, slots: &[u32], banks: &[Arc<GpuBank>; 3], active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xt: &Tensor<2>) -> Tensor<2> {
+    fn run(arm: u32, slots: &[u32], banks: &[Arc<GpuBank>; 3], act: Activation, active: &[Routed<'_>], execs: &[Arc<dyn ExpertExec>], xt: &Tensor<2>) -> Tensor<2> {
         use super::tile_gpu::Cores;
         let grouped = Cores::of(arm).map(|cores| {
             let _s = crate::prof::scope("moe.tiles");
             let active: Vec<_> = slots.iter().copied().zip(active.iter().map(|a| a.1)).collect();
             let plan = super::moe_tiles_gpu::Plan::of(&active, xt.dims()[0], &xt.device());
-            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], &plan, cores)
+            super::moe_tiles_gpu::experts(xt.clone(), [&banks[0], &banks[1], &banks[2]], act, &plan, cores)
         });
         grouped.flatten().unwrap_or_else(|| ExpertPool::run_each_resident(xt, active, execs))
     }
@@ -242,13 +253,14 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
     let Some((bank, banks, level, slots)) = bank.and_then(|b| Some((b, b.native()?, tiles_level(b), slots(b)?))).filter(|b| b.2 > 0) else {
         return ExpertPool::run_each_resident(xt, active, execs);
     };
+    let act = bank.act();
     // The arm that rounds most is what the switch's judge has to see.
     if crate::flex::switches::half_prefill_forced() {
-        return run(level, &slots, banks, active, execs, xt);
+        return run(level, &slots, banks, act, active, execs, xt);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
     let shape = prompt_shape("kq-moe-prefill-v3", bank, banks, xt.dims()[0], active.len(), level);
-    let now = |t: &super::launch::Timer<'_>| race_prompt(t, &bank.device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, banks, active, execs, xt));
+    let now = |t: &super::launch::Timer<'_>| race_prompt(t, &bank.device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, banks, act, active, execs, xt));
     let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &now, || {
         // A waiting race keeps no weight alive.
         let weak = (banks.each_ref().map(Arc::downgrade), execs.iter().map(Arc::downgrade).collect::<Vec<_>>());
@@ -264,44 +276,40 @@ pub(super) fn prompt_rows(bank: Option<&RowBank>, xt: &Tensor<2>, active: &[Rout
                 let execs = weak.1.iter().map(std::sync::Weak::upgrade).collect::<Option<Vec<_>>>()?;
                 let active: Vec<Routed<'_>> = active.iter().map(|(e, r)| (*e, r)).collect();
                 let xt = Tensor::ones(dims, (&device, crate::backend::float_dtype(&device)));
-                race_prompt(t, &device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, &banks, &active, &execs, &xt))
+                race_prompt(t, &device, &arms, "a prompt's experts, tiles or one by one", &|a| run(a, &slots, &banks, act, &active, &execs, &xt))
             }),
         }
     });
-    run(c[0], &slots, banks, active, execs, xt)
+    run(c[0], &slots, banks, act, active, execs, xt)
 }
 
 /// A prompt's tokens through a row that lies whole and in order on their
 /// card, routed there: the host reads nothing back. The rows each expert got
 /// come along ([`super::moe_tiles_gpu::Plan::counts`]). `None`: the row or
 /// the card is not of that kind, or the route by the host measured faster.
-fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(Tensor<2>, Tensor<1, Int>)> {
+fn prompt_on_card(bank: &Arc<RowBank>, choice: Choice<'_>, xt: &Tensor<2>) -> Option<(Tensor<2>, Tensor<1, Int>)> {
     use super::launch::{Later, Timer};
     use super::tile_gpu::Cores;
-    fn card(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool, cores: Cores) -> Option<(Tensor<2>, Tensor<1, Int>)> {
+    fn card(bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>, cores: Cores) -> Option<(Tensor<2>, Tensor<1, Int>)> {
         let [g, u, d] = bank.native()?;
         let plan = {
             let _s = crate::prof::scope("moe.route");
-            let logits = super::linear2(router, xt.clone());
-            let n = logits.dims()[1];
-            super::moe_tiles_gpu::route_plan(super::kquant_gpu::moe_route(logits, k, norm), n)
+            super::moe_tiles_gpu::route_plan(choice.on_card(xt), bank.len())
         };
         let _s = crate::prof::scope("moe.tiles");
-        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], &plan, cores)?, plan.counts()))
+        Some((super::moe_tiles_gpu::experts(xt.clone(), [g, u, d], bank.act(), &plan, cores)?, plan.counts()))
     }
     /// The layer as the host routes it.
-    fn host(bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
-        let logits = super::linear2(router, xt.clone());
-        let n = logits.dims()[1];
-        let routing = super::moe::route_logits(logits, n, k, norm);
+    fn host(bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>) -> Tensor<2> {
+        let routing = choice.read(xt, bank.len());
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
         let execs: Vec<_> = active.iter().map(|(e, _)| bank.get(*e).expect("the row is whole")).collect();
         prompt_rows(Some(bank), xt, &active, &execs)
     }
     /// Arm 0 routes on the host; the others are the tiles' levels.
-    fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<(super::launch::Config, f64)> {
+    fn race(t: &Timer<'_>, arms: &[u32], bank: &RowBank, choice: Choice<'_>, xt: &Tensor<2>) -> Option<(super::launch::Config, f64)> {
         race_prompt(t, &bank.device, arms, "a prompt's experts routed by the host, or on the card by tiles", &|a| {
-            Cores::of(a).and_then(|cores| card(bank, router, xt, k, norm, cores)).map_or_else(|| host(bank, router, xt, k, norm), |y| y.0)
+            Cores::of(a).and_then(|cores| card(bank, choice, xt, cores)).map_or_else(|| host(bank, choice, xt), |y| y.0)
         })
     }
     let level = tiles_level(bank);
@@ -311,12 +319,16 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
     let banks = bank.native()?;
     let [tokens, hidden] = xt.dims();
     if crate::flex::switches::half_prefill_forced() {
-        return card(bank, router, xt, k, norm, Cores::of(level)?);
+        return card(bank, choice, xt, Cores::of(level)?);
     }
     let arms: Vec<u32> = (0..=level).rev().collect();
-    let shape = prompt_shape("moe-prompt-route-v2", bank, banks, tokens, k, level);
-    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, router, xt, k, norm), || {
-        let (bank, router, device, arms) = (Arc::downgrade(bank), router.clone(), bank.device.clone(), arms.clone());
+    let k = choice.k();
+    // A made choice costs neither arm a router.
+    let kernel = if matches!(choice, Choice::Made(_)) { "moe-prompt-made-v1" } else { "moe-prompt-route-v2" };
+    let shape = prompt_shape(kernel, bank, banks, tokens, k, level);
+    let (c, _) = super::launch::pick(&shape, || [level, 0, 0], &|t| race(t, &arms, bank, choice, xt), || {
+        let router = if let Choice::Router { router, renorm, .. } = choice { Some((router.clone(), renorm)) } else { None };
+        let (bank, device, arms) = (Arc::downgrade(bank), bank.device.clone(), arms.clone());
         Later {
             bytes: (tokens * k * (3 * banks[0].out() + 3 * hidden) * 4) as u64,
             long: false,
@@ -331,11 +343,33 @@ fn prompt_on_card(bank: &Arc<RowBank>, router: &burn::nn::Linear, xt: &Tensor<2>
                     })
                     .collect();
                 let xt = Tensor::from_data(TensorData::new(v, [tokens, hidden]), (&device, crate::backend::float_dtype(&device)));
-                race(t, &arms, &bank, &router, &xt, k, norm)
+                let made = made_up(tokens, bank.len(), k, tokens, &device);
+                let choice = router.as_ref().map_or(Choice::Made(&made), |(router, renorm)| Choice::Router { router, k, renorm: *renorm });
+                race(t, &arms, &bank, choice, &xt)
             }),
         }
     });
-    card(bank, router, xt, k, norm, Cores::of(c[0])?)
+    card(bank, choice, xt, Cores::of(c[0])?)
+}
+
+/// A choice for `rows` rows that no router made, spread over `n` experts: what
+/// a layer that follows another's is timed with.
+pub(crate) fn made_up(rows: usize, n: usize, k: usize, seed: usize, device: &Device) -> Tensor<2> {
+    let k = k.min(n);
+    let v: Vec<f32> = (0..rows)
+        .flat_map(|r| {
+            let from = seed.wrapping_add(r).wrapping_mul(2_654_435_761) >> 7;
+            let weight = 1.0 / mummu_num::f32_from_usize(k);
+            (0..k).map(move |_| weight).chain((0..k).map(move |s| mummu_num::f32_from_usize((from + s) % n)))
+        })
+        .collect();
+    Tensor::from_data(TensorData::new(v, [rows, 2 * k]), (device, DType::F32))
+}
+
+/// The activation `homes`, experts of one row, have in common.
+fn act_of(homes: &[Arc<dyn ExpertExec>]) -> Result<Activation, String> {
+    let act = homes.first().and_then(|h| h.act()).ok_or("an expert without a gate cannot be copied to a device")?;
+    if homes.iter().all(|h| h.act() == Some(act)) { Ok(act) } else { Err("experts of one row differ in their gates' activation".into()) }
 }
 
 /// One routed expert of a layer call: its index and `(rows, weights)`.
@@ -528,7 +562,7 @@ impl ExpertPool {
             w
         });
         let (gate, up, down) = (put(0)?, put(1)?, put(2)?);
-        let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, bank.device.clone(), home.tier(), home.device_bytes());
+        let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: bank.act }, bank.device.clone(), home.tier(), home.device_bytes());
         x.sites = Arc::new(guard);
         Ok(Arc::new(x))
     }
@@ -544,6 +578,7 @@ impl ExpertPool {
         }
         let homes: Vec<Arc<dyn ExpertExec>> = experts.iter().map(|&e| self.home(layer, usize::from(e))).collect();
         let bytes = homes.iter().map(|h| h.device_bytes()).sum();
+        let act = act_of(&homes)?;
         let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>().filter(|_| super::kquant::supported(device));
         if let Some(sites) = sites {
             // Every slot's sites, freed with the last executor.
@@ -557,13 +592,13 @@ impl ExpertPool {
                 .zip(d)
                 .zip(&homes)
                 .map(|(((gate, up), down), h)| {
-                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
+                    let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act }, device.clone(), h.tier(), h.device_bytes());
                     x.sites = Arc::clone(&guard);
                     Arc::new(x) as Arc<dyn ExpertExec>
                 })
                 .collect();
             let table = crate::backend::persistent(device, || table_of(&slot_of, device));
-            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), banks: Some([gb, ub, db]), bytes });
+            return Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: Some(table), banks: Some([gb, ub, db]), act, bytes });
         }
         let slots = homes
             .iter()
@@ -574,7 +609,7 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Device::sync(device).map_err(|e| format!("the upload did not land: {e:?}"))?;
-        Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, bytes })
+        Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, act, bytes })
     }
 
     /// Copies of the experts `which` of `layer` on `device` for one batch of
@@ -586,6 +621,7 @@ impl ExpertPool {
             return None;
         }
         let homes: Vec<Arc<dyn ExpertExec>> = which.iter().map(|&e| self.home(layer, e)).collect();
+        let act = act_of(&homes).ok()?;
         let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>()?;
         if !sites.iter().flatten().all(|s| s.is_native()) {
             return None;
@@ -613,12 +649,12 @@ impl ExpertPool {
             let mut slots = Vec::with_capacity(part.len());
             for (((((e, h), _), gate), up), down) in part.iter().zip(g).zip(u).zip(d) {
                 slot_of[*e] = u16::try_from(slots.len()).ok();
-                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act: crate::nn::Activation::Silu }, device.clone(), h.tier(), h.device_bytes());
+                let mut x = DeviceExpert::new(ExpertWeights { gate, up, down, act }, device.clone(), h.tier(), h.device_bytes());
                 x.sites = Arc::clone(&guard);
                 slots.push(Arc::new(x) as Arc<dyn ExpertExec>);
             }
             let bytes = part.iter().map(|((_, h), _)| h.device_bytes()).sum();
-            Some(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: Some([gb, ub, db]), bytes })
+            Some(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: Some([gb, ub, db]), act, bytes })
         }))
     }
 
@@ -644,9 +680,9 @@ impl ExpertPool {
 
     /// [`prompt_on_card`] for `layer`, its use of the row noted for
     /// [`Self::take_uses`].
-    pub(super) fn run_prompt_on_card(&self, layer: usize, router: &burn::nn::Linear, xt: &Tensor<2>, k: usize, norm: bool) -> Option<Tensor<2>> {
+    pub(super) fn run_prompt_on_card(&self, layer: usize, choice: Choice<'_>, xt: &Tensor<2>) -> Option<Tensor<2>> {
         let bank = self.bank(layer)?;
-        let (y, counts) = prompt_on_card(&bank, router, xt, k, norm)?;
+        let (y, counts) = prompt_on_card(&bank, choice, xt)?;
         let mut seen = self.card_uses.lock().unwrap_or_else(PoisonError::into_inner);
         let tokens = xt.dims()[0] as u64;
         // One small buffer per row, however many prompts pass before somebody
@@ -699,7 +735,7 @@ impl ExpertPool {
                     route[k + i] = mummu_num::f32_from_usize(bank.slot(*e).expect("resident"));
                 }
                 let route = Tensor::<2>::from_data(TensorData::new(route, [1, 2 * k]), (&bank.device, burn::tensor::DType::F32));
-                super::kquant_gpu::moe_swiglu(g, u, d, x.clone(), &route, k)
+                super::kquant_gpu::moe_swiglu(g, u, d, bank.act(), x.clone(), &route, k)
             }
             _ => None,
         };
@@ -864,13 +900,14 @@ mod tests {
         let xt = fill(tokens, hidden, 37) / 20.0;
         let read = |t: Tensor<2>| t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
 
+        let choice = Choice::Router { router: &router, k, renorm: true };
         let routing = crate::nn::moe::softmax_route(&router, xt.clone(), n, k, true);
         let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
         let execs: Vec<_> = active.iter().map(|(e, _)| pool.get(0, *e)).collect();
         let want = read(ExpertPool::run_each_resident(&xt, &active, &execs));
         let peak = want.iter().fold(0f32, |a, v| a.max(v.abs()));
         let uses: Vec<u64> = routing.per_expert.iter().map(|r| r.0.len() as u64).collect();
-        assert!(pool.run_prompt_on_card(0, &router, &xt, k, true).is_none(), "tiles round, and nobody allowed it");
+        assert!(pool.run_prompt_on_card(0, choice, &xt).is_none(), "tiles round, and nobody allowed it");
         let _ = pool.take_uses();
 
         let p = Arc::new(crate::flex::switches::Profile::default());
@@ -881,7 +918,7 @@ mod tests {
                 let worst = want.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
                 assert!(peak > 0.0 && worst <= 4e-3 * peak, "{what}: {worst} of {peak}");
             };
-            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, &router, &xt, k, true));
+            let judged = || crate::flex::switches::judged(|| pool.run_prompt_on_card(0, choice, &xt));
             for _ in 0..2 {
                 close(read(judged().expect("a whole row of tiles")), "routed on the card");
             }
@@ -891,7 +928,7 @@ mod tests {
             close(read(crate::flex::switches::judged(|| pool.run_layer(0, xt.clone(), &routing))), "routed by the host");
             assert_eq!(pool.take_uses().0[0], uses);
             // Whichever wins the race.
-            let y = pool.run_routed_device(0, &router, xt.clone(), k, true, false, &|x| pool.run_layer(0, x, &routing));
+            let y = pool.run_routed_device(0, choice, xt.clone(), false, &|x| pool.run_layer(0, x, &routing));
             close(read(y), "raced");
         });
     }

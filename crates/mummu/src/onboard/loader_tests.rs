@@ -684,9 +684,19 @@ fn a_checkpoints_settings_are_honoured_or_refused() {
         let e = why(more);
         assert!(e.contains(says), "{more}: {e}");
     }
-    // Experts have one gate.
-    let e = why(r#", "hidden_act": "gelu""#);
-    assert!(e.contains("gelu") && e.contains("silu"), "{e}");
+    // The gate of the experts is the one it says, in the form it says.
+    for (says, act) in [("gelu", crate::nn::Activation::Gelu), ("gelu_pytorch_tanh", crate::nn::Activation::GeluTanh)] {
+        let mut want = t.clone();
+        for l in &mut want.x.layers {
+            if let FeedForward::Routed { act: a, .. } = &mut l.ffn {
+                *a = act;
+            }
+        }
+        let g = onboard_dir(&checkpoint(&t, &config(&t, &format!(r#", "hidden_act": "{says}""#))), &host()).unwrap();
+        let y = values(g.forward(&IDS, 0, &mut g.new_cache(), &host()));
+        let by = off(&y[y.len() - super::toys::VOCAB..], by_hand(&want, &IDS).last().unwrap());
+        assert!(by < 2e-4, "{says}: apart by {by}");
+    }
     // Scaled frequencies are the header's.
     let dir = checkpoint(&t, &config(&t, r#", "rope_scaling": {"type": "linear", "factor": 2.0}"#));
     let k = |s: &str| format!("{}.{s}", t.arch);
@@ -810,11 +820,22 @@ fn family_names_appear_in_the_table_only() {
 struct ByHand<'a> {
     t: &'a Toy,
     of: std::collections::HashMap<String, Vec<f64>>,
+    /// The scores each router gave, a row a token, and how many rows each
+    /// layer has read: tokens come in the same order to every layer.
+    scores: std::cell::RefCell<std::collections::HashMap<usize, Vec<Vec<f64>>>>,
+    read: std::cell::RefCell<std::collections::HashMap<usize, usize>>,
 }
 
 impl<'a> ByHand<'a> {
     fn new(t: &'a Toy) -> Self {
-        Self { t, of: stored(t).into_iter().map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect())).collect() }
+        Self { t, of: stored(t).into_iter().map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect())).collect(), scores: std::cell::RefCell::default(), read: std::cell::RefCell::default() }
+    }
+
+    /// Over the values of `t`'s file at `path`, which blocks have rounded.
+    fn of_file(t: &'a Toy, path: &Path) -> Self {
+        let f = GgufFile::open(path).unwrap();
+        let of = t.x.tensors().into_iter().map(|w| (w.name.clone(), f.read_tensor_f32(&w.name).unwrap().into_iter().map(f64::from).collect())).collect();
+        Self { of, ..Self::new(t) }
     }
 
     fn times(&self, name: &str, x: &[f64]) -> Vec<f64> {
@@ -828,9 +849,32 @@ impl<'a> ByHand<'a> {
     }
 
     /// Layer `l`'s feed-forward part: the two of four experts with the best
-    /// scores, by their shares of the two.
+    /// scores, by their shares of the two, and one every token runs. A layer
+    /// without a router takes the scores of the last one before it that has.
     fn routed(&self, l: usize, x: &[f64]) -> Vec<f64> {
-        let scores = self.times(&format!("blk.{l}.ffn_gate_inp.weight"), x);
+        let own = |l: usize| format!("blk.{l}.ffn_gate_inp.weight");
+        if self.of.contains_key(&own(l)) {
+            self.scores.borrow_mut().entry(l).or_default().push(self.times(&own(l), x));
+        }
+        let leader = (0..=l).rev().find(|&l| self.of.contains_key(&own(l))).unwrap();
+        let at = *self.read.borrow_mut().entry(l).and_modify(|n| *n += 1).or_insert(0);
+        let scores = self.scores.borrow()[&leader][at].clone();
+        let FeedForward::Routed { act, shared, .. } = self.t.x.layers[l].ffn else { panic!("a routed layer") };
+        let bent = |g: f64| match act {
+            crate::nn::Activation::Silu => g / (1.0 + (-g).exp()),
+            crate::nn::Activation::GeluTanh => 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()),
+            // erf by its series.
+            crate::nn::Activation::Gelu => {
+                let z = g / 2f64.sqrt();
+                let erf = (0..60).scan(z, |term, n| {
+                    let now = *term / f64::from(2 * n + 1);
+                    *term *= -z * z / f64::from(n + 1);
+                    Some(now)
+                });
+                0.5 * g * (1.0 + 2.0 / std::f64::consts::PI.sqrt() * erf.sum::<f64>())
+            }
+            other => panic!("no formula for {other:?}"),
+        };
         let mut best: Vec<usize> = (0..scores.len()).collect();
         best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
         best.truncate(2);
@@ -842,8 +886,14 @@ impl<'a> ByHand<'a> {
                 let one = all.len() / scores.len();
                 all[e * one..][..one].chunks(x.len()).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect()
             };
-            let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+            let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| bent(g) * u).collect();
             out.iter_mut().zip(of("down", &mid)).for_each(|(o, v)| *o += scores[e].exp() / sum * v);
+        }
+        if let Some(s) = shared {
+            let by = if s.gated { 1.0 / (1.0 + (-self.times(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), x)[0]).exp()) } else { 1.0 };
+            let of = |p: &str, x: &[f64]| self.times(&format!("blk.{l}.ffn_{p}_shexp.weight"), x);
+            let mid: Vec<f64> = of("gate", x).into_iter().zip(of("up", x)).map(|(g, u)| bent(g) * u).collect();
+            out.iter_mut().zip(of("down", &mid)).for_each(|(o, v)| *o += by * v);
         }
         out
     }
@@ -1075,16 +1125,20 @@ fn mixers_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
         }
     }
     let last = m.t.x.out_norm.unwrap();
-    xs.iter().map(|x| m.times("token_embd.weight", &m.normed(last, x))).collect()
+    let head = if m.of.contains_key("output.weight") { "output.weight" } else { "token_embd.weight" };
+    xs.iter().map(|x| m.times(head, &m.normed(last, x))).collect()
 }
 
 /// `t`'s logits at every position of `ids`, by hand.
 fn by_hand(t: &Toy, ids: &[u32]) -> Vec<Vec<f64>> {
-    let m = ByHand::new(t);
-    match t.arch {
+    worked_out(&ByHand::new(t), ids)
+}
+
+fn worked_out(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
+    match m.t.arch {
         "gemma2" | "gemma3" => m.logits(ids),
-        "gemma4" => borrowing_by_hand(&m, ids),
-        _ => mixers_by_hand(&m, ids),
+        "gemma4" => borrowing_by_hand(m, ids),
+        _ => mixers_by_hand(m, ids),
     }
 }
 
@@ -1141,7 +1195,7 @@ fn gpu_half_precision_is_what_the_numbers_say() {
         return;
     }
     let d = crate::backend::gpu_device_f16().expect("a card that computes in f16");
-    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed()] {
+    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed(), Toy::pairs(), Toy::converted()] {
         let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
         let want = by_hand(&t, &ids);
         let g = onboard_gguf(&t.file(false), &d, Options::default()).unwrap().graph;
@@ -1181,12 +1235,12 @@ fn gpu_a_model_is_what_its_numbers_say() {
 }
 
 fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
-    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed(), Toy::capped(), Toy::borrowing()] {
+    for t in [Toy::tied(), Toy::conv(), Toy::delta(), Toy::windowed(), Toy::capped(), Toy::borrowing()].into_iter().chain(Toy::shared_choices()) {
         let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
         let want = by_hand(&t, &ids);
         let same = |what: &str, at: usize, got: &[f32]| {
             let by = off(got, &want[at]);
-            assert!(by < within, "{}, {what}, position {at}: apart by {by}", t.arch);
+            assert!(by < within, "{} ({}), {what}, position {at}: apart by {by}", t.arch, t.name);
         };
         let g = onboard_gguf(&t.file(false), d, Options::default()).unwrap().graph;
         for cuts in [vec![23], vec![4, 1, 1, 1, 1, 1, 9, 5], vec![1; 23], vec![17, 2, 2, 2]] {
@@ -1213,6 +1267,299 @@ fn what_its_numbers_say(d: &burn::tensor::Device, within: f64) {
             }
         }
     }
+}
+
+/// Prompts whole and in pieces, single tokens and the fixed-shape step of one
+/// and of two sequences of `g`, against `want`, on `d`.
+fn holds(what: &str, g: &Graph, ids: &[u32], want: &[Vec<f64>], d: &Device, within: f64) {
+    let v = super::toys::VOCAB;
+    let same = |how: &str, at: usize, got: &[f32]| {
+        let by = off(got, &want[at]);
+        assert!(by < within, "{what}, {how}, position {at}: apart by {by}");
+    };
+    for cuts in [vec![ids.len()], vec![4, 1, 1, 9], vec![1; 7]] {
+        let (mut c, mut past) = (g.new_cache(), 0);
+        for n in &cuts {
+            let y = values(g.forward(&ids[past..past + n], past, &mut c, d));
+            past += n;
+            same(&format!("cut {cuts:?}"), past - 1, &y[y.len() - v..]);
+        }
+    }
+    let int = |v: Vec<usize>| {
+        let n = v.len();
+        Tensor::<1, burn::tensor::Int>::from_data(burn::tensor::TensorData::new(v.into_iter().map(|v| i32::try_from(v).unwrap()).collect::<Vec<_>>(), [n]), (d, crate::backend::int_dtype(d)))
+    };
+    for slots in [vec![5], vec![3, 9]] {
+        let mut st = g.new_static(slots.len(), 32, d);
+        for (slot, &n) in slots.iter().enumerate() {
+            let mut c = g.new_cache();
+            g.forward(&ids[..n], 0, &mut c, d);
+            g.seed_static_states(&mut st, slot, &c.states);
+        }
+        for i in 0..10 {
+            let at: Vec<usize> = slots.iter().map(|n| n + i).collect();
+            let y = values(g.step_static(&int(at.iter().map(|&a| ids[a] as usize).collect()).reshape([slots.len(), 1]), &int(at.clone()), &mut st, 32));
+            for (row, at) in y.chunks(v).zip(at) {
+                same(&format!("a step of {}", slots.len()), at, row);
+            }
+        }
+    }
+}
+
+/// Sets every native weight it visits to run as floats, and counts them.
+struct Exact<'a>(&'a mut usize);
+
+impl burn::module::ModuleVisitor for Exact<'_> {
+    fn visit_float<const D: usize>(&mut self, p: &burn::module::Param<Tensor<D>>) {
+        if let Some(s) = crate::nn::kquant::site(&p.id) {
+            s.set_mode(crate::nn::kquant::F32);
+            *self.0 += 1;
+        }
+    }
+}
+
+/// Layers that share a router, experts with another gate than `SiLU`: over
+/// native blocks on the host, whose integer kernels round what goes into
+/// them, and out of a pack at every level.
+#[test]
+fn shared_choices_are_what_the_numbers_say_in_blocks_and_packs() {
+    let _path = steady();
+    let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+    for t in Toy::shared_choices() {
+        let path = t.file(true);
+        let g = load(&path);
+        let want = worked_out(&ByHand::of_file(&t, &path), &ids);
+        holds(&format!("{} in blocks", t.name), &g, &ids, &want, &host(), 0.25);
+        // Read back to floats nothing is rounded.
+        let pool = super::moe::pool(&g).unwrap();
+        for (l, e) in (0..pool.num_layers()).flat_map(|l| (0..pool.routed_len(l)).map(move |e| (l, e))) {
+            pool.home(l, e).kquant_sites().expect("blocks").iter().for_each(|s| s.set_mode(crate::nn::kquant::F32));
+        }
+        let mut by_floats = 0;
+        for n in &g.nodes {
+            super::rehome::visit(&n.block, &mut Exact(&mut by_floats));
+        }
+        assert!(by_floats > 0);
+        holds(&format!("{} in blocks, as floats", t.name), &g, &ids, &want, &host(), 5e-4);
+        // A pack takes the table of rows a layer for a matrix: no such model
+        // runs from one, whatever its experts are.
+        if t.x.layer_rows.is_some() {
+            continue;
+        }
+        let path = t.file(false);
+        let trunk = crate::disk::trunk_layers(&GgufFile::open(&path).unwrap()).unwrap();
+        let dir = path.parent().unwrap().join("pack");
+        crate::pack::import_gguf(&path, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, trunk), |_, _, _| {}).expect("import");
+        let want = by_hand(&t, &ids);
+        for (level, within) in [(crate::pack::Precision::F32, 2e-4), (crate::pack::Precision::Q8, 0.25)] {
+            let g = crate::disk::Stored::read_pack(&dir, &host(), &|_| level).unwrap_or_else(|e| panic!("{}: {e}", t.name));
+            holds(&format!("{} packed at {level:?}", t.name), &g.graph, &ids, &want, &host(), within);
+        }
+    }
+}
+
+/// The same with experts on the card: none there, some, all; routed there or
+/// by the host; the launches of a step framed or apart; recorded or not.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_shared_choices_are_what_the_numbers_say_on_every_path() {
+    let _path = steady();
+    let d = crate::backend::cuda_device();
+    let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+    for t in [Toy::tied()].into_iter().chain(Toy::shared_choices()) {
+        let path = t.clone().endless().file(true);
+        let want = worked_out(&ByHand::of_file(&t, &path), &ids);
+        let mut stored = crate::disk::Stored::open_gguf(&path, &d).unwrap();
+        let g = &mut stored.graph;
+        g.static_on.store(true, std::sync::atomic::Ordering::Relaxed);
+        let pool = super::moe::pool(g).unwrap();
+        for on in [&[][..], &[1, 2], &[0, 1, 2, 3]] {
+            for l in 0..pool.num_layers() {
+                if on.is_empty() { pool.set_resident(l, &[], &d).map(|_| ()).unwrap() } else { pool.set_resident(l, on, &d).map(|_| ()).unwrap() }
+            }
+            for (routed, framed) in [(false, false), (true, false), (true, true)] {
+                pool.set_device_routed(routed);
+                pool.set_framed(framed);
+                // The host's share is rounded, the card's is not.
+                let within = if on.len() == 4 { 5e-2 } else { 0.25 };
+                holds(&format!("{} with {on:?} there, routed there {routed}, framed {framed}", t.name), g, &ids, &want, &d, within);
+            }
+        }
+    }
+}
+
+/// A layer without a router is taken only as the header says, and only when
+/// the layer it says chooses.
+#[test]
+fn a_layer_without_a_router_needs_one_to_follow() {
+    let block = |t: &Toy, n: u32| t.header().kv_u32(&format!("{}.expert_route_block", t.arch), n);
+    let drop_routers = |t: &Toy, of: &dyn Fn(usize) -> bool| {
+        let mut all = stored(t);
+        all.retain(|(n, ..)| !(0..8).any(|l| of(l) && *n == format!("blk.{l}.ffn_gate_inp.weight")));
+        all
+    };
+    // Without the key, or with nothing in it.
+    let mut own = Toy::tied();
+    own.x.layers = vec![own.x.layers[0]; 4];
+    let followers = |l: usize| l % 2 != 0;
+    for header in [own.header(), block(&own, 1), block(&own, 0)] {
+        refused(header, drop_routers(&own, &followers));
+    }
+    // As it should be.
+    load(&write(block(&own, 2), drop_routers(&own, &followers), false));
+    // The wrong number: a layer it says chooses has no router, or one it says
+    // follows has.
+    for n in [3, 4] {
+        let e = refused(block(&own, n), drop_routers(&own, &followers));
+        assert!(e.contains("has a router of its own"), "{n}: {e}");
+    }
+    refused(block(&own, 2), drop_routers(&own, &|l| l > 0));
+    refused(block(&own, 4), drop_routers(&own, &|_| true));
+    // The router it follows still has to choose, and among enough.
+    let t = Toy::converted();
+    let e = refused(t.header(), rewritten(&t, "blk.0.ffn_gate_inp.weight", |v, _| v.fill(0.0)));
+    not_split(&e);
+    not_split(&refused(picking(t.clone(), 4, 3).header(), stored(&picking(t, 4, 3))));
+    // A draft layer runs without the trunk.
+    let mut t = Toy::delta_routed_draft();
+    t.x.layers.push(t.x.layers[0]);
+    let e = refused(block(&t, 4), drop_routers(&t, &|l| l > 0));
+    assert!(e.contains("draft layer"), "{e}");
+    // Another count or another pick than the one it follows, which no header
+    // can say of one layer.
+    let t = Toy::pairs();
+    let path = t.file(false);
+    let f = GgufFile::open(&path).unwrap();
+    for change in [|e: &mut usize, _: &mut usize| *e = 8, |_: &mut usize, k: &mut usize| *k = 1] {
+        let mut x = Features::of(&f).unwrap();
+        let FeedForward::Routed { experts, top_k, .. } = &mut x.layers[1].ffn else { panic!("routed") };
+        change(experts, top_k);
+        let e = super::mixture::check(&x, &f).unwrap_err();
+        assert!(e.contains("by the choice of blk.0"), "{e}");
+    }
+    let mut x = Features::of(&f).unwrap();
+    x.layers[0].ffn = x.layers[3].ffn;
+    assert!(super::mixture::check(&x, &f).unwrap_err().contains("has none either"));
+}
+
+/// The gate of the experts is what the header says, whatever the family has,
+/// and the family's when it says nothing. What nobody knows is refused, not
+/// taken for something else.
+#[test]
+fn the_experts_gate_is_the_headers_or_the_familys() {
+    use crate::nn::Activation::{Gelu, GeluTanh, Silu};
+    let _path = steady();
+    let act_of = |header: crate::gguf::tests::TestGguf, t: &Toy| {
+        let x = Features::of(&GgufFile::open(&write(header, stored(t), false)).unwrap()).unwrap();
+        x.layers.iter().map(|l| if let FeedForward::Routed { act, .. } = l.ffn { act } else { panic!("routed") }).collect::<Vec<_>>()
+    };
+    // Its header is silent, its family has GELU.
+    let quiet = Toy::converted();
+    let key = "gemma3.feed_forward.activation";
+    assert_eq!(act_of(quiet.header(), &quiet), [GeluTanh; 4]);
+    for (says, act) in [("gelu_pytorch_tanh", GeluTanh), ("silu", Silu), ("gelu", Gelu)] {
+        assert_eq!(act_of(quiet.header().kv_str(key, says), &quiet), [act; 4], "{says}");
+    }
+    // The family has SiLU.
+    let t = Toy::pairs();
+    assert_eq!(act_of(t.header(), &t), [Silu; 4]);
+    assert_eq!(act_of(t.header().kv_str("qwen3.feed_forward.activation", "gelu_pytorch_tanh"), &t), [GeluTanh; 4]);
+    // Said or silent, the same answers.
+    let said = write(quiet.header().kv_str(key, "gelu_pytorch_tanh"), stored(&quiet), false);
+    assert_eq!(logits(&load(&said)), logits(&load(&quiet.file(false))));
+    for (t, key) in [(quiet, key), (t, "qwen3.feed_forward.activation")] {
+        for unknown in ["relu", "", "GELU", "gelu_pytorch"] {
+            let e = refused(t.header().kv_str(key, unknown), stored(&t));
+            assert!(e.contains(&format!("{unknown:?}")), "{unknown}: {e}");
+        }
+        assert!(refused(t.header().kv_u32(key, 3), stored(&t)).contains("names no activation"));
+    }
+}
+
+/// A converted model against the converter's own numbers: `MUMMU_SPLIT_GGUF`,
+/// and beside it `<name>.reference.json` with `ids` and, a position, the
+/// likeliest next tokens with their log-probabilities. On the processor, on
+/// the card, and with every other part and half of the experts there; as one
+/// prompt and token by token; as the file is run, and with its blocks read as
+/// floats, which rounds nothing.
+#[test]
+#[ignore = "needs a converted model and its reference"]
+fn a_converted_model_is_what_its_converter_says() {
+    use super::rehome;
+    let path = std::path::PathBuf::from(std::env::var_os("MUMMU_SPLIT_GGUF").expect("MUMMU_SPLIT_GGUF"));
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path.with_extension("reference.json")).unwrap()).unwrap();
+    let ids: Vec<u32> = json["ids"].as_array().unwrap().iter().map(|v| u32::try_from(v.as_u64().unwrap()).unwrap()).collect();
+    let top: Vec<Vec<(usize, f64)>> = json["top8_next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_array().unwrap().iter().map(|e| (usize::try_from(e[0].as_u64().unwrap()).unwrap(), e[1].as_f64().unwrap())).collect())
+        .collect();
+    assert_eq!(ids.len(), top.len());
+    let mut worst_exact = 0f64;
+    let mut told = |what: &str, exact: bool, rows: &[Vec<f32>]| {
+        let (mut most, mut at, mut sum, mut n, mut first) = (0f64, 0, 0f64, 0usize, 0usize);
+        for (p, (row, want)) in rows.iter().zip(&top).enumerate() {
+            assert!(row.iter().all(|v| v.is_finite()), "{what}: position {p}");
+            let peak = row.iter().copied().fold(f32::MIN, f32::max);
+            let all = row.iter().map(|v| f64::from(v - peak).exp()).sum::<f64>().ln();
+            first += usize::from(row[want[0].0].to_bits() == peak.to_bits());
+            for &(id, lp) in want {
+                let by = (f64::from(row[id] - peak) - all - lp).abs();
+                if by > most {
+                    (most, at) = (by, p);
+                }
+                sum += by;
+                n += 1;
+            }
+        }
+        println!("{what}, {}: most {most:.2e} (position {at}), mean {:.2e}, first choices {first} of {}", if exact { "as floats" } else { "as stored" }, sum / n as f64, rows.len());
+        if exact {
+            worst_exact = worst_exact.max(most);
+        }
+    };
+    let mut devices = vec!["processor"];
+    if crate::backend::inventory().has_gpu() {
+        devices.extend(["card", "both"]);
+    }
+    for on in devices {
+        #[cfg(feature = "cuda")]
+        let card = crate::backend::cuda_device;
+        #[cfg(not(feature = "cuda"))]
+        let card = crate::backend::gpu_device;
+        let d = if on == "processor" { host() } else { card() };
+        for exact in [false, true] {
+            let made = || onboard_gguf(&path, &host(), Options::default()).unwrap().graph;
+            let mut g = if exact { crate::import::with_float_load(made) } else { made() };
+            let pool = super::moe::pool(&g).unwrap();
+            let (parts, mut copies) = (rehome::parts(&g), rehome::Copies::default());
+            let mut away = Vec::new();
+            if on != "processor" {
+                for (i, p) in parts.iter().enumerate() {
+                    if on == "card" || i % 2 == 0 {
+                        away.push(rehome::send(&mut g, p, &d, &mut copies).expect("it fits"));
+                    } else {
+                        rehome::run_on(&mut g, p, &host());
+                    }
+                }
+                for l in 0..pool.num_layers() {
+                    let n = u16::try_from(pool.routed_len(l)).unwrap();
+                    let there: Vec<u16> = (0..n).filter(|e| on == "card" || (usize::from(*e) + l) % 2 == 0).collect();
+                    pool.set_resident(l, &there, &d).expect("they fit");
+                }
+            }
+            // All rows of one prompt, then a token at a time.
+            let _all = crate::models::AllRows::enter();
+            let whole = values(g.forward(&ids, 0, &mut g.new_cache(), &d));
+            let vocab = whole.len() / ids.len();
+            told(&format!("{on}, one prompt"), exact, &whole.chunks(vocab).map(<[f32]>::to_vec).collect::<Vec<_>>());
+            let mut c = g.new_cache();
+            let one: Vec<Vec<f32>> = ids.iter().enumerate().map(|(p, id)| values(g.forward(&[*id], p, &mut c, &d))).collect();
+            told(&format!("{on}, token by token"), exact, &one);
+        }
+    }
+    println!("worst of the runs that round nothing: {worst_exact:.2e}");
 }
 
 /// The header's own stop token, and every control token that says it ends a

@@ -170,15 +170,17 @@ impl Sources {
     pub(crate) fn experts_at(&self, pool: &ExpertPool, rank: u16) -> Result<(), String> {
         let Some(x) = &self.experts else { return Ok(()) };
         for (l, e) in (0..pool.num_layers()).flat_map(|l| (0..pool.routed_len(l)).map(move |e| (l, e))) {
-            pool.swap(l, e, std::sync::Arc::new(self.expert(x, l, e, rank)?));
+            // The new one computes as the one it takes the place of.
+            let act = pool.home(l, e).act().ok_or_else(|| format!("expert ({l}, {e}) has no gate"))?;
+            pool.swap(l, e, std::sync::Arc::new(self.expert(x, l, e, act, rank)?));
         }
         Ok(())
     }
 
-    fn expert(&self, x: &Experts, row: usize, e: usize, rank: u16) -> Result<DeviceExpert, String> {
+    fn expert(&self, x: &Experts, row: usize, e: usize, act: crate::nn::Activation, rank: u16) -> Result<DeviceExpert, String> {
         let layer = x.layer(row).ok_or_else(|| format!("the pack has no row {row} of experts"))?;
         let precision = [self.floats, Precision::Q8, Precision::Q4][usize::from(rank.min(RANKS - 1))];
-        x.load(layer, e, Tier { device: 0, precision }, &crate::backend::cpu_device())
+        x.load(layer, e, act, Tier { device: 0, precision }, &crate::backend::cpu_device())
     }
 
     /// Does the pack store experts?

@@ -564,15 +564,27 @@ pub fn moe_route(logits: Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
     Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, u32::from(norm)))
 }
 
+/// Do the grouped kernels ([`moe_swiglu`], [`super::moe_tiles_gpu`],
+/// [`super::framed_gpu::experts`]) have this activation on the gate?
+#[must_use]
+pub const fn gates(act: crate::nn::Activation) -> bool {
+    matches!(act, crate::nn::Activation::Silu | crate::nn::Activation::GeluTanh)
+}
+
 /// The routed `SwiGLU` experts of `x [t, in]` → `[t, out]` over device
 /// `route` (from [`moe_route`]): grouped gate+up, grouped down with the
 /// weighted combine fused. Three launches, no host sync. `None` on a shape
-/// mismatch.
+/// mismatch, or an activation without a kernel ([`gates`]).
 #[must_use]
-pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
+pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, act: crate::nn::Activation, x: Tensor<2>, route: &Tensor<2>, k: usize) -> Option<Tensor<2>> {
     if (gate.out, gate.inp) != (up.out, up.inp) || down.inp != gate.out || x.dims()[1] != gate.inp {
         return None;
     }
+    let gated = match act {
+        crate::nn::Activation::Silu => 3,
+        crate::nn::Activation::GeluTanh => 6,
+        _ => return None,
+    };
     let x = x.cast(burn::tensor::FloatDType::F32);
     let act = Tensor::<2>::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
         x.into_dispatch(),
@@ -582,7 +594,7 @@ pub fn moe_swiglu(gate: &GpuBank, up: &GpuBank, down: &GpuBank, x: Tensor<2>, ro
         gate.code | (up.code << 4),
         gate.out,
         k,
-        3,
+        gated,
     ));
     Some(Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_gemv(
         act.into_dispatch(),
@@ -677,7 +689,8 @@ pub trait KQuantGpuOps: Backend {
     /// Grouped GEMV over an expert bank (`w`/`w2` = every expert's blocks
     /// stacked, `[e·out, words]`) indexed by `route`'s device ids.
     /// `epi` 3: `x [t, in]` → `[t·k, out]`, slot `(i, s)` =
-    /// `silu(x_i · gate_id) ⊙ (x_i · up_id)`; `epi` 4: `x [t·k, in]` →
+    /// `silu(x_i · gate_id) ⊙ (x_i · up_id)`, 6 the same with GELU's tanh
+    /// form; `epi` 4: `x [t·k, in]` →
     /// `[t, out]`, `Σ_s weight_s · (x_(i,s) · down_id)` (the weighted
     /// combine fused, fixed slot order).
     #[allow(clippy::too_many_arguments)]
@@ -1017,7 +1030,7 @@ pub(super) mod cube_impl {
     }
 
     /// [`KQuantGpuOps::kq_moe_gemv`]: one plane per output row,
-    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 or the token for `epi` 4. A
+    /// `CUBE_POS_Y` the (token, slot) for `epi` 3 and 6 or the token for `epi` 4. A
     /// choice made over NaNs is no expert: `last` is the bank's last.
     #[cube(launch_unchecked)]
     fn kq_moe_kernel<N: Size>(
@@ -1039,7 +1052,7 @@ pub(super) mod cube_impl {
         let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
         let cy = usize::cast_from(CUBE_POS_Y);
         let kk = comptime!(k as usize);
-        if comptime!(epi == 3) {
+        if comptime!(epi != 4) {
             let token = cy / kk;
             let slot = cy % kk;
             let id = usize::cast_from(u32::min(u32::cast_from(route[token * route.stride(0) + kk + slot]), last));
@@ -1054,7 +1067,13 @@ pub(super) mod cube_impl {
             let u = plane_sum(acc2);
             let os = out.stride(0);
             if row < n_out && lane == 0 {
-                out[cy * os + row] = g / (1.0f32 + f32::exp(-g)) * u;
+                let mut a = 0.0f32;
+                if comptime!(epi == 6) {
+                    a = 0.5f32 * g * (1.0f32 + f32::tanh((g + g * g * g * 0.044_715f32) * GELU_TANH));
+                } else {
+                    a = g / (1.0f32 + f32::exp(-g));
+                }
+                out[cy * os + row] = a * u;
             }
         } else {
             let rr = cy * route.stride(0);
@@ -1471,12 +1490,12 @@ pub(super) mod cube_impl {
         let vs = if cfg_vec4(config) && k_len % 4 == 0 { 4 } else { 1 };
         let cubes = u32::try_from(n_out.div_ceil(rows as usize)).expect("rows fit u32");
         // Every expert's rows; a choice past the last is read as the last.
-        let banks = if epi == 3 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
+        let banks = if epi != 4 { &[(w, codes & 0xF), (w2, codes >> 4)][..] } else { &[(w, codes & 0xF)] };
         banks.iter().for_each(|(w, code)| check(w, *code, n_out, x));
         let last = banks.iter().map(|(w, _)| w.meta.shape()[0] / n_out).min().expect("a bank") - 1;
         let [tokens, wide] = route.meta.shape().dims::<2>();
-        // `epi` 3 answers a row per choice from one of `x` per token, 4 the reverse.
-        let (routed, xs) = if epi == 3 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
+        // `epi` 3 and 6 answer a row per choice from one of `x` per token, 4 the reverse.
+        let (routed, xs) = if epi != 4 { (rows_out.div_ceil(k), rows_out.div_ceil(k)) } else { (rows_out, rows_out * k) };
         assert!(wide >= 2 * k && tokens >= routed && x.meta.shape()[0] >= xs, "{:?} for {rows_out} rows of {k} experts", route.meta);
         // SAFETY: just checked.
         unsafe {
@@ -1636,7 +1655,7 @@ pub(super) mod cube_impl {
             let route = into_contiguous(route);
             let [m, k_len] = x.meta.shape().dims::<2>();
             let t = route.meta.shape().dims::<2>()[0];
-            let rows_out = if epi == 3 { t * k } else { t };
+            let rows_out = if epi != 4 { t * k } else { t };
             let client = x.client.clone();
             let out = empty_device::<R, f32>(client.clone(), x.device.clone(), Shape::new([rows_out, n_out]));
             let run = |config: u32| launch_moe(&x, &w, &w2, &route, &out, codes, k, epi, config);
@@ -1905,7 +1924,7 @@ mod fusion_impl {
         fn kq_moe_gemv(x: FloatTensor<Self>, w: IntTensor<Self>, w2: IntTensor<Self>, route: FloatTensor<Self>, codes: u32, n_out: usize, k: usize, epi: u32) -> FloatTensor<Self> {
             let client = x.client.clone();
             let t = route.shape[0];
-            let rows = if epi == 3 { t * k } else { t };
+            let rows = if epi != 4 { t * k } else { t };
             let stream = StreamId::current();
             let o = TensorIr::uninit(client.create_empty_handle(), Shape::new([rows, n_out]), DType::F32);
             let desc = CustomOpIr::new("mummu_moe_gemv", &[x.into_ir(), w.into_ir(), w2.into_ir(), route.into_ir()], &[o]);
@@ -2242,7 +2261,22 @@ pub(crate) mod tests {
             }
             let xs: Vec<f32> = (0..hidden).map(|i| ((i * 13 % 37) as f32 - 18.0) / 18.0).collect();
             let x = Tensor::<2>::from_data(TensorData::new(xs, [1, hidden]), &device);
-            let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+            // The same in f64 over the file's numbers.
+            let xh: Vec<f64> = (0..hidden).map(|i| (f64::from((i * 13 % 37) as f32) - 18.0) / 18.0).collect();
+            let times = |w: &KQuantWeight, x: &[f64]| -> Vec<f64> { w.dequantize_out_in().chunks(x.len()).map(|r| r.iter().zip(x).map(|(a, b)| f64::from(*a) * b).sum()).collect() };
+            for act in [crate::nn::Activation::Silu, crate::nn::Activation::GeluTanh] {
+                let got: Vec<f32> = moe_swiglu(&gb, &ub, &db, act, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
+                let mut want = vec![0f64; hidden];
+                for (j, &i) in top.iter().enumerate() {
+                    let bent = |g: f64| if act == crate::nn::Activation::Silu { g / (1.0 + (-g).exp()) } else { 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()) };
+                    let mid: Vec<f64> = times(&gates[i], &xh).into_iter().zip(times(&ups[i], &xh)).map(|(g, u)| bent(g) * u).collect();
+                    want.iter_mut().zip(times(&downs[i], &mid)).for_each(|(w, v)| *w += f64::from(rv[j]) * v);
+                }
+                let scale = want.iter().fold(1f64, |m, v| m.max(v.abs()));
+                assert!(want.iter().zip(&got).all(|(a, b)| (a - f64::from(*b)).abs() <= 2e-4 * scale), "{act:?} by the numbers");
+            }
+            assert!(moe_swiglu(&gb, &ub, &db, crate::nn::Activation::Gelu, x.clone(), &route, k).is_none(), "the exact form has no kernel");
+            let y: Vec<f32> = moe_swiglu(&gb, &ub, &db, crate::nn::Activation::Silu, x.clone(), &route, k).unwrap().into_data().convert::<f32>().try_into_vec().unwrap();
             let mut want = vec![0f32; hidden];
             for (j, &i) in top.iter().enumerate() {
                 let act = g[i].swiglu(&u[i], x.clone(), crate::nn::Activation::Silu).unwrap();

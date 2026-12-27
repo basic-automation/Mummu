@@ -4,7 +4,9 @@
 //!
 //! Every layer, a draft layer too, needs a router that picks at most half of
 //! its experts for each token, and what it picks must be at least as wide as
-//! the experts every token runs beside them. Mixtures trained with layers
+//! the experts every token runs beside them. Layers in a row may share one
+//! router when the header says so (`expert_route_block`): the first of them
+//! has it, the others run the experts it chose. Mixtures trained with layers
 //! without a router ahead of the routed ones are refused as well.
 //!
 //! The router itself is read when the graph is built ([`check_router`]): one
@@ -14,7 +16,7 @@
 //! text shows only in what runs ([`crate::nn::ExpertPool::take_hits`]), and
 //! nothing here looks for one.
 
-use super::features::{Features, FeedForward};
+use super::features::{Chosen, Features, FeedForward};
 use crate::gguf::{GgufFile, GgufValue};
 
 /// The refusal of `whose` model, which `why`.
@@ -50,7 +52,19 @@ pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
             .map(|s| format!("every token runs {} neurons of blk.{l}, its router picks only {}", s.width, top_k * width)),
         FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
     });
-    whole.map_or(Ok(()), |why| Err(dense(&named(f), &why)))
+    whole.map_or_else(|| x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f))), |why| Err(dense(&named(f), &why)))
+}
+
+/// A layer without a router runs the choice of one that has one, over as
+/// many experts, of which as many are picked.
+fn follows(x: &Features, l: usize, ffn: FeedForward) -> Result<(), String> {
+    let FeedForward::Routed { by: Chosen::Block { leader }, experts, top_k, .. } = ffn else { return Ok(()) };
+    match x.blocks().find(|(i, _)| *i == leader).map(|(_, layer)| layer.ffn) {
+        Some(FeedForward::Routed { by: Chosen::Router(_), experts: n, top_k: k, .. }) if leader < l => {
+            if (n, k) == (experts, top_k) { Ok(()) } else { Err(format!("blk.{l} runs {top_k} of {experts} experts by the choice of blk.{leader}, which picks {k} of {n}")) }
+        }
+        _ => Err(format!("blk.{l} has no router, and blk.{leader}, whose choice it would run, has none either")),
+    }
 }
 
 /// Can the router of `blk.{l}` in `whose` model choose? `rows`: its matrix, a
