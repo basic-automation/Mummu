@@ -66,11 +66,30 @@ pub fn read_npy_i32(path: &std::path::Path) -> Result<Vec<i32>, String> {
     Ok(b[start + len..].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-/// `count` passages of `seq` tokens, BOS (`bos`) first, from all over `ids`.
+/// `count` passages of `seq` tokens from all over `ids`, `bos` first when
+/// the family starts its texts with one.
 #[must_use]
-pub fn passages(ids: &[i32], seq: usize, count: usize, bos: i32, rng: &mut Rng) -> Vec<Vec<i32>> {
-    let runs = ids.len() / (seq - 1);
-    rng.order(runs).into_iter().take(count).map(|r| std::iter::once(bos).chain(ids[r * (seq - 1)..(r + 1) * (seq - 1)].iter().copied()).collect()).collect()
+pub fn passages(ids: &[i32], seq: usize, count: usize, bos: Option<i32>, rng: &mut Rng) -> Vec<Vec<i32>> {
+    let body = seq - usize::from(bos.is_some());
+    let runs = ids.len() / body;
+    rng.order(runs).into_iter().take(count).map(|r| bos.into_iter().chain(ids[r * body..(r + 1) * body].iter().copied()).collect()).collect()
+}
+
+/// Write token ids as a `.npy` file of little-endian int32.
+///
+/// # Errors
+/// The file cannot be written.
+pub fn write_npy_i32(path: &std::path::Path, ids: &[i32]) -> Result<(), String> {
+    let mut header = format!("{{'descr': '<i4', 'fortran_order': False, 'shape': ({},), }}", ids.len());
+    while (10 + header.len() + 1) % 64 != 0 {
+        header.push(' ');
+    }
+    header.push('\n');
+    let mut b = b"\x93NUMPY\x01\x00".to_vec();
+    b.extend_from_slice(&(header.len() as u16).to_le_bytes());
+    b.extend_from_slice(header.as_bytes());
+    b.extend(ids.iter().flat_map(|v| v.to_le_bytes()));
+    std::fs::write(path, b).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Write `ts` as raw little-endian f32, `<dir>/<prefix>.<i>.bin` each.

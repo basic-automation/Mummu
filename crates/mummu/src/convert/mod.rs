@@ -41,18 +41,33 @@ pub struct Plan {
     pub splines: bool,
 }
 
+impl Plan {
+    /// The plan for feed-forward parts of `inter` neurons: 16 experts of a
+    /// width that is a multiple of 16, and an always-on part of at least an
+    /// eighth of the neurons.
+    #[must_use]
+    pub fn for_width(inter: usize) -> Self {
+        let experts = 16;
+        let mut core = (inter / 8).next_multiple_of(16);
+        while (inter - core) % (experts * 16) != 0 {
+            core += 16;
+        }
+        Self { experts, core, ..Self::default() }
+    }
+}
+
 impl Default for Plan {
     fn default() -> Self {
         Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3, splines: true }
     }
 }
 
-/// The experts of `m`, grouped along spline paths, from text `ids` (BOS is `bos`):
+/// The experts of `m`, grouped along spline paths, from text `ids`:
 /// `group[layer][neuron]`, an expert or [`group::ALWAYS`].
 #[must_use]
-pub fn split(m: &teacher::Gemma, ids: &[i32], bos: i32, plan: &Plan, device: &Device) -> Vec<Vec<i32>> {
+pub fn split(m: &teacher::Teacher, ids: &[i32], plan: &Plan, device: &Device) -> Vec<Vec<i32>> {
     let t0 = std::time::Instant::now();
-    let runs = util::passages(ids, plan.seq, plan.passages, bos, &mut util::Rng::new(plan.seed));
+    let runs = util::passages(ids, plan.seq, plan.passages, m.bos, &mut util::Rng::new(plan.seed));
     let t = trace::trace(m, &runs, plan.at, plan.seed + 1);
     eprintln!("traced {} layers x {} neurons, {} tokens fitted, {} held out, {:.0}s", t.layers, t.inter, t.fit_tokens, t.held_tokens, t0.elapsed().as_secs_f32());
     if !plan.splines {

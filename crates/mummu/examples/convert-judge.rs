@@ -5,13 +5,13 @@
 //! `IDS=<json>` checks the prompt tokens against another tokenizer's.
 use std::path::Path;
 
-use mummu::convert::{judge, teacher::Gemma, train};
+use mummu::convert::{judge, teacher::Teacher, train};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dev = mummu::backend::cuda_device();
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
-    let m = Gemma::open(&f, &dev).unwrap();
+    let m = Teacher::open(&f, &dev).unwrap();
     let sets = judge::read_sets(Path::new(&a[2])).unwrap();
     let asker = judge::Asker::new(&f).unwrap();
     if let Ok(p) = std::env::var("IDS") {

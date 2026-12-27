@@ -8,7 +8,7 @@
 use burn::tensor::{Tensor, activation};
 
 use super::group::ALWAYS;
-use super::teacher::{Gemma, Watch};
+use super::teacher::{Teacher, Watch};
 use super::util::{host, ints, tensor};
 
 /// The split model's own weights, on the plain (non-autodiff) device.
@@ -33,7 +33,7 @@ impl Moe {
     /// Split `m`'s feed-forward weights by `group`; each expert's down weights
     /// start multiplied by `k`, so the start is a plain sum of the chosen experts.
     #[must_use]
-    pub fn new(m: &Gemma, group: &[Vec<i32>], experts: usize, k: usize, block: usize) -> Self {
+    pub fn new(m: &Teacher, group: &[Vec<i32>], experts: usize, k: usize, block: usize) -> Self {
         let dev = &m.device;
         let weights = group
             .iter()
@@ -84,6 +84,7 @@ impl Moe {
 /// The split model's feed-forward part on one forward pass: its weights (on
 /// whatever device the pass runs), and the last router choice.
 struct Pass<'a> {
+    act: super::teacher::Act,
     w: &'a [Vec<Tensor<3>>],
     routers: &'a [Tensor<2>],
     k: usize,
@@ -97,7 +98,8 @@ impl Pass<'_> {
     fn ffn(&mut self, l: usize, x: Tensor<3>) -> Tensor<3> {
         let [n, t, d] = x.dims();
         let w = &self.w[l];
-        let act = |a: Tensor<3>| crate::nn::Activation::GeluTanh.apply(a);
+        let gate = self.act;
+        let act = |a: Tensor<3>| gate.apply(a);
         let lin = |x: &Tensor<3>, m: &Tensor<3>| x.clone().matmul(m.clone().squeeze_dim::<2>(0).transpose().unsqueeze());
         let core = (act(lin(&x, &w[0])) * lin(&x, &w[1])).matmul(w[2].clone().squeeze_dim::<2>(0).transpose().unsqueeze());
         if l % self.block == 0 {
@@ -208,11 +210,11 @@ impl Moe {
 /// Log-probabilities of the next token after `ids` (BOS first), from the
 /// split model: only the chosen experts reach the output.
 #[must_use]
-pub fn next_logprobs(m: &Gemma, moe: &Moe, ids: &[i32]) -> Vec<f32> {
+pub fn next_logprobs(m: &Teacher, moe: &Moe, ids: &[i32]) -> Vec<f32> {
     let t = ids.len();
     let dev = &m.device;
     let w: Vec<Vec<Tensor<3>>> = moe.weights.iter().map(|w| w.to_vec()).collect();
-    let mut pass = Pass { w: &w, routers: &moe.routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+    let mut pass = Pass { act: m.act, w: &w, routers: &moe.routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
     let mut x = m.embed(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], dev));
     for l in 0..m.layers() {
         x = m.layer(l, x, |h| pass.ffn(l, h));
@@ -222,7 +224,7 @@ pub fn next_logprobs(m: &Gemma, moe: &Moe, ids: &[i32]) -> Vec<f32> {
 
 /// The same from the whole model.
 #[must_use]
-pub fn whole_logprobs(m: &Gemma, ids: &[i32]) -> Vec<f32> {
+pub fn whole_logprobs(m: &Teacher, ids: &[i32]) -> Vec<f32> {
     struct Quiet;
     impl Watch for Quiet {}
     let t = ids.len();
@@ -240,7 +242,7 @@ pub struct Step {
 
 /// One step on `batch` (each passage BOS first): the whole model `m` (plain
 /// device) teaches; `ad` is the same model opened on `m.device.autodiff()`.
-pub fn step(m: &Gemma, ad: &Gemma, moe: &mut Moe, adam: &mut Adam, batch: &[Vec<i32>], s: &Schedule) -> Step {
+pub fn step(m: &Teacher, ad: &Teacher, moe: &mut Moe, adam: &mut Adam, batch: &[Vec<i32>], s: &Schedule) -> Step {
     let dev = &m.device;
     let addev = &ad.device;
     let params = moe.params();
@@ -258,7 +260,7 @@ pub fn step(m: &Gemma, ad: &Gemma, moe: &mut Moe, adam: &mut Adam, batch: &[Vec<
         let per = 6;
         let w: Vec<Vec<Tensor<3>>> = leaves[..leaves.len() - n_router].chunks(per).map(<[Tensor<3>]>::to_vec).collect();
         let routers: Vec<Tensor<2>> = leaves[leaves.len() - n_router..].iter().map(|r| r.clone().squeeze_dim(0)).collect();
-        let mut pass = Pass { w: &w, routers: &routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+        let mut pass = Pass { act: m.act, w: &w, routers: &routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
         let ids_ad = ints(seq.iter().map(|&i| i64::from(i)).collect(), [1, t], addev);
         let mut x = ad.embed(&ids_ad);
         let mut shape = Tensor::<1>::zeros([1], addev);
@@ -331,13 +333,14 @@ pub fn step(m: &Gemma, ad: &Gemma, moe: &mut Moe, adam: &mut Adam, batch: &[Vec<
 
 /// Start each router from a least-squares fit of the log-size of every
 /// path's output summed over its block, on `runs`.
-pub fn fit_router(m: &Gemma, moe: &mut Moe, runs: &[Vec<i32>]) {
+pub fn fit_router(m: &Teacher, moe: &mut Moe, runs: &[Vec<i32>]) {
     let (layers, d, e, b) = (m.layers(), m.width, moe.experts, moe.block);
     let blocks = layers.div_ceil(b);
     let mut ata = vec![vec![0.0f64; d * d]; blocks];
     let mut aty = vec![vec![0.0f64; d * e]; blocks];
     struct Look<'a> {
         moe: &'a Moe,
+        act: super::teacher::Act,
         b: usize,
         xs: Vec<Vec<f32>>,
         give: Option<Tensor<2>>,
@@ -353,7 +356,7 @@ pub fn fit_router(m: &Gemma, moe: &mut Moe, runs: &[Vec<i32>]) {
             }
             let w = &self.moe.weights[l];
             let x3 = xs.unsqueeze::<3>();
-            let h = crate::nn::Activation::GeluTanh.apply(x3.clone().matmul(w[3].clone().swap_dims(1, 2))) * x3.matmul(w[4].clone().swap_dims(1, 2));
+            let h = self.act.apply(x3.clone().matmul(w[3].clone().swap_dims(1, 2))) * x3.matmul(w[4].clone().swap_dims(1, 2));
             let norm: Tensor<2> = h.matmul(w[5].clone()).powi_scalar(2).sum_dim(2).sqrt().squeeze_dim(2).transpose(); // [t-1, e]
             self.give = Some(match self.give.take() {
                 Some(g) => g + norm,
@@ -369,7 +372,7 @@ pub fn fit_router(m: &Gemma, moe: &mut Moe, runs: &[Vec<i32>]) {
     for seq in runs {
         let t = seq.len();
         let ids = ints(seq.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device);
-        let mut look = Look { moe, b, xs: Vec::new(), give: None, ys: Vec::new() };
+        let mut look = Look { moe, act: m.act, b, xs: Vec::new(), give: None, ys: Vec::new() };
         let _ = m.body(&ids, &mut look);
         for blk in 0..blocks {
             let (x, y) = (&look.xs[blk], &look.ys[blk]);

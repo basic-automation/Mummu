@@ -3,7 +3,7 @@
 
 use burn::tensor::Tensor;
 
-use super::teacher::{Gemma, Watch};
+use super::teacher::{Teacher, Watch};
 use super::util::{Rng, host, ints};
 
 /// Patterns of every neuron (`layer * inter + i`), on tokens the splines are
@@ -46,7 +46,7 @@ impl Watch for Keep {
 /// Trace `passages` (each BOS first) through `m`, `at` random tokens of each
 /// (never the first); every fourth passage is only judged on.
 #[must_use]
-pub fn trace(m: &Gemma, passages: &[Vec<i32>], at: usize, seed: u64) -> Traced {
+pub fn trace(m: &Teacher, passages: &[Vec<i32>], at: usize, seed: u64) -> Traced {
     let (layers, inter) = (m.layers(), m.inter);
     let mut rng = Rng::new(seed);
     let mut keep = Keep { at: Vec::new(), kept: vec![Vec::new(); layers], first: vec![vec![0.0; inter]; layers] };

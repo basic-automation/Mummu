@@ -3,13 +3,13 @@
 //! read it back and compare every expert and router with the trained ones.
 use std::path::Path;
 
-use mummu::convert::{teacher::Gemma, train, util, write};
+use mummu::convert::{teacher::Teacher, train, util, write};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dev = mummu::backend::cpu_device();
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
-    let m = Gemma::open(&f, &dev).unwrap();
+    let m = Teacher::open(&f, &dev).unwrap();
     let raw = std::fs::read(&a[2]).unwrap();
     let flat: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let group: Vec<Vec<i32>> = flat.chunks(m.inter).map(<[i32]>::to_vec).collect();
@@ -19,7 +19,7 @@ fn main() {
     let mut moe = train::Moe::new(&m, &group, experts, k, block);
     moe.load(Path::new(&a[3])).unwrap();
     let out = Path::new(&a[4]);
-    write::write(&f, &moe, out).unwrap();
+    write::write(&f, &moe, m.act, out).unwrap();
     let back = mummu::gguf::GgufFile::open(out).unwrap();
     let dense = back.tensors.iter().filter(|t| t.name.ends_with(".ffn_gate.weight") || t.name.ends_with(".ffn_up.weight") || t.name.ends_with(".ffn_down.weight")).count();
     let mut worst = 0.0f32;

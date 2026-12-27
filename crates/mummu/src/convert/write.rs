@@ -90,7 +90,7 @@ fn replaced(name: &str) -> bool {
 ///
 /// # Errors
 /// The source cannot be read (a split source is refused) or `out` written.
-pub fn write(src: &GgufFile, moe: &Moe, out: &Path) -> Result<(), String> {
+pub fn write(src: &GgufFile, moe: &Moe, act: super::teacher::Act, out: &Path) -> Result<(), String> {
     if !src.shards.is_empty() {
         return Err("a split source file is not supported here".into());
     }
@@ -107,6 +107,7 @@ pub fn write(src: &GgufFile, moe: &Moe, out: &Path) -> Result<(), String> {
         (k("expert_weights_norm"), GgufValue::Bool(true)),
         (k("expert_gating_func"), GgufValue::U32(1)),
         (k("expert_route_block"), GgufValue::U32(moe.block as u32)),
+        (k("feed_forward.activation"), GgufValue::Str(act.name().into())),
     ];
     let mut meta: Vec<(String, GgufValue)> = src.metadata.iter().filter(|(n, _)| !set.iter().any(|(m, _)| m == n)).cloned().collect();
     meta.extend(set);

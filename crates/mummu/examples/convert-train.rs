@@ -7,7 +7,7 @@
 //! and keeps the best in `<out>/best/`. The finished run goes to `<out>/final/`.
 use std::path::Path;
 
-use mummu::convert::{judge, teacher::Gemma, train, util};
+use mummu::convert::{judge, teacher::Teacher, train, util};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
@@ -15,8 +15,8 @@ fn main() {
     let minutes: f32 = std::env::var("MINUTES").ok().map_or(f32::INFINITY, |v| v.parse().unwrap());
     let dev = mummu::backend::cuda_device();
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
-    let m = Gemma::open(&f, &dev).unwrap();
-    let ad = Gemma::open(&f, &dev.clone().autodiff()).unwrap();
+    let m = Teacher::open(&f, &dev).unwrap();
+    let ad = Teacher::open(&f, &dev.clone().autodiff()).unwrap();
     let raw = std::fs::read(&a[2]).unwrap();
     let flat: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let group: Vec<Vec<i32>> = flat.chunks(m.inter).map(<[i32]>::to_vec).collect();
@@ -24,10 +24,11 @@ fn main() {
     let k: usize = a.get(7).map_or(4, |v| v.parse().unwrap());
     let block: usize = a.get(8).map_or(m.layers(), |v| v.parse().unwrap());
     let experts = (*flat.iter().max().unwrap() + 1) as usize;
-    let text = util::passages(&util::read_npy_i32(Path::new(&a[3])).unwrap(), 512, 770, 2, &mut util::Rng::new(21));
-    let qa = util::passages(&util::read_npy_i32(Path::new(&a[4])).unwrap(), 512, 770, 2, &mut util::Rng::new(22));
+    let text = util::passages(&util::read_npy_i32(Path::new(&a[3])).unwrap(), 512, 770, m.bos, &mut util::Rng::new(21));
+    let qa = util::passages(&util::read_npy_i32(Path::new(&a[4])).unwrap(), 512, 770, m.bos, &mut util::Rng::new(22));
     let data: Vec<Vec<i32>> = text.into_iter().zip(qa).flat_map(|(x, y)| [x, y]).collect();
     let out = Path::new(&a[5]);
+    std::fs::create_dir_all(out).unwrap();
     let going = out.join("going");
     let mut moe = train::Moe::new(&m, &group, experts, k, block);
     let mut adam = if going.join("adam.txt").exists() {
