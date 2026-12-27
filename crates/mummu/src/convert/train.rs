@@ -5,7 +5,7 @@
 //! nothing; during training every expert is computed so its gradient exists,
 //! but only the chosen ones reach the output.
 
-use burn::tensor::{Tensor, activation};
+use burn::tensor::{DType, Tensor, activation};
 
 use super::group::ALWAYS;
 use super::teacher::{Teacher, Watch};
@@ -150,18 +150,26 @@ impl Default for Schedule {
     }
 }
 
-/// Adam's running moments, one pair a parameter.
+/// Adam's running moments, one pair a parameter, kept in bf16 when the
+/// parameters pass a gibibyte in f32 (so the larger models fit the card).
 pub struct Adam {
     m: Vec<Tensor<3>>,
     v: Vec<Tensor<3>>,
     pub step: usize,
+    kept: DType,
+}
+
+fn kept_type(p: &[Tensor<3>]) -> DType {
+    let bytes: usize = p.iter().map(|t| t.dims().iter().product::<usize>() * 4).sum();
+    if bytes > 1 << 30 { DType::BF16 } else { DType::F32 }
 }
 
 impl Adam {
     #[must_use]
     pub fn new(moe: &Moe) -> Self {
         let p = moe.params();
-        Self { m: p.iter().map(Tensor::zeros_like).collect(), v: p.iter().map(Tensor::zeros_like).collect(), step: 0 }
+        let kept = kept_type(&p);
+        Self { m: p.iter().map(|t| Tensor::zeros_like(t).cast(kept)).collect(), v: p.iter().map(|t| Tensor::zeros_like(t).cast(kept)).collect(), step: 0, kept }
     }
 }
 
@@ -183,7 +191,9 @@ impl Adam {
     pub fn load(dir: &std::path::Path, moe: &Moe) -> Result<Self, String> {
         let p = moe.params();
         let step = std::fs::read_to_string(dir.join("adam.txt")).map_err(|e| e.to_string())?.trim().parse().map_err(|e| format!("adam.txt: {e}"))?;
-        Ok(Self { m: super::util::load_list(dir, "adam.m", &p)?, v: super::util::load_list(dir, "adam.v", &p)?, step })
+        let kept = kept_type(&p);
+        let back = |v: Vec<Tensor<3>>| v.into_iter().map(|t| t.cast(kept)).collect();
+        Ok(Self { m: back(super::util::load_list(dir, "adam.m", &p)?), v: back(super::util::load_list(dir, "adam.v", &p)?), step, kept })
     }
 }
 
@@ -320,10 +330,12 @@ pub fn step(m: &Teacher, ad: &Teacher, moe: &mut Moe, adam: &mut Adam, batch: &[
     let mut new = Vec::with_capacity(n);
     for (i, (p, g)) in params.into_iter().zip(grads).enumerate() {
         let g = g * clip;
-        adam.m[i] = adam.m[i].clone() * b1 + g.clone() * (1.0 - b1);
-        adam.v[i] = adam.v[i].clone() * b2 + g.powi_scalar(2) * (1.0 - b2);
-        let mh = adam.m[i].clone() / (1.0 - b1.powi(st as i32));
-        let vh = adam.v[i].clone() / (1.0 - b2.powi(st as i32));
+        let m = adam.m[i].clone().cast(DType::F32) * b1 + g.clone() * (1.0 - b1);
+        let v = adam.v[i].clone().cast(DType::F32) * b2 + g.powi_scalar(2) * (1.0 - b2);
+        let mh = m.clone() / (1.0 - b1.powi(st as i32));
+        let vh = v.clone() / (1.0 - b2.powi(st as i32));
+        adam.m[i] = m.cast(adam.kept);
+        adam.v[i] = v.cast(adam.kept);
         let rate = if i >= n - n_router { s.router_rate } else { s.rate } * f;
         new.push(p - mh / (vh.sqrt() + eps) * rate);
     }
