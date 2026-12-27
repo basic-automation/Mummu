@@ -147,3 +147,7 @@ ash = { version = "0.38", default-features = false }
 [[example]]
 name = "convert-teacher"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-split"
+required-features = ["convert"]

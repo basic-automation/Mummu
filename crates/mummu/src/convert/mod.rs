@@ -12,3 +12,57 @@
 //! (`any-model-to-moe.md` in the Tang session notes).
 
 pub mod teacher;
+pub mod group;
+pub mod splines;
+pub mod trace;
+pub mod util;
+
+use burn::tensor::Device;
+
+/// How a model is split.
+#[derive(Debug, Clone)]
+pub struct Plan {
+    /// Experts a layer.
+    pub experts: usize,
+    /// Neurons of each layer every token runs.
+    pub core: usize,
+    /// Passages traced, tokens of each, and tokens sampled from each.
+    pub passages: usize,
+    pub seq: usize,
+    pub at: usize,
+    /// Candidates a curve may use, and the most it uses.
+    pub near: usize,
+    pub helpers: usize,
+    pub seed: u64,
+}
+
+impl Default for Plan {
+    fn default() -> Self {
+        Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3 }
+    }
+}
+
+/// The experts of `m`, grouped along spline paths, from text `ids` (BOS is `bos`):
+/// `group[layer][neuron]`, an expert or [`group::ALWAYS`].
+#[must_use]
+pub fn split(m: &teacher::Gemma, ids: &[i32], bos: i32, plan: &Plan, device: &Device) -> Vec<Vec<i32>> {
+    let t0 = std::time::Instant::now();
+    let runs = util::passages(ids, plan.seq, plan.passages, bos, &mut util::Rng::new(plan.seed));
+    let t = trace::trace(m, &runs, plan.at, plan.seed + 1);
+    eprintln!("traced {} layers x {} neurons, {} tokens fitted, {} held out, {:.0}s", t.layers, t.inter, t.fit_tokens, t.held_tokens, t0.elapsed().as_secs_f32());
+    let (g, prof) = group::by_firing(&t, plan.experts, plan.core, plan.seed + 4, device);
+    let p = splines::Patterns::new(t.fit.clone(), t.fit_tokens, t.held.clone(), t.held_tokens, device);
+    // One that fires far harder on a first token stands in for nobody.
+    let never: Vec<bool> = (0..p.n).map(|i| t.first[i] > 5.0 * p.long[i] / p.root).collect();
+    let every: Vec<usize> = (0..p.n).collect();
+    let among: Vec<usize> = every.iter().copied().filter(|&i| !never[i]).collect();
+    let near = p.near(&every, &among, plan.near);
+    let may: Vec<bool> = never.iter().map(|v| !v).collect();
+    let (shares, held) = p.fitted(&every, &near, &may, plan.helpers);
+    let mut h = held.clone();
+    h.sort_by(f32::total_cmp);
+    eprintln!("curves for {} neurons; held on other text: median {:.1}%, 90th {:.1}%, {:.0}s", p.n, 100.0 * h[h.len() / 2], 100.0 * h[h.len() * 9 / 10], t0.elapsed().as_secs_f32());
+    let g = group::by_splines(g, &prof, &near, &shares, plan.experts);
+    eprintln!("grouped in {:.0}s", t0.elapsed().as_secs_f32());
+    g
+}

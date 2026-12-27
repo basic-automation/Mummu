@@ -1,0 +1,74 @@
+//! Small pieces the conversion shares: a seeded random order, reading tensors
+//! back, token files.
+
+use burn::tensor::{Device, Int, Tensor, TensorData};
+
+/// A seeded random sequence (xorshift64*): the same choices every run.
+pub struct Rng(u64);
+
+impl Rng {
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    /// `0..n` in a random order.
+    pub fn order(&mut self, n: usize) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..n).collect();
+        for i in (1..n).rev() {
+            let j = (self.next() % (i as u64 + 1)) as usize;
+            v.swap(i, j);
+        }
+        v
+    }
+}
+
+/// A tensor's values, read back.
+#[must_use]
+pub fn host<const D: usize>(t: Tensor<D>) -> Vec<f32> {
+    t.into_data().convert::<f32>().into_vec::<f32>().expect("f32 values")
+}
+
+#[must_use]
+pub fn host_int<const D: usize>(t: Tensor<D, Int>) -> Vec<i64> {
+    t.into_data().convert::<i64>().into_vec::<i64>().expect("integer values")
+}
+
+#[must_use]
+pub fn tensor<const D: usize>(v: Vec<f32>, shape: [usize; D], device: &Device) -> Tensor<D> {
+    Tensor::from_data(TensorData::new(v, shape), device)
+}
+
+#[must_use]
+pub fn ints<const D: usize>(v: Vec<i64>, shape: [usize; D], device: &Device) -> Tensor<D, Int> {
+    Tensor::from_data(TensorData::new(v, shape), device)
+}
+
+/// Token ids from a `.npy` file of int32 (numpy's own format, version 1 or 2).
+///
+/// # Errors
+/// The file cannot be read or is not a little-endian int32 array.
+pub fn read_npy_i32(path: &std::path::Path) -> Result<Vec<i32>, String> {
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if b.len() < 10 || &b[..6] != b"\x93NUMPY" {
+        return Err(format!("{} is not a .npy file", path.display()));
+    }
+    let (len, start) = if b[6] == 1 { (u16::from_le_bytes([b[8], b[9]]) as usize, 10) } else { (u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize, 12) };
+    let header = std::str::from_utf8(&b[start..start + len]).map_err(|e| e.to_string())?;
+    if !header.contains("'<i4'") {
+        return Err(format!("{} is not little-endian int32 ({header})", path.display()));
+    }
+    Ok(b[start + len..].chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+}
+
+/// `count` passages of `seq` tokens, BOS (`bos`) first, from all over `ids`.
+#[must_use]
+pub fn passages(ids: &[i32], seq: usize, count: usize, bos: i32, rng: &mut Rng) -> Vec<Vec<i32>> {
+    let runs = ids.len() / (seq - 1);
+    rng.order(runs).into_iter().take(count).map(|r| std::iter::once(bos).chain(ids[r * (seq - 1)..(r + 1) * (seq - 1)].iter().copied()).collect()).collect()
+}
