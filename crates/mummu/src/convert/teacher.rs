@@ -267,6 +267,64 @@ impl Teacher {
         })
     }
 
+    /// The same model on the autodiff device over the same buffers (no
+    /// second copy of the weights): what the split model's gradients flow through.
+    #[must_use]
+    pub fn on_autodiff(&self) -> Self {
+        fn a<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+            Tensor::from_inner(t.clone())
+        }
+        fn o<const D: usize>(t: Option<&Tensor<D>>) -> Option<Tensor<D>> {
+            t.map(a)
+        }
+        let layers = self
+            .layers
+            .iter()
+            .map(|w| Layer {
+                attn_norm: a(&w.attn_norm),
+                mixer: match &w.mixer {
+                    Mixer::Attn(x) => Mixer::Attn(Attn {
+                        q: a(&x.q),
+                        k: a(&x.k),
+                        v: a(&x.v),
+                        o: a(&x.o),
+                        bias: x.bias.as_ref().map(|b| b.each_ref().map(a)),
+                        norms: x.norms.as_ref().map(|b| b.each_ref().map(a)),
+                        kv: x.kv,
+                        gated: x.gated,
+                        theta: x.theta,
+                        global: x.global,
+                    }),
+                    Mixer::Conv { inp, conv, out } => Mixer::Conv { inp: a(inp), conv: a(conv), out: a(out) },
+                    Mixer::Delta(d) => Mixer::Delta(Delta { qkv: a(&d.qkv), z: a(&d.z), alpha: a(&d.alpha), beta: a(&d.beta), a: a(&d.a), dt: a(&d.dt), conv: a(&d.conv), norm: a(&d.norm), out: a(&d.out) }),
+                },
+                post_attn_norm: o(w.post_attn_norm.as_ref()),
+                ffn_norm: a(&w.ffn_norm),
+                post_ffn_norm: o(w.post_ffn_norm.as_ref()),
+                ffn: Ffn { gate: a(&w.ffn.gate), up: a(&w.ffn.up), down: a(&w.ffn.down) },
+            })
+            .collect();
+        Self {
+            width: self.width,
+            inter: self.inter,
+            act: self.act,
+            bos: self.bos,
+            arch: self.arch.clone(),
+            heads: self.heads,
+            head_dim: self.head_dim,
+            rot: self.rot,
+            eps: self.eps,
+            window: self.window,
+            embed_scale: self.embed_scale,
+            embed: a(&self.embed),
+            output: o(self.output.as_ref()),
+            out_norm: a(&self.out_norm),
+            layers,
+            delta: self.delta,
+            device: self.device.clone().autodiff(),
+        }
+    }
+
     #[must_use]
     pub fn layers(&self) -> usize {
         self.layers.len()

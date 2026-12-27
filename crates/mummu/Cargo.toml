@@ -163,3 +163,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-write"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-data"
+required-features = ["convert"]

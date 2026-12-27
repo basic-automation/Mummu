@@ -74,18 +74,35 @@ impl Asker {
         Ok(a)
     }
 
-    fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
+    /// Token ids of a text, nothing added.
+    ///
+    /// # Errors
+    /// The tokenizer fails.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         Ok(self.tok.encode(text, false).map_err(|e| e.to_string())?.get_ids().to_vec())
     }
 
     /// The chat turn this family is trained on.
-    fn turn(&self, user: &str) -> String {
+    #[must_use]
+    pub fn turn(&self, user: &str) -> String {
         match self.arch.as_str() {
             a if a.starts_with("gemma") => format!("<start_of_turn>user\n{user}<end_of_turn>\n<start_of_turn>model\n"),
             "lfm2" => format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"),
             "qwen35" | "qwen3" => format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"),
             _ => format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"),
         }
+    }
+
+    /// What ends the model's turn.
+    #[must_use]
+    pub fn end(&self) -> &'static str {
+        if self.arch.starts_with("gemma") { "<end_of_turn>\n" } else { "<|im_end|>\n" }
+    }
+
+    /// The start token, if the family puts one before a text.
+    #[must_use]
+    pub const fn bos(&self) -> Option<u32> {
+        self.bos
     }
 
     /// Token ids of a question, start token first.

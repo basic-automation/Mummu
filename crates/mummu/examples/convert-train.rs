@@ -16,7 +16,7 @@ fn main() {
     let dev = mummu::backend::cuda_device();
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
     let m = Teacher::open(&f, &dev).unwrap();
-    let ad = Teacher::open(&f, &dev.clone().autodiff()).unwrap();
+    let ad = m.on_autodiff();
     let raw = std::fs::read(&a[2]).unwrap();
     let flat: Vec<i32> = raw.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let group: Vec<Vec<i32>> = flat.chunks(m.inter).map(<[i32]>::to_vec).collect();
