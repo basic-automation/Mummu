@@ -9,7 +9,7 @@ use mummu::convert::{judge, teacher::Teacher, train};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let dev = mummu::backend::cuda_device();
+    let dev = if std::env::var("DEVICE").is_ok_and(|d| d == "cpu") { mummu::backend::cpu_device() } else { mummu::backend::cuda_device() };
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
     let m = Teacher::open(&f, &dev).unwrap();
     let sets = judge::read_sets(Path::new(&a[2])).unwrap();

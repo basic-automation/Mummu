@@ -426,7 +426,11 @@ pub fn fit_router(m: &Teacher, moe: &mut Moe, runs: &[Vec<i32>]) {
                 r[j * d + i] = w[i * e + j] as f32;
             }
         }
-        moe.routers[blk] = tensor(r, [e, d], &m.device);
+        // Scaled down so the chosen experts start with almost equal weights
+        // (each then counts once, as in the whole model); the order, and so
+        // the choice, is the fit's.
+        let scale: f32 = std::env::var("ROUTER_SCALE").ok().map_or(1.0, |v| v.parse().unwrap());
+        moe.routers[blk] = tensor(r.into_iter().map(|v| v * scale).collect(), [e, d], &m.device);
     }
 }
 
