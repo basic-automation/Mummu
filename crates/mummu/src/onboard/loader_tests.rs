@@ -1562,6 +1562,8 @@ fn a_converted_model_is_what_its_converter_says() {
         }
     }
     println!("worst of the runs that round nothing: {worst_exact:.2e}");
+    // The file holds the experts in f16; its numbers are from before that.
+    assert!(worst_exact < 1e-2, "apart by {worst_exact}");
 }
 
 /// The header's own stop token, and every control token that says it ends a
