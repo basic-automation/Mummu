@@ -67,7 +67,8 @@ impl Moe {
         v
     }
 
-    fn set(&mut self, v: Vec<Tensor<3>>) {
+    /// Put back a list in the order of [`Moe::params`].
+    pub fn set(&mut self, v: Vec<Tensor<3>>) {
         let mut it = v.into_iter();
         for w in &mut self.weights {
             for t in w.iter_mut() {
@@ -160,6 +161,73 @@ impl Adam {
         let p = moe.params();
         Self { m: p.iter().map(Tensor::zeros_like).collect(), v: p.iter().map(Tensor::zeros_like).collect(), step: 0 }
     }
+}
+
+impl Adam {
+    /// Keep the moments and the step in `dir` (`adam.m.<i>.bin`, `adam.v.<i>.bin`, `adam.txt`).
+    ///
+    /// # Errors
+    /// A file cannot be written.
+    pub fn save(&self, dir: &std::path::Path) -> Result<(), String> {
+        super::util::save_list(dir, "adam.m", &self.m)?;
+        super::util::save_list(dir, "adam.v", &self.v)?;
+        std::fs::write(dir.join("adam.txt"), self.step.to_string()).map_err(|e| e.to_string())
+    }
+
+    /// Read back what [`Adam::save`] kept; the shapes come from `moe`.
+    ///
+    /// # Errors
+    /// A file is missing or the wrong size.
+    pub fn load(dir: &std::path::Path, moe: &Moe) -> Result<Self, String> {
+        let p = moe.params();
+        let step = std::fs::read_to_string(dir.join("adam.txt")).map_err(|e| e.to_string())?.trim().parse().map_err(|e| format!("adam.txt: {e}"))?;
+        Ok(Self { m: super::util::load_list(dir, "adam.m", &p)?, v: super::util::load_list(dir, "adam.v", &p)?, step })
+    }
+}
+
+impl Moe {
+    /// Keep every learned tensor in `dir` (`moe.<i>.bin`, raw f32).
+    ///
+    /// # Errors
+    /// A file cannot be written.
+    pub fn save(&self, dir: &std::path::Path) -> Result<(), String> {
+        super::util::save_list(dir, "moe", &self.params())
+    }
+
+    /// Read back what [`Moe::save`] kept into this (already split) model.
+    ///
+    /// # Errors
+    /// A file is missing or the wrong size.
+    pub fn load(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let v = super::util::load_list(dir, "moe", &self.params())?;
+        self.set(v);
+        Ok(())
+    }
+}
+
+/// Log-probabilities of the next token after `ids` (BOS first), from the
+/// split model: only the chosen experts reach the output.
+#[must_use]
+pub fn next_logprobs(m: &Gemma, moe: &Moe, ids: &[i32]) -> Vec<f32> {
+    let t = ids.len();
+    let dev = &m.device;
+    let w: Vec<Vec<Tensor<3>>> = moe.weights.iter().map(|w| w.to_vec()).collect();
+    let mut pass = Pass { w: &w, routers: &moe.routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+    let mut x = m.embed(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], dev));
+    for l in 0..m.layers() {
+        x = m.layer(l, x, |h| pass.ffn(l, h));
+    }
+    host(m.head(x.slice([0..1, t - 1..t, 0..m.width])))
+}
+
+/// The same from the whole model.
+#[must_use]
+pub fn whole_logprobs(m: &Gemma, ids: &[i32]) -> Vec<f32> {
+    struct Quiet;
+    impl Watch for Quiet {}
+    let t = ids.len();
+    let x = m.body(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device), &mut Quiet);
+    host(m.head(x.slice([0..1, t - 1..t, 0..m.width])))
 }
 
 /// What a step measured.

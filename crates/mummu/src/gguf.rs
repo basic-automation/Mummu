@@ -274,7 +274,7 @@ impl GgmlType {
     }
 
     /// Decode the on-disk type id; unknown ids are a loud error, never a guess.
-    const fn from_id(id: u32) -> Option<Self> {
+    pub(crate) const fn from_id(id: u32) -> Option<Self> {
         let ty = match id {
             0 => Self::F32,
             1 => Self::F16,

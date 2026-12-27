@@ -17,6 +17,8 @@ pub mod train;
 pub mod splines;
 pub mod trace;
 pub mod util;
+pub mod judge;
+pub mod write;
 
 use burn::tensor::Device;
 

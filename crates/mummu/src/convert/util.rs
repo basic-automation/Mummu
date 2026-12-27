@@ -72,3 +72,39 @@ pub fn passages(ids: &[i32], seq: usize, count: usize, bos: i32, rng: &mut Rng) 
     let runs = ids.len() / (seq - 1);
     rng.order(runs).into_iter().take(count).map(|r| std::iter::once(bos).chain(ids[r * (seq - 1)..(r + 1) * (seq - 1)].iter().copied()).collect()).collect()
 }
+
+/// Write `ts` as raw little-endian f32, `<dir>/<prefix>.<i>.bin` each.
+///
+/// # Errors
+/// A file cannot be written.
+pub fn save_list<const D: usize>(dir: &std::path::Path, prefix: &str, ts: &[Tensor<D>]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for (i, t) in ts.iter().enumerate() {
+        let bytes: Vec<u8> = host(t.clone()).iter().flat_map(|v| v.to_le_bytes()).collect();
+        let to = dir.join(format!("{prefix}.{i}.bin"));
+        let tmp = to.with_extension("new");
+        std::fs::write(&tmp, bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &to).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Read back [`save_list`]'s files, shaped and placed like `like`.
+///
+/// # Errors
+/// A file is missing or holds the wrong number of values.
+pub fn load_list<const D: usize>(dir: &std::path::Path, prefix: &str, like: &[Tensor<D>]) -> Result<Vec<Tensor<D>>, String> {
+    like.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let path = dir.join(format!("{prefix}.{i}.bin"));
+            let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let v: Vec<f32> = b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let dims = t.dims();
+            if v.len() != dims.iter().product::<usize>() {
+                return Err(format!("{} holds {} values, {dims:?} wanted", path.display(), v.len()));
+            }
+            Ok(tensor(v, dims, &t.device()))
+        })
+        .collect()
+}
