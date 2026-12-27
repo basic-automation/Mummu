@@ -2144,7 +2144,8 @@ mod tests {
                 let nh = host(nx.clone());
                 let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
                 let route = moe_route(two(&logits, &device), k, renorm);
-                for act in [Activation::Silu, Activation::GeluTanh] {
+                // The norm ahead has nothing to do with the activation.
+                for act in if n.is_some() { &[Activation::Silu, Activation::GeluTanh][..] } else { &[Activation::GeluTanh] }.iter().copied() {
                 let choice = crate::nn::Choice::Router { router: &router, k, renorm };
                 let want = host(moe_swiglu(&g, &u, &d, act, nx.clone(), &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));

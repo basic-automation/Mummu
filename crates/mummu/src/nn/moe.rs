@@ -605,12 +605,19 @@ impl Routing {
     /// `route` ([`route_rows`]) over a layer of `n` experts, read back.
     ///
     /// # Panics
-    /// A readback failure.
+    /// A readback failure, or a choice that names no expert: what the router
+    /// read was no number. A prompt that does runs again
+    /// ([`crate::onboard::place`]).
     #[must_use]
     pub fn of(route: Tensor<2>, n: usize) -> Self {
         let [tokens, wide] = route.dims();
         let v = route.into_data().convert::<f32>().try_into_vec::<f32>().expect("the route reads back");
-        Self::from_rows(&v, tokens, wide / 2, n)
+        let k = wide / 2;
+        // An id is exact in f32.
+        #[allow(clippy::cast_precision_loss)]
+        let named = v.chunks_exact(wide).all(|row| row[..k].iter().all(|w| w.is_finite()) && row[k..].iter().all(|id| (0.0..n as f32).contains(id)));
+        assert!(named, "a choice of experts that names none of the {n}");
+        Self::from_rows(&v, tokens, k, n)
     }
 
     /// `route` as numbers: a row each of `k` weights and `k` ids.
@@ -821,9 +828,15 @@ pub(crate) fn move_weight(w: Tensor<2>, device: &Device) -> Tensor<2> {
     if w.device() == *device {
         return w;
     }
-    match w.dtype() {
+    let w = match w.dtype() {
         DType::QFloat(_) => crate::backend::move_to(w.dequantize(), device),
         _ => crate::backend::move_to(w, device),
+    };
+    // A card that computes in f16 multiplies f16 rows: by an f32 weight they
+    // gave no numbers at all.
+    match (w.dtype(), crate::backend::float_dtype(device)) {
+        (DType::F32, DType::F16) => w.cast(DType::F16),
+        _ => w,
     }
 }
 

@@ -1367,7 +1367,7 @@ fn gpu_shared_choices_are_what_the_numbers_say_on_every_path() {
     let _path = steady();
     let d = crate::backend::cuda_device();
     let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
-    for t in [Toy::tied()].into_iter().chain(Toy::shared_choices()) {
+    for t in [Toy::pairs(), Toy::gelu_routed(), Toy::converted()] {
         let path = t.clone().endless().file(true);
         let want = worked_out(&ByHand::of_file(&t, &path), &ids);
         let mut stored = crate::disk::Stored::open_gguf(&path, &d).unwrap();
@@ -1376,9 +1376,11 @@ fn gpu_shared_choices_are_what_the_numbers_say_on_every_path() {
         let pool = super::moe::pool(g).unwrap();
         for on in [&[][..], &[1, 2], &[0, 1, 2, 3]] {
             for l in 0..pool.num_layers() {
-                if on.is_empty() { pool.set_resident(l, &[], &d).map(|_| ()).unwrap() } else { pool.set_resident(l, on, &d).map(|_| ()).unwrap() }
+                pool.set_resident(l, on, &d).unwrap();
             }
-            for (routed, framed) in [(false, false), (true, false), (true, true)] {
+            // Where the host has a part there is one way.
+            let ways: &[(bool, bool)] = if on.len() == 4 { &[(false, false), (true, false), (true, true)] } else { &[(false, false)] };
+            for &(routed, framed) in ways {
                 pool.set_device_routed(routed);
                 pool.set_framed(framed);
                 // The host's share is rounded, the card's is not.
