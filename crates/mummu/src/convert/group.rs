@@ -83,7 +83,7 @@ pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: 
         let mut by: Vec<usize> = (0..n).collect();
         let key = |i: usize| (first_giant[l * n + i], strength[l * n + i]);
         by.sort_by(|&a, &b| key(b).0.cmp(&key(a).0).then(key(b).1.total_cmp(&key(a).1)));
-        assert!(first_giant[l * n..(l + 1) * n].iter().filter(|&&v| v).count() <= core, "more first-token giants than the always-on part holds");
+        // More giants than the always-on part holds: the strongest of them stay (sorted first).
         for &i in &by[..core] {
             g[l][i] = ALWAYS;
         }

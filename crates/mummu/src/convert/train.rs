@@ -122,7 +122,14 @@ impl Pass<'_> {
         let xs = x.reshape([1, n * t, d]);
         let h = act(xs.clone().matmul(w[3].clone().swap_dims(1, 2))) * xs.matmul(w[4].clone().swap_dims(1, 2));
         let y = h.matmul(w[5].clone()); // [e, n*t, d]
-        let pe = p.reshape([n * t, e]).transpose().unsqueeze_dim::<3>(2); // [e, n*t, 1]
+        let mut pe = p.reshape([n * t, e]).transpose().unsqueeze_dim::<3>(2); // [e, n*t, 1]
+        if std::env::var("ORACLE").is_ok() {
+            // The best this grouping could do: per token and layer, the k experts
+            // with the largest output, each counted once (down parts carry k).
+            let size = y.clone().no_grad().powf_scalar(2.0).sum_dim(2); // [e, n*t, 1]
+            let kth = size.clone().topk(self.k, 0).min_dim(0);
+            pe = size.greater_equal(kth.repeat_dim(0, e)).float() / self.k as f64;
+        }
         core + (y * pe).sum_dim(0).reshape([n, t, d])
     }
 }
@@ -214,6 +221,16 @@ impl Moe {
         let v = super::util::load_list(dir, "moe", &self.params())?;
         self.set(v);
         Ok(())
+    }
+
+    /// Weights trained with `trained_k` experts on, used with `self.k`: the
+    /// chosen weights sum to one, so each expert's down part was scaled by the
+    /// count it was trained at; scale it to the count now.
+    pub fn rescale_from(&mut self, trained_k: usize) {
+        let f = self.k as f64 / trained_k as f64;
+        for w in &mut self.weights {
+            w[5] = w[5].clone() * f;
+        }
     }
 }
 
