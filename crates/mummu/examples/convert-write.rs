@@ -33,5 +33,23 @@ fn main() {
         }
     }
     let routers = back.tensors.iter().filter(|t| t.name.ends_with("ffn_gate_inp.weight")).count();
+    // A reference for the loader: a fixed text's token ids and, at every
+    // position, the split model's top 8 next tokens with their log-probabilities.
+    let ids: Vec<i32> = std::env::var("REF_IDS").ok().map(|p| std::fs::read(p).unwrap().chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()).unwrap_or_default();
+    if !ids.is_empty() {
+        let lp = train::all_logprobs(&m, &moe, &ids);
+        let vocab = lp.len() / ids.len();
+        let rows: Vec<Vec<(usize, f32)>> = lp
+            .chunks(vocab)
+            .map(|row| {
+                let mut r: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+                r.sort_by(|a, b| b.1.total_cmp(&a.1));
+                r.truncate(8);
+                r
+            })
+            .collect();
+        let json = serde_json::json!({"ids": ids, "top8_next": rows, "note": "log-probabilities of the next token after each position, from the split model in f32 (converter), before the f16 write"});
+        std::fs::write(out.with_extension("reference.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+    }
     println!("{}: {} tensors, {dense} dense feed-forward tensors, {routers} routers, worst relative error {worst:.4} (f16)", out.display(), back.tensors.len());
 }

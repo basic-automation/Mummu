@@ -232,6 +232,19 @@ pub fn next_logprobs(m: &Teacher, moe: &Moe, ids: &[i32]) -> Vec<f32> {
     host(m.head(x.slice([0..1, t - 1..t, 0..m.width])))
 }
 
+/// Log-probabilities at every position of `ids`, `[t, vocab]`, from the split model.
+#[must_use]
+pub fn all_logprobs(m: &Teacher, moe: &Moe, ids: &[i32]) -> Vec<f32> {
+    let t = ids.len();
+    let w: Vec<Vec<Tensor<3>>> = moe.weights.iter().map(|w| w.to_vec()).collect();
+    let mut pass = Pass { act: m.act, w: &w, routers: &moe.routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+    let mut x = m.embed(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device));
+    for l in 0..m.layers() {
+        x = m.layer(l, x, |h| pass.ffn(l, h));
+    }
+    host(m.head(x))
+}
+
 /// The same from the whole model.
 #[must_use]
 pub fn whole_logprobs(m: &Teacher, ids: &[i32]) -> Vec<f32> {
