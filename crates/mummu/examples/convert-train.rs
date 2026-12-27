@@ -13,7 +13,7 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     let began = std::time::Instant::now();
     let minutes: f32 = std::env::var("MINUTES").ok().map_or(f32::INFINITY, |v| v.parse().unwrap());
-    let dev = mummu::backend::cuda_device();
+    let dev = if std::env::var("DEVICE").is_ok_and(|d| d == "cpu") { mummu::backend::cpu_device() } else { mummu::backend::cuda_device() };
     let f = mummu::gguf::GgufFile::open(Path::new(&a[1])).unwrap();
     let m = Teacher::open(&f, &dev).unwrap();
     let ad = m.on_autodiff();
