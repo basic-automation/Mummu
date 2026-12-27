@@ -46,6 +46,10 @@ cuda = ["burn/cuda", "dep:cudarc"]
 # (`backend::gpu_race`). Off by default: building it needs a ROCm install.
 rocm = ["burn/rocm"]
 jinja-template = ["dep:hf-chat-template"]
+# Converting a dense model into a mixture of experts (crate::convert): trains
+# the router and the experts by back-propagation, so it needs burn's autodiff
+# and optimisers. Off by default: nothing that runs a model needs either.
+convert = ["burn/optim"]
 # Render `prof`'s folded stacks to flame-graph SVGs (pulls inferno, the pure
 # -Rust port of the flamegraph tools). The profiler itself needs no feature —
 # only the SVG rendering does.
@@ -138,3 +142,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 # Imports host memory into Vulkan (examples/device-throughput.rs); the version
 # wgpu-hal builds on, so its handles are the same types.
 ash = { version = "0.38", default-features = false }
+
+# Needs the conversion (crate::convert), which is off by default.
+[[example]]
+name = "convert-teacher"
+required-features = ["convert"]
