@@ -16,7 +16,7 @@ fn main() {
     let m = Teacher::open(&f, &dev).unwrap();
     let ids = read_npy_i32(std::path::Path::new(&a[2])).unwrap();
     let env = |k: &str| std::env::var(k).ok().map(|v| v.parse::<usize>().unwrap());
-    let mut plan = Plan { passages: a.get(5).map_or(96, |v| v.parse().unwrap()), splines: std::env::var("SPLINES").map_or(true, |v| v != "0"), ..Plan::for_width(m.inter) };
+    let mut plan = Plan { passages: a.get(5).map_or(96, |v| v.parse().unwrap()), splines: std::env::var("SPLINES").map_or(true, |v| v != "0"), backprop: std::env::var("BACKPROP").map_or(true, |v| v != "0"), learn: std::env::var("LEARN").map_or(300, |v| v.parse().unwrap()), angles: std::env::var("ANGLES").map_or(0.0, |v| v.parse().unwrap()), ..Plan::for_width(m.inter) };
     if let (Some(e), Some(c)) = (env("EXPERTS"), env("CORE")) {
         (plan.experts, plan.core) = (e, c);
     }

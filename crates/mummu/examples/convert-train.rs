@@ -48,6 +48,13 @@ fn main() {
         eprintln!("router fitted in {:.0}s", began.elapsed().as_secs_f32());
         train::Adam::new(&moe)
     };
+    if std::env::var("INIT_ONLY").is_ok() {
+        // Nothing trained: the split with its fitted router, kept as the run's end.
+        moe.save(&out.join("final")).unwrap();
+        std::fs::write(out.join("done.txt"), "0\n").unwrap();
+        eprintln!("kept the split as it is in {}", out.join("final").display());
+        return;
+    }
     let questions = std::env::var("QUESTIONS").ok().map(|p| (judge::read_sets(Path::new(&p)).unwrap(), judge::Asker::new(&f).unwrap()));
     let every: usize = std::env::var("JUDGE_EVERY").ok().map_or(500, |v| v.parse().unwrap());
     let best_at = out.join("best.txt");

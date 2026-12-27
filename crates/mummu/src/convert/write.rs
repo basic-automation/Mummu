@@ -104,7 +104,9 @@ pub fn write(src: &GgufFile, moe: &Moe, act: super::teacher::Act, out: &Path) ->
         (k("expert_feed_forward_length"), GgufValue::U32(h as u32)),
         (k("expert_shared_count"), GgufValue::U32(1)),
         (k("expert_shared_feed_forward_length"), GgufValue::U32(core as u32)),
-        (k("expert_weights_norm"), GgufValue::Bool(true)),
+        // Every expert on (the tuning turns some off later): the weights are not
+        // made to sum to one again over those left, so an expert turned off just drops out.
+        (k("expert_weights_norm"), GgufValue::Bool(moe.k < moe.experts)),
         (k("expert_gating_func"), GgufValue::U32(1)),
         (k("expert_route_block"), GgufValue::U32(moe.block as u32)),
         (k("feed_forward.activation"), GgufValue::Str(act.name().into())),

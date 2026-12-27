@@ -36,9 +36,12 @@ fn main() {
         let block: usize = a.get(6).map_or(m.layers(), |v| v.parse().unwrap());
         let experts = (*flat.iter().max().unwrap() + 1) as usize;
         let mut moe = train::Moe::new(&m, &group, experts, k, block);
-        moe.load(Path::new(&a[4])).unwrap();
+        if a[4] != "none" {
+            moe.load(Path::new(&a[4])).unwrap();
+        }
         if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
-        let got = judge::answers(&asker, &sets, None, |ids| train::next_logprobs(&m, &moe, ids)).unwrap();
+        let only = std::env::var("ONLY").ok();
+        let got = judge::answers(&asker, &sets, only.as_deref(), |ids| train::next_logprobs(&m, &moe, ids)).unwrap();
         println!("split: {}", judge::score(&sets, &got, whole.as_ref()));
     }
     eprintln!("{:.0}s", t0.elapsed().as_secs_f32());

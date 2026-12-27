@@ -6,7 +6,7 @@
 //! patterns are most like it either way round. How much of its firing the
 //! curve holds is judged on text the curve was not fitted on.
 
-use burn::tensor::{Device, Tensor};
+use burn::tensor::{DType, Device, Tensor};
 use rayon::prelude::*;
 
 use super::util::{host, host_int, ints, tensor};
@@ -19,6 +19,10 @@ pub struct Patterns {
     pub long: Vec<f32>,
     pub root: f32,
     pub n: usize,
+    /// Per neuron and token, how much its firing moves the answers (back-
+    /// propagated), each row of mean square one: a curve is fitted closest
+    /// where its neuron matters. `None`: every token alike.
+    pub weight: Option<(Tensor<2>, Tensor<2>)>,
 }
 
 impl Patterns {
@@ -29,7 +33,25 @@ impl Patterns {
         let long: Vec<f32> = fit.par_chunks(fit_tokens).map(|r| r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12)).collect();
         fit.par_chunks_mut(fit_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
         held.par_chunks_mut(held_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
-        Self { fit: tensor(fit, [n, fit_tokens], device), held: tensor(held, [n, held_tokens], device), long, root, n }
+        Self { fit: tensor(fit, [n, fit_tokens], device).cast(DType::F16), held: tensor(held, [n, held_tokens], device).cast(DType::F16), long, root, n, weight: None }
+    }
+
+    /// Fit curves where each neuron matters: `gfit`, `gheld` are the
+    /// back-propagated gradients by firing, laid out like the patterns.
+    #[must_use]
+    pub fn weighted(mut self, mut gfit: Vec<f32>, mut gheld: Vec<f32>) -> Self {
+        let dev = self.fit.device();
+        let (tf, th) = (self.fit.dims()[1], self.held.dims()[1]);
+        let scale = |v: &mut [f32], t: usize| {
+            v.par_chunks_mut(t).for_each(|r| {
+                let ms = (r.iter().map(|x| x * x).sum::<f32>() / t as f32).sqrt().max(1e-20);
+                r.iter_mut().for_each(|x| *x = x.abs() / ms);
+            });
+        };
+        scale(&mut gfit, tf);
+        scale(&mut gheld, th);
+        self.weight = Some((tensor(gfit, [self.n, tf], &dev).cast(DType::F16), tensor(gheld, [self.n, th], &dev).cast(DType::F16)));
+        self
     }
 
     /// For each of `these`, the `m` of `among` most like it, either way round, itself left out.
@@ -39,11 +61,11 @@ impl Patterns {
         let mut out = Vec::with_capacity(these.len());
         for part in these.chunks(2048) {
             let pi = ints(part.iter().map(|&i| i as i64).collect(), [part.len()], &dev);
-            let y = self.fit.clone().select(0, pi);
+            let y = self.fit.clone().select(0, pi).cast(DType::F32);
             let mut best: Vec<Vec<(f32, usize)>> = vec![Vec::new(); part.len()];
             for some in among.chunks(16384) {
                 let si = ints(some.iter().map(|&i| i as i64).collect(), [some.len()], &dev);
-                let x = self.fit.clone().select(0, si);
+                let x = self.fit.clone().select(0, si).cast(DType::F32);
                 // Picked on the host: burn's top-k over long rows is far slower than reading them back.
                 let c = host(y.clone().matmul(x.transpose()).abs() / f64::from(self.root * self.root));
                 let k = m.min(some.len());
@@ -83,8 +105,13 @@ impl Patterns {
             let b = t.len();
             let ti = ints(t.iter().map(|&i| i as i64).collect(), [b], &dev);
             let ni = ints(nn.iter().flatten().map(|&i| i as i64).collect(), [b * m], &dev);
-            let x = self.fit.clone().select(0, ni.clone()).reshape([b, m, t_fit]) / f64::from(self.root);
-            let y = self.fit.clone().select(0, ti.clone()).reshape([b, t_fit, 1]) / f64::from(self.root);
+            let mut x = self.fit.clone().select(0, ni.clone()).cast(DType::F32).reshape([b, m, t_fit]) / f64::from(self.root);
+            let mut y = self.fit.clone().select(0, ti.clone()).cast(DType::F32).reshape([b, t_fit, 1]) / f64::from(self.root);
+            if let Some((wf, _)) = &self.weight {
+                let w = wf.clone().select(0, ti.clone()).cast(DType::F32);
+                x = x * w.clone().reshape([b, 1, t_fit]);
+                y = y * w.reshape([b, t_fit, 1]);
+            }
             let g = host(x.clone().matmul(x.clone().swap_dims(1, 2)));
             let xy = host(x.matmul(y));
             let w: Vec<Vec<f32>> = (0..b)
@@ -95,8 +122,13 @@ impl Patterns {
                 })
                 .collect();
             let wt = tensor(w.iter().flatten().copied().collect(), [b, 1, m], &dev);
-            let h = self.held.clone().select(0, ni).reshape([b, m, t_held]);
-            let yh = self.held.clone().select(0, ti).reshape([b, 1, t_held]);
+            let mut h = self.held.clone().select(0, ni).cast(DType::F32).reshape([b, m, t_held]);
+            let mut yh = self.held.clone().select(0, ti.clone()).cast(DType::F32).reshape([b, 1, t_held]);
+            if let Some((_, wh)) = &self.weight {
+                let w = wh.clone().select(0, ti).cast(DType::F32).reshape([b, 1, t_held]);
+                h = h * w.clone();
+                yh = yh * w;
+            }
             let left = host((yh.clone() - wt.matmul(h)).powi_scalar(2).sum_dim(2));
             let own = host(yh.powi_scalar(2).sum_dim(2));
             for r in 0..b {

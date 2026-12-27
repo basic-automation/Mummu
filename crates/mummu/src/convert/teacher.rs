@@ -160,6 +160,11 @@ pub struct Teacher {
 pub trait Watch {
     /// The feed-forward part of layer `l` saw `x` (normed, `[n, t, width]`) and fired `fire` (`[n, t, inter]`).
     fn fired(&mut self, _l: usize, _x: &Tensor<3>, _fire: &Tensor<3>) {}
+    /// What the feed-forward part of layer `l` passes on in place of `fire`
+    /// (a probe added for gradients); `fire` itself by default.
+    fn nudge(&mut self, _l: usize, fire: Tensor<3>) -> Tensor<3> {
+        fire
+    }
     /// The state after layer `l`.
     fn after(&mut self, _l: usize, _x: &Tensor<3>) {}
 }
@@ -508,7 +513,7 @@ impl Teacher {
         for l in 0..self.layers() {
             let ffn = &self.layers[l].ffn;
             x = self.layer(l, x, |h| {
-                let f = self.fire(ffn, h.clone());
+                let f = watch.nudge(l, self.fire(ffn, h.clone()));
                 watch.fired(l, &h, &f);
                 f.matmul(ffn.down.clone().transpose().unsqueeze())
             });

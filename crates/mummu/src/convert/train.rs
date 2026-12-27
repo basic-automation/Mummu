@@ -121,9 +121,25 @@ impl Pass<'_> {
         // [n*t, d] against every expert: [e, n*t, h].
         let xs = x.reshape([1, n * t, d]);
         let h = act(xs.clone().matmul(w[3].clone().swap_dims(1, 2))) * xs.matmul(w[4].clone().swap_dims(1, 2));
+        let h = if std::env::var("ORACLE").is_ok_and(|v| v == "neuron") {
+            // The ceiling for any grouping: per token, the k/e share of routed
+            // neurons with the largest contribution, wherever they sit.
+            let (eh, hh) = (h.dims()[0], h.dims()[2]);
+            let dn = w[5].clone().no_grad().powf_scalar(2.0).sum_dim(2).sqrt().swap_dims(1, 2); // [e, 1, h]
+            let size = (h.clone().no_grad().abs() * dn).swap_dims(0, 1).reshape([n * t, eh * hh]);
+            let keep = eh * hh * self.k / eh;
+            let kth = size.clone().topk(keep, 1).min_dim(1);
+            let mask = size.greater_equal(kth.repeat_dim(1, eh * hh)).float().reshape([n * t, eh, hh]).swap_dims(0, 1);
+            h * mask
+        } else {
+            h
+        };
         let y = h.matmul(w[5].clone()); // [e, n*t, d]
         let mut pe = p.reshape([n * t, e]).transpose().unsqueeze_dim::<3>(2); // [e, n*t, 1]
-        if std::env::var("ORACLE").is_ok() {
+        if std::env::var("ORACLE").is_ok_and(|v| v == "neuron") {
+            pe = pe.ones_like() / self.k as f64; // every expert, each kept neuron counted once
+        }
+        if std::env::var("ORACLE").is_ok_and(|v| v != "neuron") {
             // The best this grouping could do: per token and layer, the k experts
             // with the largest output, each counted once (down parts carry k).
             let size = y.clone().no_grad().powf_scalar(2.0).sum_dim(2); // [e, n*t, 1]
@@ -435,6 +451,12 @@ pub fn fit_router(m: &Teacher, moe: &mut Moe, runs: &[Vec<i32>]) {
         }
     }
     for blk in 0..blocks {
+        let bad = ata[blk].iter().chain(&aty[blk]).filter(|v| !v.is_finite()).count();
+        if bad > 0 {
+            // A state or an expert's output that is not a number on some token: left out of the fit.
+            eprintln!("router fit, block {blk}: {bad} sums not finite, set to zero");
+            ata[blk].iter_mut().chain(aty[blk].iter_mut()).filter(|v| !v.is_finite()).for_each(|v| *v = 0.0);
+        }
         let w = solve(&mut ata[blk], &aty[blk], d, e, 1e-2);
         // w is [d, e]; the router is [e, d].
         let mut r = vec![0.0f32; e * d];
@@ -489,4 +511,30 @@ fn solve(a: &mut [f64], b: &[f64], d: usize, e: usize, ridge: f64) -> Vec<f64> {
         }
     }
     x
+}
+
+/// Per layer, how far the split feed-forward part is from the whole one on
+/// the whole model's own states: `|split - whole| / |whole|` over `ids`.
+#[must_use]
+pub fn ffn_gap(m: &Teacher, moe: &Moe, ids: &[i32]) -> Vec<f32> {
+    struct Gap<'a, 'b> {
+        m: &'a Teacher,
+        pass: Pass<'b>,
+        out: Vec<f32>,
+    }
+    impl Watch for Gap<'_, '_> {
+        fn fired(&mut self, l: usize, x: &Tensor<3>, fire: &Tensor<3>) {
+            let whole = fire.clone().matmul(self.m.ffn(l).down.clone().transpose().unsqueeze());
+            let split = self.pass.ffn(l, x.clone());
+            let num = host((split - whole.clone()).powi_scalar(2).sum().sqrt())[0];
+            let den = host(whole.powi_scalar(2).sum().sqrt())[0];
+            self.out.push(num / den.max(1e-20));
+        }
+    }
+    let t = ids.len();
+    let w: Vec<Vec<Tensor<3>>> = moe.weights.iter().map(|w| w.to_vec()).collect();
+    let pass = Pass { act: m.act, w: &w, routers: &moe.routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+    let mut gap = Gap { m, pass, out: Vec::new() };
+    let _ = m.body(&ints(ids.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device), &mut gap);
+    gap.out
 }

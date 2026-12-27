@@ -167,3 +167,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-data"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-gap"
+required-features = ["convert"]

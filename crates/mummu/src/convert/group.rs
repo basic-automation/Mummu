@@ -13,7 +13,7 @@ use super::util::{Rng, host, ints, tensor};
 pub const ALWAYS: i32 = -1;
 
 /// Each row (neuron) to one column (path), every column taking `cap`, the best scores first.
-fn balanced(score: &[f32], e: usize, cap: usize) -> Vec<i32> {
+pub(crate) fn balanced(score: &[f32], e: usize, cap: usize) -> Vec<i32> {
     let n = score.len() / e;
     let mut order: Vec<usize> = (0..score.len()).collect();
     order.par_sort_unstable_by(|&a, &b| score[b].total_cmp(&score[a]));
@@ -34,7 +34,11 @@ fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
     let tok = t.fit_tokens;
     let mut give = t.fit.clone();
     give.par_chunks_mut(tok).zip(&t.down).for_each(|(r, d)| r.iter_mut().for_each(|v| *v = v.abs() * d));
-    let strength: Vec<f32> = give.par_chunks(tok).map(|r| r.iter().map(|v| v * v).sum::<f32>() / tok as f32).collect();
+    // Strength: mean square (favours neurons that fire hard on a few tokens).
+    // CORE_BY=l1: mean size instead (favours neurons that fire on most
+    // tokens, which no router can leave out).
+    let l1 = std::env::var("CORE_BY").is_ok_and(|v| v == "l1");
+    let strength: Vec<f32> = give.par_chunks(tok).map(|r| if l1 { r.iter().map(|v| v.abs()).sum::<f32>() / tok as f32 } else { r.iter().map(|v| v * v).sum::<f32>() / tok as f32 }).collect();
     give.par_chunks_mut(tok).for_each(|r| {
         let l = r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
         r.iter_mut().for_each(|v| *v /= l);
