@@ -65,11 +65,14 @@ fn against(prof: &Tensor<2>, l: usize, inter: usize, rows: &[usize], cent: &Tens
     host(prof.clone().select(0, idx).matmul(cent.clone().transpose()))
 }
 
-/// The first grouping: the `core` strongest neurons of each layer run for
-/// every token; the rest go to `e` paths of equal width whose neurons fire on
-/// the same tokens in every layer.
+/// The first grouping: `core` neurons of each layer run for every token,
+/// first those that fire far harder on a text's first token (`first_giant`:
+/// left to a router, a passage's first state breaks whenever their expert is
+/// not picked, and every later token with it), then the strongest; the rest
+/// go to `e` paths of equal width whose neurons fire on the same tokens in
+/// every layer.
 #[must_use]
-pub fn by_firing(t: &Traced, e: usize, core: usize, seed: u64, device: &Device) -> (Vec<Vec<i32>>, Tensor<2>) {
+pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: u64, device: &Device) -> (Vec<Vec<i32>>, Tensor<2>) {
     let (l_n, n) = (t.layers, t.inter);
     let cap = (n - core) / e;
     assert!(cap * e == n - core, "equal-width experts");
@@ -78,7 +81,9 @@ pub fn by_firing(t: &Traced, e: usize, core: usize, seed: u64, device: &Device) 
     let mut g = vec![vec![-2i32; n]; l_n];
     for l in 0..l_n {
         let mut by: Vec<usize> = (0..n).collect();
-        by.sort_by(|&a, &b| strength[l * n + b].total_cmp(&strength[l * n + a]));
+        let key = |i: usize| (first_giant[l * n + i], strength[l * n + i]);
+        by.sort_by(|&a, &b| key(b).0.cmp(&key(a).0).then(key(b).1.total_cmp(&key(a).1)));
+        assert!(first_giant[l * n..(l + 1) * n].iter().filter(|&&v| v).count() <= core, "more first-token giants than the always-on part holds");
         for &i in &by[..core] {
             g[l][i] = ALWAYS;
         }

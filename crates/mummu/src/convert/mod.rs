@@ -13,6 +13,7 @@
 
 pub mod teacher;
 pub mod group;
+pub mod train;
 pub mod splines;
 pub mod trace;
 pub mod util;
@@ -34,11 +35,13 @@ pub struct Plan {
     pub near: usize,
     pub helpers: usize,
     pub seed: u64,
+    /// Regroup along the splines after the first grouping (by firing).
+    pub splines: bool,
 }
 
 impl Default for Plan {
     fn default() -> Self {
-        Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3 }
+        Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3, splines: true }
     }
 }
 
@@ -50,10 +53,15 @@ pub fn split(m: &teacher::Gemma, ids: &[i32], bos: i32, plan: &Plan, device: &De
     let runs = util::passages(ids, plan.seq, plan.passages, bos, &mut util::Rng::new(plan.seed));
     let t = trace::trace(m, &runs, plan.at, plan.seed + 1);
     eprintln!("traced {} layers x {} neurons, {} tokens fitted, {} held out, {:.0}s", t.layers, t.inter, t.fit_tokens, t.held_tokens, t0.elapsed().as_secs_f32());
-    let (g, prof) = group::by_firing(&t, plan.experts, plan.core, plan.seed + 4, device);
+    if !plan.splines {
+        let never: Vec<bool> = (0..t.layers * t.inter).map(|i| { let l = t.fit[i * t.fit_tokens..(i + 1) * t.fit_tokens].iter().map(|v| v * v).sum::<f32>().sqrt() / (t.fit_tokens as f32).sqrt(); t.first[i] > 4.0 * l }).collect();
+        return group::by_firing(&t, &never, plan.experts, plan.core, plan.seed + 4, device).0;
+    }
     let p = splines::Patterns::new(t.fit.clone(), t.fit_tokens, t.held.clone(), t.held_tokens, device);
-    // One that fires far harder on a first token stands in for nobody.
-    let never: Vec<bool> = (0..p.n).map(|i| t.first[i] > 5.0 * p.long[i] / p.root).collect();
+    // One that fires far harder on a first token (over 4 times its usual) stands in for nobody, and always runs.
+    let never: Vec<bool> = (0..p.n).map(|i| t.first[i] > 4.0 * p.long[i] / p.root).collect();
+    eprintln!("{} neurons fire far harder on a first token: always on", never.iter().filter(|&&v| v).count());
+    let (g, prof) = group::by_firing(&t, &never, plan.experts, plan.core, plan.seed + 4, device);
     let every: Vec<usize> = (0..p.n).collect();
     let among: Vec<usize> = every.iter().copied().filter(|&i| !never[i]).collect();
     let near = p.near(&every, &among, plan.near);

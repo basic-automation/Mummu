@@ -14,7 +14,7 @@ fn main() {
     let f = mummu::gguf::GgufFile::open(std::path::Path::new(&a[1])).unwrap();
     let m = Gemma::open(&f, &dev).unwrap();
     let ids = read_npy_i32(std::path::Path::new(&a[2])).unwrap();
-    let plan = Plan { passages: a.get(5).map_or(96, |v| v.parse().unwrap()), ..Plan::default() };
+    let plan = Plan { passages: a.get(5).map_or(96, |v| v.parse().unwrap()), splines: std::env::var("SPLINES").map_or(true, |v| v != "0"), ..Plan::default() };
     let g = split(&m, &ids, 2, &plan, &dev);
     let bytes: Vec<u8> = g.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(&a[3], bytes).unwrap();

@@ -151,3 +151,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-split"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-train"
+required-features = ["convert"]

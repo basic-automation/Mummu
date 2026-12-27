@@ -1,0 +1,375 @@
+//! Training the split model against the whole one. The router and every
+//! feed-forward weight learn together by back-propagation (burn's autodiff):
+//! the whole model's answers (KL) and its state after every layer. A term
+//! keeps every path in use. An expert the router does not pick contributes
+//! nothing; during training every expert is computed so its gradient exists,
+//! but only the chosen ones reach the output.
+
+use burn::tensor::{Tensor, activation};
+
+use super::group::ALWAYS;
+use super::teacher::{Gemma, Watch};
+use super::util::{host, ints, tensor};
+
+/// The split model's own weights, on the plain (non-autodiff) device.
+pub struct Moe {
+    pub experts: usize,
+    pub k: usize,
+    /// Layers one router choice covers.
+    pub block: usize,
+    /// Per layer: core gate, up `[core, width]`, down `[width, core]`; expert
+    /// gate, up, down `[e, h, width]`.
+    pub weights: Vec<[Tensor<3>; 6]>,
+    /// Per block: `[e, width]`.
+    pub routers: Vec<Tensor<2>>,
+}
+
+/// Indices of the neurons of `g` equal to `v`.
+fn of(g: &[i32], v: i32) -> Vec<i64> {
+    g.iter().enumerate().filter(|&(_, &x)| x == v).map(|(i, _)| i as i64).collect()
+}
+
+impl Moe {
+    /// Split `m`'s feed-forward weights by `group`; each expert's down weights
+    /// start multiplied by `k`, so the start is a plain sum of the chosen experts.
+    #[must_use]
+    pub fn new(m: &Gemma, group: &[Vec<i32>], experts: usize, k: usize, block: usize) -> Self {
+        let dev = &m.device;
+        let weights = group
+            .iter()
+            .enumerate()
+            .map(|(l, g)| {
+                let f = m.ffn(l);
+                let core = of(g, ALWAYS);
+                let ci = ints(core.clone(), [core.len()], dev);
+                let cg = f.gate.clone().select(0, ci.clone()).unsqueeze::<3>();
+                let cu = f.up.clone().select(0, ci.clone()).unsqueeze::<3>();
+                let cd = f.down.clone().select(1, ci).unsqueeze::<3>();
+                let idx: Vec<i64> = (0..experts as i32).flat_map(|e| of(g, e)).collect();
+                let h = idx.len() / experts;
+                let ei = ints(idx, [experts * h], dev);
+                let width = m.width;
+                let eg = f.gate.clone().select(0, ei.clone()).reshape([experts, h, width]);
+                let eu = f.up.clone().select(0, ei.clone()).reshape([experts, h, width]);
+                let ed = f.down.clone().select(1, ei).transpose().reshape([experts, h, width]) * k as f64;
+                [cg, cu, cd, eg, eu, ed]
+            })
+            .collect();
+        let routers = (0..group.len().div_ceil(block)).map(|_| Tensor::zeros([experts, m.width], dev)).collect();
+        Self { experts, k, block, weights, routers }
+    }
+
+    /// Every tensor that learns, in one list (routers last).
+    #[must_use]
+    pub fn params(&self) -> Vec<Tensor<3>> {
+        let mut v: Vec<Tensor<3>> = self.weights.iter().flat_map(|w| w.iter().cloned()).collect();
+        v.extend(self.routers.iter().map(|r| r.clone().unsqueeze::<3>()));
+        v
+    }
+
+    fn set(&mut self, v: Vec<Tensor<3>>) {
+        let mut it = v.into_iter();
+        for w in &mut self.weights {
+            for t in w.iter_mut() {
+                *t = it.next().unwrap();
+            }
+        }
+        for r in &mut self.routers {
+            *r = it.next().unwrap().squeeze_dim(0);
+        }
+    }
+}
+
+/// The split model's feed-forward part on one forward pass: its weights (on
+/// whatever device the pass runs), and the last router choice.
+struct Pass<'a> {
+    w: &'a [Vec<Tensor<3>>],
+    routers: &'a [Tensor<2>],
+    k: usize,
+    block: usize,
+    cur: Option<Tensor<3>>,
+    /// Per block: chosen share (no gradient) and mean score, `[e]` each.
+    seen: Vec<(Tensor<1>, Tensor<1>)>,
+}
+
+impl Pass<'_> {
+    fn ffn(&mut self, l: usize, x: Tensor<3>) -> Tensor<3> {
+        let [n, t, d] = x.dims();
+        let w = &self.w[l];
+        let act = |a: Tensor<3>| crate::nn::Activation::GeluTanh.apply(a);
+        let lin = |x: &Tensor<3>, m: &Tensor<3>| x.clone().matmul(m.clone().squeeze_dim::<2>(0).transpose().unsqueeze());
+        let core = (act(lin(&x, &w[0])) * lin(&x, &w[1])).matmul(w[2].clone().squeeze_dim::<2>(0).transpose().unsqueeze());
+        if l % self.block == 0 {
+            let logits = x.clone().matmul(self.routers[l / self.block].clone().transpose().unsqueeze());
+            let e = logits.dims()[2];
+            // Which experts: chosen without a gradient (burn's autodiff has no top-k), as in PyTorch.
+            let det = logits.clone().no_grad();
+            let kth = det.clone().topk(self.k, 2).min_dim(2);
+            let pick = det.greater_equal(kth.repeat_dim(2, e)).float();
+            let chosen = if logits.device().is_autodiff() { Tensor::from_inner(pick) } else { pick }.greater_elem(0.5);
+            let p = activation::softmax(logits.clone().mask_fill(chosen.clone().bool_not(), f32::NEG_INFINITY), 2);
+            let share = chosen.float().detach().mean_dim(0).mean_dim(1).reshape([e]);
+            let mean = activation::softmax(logits, 2).mean_dim(0).mean_dim(1).reshape([e]);
+            self.seen.push((share, mean));
+            self.cur = Some(p);
+        }
+        let p = self.cur.clone().unwrap();
+        let e = w[3].dims()[0];
+        // [n*t, d] against every expert: [e, n*t, h].
+        let xs = x.reshape([1, n * t, d]);
+        let h = act(xs.clone().matmul(w[3].clone().swap_dims(1, 2))) * xs.matmul(w[4].clone().swap_dims(1, 2));
+        let y = h.matmul(w[5].clone()); // [e, n*t, d]
+        let pe = p.reshape([n * t, e]).transpose().unsqueeze_dim::<3>(2); // [e, n*t, 1]
+        core + (y * pe).sum_dim(0).reshape([n, t, d])
+    }
+}
+
+struct Keep(Vec<Tensor<3>>);
+impl Watch for Keep {
+    fn after(&mut self, _l: usize, x: &Tensor<3>) {
+        self.0.push(x.clone());
+    }
+}
+
+/// How training goes.
+#[derive(Debug, Clone)]
+pub struct Schedule {
+    pub steps: usize,
+    pub rate: f64,
+    pub router_rate: f64,
+    pub warmup: usize,
+    pub balance: f64,
+}
+
+impl Default for Schedule {
+    fn default() -> Self {
+        Self { steps: 4000, rate: 3e-5, router_rate: 1e-3, warmup: 100, balance: 0.01 }
+    }
+}
+
+/// Adam's running moments, one pair a parameter.
+pub struct Adam {
+    m: Vec<Tensor<3>>,
+    v: Vec<Tensor<3>>,
+    pub step: usize,
+}
+
+impl Adam {
+    #[must_use]
+    pub fn new(moe: &Moe) -> Self {
+        let p = moe.params();
+        Self { m: p.iter().map(Tensor::zeros_like).collect(), v: p.iter().map(Tensor::zeros_like).collect(), step: 0 }
+    }
+}
+
+/// What a step measured.
+#[derive(Debug, Clone, Copy)]
+pub struct Step {
+    pub kl: f32,
+    pub shape: f32,
+    pub least_used: f32,
+}
+
+/// One step on `batch` (each passage BOS first): the whole model `m` (plain
+/// device) teaches; `ad` is the same model opened on `m.device.autodiff()`.
+pub fn step(m: &Gemma, ad: &Gemma, moe: &mut Moe, adam: &mut Adam, batch: &[Vec<i32>], s: &Schedule) -> Step {
+    let dev = &m.device;
+    let addev = &ad.device;
+    let params = moe.params();
+    let n_router = moe.routers.len();
+    let mut grads: Vec<Tensor<3>> = params.iter().map(Tensor::zeros_like).collect();
+    let (mut kl_sum, mut shape_sum, mut least) = (0.0f32, 0.0f32, 1.0f32);
+    for seq in batch {
+        let t = seq.len();
+        let ids = ints(seq.iter().map(|&i| i64::from(i)).collect(), [1, t], dev);
+        let mut kept = Keep(Vec::new());
+        let whole = m.body(&ids, &mut kept);
+        let want = m.head(whole.slice([0..1, 1..t - 1, 0..m.width])); // [1, t-2, vocab] on the plain device
+        // Leaves on the autodiff device.
+        let leaves: Vec<Tensor<3>> = params.iter().map(|p| Tensor::from_inner(p.clone()).require_grad()).collect();
+        let per = 6;
+        let w: Vec<Vec<Tensor<3>>> = leaves[..leaves.len() - n_router].chunks(per).map(<[Tensor<3>]>::to_vec).collect();
+        let routers: Vec<Tensor<2>> = leaves[leaves.len() - n_router..].iter().map(|r| r.clone().squeeze_dim(0)).collect();
+        let mut pass = Pass { w: &w, routers: &routers, k: moe.k, block: moe.block, cur: None, seen: Vec::new() };
+        let ids_ad = ints(seq.iter().map(|&i| i64::from(i)).collect(), [1, t], addev);
+        let mut x = ad.embed(&ids_ad);
+        let mut shape = Tensor::<1>::zeros([1], addev);
+        let layers = ad.layers();
+        for l in 0..layers {
+            x = ad.layer(l, x, |h| pass.ffn(l, h));
+            let b = Tensor::from_inner(kept.0[l].clone()).slice([0..1, 1..t, 0..m.width]);
+            let a = x.clone().slice([0..1, 1..t, 0..m.width]);
+            let rel = (a - b.clone()).powi_scalar(2).sum_dim(2) / b.powi_scalar(2).sum_dim(2);
+            shape = shape + rel.mean().reshape([1]) / layers as f64;
+        }
+        // The answers' gradient at the last state, 64 positions at a time (the
+        // logits of all 510 at once do not fit), then sent back through every
+        // layer in one pass: the same gradient as one whole backward.
+        let xd = Tensor::from_inner(x.clone().no_grad()).require_grad();
+        let mut gx = Tensor::<3>::zeros([1, t, m.width], dev);
+        let mut kl_val = 0.0f32;
+        let mut i = 1;
+        while i < t - 1 {
+            let j = (i + 64).min(t - 1);
+            let got = ad.head(xd.clone().slice([0..1, i..j, 0..m.width]));
+            let w = Tensor::from_inner(want.clone().slice([0..1, i - 1..j - 1, 0..want.dims()[2]]));
+            let kc = (w.clone().exp() * (w - got)).sum() / (t - 2) as f64;
+            let g = kc.backward();
+            if let Some(d) = xd.grad(&g) {
+                gx = gx + d.no_grad();
+            }
+            kl_val += host(kc.no_grad().reshape([1]))[0];
+            i = j;
+        }
+        let kl = (x * Tensor::from_inner(gx)).sum();
+        let mut spread = Tensor::<1>::zeros([1], addev);
+        for (share, mean) in &pass.seen {
+            spread = spread + (share.clone() * mean.clone()).sum().reshape([1]) * (moe.experts as f64 / moe.k as f64);
+        }
+        let loss = kl.clone().reshape([1]) + shape.clone() + spread * s.balance;
+        let g = loss.backward();
+        for (acc, leaf) in grads.iter_mut().zip(&leaves) {
+            if let Some(d) = leaf.grad(&g) {
+                *acc = acc.clone() + d.no_grad() / batch.len() as f64;
+            }
+        }
+        kl_sum += kl_val / batch.len() as f32;
+        shape_sum += host(shape.no_grad())[0] / batch.len() as f32;
+        for (share, _) in pass.seen {
+            least = least.min(host(share.no_grad().min())[0]);
+        }
+    }
+    // Clip the whole gradient to length 1, then Adam (betas 0.9, 0.99).
+    let norm: f32 = grads.iter().map(|g| host(g.clone().powi_scalar(2).sum())[0]).sum::<f32>().sqrt();
+    let clip = if norm > 1.0 { 1.0 / f64::from(norm) } else { 1.0 };
+    adam.step += 1;
+    let st = adam.step;
+    let f = (st as f64 / s.warmup as f64).min(1.0) * (0.05 + 0.95 * 0.5 * (1.0 + (std::f64::consts::PI * (st - 1) as f64 / s.steps as f64).cos()));
+    let (b1, b2, eps) = (0.9f64, 0.99f64, 1e-8f64);
+    let n = params.len();
+    let mut new = Vec::with_capacity(n);
+    for (i, (p, g)) in params.into_iter().zip(grads).enumerate() {
+        let g = g * clip;
+        adam.m[i] = adam.m[i].clone() * b1 + g.clone() * (1.0 - b1);
+        adam.v[i] = adam.v[i].clone() * b2 + g.powi_scalar(2) * (1.0 - b2);
+        let mh = adam.m[i].clone() / (1.0 - b1.powi(st as i32));
+        let vh = adam.v[i].clone() / (1.0 - b2.powi(st as i32));
+        let rate = if i >= n - n_router { s.router_rate } else { s.rate } * f;
+        new.push(p - mh / (vh.sqrt() + eps) * rate);
+    }
+    moe.set(new);
+    Step { kl: kl_sum, shape: shape_sum, least_used: least }
+}
+
+/// Start each router from a least-squares fit of the log-size of every
+/// path's output summed over its block, on `runs`.
+pub fn fit_router(m: &Gemma, moe: &mut Moe, runs: &[Vec<i32>]) {
+    let (layers, d, e, b) = (m.layers(), m.width, moe.experts, moe.block);
+    let blocks = layers.div_ceil(b);
+    let mut ata = vec![vec![0.0f64; d * d]; blocks];
+    let mut aty = vec![vec![0.0f64; d * e]; blocks];
+    struct Look<'a> {
+        moe: &'a Moe,
+        b: usize,
+        xs: Vec<Vec<f32>>,
+        give: Option<Tensor<2>>,
+        ys: Vec<Vec<f32>>,
+    }
+    impl Watch for Look<'_> {
+        fn fired(&mut self, l: usize, x: &Tensor<3>, _fire: &Tensor<3>) {
+            let [_, t, d] = x.dims();
+            let xs: Tensor<2> = x.clone().slice([0..1, 1..t, 0..d]).reshape([t - 1, d]);
+            if l % self.b == 0 {
+                self.xs.push(host(xs.clone()));
+                self.give = None;
+            }
+            let w = &self.moe.weights[l];
+            let x3 = xs.unsqueeze::<3>();
+            let h = crate::nn::Activation::GeluTanh.apply(x3.clone().matmul(w[3].clone().swap_dims(1, 2))) * x3.matmul(w[4].clone().swap_dims(1, 2));
+            let norm: Tensor<2> = h.matmul(w[5].clone()).powi_scalar(2).sum_dim(2).sqrt().squeeze_dim(2).transpose(); // [t-1, e]
+            self.give = Some(match self.give.take() {
+                Some(g) => g + norm,
+                None => norm,
+            });
+            if (l + 1) % self.b == 0 || l + 1 == self.moe.weights.len() {
+                let y = self.give.take().unwrap().clamp_min(1e-6).log();
+                let y = y.clone() - y.mean_dim(1);
+                self.ys.push(host(y));
+            }
+        }
+    }
+    for seq in runs {
+        let t = seq.len();
+        let ids = ints(seq.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device);
+        let mut look = Look { moe, b, xs: Vec::new(), give: None, ys: Vec::new() };
+        let _ = m.body(&ids, &mut look);
+        for blk in 0..blocks {
+            let (x, y) = (&look.xs[blk], &look.ys[blk]);
+            let rows = x.len() / d;
+            for r in 0..rows {
+                let xr = &x[r * d..(r + 1) * d];
+                let yr = &y[r * e..(r + 1) * e];
+                for i in 0..d {
+                    let xi = f64::from(xr[i]);
+                    for j in 0..d {
+                        ata[blk][i * d + j] += xi * f64::from(xr[j]);
+                    }
+                    for j in 0..e {
+                        aty[blk][i * e + j] += xi * f64::from(yr[j]);
+                    }
+                }
+            }
+        }
+    }
+    for blk in 0..blocks {
+        let w = solve(&mut ata[blk], &aty[blk], d, e, 1e-2);
+        // w is [d, e]; the router is [e, d].
+        let mut r = vec![0.0f32; e * d];
+        for i in 0..d {
+            for j in 0..e {
+                r[j * d + i] = w[i * e + j] as f32;
+            }
+        }
+        moe.routers[blk] = tensor(r, [e, d], &m.device);
+    }
+}
+
+/// `(A + ridge I) X = B` by Cholesky, `A` `[d, d]` symmetric, `B` `[d, e]`.
+fn solve(a: &mut [f64], b: &[f64], d: usize, e: usize, ridge: f64) -> Vec<f64> {
+    for i in 0..d {
+        a[i * d + i] += ridge;
+    }
+    for j in 0..d {
+        let mut s = a[j * d + j];
+        for k in 0..j {
+            s -= a[j * d + k] * a[j * d + k];
+        }
+        let l = s.max(1e-12).sqrt();
+        a[j * d + j] = l;
+        for i in j + 1..d {
+            let mut s = a[i * d + j];
+            for k in 0..j {
+                s -= a[i * d + k] * a[j * d + k];
+            }
+            a[i * d + j] = s / l;
+        }
+    }
+    let mut x = b.to_vec();
+    for c in 0..e {
+        for i in 0..d {
+            let mut s = x[i * e + c];
+            for k in 0..i {
+                s -= a[i * d + k] * x[k * e + c];
+            }
+            x[i * e + c] = s / a[i * d + i];
+        }
+        for i in (0..d).rev() {
+            let mut s = x[i * e + c];
+            for k in i + 1..d {
+                s -= a[k * d + i] * x[k * e + c];
+            }
+            x[i * e + c] = s / a[i * d + i];
+        }
+    }
+    x
+}
