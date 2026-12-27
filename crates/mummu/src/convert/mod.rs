@@ -46,7 +46,7 @@ pub struct Plan {
     pub backprop: bool,
     /// Steps of learning the grouping by back-propagation along the splines (0: none).
     pub learn: usize,
-    /// Weight of the two angle-of-attack dimensions of each spline against the firing (0: firing only).
+    /// Weight of the two angle-of-attack dimensions of each spline against the firing (0: firing only; on by default, user 2026-12-27: the goal is links between neurons, not the most separate experts).
     pub angles: f32,
 }
 
@@ -67,7 +67,7 @@ impl Plan {
 
 impl Default for Plan {
     fn default() -> Self {
-        Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3, splines: true, backprop: true, learn: 300, angles: 0.0 }
+        Self { experts: 14, core: 256, passages: 96, seq: 512, at: 128, near: 64, helpers: 16, seed: 3, splines: true, backprop: true, learn: 300, angles: 1.0 }
     }
 }
 
