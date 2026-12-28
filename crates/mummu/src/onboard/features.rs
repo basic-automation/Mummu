@@ -90,6 +90,9 @@ pub struct SharedExpert {
 pub struct Route {
     pub score: Score,
     pub renormalize: bool,
+    /// The chosen experts are multiplied by their scores; else each counts
+    /// whole and the router only chooses ([`WEIGHTED`]).
+    pub weighted: bool,
     /// The file has a bias on the scores for the choice alone.
     pub biased: bool,
 }
@@ -405,7 +408,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 70] = [
+const UNDERSTOOD: [&str; 71] = [
     "attention.shared_kv_layers",
     "attention.key_length_swa",
     "attention.value_length_swa",
@@ -477,6 +480,7 @@ const UNDERSTOOD: [&str; 70] = [
     "rows_given",
     "rope.scaling_beta",
     "expert_gating_func",
+    WEIGHTED,
     "attention.scale",
     "embedding_scale",
     "residual_scale",
@@ -1459,6 +1463,10 @@ fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
 /// What a layer's kind is decided from.
 /// The key that says how wide the experts are where they lie end to end.
 const WIDTHS: &str = "expert_feed_forward_lengths";
+/// `false`: a router only chooses, and each expert it chose is added with
+/// weight one, as the parts of a split layer are. Where the header is silent,
+/// experts with a gate are weighed by their scores and those without are not.
+const WEIGHTED: &str = "expert_weighted";
 
 struct Look<'a> {
     m: &'a Meta<'a>,
@@ -1562,6 +1570,10 @@ impl Look<'_> {
                         Some(other) => return Err(format!("expert_gating_func {other} is not implemented (softmax, sigmoid)")),
                     },
                     renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.facts.renormalize),
+                    weighted: match self.m.get(WEIGHTED) {
+                        None => ungated.is_none(),
+                        Some(v) => v.as_bool().ok_or_else(|| format!("{WEIGHTED} {v:?} is neither true nor false"))?,
+                    },
                     biased: has("exp_probs_b.bias"),
                 };
                 FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared, ungated }

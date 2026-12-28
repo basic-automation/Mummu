@@ -105,7 +105,7 @@ impl Routed {
     #[must_use]
     pub fn choice<'a>(&'a self, pool: &ExpertPool, route: Option<&'a Tensor<2>>) -> Option<Choice<'a>> {
         match &self.by {
-            By::Router(r) => r.gate.plain().map(|renorm| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), renorm }),
+            By::Router(r) => r.gate.plain().map(|shares| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), shares }),
             By::Block { .. } => Some(Choice::Made(route.expect("a layer that follows is given the choice of its rows"))),
         }
     }

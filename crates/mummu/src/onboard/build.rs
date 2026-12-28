@@ -260,9 +260,7 @@ impl Reader<'_> {
                             score: route.score,
                             renormalize: route.renormalize,
                             bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
-                            // Parts of a split layer without a gate are added
-                            // plainly: the scores only choose.
-                            weighted: ungated.is_none(),
+                            weighted: route.weighted,
                         },
                     }),
                     Chosen::Block { .. } => None,

@@ -74,7 +74,7 @@ pub mod refarith;
 #[cfg(test)]
 pub mod routing;
 pub use moe::{
-    AlwaysOn, Choice, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, PlainExpert, Routing, Score, SeqLayout, route_by, route_logits, route_rows, softmax_route, SeqState,
+    AlwaysOn, Choice, DeviceExpert, ExpertExec, ExpertPool, ExpertWeights, Gate, PlainExpert, Routing, Score, Shares, SeqLayout, route_by, route_logits, route_rows, softmax_route, SeqState,
     set_experts_only,
     coverage_route,
 };
