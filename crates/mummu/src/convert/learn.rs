@@ -35,13 +35,19 @@ fn outside_budget(m: Tensor<2>, widths: &[f32], budget: f32) -> Tensor<1> {
         let mut order: Vec<usize> = (0..e).filter(|&j| widths[j] > 0.5).collect();
         order.sort_by(|&a, &b| (det[r * e + b] / widths[b]).total_cmp(&(det[r * e + a] / widths[a])));
         let mut used = 0.0;
+        let mut picked = Vec::new();
         for (c, &j) in order.iter().enumerate() {
             if c > 1 && used + widths[j] > budget {
                 continue;
             }
             used += widths[j];
-            keep[r * e + j] = 1.0;
+            picked.push(j);
         }
+        // Two experts that together run more than the budget are charged for
+        // it: what they keep counts in proportion to the budget they fit in,
+        // so no width limit is needed and a giant expert does not pay.
+        let fair = (budget / used).min(1.0);
+        picked.into_iter().for_each(|j| keep[r * e + j] = fair);
     }
     let k = tensor(keep, [rows, e], &m.clone().no_grad().device());
     let keep = if m.device().is_autodiff() { Tensor::from_inner(k) } else { k };
@@ -132,8 +138,8 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     // mean, judged by importance kept per neuron run, not per expert.
     let ragged = std::env::var("RAGGED").map_or(true, |v| v != "0");
     let (rate, lb, lc) = (env("LEARN_RATE", 0.05), env("LEARN_BALANCE", if ragged { 0.0 } else { 1.0 }), env("LEARN_CURVES", 0.1));
-    // No expert wider than twice the mean: two always fit in the budget of 4.
-    let cap = if ragged { (cap as f64 * env("LEARN_CAP", 2.0)) as usize } else { cap };
+    // Experts of any width (LEARN_CAP, times the mean, limits them if set).
+    let cap = if ragged { std::env::var("LEARN_CAP").map_or(usize::MAX / 2, |v| (cap as f64 * v.parse::<f64>().unwrap()) as usize) } else { cap };
     let min_w = std::env::var("LEARN_MIN").map_or(32, |v| v.parse().unwrap());
     let mean_w = (total / l_n) as f32 / e as f32;
     let ks: &[usize] = if ragged { &[4, 8] } else { &[2, 4, 8] };
