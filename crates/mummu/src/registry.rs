@@ -403,6 +403,15 @@ fn converted() -> Vec<ModelSpec> {
             ],
         ),
         model(
+            "lfm2.5-1.2b-q4km-moe-v2",
+            "4dc704ce8b681ee2b1ad7d69ff5aa5468307f2f96c1afeb1a1b2f9b58644295e",
+            &[
+                (1_900_000_000, "3294e24993c089c5712ebfcb6e96cc5945af6f8aafb1a85d3a8e49e8b809246e"),
+                (1_900_000_000, "4cbc5f4842b3b6038d0faf728e75f2dbb20d37832aa978b50cb7841cd274e2c5"),
+                (901_137_344, "64fa12843ec4a8dee522e5d0097ebf9ac79027aa683388bf43516ff08127bf25"),
+            ],
+        ),
+        model(
             "gemma-3-1b-it-q4km-moe-v2",
             "6dea228504817162cf48ede6e8289f4136191383bd3f48cda458b421601034b3",
             &[
@@ -519,7 +528,7 @@ mod tests {
     #[test]
     fn converted_models_come_from_their_release() {
         let from: Vec<ModelSpec> = catalog().into_iter().filter(|s| !s.files.is_empty()).collect();
-        assert_eq!(from.len(), 9);
+        assert_eq!(from.len(), 10);
         for s in &from {
             let [f] = &s.files[..] else { panic!("{}: one file each", s.name) };
             assert_eq!(f.bytes(), s.disk_bytes_estimate);
