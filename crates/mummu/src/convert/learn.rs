@@ -80,7 +80,7 @@ fn fill_min(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     }
 }
 
-/// Widths made a power of two or the sum of two (each at least `min`), so
+/// Widths made a power of two or the sum of two (each at least `min`, by default one neuron), so
 /// experts pack: each expert goes to the nearest such width, the largest
 /// overshoots step down until they fit in the routed neurons, the largest
 /// shortfalls step up while room is left; neurons then move by score to fill
@@ -201,7 +201,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     let (rate, lb, lc) = (env("LEARN_RATE", 0.05), env("LEARN_BALANCE", if ragged { 0.0 } else { 1.0 }), env("LEARN_CURVES", 0.1));
     // Experts of any width (LEARN_CAP, times the mean, limits them if set).
     let cap = if ragged { std::env::var("LEARN_CAP").map_or(usize::MAX / 2, |v| (cap as f64 * v.parse::<f64>().unwrap()) as usize) } else { cap };
-    let min_w = std::env::var("LEARN_MIN").map_or(32, |v| v.parse().unwrap());
+    let min_w = std::env::var("LEARN_MIN").map_or(1, |v| v.parse().unwrap());
     let mean_w = (total / l_n) as f32 / e as f32;
     let ks: &[usize] = if ragged { &[4, 8] } else { &[2, 4, 8] };
     let measure = |z: &Tensor<2>, data: &[Tensor<2>]| -> f32 {
