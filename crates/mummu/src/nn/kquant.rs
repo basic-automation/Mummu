@@ -853,6 +853,20 @@ fn idot<const N: usize>(a: &[i8], b: &[i8]) -> i32 {
     s
 }
 
+/// Four f16 as f32.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn half4(v: [u16; 4]) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    // SAFETY: `fcvtl` from half to single is in every aarch64, and reads
+    // registers alone.
+    unsafe {
+        let y: float32x4_t;
+        std::arch::asm!("fcvtl {y:v}.4s, {x:v}.4h", x = in(vreg) vcreate_u16(std::mem::transmute::<[u16; 4], u64>(v)), y = lateout(vreg) y, options(pure, nomem, nostack));
+        y
+    }
+}
+
 /// One unpacked k-quant block against one activation block.
 #[inline(always)]
 fn kblock_dot(kind: Kind, u: &Unpacked, aq: &[i8], ad: f32, bs: &[i32]) -> f32 {
@@ -1499,6 +1513,45 @@ unsafe fn rows_neon<const DOT: bool>(
         let mut acc: SmallVec<[f32; 8]> = smallvec![0f32; m];
         let mut q = [vdupq_n_s8(0); 16];
         let (mut sc, mut mn) = ([0i32; 16], [0i32; 8]);
+        if w.kind.is_flat() {
+            // Four blocks at a time: their sums in one register, times their
+            // four scales.
+            let mut sums: SmallVec<[float32x4_t; 8]> = smallvec![vdupq_n_f32(0.0); m];
+            let fours = nb / 4 * 4;
+            for o in o0..o0 + n {
+                let row = w.bytes.as_ptr().add(o * rb);
+                sums.iter_mut().for_each(|v| *v = vdupq_n_f32(0.0));
+                acc.iter_mut().for_each(|v| *v = 0.0);
+                for b in (0..fours).step_by(4) {
+                    let blk = [0, 1, 2, 3].map(|i| row.add((b + i) * bb));
+                    let q = blk.map(|blk| flat_neon(w.kind, blk));
+                    let wd = half4(blk.map(|blk| blk.cast::<u16>().read_unaligned()));
+                    for (r, s) in sums.iter_mut().enumerate() {
+                        let ap = qs.add(r * inp + b * 32);
+                        let dot = |i: usize| {
+                            let ap = ap.add(32 * i);
+                            dot16(dot16(vdupq_n_s32(0), q[i].0, vld1q_s8(ap), DOT), q[i].1, vld1q_s8(ap.add(16)), DOT)
+                        };
+                        let v = vpaddq_s32(vpaddq_s32(dot(0), dot(1)), vpaddq_s32(dot(2), dot(3)));
+                        *s = vfmaq_f32(*s, vcvtq_f32_s32(v), vmulq_f32(wd, vld1q_f32(a.d.as_ptr().add(r * nb + b))));
+                    }
+                }
+                for b in fours..nb {
+                    let blk = row.add(b * bb);
+                    let (w0, w1) = flat_neon(w.kind, blk);
+                    let wd = f16(std::slice::from_raw_parts(blk, 2));
+                    for (r, s) in acc.iter_mut().enumerate() {
+                        let ap = qs.add(r * inp + b * 32);
+                        let v = dot16(dot16(vdupq_n_s32(0), w0, vld1q_s8(ap), DOT), w1, vld1q_s8(ap.add(16)), DOT);
+                        *s += vaddvq_s32(v) as f32 * (wd * *a.d.get_unchecked(r * nb + b));
+                    }
+                }
+                for (r, (four, s)) in sums.iter().zip(&acc).enumerate() {
+                    put(r, o, vaddvq_f32(*four) + *s);
+                }
+            }
+            return;
+        }
         let m4 = vdupq_n_u8(0x0F);
         let m3 = vdupq_n_u8(3);
         let sixteen = vdupq_n_u8(16);
@@ -1510,21 +1563,6 @@ unsafe fn rows_neon<const DOT: bool>(
             for b in 0..nb {
                 let blk = row.add(b * bb);
                 let bsl = std::slice::from_raw_parts(blk, bb);
-                if w.kind.is_flat() {
-                    let wd = f16(&bsl[0..2]);
-                    let (w0, w1) = flat_neon(w.kind, blk);
-                    for (r, s) in acc.iter_mut().enumerate() {
-                        let ap = qs.add(r * inp + b * 32);
-                        let v = dot16(
-                            dot16(z, w0, vld1q_s8(ap), DOT),
-                            w1,
-                            vld1q_s8(ap.add(16)),
-                            DOT,
-                        );
-                        *s += vaddvq_s32(v) as f32 * (wd * *a.d.get_unchecked(r * nb + b));
-                    }
-                    continue;
-                }
                 let (d, dmin);
                 match w.kind {
                     Kind::Q4K | Kind::Q5K => {
