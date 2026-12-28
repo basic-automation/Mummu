@@ -292,10 +292,11 @@ pub enum Block {
     /// the frames where each channel ran, `act`, and the channels left out
     /// 0 (or their fill). The router reads `x`, the first conv's input.
     Gated { fc: MoeLayer<Linear>, gate: std::sync::Arc<super::voice::Gate>, act: crate::nn::Activation },
-    /// `(y, x)`: `y` where its units ran, 0 (or their fill) where they did
-    /// not; the router reads `x` `[1, ci, t]`. `time_major`: `y` is
-    /// `[1, t, c]`.
-    Masked { gate: std::sync::Arc<super::voice::Gate>, time_major: bool },
+    /// `(y, x)`: `y` where its units ran, their fill (or 0) where they did
+    /// not; `zero`: 0 there whatever the fill (before a norm, which counts a
+    /// unit left out as 0). The router reads `x` `[1, ci, t]`. `time_major`:
+    /// `y` is `[1, t, c]`.
+    Masked { gate: std::sync::Arc<super::voice::Gate>, time_major: bool, zero: bool },
     /// A norm over time whose scale and shift a projection reads off a style
     /// row: `(x [1, c, t], style [1, 1, s])`.
     AdaIn(MoeLayer<Linear>),

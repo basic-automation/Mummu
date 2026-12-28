@@ -261,7 +261,7 @@ pub fn write_all_on(pth: &Path, to: &Path, experts: usize, ffn: usize) -> Result
         } else {
             None
         };
-        let lone = first.starts_with("text_encoder.cnn.") && first.ends_with(".0");
+        let lone = first.starts_with("text_encoder.cnn.") && first.ends_with(".0") || first == "decoder.asr_res.0";
         if pair.is_none() && !lone {
             continue;
         }
@@ -491,10 +491,15 @@ fn an_lstm_unit_left_out_gives_nothing_and_keeps_its_cell() {
     }
 }
 
-/// The official checkpoint written with half the experts of every part
-/// left out at every position (`MUMMU_KOKORO_PTH`, `MUMMU_KOKORO_GOLDEN`,
-/// `MUMMU_KOKORO_VOICE`) speaks without errors: samples of every sentence,
-/// all finite. How far they are from the reference is printed.
+/// The official checkpoint written as a file of experts
+/// (`MUMMU_KOKORO_PTH`, `MUMMU_KOKORO_GOLDEN`, `MUMMU_KOKORO_VOICE`), with
+/// experts left out: half of every part's on every sentence, and then one
+/// part at a time, 1 of its experts on, a part of each kind (a styled pair,
+/// a decoder pair, a residual stack of the vocoder and of its noise branch,
+/// a text-encoder conv, `asr_res`, each LSTM). Each speaks without errors,
+/// all finite; and each part left out changes what is said (its router is
+/// read), against the same file with every expert on. The pruned vocoder
+/// is refused.
 #[test]
 #[ignore = "needs the official Kokoro checkpoint and golden files"]
 fn a_kokoro_file_with_experts_left_out_speaks() {
@@ -504,34 +509,76 @@ fn a_kokoro_file_with_experts_left_out_speaks() {
         eprintln!("skipped: MUMMU_KOKORO_PTH, MUMMU_KOKORO_GOLDEN and MUMMU_KOKORO_VOICE say where");
         return;
     };
-    let file = temp("kokoro-half-on");
-    write_some_on(&pth, &file).unwrap();
-    let mut model = crate::init::tuning_first(|| Kokoro::load(&file, &crate::backend::cpu_device())).expect("load");
-    std::fs::remove_file(&file).ok();
-    model.set_post_processing(false);
     let voice = read_voice(&voice).unwrap();
-    for (i, line) in std::fs::read_to_string(golden.join("ids.txt")).unwrap().lines().enumerate() {
-        let ids: Vec<u32> = line.split_whitespace().map(|t| t.parse().unwrap()).collect();
-        let out = model.synth(&ids, Kokoro::style_row(&voice, ids.len()), 1.0, Some(42)).unwrap();
+    let lines: Vec<Vec<u32>> = std::fs::read_to_string(golden.join("ids.txt")).unwrap().lines().map(|l| l.split_whitespace().map(|t| t.parse().unwrap()).collect()).collect();
+    let base = temp("kokoro-all-on");
+    write_all_on(&pth, &base, 8, 16).unwrap();
+    let load = |file: &Path| {
+        let mut m = crate::init::tuning_first(|| Kokoro::load(file, &crate::backend::cpu_device())).expect("load");
+        m.set_post_processing(false);
+        m
+    };
+    let say = |m: &Kokoro, ids: &[u32]| m.synth(ids, Kokoro::style_row(&voice, ids.len()), 1.0, Some(42)).unwrap().pcm;
+    let rms = |v: &[f32]| (v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt();
+    let every = say(&load(&base), &lines[0]);
+
+    let file = temp("kokoro-some-on");
+    with_used(&base, &file, &|_, n| n.div_ceil(2)).unwrap();
+    let mut model = load(&file);
+    // Its vocoder stacks are experts: the dense pruned vocoder is refused
+    // (before anything is fetched), and the model is left as it was.
+    let refused = model.set_vocoder_variant(true).map(|()| ()).expect_err("the pruned vocoder into a file of experts");
+    assert!(refused.to_string().contains("channel order") && !model.vocoder_variant(), "{refused}");
+    for (i, ids) in lines.iter().enumerate() {
+        let pcm = say(&model, ids);
         let want: Vec<f32> = std::fs::read(golden.join(format!("s{i}.pcm.f32"))).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let rms = |v: &[f32]| (v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / v.len().max(1) as f64).sqrt();
-        println!("s{i}: {} samples (the reference {}), rms {:.4} (the reference {:.4})", out.pcm.len(), want.len(), rms(&out.pcm), rms(&want));
-        assert!(!out.pcm.is_empty() && out.pcm.iter().all(|v| v.is_finite()), "s{i}");
+        println!("half on, s{i}: {} samples (the reference {}), rms {:.4} (the reference {:.4})", pcm.len(), want.len(), rms(&pcm), rms(&want));
+        assert!(!pcm.is_empty() && pcm.iter().all(|v| v.is_finite()), "s{i}");
     }
+    drop(model);
+
+    let parts = [
+        "predictor.F0.0.conv1",
+        "decoder.decode.0.conv1",
+        "decoder.generator.resblocks.0.convs1.0",
+        "decoder.generator.noise_res.0.convs1.0",
+        "text_encoder.cnn.0.0",
+        "decoder.asr_res.0",
+        "predictor.text_encoder.lstms.0.forward",
+        "predictor.lstm.reverse",
+        "predictor.shared.forward",
+        "text_encoder.lstm.reverse",
+    ];
+    for p in parts {
+        let key = format!("{p}.expert_used_count");
+        with_used(&base, &file, &|k, n| if k == key { 1 } else { n }).unwrap();
+        let pcm = say(&load(&file), &lines[0]);
+        assert!(!pcm.is_empty() && pcm.iter().all(|v| v.is_finite()), "{p}");
+        let snr = if pcm.len() == every.len() {
+            let noise: f64 = pcm.iter().zip(&every).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+            10.0 * (every.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / noise.max(1e-30)).log10()
+        } else {
+            f64::NEG_INFINITY
+        };
+        println!("{p}, 1 expert on: {} samples (every expert on: {}), SNR {snr:.1} dB against every expert on", pcm.len(), every.len());
+        assert!(snr < 100.0, "{p}: its router is not read (the same samples as with every expert on)");
+    }
+    std::fs::remove_file(&file).ok();
+    std::fs::remove_file(&base).ok();
 }
 
-/// [`write_all_on`] with half the experts (rounded up) of every site used.
-fn write_some_on(pth: &Path, to: &Path) -> Result<(), String> {
-    write_all_on(pth, to, 8, 16)?;
-    let f = GgufFile::open(to).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(to).map_err(|e| e.to_string())?;
+/// The file at `from` again at `to`, each site's `expert_used_count` `n`
+/// (the key, the count) made `used(key, n)`.
+fn with_used(from: &Path, to: &Path, used: &dyn Fn(&str, u64) -> u64) -> Result<(), String> {
+    let f = GgufFile::open(from).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(from).map_err(|e| e.to_string())?;
     let mut w = Writer::new("kokoro");
     for (k, v) in &f.metadata {
         if k == "general.architecture" {
             continue;
         }
         let v = match (k.strip_suffix(".expert_used_count"), v.as_u64()) {
-            (Some(_), Some(n)) => crate::gguf::GgufValue::U32(u32::try_from(n.div_ceil(2)).unwrap()),
+            (Some(_), Some(n)) => crate::gguf::GgufValue::U32(u32::try_from(used(k, n)).unwrap()),
             _ => v.clone(),
         };
         w.with(|h| h.kv_value(k, &v));
@@ -544,4 +591,190 @@ fn write_some_on(pth: &Path, to: &Path) -> Result<(), String> {
     }
     w.write(to);
     Ok(())
+}
+
+fn values3(t: burn::tensor::Tensor<3>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+}
+
+/// Two residual stacks over one input, the first with every expert on,
+/// the second's first pair with 1 of its 2 experts (widths 3 and 5) on:
+/// with their convs on int8 as without, the experts left out stay out. The
+/// plain float run (no int8) is the reference; the run with every expert
+/// on is far from it, so the test sees a gate that is not read.
+#[test]
+fn stacks_leave_experts_out_with_their_convs_on_int8_too() {
+    use super::styled::{Layer, Levels, ResStack, Stacks};
+    use crate::nn::conv::{Conv, ConvSpec, Pad};
+    use burn::tensor::{Tensor, TensorData};
+    let d = crate::backend::cpu_device();
+    let (c, t, s) = (8usize, 48usize, 4usize);
+    let val = |n: usize, k: u64, scale: f32| -> Vec<f32> { router(1, n, k).iter().map(|v| v * scale).collect() };
+    let t3 = |v: Vec<f32>, sh: [usize; 3]| Tensor::<3>::from_data(TensorData::new(v, sh), &d);
+    let t1 = |v: Vec<f32>| Tensor::<1>::from_data(TensorData::new(v.clone(), [v.len()]), &d);
+    let conv = |k: u64, dil: usize| Conv::new(t3(val(c * c * 3, k, 40.0), [c, c, 3]), Some(t1(val(c, k + 1, 10.0))), ConvSpec::new(3).with_dilation(dil).with_pad(Pad::Explicit(dil, dil)));
+    let fc = |k: u64| super::layers::linear(crate::nn::linear_from(Tensor::<2>::from_data(TensorData::new(val(s * 2 * c, k, 30.0), [s, 2 * c]), &d), Some(t1(val(2 * c, k + 1, 10.0)))), 1);
+    let build = |gated: bool| {
+        let stack = |base: u64, gate: bool| {
+            let layers = [1usize, 3]
+                .iter()
+                .enumerate()
+                .map(|(j, &dil)| {
+                    let k = base + 10 * j as u64;
+                    let g = (gate && j == 0).then(|| voice::Gate::of(&site(&[3, 5], 1, c, router(2, c, k), 1, None)).unwrap());
+                    Layer {
+                        convs: [super::layers::conv_ranges(conv(k, dil), &[0..3, 3..8]), super::layers::conv(conv(k + 2, 1), 1)],
+                        norms: [fc(k + 4), fc(k + 6)],
+                        slopes: [t3(vec![1.0; c], [1, c, 1]), t3(vec![0.7; c], [1, c, 1])],
+                        gate: g,
+                    }
+                })
+                .collect();
+            ResStack::new(layers, 0)
+        };
+        Stacks::new(vec![stack(100, false), stack(200, gated)], std::sync::Arc::new(Levels::default()), None)
+    };
+    let x = t3(val(c * t, 7, 100.0), [1, c, t]);
+    let style = t3(val(s, 8, 100.0), [1, 1, s]);
+    let energy = t3(vec![1.0; t], [1, 1, t]);
+    let run = |st: &Stacks| values3(st.forward(x.clone(), style.clone(), energy.clone()));
+    let int8 = |st: &mut Stacks| {
+        for r in &mut st.stacks {
+            for q in r.sites() {
+                crate::auto::QuantSite::quantise(q, None).unwrap();
+            }
+        }
+    };
+    let rms = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>() / a.iter().map(|x| x * x).sum::<f32>()).sqrt();
+    let (mut gated, mut all) = (build(true), build(false));
+    let (reference, every) = (run(&gated), run(&all));
+    let apart = rms(&every, &reference);
+    int8(&mut gated);
+    int8(&mut all);
+    let (got, every8) = (run(&gated), run(&all));
+    let (off, on) = (rms(&got, &reference), rms(&every8, &every));
+    println!("every expert on is {apart:.3} from the gated float run; int8, gated: {off:.4} from it; int8, every expert on: {on:.4} from its float run");
+    assert!(apart > 0.05, "the gate changes the answer: {apart}");
+    assert!(off < apart / 5.0 && off < 0.03, "int8 with experts left out: {off} from the float run ({apart} with every expert on)");
+}
+
+/// Every part of Kokoro with units of its own has a router, whatever its
+/// width; only the output heads and a one-channel F0_conv / N_conv are
+/// kept whole. The message names the part.
+#[test]
+fn a_part_with_units_of_its_own_and_no_router_is_refused() {
+    let site_at = || site(&[2, 2], 1, 4, router(2, 4, 3), 1, None);
+    let mut sites = voice::Sites::new();
+    let parts: Vec<(&str, Vec<usize>)> = vec![
+        ("predictor.F0.0.conv1.weight", vec![16, 8, 3]),
+        ("predictor.F0.0.norm2.fc.weight", vec![32, 4]),
+        ("predictor.F0.0.conv2.weight", vec![16, 16, 3]),
+        ("predictor.F0_proj.weight", vec![1, 16, 1]),
+        ("predictor.N_proj.weight", vec![1, 16, 1]),
+        ("decoder.F0_conv.weight", vec![1, 1, 3]),
+        ("decoder.N_conv.weight", vec![1, 1, 3]),
+        ("decoder.generator.conv_post.weight", vec![22, 16, 7]),
+        ("decoder.generator.noise_convs.0.weight", vec![16, 22, 1]),
+        ("decoder.generator.resblocks.0.convs1.0.weight", vec![16, 16, 3]),
+        ("decoder.generator.resblocks.0.convs2.0.weight", vec![16, 16, 3]),
+        ("predictor.shared.weight_ih_l0", vec![4 * 12, 8]),
+        ("predictor.shared.weight_ih_l0_reverse", vec![4 * 12, 8]),
+    ];
+    let check = |sites: &voice::Sites, parts: &[(&str, Vec<usize>)]| voice::check_split(parts.iter().map(|(n, s)| (*n, &s[..])), sites);
+    let e = check(&sites, &parts).unwrap_err();
+    assert!(e.starts_with("'decoder.generator.resblocks.0.convs1.0' (16 units) has no router") && e.contains("3 more"), "{e}");
+    for p in ["predictor.F0.0.conv1", "decoder.generator.resblocks.0.convs1.0", "predictor.shared.forward"] {
+        sites.insert(p.into(), site_at());
+    }
+    let e = check(&sites, &parts).unwrap_err();
+    assert!(e.starts_with("'predictor.shared.reverse' (12 units) has no router") && !e.contains("more"), "{e}");
+    sites.insert("predictor.shared.reverse".into(), site_at());
+    check(&sites, &parts).unwrap();
+    // F0_conv of more than one channel has units of its own.
+    let mut wider = parts.clone();
+    wider[5].1 = vec![2, 1, 3];
+    let e = check(&sites, &wider).unwrap_err();
+    assert!(e.starts_with("'decoder.F0_conv' (2 units) has no router"), "{e}");
+}
+
+/// A router must be able to choose (every expert on is fine), read the
+/// site's input at its width, and say it reads that; an LSTM unit has no
+/// fill.
+#[test]
+fn a_router_that_cannot_choose_or_read_its_site_is_refused() {
+    let (n, inp, k) = (6, 4, 3);
+    let write = |edit: &dyn Fn(&mut Writer)| {
+        let mut w = Writer::new("kokoro");
+        edit(&mut w);
+        let path = temp("router");
+        w.write(&path);
+        let f = GgufFile::open(&path).unwrap();
+        let sites = voice::sites(&f);
+        std::fs::remove_file(&path).ok();
+        sites
+    };
+    let p = "text_encoder.cnn.0.0";
+    let conv = |w: &mut Writer, widths: &[usize], rows: Vec<f32>| {
+        w.tensor(&format!("{p}.ffn_gate_inp.weight"), &[widths.len(), inp], &rows);
+        w.widths(&format!("{p}.expert_feed_forward_lengths"), widths);
+        w.str(&format!("{p}.rate"), "token");
+        w.tensor(&format!("{p}.ffn_up_exps.weight"), &[n, inp, k], &vec![0.5; n * inp * k]);
+    };
+    let e = write(&|w| conv(w, &[3, 3], vec![0.0; 2 * inp])).unwrap_err();
+    assert!(e.contains("router of 'text_encoder.cnn.0.0' scores every expert alike"), "{e}");
+    let e = write(&|w| conv(w, &[6], router(1, inp, 2))).unwrap_err();
+    assert!(e.contains("scores every expert alike"), "one expert cannot choose: {e}");
+    let sites = write(&|w| conv(w, &[3, 3], router(2, inp, 2))).unwrap();
+    sites[p].check_reads(p, inp).unwrap();
+    let e = sites[p].check_reads(p, inp + 1).unwrap_err();
+    assert!(e.contains("reads 4 values, but the site's input has 5"), "{e}");
+    let sites = write(&|w| {
+        conv(w, &[3, 3], router(2, inp, 2));
+        w.str(&format!("{p}.route_reads"), "text_encoder.cnn.0.1.gamma");
+    })
+    .unwrap();
+    let e = sites[p].check_reads(p, inp).unwrap_err();
+    assert!(e.contains("route_reads"), "{e}");
+    let sites = write(&|w| {
+        conv(w, &[3, 3], router(2, inp, 2));
+        w.str(&format!("{p}.route_reads"), &format!("{p}.ffn_up_exps.weight"));
+    })
+    .unwrap();
+    sites[p].check_reads(p, inp).unwrap();
+    let q = "predictor.shared.forward";
+    let sites = write(&|w| {
+        put_site(w, q, &[1, 2], inp, "frame");
+        w.tensor(&format!("{q}.lstm_ih_exps.weight"), &[4, 3, inp], &vec![0.1; 12 * inp]);
+        w.tensor(&format!("{q}.lstm_hh_exps.weight"), &[4, 3, 3], &[0.1; 36]);
+        w.tensor(&format!("{q}.lstm_exps.bias"), &[4, 3], &[0.0; 12]);
+        w.tensor(&format!("{q}.fill_exps"), &[3], &[1.0; 3]);
+    })
+    .unwrap();
+    let e = sites[q].check_reads(q, inp).unwrap_err();
+    assert!(e.contains("fill_exps") && e.contains("keeps its cell"), "{e}");
+}
+
+/// A unit left out before a norm counts as 0 there, whatever its fill;
+/// after the activation it stands at its fill.
+#[test]
+fn a_unit_left_out_before_a_norm_is_zero_whatever_its_fill() {
+    use super::ir::{Block, Graph, Modality, Origin};
+    use burn::tensor::{Tensor, TensorData};
+    let d = crate::backend::cpu_device();
+    let (c, t) = (2, 3);
+    // Expert 0 (unit 0) wins on a positive input, expert 1 on a negative.
+    let gate = voice::Gate::of(&site(&[1, 1], 1, 1, vec![1.0, -1.0], 1, Some(vec![7.0, -3.0]))).unwrap();
+    let y = Tensor::<3>::from_data(TensorData::new(vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0], [1, c, t]), &d);
+    let x = Tensor::<3>::from_data(TensorData::new(vec![1.0f32, -1.0, 1.0], [1, 1, t]), &d);
+    let run = |zero: bool| {
+        let mut g = Graph::new(Modality::FeatureEncoder, 0, 0, Vec::new());
+        g.push(Block::Side(0), &[], 0, Origin::Exact);
+        g.push(Block::Side(1), &[], 1, Origin::Exact);
+        g.push(Block::Masked { gate: std::sync::Arc::clone(&gate), time_major: false, zero }, &[0, 1], 2, Origin::Exact);
+        g.outputs = vec![2];
+        g.finalize().unwrap();
+        values3(g.run_all(&[], &[y.clone(), x.clone()], &d).remove(0))
+    };
+    assert_eq!(run(true), vec![1.0, 0.0, 3.0, 0.0, 5.0, 0.0]);
+    assert_eq!(run(false), vec![1.0, 7.0, 3.0, -3.0, 5.0, -3.0]);
 }

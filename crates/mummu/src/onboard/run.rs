@@ -1081,9 +1081,10 @@ impl Graph {
                     let s = style.dims()[2];
                     gate.off(act.apply(super::voice::masked_adain(fc, arg(0), style.reshape([1, s]), &mask)), &mask)
                 }
-                Block::Masked { gate, time_major } => {
+                Block::Masked { gate, time_major, zero } => {
                     let mask = gate.mask(&arg(1));
-                    if *time_major { gate.off(arg(0).swap_dims(1, 2), &mask).swap_dims(1, 2) } else { gate.off(arg(0), &mask) }
+                    let off = |y: Tensor<3>| if *zero { y * mask.clone() } else { gate.off(y, &mask) };
+                    if *time_major { off(arg(0).swap_dims(1, 2)).swap_dims(1, 2) } else { off(arg(0)) }
                 }
                 Block::AdaIn(fc) => super::styled::adain(fc, arg(0), arg(1)),
                 Block::AdaNorm(fc) => super::styled::ada_layer_norm(fc, arg(0), arg(1)),

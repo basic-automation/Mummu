@@ -68,16 +68,25 @@ fn follows(x: &Features, l: usize, ffn: FeedForward) -> Result<(), String> {
 /// # Errors
 /// It gives every token the same experts, whatever the token.
 pub(super) fn check_router(whose: &str, l: usize, rows: &[f32], bias: Option<&[f32]>, experts: usize, top_k: usize) -> Result<(), String> {
+    check_scores(whose, &format!("blk.{l}"), rows, bias, experts, top_k)
+}
+
+/// [`check_router`] for the router of the part `part` (a name the message
+/// gives). One expert, or rows all alike, cannot choose.
+///
+/// # Errors
+/// It gives every input the same experts, whatever the input.
+pub(super) fn check_scores(whose: &str, part: &str, rows: &[f32], bias: Option<&[f32]>, experts: usize, top_k: usize) -> Result<(), String> {
     let mut each = rows.chunks_exact((rows.len() / experts.max(1)).max(1));
     let first = each.next();
     if each.all(|r| Some(r) == first) {
-        return Err(dense(whose, &format!("the router of blk.{l} scores every expert alike, whatever the token")));
+        return Err(dense(whose, &format!("the router of {part} scores every expert alike, whatever the token")));
     }
     // A score is between 0 and 1: none makes up for a bias one lower.
     let mut order = bias.unwrap_or_default().to_vec();
     order.sort_by(|a, b| b.total_cmp(a));
     match order.get(top_k.saturating_sub(1)..=top_k) {
-        Some(&[last, next]) if last - next >= 1.0 => Err(dense(whose, &format!("the bias on blk.{l}'s router picks the same {top_k} experts for every token"))),
+        Some(&[last, next]) if last - next >= 1.0 => Err(dense(whose, &format!("the bias on {part}'s router picks the same {top_k} experts for every token"))),
         _ => Ok(()),
     }
 }

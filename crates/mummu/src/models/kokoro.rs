@@ -187,7 +187,7 @@ impl Sampled<3> for Kokoro {
     }
 
     fn beyond(&self, name: &str) -> Option<&'static str> {
-        (name == BRANCHES).then_some("one stack less, the others fine-tuned to match (mummu-models kokoro-v1) + cleanup chain")
+        (name == BRANCHES && variant_refused(&self.net.split).is_none()).then_some("one stack less, the others fine-tuned to match (mummu-models kokoro-v1) + cleanup chain")
     }
 
     fn set_beyond(&mut self, name: &str, on: bool) -> Result<(), String> {
@@ -229,7 +229,7 @@ impl Kokoro {
         let mut m = Self {
             net,
             device: device.clone(),
-            id: crate::auto::file_id(pth),
+            id: crate::auto::file_id(&file),
             pruned: None,
             variant: false,
             post: true,
@@ -273,9 +273,13 @@ impl Kokoro {
         crate::auto::with_background_pool(pool, || Self::load(pth, &crate::backend::cpu_device())).map(drop)
     }
 
-    /// The weights id [`crate::auto`] tunes `pth` under, without loading it.
+    /// The weights id [`crate::auto`] tunes `pth` under, without loading it:
+    /// that of the file it resolves to ([`model_file`]), so a directory whose
+    /// file is replaced does not keep the old file's tune (int8 ranges and
+    /// statistics taken in another unit order).
     pub(crate) fn weights_id_of(pth: &Path) -> String {
-        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, crate::auto::file_id(pth))
+        let file = model_file(pth).unwrap_or_else(|_| pth.to_path_buf());
+        format!("kokoro-{}-{}", crate::auto::AUDIO_JUDGE, crate::auto::file_id(&file))
     }
 
     /// The style row Kokoro uses for `n_tokens` phonemes (pads excluded) from
@@ -549,6 +553,9 @@ impl Kokoro {
     /// The weights cannot be fetched, verified or parsed, or an int8 or
     /// expert rebuild fails.
     pub fn set_vocoder_variant(&mut self, on: bool) -> Res<()> {
+        if on && let Some(why) = variant_refused(&self.net.split) {
+            return Err(KokoroError::Weights(why));
+        }
         if on {
             self.fetch_pruned()?;
         }
@@ -600,6 +607,23 @@ impl Kokoro {
     }
 }
 
+/// Why the fine-tuned pruned vocoder ([`PRUNED_ASSET`]) cannot go into a
+/// model whose file split the parts `split` into experts: `None` when it
+/// can. The variant is dense weights for the vocoder's residual stacks in
+/// the checkpoint's channel order; a stack split into experts holds its
+/// channels in the file's order and runs them as experts, so the swap would
+/// sound wrong rather than fail.
+fn variant_refused(split: &[String]) -> Option<String> {
+    let stacks: Vec<&String> = split.iter().filter(|p| p.starts_with("decoder.generator.resblocks.")).collect();
+    let first = stacks.first()?;
+    Some(format!(
+        "the fine-tuned pruned vocoder ({PRUNED_ASSET}) is dense weights in the original checkpoint's channel order, \
+         but this file split {} of the vocoder's residual-stack convs into experts (e.g. '{first}'), whose channels are in \
+         the file's order: it cannot be installed into this model",
+        stacks.len()
+    ))
+}
+
 /// The model file at `path`: itself, or the one `.gguf` in the directory.
 fn model_file(path: &Path) -> Result<std::path::PathBuf, String> {
     if !path.is_dir() {
@@ -648,5 +672,16 @@ mod tests {
         assert_eq!(Kokoro::style_row(&v, 1)[0], 0.0);
         assert_eq!(Kokoro::style_row(&v, 2)[0], 1.0);
         assert_eq!(Kokoro::style_row(&v, 99)[0], 2.0);
+    }
+
+    /// The pruned vocoder is dense, in the checkpoint's channel order: a
+    /// file that split the vocoder's residual stacks into experts refuses
+    /// it, saying why; one that split only other parts takes it.
+    #[test]
+    fn the_pruned_vocoder_is_refused_where_its_stacks_are_experts() {
+        let s = |v: &[&str]| v.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+        assert!(variant_refused(&s(&["decoder.decode.0.conv1", "predictor.shared.forward", "text_encoder.cnn.0.0"])).is_none());
+        let why = variant_refused(&s(&["decoder.decode.0.conv1", "decoder.generator.resblocks.0.convs1.0", "decoder.generator.resblocks.5.convs1.2"])).unwrap();
+        assert!(why.contains(PRUNED_ASSET) && why.contains("2 of the vocoder's residual-stack convs") && why.contains("channel order"), "{why}");
     }
 }

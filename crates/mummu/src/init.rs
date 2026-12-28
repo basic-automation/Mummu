@@ -177,7 +177,9 @@ pub fn cancel(id: &str) {
 /// A model [`init`] prepares.
 #[derive(Debug, Clone)]
 pub enum InitModel {
-    /// Kokoro-82M from its `kokoro-v1_0.pth`.
+    /// Kokoro-82M from its file of experts (a `.gguf`, or a directory holding
+    /// one; see [`crate::models::kokoro::Kokoro::load`]). Tunes saved for the
+    /// dense `kokoro-v1_0.pth` are under another id and are not used.
     Kokoro(PathBuf),
     /// A graph-runner language model from its GGUF (every family
     /// [`crate::onboard::onboard_gguf`] onboards): its expert pool's knobs

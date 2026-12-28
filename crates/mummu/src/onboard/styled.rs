@@ -540,7 +540,9 @@ impl Stacks {
         let n = self.running();
         #[allow(clippy::cast_precision_loss)]
         let share = n as f32;
-        if !self.stacks[0].host() {
+        // The host path reads no router: one stack whose file may leave
+        // experts out sends them all through the float path.
+        if !self.stacks[..n].iter().all(ResStack::host) {
             let mut acc = self.stacks[0].fwd(x.clone(), &s);
             for b in &self.stacks[1..n] {
                 acc = acc + b.fwd(x.clone(), &s);

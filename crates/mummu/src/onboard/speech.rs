@@ -62,6 +62,9 @@ pub struct Speaker {
     pub vocoder: Graph,
     /// Weight of each harmonic, then the bias.
     pub mix: (Vec<f32>, f32),
+    /// The parts the file split into experts, by their checkpoint prefix,
+    /// sorted: their units are in the file's order, not the checkpoint's.
+    pub split: Vec<String>,
 }
 
 /// Values by the names in the file, each taken once.
@@ -75,11 +78,14 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// The router of site `p` when its experts may be left out.
-    fn gate(&mut self, p: &str) -> Option<Arc<voice::Gate>> {
-        let site = self.sites.get(p)?;
+    /// The router of site `p`, reading the site's input of `inputs` values,
+    /// when its experts may be left out. Only here is a site run: a router
+    /// anywhere else is refused ([`Speaker::build`]).
+    fn gate(&mut self, p: &str, inputs: usize) -> Result<Option<Arc<voice::Gate>>, String> {
+        let Some(site) = self.sites.get(p) else { return Ok(None) };
+        site.check_reads(p, inputs)?;
         self.used.insert(p.to_string());
-        voice::Gate::of(site)
+        Ok(voice::Gate::of(site))
     }
 
     fn has(&self, name: &str) -> bool {
@@ -166,10 +172,7 @@ impl Reader<'_> {
         let c = Conv::new(w, bias, spec).with_reload(again);
         Ok(match self.sites.get(of) {
             // Its experts, as the file cut them.
-            Some(site) => {
-                self.used.insert(of.to_string());
-                layers::conv_ranges(c, &site.ranges())
-            }
+            Some(site) => layers::conv_ranges(c, &site.ranges()),
             None => layers::conv(c, EXPERTS),
         })
     }
@@ -194,8 +197,10 @@ impl Reader<'_> {
         let b = Tensor::cat(vec![b("")?, b("_reverse")?], 0);
         let h = hf.dims()[0];
         let whh = Tensor::stack::<3>(vec![hf, hr], 0).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
-        let gates = ["forward", "reverse"].map(|d| self.gate(&format!("{of}.{d}")));
-        Ok(Block::Lstm { layer: layers::lstm(BiLstm::new(Tensor::cat(vec![f?, r?], 1), b, whh, h)), exact, gates })
+        let (f, r) = (f?, r?);
+        let inputs = f.dims()[0];
+        let gates = [self.gate(&format!("{of}.forward"), inputs)?, self.gate(&format!("{of}.reverse"), inputs)?];
+        Ok(Block::Lstm { layer: layers::lstm(BiLstm::new(Tensor::cat(vec![f, r], 1), b, whh, h)), exact, gates })
     }
 
     /// How many of `of`'s children `0.`, `1.`, ... there are.
@@ -245,8 +250,10 @@ impl Wire {
             short = self.node(Block::Repeat(2), &[short]);
         }
         let into = y;
-        y = self.node(Block::Conv { layer: r.same(&part("conv1"), 1)?, site }, &[y]);
-        y = match r.gate(&part("conv1")) {
+        let conv1 = r.same(&part("conv1"), 1)?;
+        let inputs = conv1.channels().0;
+        y = self.node(Block::Conv { layer: conv1, site }, &[y]);
+        y = match r.gate(&part("conv1"), inputs)? {
             Some(gate) => self.node(Block::Gated { fc: r.linear(&part("norm2.fc"))?, gate, act: slope }, &[y, style, into]),
             None => {
                 let y = self.node(Block::AdaIn(r.linear(&part("norm2.fc"))?), &[y, style]);
@@ -287,6 +294,7 @@ impl Speaker {
             ));
         }
         let dict = voice::state_dict(&f, &sites)?;
+        voice::check_split(dict.tensors.iter().map(|t| (&t.name[..], &t.shape[..])), &sites)?;
         Self::build(&dict, text(&f, facts, device)?, facts, &sites, device)
     }
 
@@ -303,9 +311,14 @@ impl Speaker {
             prosody: Self::prosody(r)?,
             vocoder: Self::vocoder(r, facts, sites)?,
             mix: (r.take("decoder.generator.m_source.l_linear.weight")?.1, r.take("decoder.generator.m_source.l_linear.bias")?.1[0]),
+            split: {
+                let mut v: Vec<String> = r.sites.keys().cloned().collect();
+                v.sort();
+                v
+            },
         };
         if let Some(p) = r.sites.keys().find(|p| !r.used.contains(*p)) {
-            return Err(format!("the file's site '{p}' is no part this model runs"));
+            return Err(format!("the file's site '{p}' has a router, but no experts of this model are left out there (routers run only at the parts `voice::check_split` names)"));
         }
         if r.at.is_empty() {
             return Ok(out);
@@ -357,19 +370,20 @@ impl Speaker {
             let of = |n: &str| format!("text_encoder.cnn.{i}.{n}");
             x = w.node(Block::Transpose, &[x]);
             let into = x;
-            let gate = r.gate(&of("0"));
-            x = w.node(Block::Conv { layer: r.same(&of("0"), 1)?, site: None }, &[x]);
+            let conv = r.same(&of("0"), 1)?;
+            let gate = r.gate(&of("0"), conv.channels().0)?;
+            x = w.node(Block::Conv { layer: conv, site: None }, &[x]);
             // A channel left out counts as 0 in the norm (whose divisor
             // stays every channel), and is 0 to its reader.
             if let Some(gate) = &gate {
-                x = w.node(Block::Masked { gate: Arc::clone(gate), time_major: false }, &[x, into]);
+                x = w.node(Block::Masked { gate: Arc::clone(gate), time_major: false, zero: true }, &[x, into]);
             }
             x = w.node(Block::Transpose, &[x]);
             let ln = layer_norm_from(r.vector(&of("1.gamma"))?, Some(r.vector(&of("1.beta"))?), 1e-5);
             x = w.node(Block::LayerNorm(ln), &[x]);
             x = w.act(Activation::Leaky(0.2), x);
             if let Some(gate) = gate {
-                x = w.node(Block::Masked { gate, time_major: true }, &[x, into]);
+                x = w.node(Block::Masked { gate, time_major: true, zero: false }, &[x, into]);
             }
         }
         let x = w.node(r.lstm("text_encoder.lstm", false)?, &[x]);
@@ -381,7 +395,13 @@ impl Speaker {
         let energy2 = w.node(half(r, "decoder.N_conv")?, &[energy]);
         let x = w.node(Block::Cat { axis: 1 }, &[words, pitch2, energy2]);
         let (mut x, _) = w.styled(r, "decoder.encode", x, voice, Some(0))?;
-        let again = w.node(Block::Conv { layer: r.conv("decoder.asr_res.0", 1, 0, 1)?, site: None }, &[words]);
+        let asr = r.conv("decoder.asr_res.0", 1, 0, 1)?;
+        let gate = r.gate("decoder.asr_res.0", asr.channels().0)?;
+        let mut again = w.node(Block::Conv { layer: asr, site: None }, &[words]);
+        // No activation after it: a channel left out is 0 (or its fill).
+        if let Some(gate) = gate {
+            again = w.node(Block::Masked { gate, time_major: false, zero: false }, &[again, words]);
+        }
         // Until one doubles the length, each block sees the inputs again.
         let mut beside = true;
         for i in 0..r.count("decoder.decode") {
@@ -440,11 +460,13 @@ impl Speaker {
 
 fn stack(r: &mut Reader<'_>, of: &str, facts: &Facts, group: usize) -> Result<ResStack, String> {
     let layer = |(j, &d): (usize, &usize)| -> Result<Layer, String> {
+        let first = r.same(&format!("{of}.convs1.{j}"), d)?;
+        let gate = r.gate(&format!("{of}.convs1.{j}"), first.channels().0)?;
         Ok(Layer {
-            convs: [r.same(&format!("{of}.convs1.{j}"), d)?, r.same(&format!("{of}.convs2.{j}"), 1)?],
+            convs: [first, r.same(&format!("{of}.convs2.{j}"), 1)?],
             norms: [r.linear(&format!("{of}.adain1.{j}.fc"))?, r.linear(&format!("{of}.adain2.{j}.fc"))?],
             slopes: [r.tensor(&format!("{of}.alpha1.{j}"))?, r.tensor(&format!("{of}.alpha2.{j}"))?],
-            gate: r.gate(&format!("{of}.convs1.{j}")),
+            gate,
         })
     };
     Ok(ResStack::new(facts.dilations.iter().enumerate().map(layer).collect::<Result<_, _>>()?, group))

@@ -112,6 +112,31 @@ pub struct Site {
 }
 
 impl Site {
+    /// Can the router of site `p` run where the model reads it, on the
+    /// site's input of `inputs` values? Its width and what it says it reads
+    /// (`P.route_reads`: the site's input, as the up tensor that reads it)
+    /// must agree, and an LSTM unit left out has no fill: it gives 0 and
+    /// keeps its cell.
+    ///
+    /// # Errors
+    /// Each of those, naming the site.
+    pub fn check_reads(&self, p: &str, inputs: usize) -> Result<(), String> {
+        if self.router.inputs != inputs {
+            return Err(format!("'{p}': its router reads {} values, but the site's input has {inputs}", self.router.inputs));
+        }
+        let input = match self.kind {
+            Kind::Lstm { .. } => "lstm_ih",
+            Kind::Pair(_) | Kind::Conv => "ffn_up",
+        };
+        if let Some(r) = self.reads.as_deref().filter(|r| ![format!("{p}.{input}_exps.weight"), format!("{p}.{input}_shexp.weight")].iter().any(|x| x == r)) {
+            return Err(format!("'{p}.route_reads' is '{r}': a router here reads the site's input, '{p}.{input}_exps.weight''s"));
+        }
+        if matches!(self.kind, Kind::Lstm { .. }) && self.fill.is_some() {
+            return Err(format!("'{p}.fill_exps': an LSTM unit left out gives 0 and keeps its cell, it stands at no fill value"));
+        }
+        Ok(())
+    }
+
     /// Every expert runs at every position.
     #[must_use]
     pub fn all_on(&self) -> bool {
@@ -244,6 +269,8 @@ pub fn sites(f: &GgufFile) -> Result<Sites, String> {
             Some(v) => v.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|&c| c > 0).ok_or_else(|| format!("'{p}.chunk_length' is not a whole number above 0"))?,
             None => 1,
         };
+        // Every expert on is fine; a router that cannot choose is not.
+        super::mixture::check_scores(&super::mixture::named(f), &format!("'{p}'"), &router.weight, router.bias.as_deref(), e, used)?;
         out.insert(p.to_string(), Site { kind, widths, used, router, rate, reads, fill, chunk });
     }
     Ok(out)
@@ -293,6 +320,63 @@ fn entry(f: &Arc<GgufFile>, name: String, from: &str, shape: Vec<usize>) -> Resu
 fn zeros(name: String, shape: Vec<usize>) -> Entry {
     let s = shape.clone();
     Entry { name, shape, dtype: Some(crate::gguf::GgmlType::F32), data: Arc::new(move || Ok(TensorData::new(vec![0f32; s.iter().product()], s.clone()))) }
+}
+
+/// Parts of Kokoro kept whole, by role, whatever their width: the output
+/// heads, whose outputs are read directly as values (`F0_proj`, `N_proj`:
+/// the pitch and energy curves; the generator's `conv_post`: spectrum and
+/// phase), and `F0_conv` / `N_conv` while they are one channel in and one
+/// out (a single unit cannot make two experts).
+pub const WHOLE: [&str; 5] = ["predictor.F0_proj", "predictor.N_proj", "decoder.generator.conv_post", "decoder.F0_conv", "decoder.N_conv"];
+
+/// Is every part of Kokoro with units of its own split into experts?
+/// `tensors`: the checkpoint's names and shapes ([`state_dict`]'s). Those
+/// parts, by role: each LSTM direction, the first conv of every conv pair
+/// (a styled block's `conv1`, a residual stack's `convs1.j`), each conv of
+/// the text encoder and `decoder.asr_res.0`; `F0_conv` / `N_conv` too if
+/// they have more than one channel. Convs whose channels are a residual
+/// stream (a pair's second, shortcuts, `ups`, `noise_convs`, `pool`) have no
+/// units of their own. The text encoder's feed-forward part is the text
+/// builder's to check.
+///
+/// # Errors
+/// A part without a router, named, with how many units it has.
+pub fn check_split<'a>(tensors: impl IntoIterator<Item = (&'a str, &'a [usize])>, sites: &Sites) -> Result<(), String> {
+    let tensors: Vec<(&str, &[usize])> = tensors.into_iter().collect();
+    let has = |n: &str| tensors.iter().any(|(t, _)| *t == n);
+    let mut need: Vec<(String, usize)> = Vec::new();
+    for &(name, shape) in &tensors {
+        let rows = shape.first().copied().unwrap_or(0);
+        let mut want = |p: String, units: usize| need.push((p, units));
+        if let Some(l) = name.strip_suffix(".weight_ih_l0") {
+            want(format!("{l}.forward"), rows / 4);
+        } else if let Some(l) = name.strip_suffix(".weight_ih_l0_reverse") {
+            want(format!("{l}.reverse"), rows / 4);
+        } else if let Some(b) = name.strip_suffix(".conv1.weight").filter(|b| has(&format!("{b}.norm2.fc.weight"))) {
+            want(format!("{b}.conv1"), rows);
+        } else if let Some(c) = name.strip_suffix(".weight").filter(|c| c.rsplit_once('.').is_some_and(|(s, j)| s.ends_with(".convs1") && j.parse::<usize>().is_ok())) {
+            want(c.to_string(), rows);
+        } else if let Some(c) = name.strip_suffix(".0.weight").filter(|c| c.strip_prefix("text_encoder.cnn.").is_some_and(|i| i.parse::<usize>().is_ok())) {
+            want(format!("{c}.0"), rows);
+        } else if name == "decoder.asr_res.0.weight" {
+            want("decoder.asr_res.0".into(), rows);
+        } else if let Some(c) = name.strip_suffix(".weight").filter(|c| ["decoder.F0_conv", "decoder.N_conv"].contains(c)) {
+            if shape.get(..2) != Some(&[1, 1][..]) {
+                want(c.to_string(), rows);
+            }
+        }
+    }
+    let mut missing: Vec<&(String, usize)> = need.iter().filter(|(p, _)| !sites.contains_key(p)).collect();
+    missing.sort();
+    let Some((p, units)) = missing.first() else { return Ok(()) };
+    let more = match missing.len() - 1 {
+        0 => String::new(),
+        n => format!(" ({n} more without one: {})", missing[1..].iter().take(4).map(|(p, _)| format!("'{p}'")).collect::<Vec<_>>().join(", ")),
+    };
+    Err(format!(
+        "'{p}' ({units} units) has no router{more}: every part of a voice model with units of its own must be split into experts; \
+         only the output heads (F0_proj, N_proj, conv_post) and a one-channel F0_conv / N_conv are kept whole"
+    ))
 }
 
 /// Every tensor of `f` but the text encoder's and the routers, under the
