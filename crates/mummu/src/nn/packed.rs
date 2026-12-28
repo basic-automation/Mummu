@@ -1156,6 +1156,7 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "needs a CUDA device; times kernels"]
     fn packed_types_cost_on_the_card() {

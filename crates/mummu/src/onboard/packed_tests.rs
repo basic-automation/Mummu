@@ -454,6 +454,7 @@ fn a_real_file_is_written_end_to_end() {
     std::fs::write(&to, bytes).unwrap();
 }
 
+#[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a CUDA device"]
 fn gpu_small_whole_numbers_answer_as_q8() {
