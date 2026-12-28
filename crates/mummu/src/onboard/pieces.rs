@@ -257,7 +257,7 @@ fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
                 Block::Experts(r)
                     if r.way().chosen_on(device)
                         && n.device.as_ref().unwrap_or(device) == device
-                        && r.pool.bank(r.layer).is_none_or(|b| b.native().is_some() && b.device() == device)
+                        && r.pool.bank(r.layer).is_none_or(|b| b.launches() && b.device() == device)
                         && always_on(r, device) =>
                 {
                     Kind::Split
@@ -697,7 +697,7 @@ pub(super) fn time_row(r: &ExpertLayer, xs: &[Tensor<3>], cold: &dyn Fn()) -> Op
     let there = r.way().chosen_on(&device)
         && !crate::backend::is_flex(&device)
         && crate::nn::kquant::supported(&device)
-        && bank.as_ref().is_none_or(|b| b.native().is_some() && *b.device() == device)
+        && bank.as_ref().is_none_or(|b| b.launches() && *b.device() == device)
         && always_on(r, &device);
     if !there {
         return None;
@@ -788,8 +788,7 @@ fn landed(y: &Tensor<2>) {
 
 /// The experts of `bank` that `route` names, summed.
 fn residents(bank: &crate::nn::residency::RowBank, x: &Tensor<2>, route: &Tensor<2>, k: usize) -> Tensor<2> {
-    let [g, u, d] = bank.native().expect("checked by `kinds`");
-    crate::nn::kquant_gpu::moe_swiglu(g, u, d, bank.act(), x.clone(), route, k).expect("one row's shapes agree")
+    bank.launch(x.clone(), route, k).expect("checked by `kinds`")
 }
 
 impl Split {

@@ -98,7 +98,7 @@ fn by_input(x: &[f32], w: &[f32], out: usize) -> Vec<f32> {
 
 simd! {
     /// `y[o] = x · w[o]`.
-    fn dots(x: &[f32], w: &[f32], y: &mut [f32]) {
+    pub(super) fn dots(x: &[f32], w: &[f32], y: &mut [f32]) {
         const L: usize = 64;
         for (y, w) in y.iter_mut().zip(w.chunks_exact(x.len())) {
             let mut acc = [0f32; L];

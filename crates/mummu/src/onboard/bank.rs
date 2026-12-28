@@ -13,8 +13,9 @@ use burn::module::Param;
 use burn::tensor::{DType, Device, Tensor};
 use rayon::prelude::*;
 
-use crate::gguf::GgufFile;
+use crate::gguf::{GgmlType, GgufFile, GgufTensorInfo};
 use crate::nn::kquant::{self, KQuantWeight, Kind};
+use crate::nn::packed::{FloatRows, Mat};
 use crate::nn::{Activation, DeviceExpert, ExpertExec, ExpertWeights};
 use crate::quant::QuantPolicy;
 
@@ -132,33 +133,31 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, act: Activation, policy: Quant
         .collect())
 }
 
-/// The experts without a gate of one layer ([`super::features::Ungated`]),
-/// from its whole matrices as a file stores them: `up` every unit's row of
-/// `hidden` values (`[in, units]`), `bias` a value a unit, `down` every
-/// output's row over the units (`[units, out]`). The units are stored expert
-/// after expert at `widths`, nothing padded. On `device`, as floats.
+/// The matrix `t` of `f` in the type the file has it in: a view of the mapped
+/// file wherever the kernels read that type ([`crate::nn::packed`]). Under
+/// [`crate::import::with_float_load`] its values, for a reference.
 ///
 /// # Errors
-/// Matrices that do not make up `widths`.
-pub fn ungated_row(up: &[f32], bias: Option<&[f32]>, down: &[f32], widths: &[usize], act: Activation, device: &Device) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
-    let units: usize = widths.iter().sum();
-    if units == 0 || !up.len().is_multiple_of(units) || down.len() != up.len() || bias.is_some_and(|b| b.len() != units) {
-        return Err(format!("experts {widths:?} wide over {} up and {} down values", up.len(), down.len()));
+/// A type no kernel multiplies, or a payload that does not read.
+pub(super) fn mat(f: &GgufFile, t: &GgufTensorInfo) -> Result<Mat, String> {
+    let &[inp, out] = t.dims.as_slice() else { return Err(format!("'{}' is {:?}, not a matrix", t.name, t.dims)) };
+    let size = |d: u64| usize::try_from(d).map_err(|e| e.to_string());
+    let (inp, out) = (size(inp)?, size(out)?);
+    let e = |e: crate::gguf::GgufError| e.to_string();
+    if crate::import::float_load() {
+        return Ok(Mat::Floats(FloatRows::of(&f.read_tensor_f32(&t.name).map_err(e)?, out, inp)));
     }
-    let hidden = up.len() / units;
-    let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
-    let mut start = 0;
-    Ok(widths
-        .iter()
-        .map(|&w| {
-            let span = start..start + w;
-            start += w;
-            let up = &up[span.start * hidden..span.end * hidden];
-            let down: Vec<f32> = down.chunks_exact(units).flat_map(|row| row[span.clone()].iter().copied()).collect();
-            let bias = bias.map(|b| &b[span.clone()]);
-            Arc::new(crate::nn::PlainExpert::from_rows(up, bias, &down, [hidden, w], act, device, tier)) as Arc<dyn ExpertExec>
-        })
-        .collect())
+    let half = t.dtype == GgmlType::F16;
+    let got = if half || t.dtype == GgmlType::F32 {
+        FloatRows::new(half, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Floats)
+    } else {
+        match Kind::of(t.dtype) {
+            Some(kind) => KQuantWeight::new(kind, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Blocks),
+            // Types read as another one would be a second copy of the experts.
+            None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, Q8_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
+        }
+    };
+    got.ok_or_else(|| format!("{}: '{}' is not {out} rows of {inp} {} values", super::mixture::named(f), t.name, t.dtype.canonical_name()))
 }
 
 #[cfg(test)]

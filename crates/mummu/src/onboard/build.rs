@@ -11,7 +11,7 @@ use burn::tensor::Tensor;
 
 use super::features::{Attention, CROSS_NORM, Chosen, Features, FeedForward, Layer, Mixer, NormKind, Output, QkNorm, SECOND_NORMS, bias_of};
 use super::ir::{AttnKind, Block, By, ExpertLayer, Folds, Gate, Graph, Head, Modality, MtpInput, Origin, PleNode, Rope, RouteLayer, Routed, Router, Slot, StateKind, Tag};
-use super::weights::Weights;
+use super::weights::{End, Weights};
 use crate::nn::hyper::HyperConnection;
 use crate::nn::ple::{PleBlock, PleInput, PleWeights};
 use crate::nn::qsa::QsaIndexer;
@@ -129,26 +129,20 @@ impl Reader<'_> {
     /// units, `act` between `ffn_up_shexp` (and its bias) and
     /// `ffn_down_shexp`.
     fn plain_shared(&mut self, l: usize, width: usize, act: Activation, bias: bool) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
-        let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
-        let mut read = |f: &str| self.src.vector(&format!("blk.{l}.{f}")).and_then(host);
-        let up = read("ffn_up_shexp.weight")?;
-        let b = bias.then(|| read("ffn_up_shexp.bias")).transpose()?;
-        let down = read("ffn_down_shexp.weight")?;
-        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
-        let hidden = up.len() / width.max(1);
-        if hidden * width != up.len() || down.len() != up.len() {
-            return Err(format!("blk.{l}'s shared expert of {width} units: {} up and {} down values", up.len(), down.len()));
-        }
-        Ok(Arc::new(crate::nn::PlainExpert::from_rows(&up, b.as_deref(), &down, [hidden, width], act, &self.host, tier)))
+        let one = self.src.packed_experts(l, "shexp", &[width], End { act, gated: false, bias })?;
+        one.into_iter().next().ok_or_else(|| format!("blk.{l} has no shared expert"))
     }
 
-    fn mlp(&mut self, l: usize, suffix: &str, act: Activation) -> Result<SwiGluMlp, String> {
-        Ok(SwiGluMlp {
-            gate_proj: self.linear(&format!("blk.{l}.ffn_gate{suffix}.weight"))?,
-            up_proj: self.linear(&format!("blk.{l}.ffn_up{suffix}.weight"))?,
-            down_proj: self.linear(&format!("blk.{l}.ffn_down{suffix}.weight"))?,
-            act,
-        })
+    /// The gated part every token runs, its down matrix rounded up to whole
+    /// blocks of units: the other two get as many, the last ones zeros.
+    fn shared(&mut self, l: usize, width: usize, act: Activation) -> Result<SwiGluMlp, String> {
+        let wide = self.x.shared_columns(l, width);
+        let mut filled = |p: &str| {
+            let name = format!("blk.{l}.ffn_{p}_shexp.weight");
+            if wide == width { self.src.matrix(&name) } else { self.src.matrix_filled(&name, wide) }
+        };
+        let (gate, up) = (filled("gate")?, filled("up")?);
+        Ok(SwiGluMlp { gate_proj: Linear { weight: gate, bias: None }, up_proj: Linear { weight: up, bias: None }, down_proj: self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?, act })
     }
 
     fn streams(&mut self, prefix: &str, inject: bool) -> Result<HyperConnection, String> {
@@ -266,9 +260,7 @@ impl Reader<'_> {
                             score: route.score,
                             renormalize: route.renormalize,
                             bias: route.biased.then(|| self.src.vector(&b("exp_probs_b.bias")).map(Param::from_tensor)).transpose()?,
-                            // Parts of a split layer without a gate are added
-                            // plainly: the scores only choose.
-                            weighted: ungated.is_none(),
+                            weighted: route.weighted,
                         },
                     }),
                     Chosen::Block { .. } => None,
@@ -276,7 +268,7 @@ impl Reader<'_> {
                 shared: shared
                     .iter()
                     .filter(|_| ungated.is_none())
-                    .map(|x| Ok::<_, String>((self.mlp(l, "_shexp", act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
+                    .map(|x| Ok::<_, String>((self.shared(l, x.width, act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
                     .collect::<Result<_, _>>()?,
                 bias: ungated.filter(|u| u.down_bias).map(|_| self.src.vector(&b("ffn_down.bias"))).transpose()?,
                 plain: match (ungated, shared) {
@@ -761,16 +753,18 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             if acts.any(|a| a != act) {
                 return Err("routed layers with different activations: one is implemented".into());
             }
-            // Experts with a gate come from their banks, those without one
-            // from the units of their layer, cut at their widths.
-            let ungated = |l: usize| matches!(x.blocks().nth(l).map(|(_, f)| f.ffn), Some(FeedForward::Routed { ungated: Some(_), .. }));
-            let gated: Vec<usize> = routed.iter().copied().filter(|&l| !ungated(l)).collect();
-            let mut banks = if gated.is_empty() { Vec::new() } else { src.experts(&gated, n, act)? }.into_iter();
+            // Experts end to end are the units of their layer's matrices, cut
+            // at their widths; the others come from banks.
+            let widths = |l: usize| x.expert_widths.get(l).filter(|w| !w.is_empty());
+            let stacked: Vec<usize> = routed.iter().copied().filter(|&l| widths(l).is_none()).collect();
+            let mut banks = if stacked.is_empty() { Vec::new() } else { src.experts(&stacked, n, act)? }.into_iter();
             let mut rows = Vec::with_capacity(routed.len());
             for &l in &routed {
-                if let Some(FeedForward::Routed { ungated: Some(u), .. }) = x.blocks().nth(l).map(|(_, f)| f.ffn) {
-                    let widths = x.expert_widths.get(l).ok_or_else(|| format!("blk.{l}'s experts have no widths"))?;
-                    rows.push(src.ungated_experts(l, widths, act, u.up_bias)?);
+                let plain = x.blocks().nth(l).and_then(|(_, f)| if let FeedForward::Routed { ungated, .. } = f.ffn { ungated } else { None });
+                if let Some(widths) = widths(l) {
+                    rows.push(src.packed_experts(l, "exps", widths, End { act, gated: plain.is_none(), bias: plain.is_some_and(|u| u.up_bias) })?);
+                } else if plain.is_some() {
+                    return Err(format!("blk.{l}'s experts have no widths"));
                 } else {
                     rows.push(banks.next().ok_or("a row a routed layer")?);
                 }

@@ -173,6 +173,8 @@ mod graph_tests;
 #[cfg(test)]
 mod loader_tests;
 #[cfg(test)]
+mod packed_tests;
+#[cfg(test)]
 pub(crate) mod reference;
 #[cfg(any(test, feature = "toy-models"))]
 #[doc(hidden)]

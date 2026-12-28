@@ -223,7 +223,7 @@ pub fn always(a: &super::AlwaysOn, x: Tensor<2>, norm: Option<&RmsNorm>, plus: O
         eps.unwrap_or(0.0),
         has | SIGMOID,
         1,
-        false,
+        super::Shares::Scores.code(),
     ));
     let bits = gate_bits(w.act).expect("always_fits");
     let [g, u, d] = [&w.gate, &w.up, &w.down].map(|p| blocks(p, &device).expect("always_fits"));
@@ -345,7 +345,7 @@ pub fn experts(choice: super::Choice<'_>, banks: [&GpuBank; 3], act: Activation,
     let ([gamma, ..], has) = frame(&x, gamma, None, None);
     let route = match choice {
         super::Choice::Made(route) => route.clone(),
-        super::Choice::Router { router, k, renorm } => {
+        super::Choice::Router { router, k, shares } => {
             let w = router.weight.val();
             let whole = super::kquant::site(&router.weight.id).is_none() && router.bias.is_none() && w.dtype() == DType::F32 && w.device() == x.device();
             if whole {
@@ -356,10 +356,10 @@ pub fn experts(choice: super::Choice<'_>, banks: [&GpuBank; 3], act: Activation,
                     eps,
                     has,
                     k,
-                    renorm,
+                    shares.code(),
                 ))
             } else {
-                super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, renorm)
+                super::kquant_gpu::moe_route(linear(router, x.clone(), around.norm, None), k, shares)
             }
         }
     };
@@ -461,7 +461,7 @@ pub trait FramedGpuOps: Backend {
     /// [in, experts]` f32. With [`SIGMOID`], `k` and `experts` 1: the weight
     /// is the product's sigmoid.
     #[allow(clippy::too_many_arguments)]
-    fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self>;
+    fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self>;
     /// One product of the `k` experts in `route` over their stacked weights:
     /// with [`PAIR`] the gates of `x [1, in]` as `[k, n_out]` (`beside`:
     /// `gamma`), else their weighted sum over `x [k, in]` as `[1, n_out]`
@@ -1222,7 +1222,7 @@ mod cube_impl {
     /// softmaxes the logits and takes the best `k`
     /// ([`KQuantGpuOps::kq_moe_route`]).
     #[cube(launch_unchecked)]
-    fn route_pick_kernel(part: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, inp: u32, of: u32, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] renorm: bool, #[comptime] has: u32) {
+    fn route_pick_kernel(part: &Tensor<f32>, out: &mut Tensor<f32>, eps: f32, inp: u32, of: u32, #[comptime] ne: u32, #[comptime] k: u32, #[comptime] shares: u32, #[comptime] has: u32) {
         let lane = usize::cast_from(UNIT_POS_X);
         let plane = usize::cast_from(UNIT_POS_Y);
         let ne_u = comptime!(ne as usize);
@@ -1347,8 +1347,11 @@ mod cube_impl {
                 #[unroll]
                 for j in 0..kk {
                     let mut v = picked[j];
-                    if comptime!(renorm) {
+                    if comptime!(shares == 1) {
                         v /= kept;
+                    }
+                    if comptime!(shares == 2) {
+                        v = 1.0f32;
                     }
                     out[j] = v;
                 }
@@ -1408,7 +1411,7 @@ mod cube_impl {
         /// The route is `aux[0]`; `gamma` a norm's or the residual.
         Experts { k: u32 },
         /// The router is `w[0]`.
-        Route { k: u32, renorm: bool },
+        Route { k: u32, shares: u32 },
     }
 
     impl<R: CubeRuntime> Launch<R> {
@@ -1643,7 +1646,7 @@ mod cube_impl {
                         );
                     }
                 }
-                Kind::Route { k, renorm } => {
+                Kind::Route { k, shares } => {
                     let ne = w[0].meta.shape()[1];
                     let spread = spread(c);
                     let of = spread * c[0];
@@ -1676,7 +1679,7 @@ mod cube_impl {
                             of,
                             u(ne),
                             k,
-                            renorm,
+                            shares,
                             *has,
                         );
                     }
@@ -1873,10 +1876,10 @@ mod cube_impl {
             (q, k, v)
         }
 
-        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self> {
+        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self> {
             let [x, w, gamma] = [x, w, gamma].map(into_contiguous);
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, 2 * k]));
-            let kind = Kind::Route { k: k as u32, renorm };
+            let kind = Kind::Route { k: k as u32, shares };
             Launch { kind, x, gamma, w: vec![w], aux: vec![], outs: vec![out.clone()], eps, codes: [0; 3], has }.go();
             out
         }
@@ -1940,7 +1943,7 @@ mod fusion_impl {
         Row { eps: f32, codes: [u32; 2], has: u32, out: usize },
         Heads { eps: f32, codes: [u32; 3], has: u32, outs: [usize; 3] },
         Conv { eps: f32, code: u32, has: u32 },
-        Route { eps: f32, has: u32, k: usize, renorm: bool },
+        Route { eps: f32, has: u32, k: usize, shares: u32 },
         Experts { eps: f32, codes: [u32; 2], has: u32, out: usize, k: usize },
     }
 
@@ -1971,9 +1974,9 @@ mod fusion_impl {
                     let (y, window) = B1::framed_conv(x, w, gamma, window, taps, eps, code, has);
                     vec![y, window]
                 }
-                Kind::Route { eps, has, k, renorm } => {
+                Kind::Route { eps, has, k, shares } => {
                     let [x, w, gamma] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
-                    vec![B1::framed_route(x, w, gamma, eps, has, k, renorm)]
+                    vec![B1::framed_route(x, w, gamma, eps, has, k, shares)]
                 }
                 Kind::Experts { eps, codes, has, out, k } => {
                     let [x, route, beside] = [0, 1, 2].map(|i| handles.get_float_tensor::<B1>(&ins[i]));
@@ -2002,10 +2005,10 @@ mod fusion_impl {
     }
 
     impl<B: FusionBackend + FramedGpuOps> FramedGpuOps for Fusion<B> {
-        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, renorm: bool) -> FloatTensor<Self> {
+        fn framed_route(x: FloatTensor<Self>, w: FloatTensor<Self>, gamma: FloatTensor<Self>, eps: f32, has: u32, k: usize, shares: u32) -> FloatTensor<Self> {
             let client = x.client.clone();
             let ins = [x.into_ir(), w.into_ir(), gamma.into_ir()];
-            let [y] = register::<B, 1>(&client, "mummu_framed_route", Kind::Route { eps, has, k, renorm }, &ins, [Shape::new([1, 2 * k])]);
+            let [y] = register::<B, 1>(&client, "mummu_framed_route", Kind::Route { eps, has, k, shares }, &ins, [Shape::new([1, 2 * k])]);
             y
         }
 
@@ -2128,7 +2131,7 @@ mod tests {
         let mut norm = crate::nn::rms_norm(inp, 1e-5, &device);
         norm.gamma = Param::from_tensor(Tensor::<1>::from_data(TensorData::new(row(inp, 5).iter().map(|v| v + 1.5).collect::<Vec<_>>(), [inp]), &device));
         let (x, plus) = (two(&row(inp, 1), &device), two(&row(inp, 9), &device));
-        for (ne, k, renorm) in [(8usize, 2usize, true), (40, 8, false)] {
+        for (ne, k, shares) in [(8usize, 2usize, crate::nn::Shares::Renormalized), (40, 8, crate::nn::Shares::Scores), (16, 16, crate::nn::Shares::Ones)] {
             let bank = |out: usize, inp: usize, kind: Kind, seed: usize| {
                 let ws: Vec<_> = (0..ne).map(|e| random_weight(kind, out, inp, (seed + e) as u64)).collect();
                 GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).expect("lands")
@@ -2143,10 +2146,10 @@ mod tests {
                 // Summed in f64: a matmul on the card may round to f16.
                 let nh = host(nx.clone());
                 let logits: Vec<f32> = (0..ne).map(|e| (0..inp).map(|i| f64::from(nh[i]) * f64::from(rw[i * ne + e])).sum::<f64>() as f32).collect();
-                let route = moe_route(two(&logits, &device), k, renorm);
+                let route = moe_route(two(&logits, &device), k, shares);
                 // The norm ahead has nothing to do with the activation.
                 for act in if n.is_some() { &[Activation::Silu, Activation::GeluTanh][..] } else { &[Activation::GeluTanh] }.iter().copied() {
-                let choice = crate::nn::Choice::Router { router: &router, k, renorm };
+                let choice = crate::nn::Choice::Router { router: &router, k, shares };
                 let want = host(moe_swiglu(&g, &u, &d, act, nx.clone(), &route, k).expect("shapes") + plus.clone());
                 let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
                 for c in [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how | (3 * how) << 8])).map(Some).chain([None]) {

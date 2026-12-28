@@ -1,0 +1,887 @@
+//! A layer's experts end to end, as a compact file stores them
+//! ([`PackedRow`]): every projection is one matrix over the units of all
+//! experts, in the type the file gave it, and an expert is a span of units.
+//!
+//! - `gate` and `up` have a row a unit, experts one behind the other.
+//! - `down` has a row an output and a column a unit. A row is made of blocks,
+//!   so every expert's columns start at a block: its width is rounded up and
+//!   the columns nobody fills are zero.
+//!
+//! So neighbours that run for the same tokens are one span, and run as one
+//! product each way ([`spans`]): a layer with every expert on costs what the
+//! layer it was split from costs, and one with some off costs a product more
+//! for every gap. Between the products every unit is multiplied by its
+//! expert's weight and put at its column ([`PackedRow::spread`]), instead of
+//! a sum over the experts' answers behind them.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use burn::tensor::{Device, Tensor, TensorData};
+use rayon::prelude::*;
+
+use super::Activation;
+use super::kquant::{self, Acts, Blocks, KQuantWeight, Kind, Site};
+use super::moe::ExpertExec;
+use super::residency::Routed;
+
+/// A matrix of floats as a file stores them, `out` rows of `inp`.
+#[derive(Debug, Clone)]
+pub struct FloatRows {
+    pub out: usize,
+    pub inp: usize,
+    /// f16, else f32; little-endian.
+    pub half: bool,
+    bytes: Blocks,
+    /// Values from one row to the next.
+    pitch: usize,
+}
+
+impl FloatRows {
+    /// `None` when `bytes` are not that many values.
+    #[must_use]
+    pub fn new(half: bool, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
+        let bytes = bytes.into();
+        (bytes.len() == out * inp * if half { 2 } else { 4 }).then_some(Self { out, inp, half, bytes, pitch: inp })
+    }
+
+    /// `values` as they are, a row after another.
+    #[must_use]
+    pub fn of(values: &[f32], out: usize, inp: usize) -> Self {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Self::new(false, out, inp, bytes).expect("as many values as rows and inputs make")
+    }
+
+    const fn size(&self) -> usize {
+        if self.half { 2 } else { 4 }
+    }
+
+    /// Rows `rows` over inputs `cols`: a window of the same bytes.
+    fn part(&self, rows: &Range<usize>, cols: &Range<usize>) -> Self {
+        let n = self.size();
+        let at = |r: usize, c: usize| (r * self.pitch + c) * n;
+        let span = if rows.is_empty() || cols.is_empty() { 0..0 } else { at(rows.start, cols.start)..at(rows.end - 1, cols.end) };
+        Self { out: rows.len(), inp: cols.len(), half: self.half, bytes: self.bytes.slice(span), pitch: self.pitch }
+    }
+
+    fn raw(&self, o: usize) -> &[u8] {
+        let n = self.size();
+        if self.inp == 0 {
+            return &[];
+        }
+        &self.bytes[o * self.pitch * n..(o * self.pitch + self.inp) * n]
+    }
+
+    /// Row `o` as numbers.
+    fn row(&self, o: usize, to: &mut [f32]) {
+        use half::slice::HalfFloatSliceExt as _;
+        let raw = self.raw(o);
+        if self.half {
+            // SAFETY: any two bytes are an f16; only the aligned middle is
+            // read as such.
+            let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
+            if cfg!(target_endian = "little") && a.is_empty() && b.is_empty() {
+                mid.convert_to_f32_slice(to);
+            } else {
+                to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
+            }
+        } else {
+            to.iter_mut().zip(raw.as_chunks::<4>().0).for_each(|(t, b)| *t = f32::from_le_bytes(*b));
+        }
+    }
+
+    fn rows(&self, r: Range<usize>) -> Vec<f32> {
+        let mut v = vec![0f32; r.len() * self.inp];
+        if self.inp > 0 {
+            v.chunks_exact_mut(self.inp).zip(r).for_each(|(v, o)| self.row(o, v));
+        }
+        v
+    }
+
+    /// `x [m, inp]` times this: `[m, out]`. A tile of rows at a time is made
+    /// f32, inside the product.
+    fn product(&self, x: &[f32], m: usize) -> Vec<f32> {
+        const TILE: usize = 32;
+        assert_eq!(x.len(), m * self.inp, "activation shape");
+        let mut y = vec![0f32; m * self.out];
+        let yp = y.as_mut_ptr() as usize;
+        (0..self.out.div_ceil(TILE)).into_par_iter().for_each(|t| {
+            let o0 = t * TILE;
+            let n = TILE.min(self.out - o0);
+            let tile = self.rows(o0..o0 + n);
+            // SAFETY: each task owns columns `[o0, o0 + n)` of `y`, which
+            // outlives the loop.
+            unsafe { kquant::tile_product(x, &tile, [m, self.inp, n], (yp as *mut f32).add(o0), self.out) };
+        });
+        y
+    }
+}
+
+/// One projection of a layer's experts, in the type its file gave it.
+#[derive(Debug, Clone)]
+pub enum Mat {
+    Blocks(KQuantWeight),
+    Floats(FloatRows),
+}
+
+impl Mat {
+    #[must_use]
+    pub const fn out(&self) -> usize {
+        match self {
+            Self::Blocks(w) => w.out,
+            Self::Floats(w) => w.out,
+        }
+    }
+
+    #[must_use]
+    pub const fn inp(&self) -> usize {
+        match self {
+            Self::Blocks(w) => w.inp,
+            Self::Floats(w) => w.inp,
+        }
+    }
+
+    /// Stored bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Blocks(w) => w.bytes(),
+            Self::Floats(w) => w.out * w.inp * w.size(),
+        }
+    }
+
+    /// Values a block.
+    #[must_use]
+    pub const fn block(&self) -> usize {
+        match self {
+            Self::Blocks(w) => w.kind.block(),
+            Self::Floats(_) => 1,
+        }
+    }
+
+    /// Output rows `r`: a view.
+    #[must_use]
+    pub fn rows(&self, r: &Range<usize>) -> Self {
+        match self {
+            Self::Blocks(w) => Self::Blocks(w.split_rows(r.clone())),
+            Self::Floats(w) => Self::Floats(w.part(r, &(0..w.inp))),
+        }
+    }
+
+    /// Inputs `r`, whole blocks: a view.
+    #[must_use]
+    pub fn cols(&self, r: &Range<usize>) -> Self {
+        match self {
+            Self::Blocks(w) => Self::Blocks(w.split_cols(r)),
+            Self::Floats(w) => Self::Floats(w.part(&(0..w.out), r)),
+        }
+    }
+
+    /// Row `o`'s stored bytes over its inputs.
+    pub(crate) fn gathered(&self) -> Vec<u8> {
+        match self {
+            Self::Blocks(w) => w.gathered(),
+            Self::Floats(w) => (0..w.out).flat_map(|o| w.raw(o)).copied().collect(),
+        }
+    }
+
+    /// Is it a view of a mapped file?
+    #[cfg(test)]
+    pub(crate) fn mapped(&self) -> bool {
+        match self {
+            Self::Blocks(w) => w.is_mapped(),
+            Self::Floats(w) => matches!(w.bytes, Blocks::Mapped(..)),
+        }
+    }
+
+    /// The storage tier it is, for labels.
+    fn precision(&self) -> crate::pack::Precision {
+        use crate::pack::Precision as P;
+        match self {
+            Self::Blocks(w) if matches!(w.kind, Kind::Q4K | Kind::Q5K) => P::Q4,
+            Self::Blocks(_) => P::Q8,
+            Self::Floats(_) => P::F32,
+        }
+    }
+
+    /// `x [m, inp]` times this: `[m, out]` on the host, blocks by the route
+    /// raced for that shape.
+    fn product(&self, x: Vec<f32>, m: usize) -> Vec<f32> {
+        match self {
+            Self::Floats(w) => w.product(&x, m),
+            Self::Blocks(w) => {
+                let x = Tensor::<2>::from_data(TensorData::new(x, [m, w.inp]), &crate::backend::cpu_device());
+                values(Site::unlisted(w.clone()).forward(x))
+            }
+        }
+    }
+
+    /// Output rows `[o0, o0 + n)` of the product with one row, each handed to
+    /// `p` as (output row, value).
+    fn span(&self, x: &RowInput<'_>, o0: usize, n: usize, p: &mut dyn FnMut(usize, f32)) {
+        const AT_ONCE: usize = 8;
+        match self {
+            Self::Blocks(w) => kquant::row_span(w, x.acts(w.kind), o0, n, p),
+            Self::Floats(w) => {
+                let mut y = [0f32; AT_ONCE];
+                for from in (o0..o0 + n).step_by(AT_ONCE) {
+                    let n = AT_ONCE.min(o0 + n - from);
+                    super::float_row::dots(x.x, &w.rows(from..from + n), &mut y[..n]);
+                    y[..n].iter().enumerate().for_each(|(i, &v)| p(from + i, v));
+                }
+            }
+        }
+    }
+}
+
+/// One row, quantized once for each kind of activation block read from it.
+struct RowInput<'a> {
+    x: &'a [f32],
+    acts: [std::sync::OnceLock<Acts>; 2],
+}
+
+impl<'a> RowInput<'a> {
+    fn new(x: &'a [f32]) -> Self {
+        Self { x, acts: Default::default() }
+    }
+
+    fn acts(&self, kind: Kind) -> &Acts {
+        self.acts[usize::from(kind == Kind::Q80)].get_or_init(|| kquant::acts_row(kind, self.x))
+    }
+
+    /// Quantize for `w` now, so that no task waits for one that does.
+    fn ready(&self, w: &Mat) {
+        if let Mat::Blocks(w) = w {
+            self.acts(w.kind);
+        }
+    }
+}
+
+fn values(t: Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().expect("host values")
+}
+
+/// One layer's experts end to end.
+#[derive(Debug)]
+pub struct PackedRow {
+    /// `None`: experts without a gate, `act` between their two matrices.
+    pub gate: Option<Mat>,
+    pub up: Mat,
+    /// A value a unit, on `up`'s output.
+    pub bias: Option<Vec<f32>>,
+    pub down: Mat,
+    pub act: Activation,
+    /// The weights id of the file they are from.
+    group: String,
+    /// Where each expert's units start, and the end of the last.
+    units: Vec<usize>,
+    /// Where each expert's columns of `down` start, and the end of the last.
+    cols: Vec<usize>,
+}
+
+/// Neighbouring experts that run for the same rows of a batch.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Span<'a> {
+    pub experts: Range<usize>,
+    pub rows: &'a [i32],
+    /// An expert's weight on each of the rows.
+    pub weights: Vec<&'a [f32]>,
+}
+
+/// `active`, ascending by expert, as the fewest spans.
+#[must_use]
+pub fn spans<'a>(active: &[Routed<'a>]) -> Vec<Span<'a>> {
+    let mut out: Vec<Span<'a>> = Vec::new();
+    for (e, (rows, weights)) in active {
+        match out.last_mut().filter(|s| s.experts.end == *e && s.rows == rows) {
+            Some(s) => {
+                s.experts.end += 1;
+                s.weights.push(weights);
+            }
+            None => out.push(Span { experts: *e..*e + 1, rows, weights: vec![weights] }),
+        }
+    }
+    out
+}
+
+impl PackedRow {
+    /// `gate` and `up` with a row a unit, `down` with a column a unit, each
+    /// expert's columns rounded up to `block`: that of the type `down` is
+    /// stored in, whatever it was read as.
+    ///
+    /// # Errors
+    /// Matrices that `widths` do not make up.
+    pub fn new(gate: Option<Mat>, up: Mat, bias: Option<Vec<f32>>, down: Mat, widths: &[usize], block: usize, act: Activation) -> Result<Self, String> {
+        let ends = |f: &dyn Fn(usize) -> usize| -> Vec<usize> { std::iter::once(0).chain(widths.iter().scan(0, |at, &w| { *at += f(w); Some(*at) })).collect() };
+        let (units, cols) = (ends(&|w| w), ends(&|w| w.next_multiple_of(block)));
+        let (n, wide) = (units[widths.len()], cols[widths.len()]);
+        let gates = gate.as_ref().is_none_or(|g| (g.out(), g.inp()) == (n, up.inp()));
+        if n == 0 || up.out() != n || !gates || down.inp() != wide || bias.as_ref().is_some_and(|b| b.len() != n) {
+            let shape = |m: &Mat| [m.out(), m.inp()];
+            return Err(format!("experts {widths:?} wide make {n} units and {wide} columns; gate {:?}, up {:?}, down {:?}", gate.as_ref().map(shape), shape(&up), shape(&down)));
+        }
+        Ok(Self { gate, up, bias, down, act, group: "float".into(), units, cols })
+    }
+
+    /// The same, from the file whose weights id is `group`.
+    #[must_use]
+    pub fn of(mut self, group: &str) -> Self {
+        self.group = group.into();
+        self
+    }
+
+    /// The weights id of the file they are from.
+    #[must_use]
+    pub fn group(&self) -> &str {
+        &self.group
+    }
+
+    /// How many experts.
+    #[must_use]
+    #[allow(clippy::len_without_is_empty)] // it has at least one
+    pub fn len(&self) -> usize {
+        self.units.len() - 1
+    }
+
+    /// The units of `experts`.
+    #[must_use]
+    pub fn units(&self, experts: &Range<usize>) -> Range<usize> {
+        self.units[experts.start]..self.units[experts.end]
+    }
+
+    /// The columns of `experts` in `down`.
+    #[must_use]
+    pub fn cols(&self, experts: &Range<usize>) -> Range<usize> {
+        self.cols[experts.start]..self.cols[experts.end]
+    }
+
+    /// Units and hidden size.
+    #[must_use]
+    pub fn shape(&self) -> [usize; 2] {
+        [self.up.out(), self.up.inp()]
+    }
+
+    /// What it is, for a list of what was measured: its shape and types.
+    #[must_use]
+    pub fn kinds(&self) -> String {
+        let of = |m: &Mat| match m {
+            Mat::Blocks(w) => format!("{:?}", w.kind),
+            Mat::Floats(w) => if w.half { "F16" } else { "F32" }.to_string(),
+        };
+        let [units, hidden] = self.shape();
+        format!("{units}x{hidden} {} {} {}", self.gate.as_ref().map_or_else(|| "-".to_string(), of), of(&self.up), of(&self.down))
+    }
+
+    /// Stored bytes of expert `e`.
+    #[must_use]
+    pub fn bytes_of(&self, e: usize) -> u64 {
+        let (units, cols) = (self.units(&(e..e + 1)).len(), self.cols(&(e..e + 1)).len());
+        let rows = |m: &Mat| (m.bytes() / m.out() * units) as u64;
+        let down = self.down.bytes() as u64 * cols as u64 / self.down.inp() as u64;
+        self.gate.as_ref().map_or(0, rows) + rows(&self.up) + down + self.bias.as_ref().map_or(0, |_| 4 * units as u64)
+    }
+
+    /// Expert `e` as floats on `device`, one without kernels for blocks.
+    fn floats(&self, e: usize, device: &Device) -> Arc<dyn ExpertExec> {
+        use crate::nn::{DeviceExpert, ExpertWeights, PlainExpert};
+        let one = e..e + 1;
+        let (units, cols) = (self.units(&one), self.cols(&one));
+        if units.is_empty() {
+            // No device takes a matrix of nothing: one unit that is zero.
+            let none = |out, inp| Mat::Floats(FloatRows::of(&vec![0.0; out * inp], out, inp));
+            let (hidden, out) = (self.up.inp(), self.down.out());
+            let one = Self::new(self.gate.as_ref().map(|_| none(1, hidden)), none(1, hidden), self.bias.as_ref().map(|_| vec![0.0]), none(out, 1), &[1], 1, self.act);
+            return one.expect("one unit").floats(0, device);
+        }
+        let part = |m: &Mat| match m.rows(&units) {
+            Mat::Blocks(w) => w.dequantize_out_in(),
+            Mat::Floats(w) => w.rows(0..w.out),
+        };
+        let down: Vec<f32> = match self.down.cols(&cols) {
+            Mat::Blocks(w) => w.dequantize_out_in(),
+            Mat::Floats(w) => w.rows(0..w.out),
+        };
+        let down: Vec<f32> = down.chunks_exact(cols.len()).flat_map(|r| &r[..units.len()]).copied().collect();
+        let (up, hidden) = (part(&self.up), self.up.inp());
+        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+        match &self.gate {
+            None => Arc::new(PlainExpert::from_rows(&up, self.bias.as_ref().map(|b| &b[units.clone()]), &down, [hidden, units.len()], self.act, device, tier)),
+            Some(g) => {
+                // `[in, out]`, as every linear.
+                let weight = |v: Vec<f32>, out: usize, inp: usize| burn::module::Param::from_tensor(crate::import::packed_or_float(&v, out, inp, crate::quant::QuantPolicy::Off, device));
+                let weights = ExpertWeights { gate: weight(part(g), units.len(), hidden), up: weight(up, units.len(), hidden), down: weight(down, self.down.out(), units.len()), act: self.act };
+                let bytes = weights.device_bytes().unwrap_or_else(|| self.bytes_of(e));
+                Arc::new(DeviceExpert::new(weights, device.clone(), tier, bytes))
+            }
+        }
+    }
+
+    /// Its experts as units of a pool.
+    #[must_use]
+    pub fn experts(self) -> Vec<Arc<dyn ExpertExec>> {
+        let row = Arc::new(self);
+        (0..row.len()).map(|e| Arc::new(PackedExpert { row: Arc::clone(&row), e }) as Arc<dyn ExpertExec>).collect()
+    }
+
+    /// `act(gate) * up`, or `act(up + bias)` without a gate, over the units
+    /// `at`.
+    fn fire(&self, gate: Option<Vec<f32>>, mut up: Vec<f32>, at: &Range<usize>) -> Vec<f32> {
+        let wide = at.len();
+        if let Some(b) = &self.bias {
+            up.chunks_exact_mut(wide).for_each(|r| r.iter_mut().zip(&b[at.clone()]).for_each(|(v, b)| *v += b));
+        }
+        let host = |v: Vec<f32>| {
+            let m = v.len() / wide;
+            Tensor::<2>::from_data(TensorData::new(v, [m, wide]), &crate::backend::cpu_device())
+        };
+        values(match gate {
+            Some(g) => self.act.gate(host(g), host(up)),
+            None => self.act.apply(host(up)),
+        })
+    }
+
+    /// One row's units `from..from + v.len()`, each times its expert's weight,
+    /// at their columns: `to` is what lies from column `first` on.
+    fn spread(&self, experts: &Range<usize>, weight: &dyn Fn(usize) -> f32, v: &[f32], from: usize, to: &mut dyn FnMut(usize, f32)) {
+        let end = from + v.len();
+        for e in experts.clone() {
+            let (a, b) = (self.units[e].max(from), self.units[e + 1].min(end));
+            if a < b {
+                let w = weight(e);
+                let col = self.cols[e] + a - self.units[e];
+                v[a - from..b - from].iter().enumerate().for_each(|(i, &v)| to(col + i, w * v));
+            }
+        }
+    }
+
+    /// `Σ w · expert(x)` over `active` (ascending by expert) for the rows
+    /// `host [bt, hidden]`, on the host.
+    #[must_use]
+    pub fn run(&self, host: &[f32], bt: usize, active: &[Routed<'_>]) -> Vec<f32> {
+        let mut spans = spans(active);
+        // An expert may have no units: it answers nothing.
+        spans.retain(|s| !self.units(&s.experts).is_empty());
+        if bt == 1
+            && !super::refarith::enabled()
+            && let Some(y) = step(&spans.iter().map(|s| (self, s.clone())).collect::<Vec<_>>(), host)
+        {
+            return y;
+        }
+        let out = self.down.out();
+        let mut y = vec![0f32; bt * out];
+        // Workers run under the calling model's host picks.
+        let prof = crate::flex::switches::current();
+        let run = |s: &Span<'_>| crate::flex::switches::scoped(prof.clone(), || self.batch(host, bt, s));
+        let ys: Vec<Vec<f32>> = if let [s] = &spans[..] { vec![run(s)] } else { spans.par_iter().map(run).collect() };
+        for (s, part) in spans.iter().zip(&ys) {
+            for (&r, part) in s.rows.iter().zip(part.chunks_exact(out)) {
+                let r = usize::try_from(r).expect("token row is non-negative");
+                y[r * out..(r + 1) * out].iter_mut().zip(part).for_each(|(y, v)| *y += v);
+            }
+        }
+        y
+    }
+
+    /// One span over its rows of `host [bt, hidden]`: `[rows, out]`.
+    fn batch(&self, host: &[f32], bt: usize, s: &Span<'_>) -> Vec<f32> {
+        let h = self.up.inp();
+        let m = s.rows.len();
+        // Rows are ascending: as many as there are is all of them.
+        let x: Vec<f32> = if m == bt { host.to_vec() } else { s.rows.iter().flat_map(|&r| &host[r as usize * h..][..h]).copied().collect() };
+        let (units, cols) = (self.units(&s.experts), self.cols(&s.experts));
+        let gate = self.gate.as_ref().map(|g| g.rows(&units).product(x.clone(), m));
+        let v = self.fire(gate, self.up.rows(&units).product(x, m), &units);
+        let mut wide = vec![0f32; m * cols.len()];
+        wide.par_chunks_exact_mut(cols.len()).zip(v.par_chunks_exact(units.len())).enumerate().for_each(|(i, (to, v))| {
+            self.spread(&s.experts, &|e| s.weights[e - s.experts.start][i], v, units.start, &mut |c, v| to[c - cols.start] = v);
+        });
+        drop(v);
+        self.down.cols(&cols).product(wide, m)
+    }
+}
+
+/// One token through spans of layers' experts, on the host: `Σ w · expert(x)`
+/// over all of them. Two parallel jobs however many there are, as
+/// [`kquant::experts_step`]: every unit with its activation, then every output
+/// summed over the spans. `None`: an activation without a row kernel.
+fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
+    let act = parts.iter().map(|(r, _)| crate::flex::elementwise::gate_row(r.act)).collect::<Option<Vec<_>>>()?;
+    let out = parts.first()?.0.down.out();
+    if parts.iter().any(|(r, _)| r.down.out() != out || r.up.inp() != x.len()) {
+        return None;
+    }
+    let _s = crate::prof::scope("moe.packed");
+    let row = RowInput::new(x);
+    parts.iter().for_each(|(r, _)| r.gate.iter().chain([&r.up]).for_each(|w| row.ready(w)));
+    let threads = rayon::current_num_threads();
+    let share = |total: usize, bytes: usize| crate::flex::grain::Shape { out: total, bytes, rows: 1 };
+    // Of each part its units, and where its columns start among all.
+    let at: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.units(&s.experts)).collect();
+    let cols: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.cols(&s.experts)).collect();
+    let starts: Vec<usize> = std::iter::once(0).chain(cols.iter().scan(0, |a, c| { *a += c.len(); Some(*a) })).collect();
+    let units: usize = at.iter().map(Range::len).sum();
+    let mut mid = vec![0f32; starts[parts.len()]];
+    let mp = mid.as_mut_ptr() as usize;
+    let first = |each: usize| {
+        let per = kquant::row_share(units, each * threads);
+        let tasks: Vec<(usize, Range<usize>)> = at.iter().enumerate().flat_map(|(i, r)| r.clone().step_by(per).map(move |a| (i, a..(a + per).min(r.end)))).collect();
+        crate::flex::team::each(tasks.len(), |t| {
+            let (i, r) = &tasks[t];
+            let (p, s) = &parts[*i];
+            let mut u = vec![0f32; r.len()];
+            p.up.span(&row, r.start, r.len(), &mut |o, v| u[o - r.start] = v);
+            if let Some(b) = &p.bias {
+                u.iter_mut().zip(&b[r.clone()]).for_each(|(v, b)| *v += b);
+            }
+            let mut g = match &p.gate {
+                Some(gate) => {
+                    let mut g = vec![0f32; r.len()];
+                    gate.span(&row, r.start, r.len(), &mut |o, v| g[o - r.start] = v);
+                    g
+                }
+                None => std::mem::replace(&mut u, vec![1f32; r.len()]),
+            };
+            act[*i](&mut g, &u);
+            // SAFETY: a unit has a column of its own, and no task shares a
+            // unit; `mid` outlives the job.
+            p.spread(&s.experts, &|e| s.weights[e - s.experts.start][0], &g, r.start, &mut |c, v| unsafe { *(mp as *mut f32).add(starts[*i] + c - cols[*i].start) = v });
+        });
+    };
+    let read: usize = parts.iter().zip(&at).map(|((r, _), at)| r.gate.iter().chain([&r.up]).map(|w| w.bytes() / w.out() * at.len()).sum::<usize>()).sum();
+    crate::flex::grain::raced(share(units, read), threads, first);
+    let downs: Vec<Mat> = parts.iter().zip(&cols).map(|((r, _), c)| r.down.cols(c)).collect();
+    let mids: Vec<RowInput<'_>> = starts.windows(2).map(|w| RowInput::new(&mid[w[0]..w[1]])).collect();
+    mids.iter().zip(&downs).for_each(|(m, d)| m.ready(d));
+    let mut y = vec![0f32; out];
+    let yp = y.as_mut_ptr() as usize;
+    let second = |each: usize| {
+        let per = kquant::row_share(out, each * threads);
+        crate::flex::team::each(out.div_ceil(per), |t| {
+            let o0 = t * per;
+            let n = per.min(out - o0);
+            // SAFETY: each task owns outputs `[o0, o0 + n)`; `y` outlives the job.
+            let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(o0), n) };
+            for (d, m) in downs.iter().zip(&mids) {
+                d.span(m, o0, n, &mut |o, v| y[o - o0] += v);
+            }
+        });
+    };
+    crate::flex::grain::raced(share(out, downs.iter().map(Mat::bytes).sum()), threads, second);
+    Some(y)
+}
+
+/// Expert `e` of a layer stored end to end: a unit of the pool that holds
+/// nothing of its own.
+pub struct PackedExpert {
+    pub row: Arc<PackedRow>,
+    pub e: usize,
+}
+
+impl ExpertExec for PackedExpert {
+    fn tier(&self) -> crate::tier::Tier {
+        crate::tier::Tier { device: 0, precision: self.row.up.precision() }
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        self.row.bytes_of(self.e)
+    }
+
+    fn device_bytes(&self) -> u64 {
+        super::packed_gpu::bytes_of(&self.row, self.e)
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        debug_assert_eq!(x.len(), rows * hidden);
+        let all = ((0..).take(rows).collect(), vec![1f32; rows]);
+        self.row.run(x, rows, &[(self.e, &all)])
+    }
+
+    fn copy_to(&self, device: &Device) -> Option<Arc<dyn ExpertExec>> {
+        if !super::packed_gpu::runs_on(device) {
+            return Some(self.row.floats(self.e, device));
+        }
+        let bank = Arc::new(super::packed_gpu::PackedBank::upload(&self.row, &[self.e], device).ok()?);
+        Some(Arc::new(super::packed_gpu::PackedCopy::new(bank, self.e)))
+    }
+
+    fn on_host(&self) -> bool {
+        true
+    }
+
+    fn act(&self) -> Option<Activation> {
+        self.row.gate.as_ref().map(|_| self.row.act)
+    }
+
+    fn packed(&self) -> Option<(&Arc<PackedRow>, usize)> {
+        Some((&self.row, self.e))
+    }
+}
+
+/// The one row all of `execs` are experts of.
+pub(super) fn row_of(execs: &[Arc<dyn ExpertExec>]) -> Option<&Arc<PackedRow>> {
+    let (row, _) = execs.first()?.packed()?;
+    execs.iter().all(|x| x.packed().is_some_and(|(r, _)| Arc::ptr_eq(r, row))).then_some(row)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::nn::kquant::tests::blocks;
+    use crate::nn::moe::{ExpertPool, Routing};
+
+    pub(crate) const HIDDEN: usize = 256;
+    /// None a multiple of 32, one narrower than any block, one wider, one
+    /// without a unit.
+    pub(crate) const WIDTHS: [usize; 7] = [40, 7, 97, 1, 300, 33, 0];
+
+    /// How a projection is stored: blocks, f16 or f32.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub(crate) enum Stored {
+        Blocks(Kind),
+        F16,
+        F32,
+    }
+    pub(crate) const ALL: [Stored; 5] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::F16, Stored::F32];
+
+    impl Stored {
+        const fn block(self) -> usize {
+            match self {
+                Self::Blocks(k) => k.block(),
+                _ => 1,
+            }
+        }
+    }
+
+    /// Any matrix so stored, and its values.
+    fn made(how: Stored, out: usize, inp: usize, seed: u32) -> (Mat, Vec<f32>) {
+        match how {
+            Stored::Blocks(k) => {
+                let w = KQuantWeight::new(k, out, inp, blocks(k, out, inp)).unwrap();
+                let v = w.dequantize_out_in();
+                (Mat::Blocks(w), v)
+            }
+            Stored::F16 | Stored::F32 => {
+                let mut s = seed;
+                let v: Vec<f32> = (0..out * inp)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        half::f16::from_f32(((s >> 12) as f32 / 1_048_576.0 - 0.5) * 0.1).to_f32()
+                    })
+                    .collect();
+                let bytes: Vec<u8> = if how == Stored::F16 { v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect() } else { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
+                (Mat::Floats(FloatRows::new(how == Stored::F16, out, inp, bytes).unwrap()), v)
+            }
+        }
+    }
+
+    /// A row of experts [`WIDTHS`] wide and the values of its matrices.
+    pub(crate) struct Case {
+        pub(crate) row: Option<PackedRow>,
+        gate: Option<Vec<f32>>,
+        up: Vec<f32>,
+        bias: Option<Vec<f32>>,
+        down: Vec<f32>,
+        cols: Vec<usize>,
+        act: Activation,
+    }
+
+    impl Case {
+        pub(crate) fn new([g, u, d]: [Stored; 3], gated: bool, act: Activation) -> Self {
+            let units: usize = WIDTHS.iter().sum();
+            let mut cols = vec![0];
+            WIDTHS.iter().for_each(|w| cols.push(cols[cols.len() - 1] + w.next_multiple_of(d.block())));
+            let gate = gated.then(|| made(g, units, HIDDEN, 1));
+            let (up, uv) = made(u, units, HIDDEN, 2);
+            let (down, dv) = made(d, HIDDEN, cols[WIDTHS.len()], 3);
+            let bias = (!gated).then(|| (0..units).map(|i| (i % 5) as f32 * 0.1 - 0.2).collect::<Vec<f32>>());
+            let (gate, gv) = gate.unzip();
+            let row = PackedRow::new(gate, up, bias.clone(), down, &WIDTHS, d.block(), act).unwrap();
+            Self { row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
+        }
+
+        /// What every expert adds to a token, by its values alone.
+        fn expert(&self, x: &[f32], e: usize) -> Vec<f64> {
+            let start: usize = WIDTHS[..e].iter().sum();
+            let wide = self.cols[WIDTHS.len()];
+            let dot = |m: &[f32], u: usize| m[u * HIDDEN..(u + 1) * HIDDEN].iter().zip(x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
+            let bend = |v: f64| {
+                let t = Tensor::<1>::from_data(TensorData::new(vec![v as f32], [1]), &crate::backend::cpu_device()).reshape([1, 1]);
+                f64::from(values(self.act.apply(t))[0])
+            };
+            let mid: Vec<f64> = (0..WIDTHS[e])
+                .map(|i| {
+                    let (u, b) = (start + i, self.bias.as_ref().map_or(0.0, |b| f64::from(b[start + i])));
+                    match &self.gate {
+                        Some(g) => bend(dot(g, u)) * dot(&self.up, u),
+                        None => bend(dot(&self.up, u) + b),
+                    }
+                })
+                .collect();
+            (0..HIDDEN).map(|o| mid.iter().enumerate().map(|(i, m)| m * f64::from(self.down[o * wide + self.cols[e] + i])).sum()).collect()
+        }
+
+        pub(crate) fn want(&self, x: &[f32], routing: &Routing) -> Vec<f64> {
+            let mut y = vec![0f64; x.len()];
+            for (e, (rows, w)) in routing.per_expert.iter().enumerate() {
+                for (&r, &w) in rows.iter().zip(w) {
+                    let r = r as usize * HIDDEN;
+                    y[r..r + HIDDEN].iter_mut().zip(self.expert(&x[r..r + HIDDEN], e)).for_each(|(y, v)| *y += f64::from(w) * v);
+                }
+            }
+            y
+        }
+
+        pub(crate) fn pool(&mut self) -> ExpertPool {
+            ExpertPool::new(vec![self.row.take().expect("one pool a case").experts()])
+        }
+    }
+
+    /// How far apart, against the size of what is wanted.
+    pub(crate) fn apart(got: &[f32], want: &[f64]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        let (n, d) = got.iter().zip(want).fold((0f64, 0f64), |(n, d), (a, b)| (n + (f64::from(*a) - b).powi(2), d + b * b));
+        assert!(d > 0.0);
+        (n / d).sqrt()
+    }
+
+    pub(crate) fn input(rows: usize) -> Vec<f32> {
+        (0..rows * HIDDEN).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect()
+    }
+
+    /// Every expert on for every token; some off; each token its own choice.
+    pub(crate) fn choices(rows: usize) -> [Routing; 3] {
+        let n = WIDTHS.len();
+        let of = |on: &dyn Fn(usize, usize) -> bool| Routing {
+            tokens: rows,
+            per_expert: (0..n)
+                .map(|e| {
+                    let r: Vec<i32> = (0..rows).filter(|&r| on(r, e)).map(|r| r as i32).collect();
+                    let w = r.iter().map(|&r| 0.1 + ((r as usize + 3 * e) % 7) as f32 / 10.0).collect();
+                    (r, w)
+                })
+                .collect(),
+        };
+        [of(&|_, _| true), of(&|_, e| e != 1 && e != 4), of(&|r, e| (r + e) % 3 != 0)]
+    }
+
+    /// The kinds a compact file mixes, and every kind in every place.
+    pub(crate) fn mixes() -> Vec<[Stored; 3]> {
+        ALL.iter().flat_map(|&a| ALL.iter().map(move |&d| [a, a, d])).chain([[ALL[0], ALL[2], ALL[1]], [ALL[3], ALL[0], ALL[2]]]).collect()
+    }
+
+    /// Experts of unequal widths answer on the host as their values say, in
+    /// every mix of types, whoever is on.
+    #[test]
+    fn packed_rows_answer_as_their_values() {
+        let host = crate::backend::cpu_device();
+        for mix in mixes() {
+            for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (true, Activation::Gelu), (false, Activation::Gelu)] {
+                if act != Activation::Silu && mix[2] == ALL[4] && mix[0] != ALL[0] {
+                    continue;
+                }
+                let mut c = Case::new(mix, gated, act);
+                let pool = c.pool();
+                // The host rounds what it multiplies with blocks to 8 bits.
+                let limit = if mix.iter().all(|m| !matches!(m, Stored::Blocks(_))) { 1e-4 } else { 3e-2 };
+                for rows in [1, 5] {
+                    let x = input(rows);
+                    for (i, routing) in choices(rows).iter().enumerate() {
+                        let xt = Tensor::<2>::from_data(TensorData::new(x.clone(), [rows, HIDDEN]), &host);
+                        let d = apart(&values(pool.run_layer(0, xt, routing)), &c.want(&x, routing));
+                        assert!(d < limit, "{mix:?} gated {gated} {act:?}, {rows} rows, choice {i}: {d:.2e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Neighbours with the same tokens are one span, whatever the set is.
+    #[test]
+    fn packed_neighbours_run_as_one_span() {
+        let ranges = |r: &Routing| {
+            let active: Vec<Routed<'_>> = r.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
+            spans(&active).iter().map(|s| s.experts.clone()).collect::<Vec<_>>()
+        };
+        let [all, some, own] = choices(5);
+        assert_eq!(ranges(&all), [0..7]);
+        assert_eq!(ranges(&some), [0..1, 2..4, 5..7]);
+        assert_eq!(ranges(&own), [0..1, 1..2, 2..3, 3..4, 4..5, 5..6, 6..7]);
+    }
+
+    /// Widths that the matrices do not have are refused.
+    #[test]
+    fn packed_widths_must_fit() {
+        let (q4, q8) = (Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q80));
+        let row = |units: usize, cols: usize, widths: &[usize]| PackedRow::new(Some(made(q4, units, HIDDEN, 1).0), made(q4, units, HIDDEN, 1).0, None, made(q8, HIDDEN, cols, 1).0, widths, 32, Activation::Silu);
+        assert!(row(50, 96, &[40, 10]).is_ok());
+        assert!(row(50, 64, &[40, 10]).is_err(), "a down matrix without the padding");
+        assert!(row(51, 96, &[40, 10]).is_err());
+        assert!(row(50, 96, &[50, 0]).is_err());
+        assert!(row(50, 96, &[]).is_err());
+    }
+
+    /// The same on a card, whole and in part, and after experts changed
+    /// places there.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_packed_rows_answer_as_their_values() {
+        let gpu = crate::backend::cuda_device();
+        for mix in mixes() {
+            for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (false, Activation::Gelu)] {
+                if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[3] {
+                    continue;
+                }
+                let mut c = Case::new(mix, gated, act);
+                let pool = c.pool();
+                let blocks = mix.iter().all(|m| matches!(m, Stored::Blocks(_)));
+                let limit = if mix.iter().any(|m| matches!(m, Stored::Blocks(_))) { 3e-2 } else { 2e-3 };
+                let check = |what: &str| {
+                    for rows in [1, 40] {
+                        let x = input(rows);
+                        for (i, routing) in choices(rows).iter().enumerate() {
+                            let xt = Tensor::<2>::from_data(TensorData::new(x.clone(), [rows, HIDDEN]), (&gpu, burn::tensor::DType::F32));
+                            let d = apart(&values(pool.run_layer(0, xt, routing)), &c.want(&x, routing));
+                            assert!(d < limit, "{mix:?} gated {gated} {act:?}, {rows} rows, choice {i}, {what}: {d:.2e}");
+                        }
+                    }
+                };
+                pool.set_resident(0, &[0, 1, 2, 3, 4, 5, 6], &gpu).unwrap();
+                let bank = pool.bank(0).unwrap();
+                assert!(bank.whole() && bank.launches());
+                assert_eq!(bank.bytes(), pool.expert_device_bytes(0).iter().sum::<u64>());
+                check("whole");
+                pool.set_resident(0, &[4, 0, 2], &gpu).unwrap();
+                check("three of seven");
+                if blocks {
+                    // Into the places of wider ones, and not of narrower.
+                    assert!(pool.exchange(0, &[1, 2, 5]).is_some());
+                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 5]);
+                    check("after an exchange");
+                    let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 5, into: 3 }]);
+                    assert!(lost.is_empty() && sent.is_some());
+                    check("with one on its way");
+                    assert!(pool.exchange_later(sent, &[]).1.is_none());
+                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
+                    check("all landed");
+                }
+            }
+        }
+    }
+
+    /// An expert does not go where it has no room: the row is made anew.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_wider_packed_expert_does_not_fit() {
+        let gpu = crate::backend::cuda_device();
+        let mut c = Case::new([ALL[0], ALL[0], ALL[2]], true, Activation::Silu);
+        let pool = c.pool();
+        pool.set_resident(0, &[1, 3], &gpu).unwrap();
+        assert!(pool.exchange(0, &[1, 4]).is_none());
+        assert_eq!(pool.bank(0).unwrap().experts(), [1, 3], "nothing changed");
+        let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 3, into: 4 }]);
+        assert!(lost.is_empty() && sent.is_none());
+        assert_eq!(pool.bank(0).unwrap().experts(), [1, 3]);
+    }
+}

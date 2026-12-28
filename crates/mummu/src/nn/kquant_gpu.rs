@@ -140,6 +140,12 @@ pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
     n / block_values(c) as u64 * block_words(c) as u64 * 4
 }
 
+/// `w`'s blocks as device words on their way into a bank ([`write_rows`]).
+pub(super) fn words_on(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
+    let (words, row) = layout_words(&[w]);
+    rows_of(words, w.out, row, device)
+}
+
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
 /// in parallel and uploaded. An exact-size allocation of its own
 /// ([`crate::backend::persistent`]): weights live as long as the model, and
@@ -557,11 +563,11 @@ pub(crate) fn write_rows(into: &Tensor<2, Int>, new: Tensor<2, Int>, at: usize) 
 }
 
 /// Router logits `[t, e]` → device routing `[t, 2k]` (weights, then ids as
-/// f32): softmax, top-k, optional renormalization in one kernel.
+/// f32): softmax, top-k and the weights `shares` says, in one kernel.
 #[must_use]
-pub fn moe_route(logits: Tensor<2>, k: usize, norm: bool) -> Tensor<2> {
+pub fn moe_route(logits: Tensor<2>, k: usize, shares: super::Shares) -> Tensor<2> {
     let l = logits.cast(burn::tensor::FloatDType::F32);
-    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, u32::from(norm)))
+    Tensor::from_dispatch(<burn::backend::Dispatch as KQuantGpuOps>::kq_moe_route(l.into_dispatch(), k, shares.code()))
 }
 
 /// Do the grouped kernels ([`moe_swiglu`], [`super::moe_tiles_gpu`],
@@ -682,7 +688,7 @@ pub trait KQuantGpuOps: Backend {
     /// so that there is something to wait for.
     fn kq_write_rows(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self>;
     /// Router logits `[t, e]` → `[t, 2k]`: per row the top-k softmax
-    /// weights (renormalized over the k when `norm != 0`) then the k expert
+    /// weights ([`super::Shares::code`]) then the k expert
     /// ids as f32 (exact below 2^24). One plane per row, nothing leaves the
     /// device (llama.cpp's fused `topk_moe`).
     fn kq_moe_route(logits: FloatTensor<Self>, k: usize, norm: u32) -> FloatTensor<Self>;
@@ -1021,8 +1027,11 @@ pub(super) mod cube_impl {
             #[unroll]
             for j in 0..kk {
                 let mut v = picked[j];
-                if comptime!(norm != 0) {
+                if comptime!(norm == 1) {
                     v /= wsum;
+                }
+                if comptime!(norm == 2) {
+                    v = 1.0f32;
                 }
                 out[orow + j] = v;
             }
@@ -2245,8 +2254,10 @@ pub(crate) mod tests {
         let (g, u, d) = (gb.members(), ub.members(), db.members());
         let logits: Vec<f32> = (0..e).map(|i| ((i * 29 % 41) as f32 - 20.0) / 7.0).collect();
         for norm in [false, true] {
-            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, norm);
+            let route = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, if norm { crate::nn::Shares::Renormalized } else { crate::nn::Shares::Scores });
+            let ones = moe_route(Tensor::<2>::from_data(TensorData::new(logits.clone(), [1, e]), &device), k, crate::nn::Shares::Ones).into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
             let rv: Vec<f32> = route.clone().into_data().convert::<f32>().try_into_vec().unwrap();
+            assert!(ones[..k].iter().all(|w| w.to_bits() == 1f32.to_bits()) && ones[k..] == rv[k..], "the same choice, each whole");
             let m = logits.iter().copied().fold(f32::MIN, f32::max);
             let ex: Vec<f32> = logits.iter().map(|v| (v - m).exp()).collect();
             let z: f32 = ex.iter().sum();

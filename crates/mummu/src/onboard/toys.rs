@@ -44,7 +44,7 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
     Layer { mixer, cross: None, ffn, attn_norm: "attn_norm.weight", ffn_norm: "ffn_norm.weight", twice: false, scaled: false, ngram: None }
 }
 
-const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
+const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, weighted: true, biased: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
     FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared, ungated: None }
@@ -95,6 +95,7 @@ impl Toy {
             eos: vec![0],
             max_positions: Some(512),
             expert_widths: Vec::new(),
+            down_blocks: Vec::new(),
         };
         Self { name: "", arch, x }
     }
@@ -190,7 +191,7 @@ impl Toy {
 
     /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, biased: true }), act: Activation::Silu, shared: None, ungated: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, weighted: true, biased: true }), act: Activation::Silu, shared: None, ungated: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
@@ -303,7 +304,7 @@ impl Toy {
             width: widths.iter().sum(),
             experts: widths.len(),
             top_k,
-            by: Chosen::Router(SOFTMAX),
+            by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
             shared: Some(SharedExpert { width: 12, gated: false }),
             ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
@@ -405,7 +406,7 @@ impl Toy {
             width,
             experts: 4,
             top_k,
-            by: Chosen::Router(SOFTMAX),
+            by: Chosen::Router(Route { weighted: false, ..SOFTMAX }),
             act: Activation::Gelu,
             shared: Some(SharedExpert { width: shared, gated: false }),
             ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),

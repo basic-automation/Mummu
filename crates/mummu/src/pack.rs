@@ -696,6 +696,11 @@ pub fn import_gguf(
 ) -> Result<Manifest, String> {
     let source = source_of(gguf_path);
     let f = GgufFile::open(gguf_path).map_err(|e| e.to_string())?;
+    // A pack stores an expert as tensors of its own at several levels; these
+    // are kept as the file has them and only run from it.
+    if let Some(t) = f.tensors.iter().find(|t| t.dims.len() == 2 && matches!(map(t), Some(ImportAction::ExpertBank { .. }))) {
+        return Err(format!("'{}' stores its experts end to end ('{}' is {:?}): that layout has no pack, run the GGUF itself", gguf_path.display(), t.name, t.dims));
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     copy_header(gguf_path, out_dir, f.data_offset)?;
 

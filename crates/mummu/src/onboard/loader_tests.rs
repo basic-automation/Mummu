@@ -1855,7 +1855,11 @@ fn ungated_layer(d: &Device, within: f64) {
     let copies = if crate::backend::is_flex(d) { vec![false] } else { vec![false, true] };
     for (top_k, copied) in copies.into_iter().flat_map(|c| [(e, c), (2, c)]) {
         let home = if copied { host() } else { d.clone() };
-        let pool = std::sync::Arc::new(ExpertPool::new(vec![super::bank::ungated_row(&up, Some(&up_bias), &down, &widths, Activation::Gelu, &home).unwrap()]));
+        let pool = std::sync::Arc::new(ExpertPool::new(vec![{
+            use crate::nn::packed::{FloatRows, Mat, PackedRow};
+            let mat = |v: &[f32], out, inp| Mat::Floats(FloatRows::of(v, out, inp));
+            PackedRow::new(None, mat(&up, units, hidden), Some(up_bias.clone()), mat(&down, hidden, units), &widths, 1, Activation::Gelu).unwrap().experts()
+        }]));
         pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], &home)));
         if copied {
             let all: Vec<u16> = (0..u16::try_from(e).unwrap()).collect();
@@ -2016,7 +2020,7 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
                 width: 32,
                 experts: 4,
                 top_k: 4,
-                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, biased: false }),
+                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
                 act: crate::nn::Activation::Gelu,
                 shared: Some(super::features::SharedExpert { width: 8, gated: false }),
                 ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
@@ -2218,7 +2222,7 @@ fn uneven_encoder(top_k: usize) -> Toy {
             width: w.iter().sum(),
             experts: 4,
             top_k,
-            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, biased: false }),
+            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, weighted: false, biased: false }),
             act: crate::nn::Activation::Gelu,
             shared: Some(super::features::SharedExpert { width: 12, gated: false }),
             ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
