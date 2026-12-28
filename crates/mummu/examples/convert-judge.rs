@@ -53,6 +53,10 @@ fn main() {
         let only = std::env::var("ONLY").ok();
         let got = judge::answers(&asker, &sets, only.as_deref(), |ids| train::next_logprobs(&m, &moe, ids)).unwrap();
         println!("split: {}", judge::score(&sets, &got, whole.as_ref()));
+        // ANSWERS=<json>: the split model's answers, question by question.
+        if let Ok(p) = std::env::var("ANSWERS") {
+            std::fs::write(&p, serde_json::to_vec(&got).unwrap()).unwrap();
+        }
     }
     eprintln!("{:.0}s", t0.elapsed().as_secs_f32());
 }

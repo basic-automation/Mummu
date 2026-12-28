@@ -122,14 +122,15 @@ impl Asker {
     }
 }
 
-/// Every set's answers from `model` (next-token log-probabilities of ids).
+/// Every set's answers from `model` (next-token log-probabilities of ids);
+/// `only`: a set name, or several separated by commas.
 ///
 /// # Errors
 /// The tokenizer fails.
 pub fn answers(asker: &Asker, sets: &Sets, only: Option<&str>, mut model: impl FnMut(&[i32]) -> Vec<f32>) -> Result<BTreeMap<String, Vec<usize>>, String> {
     let mut out = BTreeMap::new();
     for (name, qs) in sets {
-        if only.is_some_and(|o| o != name) {
+        if only.is_some_and(|o| !o.split(',').any(|x| x == name)) {
             continue;
         }
         let mut v = Vec::with_capacity(qs.len());

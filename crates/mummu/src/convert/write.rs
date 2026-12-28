@@ -1,8 +1,10 @@
 //! Writing the converted model as a GGUF file of a mixture of experts: the
 //! source file's header and every tensor outside the feed-forward parts as
 //! they were, and per layer the always-on part as a shared expert
-//! (`ffn_*_shexp`), the experts end to end (`ffn_*_exps`, layout v3: gate
-//! and up the source's own row bytes, down `Q8_0`) and the router
+//! (`ffn_*_shexp`), the experts end to end (`ffn_*_exps`, layout v3: every
+//! tensor in the source's own type; gate and up the source's row bytes;
+//! down copied from a float source, `Q8_0` where the regrouping cuts a
+//! quantized source's blocks) and the router
 //! (`ffn_gate_inp`, f32) at the first layer of each block.
 //!
 //! One router choice covers `{arch}.expert_route_block` layers: the layers
@@ -107,16 +109,12 @@ fn raw(src: &GgufFile, name: &str) -> Result<(crate::gguf::GgufTensorInfo, Vec<u
 
 /// The rows `rows` of the source matrix `name` (`[hidden, inter]` in ggml
 /// order: a neuron is a row of whole blocks along hidden), their bytes
-/// copied unchanged in that order (a float source's rows quantized to
-/// `Q8_0` instead), after checking that the split model's
+/// copied unchanged in that order (any type: a float source's rows too), after checking that the split model's
 /// rows `want` (`[rows.len()…, hidden]`, real rows first) are those rows.
 fn copied(src: &GgufFile, name: &str, rows: &[i64], want: &[f32], what: &str) -> Result<(GgmlType, u64, Vec<u8>), String> {
     let (t, bytes) = raw(src, name)?;
     let (hidden, inter) = (t.dims[0] as usize, t.dims[1] as usize);
     let row = bytes.len() / inter;
-    // A float source (f32, f16, bf16) has no blocks to copy: its rows go to
-    // Q8_0, as search models' do.
-    let float = t.dtype.block_size() == 1;
     let dense = src.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"))?;
     let mut out = Vec::with_capacity(rows.len() * row);
     for (j, &r) in rows.iter().enumerate() {
@@ -125,19 +123,103 @@ fn copied(src: &GgufFile, name: &str, rows: &[i64], want: &[f32], what: &str) ->
         if a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-6 * x.abs().max(1.0)) {
             return Err(format!("{what}: neuron {r} is not the source's row of {name}: layout v3 copies the source rows, so its gate and up parts must be untrained"));
         }
-        if float {
-            out.extend(crate::nn::kquant::q8_0_bytes(a));
-        } else {
-            out.extend_from_slice(&bytes[r * row..(r + 1) * row]);
-        }
+        out.extend_from_slice(&bytes[r * row..(r + 1) * row]);
     }
-    Ok((if float { GgmlType::Q80 } else { t.dtype }, hidden as u64, out))
+    Ok((t.dtype, hidden as u64, out))
 }
 
-/// `Q8_0` down part, `[Σ rounded widths, hidden]` in ggml order: per output
-/// row, each expert's units (`parts[e]`, `[hidden, width]`, row-major) then
-/// zero units up to its rounded width.
-fn down_q8(hidden: usize, parts: &[(usize, Vec<f32>)]) -> (u64, Vec<u8>) {
+/// A float source's down part (`[inter, hidden]` in ggml order) regrouped
+/// without rounding anything: per output row, the units `groups` (expert
+/// after expert) in that order, each value's bytes copied. The split's
+/// values `want[g]` (`[hidden, width]`, row-major) are checked against them.
+fn down_copied(src: &GgufFile, name: &str, groups: &[Vec<i64>], want: &[Vec<f32>], what: &str) -> Result<(GgmlType, u64, Vec<u8>), String> {
+    let (t, bytes) = raw(src, name)?;
+    let (inter, hidden) = (t.dims[0] as usize, t.dims[1] as usize);
+    let es = (t.dtype.bytes_per_block() / t.dtype.block_size()) as usize;
+    let dense = src.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"))?;
+    let n: usize = groups.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(n * hidden * es);
+    for r in 0..hidden {
+        for (g, w) in groups.iter().zip(want) {
+            for (j, &c) in g.iter().enumerate() {
+                let (c, x, y) = (c as usize, dense[r * inter + c as usize], w[r * g.len() + j]);
+                if (x - y).abs() > 1e-6 * x.abs().max(1.0) {
+                    return Err(format!("{what}: unit {c} is not the source's column of {name}: its down part must be untrained"));
+                }
+                out.extend_from_slice(&bytes[(r * inter + c) * es..(r * inter + c + 1) * es]);
+            }
+        }
+    }
+    Ok((t.dtype, n as u64, out))
+}
+
+/// The value with the largest magnitude in a block, with its sign (the
+/// first such, as ggml takes it).
+fn signed_max(x: &[f32]) -> f32 {
+    let (mut amax, mut max) = (0f32, 0f32);
+    for &v in x {
+        if amax < v.abs() {
+            amax = v.abs();
+            max = v;
+        }
+    }
+    max
+}
+
+/// ggml's `quantize_row_q4_0_ref`: blocks of 32, an f16 scale `max/-8` and
+/// 16 bytes of nibbles (low nibbles the first 16 values, high the last 16).
+fn q4_0_bytes(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(x.len() / 32 * 18);
+    for b in x.chunks_exact(32) {
+        let d = signed_max(b) / -8.0;
+        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        for j in 0..16 {
+            // C's (int8_t) cast truncates toward zero; MIN(15, ·).
+            let q = |v: f32| ((v * id + 8.5) as i8).min(15) as u8;
+            out.push(q(b[j]) | (q(b[16 + j]) << 4));
+        }
+    }
+    out
+}
+
+/// ggml's `quantize_row_q5_0_ref`: blocks of 32, an f16 scale `max/-16`,
+/// 4 bytes of fifth bits, 16 bytes of low nibbles.
+fn q5_0_bytes(x: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(x.len() / 32 * 22);
+    for b in x.chunks_exact(32) {
+        let d = signed_max(b) / -16.0;
+        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        let (mut qh, mut qs) = (0u32, [0u8; 16]);
+        for j in 0..16 {
+            let q = |v: f32| ((v * id + 16.5) as i8).min(31) as u8;
+            let (a, c) = (q(b[j]), q(b[16 + j]));
+            qs[j] = (a & 0x0F) | ((c & 0x0F) << 4);
+            qh |= u32::from((a & 0x10) >> 4) << j;
+            qh |= u32::from((c & 0x10) >> 4) << (j + 16);
+        }
+        out.extend_from_slice(&qh.to_le_bytes());
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Types a quantized source's down part may be written in (blocks of 32):
+/// `Q4_0`, `Q5_0` or `Q8_0`, by ggml's reference quantizers.
+fn quantize32(ty: GgmlType, x: &[f32]) -> Vec<u8> {
+    match ty {
+        GgmlType::Q40 => q4_0_bytes(x),
+        GgmlType::Q50 => q5_0_bytes(x),
+        GgmlType::Q80 => crate::nn::kquant::q8_0_bytes(x),
+        other => panic!("down parts are written as Q4_0, Q5_0 or Q8_0, not {other:?}"),
+    }
+}
+
+/// Down part in `ty` (a type of 32-unit blocks), `[Σ rounded widths, hidden]`
+/// in ggml order: per output row, each expert's units (`parts[e]`,
+/// `[hidden, width]`, row-major) then zero units up to its rounded width.
+fn down_q8(hidden: usize, parts: &[(usize, Vec<f32>)], ty: GgmlType) -> (u64, Vec<u8>) {
     let n: usize = parts.iter().map(|(w, _)| rounded(*w, Q8)).sum();
     let mut row = vec![0f32; n];
     let mut out = Vec::with_capacity(hidden * n / Q8 * 34);
@@ -148,7 +230,7 @@ fn down_q8(hidden: usize, parts: &[(usize, Vec<f32>)]) -> (u64, Vec<u8>) {
             row[at..at + w].copy_from_slice(&v[r * w..(r + 1) * w]);
             at += rounded(*w, Q8);
         }
-        out.extend(crate::nn::kquant::q8_0_bytes(&row));
+        out.extend(quantize32(ty, &row));
     }
     (n as u64, out)
 }
@@ -157,15 +239,20 @@ fn down_q8(hidden: usize, parts: &[(usize, Vec<f32>)]) -> (u64, Vec<u8>) {
 /// neuron's expert or [`super::group::ALWAYS`]), to `out` in the text-model
 /// expert layout v3: gate and up parts end to end (`[hidden, Σ widths]`,
 /// the source's own type, each neuron's row bytes copied from the source),
-/// down parts `Q8_0` `[Σ rounded widths, hidden]` (each expert rounded up to
-/// 32 units, zero padding), the always-on part as one shared expert of the
+/// down parts `[Σ rounded widths, hidden]`: a float source's values copied
+/// in its type (no rounding), a quantized source's in `down` (`Q4_0`,
+/// `Q5_0` or `Q8_0`: the regrouping cuts its blocks; each expert rounded up
+/// to 32 units, zero padding), the always-on part as one shared expert of the
 /// same types, the router f32.
 ///
 /// # Errors
 /// The source cannot be read (a split source is refused), `out` already
 /// exists (a new version takes a new name), the split model's gate or up
 /// parts are not the source's rows, or `out` cannot be written.
-pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher::Act, out: &Path) -> Result<(), String> {
+pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher::Act, down: GgmlType, out: &Path) -> Result<(), String> {
+    if ![GgmlType::Q40, GgmlType::Q50, GgmlType::Q80].contains(&down) {
+        return Err(format!("down parts are written as Q4_0, Q5_0 or Q8_0, not {down:?}"));
+    }
     if !src.shards.is_empty() {
         return Err("a split source file is not supported here".into());
     }
@@ -237,8 +324,19 @@ pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher:
                 (wd, v)
             })
             .collect();
-        let (units, bytes) = down_q8(hidden, &parts);
-        tensors.push(Out { name: b("ffn_down_exps"), dims: vec![units, hidden as u64], ty: type_id(GgmlType::Q80), bytes });
+        // Down: a quantized source's blocks are cut by the regrouping, so
+        // Q8_0 (at least as precise as Q4_K..Q8_0); a float source's values
+        // are copied in its own type.
+        let float_down = src.tensor(&b("ffn_down")).is_some_and(|t| t.dtype.block_size() == 1);
+        if float_down {
+            let groups: Vec<Vec<i64>> = (0..moe.experts as i32).map(|e| of(g, e)).collect();
+            let want: Vec<Vec<f32>> = parts.into_iter().map(|(_, v)| v).collect();
+            let (ty, units, bytes) = down_copied(src, &b("ffn_down"), &groups, &want, &b("ffn_down_exps"))?;
+            tensors.push(Out { name: b("ffn_down_exps"), dims: vec![units, hidden as u64], ty: type_id(ty), bytes });
+        } else {
+            let (units, bytes) = down_q8(hidden, &parts, down);
+            tensors.push(Out { name: b("ffn_down_exps"), dims: vec![units, hidden as u64], ty: type_id(down), bytes });
+        }
         let core = cores[l];
         if core > 0 {
             let ci = of(g, super::group::ALWAYS);
@@ -250,8 +348,13 @@ pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher:
             // Core down `[1, hidden, padded core]`: each row's real units.
             let cp = w[2].dims()[2];
             let v: Vec<f32> = (0..hidden).flat_map(|r| cd[r * cp..r * cp + core].to_vec()).collect();
-            let (units, bytes) = down_q8(hidden, &[(core, v)]);
-            tensors.push(Out { name: b("ffn_down_shexp"), dims: vec![units, hidden as u64], ty: type_id(GgmlType::Q80), bytes });
+            if float_down {
+                let (ty, units, bytes) = down_copied(src, &b("ffn_down"), &[ci.clone()], &[v], &b("ffn_down_shexp"))?;
+                tensors.push(Out { name: b("ffn_down_shexp"), dims: vec![units, hidden as u64], ty: type_id(ty), bytes });
+            } else {
+                let (units, bytes) = down_q8(hidden, &[(core, v)], down);
+                tensors.push(Out { name: b("ffn_down_shexp"), dims: vec![units, hidden as u64], ty: type_id(down), bytes });
+            }
         }
         if l % moe.block == 0 {
             let r = &moe.routers[l / moe.block];
@@ -312,7 +415,9 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
         let (eg, eu) = (bank(get(&b("ffn_gate_exps"))?), bank(get(&b("ffn_up_exps"))?));
         // Down `[hidden, Σ rounded]` -> `[e, h, hidden]` (each expert's rows its units).
         let dv = get(&b("ffn_down_exps"))?;
-        let n: usize = ws.iter().map(|&w| rounded(w, Q8)).sum();
+        // Each expert's units rounded to the stored type's block (1 for floats).
+        let bl = file.tensor(&b("ffn_down_exps")).map_or(1, |t| t.dtype.block_size() as usize);
+        let n: usize = ws.iter().map(|&w| rounded(w, bl)).sum();
         if dv.len() != n * hidden {
             return Err(format!("{}: {} values, want {n} × {hidden}", b("ffn_down_exps"), dv.len()));
         }
@@ -324,7 +429,7 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
                     ed[(e * h + j) * hidden + r] = dv[r * n + at + j];
                 }
             }
-            at += rounded(w, Q8);
+            at += rounded(w, bl);
         }
         // The converter's forward weighs chosen experts by softmax and its down
         // parts carry k: with weight 1 in the file, scale by k (and below, every
@@ -339,7 +444,7 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
         };
         let (cg, cu, cd) = if core > 0 {
             let dv = get(&b("ffn_down_shexp"))?;
-            let rc = rounded(core, Q8);
+            let rc = rounded(core, file.tensor(&b("ffn_down_shexp")).map_or(1, |t| t.dtype.block_size() as usize));
             let mut d = vec![0f32; hidden * cp];
             for r in 0..hidden {
                 d[r * cp..r * cp + core].copy_from_slice(&dv[r * rc..r * rc + core]);
@@ -413,14 +518,15 @@ mod tests {
     use crate::convert::util::Rng;
 
     /// A tiny Qwen3 file whose gate parts are `Q4_K` and up parts `Q6_K`
-    /// (random blocks with small scales), the rest f32: hidden 256, 40 neurons.
+    /// (random blocks with small scales), down `Q8_0`, the rest f32: hidden
+    /// 256, 64 neurons.
     fn tiny_quantized(root: &Path) -> std::path::PathBuf {
         tiny(root, true)
     }
 
     /// [`tiny_quantized`], or with every tensor f32 (`quantized` false).
     fn tiny(root: &Path, quantized: bool) -> std::path::PathBuf {
-        let (vocab, width, inter, layers, heads, kv, hd) = (40, 256, 40, 2, 2, 1, 128);
+        let (vocab, width, inter, layers, heads, kv, hd) = (40, 256, 64, 2, 2, 1, 128);
         let mut rng = Rng::new(11);
         let mut ts: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         let mut put = |name: String, dims: Vec<usize>, scale: f32, base: f32| {
@@ -473,6 +579,8 @@ mod tests {
                     v
                 });
                 (GgmlType::Q6K, b.collect())
+            } else if quantized && t.name.ends_with("ffn_down.weight") {
+                (GgmlType::Q80, crate::nn::kquant::q8_0_bytes(&f.read_tensor_f32(&t.name).unwrap()))
             } else {
                 (GgmlType::F32, f.read_tensor_f32(&t.name).unwrap().iter().flat_map(|x| x.to_le_bytes()).collect())
             };
@@ -484,7 +592,7 @@ mod tests {
     }
 
     /// Widths per layer ([`WIDTHS`], none a multiple of 32) and 4, then 6, always on.
-    const WIDTHS: [[usize; 4]; 2] = [[5, 7, 13, 11], [5, 7, 13, 9]];
+    const WIDTHS: [[usize; 4]; 2] = [[5, 7, 13, 35], [5, 7, 13, 33]];
 
     fn group() -> Vec<Vec<i32>> {
         (0..2)
@@ -529,7 +637,7 @@ mod tests {
         let group = group();
         let mut moe = train::Moe::new(&m, &group, 4, 4, 1);
         let out = root.join("v3.gguf");
-        write(&src, &moe, &group, m.act, &out).unwrap();
+        write(&src, &moe, &group, m.act, GgmlType::Q80, &out).unwrap();
         let back = GgufFile::open(&out).unwrap();
         let lengths: Vec<u64> = match back.get("qwen3.expert_feed_forward_lengths") {
             Some(GgufValue::Array(a)) => a.iter().map(|v| v.as_u64().unwrap()).collect(),
@@ -551,7 +659,8 @@ mod tests {
                 }
             }
             let d = back.tensor(&format!("blk.{l}.ffn_down_exps.weight")).unwrap();
-            assert_eq!((d.dtype, d.dims.clone()), (GgmlType::Q80, vec![4 * 32, 256]));
+            let units: usize = WIDTHS[l].iter().map(|&w| rounded(w, 32)).sum();
+            assert_eq!((d.dtype, d.dims.clone()), (GgmlType::Q80, vec![units as u64, 256]));
             let s = back.tensor(&format!("blk.{l}.ffn_down_shexp.weight")).unwrap();
             assert_eq!((s.dtype, s.dims.clone()), (GgmlType::Q80, vec![32, 256]));
             // Padding units are zero; real units match the source's down columns
@@ -562,14 +671,14 @@ mod tests {
             for (e, &w) in WIDTHS[l].iter().enumerate() {
                 let cols = of(e as i32);
                 for r in 0..256 {
-                    let rowv = &dv[r * 128..(r + 1) * 128];
-                    assert!(rowv[at + w..at + 32].iter().all(|&v| v == 0.0), "expert {e}: padding not zero");
+                    let rowv = &dv[r * units..(r + 1) * units];
+                    assert!(rowv[at + w..at + rounded(w, 32)].iter().all(|&v| v == 0.0), "expert {e}: padding not zero");
                     for (j, &c) in cols.iter().enumerate() {
-                        let want = source[r * 40 + c];
+                        let want = source[r * 64 + c];
                         assert!((rowv[at + j] - want).abs() <= 0.01 / 127.0 * 1.01 + 1e-7, "expert {e} unit {j} row {r}: {} vs {want}", rowv[at + j]);
                     }
                 }
-                at += 32;
+                at += rounded(w, 32);
             }
         }
         // Every expert on: the file's split model is the whole model (the
@@ -587,9 +696,9 @@ mod tests {
         moe.k = 2;
         moe.rescale_from(4);
         moe.routers = vec![crate::convert::util::tensor((0..4 * 256).map(|_| (rng.next() % 2001) as f32 / 1000.0 - 1.0).collect(), [4, 256], &dev); 2];
-        assert!(write(&src, &moe, &group, m.act, &out).unwrap_err().contains("new name"), "a file is never replaced");
+        assert!(write(&src, &moe, &group, m.act, GgmlType::Q80, &out).unwrap_err().contains("new name"), "a file is never replaced");
         let out = root.join("v3-two.gguf");
-        write(&src, &moe, &group, m.act, &out).unwrap();
+        write(&src, &moe, &group, m.act, GgmlType::Q80, &out).unwrap();
         let back = GgufFile::open(&out).unwrap();
         let read = super::read(&back, &m, 2).unwrap();
         close(&m, &moe, &read, &ids, "two of four on");
@@ -599,10 +708,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A float source (here f32, as bf16 would be) has no blocks to copy:
-    /// gate and up go to Q8_0, and every expert on still runs as the split model.
+    /// A float source (here f32, as bf16 would be) keeps its type for every
+    /// expert tensor, down copied without rounding: read back with every
+    /// expert on, it runs as the split model bit for bit.
     #[test]
-    fn a_float_source_gives_q8_0_gate_and_up() {
+    fn a_float_source_keeps_its_type_and_every_value() {
         let root = std::env::temp_dir().join(format!("mummu-write-v3-float-{}", std::process::id()));
         let dev = crate::backend::cpu_device();
         let src = GgufFile::open(&tiny(&root, false)).unwrap();
@@ -610,12 +720,49 @@ mod tests {
         let group = group();
         let moe = train::Moe::new(&m, &group, 4, 4, 1);
         let out = root.join("v3.gguf");
-        write(&src, &moe, &group, m.act, &out).unwrap();
+        write(&src, &moe, &group, m.act, GgmlType::Q80, &out).unwrap();
         let back = GgufFile::open(&out).unwrap();
-        for name in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.0.ffn_up_shexp.weight"] {
-            assert_eq!(back.tensor(name).unwrap().dtype, GgmlType::Q80, "{name}");
+        for name in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.0.ffn_up_shexp.weight", "blk.0.ffn_down_exps.weight", "blk.1.ffn_down_shexp.weight"] {
+            assert_eq!(back.tensor(name).unwrap().dtype, GgmlType::F32, "{name}");
         }
-        close(&m, &moe, &read(&back, &m, 4).unwrap(), &[1, 7, 3, 9, 4, 2, 30], "float source, every expert on");
+        assert_eq!(back.tensor("blk.0.ffn_down_exps.weight").unwrap().dims, vec![60, 256], "no padding");
+        assert_eq!(back.tensor("blk.1.ffn_down_shexp.weight").unwrap().dims, vec![6, 256]);
+        let ids = [1, 7, 3, 9, 4, 2, 30];
+        let (a, b) = (train::all_logprobs(&m, &moe, &ids), train::all_logprobs(&m, &read(&back, &m, 4).unwrap(), &ids));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "every expert on, read back, is not the split model bit for bit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The Q4_0 and Q5_0 quantizers write what the GGUF reader decodes: each
+    /// value within one step `|d|` (half a step, except that ggml maps the
+    /// block's signed largest value to -8 / -16 and clamps the other side at
+    /// +7 / +15), the largest value exact up to the f16 scale, a zero block zero.
+    #[test]
+    fn q4_0_and_q5_0_blocks_round_trip() {
+        let root = std::env::temp_dir().join(format!("mummu-write-q40-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut rng = Rng::new(31);
+        let mut x: Vec<f32> = (0..32 * 6).map(|_| (rng.next() % 20001) as f32 / 10000.0 - 1.0).collect();
+        x[32..64].fill(0.0);
+        x[70] = -3.0;
+        let tensors = vec![
+            Out { name: "a".into(), dims: vec![32, 6], ty: type_id(GgmlType::Q40), bytes: q4_0_bytes(&x) },
+            Out { name: "b".into(), dims: vec![32, 6], ty: type_id(GgmlType::Q50), bytes: q5_0_bytes(&x) },
+        ];
+        let path = root.join("q.gguf");
+        emit(&[], &tensors, 32, &path).unwrap();
+        let f = GgufFile::open(&path).unwrap();
+        for (name, steps) in [("a", 8.0f32), ("b", 16.0)] {
+            let got = f.read_tensor_f32(name).unwrap();
+            for (bx, bg) in x.chunks(32).zip(got.chunks(32)) {
+                let d = signed_max(bx).abs() / steps;
+                for (v, g) in bx.iter().zip(bg) {
+                    assert!((v - g).abs() <= d * 1.001 + 1e-7, "{name}: {v} decoded as {g} (step {d})");
+                }
+            }
+            assert!(got[32..64].iter().all(|&v| v == 0.0), "{name}: zero block");
+            assert!((got[70] + 3.0).abs() < 3e-3, "{name}: the block's largest {}", got[70]);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -629,7 +776,7 @@ mod tests {
         let group = group();
         let mut moe = train::Moe::new(&m, &group, 4, 4, 1);
         moe.weights[1][3] = moe.weights[1][3].clone() * 1.01;
-        let e = write(&src, &moe, &group, m.act, &root.join("v3.gguf")).unwrap_err();
+        let e = write(&src, &moe, &group, m.act, GgmlType::Q80, &root.join("v3.gguf")).unwrap_err();
         assert!(e.contains("must be untrained"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -21,7 +21,14 @@ fn main() {
     moe.load(Path::new(&a[3])).unwrap();
     if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
     let out = Path::new(&a[4]);
-    write::write(&f, &moe, &group, m.act, out).unwrap();
+    // DOWN=q4_0|q5_0|q8_0 (default q8_0): a quantized source's down parts.
+    let down = match std::env::var("DOWN").as_deref() {
+        Ok("q4_0") => mummu::gguf::GgmlType::Q40,
+        Ok("q5_0") => mummu::gguf::GgmlType::Q50,
+        Ok("q8_0") | Err(_) => mummu::gguf::GgmlType::Q80,
+        Ok(other) => panic!("DOWN={other}: q4_0, q5_0 or q8_0"),
+    };
+    write::write(&f, &moe, &group, m.act, down, out).unwrap();
     let back = mummu::gguf::GgufFile::open(out).unwrap();
     let dense = back.tensors.iter().filter(|t| t.name.ends_with(".ffn_gate.weight") || t.name.ends_with(".ffn_up.weight") || t.name.ends_with(".ffn_down.weight")).count();
     // Read back: every expert's gate/up rows dequantize to the split model's
