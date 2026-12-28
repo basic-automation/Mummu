@@ -78,6 +78,11 @@ fn widths_of(f: &GgufFile) -> Vec<Vec<usize>> {
 /// `f`, whose experts lie in banks padded to the widest, with its experts end
 /// to end: gate and up stored as `rows`, down as `down`. All else is copied.
 fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
+    end_to_end_by(f, rows, &|_| down)
+}
+
+/// [`end_to_end`] with a type of down for each layer.
+fn end_to_end_by(f: &GgufFile, rows: GgmlType, downs: &dyn Fn(usize) -> GgmlType) -> Vec<u8> {
     let widths = widths_of(f);
     let mut header = f.metadata.iter().filter(|(k, _)| !k.ends_with(SHARED)).fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
     // The part every token runs has a width in each layer.
@@ -102,6 +107,7 @@ fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
         let own = if shared { vec![if is_down { inp } else { out }] } else { widths[layer.unwrap()].clone() };
         let bank = |e: usize| &v[e * inp * out..(e + 1) * inp * out];
         let (dims, v, to) = if is_down {
+            let down = downs(layer.unwrap());
             let block = usize::try_from(down.block_size()).unwrap();
             let wide: usize = own.iter().map(|w| w.next_multiple_of(block)).sum();
             let mut all = Vec::with_capacity(wide * out);
@@ -441,6 +447,32 @@ fn small_whole_numbers_answer_as_q8() {
     small_types(&|p| answers(&onboard_gguf(p, &host, Options::default()).unwrap().graph, &host));
 }
 
+/// A file whose layers have down in different types, always-on part and
+/// experts, answers as its values do in f32, by `on` too.
+fn downs_of_every_type(on: &dyn Fn(&std::path::Path) -> Vec<f32>) {
+    let host = crate::backend::cpu_device();
+    let types = [GgmlType::Q80, GgmlType::Q50, GgmlType::F16, GgmlType::Q40, GgmlType::BF16];
+    for top_k in [2, 4] {
+        let old = padded(top_k);
+        for first in 0..types.len() {
+            let down = |l: usize| types[(first + l) % types.len()];
+            let p = beside(&old, "mixed.gguf", &end_to_end_by(&GgufFile::open(&old).unwrap(), GgmlType::Q80, &down));
+            let f = GgufFile::open(&p).unwrap();
+            let kinds: std::collections::HashSet<String> = f.tensors.iter().filter(|t| t.name.contains(".ffn_down_")).map(|t| format!("{:?}", t.dtype)).collect();
+            assert!(kinds.len() > 1, "{kinds:?}");
+            let plain = crate::import::with_float_load(|| answers(&onboard_gguf(&p, &host, Options::default()).unwrap().graph, &host));
+            let by = worst(&on(&p), &plain);
+            assert!(by < 2e-2, "{top_k} on, {:?} first: {by}", types[first]);
+        }
+    }
+}
+
+#[test]
+fn layers_may_have_down_in_types_of_their_own() {
+    let host = crate::backend::cpu_device();
+    downs_of_every_type(&|p| answers(&onboard_gguf(p, &host, Options::default()).unwrap().graph, &host));
+}
+
 /// Write `MUMMU_SPLIT_GGUF`, a real file with padded banks, again with its
 /// experts end to end, as `MUMMU_SPLIT_OUT`: gate, up and down in `Q8_0`, or
 /// in f16 with `MUMMU_SPLIT_F16`, which keeps its values as they are.
@@ -459,12 +491,27 @@ fn a_real_file_is_written_end_to_end() {
 #[ignore = "needs a CUDA device"]
 fn gpu_small_whole_numbers_answer_as_q8() {
     let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
-    small_types(&|p| {
-        let mut g = onboard_gguf(p, &host, Options::default()).unwrap().graph;
-        let mut copies = super::rehome::Copies::default();
-        let _away: Vec<_> = super::rehome::parts(&g).iter().map(|p| super::rehome::send(&mut g, p, &gpu, &mut copies).unwrap()).collect();
-        let pool = super::moe::pool(&g).unwrap();
-        (0..pool.num_layers()).for_each(|l| assert!(pool.set_resident(l, &[0, 1, 2, 3], &gpu).is_ok()));
-        answers(&g, &gpu)
-    });
+    small_types(&|p| on_card(p, &host, &gpu, &[0, 1, 2, 3]));
+}
+
+/// The model of `p` on `gpu` with `there` of each layer's experts, by its
+/// answers.
+#[cfg(feature = "cuda")]
+fn on_card(p: &std::path::Path, host: &burn::tensor::Device, gpu: &burn::tensor::Device, there: &[u16]) -> Vec<f32> {
+    let mut g = onboard_gguf(p, host, Options::default()).unwrap().graph;
+    let mut copies = super::rehome::Copies::default();
+    let _away: Vec<_> = super::rehome::parts(&g).iter().map(|p| super::rehome::send(&mut g, p, gpu, &mut copies).unwrap()).collect();
+    let pool = super::moe::pool(&g).unwrap();
+    (0..pool.num_layers()).for_each(|l| assert!(pool.set_resident(l, there, gpu).is_ok()));
+    answers(&g, gpu)
+}
+
+/// All experts on the card, and half of them.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_layers_may_have_down_in_types_of_their_own() {
+    let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+    downs_of_every_type(&|p| on_card(p, &host, &gpu, &[0, 1, 2, 3]));
+    downs_of_every_type(&|p| on_card(p, &host, &gpu, &[1, 3]));
 }
