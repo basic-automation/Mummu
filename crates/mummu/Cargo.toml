@@ -180,5 +180,13 @@ name = "convert-whisper-judge"
 required-features = ["convert"]
 
 [[example]]
+name = "convert-whisper-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-whisper-write"
+required-features = ["convert"]
+
+[[example]]
 name = "convert-kokoro-check"
 required-features = ["convert"]
