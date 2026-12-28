@@ -217,9 +217,8 @@ fn gpu_experts_end_to_end_are_the_padded_ones() {
             let new = beside(&old, "packed.gguf", &end_to_end(&f, rows, down));
             let mut g = onboard_gguf(&new, &host, Options::default()).unwrap().graph;
             let mut copies = rehome::Copies::default();
-            for p in rehome::parts(&g) {
-                rehome::send(&mut g, &p, &gpu, &mut copies).unwrap();
-            }
+            // What a part left at home also keeps its blocks there listed.
+            let _away: Vec<_> = rehome::parts(&g).iter().map(|p| rehome::send(&mut g, p, &gpu, &mut copies).unwrap()).collect();
             let pool = super::moe::pool(&g).unwrap();
             for step in [1, 2] {
                 for l in 0..pool.num_layers() {

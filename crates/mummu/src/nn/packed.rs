@@ -66,6 +66,9 @@ impl FloatRows {
 
     fn raw(&self, o: usize) -> &[u8] {
         let n = self.size();
+        if self.inp == 0 {
+            return &[];
+        }
         &self.bytes[o * self.pitch * n..(o * self.pitch + self.inp) * n]
     }
 
