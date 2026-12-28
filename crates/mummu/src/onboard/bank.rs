@@ -147,14 +147,19 @@ pub(super) fn mat(f: &GgufFile, t: &GgufTensorInfo) -> Result<Mat, String> {
     if crate::import::float_load() {
         return Ok(Mat::Floats(FloatRows::of(&f.read_tensor_f32(&t.name).map_err(e)?, out, inp)));
     }
-    let half = t.dtype == GgmlType::F16;
-    let got = if half || t.dtype == GgmlType::F32 {
-        FloatRows::new(half, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Floats)
+    let float = match t.dtype {
+        GgmlType::F32 => Some(DType::F32),
+        GgmlType::F16 => Some(DType::F16),
+        GgmlType::BF16 => Some(DType::BF16),
+        _ => None,
+    };
+    let got = if let Some(dtype) = float {
+        FloatRows::new(dtype, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Floats)
     } else {
         match Kind::of(t.dtype) {
             Some(kind) => KQuantWeight::new(kind, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Blocks),
             // Types read as another one would be a second copy of the experts.
-            None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, Q8_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
+            None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, bf16, Q8_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
         }
     };
     got.ok_or_else(|| format!("{}: '{}' is not {out} rows of {inp} {} values", super::mixture::named(f), t.name, t.dtype.canonical_name()))

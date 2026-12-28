@@ -17,7 +17,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use rayon::prelude::*;
 
 use super::Activation;
@@ -30,30 +30,30 @@ use super::residency::Routed;
 pub struct FloatRows {
     pub out: usize,
     pub inp: usize,
-    /// f16, else f32; little-endian.
-    pub half: bool,
+    /// f32, f16 or bf16; little-endian.
+    pub dtype: DType,
     bytes: Blocks,
     /// Values from one row to the next.
     pitch: usize,
 }
 
 impl FloatRows {
-    /// `None` when `bytes` are not that many values.
+    /// `None` when `bytes` are not that many values, or of another type.
     #[must_use]
-    pub fn new(half: bool, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
+    pub fn new(dtype: DType, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
         let bytes = bytes.into();
-        (bytes.len() == out * inp * if half { 2 } else { 4 }).then_some(Self { out, inp, half, bytes, pitch: inp })
+        (matches!(dtype, DType::F32 | DType::F16 | DType::BF16) && bytes.len() == out * inp * dtype.size()).then_some(Self { out, inp, dtype, bytes, pitch: inp })
     }
 
     /// `values` as they are, a row after another.
     #[must_use]
     pub fn of(values: &[f32], out: usize, inp: usize) -> Self {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        Self::new(false, out, inp, bytes).expect("as many values as rows and inputs make")
+        Self::new(DType::F32, out, inp, bytes).expect("as many values as rows and inputs make")
     }
 
     const fn size(&self) -> usize {
-        if self.half { 2 } else { 4 }
+        self.dtype.size()
     }
 
     /// Rows `rows` over inputs `cols`: a window of the same bytes.
@@ -61,7 +61,7 @@ impl FloatRows {
         let n = self.size();
         let at = |r: usize, c: usize| (r * self.pitch + c) * n;
         let span = if rows.is_empty() || cols.is_empty() { 0..0 } else { at(rows.start, cols.start)..at(rows.end - 1, cols.end) };
-        Self { out: rows.len(), inp: cols.len(), half: self.half, bytes: self.bytes.slice(span), pitch: self.pitch }
+        Self { out: rows.len(), inp: cols.len(), dtype: self.dtype, bytes: self.bytes.slice(span), pitch: self.pitch }
     }
 
     fn raw(&self, o: usize) -> &[u8] {
@@ -76,7 +76,9 @@ impl FloatRows {
     fn row(&self, o: usize, to: &mut [f32]) {
         use half::slice::HalfFloatSliceExt as _;
         let raw = self.raw(o);
-        if self.half {
+        if self.dtype == DType::BF16 {
+            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::bf16::from_le_bytes(*b).to_f32());
+        } else if self.dtype == DType::F16 {
             // SAFETY: any two bytes are an f16; only the aligned middle is
             // read as such.
             let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
@@ -366,7 +368,7 @@ impl PackedRow {
     pub fn kinds(&self) -> String {
         let of = |m: &Mat| match m {
             Mat::Blocks(w) => format!("{:?}", w.kind),
-            Mat::Floats(w) => if w.half { "F16" } else { "F32" }.to_string(),
+            Mat::Floats(w) => w.dtype.name().to_uppercase(),
         };
         let [units, hidden] = self.shape();
         format!("{units}x{hidden} {} {} {}", self.gate.as_ref().map_or_else(|| "-".to_string(), of), of(&self.up), of(&self.down))
@@ -664,9 +666,10 @@ pub(crate) mod tests {
     pub(crate) enum Stored {
         Blocks(Kind),
         F16,
+        BF16,
         F32,
     }
-    pub(crate) const ALL: [Stored; 5] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::F16, Stored::F32];
+    pub(crate) const ALL: [Stored; 6] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::F16, Stored::BF16, Stored::F32];
 
     impl Stored {
         const fn block(self) -> usize {
@@ -685,7 +688,7 @@ pub(crate) mod tests {
                 let v = w.dequantize_out_in();
                 (Mat::Blocks(w), v)
             }
-            Stored::F16 | Stored::F32 => {
+            Stored::F16 | Stored::BF16 | Stored::F32 => {
                 let mut s = seed;
                 let v: Vec<f32> = (0..out * inp)
                     .map(|_| {
@@ -693,8 +696,12 @@ pub(crate) mod tests {
                         half::f16::from_f32(((s >> 12) as f32 / 1_048_576.0 - 0.5) * 0.1).to_f32()
                     })
                     .collect();
-                let bytes: Vec<u8> = if how == Stored::F16 { v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect() } else { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
-                (Mat::Floats(FloatRows::new(how == Stored::F16, out, inp, bytes).unwrap()), v)
+                let (dtype, v, bytes): (_, Vec<f32>, Vec<u8>) = match how {
+                    Stored::F16 => (DType::F16, v.clone(), v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect()),
+                    Stored::BF16 => (DType::BF16, v.iter().map(|v| half::bf16::from_f32(*v).to_f32()).collect(), v.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect()),
+                    _ => (DType::F32, v.clone(), v.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                };
+                (Mat::Floats(FloatRows::new(dtype, out, inp, bytes).unwrap()), v)
             }
         }
     }
@@ -874,6 +881,64 @@ pub(crate) mod tests {
                 println!("{threads} threads, team {team}: apart, together, one range: median {:.0?} us, best tenth {:.0?} us", at(50), at(10));
             }
         }
+    }
+
+    /// A layer all on by the type its experts are stored in: `ms` a layer for
+    /// one token and for a prompt.
+    fn cost_by_type(ms: &dyn Fn(PackedRow, usize) -> f64) {
+        let (hidden, units) = (1024usize, 2560usize);
+        for [rows, down] in [[ALL[0], ALL[2]], [ALL[2], ALL[2]], [Stored::F16; 2], [Stored::BF16; 2], [Stored::F32; 2]] {
+            let row = || PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units, 3).0, &[units], 1, Activation::Silu).unwrap();
+            println!("{rows:?} and {down:?}: one token {:.3} ms, 256 tokens {:.2} ms", ms(row(), 1), ms(row(), 256));
+        }
+    }
+
+    fn small(n: usize) -> Vec<f32> {
+        (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect()
+    }
+
+    fn median(mut t: Vec<f64>) -> f64 {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    }
+
+    #[test]
+    #[ignore = "times kernels"]
+    fn packed_types_cost_on_the_host() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        cost_by_type(&|row, m| {
+            let x = small(m * row.up.inp());
+            let all = ((0..).take(m).collect(), vec![1f32; m]);
+            let mut run = || {
+                (0..if m == 1 { 600 } else { 12 }).map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(row.run(&x, m, &[(0, &all)]));
+                    t.elapsed().as_secs_f64() * 1e3
+                }).collect::<Vec<_>>()
+            };
+            let t = pool.install(|| if m == 1 { crate::flex::team::scoped(&mut run) } else { run() });
+            median(t[t.len() / 2..].to_vec())
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device; times kernels"]
+    fn gpu_packed_types_cost() {
+        let gpu = crate::backend::cuda_device();
+        cost_by_type(&|row, m| {
+            let hidden = row.up.inp();
+            let one = row.experts().remove(0).copy_to(&gpu).expect("lands");
+            let x = Tensor::<2>::from_data(TensorData::new(small(m * hidden), [m, hidden]), (&gpu, DType::F32));
+            let layers = 16;
+            let t: Vec<f64> = (0..40).map(|_| {
+                let t = std::time::Instant::now();
+                // Each reads the one before it, scaled so that nothing grows.
+                let y = (0..layers).fold(x.clone(), |y, _| x.clone() + one.run_tensor_resident(y) * 1e-9);
+                drop(values(y.slice([0..1, 0..1])));
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(layers)
+            }).collect();
+            median(t[20..].to_vec())
+        });
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub fn bytes_of(row: &PackedRow, e: usize) -> u64 {
     let [_, hidden] = row.shape();
     let of = |m: &Mat, values: u64| match m {
         Mat::Blocks(w) => super::kquant_gpu::blocks_bytes(w.kind, values),
-        Mat::Floats(w) => values * if w.half { 2 } else { 4 },
+        Mat::Floats(w) => values * w.dtype.size() as u64,
     };
     row.gate.iter().chain([&row.up]).map(|m| of(m, n * hidden as u64)).sum::<u64>() + of(&row.down, n * row.down.out() as u64) + row.bias.as_ref().map_or(0, |_| 4 * n)
 }
@@ -65,7 +65,7 @@ impl Held {
         match m {
             Mat::Blocks(w) => Site::uploaded(KQuantWeight::new(w.kind, out, inp, bytes).ok_or("not whole blocks")?, device, guard).map(Self::Blocks),
             Mat::Floats(w) => {
-                let dtype = if w.half { DType::F16 } else { DType::F32 };
+                let dtype = w.dtype;
                 let up = || crate::backend::persistent(device, || Tensor::<1>::from_data(TensorData::from_bytes_vec(bytes, [out * inp], dtype), (device, dtype)).reshape([out, inp]));
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(up)).map(Self::Floats).map_err(|_| "the upload failed on the device".into())
             }
@@ -75,7 +75,7 @@ impl Held {
     fn product(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
             Self::Blocks(s) => s.forward(x),
-            Self::Floats(w) if w.dtype() == DType::F16 => {
+            Self::Floats(w) if w.dtype() != DType::F32 => {
                 Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_half(x.cast(FloatDType::F32).into_dispatch(), w.clone().into_dispatch()))
             }
             Self::Floats(w) => super::linear::product(x.cast(FloatDType::F32), w.clone().transpose()),

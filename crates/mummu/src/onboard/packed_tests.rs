@@ -30,12 +30,13 @@ const fn id(t: GgmlType) -> u32 {
     }
 }
 
-/// `v` stored as `to`: f32, f16 or `Q8_0`.
+/// `v` stored as `to`: f32, f16, bf16 or `Q8_0`.
 fn stored_as(v: &[f32], to: GgmlType) -> Vec<u8> {
     use rayon::prelude::*;
     match to {
         GgmlType::F32 => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::F16 => v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect(),
+        GgmlType::BF16 => v.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect(),
         GgmlType::Q80 => v
             .par_chunks_exact(32)
             .flat_map_iter(|b| {
@@ -178,7 +179,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / peak
 }
 
-const MIXES: [(GgmlType, GgmlType); 5] = [(GgmlType::F32, GgmlType::F32), (GgmlType::F16, GgmlType::F16), (GgmlType::Q80, GgmlType::Q80), (GgmlType::Q80, GgmlType::F16), (GgmlType::F32, GgmlType::Q80)];
+const MIXES: [(GgmlType, GgmlType); 7] = [(GgmlType::BF16, GgmlType::BF16), (GgmlType::BF16, GgmlType::Q80), (GgmlType::F32, GgmlType::F32), (GgmlType::F16, GgmlType::F16), (GgmlType::Q80, GgmlType::Q80), (GgmlType::Q80, GgmlType::F16), (GgmlType::F32, GgmlType::Q80)];
 
 /// Experts end to end are the padded ones, in every mix of types a toy can be
 /// written in, all on or two of four, with a choice shared by a block of
