@@ -595,17 +595,13 @@ mod tests {
             let want = f.read_tensor_f32(&t.name).unwrap();
             let got = d.get(&t.name).map(|(_, v)| v.clone()).unwrap_or_else(|| back.read_tensor_f32(&t.name).unwrap());
             assert_eq!(got.len(), want.len(), "{}", t.name);
-            if d.contains_key(&t.name) {
-                let steps = v3::q8_steps(&got, &want);
-                assert!(steps <= 0.6, "{} is {steps} Q8_0 steps off", t.name);
-            } else {
-                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{} differs", t.name);
-            }
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{} differs", t.name);
         }
         for l in 0..2 {
             let t = |n: &str| back.tensor(&format!("blk.{l}.{n}.weight")).unwrap().clone();
-            assert_eq!(t("ffn_gate_exps").dtype, crate::gguf::GgmlType::Q80);
-            assert_eq!(t("ffn_down_exps").dims, vec![4 * 32, 32], "each expert rounded to 32 units");
+            assert_eq!(t("ffn_gate_exps").dtype, f.tensor(&format!("blk.{l}.ffn_gate.weight")).unwrap().dtype, "the source's type");
+            let core = group[l].iter().filter(|&&e| e < 0).count() as u64;
+            assert_eq!(t("ffn_down_exps").dims, vec![24 - core, 32], "experts end to end, no padding");
             let r = back.read_tensor_f32(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap();
             assert!(r.chunks_exact(32).skip(1).any(|row| row != &r[..32]), "the router can choose");
         }
@@ -617,7 +613,7 @@ mod tests {
         let c = host(m.body(&ids_tensor(&ids, &dev), &mut ()));
         let b = host(crate::convert::train::split_body(&m, &moe, &ids));
         let near = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
-        assert!(near(&a, &c) < 5e-2, "the file's dense model is {} off whole (Q8_0)", near(&a, &c));
+        assert!(a.iter().zip(&c).all(|(x, y)| x.to_bits() == y.to_bits()), "the file's dense model is whole");
         // Every expert on, summed plainly, is the file's dense model.
         assert!(near(&c, &b) < 1e-4, "every expert on differs from the file's dense model by {}", near(&c, &b));
         let _ = std::fs::remove_dir_all(&root);

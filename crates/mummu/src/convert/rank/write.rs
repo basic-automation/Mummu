@@ -7,8 +7,8 @@
 //!
 //! Every expert on: the router only selects and each selected expert is
 //! added with weight one, so with all of them on the layer is the dense part
-//! it was split from, up to `Q8_0` rounding of gate, up and down. Every other
-//! tensor keeps the checkpoint's own type (bf16 stays bf16), bit for bit.
+//! it was split from. Every tensor keeps the checkpoint's own type (bf16
+//! stays bf16), so [`dense_from_file`] gives the checkpoint back bit for bit.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,19 +17,7 @@ use super::super::kokoro::Dict;
 use super::super::write::{Out, emit, f32_out};
 use crate::gguf::{GgmlType, GgufFile, GgufValue};
 
-/// A tensor in the checkpoint's own float type (dims outermost first).
-fn typed(name: String, dims: &[usize], v: &[f32], ty: GgmlType) -> Out {
-    let bytes: Vec<u8> = match ty {
-        GgmlType::BF16 => v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect(),
-        GgmlType::F16 => v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect(),
-        _ => return f32_out(name, dims, v),
-    };
-    let id = match ty {
-        GgmlType::BF16 => 30,
-        _ => 1,
-    };
-    Out { name, dims: dims.iter().rev().map(|&d| d as u64).collect(), ty: id, bytes }
-}
+use super::v3::typed;
 
 fn is_ffn(name: &str) -> bool {
     name.starts_with("blk.") && [".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"].iter().any(|s| name.ends_with(s))
@@ -147,8 +135,8 @@ pub fn write(dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Resu
 
 /// Write the checkpoint `f` split by `group` (per layer, each neuron's
 /// expert or -1 for the always-on part) into `out`, in the text-model expert
-/// layout v3 with every expert on: gate, up and down `Q8_0` (experts end to
-/// end, each down part rounded to 32 units with zero units), the router f32
+/// layout v3 with every expert on: gate, up and down in the checkpoint's own
+/// type, experts end to end (nothing padded or rounded), the router f32
 /// ([`super::v3::router`]: it only selects, each selected expert is added with
 /// weight one, so down is stored as it is), every other tensor in its own
 /// type; `extra` header keys and `more` tensors added.
@@ -157,7 +145,7 @@ pub fn write(dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Resu
 /// The grouping does not fit the checkpoint, an expert is empty, or `out`
 /// cannot be written.
 pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(String, GgufValue)], more: Vec<Out>, out: &Path) -> Result<(), String> {
-    use super::v3::{q8_down, q8_rows, router, shared_len};
+    use super::v3::{part_down, part_rows, router, shared_len};
     let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
     let read = |name: &str| f.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"));
     let layers = (0..).take_while(|l| f.tensor(&format!("blk.{l}.ffn_gate.weight")).is_some()).count();
@@ -188,15 +176,17 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
             return Err(format!("layer {l}: expert {e} has no neurons"));
         }
         let packed: Vec<usize> = each.iter().flatten().copied().collect();
+        let ty = |n: &str| f.tensor(&format!("{p}.{n}.weight")).map_or(GgmlType::F32, |t| t.dtype);
+        let (tg, tu, td) = (ty("ffn_gate"), ty("ffn_up"), ty("ffn_down"));
         if !core.is_empty() {
-            tensors.push(q8_rows(format!("{p}.ffn_gate_shexp.weight"), &gate, width, &core)?);
-            tensors.push(q8_rows(format!("{p}.ffn_up_shexp.weight"), &up, width, &core)?);
-            tensors.push(q8_down(format!("{p}.ffn_down_shexp.weight"), &down, inter, &[&core], 1.0));
+            tensors.push(part_rows(format!("{p}.ffn_gate_shexp.weight"), &gate, width, &core, tg));
+            tensors.push(part_rows(format!("{p}.ffn_up_shexp.weight"), &up, width, &core, tu));
+            tensors.push(part_down(format!("{p}.ffn_down_shexp.weight"), &down, inter, &[&core], td));
         }
-        tensors.push(q8_rows(format!("{p}.ffn_gate_exps.weight"), &gate, width, &packed)?);
-        tensors.push(q8_rows(format!("{p}.ffn_up_exps.weight"), &up, width, &packed)?);
+        tensors.push(part_rows(format!("{p}.ffn_gate_exps.weight"), &gate, width, &packed, tg));
+        tensors.push(part_rows(format!("{p}.ffn_up_exps.weight"), &up, width, &packed, tu));
         let parts: Vec<&[usize]> = each.iter().map(Vec::as_slice).collect();
-        tensors.push(q8_down(format!("{p}.ffn_down_exps.weight"), &down, inter, &parts, 1.0));
+        tensors.push(part_down(format!("{p}.ffn_down_exps.weight"), &down, inter, &parts, td));
         // The gate rows decide which neurons fire: the router follows them.
         let r = router(&gate, width, &each).map_err(|e| format!("layer {l}: {e}"))?;
         tensors.push(f32_out(format!("{p}.ffn_gate_inp.weight"), &[experts, width], &r));
@@ -237,7 +227,7 @@ fn u32s(f: &GgufFile, key: &str) -> Result<Vec<usize>, String> {
 }
 
 /// The checkpoint's feed-forward tensors back from a file [`write`] wrote
-/// (`blk.N.ffn_{gate,up,down}.weight`, f32, as `Q8_0` gave them back), each
+/// (`blk.N.ffn_{gate,up,down}.weight`, f32), each
 /// neuron at its own place; and the grouping it was written with.
 ///
 /// # Errors

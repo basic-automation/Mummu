@@ -585,7 +585,7 @@ pub fn word_pieces(path: &Path) -> Result<Vec<(String, GgufValue)>, String> {
 /// # Errors
 /// As [`write`].
 pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(String, GgufValue)], out: &Path) -> Result<(), String> {
-    use super::rank::v3::{q8_down, q8_rows, router, shared_len};
+    use super::rank::v3::{part_down, part_rows, router, shared_len};
     use super::write::{emit, f32_out};
     let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
     let read = |name: &str| f.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"));
@@ -624,17 +624,19 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
         cores.push(core.len());
         widest = widest.max(each.iter().map(Vec::len).max().unwrap_or(0));
         let n = packed.len();
-        // Layout v3: up parts Q8_0 end to end, down parts Q8_0 each rounded
-        // to 32 units (zero padding), biases and the router f32.
+        // Layout v3, a direct conversion: up and down parts in the
+        // checkpoint's own type, experts end to end; biases and the router f32.
+        let ty = |n: &str| f.tensor(&format!("{p}.{n}.weight")).map_or(crate::gguf::GgmlType::F32, |t| t.dtype);
+        let (tu, td) = (ty("ffn_up"), ty("ffn_down"));
         if !core.is_empty() {
-            tensors.push(q8_rows(format!("{p}.ffn_up_shexp.weight"), &up, width, &core)?);
+            tensors.push(part_rows(format!("{p}.ffn_up_shexp.weight"), &up, width, &core, tu));
             tensors.push(f32_out(format!("{p}.ffn_up_shexp.bias"), &[core.len()], &biases(&core)));
-            tensors.push(q8_down(format!("{p}.ffn_down_shexp.weight"), &down, inter, &[&core], 1.0));
+            tensors.push(part_down(format!("{p}.ffn_down_shexp.weight"), &down, inter, &[&core], td));
         }
-        tensors.push(q8_rows(format!("{p}.ffn_up_exps.weight"), &up, width, &packed)?);
+        tensors.push(part_rows(format!("{p}.ffn_up_exps.weight"), &up, width, &packed, tu));
         tensors.push(f32_out(format!("{p}.ffn_up_exps.bias"), &[n], &biases(&packed)));
         let parts: Vec<&[usize]> = each.iter().map(Vec::as_slice).collect();
-        tensors.push(q8_down(format!("{p}.ffn_down_exps.weight"), &down, inter, &parts, 1.0));
+        tensors.push(part_down(format!("{p}.ffn_down_exps.weight"), &down, inter, &parts, td));
         tensors.push(f32_out(format!("{p}.ffn_down.bias"), &[out_w], &downb));
         let r = router(&up, width, &each).map_err(|e| format!("layer {l}: {e}"))?;
         tensors.push(f32_out(format!("{p}.ffn_gate_inp.weight"), &[experts, width], &r));
@@ -822,7 +824,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_on_file_is_the_checkpoint_to_q8_0() {
+    fn all_on_file_rebuilds_the_checkpoint_exactly() {
         let root = std::env::temp_dir().join(format!("mummu-encoder-test-{}", std::process::id()));
         let (src, out) = (root.join("src"), root.join("out"));
         tiny_bert(&src, 7);
@@ -839,20 +841,15 @@ pub(crate) mod tests {
         for (name, (dims, v)) in &want {
             let (gd, gv) = got.get(name).unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!(gd, dims, "{name}");
-            if name.ends_with("ffn_up.weight") || name.ends_with("ffn_down.weight") {
-                // Q8_0: within half a step of the largest weight (and the f16 scale's rounding).
-                let steps = super::super::rank::v3::q8_steps(gv, v);
-                assert!(steps <= 0.6, "{name} is {steps} Q8_0 steps off");
-            } else {
-                assert!(gv.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} differs");
-            }
+            assert!(gv.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} differs");
         }
-        // Layout v3: Q8_0 parts, each expert's down rounded to 32 units, a router that can choose.
+        // Layout v3 in the source's type: experts end to end, no padding, a router that can choose.
         for l in 0..2 {
             let t = |n: &str| back.tensor(&format!("blk.{l}.{n}.weight")).unwrap().clone();
-            assert_eq!(t("ffn_up_exps").dtype, crate::gguf::GgmlType::Q80);
-            assert_eq!(t("ffn_down_exps").dims, vec![4 * 32, 32]);
-            assert_eq!(t("ffn_down_shexp").dims, vec![32, 32]);
+            assert_eq!(t("ffn_up_exps").dtype, crate::gguf::GgmlType::F32);
+            let core = group[l].iter().filter(|&&e| e < 0).count() as u64;
+            assert_eq!(t("ffn_down_exps").dims, vec![24 - core, 32]);
+            assert_eq!(t("ffn_down_shexp").dims, vec![core, 32]);
             let r = back.read_tensor_f32(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap();
             assert!(r.chunks_exact(32).skip(1).any(|row| row != &r[..32]), "the router can choose");
         }
@@ -874,10 +871,10 @@ pub(crate) mod tests {
         let a = host(m.body(&ids, &mut ()));
         let b = host(c.body(&ids, &mut ()));
         let r = host(m.routed_body(&ids, &routed, experts));
-        let near = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
-        assert!(near(&a, &b) < 5e-2, "the rebuilt model is {} off whole (Q8_0)", near(&a, &b));
-        // Every expert on sums them plainly: the file's dense model exactly, up to the order of sums.
-        assert!(near(&b, &r) < 1e-4, "every expert on differs from the file's dense model by {}", near(&b, &r));
+        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "rebuilt model differs");
+        // Every expert on sums them plainly: whole, up to the order of the sums.
+        let worst = a.iter().zip(&r).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "every expert on differs from whole by {worst}");
         let fewer = host(c.routed_body(&ids, &routed, 1));
         assert!(b.iter().zip(&fewer).any(|(x, y)| (x - y).abs() > 1e-4), "one expert of four changes the output");
         let _ = std::fs::remove_dir_all(&root);

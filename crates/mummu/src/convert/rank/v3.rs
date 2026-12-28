@@ -1,77 +1,73 @@
-//! Pieces of the text-model expert layout v3 for search models (f32 and
-//! bf16 sources): gate and up parts `Q8_0`, experts end to end
-//! (`[hidden, Σ widths]` in GGUF order); down parts `Q8_0`, each expert's
-//! units rounded up to a block of 32 with zero units (`[Σ rounded, hidden]`);
-//! the router f32 and able to choose ([`router`]); it only selects, and each
-//! selected expert is added with weight one.
+//! Pieces of the text-model expert layout v3 for search models: a direct
+//! conversion, nothing rounded. Every expert tensor keeps the checkpoint's
+//! own type (bf16 stays bf16, f32 stays f32): gate and up parts end to end
+//! (`[hidden, Σ widths]` in GGUF order), down parts end to end
+//! (`[Σ widths, hidden]`; the block of these types is one unit, so no
+//! padding). The router is f32 and able to choose ([`router`]); it only
+//! selects, and each selected expert is added with weight one, so every
+//! expert on is the dense layer bit for bit.
 
 use super::super::kokoro::Dict;
-use super::super::write::{Out, rounded};
-use crate::gguf::GgufValue;
+use super::super::write::{Out, f32_out, rounded};
+use crate::gguf::{GgmlType, GgufValue};
 
-/// Units in a `Q8_0` block.
-pub const Q8: usize = 32;
 /// Header key (`{arch}.` before it), Bool true: the router only chooses
 /// which experts run and each chosen one is added with weight one: the text
 /// writer's, so both kinds of file say it alike.
 pub use super::super::write::SELECTION_ONLY;
 
-/// ggml's type id of `Q8_0`.
-const Q8_ID: u32 = 8;
+/// A tensor in the checkpoint's own float type (dims outermost first):
+/// bf16 and f16 as they are, anything else f32.
+pub(crate) fn typed(name: String, dims: &[usize], v: &[f32], ty: GgmlType) -> Out {
+    let (id, bytes): (u32, Vec<u8>) = match ty {
+        GgmlType::BF16 => (30, v.iter().flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes()).collect()),
+        GgmlType::F16 => (1, v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()).collect()),
+        _ => return f32_out(name, dims, v),
+    };
+    Out { name, dims: dims.iter().rev().map(|&d| d as u64).collect(), ty: id, bytes }
+}
 
-/// Rows `idx` of `m` (`[inter, width]`, row-major) end to end, `Q8_0`, GGUF
-/// dims `[width, idx.len()]`.
-///
-/// # Errors
-/// `width` is not whole blocks of 32.
-pub(crate) fn q8_rows(name: String, m: &[f32], width: usize, idx: &[usize]) -> Result<Out, String> {
-    if !width.is_multiple_of(Q8) {
-        return Err(format!("{name}: rows of {width} are not whole Q8_0 blocks"));
-    }
+/// Rows `idx` of `m` (`[inter, width]`, row-major) end to end, type `ty`,
+/// GGUF dims `[width, idx.len()]`.
+pub(crate) fn part_rows(name: String, m: &[f32], width: usize, idx: &[usize], ty: GgmlType) -> Out {
     let v: Vec<f32> = idx.iter().flat_map(|&j| m[j * width..(j + 1) * width].iter().copied()).collect();
-    Ok(Out { name, dims: vec![width as u64, idx.len() as u64], ty: Q8_ID, bytes: crate::nn::kquant::q8_0_bytes(&v) })
+    typed(name, &[idx.len(), width], &v, ty)
 }
 
 /// The down columns of each part (`parts[e]`, unit indices) of `down`
-/// (`[out, inter]`, row-major), times `s`, `Q8_0`: per output row, each
-/// part's units then zero units up to its width rounded to 32. GGUF dims
-/// `[Σ rounded, out]`.
-pub(crate) fn q8_down(name: String, down: &[f32], inter: usize, parts: &[&[usize]], s: f32) -> Out {
+/// (`[out, inter]`, row-major), end to end, type `ty`: GGUF dims `[Σ widths, out]`.
+pub(crate) fn part_down(name: String, down: &[f32], inter: usize, parts: &[&[usize]], ty: GgmlType) -> Out {
     let out = down.len() / inter;
-    let n: usize = parts.iter().map(|p| rounded(p.len(), Q8)).sum();
-    let mut row = vec![0f32; n];
-    let mut bytes = Vec::with_capacity(out * n / Q8 * 34);
+    let n: usize = parts.iter().map(|p| p.len()).sum();
+    let mut v = Vec::with_capacity(out * n);
     for o in 0..out {
-        row.fill(0.0);
-        let mut at = 0;
         for p in parts {
-            for (c, &j) in p.iter().enumerate() {
-                row[at + c] = down[o * inter + j] * s;
-            }
-            at += rounded(p.len(), Q8);
+            v.extend(p.iter().map(|&j| down[o * inter + j]));
         }
-        bytes.extend(crate::nn::kquant::q8_0_bytes(&row));
     }
-    Out { name, dims: vec![n as u64, out as u64], ty: Q8_ID, bytes }
+    typed(name, &[out, n], &v, ty)
 }
 
-/// A down part read back (`[out, Σ rounded]`, row-major) without its zero
-/// units: `[out, Σ widths]`.
+/// A down part read back (`[out, Σ widths]`, or `[out, Σ rounded]` for a
+/// `Q8_0` file whose experts start on 32-unit blocks) as `[out, Σ widths]`.
 ///
 /// # Errors
-/// It is not that size.
+/// It is neither size.
 pub(crate) fn unpad(v: &[f32], out: usize, widths: &[usize]) -> Result<Vec<f32>, String> {
-    let n: usize = widths.iter().map(|&w| rounded(w, Q8)).sum();
-    if v.len() != out * n {
-        return Err(format!("a down part of {} values, want {out} × {n}", v.len()));
-    }
     let total: usize = widths.iter().sum();
+    if v.len() == out * total {
+        return Ok(v.to_vec());
+    }
+    let n: usize = widths.iter().map(|&w| rounded(w, 32)).sum();
+    if v.len() != out * n {
+        return Err(format!("a down part of {} values, want {out} × {total}", v.len()));
+    }
     let mut d = Vec::with_capacity(out * total);
     for o in 0..out {
         let mut at = o * n;
         for &w in widths {
             d.extend_from_slice(&v[at..at + w]);
-            at += rounded(w, Q8);
+            at += rounded(w, 32);
         }
     }
     Ok(d)
@@ -106,7 +102,7 @@ pub(crate) fn unpad_dict(d: &mut Dict, lengths: &[usize], experts: usize, key: &
 /// input row (`rows`, `[inter, width]`) of expert `e`'s units `each[e]`, as
 /// Whisper's writer does. The router only selects: each selected expert is
 /// added with weight one (the gateless and voice rule), so every expert on is
-/// the dense layer exactly, before `Q8_0`. A trained router replaces it.
+/// the dense layer exactly. A trained router replaces it.
 ///
 /// # Errors
 /// Two experts' rows come out alike.
@@ -147,16 +143,4 @@ pub(crate) fn shared_of(v: Option<&GgufValue>, layers: usize) -> Vec<usize> {
         Some(v) => vec![v.as_u64().map_or(0, |x| x as usize); layers],
         None => vec![0; layers],
     }
-}
-
-/// The largest difference of `got` from `want` in `Q8_0` steps of `want`'s
-/// largest weight (`amax / 127`); rounding to `Q8_0` keeps this at or under
-/// about half a step (plus the f16 scale's own rounding).
-#[must_use]
-pub fn q8_steps(got: &[f32], want: &[f32]) -> f32 {
-    let amax = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-    if amax == 0.0 {
-        return got.iter().fold(0f32, |m, v| m.max(v.abs()));
-    }
-    got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0f32, f32::max) / (amax / 127.0)
 }
