@@ -232,7 +232,7 @@ fn settings_are_offered_by_what_a_graph_has() {
         assert_eq!(has("host-fused-gdn"), kinds.contains(&StateKind::Delta), "{}: {names:?}", t.name);
         assert!(has("moe-top-k-2"), "{}: {names:?}", t.name);
         assert!(!has("ffn-"), "{}: {names:?}", t.name);
-        assert!(has("host-prefill-int"), "{}: {names:?}", t.name);
+        assert!(has("host-prefill-8bit"), "{}: {names:?}", t.name);
         assert_eq!(names.len(), names.iter().collect::<std::collections::HashSet<_>>().len(), "{}: one of each", t.name);
     }
 }

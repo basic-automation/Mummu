@@ -540,7 +540,8 @@ impl Acts {
     /// lost no value at all still moved them by 0.4. So every row goes through
     /// the kernels twice, the second time as this, whose step is a 254th of
     /// the first's. They unpack a weight once for both, which costs little
-    /// beside reading it.
+    /// beside reading it. (A prompt's panels cost twice as much for it, so there
+    /// only the rows that need it do, by a stricter rule: [`Self::poor_rows`].)
     fn left(kind: Kind, x: &[f32], qs: &[i8], d: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let bl = kind.block();
@@ -584,6 +585,25 @@ impl Acts {
         Self::fill_rows(kind, x, inp, &mut qs, &mut d, &mut sums);
         Self::left(kind, x, &qs, &d)
     }
+
+    /// The rows of `x [_, inp]` that one part of 8 bits says too little of: in
+    /// one of their blocks the largest value is more than [`Self::PEAK`] times
+    /// the mean one.
+    ///
+    /// Every row in two parts is as good as floats, and as slow. In one part
+    /// LFM2.5 350M was up to 8.6 nats from its floats (mean 0.38 over the eight
+    /// likeliest next tokens), and with this rule, which sends 19 rows in 100
+    /// on, 1.4 (0.15); Qwen2.5 0.5B 1.3 (0.10), then 0.7 (0.07) with 7 in 100.
+    fn poor_rows(kind: Kind, x: &[f32], inp: usize) -> Vec<usize> {
+        use rayon::prelude::*;
+        let bl = kind.block();
+        let poor = |x: &[f32]| x.chunks_exact(bl).any(|b| amax(b) * bl as f32 > Self::PEAK * b.iter().map(|v| v.abs()).sum::<f32>());
+        x.par_chunks_exact(inp.max(1)).with_min_len(16).enumerate().filter(|(_, x)| poor(x)).map(|(r, _)| r).collect()
+    }
+
+    /// A step is a 127th of a block's largest value, and rounding to it is off
+    /// by 0.29 of a step: at 20 times the mean value that is 4.5% of it.
+    const PEAK: f32 = 20.0;
 
     /// What the panels multiply after `x`, whose products are added.
     fn more_of(kind: Kind, x: &[f32], inp: usize) -> Vec<Vec<f32>> {
@@ -2662,9 +2682,18 @@ impl Site {
             .expect("f32 activations");
         let product = |x: &[f32]| self.share.matmul(&self.w, x, m).unwrap_or_else(|| self.w.matmul_gemm(x, m).expect("gemm available"));
         let mut y = product(&xs);
-        // The panels round as the row kernels do ([`Acts::left`]).
-        for x in Acts::more_of(self.w.kind, &xs, self.w.inp) {
-            y.iter_mut().zip(product(&x)).for_each(|(y, v)| *y += v);
+        // Rows that 8 bits say too little of go on as the row kernels' do
+        // ([`Acts::left`]).
+        let (inp, out) = (self.w.inp, self.w.out);
+        let fine = Acts::poor_rows(self.w.kind, &xs, inp);
+        if !fine.is_empty() {
+            let of = if fine.len() == m { None } else { Some(fine.iter().flat_map(|&r| &xs[r * inp..(r + 1) * inp]).copied().collect::<Vec<f32>>()) };
+            for x in Acts::more_of(self.w.kind, of.as_deref().unwrap_or(&xs), inp) {
+                let more = self.w.matmul_gemm(&x, fine.len()).expect("ran above");
+                for (&r, more) in fine.iter().zip(more.chunks_exact(out)) {
+                    y[r * out..(r + 1) * out].iter_mut().zip(more).for_each(|(y, v)| *y += v);
+                }
+            }
         }
         Tensor::from_data(
             TensorData::new(y, [m, self.w.out]),
@@ -2933,6 +2962,34 @@ pub(crate) mod tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as u8
+    }
+
+    /// A prompt's ordinary rows go through the panels in one part, one with a
+    /// value far above its block in as many as it takes.
+    #[test]
+    fn a_prompts_poor_rows_are_said_in_parts() {
+        for kind in [Kind::Q4K, Kind::Q6K, Kind::Q80, Kind::Q40] {
+            let (out, inp, m) = (40, 512, 24);
+            let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
+            if !w.has_gemm() {
+                return;
+            }
+            let mut s = 11u64;
+            let mut x: Vec<f32> = (0..m * inp).map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0).collect();
+            for r in [3, 17] {
+                x[r * inp + 100] = 9000.0;
+            }
+            assert_eq!(Acts::poor_rows(kind, &x, inp), [3, 17], "{kind:?}");
+            let want = w.matmul_dequant(&x, m);
+            let site = Site::unlisted(w);
+            let got = site.panels(Tensor::from_data(TensorData::new(x.clone(), [m, inp]), &crate::backend::cpu_device()));
+            let got = got.into_data().try_into_vec::<f32>().expect("floats");
+            for (r, (g, e)) in got.chunks_exact(out).zip(want.chunks_exact(out)).enumerate() {
+                let size = e.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let most = g.iter().zip(e).fold(0f32, |a, (g, e)| a.max((g - e).abs()));
+                assert!(most < if [3, 17].contains(&r) { 1e-4 } else { 2e-2 } * size, "{kind:?} row {r}: {most} of {size}");
+            }
+        }
     }
 
     /// The quantizer's rounding tricks give the bytes of the library's
@@ -3428,9 +3485,9 @@ pub(crate) mod tests {
                 .try_to_vec::<f32>()
                 .expect("f32");
             for k in 0..m * out {
-                // The panel GEMM: the integer arm's sums, float order aside.
+                // The panel GEMM says an ordinary row in one part of 8 bits.
                 assert!(
-                    (pan[k] - int[k]).abs() <= 1e-5 * norm[k] + 1e-6,
+                    (pan[k] - int[k]).abs() <= 8e-3 * norm[k] + 1e-6,
                     "{kind:?} {k}: panels {} vs integer {}",
                     pan[k],
                     int[k]
@@ -3511,10 +3568,11 @@ pub(crate) mod tests {
         let exact = v(s.dequantized(x()));
         let norm = (exact.iter().map(|e| e * e).sum::<f32>() / exact.len() as f32).sqrt();
         assert!(norm > 0.0);
-        for (name, got) in [("integer", v(s.integer(x()))), ("panels", v(s.panels(x())))] {
+        // The integer arm has 16 bits or 8 twice: ~1/127/254 of each
+        // 256-block's range. The panels 8 once, for rows as even as these.
+        for (name, most, got) in [("integer", 1e-4, v(s.integer(x()))), ("panels", 5e-3, v(s.panels(x())))] {
             let rms = (got.iter().zip(&exact).map(|(a, b)| (a - b).powi(2)).sum::<f32>() / exact.len() as f32).sqrt();
-            // Q8_K activations twice: ~1/127/254 of each 256-block's range.
-            assert!(rms / norm < 1e-4, "{name}: relative RMS error {}", rms / norm);
+            assert!(rms / norm < most, "{name}: relative RMS error {}", rms / norm);
             assert!(got.iter().all(|g| g.is_finite()), "{name}: non-finite");
         }
     }
