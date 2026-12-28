@@ -116,7 +116,10 @@ impl Patterns {
         let m = near[0].len();
         let (t_fit, t_held) = (self.fit.dims()[1], self.held.dims()[1]);
         let (mut shares, mut held) = (Vec::with_capacity(these.len()), Vec::with_capacity(these.len()));
-        for (t, nn) in these.chunks(256).zip(near.chunks(256)) {
+        // SPLINE_CHUNK: neurons fitted at once (default 256); smaller needs less
+        // of the card ([chunk, near, tokens] f32 a piece).
+        let chunk = std::env::var("SPLINE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
+        for (t, nn) in these.chunks(chunk).zip(near.chunks(chunk)) {
             let b = t.len();
             let ti = ints(t.iter().map(|&i| i as i64).collect(), [b], &dev);
             let ni = ints(nn.iter().flatten().map(|&i| i as i64).collect(), [b * m], &dev);
