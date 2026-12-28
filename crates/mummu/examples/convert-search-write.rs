@@ -50,7 +50,10 @@ fn main() {
         assert_eq!(groups, group, "the file's grouping is the one written");
     }
     // The file's own tokenizer against the checkpoint's.
-    let theirs = tokenizers::Tokenizer::from_file(src.join("tokenizer.json")).unwrap();
+    // As the runtime uses it: no padding (MiniLM's file pads to 128), no cut for these short texts.
+    let mut theirs = tokenizers::Tokenizer::from_file(src.join("tokenizer.json")).unwrap();
+    theirs.with_padding(None);
+    theirs.with_truncation(None).unwrap();
     let ours = mummu::tokenizer::tokenizer_from_gguf(&back).unwrap();
     let questions = std::env::var("QUESTIONS").unwrap_or_else(|_| "/home/physics515/Projects/mummu-scratch-keep/scratch/rank/questions.json".into());
     let items = rank::items(Path::new(&questions), 20, 11).unwrap();
