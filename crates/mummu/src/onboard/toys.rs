@@ -378,19 +378,21 @@ impl Toy {
     /// Experts without a gate, as Whisper's and ALBERT's feed-forward parts
     /// split: exact `GELU` between two matrices with biases, the units of a
     /// layer stored expert after expert at widths of their own, a bias on the
-    /// router and on the output. The router picks `top_k` of four.
+    /// router and on the output, and an expert without a gate every token
+    /// runs (of another width in each layer). The router picks `top_k` of
+    /// four.
     pub fn ungated(top_k: usize) -> Self {
-        let ffn = |width| FeedForward::Routed {
+        let ffn = |width, shared| FeedForward::Routed {
             width,
             experts: 4,
             top_k,
             by: Chosen::Router(SOFTMAX),
             act: Activation::Gelu,
-            shared: None,
-            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true }),
+            shared: Some(SharedExpert { width: shared, gated: false }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
         };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
-        let mut t = Self::new("qwen3", vec![layer(attn, ffn(64)), layer(attn, ffn(48))]);
+        let mut t = Self::new("qwen3", vec![layer(attn, ffn(64, 20)), layer(attn, ffn(48, 12))]);
         t.x.output = Output::Tied;
         t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 12]];
         t

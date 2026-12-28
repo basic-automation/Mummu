@@ -872,7 +872,7 @@ impl<'a> ByHand<'a> {
     /// is added plainly, the down bias once. With every expert on, the dense
     /// part they were split from, units nowhere cut.
     fn ungated(&self, l: usize, x: &[f64]) -> Vec<f64> {
-        let FeedForward::Routed { act, top_k, ungated: Some(u), .. } = self.t.x.layers[l].ffn else { panic!("experts without a gate") };
+        let FeedForward::Routed { act, top_k, ungated: Some(u), shared, .. } = self.t.x.layers[l].ffn else { panic!("experts without a gate") };
         let b = |f: &str| format!("blk.{l}.{f}");
         let mut scores = self.times(&b("ffn_gate_inp.weight"), x);
         if u.router_bias {
@@ -892,6 +892,14 @@ impl<'a> ByHand<'a> {
         let mut out = self.times(&b("ffn_down_exps.weight"), &mid);
         if u.down_bias {
             out.iter_mut().zip(&self.of[&b("ffn_down.bias")]).for_each(|(o, b)| *o += b);
+        }
+        // The one every token runs, added plainly.
+        if shared.is_some() {
+            let mut mid = self.times(&b("ffn_up_shexp.weight"), x);
+            for (j, m) in mid.iter_mut().enumerate() {
+                *m = bend(act, *m + if u.shared_bias { self.of[&b("ffn_up_shexp.bias")][j] } else { 0.0 });
+            }
+            out.iter_mut().zip(self.times(&b("ffn_down_shexp.weight"), &mid)).for_each(|(o, v)| *o += v);
         }
         out
     }
@@ -1947,6 +1955,8 @@ fn experts_without_a_gate_are_held_to_their_widths() {
             assert!(pool.home(l, e).act().is_none() && pool.home(l, e).kquant_sites().is_none(), "blk.{l} expert {e}");
         }
         assert!(pool.bias(l).is_some(), "blk.{l}'s down bias");
+        assert_eq!(pool.plain_always(l).len(), 1, "blk.{l}'s expert every token runs");
+        assert!(!pool.has_always(l), "no gated one beside it");
     }
 }
 
@@ -1965,8 +1975,8 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
                 top_k: 4,
                 by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, biased: false }),
                 act: crate::nn::Activation::Gelu,
-                shared: None,
-                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false }),
+                shared: Some(super::features::SharedExpert { width: 8, gated: false }),
+                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
             };
         }
         t.x.expert_widths = vec![vec![4, 12, 8, 8], vec![16, 4, 8, 4]];

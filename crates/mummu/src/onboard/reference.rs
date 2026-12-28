@@ -199,7 +199,7 @@ impl Reference<'_> {
                         }
                         back(sum)
                     };
-                    y = p.pool.with_bias(p.layer, y);
+                    y = p.pool.with_plain(p.layer, &h, y);
                     for a in &always {
                         let mut out = swiglu(&a.weights, h.clone());
                         if let Some(gate) = &a.gate {

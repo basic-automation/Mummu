@@ -1067,6 +1067,9 @@ pub struct ExpertPool {
     /// (`[hidden]`): the down bias of a feed-forward part split without a
     /// gate, which belongs to no expert ([`PlainExpert`]).
     biases: Vec<std::sync::RwLock<Option<Tensor<1>>>>,
+    /// Per layer, experts without a gate every token runs, added plainly
+    /// ([`Self::set_plain_always`]).
+    plain_always: Vec<std::sync::RwLock<Vec<std::sync::Arc<dyn ExpertExec>>>>,
     /// The launches the race of the recorded step picked ([`Self::set_framed`]).
     apart: std::sync::atomic::AtomicBool,
     /// A sequence layer's keep-fraction (f32 bits, [`Self::run_seq`]): the
@@ -1141,6 +1144,7 @@ impl ExpertPool {
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             always,
             biases: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
+            plain_always: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
             apart: std::sync::atomic::AtomicBool::new(false),
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -1189,14 +1193,33 @@ impl ExpertPool {
         self.biases[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// `sum [rows, hidden]` with `layer`'s bias added, on `sum`'s device and
-    /// in its float type.
+    /// Every token of `layer` runs `experts`, which have no gate, beside the
+    /// routed ones: their outputs are added plainly, with no router weight.
+    pub fn set_plain_always(&self, layer: usize, experts: Vec<std::sync::Arc<dyn ExpertExec>>) {
+        *self.plain_always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+    }
+
+    /// What [`Self::set_plain_always`] gave `layer`.
     #[must_use]
-    pub fn with_bias(&self, layer: usize, sum: Tensor<2>) -> Tensor<2> {
-        let Some(b) = self.bias(layer) else { return sum };
-        let w = b.dims()[0];
-        let b = crate::backend::move_to(b, &sum.device()).cast(sum.dtype()).reshape([1, w]);
-        sum.add(b)
+    pub fn plain_always(&self, layer: usize) -> Vec<std::sync::Arc<dyn ExpertExec>> {
+        self.plain_always[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// `sum [rows, hidden]` with what `layer` adds whichever experts ran:
+    /// its bias and its experts without a gate that every row of `xt` runs,
+    /// on `sum`'s device and in its float type.
+    #[must_use]
+    pub fn with_plain(&self, layer: usize, xt: &Tensor<2>, sum: Tensor<2>) -> Tensor<2> {
+        let (device, dtype) = (sum.device(), sum.dtype());
+        let mut sum = sum;
+        if let Some(b) = self.bias(layer) {
+            let w = b.dims()[0];
+            sum = sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]));
+        }
+        for x in self.plain_always(layer) {
+            sum = sum.add(crate::backend::move_to(x.run_tensor(xt.clone()), &device).cast(dtype));
+        }
+        sum
     }
 
     /// The sum of `layer`'s always-on experts over `xt` (`None`: it has

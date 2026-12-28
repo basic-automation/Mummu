@@ -58,7 +58,9 @@ enum Ffn {
     Tower { up: Linear, down: Linear, act: Activation },
     /// `router`: none in a layer that runs what another chose. `bias`: added
     /// to its output whichever experts ran (experts without a gate).
-    Routed { router: Option<Router>, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Tensor<1>> },
+    /// `plain`: the expert without a gate every token runs, beside experts
+    /// without one.
+    Routed { router: Option<Router>, shared: Vec<(SwiGluMlp, Option<Param<Tensor<1>>>)>, bias: Option<Tensor<1>>, plain: Option<Arc<dyn crate::nn::ExpertExec>> },
 }
 
 #[derive(Clone)]
@@ -121,6 +123,23 @@ impl Reader<'_> {
         let mut n = crate::nn::rms_norm(gamma.dims()[0], eps, &self.host);
         n.gamma = Param::from_tensor(gamma);
         Ok(n)
+    }
+
+    /// The expert without a gate every token of layer `l` runs: `width`
+    /// units, `act` between `ffn_up_shexp` (and its bias) and
+    /// `ffn_down_shexp`.
+    fn plain_shared(&mut self, l: usize, width: usize, act: Activation, bias: bool) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
+        let host = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"));
+        let mut read = |f: &str| self.src.vector(&format!("blk.{l}.{f}")).and_then(host);
+        let up = read("ffn_up_shexp.weight")?;
+        let b = bias.then(|| read("ffn_up_shexp.bias")).transpose()?;
+        let down = read("ffn_down_shexp.weight")?;
+        let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+        let hidden = up.len() / width.max(1);
+        if hidden * width != up.len() || down.len() != up.len() {
+            return Err(format!("blk.{l}'s shared expert of {width} units: {} up and {} down values", up.len(), down.len()));
+        }
+        Ok(Arc::new(crate::nn::PlainExpert::from_rows(&up, b.as_deref(), &down, [hidden, width], act, &self.host, tier)))
     }
 
     fn mlp(&mut self, l: usize, suffix: &str, act: Activation) -> Result<SwiGluMlp, String> {
@@ -256,9 +275,14 @@ impl Reader<'_> {
                 },
                 shared: shared
                     .iter()
+                    .filter(|_| ungated.is_none())
                     .map(|x| Ok::<_, String>((self.mlp(l, "_shexp", act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
                     .collect::<Result<_, _>>()?,
                 bias: ungated.filter(|u| u.down_bias).map(|_| self.src.vector(&b("ffn_down.bias"))).transpose()?,
+                plain: match (ungated, shared) {
+                    (Some(u), Some(x)) => Some(self.plain_shared(l, x.width, act, u.shared_bias)?),
+                    _ => None,
+                },
             },
         };
         let ngram = layer
@@ -754,8 +778,9 @@ fn feed_forwards(x: &Features, parts: &mut [Parts], src: &mut dyn Weights) -> Re
             let shared = routed.iter().map(|&l| if let Ffn::Routed { shared, .. } = &parts[l].ffn { shared.clone() } else { Vec::new() }).collect();
             let pool = super::moe::with_shared(rows, shared);
             for (row, &l) in routed.iter().enumerate() {
-                if let Ffn::Routed { bias: Some(b), .. } = &parts[l].ffn {
-                    pool.set_bias(row, Some(b.clone()));
+                if let Ffn::Routed { bias, plain, .. } = &parts[l].ffn {
+                    pool.set_bias(row, bias.clone());
+                    pool.set_plain_always(row, plain.iter().cloned().collect());
                 }
             }
             Some(Arc::new(pool))

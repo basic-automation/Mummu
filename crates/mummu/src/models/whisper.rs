@@ -237,6 +237,62 @@ fn pick(logits: &[f32], c: &WhisperConfig, first: bool) -> u32 {
 mod tests {
     use super::*;
 
+    /// A converted Whisper (a GGUF of both halves with experts, beside its
+    /// `config.json` and `tokenizer.json`: `MUMMU_WHISPER_MOE_DIR`) transcribes
+    /// the clips `MUMMU_WHISPER_PCM_DIR/<id>.f32` (16 kHz f32le), each id of
+    /// `MUMMU_WHISPER_TRANSCRIPTS` (`[{id, text}]`) once. Prints the word
+    /// error rate over all their words; `MUMMU_WHISPER_WANT_WER` (percent),
+    /// when set, is what it must be within `MUMMU_WHISPER_WITHIN` (default
+    /// 0.1) points of. `MUMMU_WHISPER_DEVICE=cuda` runs the rest on the card.
+    #[test]
+    #[ignore = "needs a converted Whisper and LibriSpeech clips"]
+    fn a_converted_whisper_transcribes_as_the_whole_model() {
+        let var = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+        let (Some(dir), Some(pcm), Some(refs)) = (var("MUMMU_WHISPER_MOE_DIR"), var("MUMMU_WHISPER_PCM_DIR"), var("MUMMU_WHISPER_TRANSCRIPTS")) else {
+            eprintln!("skipped: MUMMU_WHISPER_MOE_DIR, MUMMU_WHISPER_PCM_DIR and MUMMU_WHISPER_TRANSCRIPTS say where");
+            return;
+        };
+        let device = match std::env::var("MUMMU_WHISPER_DEVICE").as_deref() {
+            #[cfg(feature = "cuda")]
+            Ok("cuda") => crate::backend::cuda_device(),
+            Ok("cpu") | Err(_) => crate::backend::cpu_device(),
+            Ok(other) => panic!("MUMMU_WHISPER_DEVICE {other}: cpu or cuda"),
+        };
+        let t0 = std::time::Instant::now();
+        let w = Whisper::load(&dir, &device).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        let all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        let (mut errors, mut words, mut clips) = (0f64, 0usize, 0usize);
+        let t0 = std::time::Instant::now();
+        for clip in &all {
+            let id = clip["id"].as_str().unwrap();
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let text = clip["text"].as_str().unwrap();
+            let bytes = std::fs::read(pcm.join(format!("{id}.f32"))).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let heard = w.transcribe(&samples).unwrap();
+            let n = crate::eval::normalize_words(text).len();
+            #[allow(clippy::cast_precision_loss)]
+            let e = crate::eval::wer(text, &heard) * n as f64;
+            if e > 0.0 {
+                eprintln!("{id}: {e} of {n} words\n  said:  {text}\n  heard: {heard}");
+            }
+            errors += e;
+            words += n;
+            clips += 1;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let rate = 100.0 * errors / words as f64;
+        println!("word error rate {rate:.2}% ({errors} errors over {words} words of {clips} clips) in {:.1} s on {device:?}", t0.elapsed().as_secs_f64());
+        if let Some(want) = std::env::var("MUMMU_WHISPER_WANT_WER").ok().and_then(|v| v.parse::<f64>().ok()) {
+            let within = std::env::var("MUMMU_WHISPER_WITHIN").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.1);
+            assert!((rate - want).abs() <= within, "{rate:.2}% against {want}%");
+        }
+    }
+
     /// The checkpoints of this family are dense: one that is here is refused.
     #[test]
     fn a_dense_checkpoint_is_refused() {

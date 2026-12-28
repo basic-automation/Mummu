@@ -121,6 +121,10 @@ pub struct Ungated {
     pub down_bias: bool,
     /// `ffn_gate_inp.bias` on the router's scores.
     pub router_bias: bool,
+    /// `ffn_up_shexp.bias` on the expert every token runs, when there is one
+    /// ([`FeedForward::Routed::shared`]): it has no gate either, and its
+    /// output is added plainly.
+    pub shared_bias: bool,
 }
 
 /// A layer's feed-forward part.
@@ -1181,12 +1185,19 @@ impl Features {
                         if u.down_bias {
                             t("ffn_down.bias", Vector, &[e]);
                         }
+                        if let Some(s) = shared {
+                            t("ffn_up_shexp.weight", Matrix, &[e, s.width]);
+                            if u.shared_bias {
+                                t("ffn_up_shexp.bias", Vector, &[s.width]);
+                            }
+                            t("ffn_down_shexp.weight", Matrix, &[s.width, e]);
+                        }
                     } else {
                         t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
                     }
-                    if let Some(s) = shared {
+                    if let Some(s) = shared.filter(|_| ungated.is_none()) {
                         ffn(&mut t, "_shexp", s.width);
                         if s.gated {
                             t("ffn_gate_inp_shexp.weight", Vector, &[e]);
@@ -1479,11 +1490,13 @@ impl Look<'_> {
                 if self.m.size("expert_count").is_some_and(|n| n != experts) || !(1..=experts).contains(&top_k) {
                     return Err(format!("blk.{l} routes to the top {top_k} of {experts} experts, the header says {:?}", self.m.size("expert_count")));
                 }
-                let shared = self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") });
-                let ungated = ungated.map(|_| Ungated { up_bias: has("ffn_up_exps.bias"), down_bias: has("ffn_down.bias"), router_bias: has("ffn_gate_inp.bias") });
-                if ungated.is_some() && shared.is_some() {
-                    return Err(format!("blk.{l} has an expert every token runs beside experts without a gate, which is not implemented"));
-                }
+                // Beside experts without a gate, the one every token runs has
+                // none either: up (with its bias) and down.
+                let shared = match ungated {
+                    Some(_) => self.names.dim(l, "ffn_up_shexp.weight", 1).map(|width| SharedExpert { width, gated: false }),
+                    None => self.names.dim(l, "ffn_gate_shexp.weight", 1).map(|width| SharedExpert { width, gated: has("ffn_gate_inp_shexp.weight") }),
+                };
+                let ungated = ungated.map(|_| Ungated { up_bias: has("ffn_up_exps.bias"), down_bias: has("ffn_down.bias"), router_bias: has("ffn_gate_inp.bias"), shared_bias: has("ffn_up_shexp.bias") });
                 let named = |s: &str| Activation::named(s).ok_or_else(|| format!("feed_forward.activation {s:?} is not implemented"));
                 // What the header says goes before what its family usually has.
                 let act = match ungated {
