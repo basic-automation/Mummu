@@ -355,7 +355,7 @@ pub(crate) fn head(p: &Param<Tensor<2>>, rows: &Tensor<2>) -> Option<Tensor<2>> 
 /// The best rows of `y` again, from `w`.
 fn refine(w: &KQuantWeight, x: &[f32], y: &mut [f32]) {
     let best = best(y, crate::flex::head::head_k());
-    let a = &Acts::quantize(w.kind, x, 1, w.inp);
+    let a = &Acts::of(w.kind, x, 1, w.inp);
     let to = y.as_mut_ptr() as usize;
     crate::flex::team::each(best.len().div_ceil(ROWS), |t| {
         for &o in best.iter().skip(t * ROWS).take(ROWS) {

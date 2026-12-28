@@ -42,6 +42,8 @@ pub(crate) mod coarse;
 pub(crate) use group::products_row;
 #[path = "kquant_shared.rs"]
 mod shared;
+#[path = "kquant_wide.rs"]
+mod wide;
 
 /// A block format this module computes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -436,6 +438,8 @@ pub(crate) struct Acts {
     d: Vec<f32>,
     /// `Q8_K` only: 16-value sums, 16 per block.
     bsums: Vec<i32>,
+    /// The rows in 16 bits, instead of all of the above but the counts.
+    wide: Option<wide::Wide>,
 }
 
 /// Adding 1.5 * 2^23 rounds to the nearest integer, ties to even, and leaves
@@ -482,12 +486,12 @@ impl Acts {
         // pay a full compare and copy, and every pool thread would keep
         // m·inp floats alive. Above the cap, quantize without the cache.
         if x.len() > ACT_CACHE_MAX_FLOATS {
-            return f(&Self::quantize(kind, x, m, inp));
+            return f(&Self::of(kind, x, m, inp));
         }
         ACT_CACHE.with(|c| {
             let Ok(mut c) = c.try_borrow_mut() else {
                 // Re-entered (cannot happen from the kernels): no cache.
-                return f(&Self::quantize(kind, x, m, inp));
+                return f(&Self::of(kind, x, m, inp));
             };
             let hit = c.as_ref().is_some_and(|c| {
                 c.valid && c.q80 == q80 && c.m == m && c.inp == inp && c.x.len() == x.len()
@@ -499,14 +503,14 @@ impl Acts {
                         e.valid = false;
                         e.x.clear();
                         e.x.extend_from_slice(x);
-                        e.acts.requantize(kind, x, m, inp);
+                        e.acts.refill(kind, x, m, inp);
                         e.q80 = q80;
                         e.m = m;
                         e.inp = inp;
                         e.valid = true;
                     }
                     None => {
-                        *c = Some(ActCache { q80, m, inp, x: x.to_vec(), acts: Self::quantize(kind, x, m, inp), valid: true });
+                        *c = Some(ActCache { q80, m, inp, x: x.to_vec(), acts: Self::of(kind, x, m, inp), valid: true });
                     }
                 }
             }
@@ -515,7 +519,7 @@ impl Acts {
     }
 
     fn quantize(kind: Kind, x: &[f32], m: usize, inp: usize) -> Self {
-        let mut a = Self { m: 0, parts: 2, nb: 0, qs: Vec::new(), d: Vec::new(), bsums: Vec::new() };
+        let mut a = Self { m: 0, parts: 2, nb: 0, qs: Vec::new(), d: Vec::new(), bsums: Vec::new(), wide: None };
         a.requantize(kind, x, m, inp);
         a
     }
@@ -592,7 +596,7 @@ impl Acts {
         std::iter::once(left).chain(third).collect()
     }
 
-    /// [`Self::quantize`] into this value's buffers (grown, never shrunk).
+    /// [`Self::quantize`] (for tests and the kernels of 8 bits) into this value's buffers (grown, never shrunk).
     fn requantize(&mut self, kind: Kind, x: &[f32], m: usize, inp: usize) {
         let bl = kind.block();
         let nb = inp / bl;
@@ -1855,13 +1859,17 @@ mod simd {
         let m = a.rows();
         let mut first: SmallVec<[f32; 8]> = smallvec::smallvec![0f32; m];
         let last = a.m - m;
-        f(w, a, o0, n, &mut |r, o, v| {
+        let mut add = |r: usize, o: usize, v: f32| {
             let sum = &mut first[r % m];
             *sum = if r < m { v } else { *sum + v };
             if r >= last {
                 p(r % m, o, *sum);
             }
-        });
+        };
+        match &a.wide {
+            Some(x) => super::wide::rows(w, a, x, o0, n, &mut add),
+            None => f(w, a, o0, n, &mut add),
+        }
     }
 
     /// Output rows `o..o + n` of one product on this thread.
@@ -1918,7 +1926,7 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32],
     let _s = crate::prof::scope("kq.experts");
     // `x` once per activation format, whoever reads it.
     let q80 = Kind::is_flat;
-    let quantized = |q: bool| sites.iter().flat_map(|s| &s[..2]).find(|s| q80(s.w.kind) == q).map(|s| Acts::quantize(s.w.kind, x, 1, hidden));
+    let quantized = |q: bool| sites.iter().flat_map(|s| &s[..2]).find(|s| q80(s.w.kind) == q).map(|s| Acts::of(s.w.kind, x, 1, hidden));
     let (q8, q8k) = (quantized(true), quantized(false));
     let acts = |k: Kind| if q80(k) { q8.as_ref() } else { q8k.as_ref() }.expect("quantized above");
     let threads = rayon::current_num_threads();
@@ -1946,7 +1954,7 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32],
         });
     };
     crate::flex::grain::raced(shape(mid, 0..2), threads, first);
-    let mids: Vec<Acts> = sites.iter().zip(act.chunks_exact(mid)).map(|(s, a)| Acts::quantize(s[2].w.kind, a, 1, mid)).collect();
+    let mids: Vec<Acts> = sites.iter().zip(act.chunks_exact(mid)).map(|(s, a)| Acts::of(s[2].w.kind, a, 1, mid)).collect();
     let mut y = vec![0f32; out];
     let yp = y.as_mut_ptr() as usize;
     let second = |each: usize| {
@@ -2062,7 +2070,7 @@ pub(super) fn row_span(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut 
 
 /// One activation row for weights of `kind`.
 pub(super) fn acts_row(kind: Kind, x: &[f32]) -> Acts {
-    Acts::quantize(kind, x, 1, x.len())
+    Acts::of(kind, x, 1, x.len())
 }
 
 /// Output rows a task when `rows` are one job of `pieces` tasks.
@@ -3271,7 +3279,9 @@ pub(crate) mod tests {
                 let whole: Vec<f32> = want[..y.len()].iter().zip(&want[y.len()..]).map(|(a, b)| a + b).collect();
                 let scale = whole.iter().fold(1f32, |a, v| a.max(v.abs()));
                 assert_eq!(acts.parts, 2, "{kind:?}: no value stands out");
-                assert!(y.iter().zip(&whole).all(|(y, w)| (y - w).abs() <= 1e-5 * scale), "{kind:?} m={m} (dispatched)");
+                // 16 bits have a step of their own, as long as that of twice 8.
+                let by = if acts_row(kind, &x[..inp]).wide.is_some() { 1e-4 } else { 1e-5 };
+                assert!(y.iter().zip(&whole).all(|(y, w)| (y - w).abs() <= by * scale), "{kind:?} m={m} (dispatched)");
                 #[cfg(target_arch = "x86_64")]
                 {
                     // Every x86 variant this CPU runs, whatever was picked.
@@ -3329,7 +3339,7 @@ pub(crate) mod tests {
         if !std::arch::is_x86_feature_detected!("avx512bw") {
             return;
         }
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (1024, 1536);
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             for m in [1usize, 4] {
@@ -3338,7 +3348,8 @@ pub(crate) mod tests {
                     .map(|_| (f32::from(lcg(&mut s)) - 128.0) / 64.0)
                     .collect();
                 let acts = Acts::quantize(kind, &x, m, inp);
-                let mut best = [f64::INFINITY; 2];
+                let sixteen = Acts::of(kind, &x, m, inp);
+                let mut best = [f64::INFINITY; 3];
                 let mut sink = 0f32;
                 for _ in 0..30 {
                     for (i, best) in best.iter_mut().enumerate() {
@@ -3346,7 +3357,9 @@ pub(crate) mod tests {
                         for _ in 0..20 {
                             // SAFETY: AVX-512 BW (and so AVX2) detected.
                             unsafe {
-                                if i == 0 {
+                                if i == 2 {
+                                    super::simd::span(&w, &sixteen, 0, out, &mut |_, _, v| sink += v);
+                                } else if i == 0 {
                                     super::rows_avx2(&w, &acts, 0, out, &mut |_, _, v| sink += v);
                                 } else {
                                     super::rows_avx512(&w, &acts, 0, out, &mut |_, _, v| sink += v);
@@ -3358,11 +3371,13 @@ pub(crate) mod tests {
                 }
                 let gb = |t: f64| w.bytes() as f64 / t / 1e9;
                 println!(
-                    "{kind:?} m={m}: avx2 {:.1} us ({:.1} GB/s)  avx512 {:.1} us ({:.1} GB/s)  {sink}",
+                    "{kind:?} m={m}: avx2 {:.1} us ({:.1} GB/s)  avx512 {:.1} us ({:.1} GB/s)  16 bits {:.1} us ({:.1} GB/s)  {sink}",
                     best[0] * 1e6,
                     gb(best[0]),
                     best[1] * 1e6,
-                    gb(best[1])
+                    gb(best[1]),
+                    best[2] * 1e6,
+                    gb(best[2])
                 );
             }
         }
