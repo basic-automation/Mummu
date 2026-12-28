@@ -25,15 +25,25 @@
 //! the reference over the sentences no worse than the original teacher's
 //! (one dB value a sentence, a line each, in `MUMMU_KOKORO_TEACHER_SNR` or
 //! else `teacher-snr.txt` beside the model file), to within
-//! `MUMMU_KOKORO_SNR_WITHIN` dB (0.1). On the mean: one sentence's SNR moves
-//! by tenths of a dB with the order floats are added in (the vocoder
-//! amplifies it), which a split changes; and the audio
-//! **intelligible**: with a Whisper checkpoint ([`mummu::eval::asr`]) the
-//! mean WER, CER and forced NLL over the sentences
-//! ([`mummu::eval::speech_score`], against the reference audio's own
-//! transcript) may each rise at most their margin
-//! ([`mummu::eval::speech_rise`] ≤ 1); without one, [`mummu::auto::Output::acceptable`] (log-spectral
-//! distance ≤ 2 dB). Under auto (lossy settings it judged by ear), SNR,
+//! `MUMMU_KOKORO_SNR_WITHIN` dB (0.3). Why the mean, and why 0.3 dB: a
+//! split adds the same products in another order, and the vocoder
+//! amplifies that rounding into the pitch and phase: one sentence's SNR
+//! swings by up to ±0.9 dB either way with the weights rebuilt exactly.
+//! Measured: five random unit orders of the same weights, every expert on
+//! (converter commit 3ff414e7, files in scratch/kokoro-random), give mean
+//! SNRs of 33.32, 33.63, 33.44, 33.48 and 33.66 dB against the teacher's
+//! 33.52, so summation order alone moves the mean by −0.20 to +0.14 dB.
+//! The bar sits just outside that spread. (The 498-sentence grouping:
+//! 33.36 dB, −0.16, inside it.) The user's rule for Kokoro
+//! is what Whisper hears: its mean WER against the expected text is a hard
+//! gate, never above the reference audio's (0 % on the golden sentences);
+//! and the audio
+//! **intelligible**: by a converted Whisper ([`mummu::eval::asr`],
+//! `MUMMU_WHISPER_DIR`; required) the mean WER, CER and forced NLL over
+//! the sentences ([`mummu::eval::speech_score`], against the input text in
+//! the golden directory's `text.txt`, a line a sentence, or else the
+//! reference audio's own transcript) may each rise at most their margin
+//! ([`mummu::eval::speech_rise`] ≤ 1). Under auto (lossy settings it judged by ear), SNR,
 //! max|Δ| and spectral convergence against the reference are printed as
 //! diagnostics only.
 
@@ -128,11 +138,12 @@ fn kokoro_matches_pytorch_fp32() {
     let ids = std::fs::read_to_string(golden.join("ids.txt")).expect("ids.txt");
     let plain = std::env::var("MUMMU_AUTO").is_ok_and(|v| v == "off" || v == "0");
     let (teacher, within) = if plain {
-        (teacher_snr(), std::env::var("MUMMU_KOKORO_SNR_WITHIN").map_or(0.1, |v| v.parse().expect("MUMMU_KOKORO_SNR_WITHIN dB")))
+        (teacher_snr(), std::env::var("MUMMU_KOKORO_SNR_WITHIN").map_or(0.3, |v| v.parse().expect("MUMMU_KOKORO_SNR_WITHIN dB")))
     } else {
         (Vec::new(), 0.0)
     };
     let mut snrs: Vec<(f64, f64)> = Vec::new();
+    let texts: Vec<String> = std::fs::read_to_string(golden.join("text.txt")).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
     let mut scores: Vec<(mummu::eval::SpeechScore, mummu::eval::SpeechScore)> = Vec::new();
     for (i, line) in ids.lines().enumerate() {
         let ids: Vec<u32> = line
@@ -179,15 +190,21 @@ fn kokoro_matches_pytorch_fp32() {
         let rate = mummu::models::kokoro::SAMPLE_RATE;
         let lsd = mummu::auto::log_spectral_distance(&out.pcm, &want, rate);
         println!("sentence {i}: log-spectral distance {lsd:.2} dB");
-        // Intelligibility when Whisper is available: the expected text is
-        // the reference audio's own transcript; Mummu's output is scored
+        // Intelligibility, by Whisper (required: its WER is the hard gate).
+        // The expected text is the sentence's input text (a line of
+        // `text.txt` in the golden directory) when there is one, else the
+        // reference audio's own transcript; Mummu's output is scored
         // against the reference clip ([`mummu::eval::speech_score`]: WER,
-        // CER, and the ASR's surprise at the reference transcript).
-        if let Some(w) = mummu::eval::asr() {
-            let heard = mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference");
+        // CER, and the ASR's surprise at the expected text).
+        {
+            let w = mummu::eval::asr().expect("a converted Whisper (MUMMU_WHISPER_DIR): its WER is the gate");
+            let heard = match texts.get(i) {
+                Some(t) => t.clone(),
+                None => mummu::eval::transcribe(&w, &want, rate).expect("transcribe reference"),
+            };
             let got = mummu::eval::speech_score(&w, &out.pcm, &want, rate, &heard).expect("score output");
             let base = mummu::eval::speech_score(&w, &want, &want, rate, &heard).expect("score reference");
-            println!("sentence {i}: reference heard {heard:?}");
+            println!("sentence {i}: expected {heard:?}");
             println!(
                 "sentence {i}: mummu heard     {:?}  WER {:.1} % CER {:.1} % NLL {:.3} (reference NLL {:.3})",
                 got.heard,
@@ -197,11 +214,7 @@ fn kokoro_matches_pytorch_fp32() {
                 base.nll
             );
             scores.push((got, base));
-            continue;
         }
-        let got = mummu::auto::Output::Audio { pcm: out.pcm.clone(), rate, text: None };
-        let base = mummu::auto::Output::Audio { pcm: want.clone(), rate, text: None };
-        assert!(got.acceptable(&base), "sentence {i}: audio not acceptable (LSD {lsd:.2} dB)");
     }
     if plain {
         let n = snrs.len() as f64;
@@ -232,6 +245,9 @@ fn kokoro_matches_pytorch_fp32() {
             base.cer * 100.0,
             base.nll
         );
+        // The hard gate: words Whisper gets wrong, no more than in the
+        // reference audio.
+        assert!(got.wer <= base.wer + 1e-9, "Whisper's mean WER {:.1} % is above the reference audio's {:.1} %", got.wer * 100.0, base.wer * 100.0);
         assert!(d <= 1.0, "speech less intelligible than the reference (distance {d:.2} > 1)");
     }
 }
