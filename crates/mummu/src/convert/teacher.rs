@@ -60,6 +60,13 @@ pub enum Act {
     Silu,
     /// Exact gelu on an ungated part (`fire = gelu(up x + b)`, Whisper).
     Gelu,
+    /// No nonlinearity between the pre-activation and what is traced (a
+    /// conv channel's output, Kokoro).
+    Linear,
+    /// `tanh` of the pre-activation (an LSTM unit's cell candidate, Kokoro).
+    Tanh,
+    /// One of the above per layer (Kokoro's sites), every layer ungated.
+    PerLayer(&'static [Act]),
 }
 
 impl Act {
@@ -69,7 +76,25 @@ impl Act {
             Self::GeluTanh => crate::nn::Activation::GeluTanh.apply(x),
             Self::Silu => activation::silu(x),
             Self::Gelu => activation::gelu(x),
+            Self::Linear => x,
+            Self::Tanh => activation::tanh(x),
+            Self::PerLayer(_) => panic!("a per-layer activation applies layer by layer (Act::at)"),
         }
+    }
+
+    /// The activation of layer `l`.
+    #[must_use]
+    pub fn at(self, l: usize) -> Self {
+        match self {
+            Self::PerLayer(v) => v[l],
+            a => a,
+        }
+    }
+
+    /// Fires on one pre-activation (no gate beside it).
+    #[must_use]
+    pub const fn ungated(self) -> bool {
+        matches!(self, Self::Gelu | Self::Linear | Self::Tanh | Self::PerLayer(_))
     }
 
     /// The name a GGUF header gives it (`{arch}.feed_forward.activation`... as llama.cpp's families do).
@@ -79,6 +104,9 @@ impl Act {
             Self::GeluTanh => "gelu_pytorch_tanh",
             Self::Silu => "silu",
             Self::Gelu => "gelu",
+            Self::Linear => "identity",
+            Self::Tanh => "tanh",
+            Self::PerLayer(_) => "per-layer",
         }
     }
 }

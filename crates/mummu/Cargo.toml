@@ -190,3 +190,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-kokoro-check"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-split"
+required-features = ["convert"]

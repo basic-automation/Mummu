@@ -26,6 +26,9 @@ fn act(a: Act, g: f32) -> f32 {
             let k = (2.0f32 / std::f32::consts::PI).sqrt();
             0.5 * g * (1.0 + (k * (g + 0.044_715 * g * g * g)).tanh())
         }
+        Act::Linear => g,
+        Act::Tanh => g.tanh(),
+        Act::PerLayer(_) => unreachable!("resolved per layer"),
     }
 }
 
@@ -42,6 +45,9 @@ fn slope(a: Act, g: f32) -> f32 {
             let th = u.tanh();
             0.5 * (1.0 + th) + 0.5 * g * (1.0 - th * th) * k * (1.0 + 3.0 * 0.044_715 * g * g)
         }
+        Act::Linear => 1.0,
+        Act::Tanh => 1.0 - g.tanh().powi(2),
+        Act::PerLayer(_) => unreachable!("resolved per layer"),
     }
 }
 
@@ -85,9 +91,9 @@ fn blocks(t: &Traced, a: Act, held: bool, w: [f32; 3]) -> (Vec<f32>, Vec<f32>) {
                 let gf = grad[q];
                 wr[s] = gf.abs();
                 // d answers / d cos = d answers / d fire * d fire / d pre-activation * d pre-activation / d cos
-                if a == Act::Gelu {
+                if a.ungated() {
                     // Ungated: gate and up are the one pre-activation.
-                    wr[tok + s] = (gf * slope(a, up[q])).abs() * xl * t.up_len[i];
+                    wr[tok + s] = (gf * slope(a.at(l), up[q])).abs() * xl * t.up_len[i];
                     wr[2 * tok + s] = wr[tok + s];
                 } else {
                     wr[tok + s] = (gf * up[q] * slope(a, gate[q])).abs() * xl * t.gate_len[i];

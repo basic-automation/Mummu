@@ -1083,3 +1083,506 @@ impl Kokoro {
         Stages { bert, dur_enc: d, durations: dur, used, f0, n, t_en, dec_encode: enc, pcm }
     }
 }
+
+// ------------------------------------------------------------------ tracing
+
+/// What a site is made of, for reading its weights while tracing.
+#[derive(Clone, Copy)]
+enum SiteRef<'a> {
+    Ffn,
+    Conv(&'a Conv),
+    /// The LSTM and the direction.
+    Lstm(&'a Lstm, usize),
+}
+
+/// One sentence to trace: phoneme ids (no pads) and what it says.
+#[derive(Debug, Clone)]
+pub struct Sentence {
+    pub ids: Vec<i32>,
+    pub text: String,
+}
+
+impl Kokoro {
+    /// Every site's weights, by site number.
+    fn site_refs(&self) -> Vec<SiteRef<'_>> {
+        let mut r: Vec<Option<SiteRef<'_>>> = vec![None; self.sites.len()];
+        for x in r.iter_mut().take(ALBERT_DEPTH) {
+            *x = Some(SiteRef::Ffn);
+        }
+        let mut convs: Vec<&Conv> = Vec::new();
+        fn add_block(b: &AdaBlock) -> Vec<&Conv> {
+            [b.pool.as_ref(), Some(&b.conv1), Some(&b.conv2), b.sc.as_ref()].into_iter().flatten().collect()
+        }
+        for b in self.f0.iter().chain(&self.n).chain(std::iter::once(&self.encode)).chain(&self.decode) {
+            convs.extend(add_block(b));
+        }
+        for s in self.noise_res.iter().chain(&self.resblocks) {
+            convs.extend(s.convs1.iter().chain(&s.convs2));
+        }
+        convs.extend([&self.f0_proj, &self.n_proj, &self.f0_conv, &self.n_conv, &self.asr_res, &self.conv_post]);
+        convs.extend(self.cnn.iter().map(|(c, _)| c));
+        convs.extend(self.noise_convs.iter().chain(&self.ups));
+        for c in convs {
+            r[c.site] = Some(SiteRef::Conv(c));
+        }
+        for l in self.dur_lstms.iter().map(|(l, _)| l).chain([&self.pred_lstm, &self.shared, &self.te_lstm]) {
+            r[l.site] = Some(SiteRef::Lstm(l, 0));
+            r[l.site + 1] = Some(SiteRef::Lstm(l, 1));
+        }
+        r.into_iter().enumerate().map(|(i, x)| x.unwrap_or_else(|| panic!("site {i} has no weights"))).collect()
+    }
+
+    /// Sites that run once a token (the rest once a frame or a sample).
+    fn token_rate(&self) -> Vec<bool> {
+        let mut t = vec![false; self.sites.len()];
+        t.iter_mut().take(ALBERT_DEPTH).for_each(|v| *v = true);
+        for l in self.dur_lstms.iter().map(|(l, _)| l).chain([&self.pred_lstm, &self.te_lstm]) {
+            t[l.site] = true;
+            t[l.site + 1] = true;
+        }
+        for (c, _) in &self.cnn {
+            t[c.site] = true;
+        }
+        t
+    }
+
+    /// The sites a conversion splits: all but the output heads (under 32 units).
+    #[must_use]
+    pub fn traced_sites(&self) -> Vec<usize> {
+        (0..self.sites.len()).filter(|&s| self.sites[s].units >= 32).collect()
+    }
+
+    /// The activation of each of [`Self::traced_sites`] as the angles see it:
+    /// ALBERT's `gelu_new` ([`super::teacher::Act::GeluTanh`], ungated), a
+    /// conv channel's output itself (`Linear`: what is traced and probed is
+    /// the conv's output, before the norm and `Snake` or leaky relu that
+    /// follow it, so the slope from pre-activation to firing is 1), an LSTM
+    /// unit's cell candidate (`Tanh`).
+    #[must_use]
+    pub fn layer_acts(&self) -> super::teacher::Act {
+        use super::teacher::Act;
+        let refs = self.site_refs();
+        let v: Vec<Act> = self.traced_sites().into_iter().map(|s| match refs[s] {
+            SiteRef::Ffn => Act::GeluTanh,
+            SiteRef::Conv(_) => Act::Linear,
+            SiteRef::Lstm(..) => Act::Tanh,
+        }).collect();
+        Act::PerLayer(Box::leak(v.into_boxed_slice()))
+    }
+
+    /// The length of each unit's input weights: the ffn row, the output
+    /// channel's kernel, an LSTM unit's i, f, g, o rows (input and recurrent).
+    fn in_len(&self, r: SiteRef<'_>) -> Vec<f32> {
+        use super::util::host;
+        match r {
+            SiteRef::Ffn => host(self.bert.ffn.w.clone().powi_scalar(2).sum_dim(1).sqrt()),
+            SiteRef::Conv(c) => {
+                let [a, b, k] = c.w.dims();
+                let sq = c.w.clone().powi_scalar(2);
+                if c.transposed && c.groups == 1 {
+                    host(sq.swap_dims(0, 1).reshape([b, a * k]).sum_dim(1).sqrt())
+                } else {
+                    host(sq.reshape([a, b * k]).sum_dim(1).sqrt())
+                }
+            }
+            SiteRef::Lstm(l, d) => {
+                let h = l.h;
+                let rows = l.wih[d].clone().powi_scalar(2).sum_dim(1) + l.whh[d].clone().powi_scalar(2).sum_dim(1); // [4h, 1]
+                let g = rows.reshape([4, h]).sum_dim(0).sqrt();
+                host(g)
+            }
+        }
+    }
+
+    /// The length of each unit's output weights where one reader takes it
+    /// alone (ALBERT's `ffn_output` column, the next conv's input channel,
+    /// `duration_proj`'s column), else 1.
+    fn out_len(&self, s: usize, r: SiteRef<'_>) -> Vec<f32> {
+        use super::util::host;
+        let units = self.sites[s].units;
+        let col = |w: Tensor<3>| host(w.powi_scalar(2).sum_dim(2).sum_dim(0).reshape([units]).sqrt());
+        match r {
+            SiteRef::Ffn => host(self.bert.ffn_out.w.clone().powi_scalar(2).sum_dim(0).sqrt()),
+            SiteRef::Lstm(l, d) if std::ptr::eq(l, &self.pred_lstm) => {
+                let w = self.dur_proj.w.clone().slice([0..self.dur_proj.w.dims()[0], d * l.h..(d + 1) * l.h]);
+                host(w.powi_scalar(2).sum_dim(0).sqrt())
+            }
+            SiteRef::Conv(c) => {
+                // The conv that reads this one alone, if any: a block's conv2 after conv1, conv1 after pool, convs2 after convs1.
+                let next = self.f0.iter().chain(&self.n).chain(std::iter::once(&self.encode)).chain(&self.decode).find_map(|b| {
+                    if c.site == b.conv1.site {
+                        Some(&b.conv2)
+                    } else if b.pool.as_ref().is_some_and(|p| p.site == c.site) {
+                        Some(&b.conv1)
+                    } else {
+                        None
+                    }
+                });
+                let next = next.or_else(|| self.noise_res.iter().chain(&self.resblocks).find_map(|r| r.convs1.iter().position(|x| x.site == c.site).map(|j| &r.convs2[j])));
+                next.map_or_else(|| vec![1.0; units], |n| col(n.w.clone()))
+            }
+            SiteRef::Lstm(..) => vec![1.0; units],
+        }
+    }
+}
+
+/// Columns of one sentence: token 0 (the first) and the sampled tokens,
+/// and how a site's positions map onto them.
+struct Pool {
+    /// Token 0, then the columns.
+    toks: Vec<usize>,
+    /// First frame of each token, and the frames in all.
+    start: Vec<usize>,
+    frames: usize,
+}
+
+impl Pool {
+    /// `x` `[1, P, U]` at the columns: `[1 + k, U]` (row 0: token 0). Frame-
+    /// and sample-rate sites average the positions each token's frames cover.
+    fn at(&self, x: Tensor<3>, token_rate: bool) -> Tensor<2> {
+        let [_, p, u] = x.dims();
+        let dev = x.device();
+        let x = x.reshape([p, u]);
+        let ids = |v: Vec<i32>| Tensor::<1, Int>::from_data(TensorData::new(v.clone(), [v.len()]), &dev);
+        if token_rate {
+            return x.select(0, ids(self.toks.iter().map(|&t| t as i32).collect()));
+        }
+        let k = p / self.frames;
+        let (s, e): (Vec<i32>, Vec<i32>) = self.toks.iter().map(|&t| ((self.start[t] * k) as i32, (self.start[t + 1] * k).min(p) as i32)).unzip();
+        let n: Vec<f32> = s.iter().zip(&e).map(|(a, b)| (b - a).max(1) as f32).collect();
+        let cs = Tensor::cat(vec![Tensor::<2>::zeros([1, u], &dev).cast(FloatDType::F64), x.cast(FloatDType::F64).cumsum(0)], 0);
+        let sum = (cs.clone().select(0, ids(e)) - cs.select(0, ids(s))).cast(FloatDType::F32);
+        let nn = n.len();
+        sum / Tensor::<2>::from_data(TensorData::new(n, [nn, 1]), &dev)
+    }
+}
+
+/// What one sentence leaves at every traced site, pooled to its columns.
+struct Keep<'a> {
+    refs: &'a [SiteRef<'a>],
+    /// ALBERT's feed-forward input weights (its pre-activation).
+    ffn: &'a Lin,
+    token_rate: &'a [bool],
+    /// Site → its layer in the tracing.
+    layer: &'a [Option<usize>],
+    pool: Pool,
+    /// Per layer: fire, up `[k, U]` and |fire| at token 0 `[U]` (host), xlen `[k]`.
+    fire: Vec<Vec<f32>>,
+    up: Vec<Vec<f32>>,
+    first: Vec<Vec<f32>>,
+    xlen: Vec<Vec<f32>>,
+}
+
+fn rows_from(t: Tensor<2>, from: usize) -> Vec<f32> {
+    let [r, u] = t.dims();
+    super::util::host(t.slice([from..r, 0..u]))
+}
+
+impl Watch for Keep<'_> {
+    fn fired(&mut self, s: usize, x: &Tensor<3>, act: &Tensor<3>) {
+        let Some(l) = self.layer[s] else { return };
+        let tr = self.token_rate[s];
+        let [_, p, _] = act.dims();
+        let (up, xlen): (Tensor<3>, Tensor<3>) = match self.refs[s] {
+            SiteRef::Ffn => (self.ffn.fwd(x.clone()), x.clone().powi_scalar(2).sum_dim(2).sqrt()),
+            SiteRef::Conv(c) => {
+                let xc = x.clone().swap_dims(1, 2); // [1, in, P_in]
+                let k = c.w.dims()[2];
+                let dev = xc.device();
+                let len = if c.transposed && c.groups > 1 {
+                    let ch = xc.dims()[1];
+                    let ones = Tensor::<3>::ones([ch, 1, k], &dev);
+                    let y = conv_transpose1d(xc.powi_scalar(2), ones, None, ConvTransposeOptions::new([c.stride], [c.pad], [c.pad_out], [c.dil], c.groups));
+                    y.mean_dim(1)
+                } else {
+                    let sq = xc.powi_scalar(2).sum_dim(1);
+                    let ones = Tensor::<3>::ones([1, 1, k], &dev);
+                    if c.transposed {
+                        conv_transpose1d(sq, ones, None, ConvTransposeOptions::new([c.stride], [c.pad], [c.pad_out], [c.dil], 1))
+                    } else {
+                        conv1d(sq, ones, None, ConvOptions::new([c.stride], [c.pad], [c.dil], 1))
+                    }
+                };
+                (act.clone(), len.sqrt().swap_dims(1, 2))
+            }
+            SiteRef::Lstm(m, d) => {
+                let h = m.h;
+                let dev = act.device();
+                let z = Tensor::<3>::zeros([1, 1, h], &dev);
+                let prev = if p < 2 {
+                    Tensor::<3>::zeros([1, p, h], &dev)
+                } else if d == 0 {
+                    Tensor::cat(vec![z, act.clone().slice([0..1, 0..p - 1, 0..h])], 1)
+                } else {
+                    Tensor::cat(vec![act.clone().slice([0..1, 1..p, 0..h]), z], 1)
+                };
+                let i = m.wih[d].dims()[1];
+                let wg = m.wih[d].clone().slice([2 * h..3 * h, 0..i]);
+                let hg = m.whh[d].clone().slice([2 * h..3 * h, 0..h]);
+                let bg = m.b[d].clone().slice([2 * h..3 * h]).reshape([1, 1, h]);
+                let g = x.clone().matmul(wg.transpose().unsqueeze()) + prev.clone().matmul(hg.transpose().unsqueeze()) + bg;
+                let len = (x.clone().powi_scalar(2).sum_dim(2) + prev.powi_scalar(2).sum_dim(2)).sqrt();
+                (g, len)
+            }
+        };
+        let fire = self.pool.at(act.clone(), tr);
+        self.first[l] = rows_from(self.pool.at(act.clone().abs(), tr).slice([0..1, 0..act.dims()[2]]), 0);
+        self.fire[l] = rows_from(fire, 1);
+        self.up[l] = rows_from(self.pool.at(up, tr), 1);
+        self.xlen[l] = rows_from(self.pool.at(xlen, tr), 1);
+    }
+}
+
+/// Zeros added to every site's activation, whose gradients are the activations'.
+#[derive(Default)]
+struct Probe(Vec<(usize, Tensor<3>)>);
+
+impl Watch for Probe {
+    fn nudge(&mut self, s: usize, fire: Tensor<3>) -> Tensor<3> {
+        let z = Tensor::<3>::zeros(fire.dims(), &fire.device()).require_grad();
+        self.0.push((s, z.clone()));
+        fire + z
+    }
+}
+
+/// Whisper's front end as tensor ops, differentiable: 24 kHz samples to
+/// its log-mel `[1, 80, 3000]` (linear resampling to 16 kHz, then
+/// [`crate::audio::mel::log_mel`]'s STFT, filters, `log10` and clamp).
+pub struct MelFront {
+    /// `[402, 1, 400]`: windowed cos | sin.
+    basis: Tensor<3>,
+    /// `[80, 201]`.
+    filters: Tensor<2>,
+    device: Device,
+}
+
+const MEL_FFT: usize = 400;
+const MEL_HOP: usize = 160;
+
+impl MelFront {
+    #[must_use]
+    pub fn new(n_mels: usize, device: &Device) -> Self {
+        let bins = MEL_FFT / 2 + 1;
+        let win: Vec<f32> = (0..MEL_FFT).map(|i| (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / MEL_FFT as f64).cos()) as f32).collect();
+        let mut b = vec![0.0f32; 2 * bins * MEL_FFT];
+        for k in 0..bins {
+            for i in 0..MEL_FFT {
+                let a = std::f64::consts::TAU * ((k * i) % MEL_FFT) as f64 / MEL_FFT as f64;
+                b[k * MEL_FFT + i] = win[i] * a.cos() as f32;
+                b[(bins + k) * MEL_FFT + i] = win[i] * a.sin() as f32;
+            }
+        }
+        Self {
+            basis: Tensor::from_data(TensorData::new(b, [2 * bins, 1, MEL_FFT]), device),
+            filters: Tensor::from_data(TensorData::new(crate::audio::mel::mel_filters(n_mels), [n_mels, bins]), device),
+            device: device.clone(),
+        }
+    }
+
+    /// 24 kHz → 16 kHz by linear interpolation (sample `n` at `1.5 n`).
+    #[must_use]
+    pub fn resample(&self, pcm: Tensor<1>) -> Tensor<1> {
+        let l = pcm.dims()[0];
+        let n = l * 2 / 3;
+        let (mut a, mut b, mut wa, mut wb) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+        for j in 0..n {
+            let src = j as f64 * 1.5;
+            let i0 = (src.floor() as usize).min(l - 1);
+            let f = (src - i0 as f64) as f32;
+            a.push(i0 as i32);
+            b.push((i0 + 1).min(l - 1) as i32);
+            wa.push(1.0 - f);
+            wb.push(f);
+        }
+        let ids = |v: Vec<i32>| Tensor::<1, Int>::from_data(TensorData::new(v, [n]), &self.device);
+        let w = |v: Vec<f32>| Tensor::<1>::from_data(TensorData::new(v, [n]), &self.device);
+        pcm.clone().select(0, ids(a)) * w(wa) + pcm.select(0, ids(b)) * w(wb)
+    }
+
+    /// Log-mel `[1, n_mels, 3000]` of 16 kHz samples (padded or cut to 30 s).
+    #[must_use]
+    pub fn log_mel(&self, x: Tensor<1>) -> Tensor<3> {
+        let n = crate::audio::mel::N_SAMPLES;
+        let l = x.dims()[0].min(n);
+        let x = x.slice([0..l]);
+        let x = if l < n { Tensor::cat(vec![x, Tensor::<1>::zeros([n - l], &self.device)], 0) } else { x };
+        let pad = MEL_FFT / 2;
+        let idx: Vec<i32> = (1..=pad).rev().chain(0..n).chain((0..pad).map(|i| n - 2 - i)).map(|i| i as i32).collect();
+        let m = idx.len();
+        let src = x.select(0, Tensor::<1, Int>::from_data(TensorData::new(idx, [m]), &self.device)).reshape([1, 1, m]);
+        let spec = conv1d(src, self.basis.clone(), None, ConvOptions::new([MEL_HOP], [0], [1], 1)); // [1, 402, 3001]
+        let bins = MEL_FFT / 2 + 1;
+        let frames = crate::audio::mel::N_FRAMES;
+        let re = spec.clone().slice([0..1, 0..bins, 0..frames]);
+        let im = spec.slice([0..1, bins..2 * bins, 0..frames]);
+        let power = (re.clone() * re + im.clone() * im).reshape([bins, frames]);
+        let mel = self.filters.clone().matmul(power).clamp_min(1e-10).log() / std::f64::consts::LN_10;
+        let top = mel.clone().max().detach();
+        let [nm, _] = mel.dims();
+        let floor = top.sub_scalar(8.0).reshape([1, 1]).repeat_dim(0, nm).repeat_dim(1, frames);
+        ((mel.max_pair(floor) + 4.0) / 4.0).reshape([1, nm, frames])
+    }
+}
+
+/// Whisper's teacher-forced log-probability of `text` (lowercased, as
+/// [`super::whisper::Whisper::forced`]) given a log-mel `[1, 80, 3000]`.
+pub fn whisper_logprob(w: &super::whisper::Whisper, mel: Tensor<3>, text: &str) -> Tensor<1> {
+    let mut ids = w.prompt();
+    ids.extend(w.text_ids(&text.to_lowercase()));
+    ids.push(w.config.eos_token_id as i32);
+    let t = ids.len();
+    let mem = w.encode(mel, &mut ());
+    let x = Tensor::<2, Int>::from_data(TensorData::new(ids.clone(), [1, t]), &w.device);
+    let lp = w.decode(&x, &mem, &mut ());
+    let p = w.prompt().len();
+    let next = Tensor::<3, Int>::from_data(TensorData::new(ids[p..].to_vec(), [1, t - p, 1]), &w.device);
+    let v = lp.dims()[2];
+    lp.slice([0..1, p - 1..t - 1, 0..v]).gather(2, next).sum()
+}
+
+/// Kokoro's sites traced for [`super::split_traced`]: a column is a phoneme
+/// token (at most `at` of each sentence, never a pad; every fourth sentence
+/// held out). Token-rate sites are read at the token; frame- and
+/// sample-rate sites as the mean over the positions the token's frames
+/// cover, under the model's own (rounded) durations. With `ad` (and
+/// `judge`, Whisper on the autodiff device) the curves are weighted by how
+/// each unit moves Whisper's teacher-forced log-probability of the
+/// sentence's text given the audio, plus the sum of the predicted
+/// durations (durations are rounded, so the duration path gets its
+/// gradient from that term only): the mean |gradient| over the same
+/// positions. Layers are [`Kokoro::traced_sites`], in forward order.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn trace(m: &Kokoro, ad: Option<&Kokoro>, judge: Option<&super::whisper::Whisper>, sentences: &[Sentence], voice: &[f32], at: usize, seed: u64) -> super::trace::Traced {
+    const NOISE: u64 = 42;
+    let refs = m.site_refs();
+    let token_rate = m.token_rate();
+    let sites = m.traced_sites();
+    let mut layer = vec![None; m.sites.len()];
+    for (l, &s) in sites.iter().enumerate() {
+        layer[s] = Some(l);
+    }
+    let units: Vec<usize> = sites.iter().map(|&s| m.sites[s].units).collect();
+    let layers = sites.len();
+    let front = judge.map(|w| MelFront::new(w.config.num_mel_bins, &w.device));
+    let mut rng = super::util::Rng::new(seed);
+    // Per layer, one entry a sentence: [k, U] host rows.
+    let mut per: [Vec<Vec<Vec<f32>>>; 3] = std::array::from_fn(|_| vec![Vec::new(); layers]); // fire, grad, up
+    let mut xl: Vec<Vec<Vec<f32>>> = vec![Vec::new(); layers];
+    let mut first: Vec<Vec<f32>> = units.iter().map(|&u| vec![0.0; u]).collect();
+    let mut counts = Vec::new();
+    for (si, sen) in sentences.iter().enumerate() {
+        let t0 = std::time::Instant::now();
+        let full: Vec<i32> = std::iter::once(0).chain(sen.ids.iter().copied()).chain([0]).collect();
+        let t = full.len();
+        let row = style_row(voice, sen.ids.len());
+        let manner = m.style(row, false);
+        let d = m.dur_enc(m.bert_encoder(m.bert(&full, &mut ())), &manner, &mut ());
+        let used = round_durations(&m.durations(d, 1.0, &mut ()));
+        let mut cols: Vec<usize> = rng.order(t - 2).into_iter().take(at).map(|i| i + 1).collect();
+        cols.sort_unstable();
+        let mut start = vec![0usize];
+        for &d in &used {
+            start.push(start.last().unwrap() + d as usize);
+        }
+        let frames = *start.last().unwrap();
+        let toks: Vec<usize> = std::iter::once(0).chain(cols.iter().copied()).collect();
+        let mut keep = Keep {
+            refs: &refs,
+            ffn: &m.bert.ffn,
+            token_rate: &token_rate,
+            layer: &layer,
+            pool: Pool { toks: toks.clone(), start: start.clone(), frames },
+            fire: vec![Vec::new(); layers],
+            up: vec![Vec::new(); layers],
+            first: vec![Vec::new(); layers],
+            xlen: vec![Vec::new(); layers],
+        };
+        let _ = m.run(&sen.ids, row, 1.0, Some(&used), NOISE, &mut keep);
+        for l in 0..layers {
+            per[0][l].push(std::mem::take(&mut keep.fire[l]));
+            per[2][l].push(std::mem::take(&mut keep.up[l]));
+            xl[l].push(std::mem::take(&mut keep.xlen[l]));
+            first[l].iter_mut().zip(&keep.first[l]).for_each(|(a, b)| *a += b);
+        }
+        if let Some(ad) = ad {
+            let mut probe = Probe::default();
+            let s = ad.run(&sen.ids, row, 1.0, Some(&used), NOISE, &mut probe);
+            let mut loss = s.durations.sum();
+            if let (Some(w), Some(f)) = (judge, &front) {
+                let [_, _, len] = s.pcm.dims();
+                loss = loss + whisper_logprob(w, f.log_mel(f.resample(s.pcm.reshape([len]))), &sen.text);
+            }
+            let g = loss.backward();
+            let pool = Pool { toks: toks.clone(), start: start.clone(), frames };
+            let mut got = vec![false; layers];
+            for (s, z) in &probe.0 {
+                let Some(l) = layer[*s] else { continue };
+                let gr = z.grad(&g);
+                let u = units[l];
+                let v = gr.map_or_else(|| vec![0.0; cols.len() * u], |x| rows_from(pool.at(x.abs(), token_rate[*s]), 1));
+                per[1][l].push(v);
+                got[l] = true;
+            }
+            assert!(got.iter().all(|v| *v), "a site was not probed");
+        }
+        counts.push(cols.len());
+        eprintln!("traced sentence {si}: {t} tokens, {frames} frames, {} columns, {:.1}s", cols.len(), t0.elapsed().as_secs_f32());
+    }
+    let held_of = |i: usize| i % 4 == 3;
+    let fit_tokens: usize = counts.iter().enumerate().filter(|(i, _)| !held_of(*i)).map(|(_, c)| c).sum();
+    let held_tokens: usize = counts.iter().enumerate().filter(|(i, _)| held_of(*i)).map(|(_, c)| c).sum();
+    let total: usize = units.iter().sum();
+    let offs: Vec<usize> = units.iter().scan(0, |a, &u| { let o = *a; *a += u; Some(o) }).collect();
+    let lay = |src: &Vec<Vec<Vec<f32>>>, one: bool| {
+        let rows = if one { layers } else { total };
+        let mut fit = vec![0.0f32; rows * fit_tokens];
+        let mut held = vec![0.0f32; rows * held_tokens];
+        for l in 0..layers {
+            let (w, o) = if one { (1, l) } else { (units[l], offs[l]) };
+            let (mut cf, mut ch) = (0, 0);
+            for (i, v) in src[l].iter().enumerate() {
+                let k = counts[i];
+                let (dst, tokens, col) = if held_of(i) { (&mut held, held_tokens, &mut ch) } else { (&mut fit, fit_tokens, &mut cf) };
+                for a in 0..k {
+                    for n in 0..w {
+                        dst[(o + n) * tokens + *col + a] = v[a * w + n];
+                    }
+                }
+                *col += k;
+            }
+        }
+        (fit, held)
+    };
+    let (fit, held) = lay(&per[0], false);
+    let (gfit, gheld) = if ad.is_some() { lay(&per[1], false) } else { (Vec::new(), Vec::new()) };
+    let (up_fit, up_held) = lay(&per[2], false);
+    let (xlen_fit, xlen_held) = lay(&xl, true);
+    let mut up_len = Vec::with_capacity(total);
+    let mut down = Vec::with_capacity(total);
+    for &s in &sites {
+        up_len.extend(m.in_len(refs[s]));
+        down.extend(m.out_len(s, refs[s]));
+    }
+    super::trace::Traced {
+        layers,
+        inter: units.iter().copied().max().unwrap_or(0),
+        units,
+        fit,
+        fit_tokens,
+        held,
+        held_tokens,
+        first: first.into_iter().flatten().map(|v| v / sentences.len() as f32).collect(),
+        down,
+        gfit,
+        gheld,
+        gate_fit: up_fit.clone(),
+        gate_held: up_held.clone(),
+        up_fit,
+        up_held,
+        xlen_fit,
+        xlen_held,
+        gate_len: up_len.clone(),
+        up_len,
+    }
+}
