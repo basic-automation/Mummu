@@ -367,8 +367,11 @@ thread_local! {
 /// Q8 activation rows (`Q8_K` for the k-quants, `Q8_0` for `Q8_0`).
 pub(crate) struct Acts {
     /// Rows the kernels multiply: the rows, then what 8 bits left of each
-    /// ([`Self::left`]). The two products are added.
+    /// ([`Self::left`]), and once more where that is not enough
+    /// ([`Self::coarse`]). The products are added.
     m: usize,
+    /// What each row was taken apart into: 2 or 3.
+    parts: usize,
     /// Blocks per row.
     nb: usize,
     qs: Vec<i8>,
@@ -454,14 +457,14 @@ impl Acts {
     }
 
     fn quantize(kind: Kind, x: &[f32], m: usize, inp: usize) -> Self {
-        let mut a = Self { m: 0, nb: 0, qs: Vec::new(), d: Vec::new(), bsums: Vec::new() };
+        let mut a = Self { m: 0, parts: 2, nb: 0, qs: Vec::new(), d: Vec::new(), bsums: Vec::new() };
         a.requantize(kind, x, m, inp);
         a
     }
 
     /// The rows these stand for.
     const fn rows(&self) -> usize {
-        self.m / 2
+        self.m / self.parts
     }
 
     /// What 8 bits, blocks `qs` of steps `d`, leave of `x`.
@@ -493,6 +496,24 @@ impl Acts {
         left
     }
 
+    /// Did the first of two parts say nothing of half the values of a block of
+    /// `x`? `d` are the second's steps, 127 of which are all it can say.
+    ///
+    /// One value is hundreds or thousands of times the others then, and these
+    /// have the second part alone, or less. One row of LFM2.5's in 16 is so
+    /// (an output of its short convolutions had a value 13,854 times its
+    /// block's median), and few of other models' (Qwen2.5, Gemma 3: 1 in 200).
+    /// With two parts for all, LFM2.5 was up to 0.054 nats from what unrounded
+    /// rows say; with a third for these 0.009; with three for all, 0.0001.
+    fn coarse(kind: Kind, x: &[f32], d: &[f32]) -> bool {
+        let bl = kind.block();
+        let below = |(x, d): (&[f32], &f32)| {
+            let least = 128.0 * d.abs();
+            x.iter().map(|v| u32::from(*v != 0.0 && v.abs() < least)).sum::<u32>()
+        };
+        x.chunks_exact(bl).zip(d).any(|b| below(b) as usize > bl / 2)
+    }
+
     /// [`Self::left`] of rows no kernel has rounded yet.
     fn left_of(kind: Kind, x: &[f32], inp: usize) -> Vec<f32> {
         let mut qs = vec![0i8; x.len()];
@@ -500,6 +521,17 @@ impl Acts {
         let mut sums = vec![0i32; if kind == Kind::Q80 { 0 } else { d.len() * 16 }];
         Self::fill_rows(kind, x, inp, &mut qs, &mut d, &mut sums);
         Self::left(kind, x, &qs, &d)
+    }
+
+    /// What the panels multiply after `x`, whose products are added.
+    fn more_of(kind: Kind, x: &[f32], inp: usize) -> Vec<Vec<f32>> {
+        let left = Self::left_of(kind, x, inp);
+        let mut d = vec![0f32; x.len() / kind.block()];
+        let mut sums = vec![0i32; if kind == Kind::Q80 { 0 } else { d.len() * 16 }];
+        let mut qs = vec![0i8; x.len()];
+        Self::fill_rows(kind, &left, inp, &mut qs, &mut d, &mut sums);
+        let third = Self::coarse(kind, x, &d).then(|| Self::left(kind, &left, &qs, &d));
+        std::iter::once(left).chain(third).collect()
     }
 
     /// [`Self::quantize`] into this value's buffers (grown, never shrunk).
@@ -514,11 +546,20 @@ impl Acts {
         reset(&mut self.qs, 2 * m * inp, 0i8);
         reset(&mut self.d, 2 * m * nb, 0f32);
         reset(&mut self.bsums, 2 * sums, 0i32);
-        self.m = 2 * m;
+        (self.m, self.parts) = (2 * m, 2);
         self.nb = nb;
         let ((q, q2), (d, d2), (s, s2)) = (self.qs.split_at_mut(m * inp), self.d.split_at_mut(m * nb), self.bsums.split_at_mut(sums));
         Self::fill_rows(kind, x, inp, q, d, s);
-        Self::fill_rows(kind, &Self::left(kind, x, q, d), inp, q2, d2, s2);
+        let left = Self::left(kind, x, q, d);
+        Self::fill_rows(kind, &left, inp, q2, d2, s2);
+        if Self::coarse(kind, x, d2) {
+            let left = Self::left(kind, &left, q2, d2);
+            self.qs.resize(3 * m * inp, 0);
+            self.d.resize(3 * m * nb, 0.0);
+            self.bsums.resize(3 * sums, 0);
+            (self.m, self.parts) = (3 * m, 3);
+            Self::fill_rows(kind, &left, inp, &mut self.qs[2 * m * inp..], &mut self.d[2 * m * nb..], &mut self.bsums[2 * sums..]);
+        }
     }
 
     /// The rows of `x`, a prompt's in parallel (each row's blocks are
@@ -1619,12 +1660,19 @@ mod simd {
         std::sync::atomic::AtomicBool::new(false);
 
     /// Output rows `[o0, o0 + n)` with the kernel `f`: of every row the
-    /// products of its two parts added.
+    /// products of its parts added.
     fn whole(f: Rows, w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, usize, f32)) {
         // A kernel hands over an output row's values one after another.
         let m = a.rows();
         let mut first: SmallVec<[f32; 8]> = smallvec::smallvec![0f32; m];
-        f(w, a, o0, n, &mut |r, o, v| if r < m { first[r] = v } else { p(r - m, o, first[r - m] + v) });
+        let last = a.m - m;
+        f(w, a, o0, n, &mut |r, o, v| {
+            let sum = &mut first[r % m];
+            *sum = if r < m { v } else { *sum + v };
+            if r >= last {
+                p(r % m, o, *sum);
+            }
+        });
     }
 
     /// Output rows `o..o + n` of one product on this thread.
@@ -2367,7 +2415,9 @@ impl Site {
         let product = |x: &[f32]| self.share.matmul(&self.w, x, m).unwrap_or_else(|| self.w.matmul_gemm(x, m).expect("gemm available"));
         let mut y = product(&xs);
         // The panels round as the row kernels do ([`Acts::left`]).
-        y.iter_mut().zip(product(&Acts::left_of(self.w.kind, &xs, self.w.inp))).for_each(|(y, v)| *y += v);
+        for x in Acts::more_of(self.w.kind, &xs, self.w.inp) {
+            y.iter_mut().zip(product(&x)).for_each(|(y, v)| *y += v);
+        }
         Tensor::from_data(
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
@@ -2872,9 +2922,9 @@ pub(crate) mod tests {
         let want = w.matmul_dequant(x, 1);
         let size = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
         let mut a = Acts::quantize(w.kind, x, 1, w.inp);
-        assert_eq!((a.m, a.rows()), (2, 1));
+        assert_eq!(a.rows(), 1);
         if !refined {
-            a.m = 1;
+            (a.m, a.parts) = (1, 1);
         }
         let worst = |y: &[f32]| y.iter().zip(&want).map(|(y, w)| (y - w).abs()).fold(0f32, f32::max) / size;
         let mut all: Vec<_> = kernels
@@ -2933,11 +2983,12 @@ pub(crate) mod tests {
             let w = KQuantWeight::new(kind, out, inp, raw).expect("blocks");
             let mut s = 5u64;
             let x: Vec<f32> = (0..inp).map(|i| if i % bl == 0 { 400.0 } else { (f32::from(lcg(&mut s)) - 128.0) / 100.0 }).collect();
+            assert_eq!(Acts::quantize(kind, &x, 1, inp).parts, 3, "{kind:?}");
             for (kernel, by) in apart(&w, &x, false) {
                 assert!(by > 0.3, "{kind:?}, {kernel}: 8 bits alone are off by {by} only, so this shows nothing");
             }
             for (kernel, by) in apart(&w, &x, true) {
-                assert!(by < 0.02, "{kind:?}, {kernel}: apart by {by}");
+                assert!(by < 1e-3, "{kind:?}, {kernel}: apart by {by}");
             }
         }
     }
@@ -2973,6 +3024,7 @@ pub(crate) mod tests {
                 let y = w.matmul(&x, acts.rows());
                 let whole: Vec<f32> = want[..y.len()].iter().zip(&want[y.len()..]).map(|(a, b)| a + b).collect();
                 let scale = whole.iter().fold(1f32, |a, v| a.max(v.abs()));
+                assert_eq!(acts.parts, 2, "{kind:?}: no value stands out");
                 assert!(y.iter().zip(&whole).all(|(y, w)| (y - w).abs() <= 1e-5 * scale), "{kind:?} m={m} (dispatched)");
                 #[cfg(target_arch = "x86_64")]
                 {
