@@ -37,6 +37,36 @@ pub struct FloatRows {
     pitch: usize,
 }
 
+/// The f16 `raw` as f32.
+#[cfg(target_arch = "aarch64")]
+fn widened(raw: &[u8], to: &mut [f32]) {
+    let ((fours, tail), (into, rest)) = (raw.as_chunks::<8>(), to.as_chunks_mut::<4>());
+    for (t, b) in into.iter_mut().zip(fours) {
+        // SAFETY: `fcvtl` from half to single is in every aarch64; the load
+        // reads the 8 bytes of `b`, the store writes the 4 floats of `t`.
+        unsafe {
+            let v: std::arch::aarch64::float32x4_t;
+            std::arch::asm!("ldr {v:d}, [{b}]", "fcvtl {v:v}.4s, {v:v}.4h", v = out(vreg) v, b = in(reg) b.as_ptr(), options(pure, readonly, nostack));
+            std::arch::aarch64::vst1q_f32(t.as_mut_ptr(), v);
+        }
+    }
+    rest.iter_mut().zip(tail.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
+}
+
+/// The f16 `raw` as f32.
+#[cfg(not(target_arch = "aarch64"))]
+fn widened(raw: &[u8], to: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt as _;
+    // SAFETY: any two bytes are an f16; only the aligned middle is read as
+    // such.
+    let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
+    if cfg!(target_endian = "little") && a.is_empty() && b.is_empty() {
+        mid.convert_to_f32_slice(to);
+    } else {
+        to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
+    }
+}
+
 impl FloatRows {
     /// `None` when `bytes` are not that many values, or of another type.
     #[must_use]
@@ -74,21 +104,13 @@ impl FloatRows {
 
     /// Row `o` as numbers.
     fn row(&self, o: usize, to: &mut [f32]) {
-        use half::slice::HalfFloatSliceExt as _;
         let raw = self.raw(o);
         if self.dtype == DType::BF16 {
             // The upper half of an f32: no branch for NaN, so that it is one
             // shift a register.
             to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16));
         } else if self.dtype == DType::F16 {
-            // SAFETY: any two bytes are an f16; only the aligned middle is
-            // read as such.
-            let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
-            if cfg!(target_endian = "little") && a.is_empty() && b.is_empty() {
-                mid.convert_to_f32_slice(to);
-            } else {
-                to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::f16::from_le_bytes(*b).to_f32());
-            }
+            widened(raw, to);
         } else {
             to.iter_mut().zip(raw.as_chunks::<4>().0).for_each(|(t, b)| *t = f32::from_le_bytes(*b));
         }
