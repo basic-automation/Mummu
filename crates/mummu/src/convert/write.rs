@@ -107,12 +107,16 @@ fn raw(src: &GgufFile, name: &str) -> Result<(crate::gguf::GgufTensorInfo, Vec<u
 
 /// The rows `rows` of the source matrix `name` (`[hidden, inter]` in ggml
 /// order: a neuron is a row of whole blocks along hidden), their bytes
-/// copied unchanged in that order, after checking that the split model's
+/// copied unchanged in that order (a float source's rows quantized to
+/// `Q8_0` instead), after checking that the split model's
 /// rows `want` (`[rows.len()…, hidden]`, real rows first) are those rows.
 fn copied(src: &GgufFile, name: &str, rows: &[i64], want: &[f32], what: &str) -> Result<(GgmlType, u64, Vec<u8>), String> {
     let (t, bytes) = raw(src, name)?;
     let (hidden, inter) = (t.dims[0] as usize, t.dims[1] as usize);
     let row = bytes.len() / inter;
+    // A float source (f32, f16, bf16) has no blocks to copy: its rows go to
+    // Q8_0, as search models' do.
+    let float = t.dtype.block_size() == 1;
     let dense = src.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"))?;
     let mut out = Vec::with_capacity(rows.len() * row);
     for (j, &r) in rows.iter().enumerate() {
@@ -121,9 +125,13 @@ fn copied(src: &GgufFile, name: &str, rows: &[i64], want: &[f32], what: &str) ->
         if a.iter().zip(b).any(|(x, y)| (x - y).abs() > 1e-6 * x.abs().max(1.0)) {
             return Err(format!("{what}: neuron {r} is not the source's row of {name}: layout v3 copies the source rows, so its gate and up parts must be untrained"));
         }
-        out.extend_from_slice(&bytes[r * row..(r + 1) * row]);
+        if float {
+            out.extend(crate::nn::kquant::q8_0_bytes(a));
+        } else {
+            out.extend_from_slice(&bytes[r * row..(r + 1) * row]);
+        }
     }
-    Ok((t.dtype, hidden as u64, out))
+    Ok((if float { GgmlType::Q80 } else { t.dtype }, hidden as u64, out))
 }
 
 /// `Q8_0` down part, `[Σ rounded widths, hidden]` in ggml order: per output
@@ -407,6 +415,11 @@ mod tests {
     /// A tiny Qwen3 file whose gate parts are `Q4_K` and up parts `Q6_K`
     /// (random blocks with small scales), the rest f32: hidden 256, 40 neurons.
     fn tiny_quantized(root: &Path) -> std::path::PathBuf {
+        tiny(root, true)
+    }
+
+    /// [`tiny_quantized`], or with every tensor f32 (`quantized` false).
+    fn tiny(root: &Path, quantized: bool) -> std::path::PathBuf {
         let (vocab, width, inter, layers, heads, kv, hd) = (40, 256, 40, 2, 2, 1, 128);
         let mut rng = Rng::new(11);
         let mut ts: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -443,7 +456,7 @@ mod tests {
         for t in &f.tensors {
             let rows = (t.element_count() / t.dims[0]) as usize;
             let blocks = rows * t.dims[0] as usize / 256;
-            let (ty, bytes) = if t.name.ends_with("ffn_gate.weight") {
+            let (ty, bytes) = if quantized && t.name.ends_with("ffn_gate.weight") {
                 // Q4_K: d, dmin (f16), 12 scale bytes, 128 nibble bytes.
                 let b = (0..blocks).flat_map(|_| {
                     let mut v: Vec<u8> = (0..144).map(|_| rng.next() as u8).collect();
@@ -452,7 +465,7 @@ mod tests {
                     v
                 });
                 (GgmlType::Q4K, b.collect())
-            } else if t.name.ends_with("ffn_up.weight") {
+            } else if quantized && t.name.ends_with("ffn_up.weight") {
                 // Q6_K: 128 low, 64 high, 16 scale bytes, d (f16) last.
                 let b = (0..blocks).flat_map(|_| {
                     let mut v: Vec<u8> = (0..210).map(|_| rng.next() as u8).collect();
@@ -583,6 +596,26 @@ mod tests {
         let want = train::all_logprobs(&m, &moe, &ids);
         let spread = want.iter().zip(&whole).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
         assert!(spread > 1e-2, "turning experts off changed nothing ({spread})");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A float source (here f32, as bf16 would be) has no blocks to copy:
+    /// gate and up go to Q8_0, and every expert on still runs as the split model.
+    #[test]
+    fn a_float_source_gives_q8_0_gate_and_up() {
+        let root = std::env::temp_dir().join(format!("mummu-write-v3-float-{}", std::process::id()));
+        let dev = crate::backend::cpu_device();
+        let src = GgufFile::open(&tiny(&root, false)).unwrap();
+        let m = Teacher::open(&src, &dev).unwrap();
+        let group = group();
+        let moe = train::Moe::new(&m, &group, 4, 4, 1);
+        let out = root.join("v3.gguf");
+        write(&src, &moe, &group, m.act, &out).unwrap();
+        let back = GgufFile::open(&out).unwrap();
+        for name in ["blk.0.ffn_gate_exps.weight", "blk.1.ffn_up_exps.weight", "blk.0.ffn_up_shexp.weight"] {
+            assert_eq!(back.tensor(name).unwrap().dtype, GgmlType::Q80, "{name}");
+        }
+        close(&m, &moe, &read(&back, &m, 4).unwrap(), &[1, 7, 3, 9, 4, 2, 30], "float source, every expert on");
         let _ = std::fs::remove_dir_all(&root);
     }
 
