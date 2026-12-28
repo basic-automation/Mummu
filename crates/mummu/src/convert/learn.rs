@@ -12,22 +12,24 @@ use burn::tensor::{Device, Tensor, activation};
 
 use super::group::balanced;
 use super::trace::Traced;
-use super::util::{host, ints, tensor};
+use super::util::{host, ints, pad16, tensor};
 
-/// Shares of importance left outside the `k` largest experts, per token, averaged.
-fn outside(m: Tensor<2>, k: usize) -> Tensor<1> {
+/// Shares of importance left outside the `k` largest experts, per token,
+/// averaged over the `real` tokens (rows past them are zero padding).
+fn outside(m: Tensor<2>, k: usize, real: usize) -> Tensor<1> {
     let e = m.dims()[1];
     let det = m.clone().no_grad();
     let kth = det.clone().topk(k, 1).min_dim(1);
     let pick = det.greater_equal(kth.repeat_dim(1, e)).float();
     let keep = if m.device().is_autodiff() { Tensor::from_inner(pick) } else { pick };
-    ((keep.neg() + 1.0) * m).sum_dim(1).mean().reshape([1])
+    ((keep.neg() + 1.0) * m).sum().reshape([1]) / real as f64
 }
 
 /// Shares left outside what runs when each token keeps its experts by
 /// importance per neuron until `budget` neurons run (at least two experts);
-/// `widths`: each expert's neurons.
-fn outside_budget(m: Tensor<2>, widths: &[f32], budget: f32) -> Tensor<1> {
+/// `widths`: each expert's neurons; averaged over the `real` tokens (rows
+/// past them are zero padding).
+fn outside_budget(m: Tensor<2>, widths: &[f32], budget: f32, real: usize) -> Tensor<1> {
     let [rows, e] = m.dims();
     let det = host(m.clone().no_grad());
     let mut keep = vec![0.0f32; rows * e];
@@ -51,7 +53,7 @@ fn outside_budget(m: Tensor<2>, widths: &[f32], budget: f32) -> Tensor<1> {
     }
     let k = tensor(keep, [rows, e], &m.clone().no_grad().device());
     let keep = if m.device().is_autodiff() { Tensor::from_inner(k) } else { k };
-    ((keep.neg() + 1.0) * m).sum_dim(1).mean().reshape([1])
+    ((keep.neg() + 1.0) * m).sum().reshape([1]) / real as f64
 }
 
 /// Importance `[tokens, routed]` of layer `l`'s routed neurons `rows`.
@@ -141,16 +143,18 @@ fn pow2_widths(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     }
 }
 
+/// Both sides padded with zeros to multiples of 16 (the card's matmuls need
+/// it): `[pad16(tokens), pad16(rows)]`.
 fn importance(fire: &[f32], grad: &[f32], tokens: usize, off: usize, rows: &[usize], device: &Device) -> Tensor<2> {
-    let nr = rows.len();
-    let mut v = vec![0.0f32; tokens * nr];
+    let (pt, nr) = (pad16(tokens), pad16(rows.len()));
+    let mut v = vec![0.0f32; pt * nr];
     for (c, &i) in rows.iter().enumerate() {
         let o = (off + i) * tokens;
         for s in 0..tokens {
             v[s * nr + c] = (fire[o + s] * grad[o + s]).abs();
         }
     }
-    tensor(v, [tokens, nr], device)
+    tensor(v, [pt, nr], device)
 }
 
 /// Regroup `g` (experts of equal width `cap`, `ALWAYS` kept) by `steps` of Adam.
@@ -206,7 +210,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     let active = rows.iter().filter(|r| !r.is_empty()).count().max(1);
     let mean_w = (total / active) as f32 / e as f32;
     let ks: &[usize] = if ragged { &[4, 8] } else { &[2, 4, 8] };
-    let measure = |z: &Tensor<2>, data: &[Tensor<2>]| -> f32 {
+    let measure = |z: &Tensor<2>, data: &[Tensor<2>], real: usize| -> f32 {
         // Hard groups, as they will be used.
         let mut s = 0.0f32;
         for l in 0..l_n {
@@ -219,20 +223,21 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
             if ragged {
                 fill_min(&sc, &mut hard, e, min_w);
             }
-            let onehot = tensor((0..rows[l].len() * e).map(|q| if hard[q / e] == (q % e) as i32 { 1.0 } else { 0.0 }).collect(), [rows[l].len(), e], device);
+            let nr = rows[l].len();
+            let onehot = tensor((0..pad16(nr) * e).map(|q| if q / e < nr && hard[q / e] == (q % e) as i32 { 1.0 } else { 0.0 }).collect(), [pad16(nr), e], device);
             let m = data[l].clone().matmul(onehot);
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
             s += if ragged {
                 let mut w = vec![0.0f32; e];
                 hard.iter().filter(|&&j| j >= 0).for_each(|&j| w[j as usize] += 1.0);
-                host(outside_budget(m, &w, 4.0 * mean_w))[0]
+                host(outside_budget(m, &w, 4.0 * mean_w, real))[0]
             } else {
-                host(outside(m, 4))[0]
+                host(outside(m, 4, real))[0]
             } / active as f32;
         }
         s
     };
-    eprintln!("learning the grouping: importance outside what runs at 4 of {e} experts' neurons on other text {:.1}% before", 100.0 * measure(&z, &held));
+    eprintln!("learning the grouping: importance outside what runs at 4 of {e} experts' neurons on other text {:.1}% before", 100.0 * measure(&z, &held, t.held_tokens));
     let (ii, jj, ww) = (ints(pi, [np], device), ints(pj, [np], device), tensor(pw, [np, 1], device));
     let addev = device.clone().autodiff();
     for step in 1..=steps {
@@ -245,16 +250,19 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
                 continue;
             }
             let al = a.clone().slice([offset[l]..offset[l + 1], 0..e]);
-            let m = Tensor::<2>::from_inner(fit[l].clone()).matmul(al.clone());
+            // Zero rows for the padded neurons (the importance is padded the same way).
+            let nr = offset[l + 1] - offset[l];
+            let alp = if pad16(nr) > nr { Tensor::cat(vec![al.clone(), Tensor::<2>::zeros([pad16(nr) - nr, e], &addev)], 0) } else { al.clone() };
+            let m = Tensor::<2>::from_inner(fit[l].clone()).matmul(alp);
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
             if ragged {
                 let w: Vec<f32> = host(al.clone().no_grad().sum_dim(0).reshape([e]));
                 for &k in ks {
-                    off = off + outside_budget(m.clone(), &w, k as f32 * mean_w) / (ks.len() * active) as f64;
+                    off = off + outside_budget(m.clone(), &w, k as f32 * mean_w, t.fit_tokens) / (ks.len() * active) as f64;
                 }
             } else {
                 for &k in ks {
-                    off = off + outside(m.clone(), k) / (ks.len() * active) as f64;
+                    off = off + outside(m.clone(), k, t.fit_tokens) / (ks.len() * active) as f64;
                 }
             }
             bal = bal + ((al.sum_dim(0) / cap as f64) - 1.0).powi_scalar(2).mean().reshape([1]) / active as f64;
@@ -274,7 +282,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
                 100.0 * host(off.no_grad())[0],
                 host(bal.no_grad())[0],
                 host(coh.no_grad())[0],
-                100.0 * measure(&z, &held)
+                100.0 * measure(&z, &held, t.held_tokens)
             );
         }
     }

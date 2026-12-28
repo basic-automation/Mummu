@@ -8,7 +8,8 @@
 //! `KOKORO_TEXT` (`text\tids` lines from `tools/kokoro-g2p`: LibriSpeech
 //! transcripts and MMLU/ARC question stems, phonemized by Tang's front end).
 //! Env: `KOKORO_PTH`, `KOKORO_VOICE`, `KOKORO_GOLDEN`, `KOKORO_TEXT`,
-//! `WHISPER` (checkpoint dir), `LIMIT` (sentences), `ANGLES`, `LEARN`, `NOGRAD`.
+//! `WHISPER` (checkpoint dir), `LIMIT` (sentences), `AT` (columns a sentence,
+//! 128), `ANGLES`, `LEARN`, `NOGRAD`.
 use std::path::{Path, PathBuf};
 
 use burn::tensor::{Tensor, TensorData};
@@ -72,15 +73,15 @@ fn main() {
             }
         }
     }
-    eprintln!("{} sentences, every fourth held out", sentences.len());
     if let Ok(n) = std::env::var("LIMIT") {
         sentences.truncate(n.parse().unwrap());
     }
+    eprintln!("{} sentences, every fourth held out", sentences.len());
 
     let sites = m.sites();
     let traced = m.traced_sites();
     let widest = traced.iter().map(|&s| sites[s].units).max().unwrap();
-    let plan = Plan { angles: std::env::var("ANGLES").map_or(1.0, |v| v.parse().unwrap()), learn: std::env::var("LEARN").map_or(300, |v| v.parse().unwrap()), ..Plan::for_width(widest) };
+    let plan = Plan { angles: std::env::var("ANGLES").map_or(1.0, |v| v.parse().unwrap()), learn: std::env::var("LEARN").map_or(300, |v| v.parse().unwrap()), at: std::env::var("AT").map_or(128, |v| v.parse().unwrap()), ..Plan::for_width(widest) };
     let t0 = std::time::Instant::now();
     let grads = std::env::var_os("NOGRAD").is_none();
     let (ad, wad) = if grads { (Some(m.on_autodiff()), Some(w.on_autodiff())) } else { (None, None) };

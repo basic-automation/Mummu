@@ -7,7 +7,7 @@ use burn::tensor::{Device, Tensor};
 use rayon::prelude::*;
 
 use super::trace::Traced;
-use super::util::{Rng, host, ints, tensor};
+use super::util::{Rng, host, ints, pad16, padded, tensor};
 
 /// `group[layer][neuron]`: an expert, or `ALWAYS` for the part every token runs.
 pub const ALWAYS: i32 = -1;
@@ -30,6 +30,7 @@ pub(crate) fn balanced(score: &[f32], e: usize, cap: usize) -> Vec<i32> {
 
 /// What each neuron gives on each fitted token (firing times its output
 /// weights' length), each row of length one, on the card; and its strength.
+/// Rows and tokens are padded with zeros to multiples of 16 (no score sees them).
 fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
     let tok = t.fit_tokens;
     let mut give = t.fit.clone();
@@ -43,13 +44,15 @@ fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
         let l = r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
         r.iter_mut().for_each(|v| *v /= l);
     });
-    (tensor(give, [t.total(), tok], device), strength)
+    let (n, pt) = (t.total(), pad16(tok));
+    (tensor(padded(&give, tok, pt, pad16(n) - n), [pad16(n), pt], device), strength)
 }
 
 /// Unit-length centres of each path's profiles: `[e, tokens]`.
 fn centres(prof: &Tensor<2>, flat: &[i32], e: usize) -> Tensor<2> {
     let dev = prof.device();
-    let n = flat.len();
+    // As wide as the padded profile; the padded neurons belong to no path.
+    let n = prof.dims()[0];
     let mut onehot = vec![0.0f32; e * n];
     let mut count = vec![0.0f32; e];
     for (i, &g) in flat.iter().enumerate() {

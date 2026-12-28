@@ -39,6 +39,29 @@ pub fn host_int<const D: usize>(t: Tensor<D, Int>) -> Vec<i64> {
     t.into_data().convert::<i64>().into_vec::<i64>().expect("integer values")
 }
 
+/// `n` rounded up to a multiple of 16: matrix sides (a matmul's inner side
+/// and its right operand's columns) padded with zeros to this, so the card's
+/// matmuls (async copies need rows aligned to 16 bytes) take any count.
+#[must_use]
+pub fn pad16(n: usize) -> usize {
+    n.next_multiple_of(16)
+}
+
+/// Rows of length `w` (`v.len() / w` of them) widened to `pw` with zeros, and
+/// `extra` zero rows appended.
+#[must_use]
+pub fn padded(v: &[f32], w: usize, pw: usize, extra: usize) -> Vec<f32> {
+    if w == pw && extra == 0 {
+        return v.to_vec();
+    }
+    let n = if w == 0 { 0 } else { v.len() / w };
+    let mut out = vec![0.0f32; (n + extra) * pw];
+    for (r, o) in v.chunks(w.max(1)).zip(out.chunks_mut(pw)) {
+        o[..w].copy_from_slice(r);
+    }
+    out
+}
+
 #[must_use]
 pub fn tensor<const D: usize>(v: Vec<f32>, shape: [usize; D], device: &Device) -> Tensor<D> {
     Tensor::from_data(TensorData::new(v, shape), device)

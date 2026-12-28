@@ -9,9 +9,10 @@
 use burn::tensor::{DType, Device, Tensor};
 use rayon::prelude::*;
 
-use super::util::{host, host_int, ints, tensor};
+use super::util::{host, host_int, ints, pad16, padded, tensor};
 
-/// Patterns scaled to length `sqrt(tokens)` (so half precision would hold them), on the card.
+/// Patterns scaled to length `sqrt(tokens)` (so half precision would hold them), on the card,
+/// tokens padded with zeros to a multiple of 16 (the card's matmuls need it; zeros add nothing).
 pub struct Patterns {
     pub fit: Tensor<2>,
     pub held: Tensor<2>,
@@ -23,6 +24,8 @@ pub struct Patterns {
     /// propagated), each row of mean square one: a curve is fitted closest
     /// where its neuron matters. `None`: every token alike.
     pub weight: Option<(Tensor<2>, Tensor<2>)>,
+    /// Tokens fitted and held out, before padding.
+    pub tokens: (usize, usize),
 }
 
 impl Patterns {
@@ -33,7 +36,16 @@ impl Patterns {
         let long: Vec<f32> = fit.par_chunks(fit_tokens).map(|r| r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12)).collect();
         fit.par_chunks_mut(fit_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
         held.par_chunks_mut(held_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
-        Self { fit: tensor(fit, [n, fit_tokens], device).cast(DType::F16), held: tensor(held, [n, held_tokens], device).cast(DType::F16), long, root, n, weight: None }
+        let (pf, ph) = (pad16(fit_tokens), pad16(held_tokens));
+        Self {
+            fit: tensor(padded(&fit, fit_tokens, pf, 0), [n, pf], device).cast(DType::F16),
+            held: tensor(padded(&held, held_tokens, ph, 0), [n, ph], device).cast(DType::F16),
+            long,
+            root,
+            n,
+            weight: None,
+            tokens: (fit_tokens, held_tokens),
+        }
     }
 
     /// Fit curves where each neuron matters: `gfit`, `gheld` are the
@@ -41,7 +53,7 @@ impl Patterns {
     #[must_use]
     pub fn weighted(mut self, mut gfit: Vec<f32>, mut gheld: Vec<f32>) -> Self {
         let dev = self.fit.device();
-        let (tf, th) = (self.fit.dims()[1], self.held.dims()[1]);
+        let (tf, th) = self.tokens;
         let scale = |v: &mut [f32], t: usize| {
             v.par_chunks_mut(t).for_each(|r| {
                 let ms = (r.iter().map(|x| x * x).sum::<f32>() / t as f32).sqrt().max(1e-20);
@@ -50,7 +62,8 @@ impl Patterns {
         };
         scale(&mut gfit, tf);
         scale(&mut gheld, th);
-        self.weight = Some((tensor(gfit, [self.n, tf], &dev).cast(DType::F16), tensor(gheld, [self.n, th], &dev).cast(DType::F16)));
+        let (pf, ph) = (self.fit.dims()[1], self.held.dims()[1]);
+        self.weight = Some((tensor(padded(&gfit, tf, pf, 0), [self.n, pf], &dev).cast(DType::F16), tensor(padded(&gheld, th, ph, 0), [self.n, ph], &dev).cast(DType::F16)));
         self
     }
 
@@ -64,13 +77,15 @@ impl Patterns {
             let y = self.fit.clone().select(0, pi).cast(DType::F32);
             let mut best: Vec<Vec<(f32, usize)>> = vec![Vec::new(); part.len()];
             for some in among.chunks(16384) {
-                let si = ints(some.iter().map(|&i| i as i64).collect(), [some.len()], &dev);
+                // Columns padded to a multiple of 16 with repeats of the first (left unread).
+                let w = pad16(some.len());
+                let si = ints((0..w).map(|j| some[if j < some.len() { j } else { 0 }] as i64).collect(), [w], &dev);
                 let x = self.fit.clone().select(0, si).cast(DType::F32);
                 // Picked on the host: burn's top-k over long rows is far slower than reading them back.
                 let c = host(y.clone().matmul(x.transpose()).abs() / f64::from(self.root * self.root));
                 let k = m.min(some.len());
                 best.par_iter_mut().enumerate().for_each(|(r, b)| {
-                    let row = &c[r * some.len()..(r + 1) * some.len()];
+                    let row = &c[r * w..r * w + some.len()];
                     let mut idx: Vec<usize> = (0..some.len()).filter(|&j| some[j] != part[r]).collect();
                     if idx.len() > k {
                         idx.select_nth_unstable_by(k - 1, |&a, &b| row[b].total_cmp(&row[a]));
