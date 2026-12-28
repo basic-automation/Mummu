@@ -12,6 +12,7 @@
 //! (`any-model-to-moe.md` in the Tang session notes).
 
 pub mod teacher;
+pub mod whisper;
 pub mod angles;
 pub mod group;
 pub mod learn;

@@ -171,3 +171,10 @@ required-features = ["convert"]
 [[example]]
 name = "convert-gap"
 required-features = ["convert"]
+
+[[example]]
+name = "dump-hf"
+
+[[example]]
+name = "convert-whisper-judge"
+required-features = ["convert"]
