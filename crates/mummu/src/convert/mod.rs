@@ -13,6 +13,7 @@
 
 pub mod teacher;
 pub mod whisper;
+pub mod kokoro;
 pub mod angles;
 pub mod group;
 pub mod learn;

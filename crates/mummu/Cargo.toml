@@ -178,3 +178,7 @@ name = "dump-hf"
 [[example]]
 name = "convert-whisper-judge"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-check"
+required-features = ["convert"]
