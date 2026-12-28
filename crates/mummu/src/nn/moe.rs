@@ -1433,8 +1433,8 @@ impl ExpertPool {
         Some(Self::run_homes(x, [1, x.len()], &away, &homes, &crate::backend::cpu_device()))
     }
 
-    /// Counts every change of what a row holds on a device, and of where the
-    /// rows wholly there route: a recording made before one reads weights that
+    /// Counts every change of what a row holds on a device, of how many of its
+    /// experts run, and of where the rows wholly there route: a recording made before one reads weights that
     /// may be gone, or is cut where it need not be.
     #[must_use]
     pub fn moves(&self) -> u64 {
@@ -2236,9 +2236,12 @@ impl ExpertPool {
         (0..self.row_len(layer)).any(|e| bank.as_ref().is_none_or(|b| b.slot(e).is_none()) && !self.home(layer, e).resident_on(device))
     }
 
-    /// Cap the routed top-k (`0` = none).
+    /// Cap the routed top-k (`0` = none). A step recorded with another does
+    /// not hold after it ([`Self::moves`]).
     pub fn set_top_k_cap(&self, cap: usize) {
-        self.k_cap.store(cap, std::sync::atomic::Ordering::Relaxed);
+        if self.k_cap.swap(cap, std::sync::atomic::Ordering::Relaxed) != cap {
+            self.moves.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 

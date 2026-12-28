@@ -171,6 +171,8 @@ pub struct Batcher<M: StaticDecode> {
     ceiling: usize,
     cell: Arc<ModelCell<M>>,
     epoch: u64,
+    /// [`StaticDecode::recording_stamp`] of the graphs.
+    stamp: u64,
     state: Option<Arc<Mutex<M::State>>>,
     inputs: HashMap<usize, Inputs>,
     /// Per (slot tier, length bucket) — at most one per tier, for tier 1 and
@@ -211,6 +213,7 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             ceiling,
             cell: Arc::new(ModelCell::new()),
             epoch: 0,
+            stamp: model.recording_stamp(),
             state: None,
             inputs: HashMap::new(),
             graphs: HashMap::new(),
@@ -545,6 +548,10 @@ impl<M: StaticDecode + Sync + 'static> Batcher<M> {
             }
             _ => None,
         };
+        let stamp = model.recording_stamp();
+        if std::mem::replace(&mut self.stamp, stamp) != stamp {
+            self.drop_graphs();
+        }
         // A long prompt may have sent routed experts home since: their step
         // reads back, which nothing can record, and a graph recorded before
         // reads weights that are gone.
