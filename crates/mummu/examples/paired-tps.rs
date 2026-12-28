@@ -9,6 +9,8 @@
 
 use std::time::Instant;
 
+use mummu::capture::{DecodeRequest, StaticDecode, StepMode};
+use mummu::onboard::Graph;
 use mummu::decode::{SamplerOptions, speculative_loop_with};
 
 fn held(key: &str) -> f64 {
@@ -56,15 +58,23 @@ fn main() {
             (g, all[all.len() - len..].to_vec())
         })
         .collect();
+    let recorded = |g: &Graph| !mummu::backend::is_flex(&device) && StaticDecode::static_capturable(g, &device);
     let run = |i: usize| {
         let (g, prompt) = &graphs[i];
         let (t, mut first) = (Instant::now(), None::<(f64, f64)>);
-        let out = rt
-            .block_on(speculative_loop_with(g, prompt, ngen, &SamplerOptions::greedy(), &device, |_| {
-                first.get_or_insert_with(|| (t.elapsed().as_secs_f64(), worked()));
-                std::ops::ControlFlow::Continue(())
-            }, mummu::spec::Mode::Off, None))
-            .expect("runs");
+        let greedy = SamplerOptions::greedy();
+        let on_token = |_| {
+            first.get_or_insert_with(|| (t.elapsed().as_secs_f64(), worked()));
+            std::ops::ControlFlow::Continue(())
+        };
+        // A step that can be recorded runs recorded, as a request's does.
+        let out = if recorded(g) {
+            let req = DecodeRequest { prompt_ids: prompt, max_tokens: ngen, opts: &greedy, device: &device, mode: StepMode::Captured };
+            rt.block_on(mummu::capture::generate(g, req, on_token, None))
+        } else {
+            rt.block_on(speculative_loop_with(g, prompt, ngen, &greedy, &device, on_token, mummu::spec::Mode::Off, None))
+        }
+        .expect("runs");
         let (all, (first, before)) = (t.elapsed().as_secs_f64(), first.expect("a token"));
         // The step that ends an answer is no token: a short one would seem slow.
         assert_eq!(out.ids.len(), ngen, "the answer ended early");
@@ -84,15 +94,16 @@ fn main() {
         }
     }
     println!("{}, {len} prompt tokens, {ngen} made, {rounds} rounds, load {from} to {}", a[0], load());
-    for (f, s) in files.iter().zip(&seen) {
+    for ((f, s), (g, _)) in files.iter().zip(&seen).zip(&graphs) {
         let of = |k: &dyn Fn(&(f64, f64, f64), &(f64, f64, f64)) -> f64| median(s.iter().zip(&seen[0]).map(|(s, z)| k(s, z)).collect());
         println!(
-            "  prompt {:.1} ms ({:.2}x), {:.1} tokens a second ({:.2}x), {:.1} ms of processor each  {}",
+            "  prompt {:.1} ms ({:.2}x), {:.1} tokens a second ({:.2}x), {:.1} ms of processor each{}  {}",
             of(&|s, _| s.0),
             of(&|s, z| s.0 / z.0),
             of(&|s, _| s.1),
             of(&|s, z| s.1 / z.1),
             of(&|s, _| s.2),
+            if recorded(g) { ", recorded" } else { "" },
             std::path::Path::new(f).file_name().unwrap_or_default().to_string_lossy()
         );
     }
