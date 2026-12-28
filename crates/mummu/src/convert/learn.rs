@@ -80,32 +80,49 @@ fn fill_min(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     }
 }
 
-/// Widths made powers of two (at least `min`), so experts pack: each expert
-/// goes to the nearest power of two, the largest overshoots are halved until
-/// they fit in the routed neurons, the smallest shortfalls doubled while room
-/// is left; neurons then move by score to fill each expert to its width, and
-/// the few left over (fewer than `min`) join the always-on expert.
+/// Widths made a power of two or the sum of two (each at least `min`), so
+/// experts pack: each expert goes to the nearest such width, the largest
+/// overshoots step down until they fit in the routed neurons, the largest
+/// shortfalls step up while room is left; neurons then move by score to fill
+/// each expert to its width, and the few left over join the always-on expert.
 fn pow2_widths(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     let n = hard.len();
     let mut want = vec![0usize; e];
     hard.iter().filter(|&&j| j >= 0).for_each(|&j| want[j as usize] += 1);
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut a = min.next_power_of_two();
+    while a <= 2 * n.max(1) {
+        sizes.push(a);
+        let mut b = min.next_power_of_two();
+        while b < a {
+            sizes.push(a + b);
+            b *= 2;
+        }
+        a *= 2;
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
+    let at = |w: usize| sizes.partition_point(|&s| s < w);
     let near = |w: usize| -> usize {
-        let w = w.max(min);
-        let lo = 1usize << (usize::BITS - 1 - w.leading_zeros());
-        if w - lo <= 2 * lo - w { lo } else { 2 * lo }
+        let i = at(w.max(sizes[0]));
+        if i >= sizes.len() {
+            return *sizes.last().unwrap();
+        }
+        if i == 0 || sizes[i] - w <= w - sizes[i - 1] { sizes[i] } else { sizes[i - 1] }
     };
+    let ratio = |p: usize, w: usize| p as f64 / w.max(1) as f64;
     let mut p: Vec<usize> = want.iter().map(|&w| near(w)).collect();
     while p.iter().sum::<usize>() > n {
-        // Halve the one furthest above what it wanted (by ratio), if it can go lower.
-        let j = (0..e).filter(|&j| p[j] > min).max_by(|&a, &b| (p[a] as f64 / want[a].max(1) as f64).total_cmp(&(p[b] as f64 / want[b].max(1) as f64)));
+        let j = (0..e).filter(|&j| p[j] > sizes[0]).max_by(|&x, &y| ratio(p[x], want[x]).total_cmp(&ratio(p[y], want[y])));
         let Some(j) = j else { break };
-        p[j] /= 2;
+        p[j] = sizes[at(p[j]) - 1];
     }
     loop {
         let room = n - p.iter().sum::<usize>();
-        let j = (0..e).filter(|&j| p[j] <= room).min_by(|&a, &b| (p[a] as f64 / want[a].max(1) as f64).total_cmp(&(p[b] as f64 / want[b].max(1) as f64)));
+        let up = |j: usize| sizes.get(at(p[j]) + 1).copied();
+        let j = (0..e).filter(|&j| up(j).is_some_and(|u| u - p[j] <= room)).min_by(|&x, &y| ratio(p[x], want[x]).total_cmp(&ratio(p[y], want[y])));
         match j {
-            Some(j) if (p[j] as f64) < want[j] as f64 * 1.5 => p[j] *= 2,
+            Some(j) if p[j] < want[j] => p[j] = up(j).unwrap(),
             _ => break,
         }
     }
