@@ -67,6 +67,14 @@ pub fn tensor<const D: usize>(v: Vec<f32>, shape: [usize; D], device: &Device) -
     Tensor::from_data(TensorData::new(v, shape), device)
 }
 
+/// [`tensor`] stored f16, made on the host: an f32 copy on the card first
+/// would leave its room in the memory pool (the split's curves ran out).
+#[must_use]
+pub fn tensor_f16<const D: usize>(v: &[f32], shape: [usize; D], device: &Device) -> Tensor<D> {
+    let h: Vec<half::f16> = v.iter().map(|&x| half::f16::from_f32(x)).collect();
+    Tensor::from_data(TensorData::new(h, shape), device)
+}
+
 #[must_use]
 pub fn ints<const D: usize>(v: Vec<i64>, shape: [usize; D], device: &Device) -> Tensor<D, Int> {
     Tensor::from_data(TensorData::new(v, shape), device)

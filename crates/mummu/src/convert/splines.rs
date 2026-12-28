@@ -9,7 +9,7 @@
 use burn::tensor::{DType, Device, Tensor};
 use rayon::prelude::*;
 
-use super::util::{host, host_int, ints, pad16, padded, tensor};
+use super::util::{host, host_int, ints, pad16, padded, tensor, tensor_f16};
 
 /// Patterns scaled to length `sqrt(tokens)` (so half precision would hold them), on the card,
 /// tokens padded with zeros to a multiple of 16 (the card's matmuls need it; zeros add nothing).
@@ -38,8 +38,8 @@ impl Patterns {
         held.par_chunks_mut(held_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
         let (pf, ph) = (pad16(fit_tokens), pad16(held_tokens));
         Self {
-            fit: tensor(padded(&fit, fit_tokens, pf, 0), [n, pf], device).cast(DType::F16),
-            held: tensor(padded(&held, held_tokens, ph, 0), [n, ph], device).cast(DType::F16),
+            fit: tensor_f16(&padded(&fit, fit_tokens, pf, 0), [n, pf], device),
+            held: tensor_f16(&padded(&held, held_tokens, ph, 0), [n, ph], device),
             long,
             root,
             n,
@@ -63,7 +63,7 @@ impl Patterns {
         scale(&mut gfit, tf);
         scale(&mut gheld, th);
         let (pf, ph) = (self.fit.dims()[1], self.held.dims()[1]);
-        self.weight = Some((tensor(padded(&gfit, tf, pf, 0), [self.n, pf], &dev).cast(DType::F16), tensor(padded(&gheld, th, ph, 0), [self.n, ph], &dev).cast(DType::F16)));
+        self.weight = Some((tensor_f16(&padded(&gfit, tf, pf, 0), [self.n, pf], &dev), tensor_f16(&padded(&gheld, th, ph, 0), [self.n, ph], &dev)));
         self
     }
 
