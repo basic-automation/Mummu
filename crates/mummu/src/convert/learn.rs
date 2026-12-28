@@ -141,11 +141,11 @@ fn pow2_widths(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     }
 }
 
-fn importance(fire: &[f32], grad: &[f32], tokens: usize, l: usize, inter: usize, rows: &[usize], device: &Device) -> Tensor<2> {
+fn importance(fire: &[f32], grad: &[f32], tokens: usize, off: usize, rows: &[usize], device: &Device) -> Tensor<2> {
     let nr = rows.len();
     let mut v = vec![0.0f32; tokens * nr];
     for (c, &i) in rows.iter().enumerate() {
-        let o = (l * inter + i) * tokens;
+        let o = (off + i) * tokens;
         for s in 0..tokens {
             v[s * nr + c] = (fire[o + s] * grad[o + s]).abs();
         }
@@ -156,25 +156,26 @@ fn importance(fire: &[f32], grad: &[f32], tokens: usize, l: usize, inter: usize,
 /// Regroup `g` (experts of equal width `cap`, `ALWAYS` kept) by `steps` of Adam.
 #[must_use]
 pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f32>], e: usize, steps: usize, device: &Device) -> Vec<Vec<i32>> {
-    let (l_n, n) = (t.layers, t.inter);
-    let cap = g[0].iter().filter(|&&v| v == 0).count();
-    let rows: Vec<Vec<usize>> = (0..l_n).map(|l| (0..n).filter(|&i| g[l][i] >= 0).collect()).collect();
+    let l_n = t.layers;
+    let cap = g.iter().map(|r| r.iter().filter(|&&v| v == 0).count()).max().unwrap_or(0);
+    let rows: Vec<Vec<usize>> = (0..l_n).map(|l| (0..t.units[l]).filter(|&i| g[l][i] >= 0).collect()).collect();
     let mut offset = vec![0usize; l_n + 1];
     for l in 0..l_n {
         offset[l + 1] = offset[l] + rows[l].len();
     }
     let total = offset[l_n];
-    let mut pos = vec![usize::MAX; l_n * n];
+    let mut pos = vec![usize::MAX; t.total()];
     for l in 0..l_n {
+        let o = t.off(l);
         for (c, &i) in rows[l].iter().enumerate() {
-            pos[l * n + i] = offset[l] + c;
+            pos[o + i] = offset[l] + c;
         }
     }
-    let fit: Vec<Tensor<2>> = (0..l_n).map(|l| importance(&t.fit, &t.gfit, t.fit_tokens, l, n, &rows[l], device)).collect();
-    let held: Vec<Tensor<2>> = (0..l_n).map(|l| importance(&t.held, &t.gheld, t.held_tokens, l, n, &rows[l], device)).collect();
+    let fit: Vec<Tensor<2>> = (0..l_n).map(|l| importance(&t.fit, &t.gfit, t.fit_tokens, t.off(l), &rows[l], device)).collect();
+    let held: Vec<Tensor<2>> = (0..l_n).map(|l| importance(&t.held, &t.gheld, t.held_tokens, t.off(l), &rows[l], device)).collect();
     // Curves between routed neurons, each neuron's shares summing to one.
     let (mut pi, mut pj, mut pw) = (Vec::new(), Vec::new(), Vec::new());
-    for i in 0..l_n * n {
+    for i in 0..t.total() {
         let sum: f32 = shares[i].iter().map(|v| v.abs()).sum::<f32>().max(1e-12);
         for (&j, &s) in near[i].iter().zip(&shares[i]) {
             if s != 0.0 && pos[i] != usize::MAX && pos[j] != usize::MAX {
@@ -202,12 +203,16 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     // Experts of any width (LEARN_CAP, times the mean, limits them if set).
     let cap = if ragged { std::env::var("LEARN_CAP").map_or(usize::MAX / 2, |v| (cap as f64 * v.parse::<f64>().unwrap()) as usize) } else { cap };
     let min_w = std::env::var("LEARN_MIN").map_or(2, |v| v.parse().unwrap());
-    let mean_w = (total / l_n) as f32 / e as f32;
+    let active = rows.iter().filter(|r| !r.is_empty()).count().max(1);
+    let mean_w = (total / active) as f32 / e as f32;
     let ks: &[usize] = if ragged { &[4, 8] } else { &[2, 4, 8] };
     let measure = |z: &Tensor<2>, data: &[Tensor<2>]| -> f32 {
         // Hard groups, as they will be used.
         let mut s = 0.0f32;
         for l in 0..l_n {
+            if rows[l].is_empty() {
+                continue;
+            }
             let a = z.clone().slice([offset[l]..offset[l + 1], 0..e]);
             let sc = host(a);
             let mut hard = balanced(&sc, e, cap);
@@ -223,7 +228,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
                 host(outside_budget(m, &w, 4.0 * mean_w))[0]
             } else {
                 host(outside(m, 4))[0]
-            } / l_n as f32;
+            } / active as f32;
         }
         s
     };
@@ -236,20 +241,23 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
         let mut off = Tensor::<1>::zeros([1], &addev);
         let mut bal = Tensor::<1>::zeros([1], &addev);
         for l in 0..l_n {
+            if rows[l].is_empty() {
+                continue;
+            }
             let al = a.clone().slice([offset[l]..offset[l + 1], 0..e]);
             let m = Tensor::<2>::from_inner(fit[l].clone()).matmul(al.clone());
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
             if ragged {
                 let w: Vec<f32> = host(al.clone().no_grad().sum_dim(0).reshape([e]));
                 for &k in ks {
-                    off = off + outside_budget(m.clone(), &w, k as f32 * mean_w) / (ks.len() * l_n) as f64;
+                    off = off + outside_budget(m.clone(), &w, k as f32 * mean_w) / (ks.len() * active) as f64;
                 }
             } else {
                 for &k in ks {
-                    off = off + outside(m.clone(), k) / (ks.len() * l_n) as f64;
+                    off = off + outside(m.clone(), k) / (ks.len() * active) as f64;
                 }
             }
-            bal = bal + ((al.sum_dim(0) / cap as f64) - 1.0).powi_scalar(2).mean().reshape([1]) / l_n as f64;
+            bal = bal + ((al.sum_dim(0) / cap as f64) - 1.0).powi_scalar(2).mean().reshape([1]) / active as f64;
         }
         let d = a.clone().select(0, Tensor::from_inner(ii.clone())) - a.select(0, Tensor::from_inner(jj.clone()));
         let coh = (d.powi_scalar(2).sum_dim(1) * Tensor::from_inner(ww.clone())).sum().reshape([1]) / f64::from(wsum);
@@ -272,6 +280,9 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     }
     let mut out = g;
     for l in 0..l_n {
+        if rows[l].is_empty() {
+            continue;
+        }
         let sc = host(z.clone().slice([offset[l]..offset[l + 1], 0..e]));
         let mut hard = balanced(&sc, e, cap);
         if ragged {

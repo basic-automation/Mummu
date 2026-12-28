@@ -57,14 +57,15 @@ fn unit(r: &mut [f32]) {
 /// length), the gate angle and the up angle, each row of a block of length
 /// `w[b]`; and the back-propagated weights for each block.
 fn blocks(t: &Traced, a: Act, held: bool, w: [f32; 3]) -> (Vec<f32>, Vec<f32>) {
-    let n = t.layers * t.inter;
+    let n = t.total();
+    let layer_of = t.layer_of();
     let (fire, grad, gate, up, xlen, tok) =
         if held { (&t.held, &t.gheld, &t.gate_held, &t.up_held, &t.xlen_held, t.held_tokens) } else { (&t.fit, &t.gfit, &t.gate_fit, &t.up_fit, &t.xlen_fit, t.fit_tokens) };
     let mut out = vec![0.0f32; n * 3 * tok];
     let mut wt = vec![0.0f32; if grad.is_empty() { 0 } else { n * 3 * tok }];
     let has_grad = !grad.is_empty();
     let fill = |i: usize, o: &mut [f32], wr: Option<&mut [f32]>| {
-        let l = i / t.inter;
+        let l = layer_of[i];
         for s in 0..tok {
             let q = i * tok + s;
             let xl = xlen[l * tok + s].max(1e-12);
@@ -117,10 +118,11 @@ fn blocks(t: &Traced, a: Act, held: bool, w: [f32; 3]) -> (Vec<f32>, Vec<f32>) {
 pub fn with_angles(t: Traced, a: Act, w: [f32; 3]) -> Traced {
     let (fit, gfit) = blocks(&t, a, false, w);
     let (held, gheld) = blocks(&t, a, true, w);
-    let n = t.layers * t.inter;
+    let n = t.total();
     Traced {
         layers: t.layers,
         inter: t.inter,
+        units: t.units.clone(),
         fit,
         fit_tokens: 3 * t.fit_tokens,
         held,

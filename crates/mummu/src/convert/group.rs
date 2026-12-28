@@ -43,7 +43,7 @@ fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
         let l = r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
         r.iter_mut().for_each(|v| *v /= l);
     });
-    (tensor(give, [t.layers * t.inter, tok], device), strength)
+    (tensor(give, [t.total(), tok], device), strength)
 }
 
 /// Unit-length centres of each path's profiles: `[e, tokens]`.
@@ -64,8 +64,8 @@ fn centres(prof: &Tensor<2>, flat: &[i32], e: usize) -> Tensor<2> {
 }
 
 /// Scores of the free neurons of layer `l` against the centres: `[rows, e]`.
-fn against(prof: &Tensor<2>, l: usize, inter: usize, rows: &[usize], cent: &Tensor<2>) -> Vec<f32> {
-    let idx = ints(rows.iter().map(|&r| (l * inter + r) as i64).collect(), [rows.len()], &prof.device());
+fn against(prof: &Tensor<2>, off: usize, rows: &[usize], cent: &Tensor<2>) -> Vec<f32> {
+    let idx = ints(rows.iter().map(|&r| (off + r) as i64).collect(), [rows.len()], &prof.device());
     host(prof.clone().select(0, idx).matmul(cent.clone().transpose()))
 }
 
@@ -77,15 +77,28 @@ fn against(prof: &Tensor<2>, l: usize, inter: usize, rows: &[usize], cent: &Tens
 /// every layer.
 #[must_use]
 pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: u64, device: &Device) -> (Vec<Vec<i32>>, Tensor<2>) {
-    let (l_n, n) = (t.layers, t.inter);
-    let cap = (n - core) / e;
-    assert!(cap * e == n - core, "equal-width experts");
+    let l_n = t.layers;
+    // Each layer's always-on part in proportion to its width (`core` of the
+    // widest), grown until the rest splits into `e` equal experts; a layer
+    // too narrow for `e` experts of two neurons runs whole for every token.
+    let cores: Vec<usize> = t.units.iter().map(|&n| {
+        if n < 2 * e {
+            return n;
+        }
+        let mut c = (core * n).div_ceil(t.inter.max(1));
+        while (n - c) % e != 0 {
+            c += 1;
+        }
+        c
+    }).collect();
+    let caps: Vec<usize> = t.units.iter().zip(&cores).map(|(&n, &c)| (n - c) / e).collect();
     let (prof, strength) = profile(t, device);
     let mut rng = Rng::new(seed);
-    let mut g = vec![vec![-2i32; n]; l_n];
+    let mut g: Vec<Vec<i32>> = t.units.iter().map(|&n| vec![-2i32; n]).collect();
     for l in 0..l_n {
+        let (n, o, core) = (t.units[l], t.off(l), cores[l]);
         let mut by: Vec<usize> = (0..n).collect();
-        let key = |i: usize| (first_giant[l * n + i], strength[l * n + i]);
+        let key = |i: usize| (first_giant[o + i], strength[o + i]);
         by.sort_by(|&a, &b| key(b).0.cmp(&key(a).0).then(key(b).1.total_cmp(&key(a).1)));
         // More giants than the always-on part holds: the strongest of them stay (sorted first).
         for &i in &by[..core] {
@@ -101,15 +114,18 @@ pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: 
         let cent = centres(&prof, &flat, e);
         let mut moved = 0;
         for l in 0..l_n {
-            let rows: Vec<usize> = (0..n).filter(|&i| g[l][i] >= 0).collect();
-            let new = balanced(&against(&prof, l, n, &rows, &cent), e, cap);
+            let rows: Vec<usize> = (0..t.units[l]).filter(|&i| g[l][i] >= 0).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let new = balanced(&against(&prof, t.off(l), &rows, &cent), e, caps[l]);
             for (&r, &v) in rows.iter().zip(&new) {
                 moved += usize::from(g[l][r] != v);
                 g[l][r] = v;
             }
         }
         eprintln!("grouping by firing, turn {turn}: {moved} moved");
-        if (moved as f64) < 0.002 * (l_n * n) as f64 {
+        if (moved as f64) < 0.002 * t.total() as f64 {
             break;
         }
     }
@@ -120,9 +136,10 @@ pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: 
 /// starting from `g`; `prof` is [`by_firing`]'s profile.
 #[must_use]
 pub fn by_splines(mut g: Vec<Vec<i32>>, prof: &Tensor<2>, near: &[Vec<usize>], shares: &[Vec<f32>], e: usize) -> Vec<Vec<i32>> {
-    let (l_n, n) = (g.len(), g[0].len());
-    let total = l_n * n;
-    let cap = g[0].iter().filter(|&&v| v == 0).count();
+    let l_n = g.len();
+    let offs: Vec<usize> = g.iter().scan(0, |a, r| { let o = *a; *a += r.len(); Some(o) }).collect();
+    let total: usize = g.iter().map(Vec::len).sum();
+    let caps: Vec<usize> = g.iter().map(|r| r.iter().filter(|&&v| v == 0).count()).collect();
     let w: Vec<Vec<f32>> = shares
         .iter()
         .map(|s| {
@@ -154,10 +171,14 @@ pub fn by_splines(mut g: Vec<Vec<i32>>, prof: &Tensor<2>, near: &[Vec<usize>], s
         let cent = centres(prof, &flat, e);
         let mut moved = 0;
         for l in 0..l_n {
-            let rows: Vec<usize> = (0..n).filter(|&i| g[l][i] >= 0).collect();
-            let firing = against(prof, l, n, &rows, &cent);
-            let score: Vec<f32> = rows.iter().enumerate().flat_map(|(r, &i)| (0..e).map(move |c| (r, i, c))).map(|(r, i, c)| s[(l * n + i) * e + c] + 0.1 * firing[r * e + c]).collect();
-            let new = balanced(&score, e, cap);
+            let rows: Vec<usize> = (0..g[l].len()).filter(|&i| g[l][i] >= 0).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let o = offs[l];
+            let firing = against(prof, o, &rows, &cent);
+            let score: Vec<f32> = rows.iter().enumerate().flat_map(|(r, &i)| (0..e).map(move |c| (r, i, c))).map(|(r, i, c)| s[(o + i) * e + c] + 0.1 * firing[r * e + c]).collect();
+            let new = balanced(&score, e, caps[l]);
             for (&r, &v) in rows.iter().zip(&new) {
                 moved += usize::from(g[l][r] != v);
                 g[l][r] = v;

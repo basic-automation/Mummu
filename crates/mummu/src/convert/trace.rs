@@ -10,7 +10,11 @@ use super::util::{Rng, host, ints};
 /// fitted on and on tokens they are judged on.
 pub struct Traced {
     pub layers: usize,
+    /// The widest layer's neurons.
     pub inter: usize,
+    /// Neurons of each layer (layers may differ: Kokoro's sites); a neuron's
+    /// index is its layer's offset plus its place in the layer.
+    pub units: Vec<usize>,
     /// `[neurons, fit tokens]`, row-major.
     pub fit: Vec<f32>,
     pub fit_tokens: usize,
@@ -177,5 +181,25 @@ pub fn trace(m: &Teacher, ad: Option<&Teacher>, passages: &[Vec<i32>], at: usize
         let d = host(m.ffn(l).down.clone().powi_scalar(2).sum_dim(0).sqrt());
         down.extend(d);
     }
-    Traced { layers, inter, fit, fit_tokens, held, held_tokens, first, down, gfit, gheld, gate_fit, gate_held, up_fit, up_held, xlen_fit: xl_fit, xlen_held: xl_held, gate_len, up_len }
+    Traced { layers, inter, units: vec![inter; layers], fit, fit_tokens, held, held_tokens, first, down, gfit, gheld, gate_fit, gate_held, up_fit, up_held, xlen_fit: xl_fit, xlen_held: xl_held, gate_len, up_len }
+}
+
+impl Traced {
+    /// Where layer `l`'s neurons start.
+    #[must_use]
+    pub fn off(&self, l: usize) -> usize {
+        self.units[..l].iter().sum()
+    }
+
+    /// Neurons in all.
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.units.iter().sum()
+    }
+
+    /// The layer of each neuron.
+    #[must_use]
+    pub fn layer_of(&self) -> Vec<usize> {
+        self.units.iter().enumerate().flat_map(|(l, &n)| std::iter::repeat_n(l, n)).collect()
+    }
 }

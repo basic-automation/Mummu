@@ -508,6 +508,7 @@ pub fn trace(m: &Whisper, ad: Option<&Whisper>, clips: &[Clip], at: usize) -> su
     super::trace::Traced {
         layers,
         inter,
+        units: vec![inter; layers],
         fit,
         fit_tokens,
         held,
@@ -580,9 +581,8 @@ pub fn write(src_dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> 
         tensors.push(f32_out(format!("{p}.ffn_down_shexp.weight"), &[out_w, core.len()], &cols(&core)));
         tensors.push(f32_out(format!("{p}.ffn_up_exps.weight"), &[nn, width], &rows(&order)));
         tensors.push(f32_out(format!("{p}.ffn_up_exps.bias"), &[nn], &biases(&order)));
-        // Every expert on: the softmax gives each about 1/experts, so each expert's down part is scaled by experts.
-        let scaled: Vec<f32> = cols(&order).iter().map(|v| v * experts as f32).collect();
-        tensors.push(f32_out(format!("{p}.ffn_down_exps.weight"), &[out_w, nn], &scaled));
+        // Experts without a gate are summed as they are (the router only chooses which run).
+        tensors.push(f32_out(format!("{p}.ffn_down_exps.weight"), &[out_w, nn], &cols(&order)));
         tensors.push(f32_out(format!("{p}.ffn_down.bias"), &[out_w], &downb));
         // The router: each expert's mean up row, small, so every expert starts alike (all of them run).
         let mut r = vec![0.0f32; experts * width];
