@@ -576,4 +576,74 @@ mod tests {
         assert!(e.contains("must be untrained"), "{e}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// A converted file against the whole model it came from, every expert
+    /// on: `V3_SRC` (the source GGUF), `V3_FILE` (layout v3), `V3_TEXT`
+    /// (token ids, `.npy`), `V3_PASSAGES` × 64 tokens (4). Prints first-choice
+    /// agreement, the mean and worst gap in the log-probability of the whole
+    /// model's choice, and the spread of the first router's softmax weights
+    /// over the passages' tokens. `V3_UNIFORM=1` zeroes the router (every
+    /// expert weighted 1/k, the file's down parts carrying k).
+    #[test]
+    #[ignore = "needs a source model, its converted file and text"]
+    fn converted_file_against_the_whole_model() {
+        let var = |k: &str| std::env::var(k).ok();
+        let (Some(srcp), Some(filep), Some(textp)) = (var("V3_SRC"), var("V3_FILE"), var("V3_TEXT")) else {
+            eprintln!("skipped: V3_SRC, V3_FILE, V3_TEXT");
+            return;
+        };
+        let dev = crate::backend::cpu_device();
+        let src = GgufFile::open(Path::new(&srcp)).unwrap();
+        let m = Teacher::open(&src, &dev).unwrap();
+        let back = GgufFile::open(Path::new(&filep)).unwrap();
+        let mut moe = read(&back, &m, 0).unwrap();
+        moe.k = moe.experts;
+        if var("V3_UNIFORM").is_some() {
+            moe.routers = moe.routers.iter().map(|r| r.zeros_like()).collect();
+        }
+        let ids = crate::convert::util::read_npy_i32(Path::new(&textp)).unwrap();
+        let count = var("V3_PASSAGES").map_or(4, |v| v.parse().unwrap());
+        let passages = crate::convert::util::passages(&ids, 64, count, m.bos, &mut Rng::new(17));
+        struct Quiet;
+        impl crate::convert::teacher::Watch for Quiet {}
+        let vocab = m.head_weight().dims()[0];
+        let (mut same, mut n, mut sum, mut worst) = (0usize, 0usize, 0f64, 0f32);
+        let (mut lo, mut hi) = (f32::INFINITY, 0f32);
+        for p in &passages {
+            let t = p.len();
+            let tokens = crate::convert::util::ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], &dev);
+            let whole = crate::convert::util::host(m.head(m.body(&tokens, &mut Quiet)));
+            let split = train::all_logprobs(&m, &moe, p);
+            for pos in 0..t {
+                let (a, b) = (&whole[pos * vocab..(pos + 1) * vocab], &split[pos * vocab..(pos + 1) * vocab]);
+                let arg = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+                let w = arg(a);
+                same += usize::from(w == arg(b));
+                let gap = (a[w] - b[w]).abs();
+                sum += f64::from(gap);
+                worst = worst.max(gap);
+                n += 1;
+            }
+            // The first router reads layer 0's feed-forward input.
+            let mut seen = None;
+            let _ = m.layer(0, m.embed(&tokens), |h| {
+                seen = Some(h.clone());
+                h
+            });
+            let x = seen.unwrap();
+            let logits = x.matmul(moe.routers[0].clone().transpose().unsqueeze());
+            let pw = crate::convert::util::host(burn::tensor::activation::softmax(logits, 2));
+            for v in pw.iter().skip(usize::from(m.bos.is_some()) * moe.experts) {
+                lo = lo.min(*v);
+                hi = hi.max(*v);
+            }
+        }
+        println!(
+            "{n} positions over {} passages: first choice the same {same}/{n} ({:.1}%), log-prob of the whole model's choice off by {:.3} on average, {worst:.3} at worst; first router's weights {lo:.4}..{hi:.4} (uniform {:.4})",
+            passages.len(),
+            100.0 * same as f64 / n as f64,
+            sum / n as f64,
+            1.0 / moe.experts as f32
+        );
+    }
 }
