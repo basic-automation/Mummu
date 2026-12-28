@@ -3,7 +3,8 @@
 //! encoder in the Whisper style, a Qwen3 embedder or reranker with gated
 //! experts in banks; [`mummu::convert::rank::kind`] says which). Then reads
 //! the file back and checks: the dense model rebuilt from it equals the
-//! checkpoint bit for bit; its own tokenizer cuts texts as the checkpoint's
+//! checkpoint (bit for bit outside the feed-forward parts, within `Q8_0`
+//! rounding inside them, layout v3); its own tokenizer cuts texts as the checkpoint's
 //! does; every expert on ranks held-out questions as the whole model does.
 //! Env: `QUESTIONS`, `LIMIT` (held-out queries compared, default 16).
 use std::path::Path;
@@ -35,17 +36,34 @@ fn main() {
         rank::Kind::Encoder => (encoder::dense_from_file(&back).unwrap(), Vec::new()),
         _ => rank::write::dense_from_file(&back).unwrap(),
     };
-    let (mut differ, mut checked) = (0usize, 0usize);
+    let ffn = |n: &str| n.starts_with("blk.") && [".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight"].iter().any(|s| n.ends_with(s));
+    let (mut differ, mut checked, mut q8, mut steps) = (0usize, 0usize, 0usize, 0f32);
     for t in &f.tensors {
         let want = f.read_tensor_f32(&t.name).unwrap();
         let got = rebuilt.get(&t.name).map(|(_, v)| v.clone()).or_else(|| back.tensor(&t.name).map(|_| back.read_tensor_f32(&t.name).unwrap()));
-        checked += 1;
-        if !got.is_some_and(|g| g.len() == want.len() && g.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits())) {
+        let Some(got) = got.filter(|g| g.len() == want.len()) else {
             differ += 1;
-            eprintln!("{} differs", t.name);
+            eprintln!("{} is missing or the wrong size", t.name);
+            continue;
+        };
+        if ffn(&t.name) {
+            // Q8_0: half a step of the largest weight, plus the f16 scale's rounding.
+            q8 += 1;
+            let s = rank::v3::q8_steps(&got, &want);
+            steps = steps.max(s);
+            if s > 0.6 {
+                differ += 1;
+                eprintln!("{} is {s:.3} Q8_0 steps off", t.name);
+            }
+        } else {
+            checked += 1;
+            if !got.iter().zip(&want).all(|(x, y)| x.to_bits() == y.to_bits()) {
+                differ += 1;
+                eprintln!("{} differs", t.name);
+            }
         }
     }
-    println!("rebuilt from the file: {checked} checkpoint tensors, {differ} differ");
+    println!("rebuilt from the file: {checked} other tensors bit for bit and {q8} feed-forward tensors within Q8_0 (worst {steps:.3} steps of the largest weight): {differ} differ");
     if !groups.is_empty() {
         assert_eq!(groups, group, "the file's grouping is the one written");
     }

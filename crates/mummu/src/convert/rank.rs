@@ -22,6 +22,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub mod v3;
 pub mod write;
 
 use burn::tensor::{Int, Tensor, TensorData};
@@ -544,7 +545,7 @@ mod tests {
 
     /// A tiny random Qwen3 checkpoint (normed queries and keys, grouped key heads, tied head).
     fn tiny_qwen3(dir: &Path) {
-        let (vocab, width, inter, layers, heads, kv, hd) = (40, 16, 24, 2, 2, 1, 8);
+        let (vocab, width, inter, layers, heads, kv, hd) = (40, 32, 24, 2, 2, 1, 8);
         let mut rng = Rng::new(5);
         let mut ts: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
         let mut put = |name: String, dims: Vec<usize>, scale: f32, base: f32| {
@@ -589,19 +590,36 @@ mod tests {
         let back = crate::gguf::GgufFile::open(&file).unwrap();
         let (d, g) = write::dense_from_file(&back).unwrap();
         assert_eq!(g, group);
+        assert!(matches!(back.get("qwen3.expert_selection_only"), Some(crate::gguf::GgufValue::Bool(true))), "selection only");
         for t in &f.tensors {
             let want = f.read_tensor_f32(&t.name).unwrap();
             let got = d.get(&t.name).map(|(_, v)| v.clone()).unwrap_or_else(|| back.read_tensor_f32(&t.name).unwrap());
-            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()) && got.len() == want.len(), "{} differs", t.name);
+            assert_eq!(got.len(), want.len(), "{}", t.name);
+            if d.contains_key(&t.name) {
+                let steps = v3::q8_steps(&got, &want);
+                assert!(steps <= 0.6, "{} is {steps} Q8_0 steps off", t.name);
+            } else {
+                assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "{} differs", t.name);
+            }
+        }
+        for l in 0..2 {
+            let t = |n: &str| back.tensor(&format!("blk.{l}.{n}.weight")).unwrap().clone();
+            assert_eq!(t("ffn_gate_exps").dtype, crate::gguf::GgmlType::Q80);
+            assert_eq!(t("ffn_down_exps").dims, vec![4 * 32, 32], "each expert rounded to 32 units");
+            let r = back.read_tensor_f32(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap();
+            assert!(r.chunks_exact(32).skip(1).any(|row| row != &r[..32]), "the router can choose");
         }
         let whole = Teacher::open(&f, &dev).unwrap();
         let m = Teacher::open_over(&back, Some(&d), &dev).unwrap();
         let moe = crate::convert::train::Moe::new(&m, &g, 4, 4, 1);
         let ids = [1, 7, 3, 9, 4, 2, 30];
         let a = host(whole.body(&ids_tensor(&ids, &dev), &mut ()));
+        let c = host(m.body(&ids_tensor(&ids, &dev), &mut ()));
         let b = host(crate::convert::train::split_body(&m, &moe, &ids));
-        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        assert!(worst < 1e-4, "every expert on differs from whole by {worst}");
+        let near = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+        assert!(near(&a, &c) < 5e-2, "the file's dense model is {} off whole (Q8_0)", near(&a, &c));
+        // Every expert on, summed plainly, is the file's dense model.
+        assert!(near(&c, &b) < 1e-4, "every expert on differs from the file's dense model by {}", near(&c, &b));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -629,7 +647,7 @@ mod tests {
         let gvec = vec![vec![0.5f32], vec![-0.25], vec![1.0]];
         let f = readout(Some(&ad), None, Some((3, 5)), &gvec);
         check(&trace_with(&m, Some(&ad), &passages, 64, 1, &Objective::Readout(&f), Some(&held)), "reranker");
-        let gvec: Vec<Vec<f32>> = (0..3).map(|i| (0..16).map(|c| ((i * 16 + c) % 7) as f32 - 3.0).collect()).collect();
+        let gvec: Vec<Vec<f32>> = (0..3).map(|i| (0..32).map(|c| ((i * 32 + c) % 7) as f32 - 3.0).collect()).collect();
         let f = readout(Some(&ad), Some(Pooling::LastToken), None, &gvec);
         check(&trace_with(&m, Some(&ad), &passages, 64, 1, &Objective::Readout(&f), Some(&held)), "decoder embedder");
         crate::convert::encoder::tests::tiny_bert(&root.join("bert"), 3);

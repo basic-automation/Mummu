@@ -84,6 +84,20 @@ pub fn read_all(f: &GgufFile) -> Result<Dict, String> {
     Ok(d)
 }
 
+/// Every tensor of a converted file, its down parts without the zero units
+/// layout v3 pads each expert with.
+///
+/// # Errors
+/// A tensor cannot be read, or a down part is not the size its widths say.
+pub fn read_converted(f: &GgufFile) -> Result<Dict, String> {
+    let mut d = read_all(f)?;
+    let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
+    let experts = number(f, &format!("{arch}.expert_count"))? as usize;
+    let lengths: Vec<usize> = u32s(f, &format!("{arch}.expert_feed_forward_lengths"))?.into_iter().map(|w| w as usize).collect();
+    super::rank::v3::unpad_dict(&mut d, &lengths, experts, "up")?;
+    Ok(d)
+}
+
 /// The header numbers an encoder needs: heads and the norms' epsilon.
 #[derive(Debug, Clone, Copy)]
 pub struct Shape {
@@ -364,7 +378,7 @@ impl Routed {
         let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
         let experts = number(f, &format!("{arch}.expert_count"))? as usize;
         let lengths = u32s(f, &format!("{arch}.expert_feed_forward_lengths"))?;
-        let d = read_all(f)?;
+        let d = read_converted(f)?;
         let t1 = |n: &str| d.get(n).map(|(dims, v)| Tensor::<1>::from_data(TensorData::new(v.clone(), [dims[0]]), device)).ok_or_else(|| format!("{n} is missing"));
         let t2 = |n: &str| d.get(n).map(|(dims, v)| Tensor::<2>::from_data(TensorData::new(v.clone(), [dims[0], dims[1]]), device)).ok_or_else(|| format!("{n} is missing"));
         let mut layers = Vec::new();
@@ -571,6 +585,7 @@ pub fn word_pieces(path: &Path) -> Result<Vec<(String, GgufValue)>, String> {
 /// # Errors
 /// As [`write`].
 pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(String, GgufValue)], out: &Path) -> Result<(), String> {
+    use super::rank::v3::{q8_down, q8_rows, router, shared_len};
     use super::write::{emit, f32_out};
     let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
     let read = |name: &str| f.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"));
@@ -585,7 +600,7 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
         tensors.push(f32_out(t.name.clone(), &dims, &read(&t.name)?));
     }
     let mut meta: Vec<(String, GgufValue)> = f.metadata.clone();
-    let (mut lengths, mut shared) = (Vec::new(), Vec::new());
+    let (mut lengths, mut cores, mut widest) = (Vec::new(), Vec::new(), 0usize);
     for (l, g) in group.iter().enumerate() {
         let p = format!("blk.{l}");
         let (up, upb, down, downb) = (read(&format!("{p}.ffn_up.weight"))?, read(&format!("{p}.ffn_up.bias"))?, read(&format!("{p}.ffn_down.weight"))?, read(&format!("{p}.ffn_down.bias"))?);
@@ -598,9 +613,7 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
         }
         let width = up.len() / inter;
         let out_w = down.len() / inter;
-        let rows = |idx: &[usize]| idx.iter().flat_map(|&j| up[j * width..(j + 1) * width].iter().copied()).collect::<Vec<f32>>();
         let biases = |idx: &[usize]| idx.iter().map(|&j| upb[j]).collect::<Vec<f32>>();
-        let cols = |idx: &[usize]| (0..out_w).flat_map(|o| idx.iter().map(move |&j| (o, j))).map(|(o, j)| down[o * inter + j]).collect::<Vec<f32>>();
         let core: Vec<usize> = (0..inter).filter(|&j| g[j] < 0).collect();
         let each: Vec<Vec<usize>> = (0..experts as i32).map(|e| (0..inter).filter(|&j| g[j] == e).collect()).collect();
         if let Some(e) = each.iter().position(Vec::is_empty) {
@@ -608,23 +621,22 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
         }
         let packed: Vec<usize> = each.iter().flatten().copied().collect();
         lengths.extend(each.iter().map(|m| GgufValue::I32(m.len() as i32)));
-        shared.push(GgufValue::U32(core.len() as u32));
+        cores.push(core.len());
+        widest = widest.max(each.iter().map(Vec::len).max().unwrap_or(0));
         let n = packed.len();
-        tensors.push(f32_out(format!("{p}.ffn_up_shexp.weight"), &[core.len(), width], &rows(&core)));
-        tensors.push(f32_out(format!("{p}.ffn_up_shexp.bias"), &[core.len()], &biases(&core)));
-        tensors.push(f32_out(format!("{p}.ffn_down_shexp.weight"), &[out_w, core.len()], &cols(&core)));
-        tensors.push(f32_out(format!("{p}.ffn_up_exps.weight"), &[n, width], &rows(&packed)));
-        tensors.push(f32_out(format!("{p}.ffn_up_exps.bias"), &[n], &biases(&packed)));
-        tensors.push(f32_out(format!("{p}.ffn_down_exps.weight"), &[out_w, n], &cols(&packed)));
-        tensors.push(f32_out(format!("{p}.ffn_down.bias"), &[out_w], &downb));
-        let mut r = vec![0.0f32; experts * width];
-        for (e, mine) in each.iter().enumerate() {
-            for &j in mine {
-                for c in 0..width {
-                    r[e * width + c] += 0.01 * up[j * width + c] / mine.len() as f32;
-                }
-            }
+        // Layout v3: up parts Q8_0 end to end, down parts Q8_0 each rounded
+        // to 32 units (zero padding), biases and the router f32.
+        if !core.is_empty() {
+            tensors.push(q8_rows(format!("{p}.ffn_up_shexp.weight"), &up, width, &core)?);
+            tensors.push(f32_out(format!("{p}.ffn_up_shexp.bias"), &[core.len()], &biases(&core)));
+            tensors.push(q8_down(format!("{p}.ffn_down_shexp.weight"), &down, inter, &[&core], 1.0));
         }
+        tensors.push(q8_rows(format!("{p}.ffn_up_exps.weight"), &up, width, &packed)?);
+        tensors.push(f32_out(format!("{p}.ffn_up_exps.bias"), &[n], &biases(&packed)));
+        let parts: Vec<&[usize]> = each.iter().map(Vec::as_slice).collect();
+        tensors.push(q8_down(format!("{p}.ffn_down_exps.weight"), &down, inter, &parts, 1.0));
+        tensors.push(f32_out(format!("{p}.ffn_down.bias"), &[out_w], &downb));
+        let r = router(&up, width, &each).map_err(|e| format!("layer {l}: {e}"))?;
         tensors.push(f32_out(format!("{p}.ffn_gate_inp.weight"), &[experts, width], &r));
         let order: Vec<GgufValue> = core.iter().chain(&packed).map(|&j| GgufValue::U32(j as u32)).collect();
         meta.push((format!("convert.{p}.order"), GgufValue::Array(order)));
@@ -636,10 +648,12 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
         (k("expert_weights_norm"), GgufValue::Bool(false)),
         (k("expert_gating_func"), GgufValue::U32(1)),
         (k("expert_route_block"), GgufValue::U32(1)),
-        (k("expert_shared_count"), GgufValue::U32(1)),
+        (k("expert_shared_count"), GgufValue::U32(u32::from(cores.iter().any(|&c| c > 0)))),
+        (k("expert_feed_forward_length"), GgufValue::U32(widest as u32)),
         (k("expert_feed_forward_lengths"), GgufValue::Array(lengths)),
-        (k("expert_shared_feed_forward_length"), GgufValue::Array(shared)),
-        ("convert.layout".to_string(), GgufValue::U32(1)),
+        (k("expert_shared_feed_forward_length"), shared_len(&cores)),
+        (k(super::rank::v3::SELECTION_ONLY), GgufValue::Bool(true)),
+        ("convert.layout".to_string(), GgufValue::U32(3)),
     ]);
     meta.extend(extra.iter().cloned());
     if let Some(p) = out.parent() {
@@ -654,7 +668,7 @@ pub fn write_file(f: &GgufFile, group: &[Vec<i32>], experts: usize, extra: &[(St
 /// # Errors
 /// The file is not one [`write`] wrote.
 pub fn dense_from_file(f: &GgufFile) -> Result<Dict, String> {
-    let all = read_all(f)?;
+    let all = read_converted(f)?;
     let mut d: Dict = HashMap::new();
     let mut l = 0;
     let get = |n: &str| all.get(n).ok_or_else(|| format!("{n} is missing"));
@@ -662,7 +676,14 @@ pub fn dense_from_file(f: &GgufFile) -> Result<Dict, String> {
         let p = format!("blk.{l}");
         let order = u32s(f, &format!("convert.{p}.order"))?;
         let inter = order.len();
-        let (su, sb, sd) = (get(&format!("{p}.ffn_up_shexp.weight"))?, get(&format!("{p}.ffn_up_shexp.bias"))?, get(&format!("{p}.ffn_down_shexp.weight"))?);
+        let none = (vec![0, 0], Vec::new());
+        let (none_b, none_d) = ((vec![0], Vec::new()), (vec![0, 0], Vec::new()));
+        let shared = all.contains_key(&format!("{p}.ffn_up_shexp.weight"));
+        let (su, sb, sd) = if shared {
+            (get(&format!("{p}.ffn_up_shexp.weight"))?, get(&format!("{p}.ffn_up_shexp.bias"))?, get(&format!("{p}.ffn_down_shexp.weight"))?)
+        } else {
+            (&none, &none_b, &none_d)
+        };
         let (eu, eb, ed) = (get(&format!("{p}.ffn_up_exps.weight"))?, get(&format!("{p}.ffn_up_exps.bias"))?, get(&format!("{p}.ffn_down_exps.weight"))?);
         let core = sb.1.len();
         if core + eb.1.len() != inter {
@@ -739,7 +760,7 @@ pub(crate) mod tests {
     /// A tiny random BERT as a Hugging Face directory: `config.json` and
     /// `model.safetensors` under the checkpoint's own names.
     pub(crate) fn tiny_bert(dir: &Path, seed: u64) -> Vec<(String, Vec<usize>, Vec<f32>)> {
-        let (vocab, width, inter, layers, heads, positions) = (30, 16, 24, 2, 4, 12);
+        let (vocab, width, inter, layers, heads, positions) = (30, 32, 24, 2, 4, 12);
         let mut rng = super::super::util::Rng::new(seed);
         let mut rand = |n: usize, scale: f32| (0..n).map(|_| ((rng.next() % 20001) as f32 / 10000.0 - 1.0) * scale).collect::<Vec<f32>>();
         let mut ts: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
@@ -801,7 +822,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn all_on_file_rebuilds_the_checkpoint_exactly() {
+    fn all_on_file_is_the_checkpoint_to_q8_0() {
         let root = std::env::temp_dir().join(format!("mummu-encoder-test-{}", std::process::id()));
         let (src, out) = (root.join("src"), root.join("out"));
         tiny_bert(&src, 7);
@@ -818,7 +839,22 @@ pub(crate) mod tests {
         for (name, (dims, v)) in &want {
             let (gd, gv) = got.get(name).unwrap_or_else(|| panic!("{name} missing"));
             assert_eq!(gd, dims, "{name}");
-            assert!(gv.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} differs");
+            if name.ends_with("ffn_up.weight") || name.ends_with("ffn_down.weight") {
+                // Q8_0: within half a step of the largest weight (and the f16 scale's rounding).
+                let steps = super::super::rank::v3::q8_steps(gv, v);
+                assert!(steps <= 0.6, "{name} is {steps} Q8_0 steps off");
+            } else {
+                assert!(gv.iter().zip(v).all(|(a, b)| a.to_bits() == b.to_bits()), "{name} differs");
+            }
+        }
+        // Layout v3: Q8_0 parts, each expert's down rounded to 32 units, a router that can choose.
+        for l in 0..2 {
+            let t = |n: &str| back.tensor(&format!("blk.{l}.{n}.weight")).unwrap().clone();
+            assert_eq!(t("ffn_up_exps").dtype, crate::gguf::GgmlType::Q80);
+            assert_eq!(t("ffn_down_exps").dims, vec![4 * 32, 32]);
+            assert_eq!(t("ffn_down_shexp").dims, vec![32, 32]);
+            let r = back.read_tensor_f32(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap();
+            assert!(r.chunks_exact(32).skip(1).any(|row| row != &r[..32]), "the router can choose");
         }
         assert!(out.join("config.json").is_file());
         // The tokenizer in the file's own keys cuts texts as the checkpoint's does.
@@ -829,6 +865,7 @@ pub(crate) mod tests {
             assert_eq!(ids(&ours), ids(&theirs), "{text}");
         }
         assert!(matches!(back.get("bert.pooling_type"), Some(GgufValue::U32(1))), "mean pooling by default");
+        assert!(matches!(back.get("bert.expert_selection_only"), Some(GgufValue::Bool(true))), "selection only");
         // The same model runs: whole against every expert of the file, and against fewer.
         let (arch, shape) = Shape::of(&f).unwrap();
         let m = Encoder::from_dict(&want, arch, shape, &dev).unwrap();
@@ -837,11 +874,12 @@ pub(crate) mod tests {
         let a = host(m.body(&ids, &mut ()));
         let b = host(c.body(&ids, &mut ()));
         let r = host(m.routed_body(&ids, &routed, experts));
-        assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "rebuilt model differs");
-        let worst = a.iter().zip(&r).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
-        assert!(worst < 1e-4, "every expert on differs from whole by {worst}");
-        let fewer = host(m.routed_body(&ids, &routed, 1));
-        assert!(a.iter().zip(&fewer).any(|(x, y)| (x - y).abs() > 1e-4), "one expert of four changes the output");
+        let near = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+        assert!(near(&a, &b) < 5e-2, "the rebuilt model is {} off whole (Q8_0)", near(&a, &b));
+        // Every expert on sums them plainly: the file's dense model exactly, up to the order of sums.
+        assert!(near(&b, &r) < 1e-4, "every expert on differs from the file's dense model by {}", near(&b, &r));
+        let fewer = host(c.routed_body(&ids, &routed, 1));
+        assert!(b.iter().zip(&fewer).any(|(x, y)| (x - y).abs() > 1e-4), "one expert of four changes the output");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
