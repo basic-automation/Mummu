@@ -356,6 +356,51 @@ impl KQuantWeight {
         y
     }
 
+    /// Add to `y [_, out]` what single blocks of an input give, `(row, block)`
+    /// and values of each, as floats.
+    fn add_blocks(&self, of: &[(usize, usize, Vec<f32>)], y: &mut [f32]) {
+        use rayon::prelude::*;
+        const TILE: usize = 64;
+        if of.is_empty() {
+            return;
+        }
+        // Each block of the weight once, for all rows that need it.
+        let (bl, bytes, out) = (self.kind.block(), self.kind.block_bytes(), self.out);
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); self.inp / bl];
+        of.iter().enumerate().for_each(|(i, (_, b, _))| at[*b].push(i));
+        let at: Vec<(usize, Vec<usize>, Vec<f32>)> = at
+            .into_iter()
+            .enumerate()
+            .filter(|(_, of)| !of.is_empty())
+            .map(|(b, i)| {
+                let x = i.iter().flat_map(|&i| &of[i].2).copied().collect();
+                (b, i, x)
+            })
+            .collect();
+        assert!(y.len().is_multiple_of(out) && of.iter().all(|(r, ..)| *r < y.len() / out), "a row of the answer");
+        let yp = y.as_mut_ptr() as usize;
+        (0..out.div_ceil(TILE)).into_par_iter().for_each(|t| {
+            let o0 = t * TILE;
+            let nt = TILE.min(out - o0);
+            let (mut raw, mut part) = (Vec::with_capacity(nt * bytes), Vec::new());
+            for (b, rows, x) in &at {
+                raw.clear();
+                (o0..o0 + nt).for_each(|o| raw.extend_from_slice(&self.row(o)[b * bytes..(b + 1) * bytes]));
+                let tile = crate::gguf::dequantize(self.kind.ggml(), &raw).expect("whole blocks");
+                part.clear();
+                part.resize(rows.len() * nt, 0f32);
+                // SAFETY: `part` is this task's, [rows, nt].
+                unsafe { tile_product(x, &tile, [rows.len(), bl, nt], part.as_mut_ptr(), nt) };
+                for (&i, part) in rows.iter().zip(part.chunks_exact(nt)) {
+                    // SAFETY: a row of `y`, of which only this task writes
+                    // columns [o0, o0 + nt).
+                    let y = unsafe { std::slice::from_raw_parts_mut((yp as *mut f32).add(of[i].0 * out + o0), nt) };
+                    y.iter_mut().zip(part).for_each(|(y, v)| *y += v);
+                }
+            }
+        });
+    }
+
     /// [`Self::matmul`] through the panel GEMM ([`panel`]), when this CPU
     /// and block kind have one.
     #[must_use]
@@ -540,8 +585,8 @@ impl Acts {
     /// lost no value at all still moved them by 0.4. So every row goes through
     /// the kernels twice, the second time as this, whose step is a 254th of
     /// the first's. They unpack a weight once for both, which costs little
-    /// beside reading it. (A prompt's panels cost twice as much for it, so there
-    /// only the rows that need it do, by a stricter rule: [`Self::poor_rows`].)
+    /// beside reading it. (A prompt's panels cost twice as much for it, so they
+    /// take one part and floats where that is too little: [`Self::take_peaks`].)
     fn left(kind: Kind, x: &[f32], qs: &[i8], d: &[f32]) -> Vec<f32> {
         use rayon::prelude::*;
         let bl = kind.block();
@@ -577,43 +622,39 @@ impl Acts {
         x.chunks_exact(bl).zip(d).any(|b| below(b) as usize > bl / 2)
     }
 
-    /// [`Self::left`] of rows no kernel has rounded yet.
-    fn left_of(kind: Kind, x: &[f32], inp: usize) -> Vec<f32> {
-        let mut qs = vec![0i8; x.len()];
-        let mut d = vec![0f32; x.len() / kind.block()];
-        let mut sums = vec![0i32; if kind.is_flat() { 0 } else { d.len() * 16 }];
-        Self::fill_rows(kind, x, inp, &mut qs, &mut d, &mut sums);
-        Self::left(kind, x, &qs, &d)
-    }
-
-    /// The rows of `x [_, inp]` that one part of 8 bits says too little of: in
-    /// one of their blocks the largest value is more than [`Self::PEAK`] times
-    /// the mean one.
+    /// How far above a block's mean value its largest may be for one part of 8
+    /// bits. A step is a 127th of the largest, and rounding to it is off by
+    /// 0.29 of a step: at 20 times the mean that is 4.5% of it.
     ///
-    /// Every row in two parts is as good as floats, and as slow. In one part
-    /// LFM2.5 350M was up to 8.6 nats from its floats (mean 0.38 over the eight
-    /// likeliest next tokens), and with this rule, which sends 19 rows in 100
-    /// on, 1.4 (0.15); Qwen2.5 0.5B 1.3 (0.10), then 0.7 (0.07) with 7 in 100.
-    fn poor_rows(kind: Kind, x: &[f32], inp: usize) -> Vec<usize> {
-        use rayon::prelude::*;
-        let bl = kind.block();
-        let poor = |x: &[f32]| x.chunks_exact(bl).any(|b| amax(b) * bl as f32 > Self::PEAK * b.iter().map(|v| v.abs()).sum::<f32>());
-        x.par_chunks_exact(inp.max(1)).with_min_len(16).enumerate().filter(|(_, x)| poor(x)).map(|(r, _)| r).collect()
-    }
-
-    /// A step is a 127th of a block's largest value, and rounding to it is off
-    /// by 0.29 of a step: at 20 times the mean value that is 4.5% of it.
+    /// From its floats, over 128 positions, LFM2.5 350M was up to 7.9 nats
+    /// (mean 0.38 over the eight likeliest next tokens) with no limit, 1.3
+    /// (0.12) with this one and 1.0 (0.07) with 8, which takes 1.6 times as
+    /// long (this one 1.05 times).
     const PEAK: f32 = 20.0;
 
-    /// What the panels multiply after `x`, whose products are added.
-    fn more_of(kind: Kind, x: &[f32], inp: usize) -> Vec<Vec<f32>> {
-        let left = Self::left_of(kind, x, inp);
-        let mut d = vec![0f32; x.len() / kind.block()];
-        let mut sums = vec![0i32; if kind.is_flat() { 0 } else { d.len() * 16 }];
-        let mut qs = vec![0i8; x.len()];
-        Self::fill_rows(kind, &left, inp, &mut qs, &mut d, &mut sums);
-        let third = Self::coarse(kind, x, &d).then(|| Self::left(kind, &left, &qs, &d));
-        std::iter::once(left).chain(third).collect()
+    /// Take the blocks of `x [_, inp]` out (zeros stay) that one part of 8 bits
+    /// says too little of, those whose largest value is more than
+    /// [`Self::PEAK`] times their mean one: `(row, block)` and values of each.
+    ///
+    /// They are few (1 in 100 of what the experts read, 1 in 4 of a short
+    /// convolution's gated values), but a third of the rows have one.
+    fn take_peaks(kind: Kind, x: &mut [f32], inp: usize) -> Vec<(usize, usize, Vec<f32>)> {
+        use rayon::prelude::*;
+        let bl = kind.block();
+        x.par_chunks_exact_mut(inp.max(1))
+            .with_min_len(16)
+            .enumerate()
+            .flat_map_iter(|(r, x)| {
+                x.chunks_exact_mut(bl).enumerate().filter_map(move |(b, x)| {
+                    let mean = x.iter().map(|v| v.abs()).sum::<f32>() / bl as f32;
+                    (amax(x) > Self::PEAK * mean).then(|| {
+                        let v = x.to_vec();
+                        x.fill(0.0);
+                        (r, b, v)
+                    })
+                })
+            })
+            .collect()
     }
 
     /// [`Self::quantize`] (for tests and the kernels of 8 bits) into this value's buffers (grown, never shrunk).
@@ -2384,7 +2425,7 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
 /// machine does not race again at its first prompt of a new size.
 fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
     let machine = crate::persist::machine_fingerprint();
-    format!("kq-route-v3-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
+    format!("kq-route-v4-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
 }
 
 fn routes() -> &'static RwLock<HashMap<String, u8>> {
@@ -2680,21 +2721,11 @@ impl Site {
             .convert::<f32>()
             .try_into_vec::<f32>()
             .expect("f32 activations");
-        let product = |x: &[f32]| self.share.matmul(&self.w, x, m).unwrap_or_else(|| self.w.matmul_gemm(x, m).expect("gemm available"));
-        let mut y = product(&xs);
-        // Rows that 8 bits say too little of go on as the row kernels' do
-        // ([`Acts::left`]).
-        let (inp, out) = (self.w.inp, self.w.out);
-        let fine = Acts::poor_rows(self.w.kind, &xs, inp);
-        if !fine.is_empty() {
-            let of = if fine.len() == m { None } else { Some(fine.iter().flat_map(|&r| &xs[r * inp..(r + 1) * inp]).copied().collect::<Vec<f32>>()) };
-            for x in Acts::more_of(self.w.kind, of.as_deref().unwrap_or(&xs), inp) {
-                let more = self.w.matmul_gemm(&x, fine.len()).expect("ran above");
-                for (&r, more) in fine.iter().zip(more.chunks_exact(out)) {
-                    y[r * out..(r + 1) * out].iter_mut().zip(more).for_each(|(y, v)| *y += v);
-                }
-            }
-        }
+        // In one part of 8 bits, but for the blocks that says too little of.
+        let mut xs = xs;
+        let peaks = Acts::take_peaks(self.w.kind, &mut xs, self.w.inp);
+        let mut y = self.share.matmul(&self.w, &xs, m).unwrap_or_else(|| self.w.matmul_gemm(&xs, m).expect("gemm available"));
+        self.w.add_blocks(&peaks, &mut y);
         Tensor::from_data(
             TensorData::new(y, [m, self.w.out]),
             (&device, crate::backend::float_dtype(&device)),
@@ -2964,10 +2995,10 @@ pub(crate) mod tests {
         (*seed >> 33) as u8
     }
 
-    /// A prompt's ordinary rows go through the panels in one part, one with a
-    /// value far above its block in as many as it takes.
+    /// A prompt goes through the panels in one part of 8 bits, but a block with
+    /// a value far above its others as floats.
     #[test]
-    fn a_prompts_poor_rows_are_said_in_parts() {
+    fn a_prompts_peaks_are_multiplied_as_floats() {
         for kind in [Kind::Q4K, Kind::Q6K, Kind::Q80, Kind::Q40] {
             let (out, inp, m) = (40, 512, 24);
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
@@ -2979,7 +3010,8 @@ pub(crate) mod tests {
             for r in [3, 17] {
                 x[r * inp + 100] = 9000.0;
             }
-            assert_eq!(Acts::poor_rows(kind, &x, inp), [3, 17], "{kind:?}");
+            let peaks = Acts::take_peaks(kind, &mut x.clone(), inp);
+            assert_eq!(peaks.iter().map(|(r, b, _)| (*r, *b)).collect::<Vec<_>>(), [3, 17].map(|r| (r, 100 / kind.block())), "{kind:?}");
             let want = w.matmul_dequant(&x, m);
             let site = Site::unlisted(w);
             let got = site.panels(Tensor::from_data(TensorData::new(x.clone(), [m, inp]), &crate::backend::cpu_device()));
@@ -2987,7 +3019,7 @@ pub(crate) mod tests {
             for (r, (g, e)) in got.chunks_exact(out).zip(want.chunks_exact(out)).enumerate() {
                 let size = e.iter().fold(0f32, |a, v| a.max(v.abs()));
                 let most = g.iter().zip(e).fold(0f32, |a, (g, e)| a.max((g - e).abs()));
-                assert!(most < if [3, 17].contains(&r) { 1e-4 } else { 2e-2 } * size, "{kind:?} row {r}: {most} of {size}");
+                assert!(most < if [3, 17].contains(&r) { 1e-3 } else { 2e-2 } * size, "{kind:?} row {r}: {most} of {size}");
             }
         }
     }
