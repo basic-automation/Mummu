@@ -189,6 +189,9 @@ fn experts_end_to_end_are_the_padded_ones() {
             }
             let limit = if matches!((rows, down), (GgmlType::F32, GgmlType::F32)) { 1e-4 } else if down == GgmlType::F16 && rows == GgmlType::F16 { 1e-3 } else { 2e-2 };
             let apart = worst(&answers(&g, &host), &want);
+            // Its values alone, whatever they were stored as.
+            let exact = crate::import::with_float_load(|| onboard_gguf(&new, &host, Options::default())).unwrap().graph;
+            assert!(worst(&answers(&exact, &host), &want) < limit, "{rows:?} and {down:?} as floats");
             println!("{rows:?} and {down:?}, {top_k} of 4 on: apart by {apart:.1e}");
             assert!(apart < limit, "{rows:?} and {down:?}, {top_k} on: {apart}");
         }
@@ -318,12 +321,14 @@ fn a_matrix_end_to_end_is_a_view_of_the_file() {
 }
 
 /// Write `MUMMU_SPLIT_GGUF`, a real file with padded banks, again with its
-/// experts end to end, as `MUMMU_SPLIT_OUT`: gate, up and down in `Q8_0`.
+/// experts end to end, as `MUMMU_SPLIT_OUT`: gate, up and down in `Q8_0`, or
+/// in f16 with `MUMMU_SPLIT_F16`, which keeps its values as they are.
 #[test]
 #[ignore = "writes a real model's file"]
 fn a_real_file_is_written_end_to_end() {
     let (from, to) = ["MUMMU_SPLIT_GGUF", "MUMMU_SPLIT_OUT"].map(|k| std::path::PathBuf::from(std::env::var_os(k).expect(k))).into();
-    let bytes = end_to_end(&GgufFile::open(&from).unwrap(), GgmlType::Q80, GgmlType::Q80);
+    let ty = if std::env::var_os("MUMMU_SPLIT_F16").is_some() { GgmlType::F16 } else { GgmlType::Q80 };
+    let bytes = end_to_end(&GgufFile::open(&from).unwrap(), ty, ty);
     println!("{} bytes from {}", bytes.len(), std::fs::metadata(&from).unwrap().len());
     std::fs::write(&to, bytes).unwrap();
 }

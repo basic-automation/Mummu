@@ -303,12 +303,12 @@ pub fn spans<'a>(active: &[Routed<'a>]) -> Vec<Span<'a>> {
 
 impl PackedRow {
     /// `gate` and `up` with a row a unit, `down` with a column a unit, each
-    /// expert's columns rounded up to `down`'s blocks.
+    /// expert's columns rounded up to `block`: that of the type `down` is
+    /// stored in, whatever it was read as.
     ///
     /// # Errors
     /// Matrices that `widths` do not make up.
-    pub fn new(gate: Option<Mat>, up: Mat, bias: Option<Vec<f32>>, down: Mat, widths: &[usize], act: Activation) -> Result<Self, String> {
-        let block = down.block();
+    pub fn new(gate: Option<Mat>, up: Mat, bias: Option<Vec<f32>>, down: Mat, widths: &[usize], block: usize, act: Activation) -> Result<Self, String> {
         let ends = |f: &dyn Fn(usize) -> usize| -> Vec<usize> { std::iter::once(0).chain(widths.iter().scan(0, |at, &w| { *at += f(w); Some(*at) })).collect() };
         let (units, cols) = (ends(&|w| w), ends(&|w| w.next_multiple_of(block)));
         let (n, wide) = (units[widths.len()], cols[widths.len()]);
@@ -682,7 +682,7 @@ pub(crate) mod tests {
             let (down, dv) = made(d, HIDDEN, cols[WIDTHS.len()], 3);
             let bias = (!gated).then(|| (0..units).map(|i| (i % 5) as f32 * 0.1 - 0.2).collect::<Vec<f32>>());
             let (gate, gv) = gate.unzip();
-            let row = PackedRow::new(gate, up, bias.clone(), down, &WIDTHS, act).unwrap();
+            let row = PackedRow::new(gate, up, bias.clone(), down, &WIDTHS, d.block(), act).unwrap();
             Self { row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
         }
 
@@ -799,7 +799,7 @@ pub(crate) mod tests {
     #[test]
     fn packed_widths_must_fit() {
         let (q4, q8) = (Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q80));
-        let row = |units: usize, cols: usize, widths: &[usize]| PackedRow::new(Some(made(q4, units, HIDDEN, 1).0), made(q4, units, HIDDEN, 1).0, None, made(q8, HIDDEN, cols, 1).0, widths, Activation::Silu);
+        let row = |units: usize, cols: usize, widths: &[usize]| PackedRow::new(Some(made(q4, units, HIDDEN, 1).0), made(q4, units, HIDDEN, 1).0, None, made(q8, HIDDEN, cols, 1).0, widths, 32, Activation::Silu);
         assert!(row(50, 96, &[40, 10]).is_ok());
         assert!(row(50, 64, &[40, 10]).is_err(), "a down matrix without the padding");
         assert!(row(51, 96, &[40, 10]).is_err());

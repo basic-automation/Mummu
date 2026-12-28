@@ -1858,7 +1858,7 @@ fn ungated_layer(d: &Device, within: f64) {
         let pool = std::sync::Arc::new(ExpertPool::new(vec![{
             use crate::nn::packed::{FloatRows, Mat, PackedRow};
             let mat = |v: &[f32], out, inp| Mat::Floats(FloatRows::of(v, out, inp));
-            PackedRow::new(None, mat(&up, units, hidden), Some(up_bias.clone()), mat(&down, hidden, units), &widths, Activation::Gelu).unwrap().experts()
+            PackedRow::new(None, mat(&up, units, hidden), Some(up_bias.clone()), mat(&down, hidden, units), &widths, 1, Activation::Gelu).unwrap().experts()
         }]));
         pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], &home)));
         if copied {

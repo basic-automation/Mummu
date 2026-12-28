@@ -370,8 +370,9 @@ impl Weights for FileWeights<'_> {
         let (up, down) = (at(&format!("up_{part}.weight"))?, at(&format!("down_{part}.weight"))?);
         let bias = if of.bias { Some(at(&format!("up_{part}.bias"))?) } else { None };
         let mat = |t| super::bank::mat(f, t);
+        let block = usize::try_from(down.dtype.block_size()).map_err(|e| e.to_string())?;
         let bias = bias.map(|b| f.read_tensor_f32(&b.name).map_err(|e| e.to_string())).transpose()?;
-        let row = PackedRow::new(gate.map(mat).transpose()?, mat(up)?, bias, mat(down)?, widths, of.act);
+        let row = PackedRow::new(gate.map(mat).transpose()?, mat(up)?, bias, mat(down)?, widths, block, of.act);
         Ok(row.map_err(|e| format!("{}: blk.{l}: {e}", self.whose()))?.of(&self.group).experts())
     }
 
@@ -539,7 +540,7 @@ impl Weights for Made {
         };
         let gate = of.gated.then(|| mat("gate")).transpose()?;
         let bias = of.bias.then(|| read(&format!("up_{part}.bias"))).transpose()?.map(|(_, v)| v);
-        Ok(PackedRow::new(gate, mat("up")?, bias, mat("down")?, widths, of.act)?.experts())
+        Ok(PackedRow::new(gate, mat("up")?, bias, mat("down")?, widths, 1, of.act)?.experts())
     }
 
     fn ngram(&mut self, _: usize) -> Result<PleInput, String> {
