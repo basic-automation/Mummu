@@ -115,6 +115,8 @@ struct Make {
     /// Its ordinary tokens in the opposite order.
     reversed: bool,
     pooling: Option<u32>,
+    /// A reranker's rows, and its prompt.
+    ranks: Option<&'static str>,
     /// Its feed-forward layers whole instead of in 4 experts.
     dense: bool,
     /// How many of 4 experts run, says its header; 0: it says nothing.
@@ -123,7 +125,7 @@ struct Make {
 
 impl Make {
     const fn seeded(seed: u64) -> Self {
-        Self { seed, reversed: false, pooling: None, dense: false, top_k: 2 }
+        Self { seed, reversed: false, pooling: None, ranks: None, dense: false, top_k: 2 }
     }
 
     fn model(self, arch: &str, template: Option<&str>) -> Vec<u8> {
@@ -186,6 +188,10 @@ impl Make {
                 vec![("ffn_gate_inp", vec![32, 4]), ("ffn_gate_exps", vec![32, 64, 4]), ("ffn_up_exps", vec![32, 64, 4]), ("ffn_down_exps", vec![64, 32, 4])]
             };
             tensors.extend(ffn.into_iter().map(|(name, dims)| (format!("blk.{l}.{name}.weight"), dims)));
+        }
+        if let Some(prompt) = self.ranks {
+            g = g.strs(&k("classifier.output_labels"), &["yes", "no"].map(String::from)).str("tokenizer.chat_template.rerank", prompt);
+            tensors.push(("cls.output.weight".to_owned(), vec![32, 2]));
         }
         g.file(&tensors, self.seed)
     }
@@ -410,6 +416,26 @@ async fn a_dense_search_model_is_refused_by_every_search_request() {
         assert!(status == if named { 400 } else { 409 } && e.contains(why), "{path} {body}: {status} {e}");
     }
     assert_eq!(test_support::loads(), loads, "nothing was loaded");
+}
+
+/// A reranker's GGUF of experts is found, is the one a request that names none
+/// gets, and is no chat model; an instruction it has no place for is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rerankers_file_of_experts_is_served() {
+    let f = Folder::new("ranks").await;
+    f.put("ranker", &Make { pooling: Some(4), ranks: Some("Q: {query} D: {document} A:"), ..Make::seeded(1) }.model("qwen3", None));
+    let docs = json!(["one", "two and more", "three"]);
+    for body in [json!({"model": "ranker", "query": "q", "documents": docs}), json!({"query": "q", "documents": docs})] {
+        let (status, said) = ollama("/v1/rerank", Some(body)).await;
+        assert_eq!(status, 200, "{said}");
+        let said: Value = serde_json::from_str(&said).expect("json");
+        let scores: Vec<f64> = said["results"].as_array().expect("results").iter().map(|r| r["relevance_score"].as_f64().expect("a score")).collect();
+        assert!(scores.len() == 3 && scores.iter().all(|s| (0.0..=1.0).contains(s)) && scores.windows(2).all(|w| w[0] >= w[1]), "{said}");
+    }
+    let (status, e) = ollama("/v1/rerank", Some(json!({"model": "ranker", "query": "q", "documents": docs, "instruction": "x"}))).await;
+    assert!(status == 400 && e.contains("search.instruction"), "{status} {e}");
+    let (status, e) = ollama("/api/generate", Some(json!({"model": "ranker", "prompt": "Hi", "stream": false}))).await;
+    assert!(status == 400 && e.contains("reranker"), "{status} {e}");
 }
 
 /// The text `model` answers with, greedily.

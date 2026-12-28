@@ -141,7 +141,8 @@ impl Retrieval for Reranker {
         &RERANKER
     }
     fn load(dir: &Path, device: &Device) -> Result<Self, String> {
-        Self::load_from_dir(dir, device).map_err(|e| e.to_string())
+        let loaded = if dir.is_file() { Self::load_from_gguf(dir, device) } else { Self::load_from_dir(dir, device) };
+        loaded.map_err(|e| e.to_string())
     }
 }
 
@@ -831,6 +832,9 @@ pub async fn rerank(
     let spec = model_for(model, Task::Rerank)?;
     let name = spec.name.clone();
     let (scores, timing) = run::<Reranker, _, _>(&spec, move |r, device| {
+        if instruction.is_some() && r.default_instruction().is_none() {
+            return Err(Failure::bad("this reranker takes no instruction: its file does not say which words of its prompt are one (search.instruction)"));
+        }
         let scored = block_on(
             r.rank(&query, &documents, instruction.as_deref(), device, |_| {
                 if cancel.load(SeqCst) {

@@ -2149,14 +2149,14 @@ fn a_dense_search_model_is_refused_at_every_way_in() {
         let header = |h| pooling.map_or(h, |p| t.header().kv_u32(&format!("{}.pooling_type", t.arch), p));
         let path = write(header(t.header()), stored(t), false);
         not_split(&Embedder::load_from_gguf(&path, &d).err().expect("refused").to_string());
+        not_split(&Reranker::load_from_gguf(&path, &d).err().expect("refused").to_string());
         not_split(&onboard_gguf(&path, &d, Options::default()).err().expect("refused"));
     }
 }
 
 /// What a search model's file of experts needs from the loader is there: a
 /// decoder and an encoder with experts, gated or not, give a vector from one
-/// GGUF. (How a query is prompted is not in such a file, see
-/// [`crate::embed::Embedder::load_from_gguf`].)
+/// GGUF.
 #[test]
 fn a_search_models_file_of_experts_embeds() {
     use crate::embed::Embedder;
@@ -2173,5 +2173,307 @@ fn a_search_models_file_of_experts_embeds() {
         let e = Embedder::load_from_gguf(&path, &host()).unwrap_or_else(|e| panic!("{what}: {e}"));
         let v = pollster::block_on(e.embed("abc", crate::embed::TextKind::Document, None, &host())).unwrap().vector;
         assert!(v.len() == 64 && v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0), "{what}: {v:?}");
+    }
+}
+
+/// The rows of [`Toy::sentence`] and its like over `ids`, in f64: positions
+/// and the first segment kind added and normed, every token seen by every
+/// other, each part normed after it joins the residual.
+#[allow(clippy::cast_precision_loss)]
+fn encoder_by_hand(m: &ByHand, ids: &[u32]) -> Vec<Vec<f64>> {
+    const D: usize = 32;
+    let hidden = super::toys::HIDDEN;
+    let row = |name: &str, i: usize| &m.of[name][i * hidden..][..hidden];
+    let plus = |a: &[f64], b: &[f64]| -> Vec<f64> { a.iter().zip(b).map(|(a, b)| a + b).collect() };
+    let normed = |name: &str, x: &[f64]| -> Vec<f64> {
+        let mean = x.iter().sum::<f64>() / x.len() as f64;
+        let by = (x.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / x.len() as f64 + f64::from(1e-6f32)).sqrt();
+        let (w, b) = (&m.of[&format!("{name}.weight")], &m.of[&format!("{name}.bias")]);
+        x.iter().zip(w).zip(b).map(|((v, w), b)| (v - mean) / by * w + b).collect()
+    };
+    let mut xs: Vec<Vec<f64>> = ids.iter().enumerate().map(|(at, &i)| normed("token_embd_norm", &plus(&plus(row("token_embd.weight", i as usize), row("position_embd.weight", at)), row("token_types.weight", 0)))).collect();
+    for l in 0..m.t.x.layers.len() {
+        let b = |f: &str| format!("blk.{l}.{f}");
+        let of = |p: &str, x: &[f64]| plus(&m.times(&b(&format!("{p}.weight")), x), &m.of[&b(&format!("{p}.bias"))]);
+        let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|p| xs.iter().map(|x| of(p, x)).collect::<Vec<_>>());
+        for at in 0..xs.len() {
+            let head = |h: usize| -> Vec<f64> {
+                let share: Vec<f64> = k.iter().map(|k| (q[at][h * D..][..D].iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (D as f64).sqrt()).exp()).collect();
+                let sum: f64 = share.iter().sum();
+                (0..D).map(|d| share.iter().zip(&v).map(|(s, v)| s / sum * v[d]).sum()).collect()
+            };
+            let x = normed(&b("attn_output_norm"), &plus(&xs[at], &of("attn_output", &[head(0), head(1)].concat())));
+            xs[at] = normed(&b("layer_output_norm"), &plus(&x, &m.routed(l, &x)));
+        }
+    }
+    xs
+}
+
+/// A sentence encoder whose experts have no gate and widths of their own.
+fn uneven_encoder(top_k: usize) -> Toy {
+    let mut t = Toy::sentence();
+    let widths = vec![vec![8, 24, 16, 16], vec![4, 12, 40, 8]];
+    for (layer, w) in t.x.layers.iter_mut().zip(&widths) {
+        layer.ffn = FeedForward::Routed {
+            width: w.iter().sum(),
+            experts: 4,
+            top_k,
+            by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, biased: false }),
+            act: crate::nn::Activation::Gelu,
+            shared: Some(super::features::SharedExpert { width: 12, gated: false }),
+            ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: true, shared_bias: true }),
+        };
+    }
+    t.x.expert_widths = widths;
+    t
+}
+
+/// The final rows of a decoder: its logits under a head that changes nothing.
+fn decoder_by_hand(t: &Toy, ids: &[u32]) -> Vec<Vec<f64>> {
+    let mut m = ByHand::new(t);
+    let h = super::toys::HIDDEN;
+    m.of.insert("output.weight".into(), (0..h * h).map(|i| if i % (h + 1) == 0 { 1.0 } else { 0.0 }).collect());
+    worked_out(&m, ids)
+}
+
+/// Ids of a text of small letters, as [`spoken`] numbers them.
+fn letters(text: &str) -> Vec<u32> {
+    text.bytes().map(|b| u32::from(b - b'a')).collect()
+}
+
+/// An embedder's GGUF gives the vector its numbers say, both kinds, every
+/// expert on or two of four, gated or not, at widths of their own; what the
+/// header says of prompts, norm, pooling and length is done, and what it does
+/// not say is as it always was. Texts of other lengths beside it change
+/// nothing: each runs alone, so nothing is padded.
+#[test]
+fn an_embedders_file_is_what_its_numbers_and_its_header_say() {
+    use crate::embed::{Embedder, TextKind};
+    let _path = steady();
+    let unit = |v: &[f64]| -> Vec<f64> {
+        let by = v.iter().map(|v| v * v).sum::<f64>().sqrt();
+        v.iter().map(|v| v / by).collect()
+    };
+    let mean = |rows: &[Vec<f64>]| -> Vec<f64> {
+        #[allow(clippy::cast_precision_loss)]
+        (0..rows[0].len()).map(|c| rows.iter().map(|r| r[c]).sum::<f64>() / rows.len() as f64).collect()
+    };
+    let texts = ["hgfedc", "b", "zyxwvutsrqponmlkj", "ca"];
+    let near = |what: &str, e: &Embedder, text: &str, kind, want: &[f64]| {
+        let got = pollster::block_on(e.embed(text, kind, None, &host())).unwrap();
+        let by = off(&got.vector, want);
+        assert!(by < 2e-4, "{what}, {text}: apart by {by}");
+        got
+    };
+    let encoder: fn(&Toy, &[u32]) -> Vec<Vec<f64>> = |t, ids| encoder_by_hand(&ByHand::new(t), ids);
+    for (what, t, rows) in [
+        ("decoder, all on", Toy::ungated(4), decoder_by_hand as fn(&Toy, &[u32]) -> _),
+        ("decoder, two on", Toy::ungated(2), decoder_by_hand),
+        ("gated decoder", Toy::tied(), decoder_by_hand),
+        ("encoder, all on", uneven_encoder(4), encoder),
+        ("encoder, two on", uneven_encoder(2), encoder),
+        ("gated encoder", Toy::sentence(), encoder),
+    ] {
+        let k = |s: &str| format!("{}.{s}", t.arch);
+        // Nothing said: the last token of a decoder, the mean of an encoder,
+        // at length one, without a prompt.
+        let e = Embedder::load_from_gguf(&write(spoken(t.header()), stored(&t), false), &host()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(e.max_tokens(), t.x.max_positions.unwrap(), "{what}");
+        for text in texts {
+            let rows = rows(&t, &letters(text));
+            let want = if t.x.causal { rows.last().unwrap().clone() } else { mean(&rows) };
+            for kind in [TextKind::Query, TextKind::Document] {
+                near(what, &e, text, kind, &unit(&want));
+            }
+        }
+        // All of it said, each the other way.
+        let header = spoken(t.header())
+            .kv_u32(&k("pooling_type"), if t.x.causal { 1 } else { 2 })
+            .kv_bool("search.normalize", false)
+            .kv_u32("search.max_tokens", 9)
+            .kv_str("search.prompt.query", "qu")
+            .kv_str("search.prompt.document", "d");
+        let e = Embedder::load_from_gguf(&write(header, stored(&t), false), &host()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        for text in texts {
+            for (kind, prompt) in [(TextKind::Query, "qu"), (TextKind::Document, "d")] {
+                let mut ids = letters(&format!("{prompt}{text}"));
+                let cut = ids.len() > 9;
+                ids.truncate(9);
+                let rows = rows(&t, &ids);
+                let got = near(what, &e, text, kind, &if t.x.causal { mean(&rows) } else { rows[0].clone() });
+                assert_eq!((got.tokens, got.truncated), (ids.len(), cut), "{what}, {text}");
+            }
+        }
+        for (header, key) in [
+            (spoken(t.header()).kv_str("search.normalize", "false"), "search.normalize"),
+            (spoken(t.header()).kv_u32("search.max_tokens", 0), "search.max_tokens"),
+            (spoken(t.header()).kv_u32("search.prompt.query", 1), "search.prompt.query"),
+            (spoken(t.header()).kv_u32(&k("pooling_type"), 4), "pooling type 4"),
+        ] {
+            let e = Embedder::load_from_gguf(&write(header, stored(&t), false), &host()).err().expect("refused").to_string();
+            assert!(e.contains(key), "{what}: {e}");
+        }
+    }
+}
+
+/// A reranker's GGUF gives the score its numbers say: the prompt of its
+/// template, the last token's row, the rows of its head and their bias, the
+/// share of `yes` wherever that row stands. Documents of other lengths beside
+/// it change nothing, and one too long loses its own tail only.
+#[test]
+fn a_rerankers_file_is_what_its_numbers_and_its_header_say() {
+    use crate::rerank::Reranker;
+    let _path = steady();
+    let h = super::toys::HIDDEN;
+    let rows = spread(3 * h, 9);
+    let bias = [0.25f32, -0.5, 0.125];
+    let with_head = |t: &Toy, labels: usize, bias: Option<&[f32]>| {
+        let mut all = stored(t);
+        // As a file that kept the language model's own head, too.
+        all.push(("cls.output.weight".into(), vec![h as u64, labels as u64], rows[..labels * h].to_vec()));
+        if let Some(b) = bias {
+            all.push(("cls.output.bias".into(), vec![labels as u64], b[..labels].to_vec()));
+        }
+        all
+    };
+    let header = |t: &Toy, labels: &[&str]| {
+        let k = |s: &str| format!("{}.{s}", t.arch);
+        spoken(t.header()).kv_u32(&k("pooling_type"), 4).kv_str_array(&k("classifier.output_labels"), labels)
+    };
+    let asked = |g: crate::gguf::tests::TestGguf| g.kv_str("tokenizer.chat_template.rerank", "ab{query}c{document}de").kv_str("search.instruction", "ab");
+    let docs = ["hgfedc", "b", "zyxwvutsrqponmlkj", "ca"];
+    let score = |t: &Toy, prompt: &str, labels: usize, yes: usize, bias: Option<&[f32]>| -> f64 {
+        let last = decoder_by_hand(t, &letters(prompt)).pop().unwrap();
+        let of = |l: usize| rows[l * h..][..h].iter().zip(&last).map(|(w, x)| f64::from(*w) * x).sum::<f64>() + bias.map_or(0.0, |b| f64::from(b[l]));
+        if labels == 1 {
+            return 1.0 / (1.0 + (-of(0)).exp());
+        }
+        of(yes).exp() / (0..labels).map(|l| of(l).exp()).sum::<f64>()
+    };
+    let mut untied = Toy::tied();
+    untied.x.output = Output::Head;
+    for (what, t) in [("all on", Toy::ungated(4)), ("two on", Toy::ungated(2)), ("gated", Toy::tied()), ("with an unread head", untied)] {
+        for (names, yes, bias) in [(&["yes", "no"][..], 0, None), (&["no", "yes"], 1, Some(&bias[..])), (&["maybe", "no", "yes"], 2, Some(&bias[..])), (&["relevant"], 0, None)] {
+            let n = names.len();
+            let path = write(asked(header(&t, names)), with_head(&t, n, bias), false);
+            let r = Reranker::load_from_gguf(&path, &host()).unwrap_or_else(|e| panic!("{what}, {names:?}: {e}"));
+            assert_eq!(r.default_instruction(), Some("ab"));
+            let ranked = pollster::block_on(r.rank("qr", &docs, None, &host(), |_| std::ops::ControlFlow::Continue(()))).unwrap();
+            assert!(ranked.windows(2).all(|w| w[0].relevance >= w[1].relevance) && ranked.len() == docs.len());
+            for s in ranked {
+                let prompt = format!("abqrc{}de", docs[s.index]);
+                let want = score(&t, &prompt, n, yes, bias);
+                assert!((f64::from(s.relevance) - want).abs() < 1e-4, "{what}, {names:?}, {}: {} for {want}", docs[s.index], s.relevance);
+                assert_eq!(s.tokens, prompt.len());
+            }
+            // A caller's own instruction takes the place of the file's.
+            let (got, _) = pollster::block_on(r.score("qr", "b", Some("xyz"), &host())).unwrap();
+            assert!((f64::from(got) - score(&t, "xyzqrcbde", n, yes, bias)).abs() < 1e-4, "{what}");
+        }
+    }
+    let t = Toy::ungated(2);
+    let short = write(asked(header(&t, &["yes", "no"])).kv_u32("search.max_tokens", 22), with_head(&t, 2, None), false);
+    let r = Reranker::load_from_gguf(&short, &host()).unwrap();
+    let (ids, cut) = r.prompt_ids("qr", "zyxwvutsrqponmlkjihg", None).unwrap();
+    assert!(cut && r.max_tokens() == 22);
+    assert_eq!(ids, letters("abqrczyxwvutsrqponmlde"));
+    assert!(r.prompt_ids(&"q".repeat(40), "b", None).is_ok_and(|(ids, cut)| cut && ids.len() == 22 && ids.ends_with(&letters("de"))));
+    // What is missing or wrong is named; a dense file is dense first.
+    let why = |g, tensors| Reranker::load_from_gguf(&write(g, tensors, false), &host()).err().expect("refused").to_string();
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    let whole = || with_head(&t, 2, None);
+    for (e, says) in [
+        (why(asked(spoken(t.header())), stored(&t)), "pooling_type"),
+        (why(asked(header(&t, &["yes", "no"])), stored(&t)), "cls.output.weight"),
+        (why(asked(header(&t, &["yes"])), whole()), "output_labels"),
+        (why(asked(header(&t, &["good", "bad"])), whole()), "output_labels"),
+        (why(asked(spoken(t.header()).kv_u32(&k("pooling_type"), 4)), whole()), "output_labels"),
+        (why(header(&t, &["yes", "no"]), whole()), "tokenizer.chat_template.rerank"),
+        (why(header(&t, &["yes", "no"]).kv_str("tokenizer.chat_template.rerank", "{query}"), whole()), "{document}"),
+        (why(asked(header(&uneven_encoder(4), &["yes", "no"])), with_head(&uneven_encoder(4), 2, None)), "causal"),
+    ] {
+        assert!(e.contains(says), "{says}: {e}");
+    }
+    let mut dense = Toy::plain().dense();
+    dense.arch = "qwen3";
+    not_split(&why(asked(header(&dense, &["yes", "no"])), with_head(&dense, 2, None)));
+    not_split(&why(spoken(dense.header()), stored(&dense)));
+    // Nobody talks to one: it has no head to answer with. Rows that rank in
+    // a file that does not say so are nobody's.
+    let g = load(&short);
+    assert!(g.nodes.iter().all(|n| !matches!(n.block, super::ir::Block::Head(_))));
+    assert!(refused(spoken(t.header()), whole()).contains("cls.output.weight"));
+}
+
+/// A checkpoint pooled without a head of its own says that none is tied, and
+/// that is no fault; asked for answers it is one.
+#[test]
+fn an_embedder_without_its_untied_head_loads() {
+    let _path = steady();
+    let mut t = Toy::plain();
+    t.arch = "qwen3";
+    for l in &mut t.x.layers {
+        l.mixer = Toy::tied().x.layers[0].mixer;
+    }
+    let headless: Vec<_> = stored(&t).into_iter().filter(|(n, ..)| n != "output.weight").collect();
+    let dir = checkpoint_of(&t, headless.clone(), &config(&t, r#", "architectures": ["Qwen3Model"], "tie_word_embeddings": false"#));
+    let of = |g: &Graph| values(super::pool::pooled(g, &IDS, crate::embed::Pooling::LastToken, &host()));
+    let want = of(&t.graph(&host()));
+    near("a directory", &want, &of(&onboard_trunk(&dir, &host()).unwrap()));
+    assert!(onboard_dir(&dir, &host()).err().expect("no head").to_string().contains("not tied"));
+    near("a GGUF", &want, &of(&super::trunk_of(&GgufFile::open(&write(t.header(), headless, false)).unwrap(), &host()).unwrap()));
+}
+
+/// The tokenizers of the published search models, written with the keys a
+/// converter writes, give the ids of their own `tokenizer.json`; and a
+/// reranker's prompt, whole or cut, is the ids of its pieces.
+#[test]
+#[ignore = "needs MUMMU_SEARCH_MODELS, a folder of the search models' directories"]
+fn real_search_tokenizers_are_the_same_from_a_gguf() {
+    let root = std::path::PathBuf::from(std::env::var_os("MUMMU_SEARCH_MODELS").expect("MUMMU_SEARCH_MODELS"));
+    let texts = ["Hello, world!", "  two  spaces\n\nand lines\t1234", "naïve café 東京 😀 don't", "<think>\n\n</think>\n\n", "a<|im_end|> b", "Instruct: Find it\nQuery: What is X?", &crate::rerank::prompt("Find it", "What is X?", "X is Y. ")];
+    for name in ["all-MiniLM-L6-v2", "harrier-oss-v1-0.6b", "Qwen3-Reranker-0.6B", "Qwen3-Reranker-4B"] {
+        let path = root.join(name).join("tokenizer.json");
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let bert = json["model"]["type"] == "WordPiece";
+        let mut tokens: std::collections::BTreeMap<u64, (String, i32)> = json["model"]["vocab"].as_object().unwrap().iter().map(|(t, id)| (id.as_u64().unwrap(), (t.clone(), 1))).collect();
+        for (t, _) in tokens.values_mut().filter(|_| bert) {
+            *t = t.strip_prefix("##").map_or_else(|| format!("\u{2581}{t}"), str::to_owned);
+        }
+        for a in json["added_tokens"].as_array().unwrap() {
+            tokens.insert(a["id"].as_u64().unwrap(), (a["content"].as_str().unwrap().into(), if a["special"] == true { 3 } else { 4 }));
+        }
+        assert_eq!(*tokens.keys().last().unwrap() as usize + 1, tokens.len(), "{name}: no gaps");
+        let (words, types): (Vec<&str>, Vec<i32>) = tokens.values().map(|(t, k)| (t.as_str(), *k)).unzip();
+        let mut g = crate::gguf::tests::TestGguf::new().kv_str("general.architecture", "x").kv_str_array("tokenizer.ggml.tokens", &words).kv_i32_array("tokenizer.ggml.token_type", &types);
+        g = if bert {
+            g.kv_str("tokenizer.ggml.model", "bert").kv_u32("tokenizer.ggml.unknown_token_id", 100).kv_u32("tokenizer.ggml.bos_token_id", 101).kv_u32("tokenizer.ggml.seperator_token_id", 102)
+        } else {
+            let merges: Vec<String> = json["model"]["merges"].as_array().unwrap().iter().map(|m| m.as_array().map_or_else(|| m.as_str().unwrap().to_owned(), |m| format!("{} {}", m[0].as_str().unwrap(), m[1].as_str().unwrap()))).collect();
+            // What the file's own template puts at the end, if anything.
+            let end = json["post_processor"]["processors"].as_array().and_then(|p| p.iter().find_map(|p| p["special_tokens"].as_object()?.values().next()?["ids"][0].as_u64()));
+            g.kv_str("tokenizer.ggml.model", "gpt2")
+                .kv_str("tokenizer.ggml.pre", "qwen2")
+                .kv_str_array("tokenizer.ggml.merges", &merges.iter().map(String::as_str).collect::<Vec<_>>())
+                .kv_bool("tokenizer.ggml.add_eos_token", end.is_some())
+                .kv_u32("tokenizer.ggml.eos_token_id", u32::try_from(end.unwrap_or(151_645)).unwrap())
+        };
+        let file = write(g, [], false);
+        let ours = crate::tokenizer::tokenizer_from_gguf(&GgufFile::open(&file).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut own = tokenizers::Tokenizer::from_file(&path).unwrap();
+        own.with_padding(None).with_truncation(None).unwrap();
+        for text in texts {
+            for around in [true, false] {
+                let ids = |t: &tokenizers::Tokenizer| t.encode(text, around).unwrap().get_ids().to_vec();
+                assert_eq!(ids(&ours), ids(&own), "{name}: {text:?} {around}");
+            }
+        }
+        // Cut apart where a long document is, the prompt's ids are the same.
+        if !bert {
+            let whole = own.encode(texts[6], false).unwrap().get_ids().to_vec();
+            let at = texts[6].rfind("<|im_end|>").unwrap();
+            let parts = [&texts[6][..at], &texts[6][at..]].map(|t| own.encode(t, false).unwrap().get_ids().to_vec()).concat();
+            assert_eq!(whole, parts, "{name}");
+        }
     }
 }

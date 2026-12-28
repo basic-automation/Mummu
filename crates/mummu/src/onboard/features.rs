@@ -286,7 +286,7 @@ pub enum Output {
     Head,
     /// The token table again.
     Tied,
-    /// Nothing: an encoder, up to the final norm.
+    /// Nothing: an encoder or a reranker, up to the final norm.
     Hidden,
 }
 
@@ -910,7 +910,10 @@ impl Features {
         // table's.
         let odd = positions.is_none() && names.index.contains_key("token_embd_norm.weight");
         let out_norm = (!post).then_some(if odd { "token_embd_norm.weight" } else { "output_norm.weight" });
-        let output = if names.index.contains_key("output.weight") {
+        // Ranked by rows of their own (llama.cpp's pooling type 4): no head.
+        let output = if m.get("pooling_type").and_then(uint) == Some(4) {
+            Output::Hidden
+        } else if names.index.contains_key("output.weight") {
             Output::Head
         } else if causal {
             Output::Tied
@@ -1314,7 +1317,8 @@ impl Features {
                         && self.layers.get(l).is_some_and(|x| matches!(x.mixer, Mixer::Attention(Attention { lender: Some(_), .. })))
                 })
                 && !field(name).is_some_and(|(l, field)| l > trunk && l < trunk + self.drafts && spare.contains(field))
-                    && !(self.output == Output::Hidden && *name == "output.weight")
+                    // Who asks for no head reads the ranking rows, if any.
+                    && !(self.output == Output::Hidden && ["output.weight", "cls.output.weight", "cls.output.bias"].contains(&name.as_ref()))
                 && !(self.draft.is_none() && field(name).is_some_and(|(l, _)| l >= trunk && l < trunk + self.drafts))
         });
         match unknown {

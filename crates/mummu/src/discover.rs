@@ -224,11 +224,17 @@ fn gguf(path: &Path) -> Result<(Architecture, FileFacts), String> {
         ..TokenizerConfig::default()
     };
     let pooling = f.get(&format!("{arch}.pooling_type")).and_then(GgufValue::as_u64);
-    let named = [text("general.name"), text("general.basename"), words.chat_template.as_deref()].into_iter().flatten().any(ranks);
     let architecture = match pooling {
-        _ if named => return Err("a reranker is served from its safetensors checkpoint, not from a GGUF".into()),
-        Some(4) => return Err("a reranker is served from its safetensors checkpoint, not from a GGUF".into()),
-        Some(1..) => Architecture::Embedder,
+        Some(4) => {
+            crate::rerank::Ranking::of(&f)?;
+            Architecture::Qwen3Rerank
+        }
+        // Its template asks the question, and it has no rows to answer with.
+        _ if words.chat_template.as_deref().is_some_and(ranks) => return Err(format!("a reranker's file needs {arch}.pooling_type 4 (rank) and its head's rows as 'cls.output.weight'")),
+        Some(1..) => {
+            crate::embed::SentenceConfig::from_gguf(&f)?;
+            Architecture::Embedder
+        }
         _ if !generative => Architecture::Embedder,
         _ => Architecture::generating(&arch),
     };
@@ -276,9 +282,11 @@ fn checkpoint(dir: &Path) -> Result<(Architecture, FileFacts), String> {
     let f = crate::onboard::hf::open(dir, !retrieval && class.ends_with("ForCausalLM")).map_err(|e| e.to_string())?;
     let arch = f.architecture().unwrap_or_default().to_owned();
     let generative = network(&f)?;
+    // It says it has a head of its own, and brings none: it is pooled.
+    let headless = config.get("tie_word_embeddings").and_then(serde_json::Value::as_bool) == Some(false) && f.tensor("output.weight").is_none();
     let architecture = if scores || named {
         Architecture::Qwen3Rerank
-    } else if sentence || !generative {
+    } else if sentence || !generative || headless {
         Architecture::Embedder
     } else {
         Architecture::generating(&arch)
@@ -491,10 +499,21 @@ mod tests {
         let root = Root::new("pool");
         root.put("e", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 3)));
         assert_eq!(root.find("e").unwrap().task(), crate::registry::Task::Embed);
+        // Ranked, without the rows that rank; asked a reranker's question,
+        // and not said to rank.
         root.put("r", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 4)));
-        root.put("n", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_str("general.name", "Some Reranker")));
+        let mut asked = Toy::plain();
+        asked.arch = "qwen3";
+        let made = asked.weights(&crate::backend::cpu_device());
+        let tensors = asked.x.tensors().into_iter().map(|w| made.stored(&w.name).map(|(d, v)| (w.name, d, v)).unwrap());
+        root.put("n", "m.gguf", &write(spoken(asked.header()).kv_str("tokenizer.chat_template", "Judge whether the Document fits"), tensors, false));
         for name in ["r", "n"] {
-            assert!(root.find(name).is_none() && root.why(name).contains("reranker"), "{name}");
+            assert!(root.find(name).is_none() && root.why(name).contains("cls.output.weight"), "{name}: {}", root.why(name));
         }
+        // What a model is called decides nothing.
+        root.put("c", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_str("general.name", "Some Reranker")));
+        assert_eq!(root.find("c").unwrap().task(), crate::registry::Task::Generate);
+        root.put("bad", "m.gguf", &file(Toy::plain(), "qwen3", |g| g.kv_u32("qwen3.pooling_type", 3).kv_str("search.normalize", "no")));
+        assert!(root.why("bad").contains("search.normalize"), "{}", root.why("bad"));
     }
 }
