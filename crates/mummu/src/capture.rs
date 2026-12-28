@@ -269,6 +269,34 @@ pub(crate) fn index(v: impl TryInto<i32>) -> i32 {
 pub(crate) type Step<'a> = Box<dyn FnMut() -> Tensor<2> + Send + 'a>;
 type Graphs<'a> = HashMap<usize, burn::tensor::Graph<Tensor<2>, Step<'a>>>;
 
+/// Ends the recording `device`'s stream is in when the step panics.
+struct Open<'a>(&'a Device);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        use burn::backend::{Backend, Dispatch};
+        if !std::thread::panicking() {
+            return;
+        }
+        let d = self.0.as_dispatch();
+        // Not open yet: it was only prepared, which takes a start to undo.
+        if Dispatch::graph_stop_capture(d).is_err() && Dispatch::graph_start_capture(d).is_ok() {
+            let _ = Dispatch::graph_stop_capture(d);
+        }
+        // What the refused work left behind is reported here, not to the
+        // next step.
+        let _ = Dispatch::sync(d);
+    }
+}
+
+/// [`burn::tensor::capture`], which leaves the stream recording when `step`
+/// panics: every later upload and read of the device then fails. The panic
+/// goes on to the caller, the device is as before.
+pub(crate) fn record<T, F: FnMut() -> T>(device: &Device, step: F) -> burn::tensor::Graph<T, F> {
+    let _open = Open(device);
+    burn::tensor::capture(device, step)
+}
+
 /// How many times a step runs uncaptured before it is recorded: the first
 /// run compiles, autotunes and builds the fused kernels, the second takes the
 /// cached fused path.
@@ -292,7 +320,7 @@ fn capture_step<'a>(
         crate::onboard::place::landed(device);
         drop(out);
     }
-    let graph = burn::tensor::capture(device, step);
+    let graph = record(device, step);
     crate::onboard::place::landed(device);
     graph
 }

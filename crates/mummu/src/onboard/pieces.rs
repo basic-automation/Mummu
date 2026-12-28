@@ -230,9 +230,12 @@ fn identity(g: &Graph) -> (usize, u64, usize) {
     (std::ptr::from_ref(g) as usize, moves, first.map_or(0, |r| r.pool.top_k(r.way().top_k)))
 }
 
-/// Are the experts every token of `r` runs on `device`?
+/// Is all that every token of `r` runs on `device`: its experts with a gate
+/// and without one, and its bias?
 pub(super) fn always_on(r: &ExpertLayer, device: &Device) -> bool {
     r.pool.always(r.layer).iter().all(|a| a.on(device))
+        && r.pool.plain_always(r.layer).iter().all(|x| x.resident_on(device))
+        && r.pool.bias(r.layer).is_none_or(|b| b.device() == *device)
 }
 
 fn kinds(g: &Graph, device: &Device, sparse: bool) -> Vec<Kind> {
@@ -300,7 +303,7 @@ fn settled<T: 'static>(device: &Device, mut f: Box<dyn FnMut() -> T + Send>) -> 
         super::place::landed(device);
         drop(out);
     }
-    let mut r = burn::tensor::capture(device, f);
+    let mut r = crate::capture::record(device, f);
     // Nothing is replayed over memory the device could not give.
     super::place::landed(device);
     // SAFETY: everything the closure read a moment ago is still there.
@@ -968,5 +971,45 @@ mod tests {
         let last = calls.load(Ordering::Relaxed) as f32;
         let got = r.output().clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap();
         assert!(got.iter().all(|v| *v == last), "{last} expected, {:?}", &got[..4]);
+    }
+
+    /// A step that fails while it is recorded, or while it is run before
+    /// that, takes only itself down: the device runs, reads back and records
+    /// what comes next.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_a_failed_recording_leaves_the_device_usable() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let device = crate::backend::cuda_device();
+        let read = |t: Tensor<1>| t.into_data().convert::<f32>().try_into_vec::<f32>().expect("reads back");
+        let x = Tensor::<1>::ones([1024], (&device, burn::tensor::DType::F32));
+        // Two runs settle it, three warm it up, the sixth is recorded.
+        for fails_at in [4u32, 6] {
+            for reads in [false, true] {
+                let (mut n, y) = (0u32, x.clone());
+                let made = catch_unwind(AssertUnwindSafe(|| {
+                    settled(&device, Box::new(move || {
+                        n += 1;
+                        let z = y.clone().mul_scalar(3.0);
+                        if n == fails_at {
+                            if reads {
+                                // What a host's part in the step does.
+                                let _ = z.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("read in a recording");
+                            }
+                            panic!("a step that fails");
+                        }
+                        z
+                    }))
+                }));
+                assert!(made.is_err(), "run {fails_at} failed");
+                let up = Tensor::<1>::from_data(burn::tensor::TensorData::new(vec![2f32; 1024], [1024]), (&device, burn::tensor::DType::F32));
+                assert!(read(up + x.clone()).iter().all(|v| *v == 3.0), "an ordinary step");
+                let y = x.clone();
+                let r = settled(&device, Box::new(move || y.clone().mul_scalar(5.0)));
+                assert!(r.is_hardware(), "recorded on the card");
+                assert!(read(r.output().clone()).iter().all(|v| *v == 5.0));
+            }
+        }
     }
 }

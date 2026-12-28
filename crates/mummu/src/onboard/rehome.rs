@@ -23,7 +23,7 @@ use burn::tensor::{DType, Device, Tensor};
 
 use super::ir::{Block, By, ExpertLayer, Graph, Head, MtpInput, PleNode, RouteLayer, Routed};
 use super::source::Sources;
-use crate::nn::{AlwaysOn, ExpertPool};
+use crate::nn::{AlwaysOn, ExpertExec, ExpertPool};
 use crate::nn::kquant::{self, SiteGuard};
 use crate::quant::SchemeExt;
 
@@ -41,8 +41,29 @@ pub struct Part {
 /// What a part's nodes held before [`send`].
 enum Home {
     Block(usize, Block),
-    /// The always-on experts of a pool row ([`crate::nn::ExpertPool::always`]).
-    Row(usize, Vec<AlwaysOn>),
+    /// What every token of a pool row runs.
+    Row(usize, Always),
+}
+
+/// What every token of a pool row runs: its experts with a gate
+/// ([`ExpertPool::always`]), those without ([`ExpertPool::plain_always`]) and
+/// its bias.
+struct Always {
+    gated: Vec<AlwaysOn>,
+    plain: Vec<Arc<dyn ExpertExec>>,
+    bias: Option<Tensor<1>>,
+}
+
+impl Always {
+    fn of(pool: &ExpertPool, l: usize) -> Self {
+        Self { gated: pool.always(l), plain: pool.plain_always(l), bias: pool.bias(l) }
+    }
+
+    fn set(self, pool: &ExpertPool, l: usize) {
+        pool.set_always(l, self.gated);
+        pool.set_plain_always(l, self.plain);
+        pool.set_bias(l, self.bias);
+    }
 }
 
 /// A part that is away: its home, and the device sites that go with it.
@@ -173,6 +194,10 @@ pub fn bytes_at(g: &Graph, part: &Part, device: &Device, rank: u16) -> u64 {
     let mut s = Size { bytes: 0, float, sources: g.sources.as_deref(), rank, device };
     for i in part.nodes.clone().chain(part.table) {
         visit(&g.nodes[i].block, &mut s);
+        if let Block::Experts(p) = &g.nodes[i].block {
+            s.bytes += p.pool.plain_always(p.layer).iter().map(|x| x.device_bytes()).sum::<u64>();
+            s.bytes += p.pool.bias(p.layer).map_or(0, |b| b.dims()[0] as u64 * float);
+        }
     }
     s.bytes
 }
@@ -314,7 +339,7 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut m = Send { to, sites: SiteGuard::default(), copies, failed: None };
         let mut new: Vec<(usize, Block)> = Vec::new();
-        let mut rows: Vec<(usize, Vec<AlwaysOn>)> = Vec::new();
+        let mut rows: Vec<(usize, Always)> = Vec::new();
         for i in part.nodes.clone().chain(part.table) {
             // A tied table inside the part's own run stays with the head's part.
             if part.table != Some(i) && matches!(g.nodes[i].block, Block::Embed(_)) && tied(g) {
@@ -323,11 +348,17 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
             if let Some(b) = moved(&g.nodes[i].block, &mut m) {
                 new.push((i, b));
             }
+            // One layer run at several passes is there after the first.
             if let Block::Experts(p) = &g.nodes[i].block
-                && p.pool.has_always(p.layer)
+                && rows.iter().all(|(l, _)| *l != p.layer)
             {
-                debug_assert!(rows.is_empty(), "one pool row a part");
-                rows.push((p.layer, p.pool.always(p.layer).iter().map(|a| a.map(&mut m)).collect::<Vec<_>>()));
+                let home = Always::of(&p.pool, p.layer);
+                let there = Always {
+                    gated: home.gated.iter().map(|a| a.map(&mut m)).collect(),
+                    plain: home.plain.iter().map(|x| if x.resident_on(to) { Ok(Arc::clone(x)) } else { x.copy_to(to).ok_or("an expert every token runs did not land on the device") }).collect::<Result<_, _>>()?,
+                    bias: home.bias.map(|b| crate::backend::persistent(to, move || float_on(b, to))),
+                };
+                rows.push((p.layer, there));
             }
         }
         if let Some(e) = m.failed.take() {
@@ -345,8 +376,8 @@ pub fn send(g: &mut Graph, part: &Part, to: &Device, copies: &mut Copies) -> Res
     let mut home = Vec::new();
     for (l, w) in rows {
         let pool = pool_at(g, part).expect("the row came from it");
-        home.push(Home::Row(l, pool.always(l)));
-        pool.set_always(l, w);
+        home.push(Home::Row(l, Always::of(&pool, l)));
+        w.set(&pool, l);
     }
     for (i, b) in new {
         home.push(Home::Block(i, std::mem::replace(&mut g.nodes[i].block, b)));
@@ -363,7 +394,7 @@ pub fn recall(g: &mut Graph, part: &Part, away: Away) {
             Home::Block(i, b) => g.nodes[i].block = b,
             Home::Row(l, w) => {
                 if let Some(pool) = pool_at(g, part) {
-                    pool.set_always(l, w);
+                    w.set(&pool, l);
                 }
             }
         }
