@@ -33,9 +33,8 @@ use super::kernels::PackedQ4;
 /// No, unless a test or a measurement [`enable`]s it. A twin is not the weight
 /// it stands for: its scales run along K, the weight's along N, so its values
 /// are another 4-bit rounding. On the same activations that moved answers by
-/// 2 nats (`OLMoE`) to 12.5 (LFM2.5) from the stored weight's, and on every
-/// model tried about twice as far from the file's (KL 0.29 against 0.15, 1.27
-/// against 0.64). It is faster, which no choice of auto's may buy with that.
+/// 4 nats (`OLMoE`) to 12.5 (LFM2.5) from the stored weight's, about
+/// twice as far from the file's (KL 0.27 against 0.12, 1.27 against 0.64). It is faster, which no choice of auto's may buy with that.
 #[must_use]
 pub fn enabled() -> bool {
     ON.load(std::sync::atomic::Ordering::Relaxed)
