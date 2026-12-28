@@ -393,7 +393,7 @@ fn int_kernel<O: Float>(
                 for h in 0..2usize {
                     let row = comptime!(at + (2 * a + h) * words);
                     d[h] = 1.0f32;
-                    if comptime!(c != 3) {
+                    if comptime!(c < 3) {
                         d[h] = f32::reinterpret(raw[row]);
                     }
                     if comptime!(c < 2) {

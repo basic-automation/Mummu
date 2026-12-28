@@ -545,7 +545,7 @@ mod cube_impl {
         }
     }
 
-    /// Where a lane's two runs of 4 values start in a block (`Q8_0`: one).
+    /// Where a lane's two runs of 4 values start in a block (of 32: one).
     #[cube]
     fn starts(t: usize, #[comptime] code: u32) -> (usize, usize) {
         let mut a = 4 * t;
@@ -620,8 +620,10 @@ mod cube_impl {
             }
             high = raw[at + 5] >> (2 * (u / 8));
         } else {
-            by[0usize] = d * 256.0f32;
-            less[0usize] = d * 384.0f32;
+            // Whole numbers from `-levels / 2` on.
+            let levels = comptime!(if code == 3 { 256.0f32 } else if code == 4 { 16.0f32 } else { 32.0f32 });
+            by[0usize] = d * levels;
+            less[0usize] = d * comptime!(if code == 3 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
         }
         let mut acc = 0.0f32;
         #[unroll]
@@ -639,6 +641,12 @@ mod cube_impl {
                 } else if comptime!(code == 2) {
                     bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17u32) & 0x001E_0000) | ONE;
                     bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21u32) & 0x0060_0000;
+                } else if comptime!(code == 4) {
+                    // `v + 8` in 4 bits.
+                    bits = (shifted(q ^ 0x0808_0808, comptime!((8 * i) as u32), 19u32) & 0x0078_0000) | ONE;
+                } else if comptime!(code == 5) {
+                    // `v + 16` in 5 bits.
+                    bits = (shifted(q ^ 0x1010_1010, comptime!((8 * i) as u32), 18u32) & 0x007C_0000) | ONE;
                 } else {
                     // `v + 128` in 8 bits.
                     bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15u32) & 0x007F_8000) | ONE;
@@ -717,14 +725,14 @@ mod cube_impl {
         #[comptime] tail: bool,
     ) {
         let bv = comptime!(block_values(codes[0]));
-        let nv = comptime!(if codes[0] == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if codes[0] >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let t = usize::cast_from(UNIT_POS_X) % lpb;
         let steps = comptime!(un as usize);
         // A second kind with its values elsewhere reads `x` for itself.
         let sets = comptime!(if two && !alike(codes[0], codes[1]) { 2usize } else { 1usize });
-        let all = comptime!(un as usize * if codes[0] == 3 { 4usize } else { 8usize });
+        let all = comptime!(un as usize * if codes[0] >= 3 { 4usize } else { 8usize });
         let mut raw = Array::<u32>::new(comptime!(2 * un as usize * RAW));
         let mut xs = Array::<f32>::new(comptime!(sets * all));
         let mut gs = Array::<f32>::new(comptime!(sets * all));
@@ -797,8 +805,8 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let un = comptime!(unroll as usize);
         let nb = usize::cast_from(inp) / comptime!(block_values(codes[0]));
         let rows_w = (row * usize::cast_from(pitch.0), row * usize::cast_from(pitch.1));
@@ -858,7 +866,7 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        if comptime!(!two || (codes[0] == 3) == (codes[1] == 3)) {
+        if comptime!(!two || (codes[0] >= 3) == (codes[1] >= 3)) {
             dots::<N>(w, w2, x, gamma, row, 0usize, inp, pitch, 1.0f32, acc, sq, codes, two, unroll, norm);
         } else {
             let mut other = Array::<f32>::new(1usize);
