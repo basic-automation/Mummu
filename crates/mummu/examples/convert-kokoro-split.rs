@@ -4,9 +4,11 @@
 //! Writes the groups as i32 (each traced site's row, concatenated; -1 =
 //! always on) and `<out.bin>.json` with the sites' names and widths.
 //! Sentences: the golden set (`ids.txt`, text from Whisper's transcript of
-//! the reference audio), Kokoro's tuning sample and the speech eval set.
-//! Env: `KOKORO_PTH`, `KOKORO_VOICE`, `KOKORO_GOLDEN`, `WHISPER` (checkpoint
-//! dir), `LIMIT` (sentences), `ANGLES`, `LEARN`, `NOGRAD`.
+//! the reference audio), Kokoro's tuning sample, the speech eval set and
+//! `KOKORO_TEXT` (`text\tids` lines from `tools/kokoro-g2p`: LibriSpeech
+//! transcripts and MMLU/ARC question stems, phonemized by Tang's front end).
+//! Env: `KOKORO_PTH`, `KOKORO_VOICE`, `KOKORO_GOLDEN`, `KOKORO_TEXT`,
+//! `WHISPER` (checkpoint dir), `LIMIT` (sentences), `ANGLES`, `LEARN`, `NOGRAD`.
 use std::path::{Path, PathBuf};
 
 use burn::tensor::{Tensor, TensorData};
@@ -62,6 +64,15 @@ fn main() {
             sentences.push(Sentence { ids: ids(line), text: text.to_string() });
         }
     }
+    let more = env("KOKORO_TEXT", &format!("{K}/scratch/kokoro-g2p/sentences.tsv"));
+    if more.as_os_str() != "none" {
+        for l in std::fs::read_to_string(&more).unwrap_or_else(|e| panic!("{}: {e}", more.display())).lines() {
+            if let Some((text, line)) = l.split_once('\t') {
+                sentences.push(Sentence { ids: ids(line), text: text.to_string() });
+            }
+        }
+    }
+    eprintln!("{} sentences, every fourth held out", sentences.len());
     if let Ok(n) = std::env::var("LIMIT") {
         sentences.truncate(n.parse().unwrap());
     }
