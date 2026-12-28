@@ -1534,7 +1534,8 @@ mod flex_impl {
             // quantization grid (groups along K), so it engages only for
             // Q4S — repacking a Q8S slab through a 4-bit grid would throw
             // away real precision — and only while K divides the group
-            // width. MUMMU_VNNI_GEMV=0 restores the i8 loop below.
+            // width. Off but for tests ([`crate::flex::registry::enabled`]): the
+            // stored weight's own values run in the i8 loop below.
             if twin_eligible(&w, k_len)
                 && let Some(packed) = crate::flex::registry::resolve(wq, scales, k_len, n)
             {
@@ -1863,22 +1864,11 @@ mod tests {
         }
     }
 
-    /// Serializes the flex-path tests: `force_disable` is process-global and
-    /// they set it in opposite directions.
-    use crate::flex::registry::TEST_LOCK as FLEX_PATH_LOCK;
-
-    /// Restores the packed host path on drop, so a failing assert cannot
-    /// leave the process with the fast path disabled for other tests.
-    struct RestoreFastPath;
-    impl Drop for RestoreFastPath {
-        fn drop(&mut self) {
-            crate::flex::registry::force_disable(false);
-        }
-    }
+    use crate::flex::registry::{TEST_LOCK as FLEX_PATH_LOCK, enabled_here};
 
     /// The baseline i8 GEMV against the dequantize-then-matmul reference on
     /// the host backend — same math, different summation order, so the bound
-    /// is tight. The VNNI twin is forced off: it computes on its own host
+    /// is tight. The VNNI twin is off: it computes on its own host
     /// quantization grid with quantized activations, which is gated by its
     /// own error-bound tests in `flex::kernels`, not by this one.
     #[test]
@@ -1886,8 +1876,6 @@ mod tests {
         let _serial = FLEX_PATH_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::flex::registry::force_disable(true);
-        let _restore = RestoreFastPath;
         let device = crate::backend::cpu_device();
         let (k, n) = (192, 160);
         let x = Tensor::<2>::random([1, k], Distribution::Uniform(-1.0, 1.0), &device);
@@ -1928,10 +1916,7 @@ mod tests {
     /// (wrong scales, a ghost weight, a dropped offset) lands at O(1).
     #[test]
     fn q4s_gemv_vnni_twin_is_deterministic_and_faithful() {
-        let _serial = FLEX_PATH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::flex::registry::force_disable(false);
+        let _twin = enabled_here();
         let device = crate::backend::cpu_device();
         let (k, n) = (256, 96);
         let mut rng = Rng(0);
@@ -2108,10 +2093,7 @@ mod tests {
     /// an execution change, not a numerics change.
     #[test]
     fn q4s_gemm_matches_stacked_gemvs_on_flex() {
-        let _serial = FLEX_PATH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::flex::registry::force_disable(false);
+        let _twin = enabled_here();
         let device = crate::backend::cpu_device();
         let (k, n, m) = (192, 96, 5);
         let x = Tensor::<2>::random([m, k], Distribution::Uniform(-1.0, 1.0), &device);
@@ -2149,10 +2131,7 @@ mod tests {
     /// by default: the gate must decline until serve opts in.
     #[test]
     fn bounded_head_scatter_matches_dense() {
-        let _serial = FLEX_PATH_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::flex::registry::force_disable(false);
+        let _twin = enabled_here();
         let device = crate::backend::cpu_device();
         let (k, vocab) = (128, 512);
         let x = Tensor::<2>::random([1, k], Distribution::Uniform(-1.0, 1.0), &device);
@@ -2180,15 +2159,13 @@ mod tests {
         assert_eq!(diff, 0.0, "full-coverage bounded head must equal dense");
     }
 
-    /// The GEMM also serves the i8 fallback (twin off): same equality, so
-    /// disabling the VNNI path never disables prefill batching.
+    /// The GEMM also serves the stored weight itself (twin off): same
+    /// equality.
     #[test]
     fn q4s_gemm_i8_fallback_matches_stacked_gemvs() {
         let _serial = FLEX_PATH_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::flex::registry::force_disable(true);
-        let _restore = RestoreFastPath;
         let device = crate::backend::cpu_device();
         let (k, n, m) = (128, 64, 3);
         let x = Tensor::<2>::random([m, k], Distribution::Uniform(-1.0, 1.0), &device);

@@ -10,8 +10,6 @@
 //!
 //! - `host-fused-gdn`: the fused host gated-delta-net middle vs the tensor
 //!   path (only offered when the graph has a delta-net block).
-//! - `host-twin-gemv`: the packed (VNNI / NEON) twin GEMV vs the plain i8
-//!   path.
 //! - `host-prefill-int`: whether a native k-quant site's multi-row
 //!   (prefill) product may run an activation-quantizing arm (the Q8_K
 //!   integer kernel or its panel GEMM) where that arm races faster, or must
@@ -59,7 +57,6 @@ pub const MICRO_BATCH_DEFAULT: usize = 512;
 #[derive(Debug)]
 pub struct Profile {
     no_gdn: AtomicBool,
-    no_twin: AtomicBool,
     sdot: AtomicBool,
     int_prefill: AtomicBool,
     micro_batch: AtomicUsize,
@@ -79,7 +76,6 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             no_gdn: AtomicBool::new(false),
-            no_twin: AtomicBool::new(false),
             sdot: AtomicBool::new(false),
             int_prefill: AtomicBool::new(false),
             micro_batch: AtomicUsize::new(MICRO_BATCH_DEFAULT),
@@ -219,12 +215,6 @@ pub fn gdn_on() -> bool {
     read(|p| !p.no_gdn.load(Ordering::Relaxed), true)
 }
 
-/// Does the running model keep the packed twin GEMV?
-#[must_use]
-pub fn twin_on() -> bool {
-    read(|p| !p.no_twin.load(Ordering::Relaxed), true)
-}
-
 /// May the running model's native k-quant prefill run an
 /// activation-quantizing arm (auto's judged pick; untuned: no, the exact
 /// f32-activation arm)?
@@ -318,13 +308,6 @@ pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-fused-gdn".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-twin-gemv` on `p`: 0 packed twin, 1 plain i8.
-#[must_use]
-pub fn twin_gemv_knob(p: &Arc<Profile>) -> Switch {
-    let p = Arc::clone(p);
-    (Knob { name: "host-twin-gemv".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_twin.store(s == 1, Ordering::Relaxed)))
-}
-
 /// `host-prefill-int` on `p`: 0 exact f32-activation prefill, 1 the
 /// timed race may pick the integer / panel arms.
 #[must_use]
@@ -399,7 +382,6 @@ pub fn host_knobs(p: &Arc<Profile>, device: &burn::tensor::Device, has_gdn: bool
     if has_gdn {
         v.push(fused_gdn_knob(p));
     }
-    v.push(twin_gemv_knob(p));
     v
 }
 
@@ -462,7 +444,6 @@ mod tests {
         let ok = |_| false;
         for (make, read) in [
             (fused_gdn_knob as fn(&Arc<Profile>) -> Switch, (|| usize::from(!gdn_on())) as fn() -> usize),
-            (twin_gemv_knob, || usize::from(!twin_on())),
             (conv_kernel_knob, || usize::from(conv_prefers_sdot())),
             (gpu_share_knob, || usize::from(gpu_share_on())),
         ] {
@@ -474,7 +455,7 @@ mod tests {
             assert_eq!(pick(probe(make, read, |s| if s == 1 { 8 } else { 20 }, |s| s == 1)), (0, 0));
         }
         // Nothing leaked to this thread or the process.
-        assert!(gdn_on() && twin_on() && !conv_prefers_sdot());
+        assert!(gdn_on() && !conv_prefers_sdot());
     }
 
     #[test]

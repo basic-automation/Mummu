@@ -4785,6 +4785,7 @@ mod knob_tests {
         assert!(names.contains(&"host-fused-gdn".to_string()));
         assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
         assert!(!names.contains(&"host-vnni-limit".to_string()), "no limit to what the packed kernels may round: they round twice");
+        assert!(!names.contains(&"host-twin-gemv".to_string()), "a twin is another rounding of the weight, not a kernel for it");
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
