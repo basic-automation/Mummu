@@ -570,6 +570,31 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     Some(y)
 }
 
+/// What every row runs beside a layer's experts, as one more row of units:
+/// `None` where its matrices are not file blocks on the host as they are.
+fn beside(a: &super::AlwaysOn) -> Option<PackedRow> {
+    if a.gate.is_some() {
+        return None;
+    }
+    let w = &a.weights;
+    let of = |p: &burn::module::Param<Tensor<2>>| kquant::site(&p.id)?.native_on_host().cloned().map(Mat::Blocks);
+    let gate = of(&w.gate)?;
+    let wide = gate.out();
+    PackedRow::new(Some(gate), of(&w.up)?, None, of(&w.down)?, &[wide], 1, w.act).ok()
+}
+
+impl PackedRow {
+    /// [`Self::run`] over one token, with what every token runs in the same
+    /// two parallel jobs. `None`: they do not go together, nothing ran.
+    pub(super) fn step_with(&self, always: &[super::AlwaysOn], x: &[f32], active: &[Routed<'_>]) -> Option<Vec<f32>> {
+        let always: Vec<PackedRow> = always.iter().map(beside).collect::<Option<_>>()?;
+        let (row, one) = ([0i32], [1f32]);
+        let mut parts: Vec<(&Self, Span<'_>)> = spans(active).into_iter().filter(|s| !self.units(&s.experts).is_empty()).map(|s| (self, s)).collect();
+        parts.extend(always.iter().map(|a| (a, Span { experts: 0..1, rows: &row, weights: vec![&one[..]] })));
+        step(&parts, x)
+    }
+}
+
 /// Expert `e` of a layer stored end to end: a unit of the pool that holds
 /// nothing of its own.
 pub struct PackedExpert {
@@ -809,6 +834,48 @@ pub(crate) mod tests {
     }
 
     /// Widths that the matrices do not have are refused.
+    /// One token through a layer of 16 experts and an always-on part, all on:
+    /// the two apart, both in one step, and the same units as one range.
+    #[test]
+    #[ignore = "times kernels"]
+    fn packed_all_on_costs_one_range() {
+        let (hidden, own, widths) = (1024usize, 768usize, [112usize; 16]);
+        let all: usize = widths.iter().sum();
+        let mat = |kind, out, inp| Mat::Blocks(KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).unwrap());
+        let row = |w: &[usize]| {
+            let wide = w.iter().map(|w| w.next_multiple_of(32)).sum();
+            let n = w.iter().sum();
+            PackedRow::new(Some(mat(Kind::Q4K, n, hidden)), mat(Kind::Q4K, n, hidden), None, mat(Kind::Q80, hidden, wide), w, 32, Activation::Silu).unwrap()
+        };
+        let (experts, always, one) = (row(&widths), row(&[own]), row(&[all + own]));
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        let (rows, w) = ([0i32], [1f32]);
+        let span = |n: usize| Span { experts: 0..n, rows: &rows, weights: vec![&w[..]; n] };
+        for threads in [1usize, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for team in [false, true] {
+                let mut times = [const { Vec::new() }; 3];
+                let mut all = || {
+                    for r in 0..1500 {
+                        for i in 0..3 {
+                            let way = (r + i) % 3;
+                            let t = std::time::Instant::now();
+                            match way {
+                                0 => { std::hint::black_box((step(&[(&experts, span(16))], &x), step(&[(&always, span(1))], &x))); }
+                                1 => { std::hint::black_box(step(&[(&experts, span(16)), (&always, span(1))], &x)); }
+                                _ => { std::hint::black_box(step(&[(&one, span(1))], &x)); }
+                            }
+                            times[way].push(t.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                };
+                pool.install(|| if team { crate::flex::team::scoped(&mut all) } else { all() });
+                let at = |q: usize| times.each_ref().map(|t| { let mut t = t[600..].to_vec(); t.sort_by(f64::total_cmp); t[t.len() * q / 100] });
+                println!("{threads} threads, team {team}: apart, together, one range: median {:.0?} us, best tenth {:.0?} us", at(50), at(10));
+            }
+        }
+    }
+
     #[test]
     fn packed_widths_must_fit() {
         let (q4, q8) = (Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q80));

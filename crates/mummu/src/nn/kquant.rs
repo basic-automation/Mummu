@@ -1858,6 +1858,11 @@ pub struct Site {
 }
 
 impl Site {
+    /// The file's blocks, where the site computes with them on the host.
+    pub(super) fn native_on_host(&self) -> Option<&KQuantWeight> {
+        (self.mode.load(Ordering::Relaxed) == NATIVE && crate::backend::is_flex(&self.device)).then_some(&self.w)
+    }
+
     /// `w` on the host as a site no param names: what runs through it takes
     /// the routes raced for its shape, and no precision knob reaches it.
     pub(super) fn unlisted(w: KQuantWeight) -> Self {
