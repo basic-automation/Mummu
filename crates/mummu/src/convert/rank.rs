@@ -22,6 +22,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub mod write;
+
 use burn::tensor::{Int, Tensor, TensorData};
 use serde_json::Value;
 use tokenizers::Tokenizer;
@@ -469,7 +471,11 @@ pub fn search_meta(dir: &Path, kind: Kind) -> Result<Vec<(String, crate::gguf::G
                 Pooling::Cls => 2,
                 Pooling::LastToken => 3,
             };
-            let mut v = vec![(format!("{arch}.pooling_type"), GgufValue::U32(p)), ("search.normalize".into(), GgufValue::Bool(s.normalize.unwrap_or(true))), ("search.max_tokens".into(), GgufValue::U32(max as u32))];
+            let mut v = vec![(format!("{arch}.pooling_type"), GgufValue::U32(p)), ("search.normalize".into(), GgufValue::Bool(s.normalize.unwrap_or(true)))];
+            // Only what the checkpoint says (sentence-transformers' max_seq_length); else the loader's own bound stands.
+            if let Some(m) = s.max_seq_length {
+                v.push(("search.max_tokens".into(), GgufValue::U32(m.min(max) as u32)));
+            }
             if !query_prompt.is_empty() {
                 v.push(("search.prompt.query".into(), GgufValue::Str(query_prompt)));
             }
@@ -568,6 +574,35 @@ mod tests {
             "rms_norm_eps": 1e-6, "rope_theta": 10000.0, "tie_word_embeddings": true, "hidden_act": "silu"
         });
         crate::convert::encoder::checkpoint(dir, &config, &ts);
+    }
+
+    /// A Qwen3 file every expert on gives the checkpoint back bit for bit, and runs as the whole model.
+    #[test]
+    fn qwen3_all_on_file_is_the_checkpoint() {
+        let root = std::env::temp_dir().join(format!("mummu-rank-write-{}", std::process::id()));
+        let dev = crate::backend::cpu_device();
+        tiny_qwen3(&root.join("src"));
+        let f = crate::onboard::hf::open(&root.join("src"), false).unwrap();
+        let group: Vec<Vec<i32>> = (0..2).map(|l| (0..24).map(|j| match (j * 7 + l * 3) % 8 { 0 => -1, 1 | 2 => 0, 3 => 1, 4..=6 => 2, _ => 3 }).collect()).collect();
+        let file = root.join("out/model.gguf");
+        write::write_file(&f, &group, 4, &[], Vec::new(), &file).unwrap();
+        let back = crate::gguf::GgufFile::open(&file).unwrap();
+        let (d, g) = write::dense_from_file(&back).unwrap();
+        assert_eq!(g, group);
+        for t in &f.tensors {
+            let want = f.read_tensor_f32(&t.name).unwrap();
+            let got = d.get(&t.name).map(|(_, v)| v.clone()).unwrap_or_else(|| back.read_tensor_f32(&t.name).unwrap());
+            assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()) && got.len() == want.len(), "{} differs", t.name);
+        }
+        let whole = Teacher::open(&f, &dev).unwrap();
+        let m = Teacher::open_over(&back, Some(&d), &dev).unwrap();
+        let moe = crate::convert::train::Moe::new(&m, &g, 4, 4, 1);
+        let ids = [1, 7, 3, 9, 4, 2, 30];
+        let a = host(whole.body(&ids_tensor(&ids, &dev), &mut ()));
+        let b = host(crate::convert::train::split_body(&m, &moe, &ids));
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "every expert on differs from whole by {worst}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The ranking gradients reach every layer's neurons, through a Qwen3

@@ -208,5 +208,5 @@ name = "convert-rank-judge"
 required-features = ["convert"]
 
 [[example]]
-name = "convert-encoder-write"
+name = "convert-search-write"
 required-features = ["convert"]

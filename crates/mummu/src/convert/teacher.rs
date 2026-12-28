@@ -19,8 +19,24 @@ use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation};
 
 use crate::gguf::{GgufFile, GgufValue};
 
+/// Where weights are read: a file, with some tensors given in place of its
+/// own (a converted file's feed-forward parts, rebuilt dense).
+struct Src<'a> {
+    f: &'a GgufFile,
+    over: Option<&'a super::kokoro::Dict>,
+}
+
 /// A weight by name, as f32 on `device`.
-fn weight<const D: usize>(f: &GgufFile, name: &str, device: &Device) -> Result<Tensor<D>, String> {
+fn weight<const D: usize>(src: &Src, name: &str, device: &Device) -> Result<Tensor<D>, String> {
+    if let Some((dims, v)) = src.over.and_then(|o| o.get(name)) {
+        let mut dims = dims.clone();
+        while dims.len() < D {
+            dims.insert(0, 1);
+        }
+        let shape: [usize; D] = dims.try_into().map_err(|_| format!("{name} has more than {D} dimensions"))?;
+        return Ok(Tensor::from_data(TensorData::new(v.clone(), shape), device));
+    }
+    let f = src.f;
     let info = f.tensor(name).ok_or_else(|| format!("{name} is not in {}", f.path.display()))?;
     // GGUF lists dimensions innermost first; a tensor here is outermost first.
     let mut dims: Vec<usize> = info.dims.iter().map(|&d| d as usize).rev().collect();
@@ -215,11 +231,22 @@ impl Teacher {
     /// # Errors
     /// The family is not one of the module's, or a weight is missing.
     pub fn open(f: &GgufFile, device: &Device) -> Result<Self, String> {
+        Self::open_over(f, None, device)
+    }
+
+    /// [`Self::open`] with the tensors of `over` in place of the file's own
+    /// (a converted file and its feed-forward parts rebuilt dense).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_over(f: &GgufFile, over: Option<&super::kokoro::Dict>, device: &Device) -> Result<Self, String> {
+        let src = Src { f, over };
+        let has = |s: &str| f.tensor(s).is_some() || over.is_some_and(|o| o.contains_key(s));
         let arch = f.get("general.architecture").and_then(GgufValue::as_str).unwrap_or_default().to_string();
         let n = |k: &str| number(f, &format!("{arch}.{k}"));
         let count = n("block_count")? as usize;
         let heads = n("attention.head_count")? as usize;
-        let embed = weight::<2>(f, "token_embd.weight", device)?;
+        let embed = weight::<2>(&src, "token_embd.weight", device)?;
         let [_, width] = embed.dims();
         let head_dim = n("attention.key_length").map_or(width / heads, |v| v as usize);
         let theta = n("rope.freq_base").unwrap_or(10_000.0);
@@ -229,13 +256,12 @@ impl Teacher {
             "lfm2" => (Act::Silu, 1.0, "token_embd_norm.weight"),
             other => return Err(format!("conversion knows gemma3, qwen2, qwen3, lfm2 and qwen35, not {other:?}")),
         };
-        let has = |s: &str| f.tensor(s).is_some();
         let interval = n("full_attention_interval").unwrap_or(1.0) as usize;
         let mut layers = Vec::with_capacity(count);
         for l in 0..count {
-            let w2 = |s: &str| weight::<2>(f, &format!("blk.{l}.{s}.weight"), device);
-            let w1 = |s: &str| weight::<1>(f, &format!("blk.{l}.{s}.weight"), device);
-            let b1 = |s: &str| weight::<1>(f, &format!("blk.{l}.{s}.bias"), device);
+            let w2 = |s: &str| weight::<2>(&src, &format!("blk.{l}.{s}.weight"), device);
+            let w1 = |s: &str| weight::<1>(&src, &format!("blk.{l}.{s}.weight"), device);
+            let b1 = |s: &str| weight::<1>(&src, &format!("blk.{l}.{s}.bias"), device);
             let p = |s: &str| has(&format!("blk.{l}.{s}.weight"));
             let mixer = if p("shortconv.in_proj") {
                 Mixer::Conv { inp: w2("shortconv.in_proj")?, conv: w2("shortconv.conv")?, out: w2("shortconv.out_proj")? }
@@ -245,7 +271,7 @@ impl Teacher {
                     z: w2("attn_gate")?,
                     alpha: w2("ssm_alpha")?,
                     beta: w2("ssm_beta")?,
-                    a: weight::<1>(f, &format!("blk.{l}.ssm_a"), device)?,
+                    a: weight::<1>(&src, &format!("blk.{l}.ssm_a"), device)?,
                     dt: b1("ssm_dt")?,
                     conv: w2("ssm_conv1d")?,
                     norm: w1("ssm_norm")?,
@@ -298,9 +324,9 @@ impl Teacher {
             eps: n("attention.layer_norm_rms_epsilon")?,
             window: n("attention.sliding_window").ok().map(|v| v as usize),
             embed_scale,
-            output: if has("output.weight") { Some(weight::<2>(f, "output.weight", device)?) } else { None },
+            output: if has("output.weight") { Some(weight::<2>(&src, "output.weight", device)?) } else { None },
             embed,
-            out_norm: weight::<1>(f, out_norm_name, device)?,
+            out_norm: weight::<1>(&src, out_norm_name, device)?,
             layers,
             delta: (n("ssm.group_count").unwrap_or(0.0) as usize, n("ssm.time_step_rank").unwrap_or(0.0) as usize, n("ssm.state_size").unwrap_or(0.0) as usize),
             arch,

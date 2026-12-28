@@ -6,7 +6,8 @@
 //! for rerankers), and how often the converted model's first pick is the
 //! whole model's.
 //!
-//! `moe`: for a BERT-class encoder, a directory (or its `model.gguf`) that
+//! `moe`: a directory (or its `model.gguf`) that `convert-search-write`
+//! wrote, every expert on; or, for a BERT-class encoder, a directory (or its `model.gguf`) that
 //! `convert-encoder-write` wrote, run with `K` experts a token (default all);
 //! for a Qwen3 embedder or reranker, a `group.bin` from `convert-rank-split`,
 //! with `K` (default 4), `BLOCK` (layers a router choice covers, default 1)
@@ -24,7 +25,7 @@ fn main() {
     let env = |k: &str| std::env::var(k).ok().map(|v| v.parse::<usize>().unwrap());
     let questions = std::env::var("QUESTIONS").unwrap_or_else(|_| "/home/physics515/Projects/mummu-scratch-keep/scratch/rank/questions.json".into());
     let t0 = std::time::Instant::now();
-    let r = rank::Ranker::open(Path::new(&a[1]), &dev).unwrap();
+    let mut r = rank::Ranker::open(Path::new(&a[1]), &dev).unwrap();
     let items = rank::items(Path::new(&questions), env("DISTRACTORS").unwrap_or(20), 11).unwrap();
     let held: Vec<rank::Item> = items.iter().filter(|i| i.held).take(env("LIMIT").unwrap_or(200)).cloned().collect();
     eprintln!("{:?}; {} held-out queries of {} candidates each", r.kind, held.len(), held.first().map_or(0, |i| i.docs.len()));
@@ -40,6 +41,21 @@ fn main() {
             let k = env("K").unwrap_or(routed.experts);
             eprintln!("{} experts, {k} a token", routed.experts);
             r.scores(&held, Some(&rank::Converted::Encoder(&routed, k)))
+        }
+        _ if Path::new(moe).is_dir() || moe.ends_with(".gguf") => {
+            // A file convert-search-write wrote: the network as the file has it,
+            // every expert on (its router is zero, so `K` below the count changes nothing).
+            let p = Path::new(moe);
+            let file = mummu::gguf::GgufFile::open(&if p.is_dir() { p.join("model.gguf") } else { p.to_path_buf() }).unwrap();
+            let (d, g) = mummu::convert::rank::write::dense_from_file(&file).unwrap();
+            let experts = g.iter().flatten().copied().max().unwrap() as usize + 1;
+            r.decoder = None;
+            let m = mummu::convert::teacher::Teacher::open_over(&file, Some(&d), &dev).unwrap();
+            drop(d);
+            let split = train::Moe::new(&m, &g, experts, experts, 1);
+            r.decoder = Some(m);
+            eprintln!("{experts} experts, all on");
+            r.scores(&held, Some(&rank::Converted::Decoder(&split)))
         }
         _ => {
             let m = r.decoder.as_ref().unwrap();
