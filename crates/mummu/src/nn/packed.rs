@@ -77,7 +77,9 @@ impl FloatRows {
         use half::slice::HalfFloatSliceExt as _;
         let raw = self.raw(o);
         if self.dtype == DType::BF16 {
-            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::bf16::from_le_bytes(*b).to_f32());
+            // The upper half of an f32: no branch for NaN, so that it is one
+            // shift a register.
+            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16));
         } else if self.dtype == DType::F16 {
             // SAFETY: any two bytes are an f16; only the aligned middle is
             // read as such.

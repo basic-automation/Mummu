@@ -653,7 +653,7 @@ pub fn rms_norm<const D: usize>(m: &burn::nn::RmsNorm, x: Tensor<D>) -> Tensor<D
 /// weights by it: the products are the same, and rows of a few million
 /// (a GELU gate's output reaches past f16's 65504) stay finite. A power
 /// of two rounds nothing.
-const HALF_RANGE: f32 = 64.0;
+pub(super) const HALF_RANGE: f32 = 64.0;
 
 #[backend_extension(Cuda: cfg(feature = "cuda"))]
 /// The native k-quant ops. `w` is the [`GpuWeight`] word tensor (u32),

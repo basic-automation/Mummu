@@ -19,6 +19,7 @@ use burn::backend::tensor::{FloatTensor, IntTensor};
 use burn::tensor::{DType, Device, FloatDType, Int, Tensor, TensorData};
 
 use super::kquant::{KQuantWeight, Site, SiteGuard};
+use super::kquant_gpu::HALF_RANGE;
 use super::moe::ExpertExec;
 use super::packed::{Mat, PackedRow};
 use super::tile_gpu::Cores;
@@ -75,12 +76,15 @@ impl Held {
     fn product(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
             Self::Blocks(s) => s.forward(x),
-            // The backend's product reads bf16 rows as f16 ones (cubecl
-            // 0.11.0-pre.3, 2026-12-28: off by 39 times the answer). They are
-            // f32 while it runs.
-            Self::Floats(w) if w.dtype() == DType::BF16 => super::linear::product(x.cast(FloatDType::F32), w.clone().cast(FloatDType::F32).transpose()),
-            Self::Floats(w) if w.dtype() == DType::F16 => {
-                Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_half(x.cast(FloatDType::F32).into_dispatch(), w.clone().into_dispatch()))
+            // One row reads the numbers as they are stored.
+            Self::Floats(w) if x.dims()[0] == 1 && w.dims()[1] % 4 == 0 => {
+                Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_row(x.cast(FloatDType::F32).into_dispatch(), w.clone().into_dispatch()))
+            }
+            // An activation may be more than f16 holds: over the range there,
+            // and the sums, which are f32, times it.
+            Self::Floats(w) if matches!(w.dtype(), DType::F16 | DType::BF16) => {
+                let x = x.cast(FloatDType::F32) * HALF_RANGE.recip();
+                Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_half(x.into_dispatch(), w.clone().into_dispatch())) * HALF_RANGE
             }
             Self::Floats(w) => super::linear::product(x.cast(FloatDType::F32), w.clone().transpose()),
         }
@@ -482,8 +486,11 @@ pub trait PackedOps: Backend {
     /// [`super::tile_gpu::TileGpuOps::kq_tiles_swiglu`] with the weights
     /// between its products.
     fn packed_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, route: FloatTensor<Self>, owner: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], cores: Cores) -> FloatTensor<Self>;
-    /// `x [m, in]` f32 times the rows of `w [out, in]` f16: `[m, out]`, `x`
-    /// rounded to f16, summed in f32.
+    /// `x [1, in]` f32 times the rows of `w [out, in]` f32, f16 or bf16, `in`
+    /// a multiple of 4: `[1, out]`, exact but for the sum's order.
+    fn packed_row(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self>;
+    /// `x [m, in]` f32 times the rows of `w [out, in]` f16 or bf16: `[m,
+    /// out]`, `x` rounded to f16, summed in f32.
     fn packed_half(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self>;
     /// Write `new [rows, n]` over columns `at..at + n` of `into`, in its own
     /// buffer; done once the scalar has been waited for.
@@ -556,6 +563,42 @@ mod cube_impl {
         out
     }
 
+    /// `out[row] = x · w[row]`: a plane a row, its lanes every 32nd run of 4.
+    #[cube(launch)]
+    fn row_kernel<F: Float, N: Size>(x: &Tensor<Vector<f32, N>>, w: &Tensor<Vector<F, N>>, out: &mut Tensor<f32>, #[comptime] rows: u32) {
+        let row = usize::cast_from(CUBE_POS_X) * comptime!(rows as usize) + usize::cast_from(UNIT_POS_Y);
+        let lane = usize::cast_from(UNIT_POS_X);
+        let mut acc = Vector::<f32, N>::new(0.0f32);
+        if row < out.shape(1) {
+            let from = row * w.stride(0) / 4;
+            let runs = x.shape(1) / 4;
+            let mut b = lane;
+            while b + 96 < runs {
+                // All loads before the first product.
+                let (w0, w1, w2, w3) = (w[from + b], w[from + b + 32], w[from + b + 64], w[from + b + 96]);
+                let (x0, x1, x2, x3) = (x[b], x[b + 32], x[b + 64], x[b + 96]);
+                acc += Vector::<f32, N>::cast_from(w0) * x0;
+                acc += Vector::<f32, N>::cast_from(w1) * x1;
+                acc += Vector::<f32, N>::cast_from(w2) * x2;
+                acc += Vector::<f32, N>::cast_from(w3) * x3;
+                b += 128;
+            }
+            while b < runs {
+                acc += Vector::<f32, N>::cast_from(w[from + b]) * x[b];
+                b += 32;
+            }
+        }
+        let mut sum = 0.0f32;
+        #[unroll]
+        for i in 0..4usize {
+            sum += acc.extract(i);
+        }
+        let total = plane_sum(sum);
+        if row < out.shape(1) && lane == 0 {
+            out[row] = total;
+        }
+    }
+
     #[cube(launch)]
     fn write_cols_kernel<N: Numeric>(into: &mut Tensor<N>, new: &Tensor<N>, done: &mut Tensor<f32>, at: u32) {
         let cols = new.shape(1);
@@ -598,9 +641,33 @@ mod cube_impl {
             product(&weigh(mid, route, owner), &down, None, None, (codes[2], codes[2]), sums, outs[1], DType::F32)
         }
 
+        fn packed_row(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+            const ROWS: u32 = 4;
+            let x = into_contiguous(x);
+            let w = if w.meta.strides()[1] == 1 && w.meta.strides()[0] % 4 == 0 { w } else { into_contiguous(w) };
+            let [rows, inp] = w.meta.shape().dims::<2>();
+            assert!(x.meta.shape().dims::<2>() == [1, inp] && inp % 4 == 0, "{:?} times rows of {inp}", x.meta.shape());
+            let client = x.client.clone();
+            let out = empty_device_dtype(client.clone(), x.device.clone(), Shape::new([1, rows]), DType::F32);
+            let count = CubeCount::Static(u32::try_from(rows.div_ceil(ROWS as usize)).expect("rows fit u32"), 1, 1);
+            let dim = CubeDim::new_2d(32, ROWS);
+            let dtype = w.dtype;
+            let (x, w, o) = (x.into_tensor_arg(), w.into_tensor_arg(), out.clone().into_tensor_arg());
+            match dtype {
+                DType::F16 => row_kernel::launch::<f16, R>(&client, count, dim, 4, x, w, o, ROWS),
+                DType::BF16 => row_kernel::launch::<half::bf16, R>(&client, count, dim, 4, x, w, o, ROWS),
+                _ => row_kernel::launch::<f32, R>(&client, count, dim, 4, x, w, o, ROWS),
+            }
+            out
+        }
+
         fn packed_half(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
             use burn_cubecl::kernel::matmul::{MatmulStrategy, matmul};
             let x = cast(into_contiguous(x), DType::F16);
+            // The product reads bf16 rows as f16 ones (cubecl 0.11.0-pre.3,
+            // 2026-12-28: off by 39 times the answer). They are f16 while it
+            // runs, which holds every bit of a weight above 6e-5.
+            let w = if w.dtype == DType::BF16 { cast(into_contiguous(w), DType::F16) } else { w };
             matmul(x, burn_cubecl::ops::permute(w, &[1, 0]), None, MatmulStrategy::default(), DType::F32).expect("f16 matmul with f32 output launches")
         }
 
@@ -631,6 +698,7 @@ mod fusion_impl {
         Weigh,
         Tiles { codes: [u32; 3], outs: [usize; 2], cores: Cores },
         Half,
+        Row,
         Cols { at: usize },
         Floats { at: usize },
     }
@@ -657,6 +725,10 @@ mod fusion_impl {
                 What::Half => {
                     let (x, w) = (handles.get_float_tensor::<B1>(&ins[0]), handles.get_float_tensor::<B1>(&ins[1]));
                     B1::packed_half(x, w)
+                }
+                What::Row => {
+                    let (x, w) = (handles.get_float_tensor::<B1>(&ins[0]), handles.get_float_tensor::<B1>(&ins[1]));
+                    B1::packed_row(x, w)
                 }
                 What::Cols { at } => {
                     let [into, new] = [0, 1].map(|i| handles.get_int_tensor::<B1>(&ins[i]));
@@ -686,6 +758,11 @@ mod fusion_impl {
         fn packed_tiles(x: FloatTensor<Self>, gate: IntTensor<Self>, up: IntTensor<Self>, down: IntTensor<Self>, route: FloatTensor<Self>, owner: IntTensor<Self>, codes: [u32; 3], outs: [usize; 2], cores: Cores) -> FloatTensor<Self> {
             let (client, shape) = (x.client.clone(), Shape::new([x.shape[0], outs[1]]));
             register::<B>(&client, "mummu_packed_tiles", &[x.into_ir(), gate.into_ir(), up.into_ir(), down.into_ir(), route.into_ir(), owner.into_ir()], shape, What::Tiles { codes, outs, cores })
+        }
+
+        fn packed_row(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
+            let (client, shape) = (x.client.clone(), Shape::new([1, w.shape[0]]));
+            register::<B>(&client, "mummu_packed_row", &[x.into_ir(), w.into_ir()], shape, What::Row)
         }
 
         fn packed_half(x: FloatTensor<Self>, w: FloatTensor<Self>) -> FloatTensor<Self> {
