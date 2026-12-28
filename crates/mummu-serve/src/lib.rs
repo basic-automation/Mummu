@@ -38,6 +38,9 @@
 //! they were, read at the point of use.
 
 #![warn(clippy::pedantic, clippy::nursery, clippy::all)]
+// Whether a loaded model may go to another thread is asked through all of its
+// types, down to the backend's: as deep as mummu itself needs.
+#![recursion_limit = "512"]
 
 /// How a build names itself. Compiled here only for the tests: `build.rs`
 /// includes the same file with `#[path]` and is the thing that calls it, and
