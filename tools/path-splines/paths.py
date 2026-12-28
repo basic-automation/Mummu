@@ -13,7 +13,7 @@ still passes where the removed point was. Kept only if, on the
 held-out tokens, every spline through that neuron stays within x of its original over the four layers around it
 (squared difference / squared size there). Taken from the smallest worst miss up; a point whose angle was changed is
 not changed again, nor taken, in the same pass, nor one beside a point already taken (gaps are not refitted yet);
-the always-on expert stays.
+the always-on expert and the first and last layers stay (an end point has only one side).
 First version, a measurement: the new angles are per spline, not yet written into weights."""
 import os, sys, time, pathlib
 sys.dont_write_bytecode = True; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -97,6 +97,7 @@ def simplify(paths, vf, vh, xs, stays, level):
                 e[c: c + CHUNK] = miss(f.float(), h.float())[0]
             w = torch.zeros(n).index_reduce_(0, paths[:, l], e, "amax", include_self=False); w[torch.bincount(paths[:, l], minlength=n) == 0] = 0
             worst[l] = w
+            if l in (0, L - 1): worst[l] = float("inf")   # an end point: its window would hold the point itself (padding), so its own height leaked into the angles; ends stay for now
         order = worst.flatten().argsort(); taken = 0
         for k in order.tolist():
             l, i = divmod(k, n)
