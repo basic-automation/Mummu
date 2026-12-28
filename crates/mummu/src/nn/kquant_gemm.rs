@@ -831,7 +831,9 @@ mod tests {
                 x[..256].iter_mut().for_each(|v| *v = 0.0);
                 let a = Acts::quantize(kind, &x, m, inp);
                 let mut want = vec![0f32; m * out];
-                super::super::rows_generic(&w, &a, 0, out, &mut |r, o, v| want[r * out + o] = v);
+                // The panels hold what 8 bits make of the rows, the row
+                // kernels' first part.
+                super::super::rows_generic(&w, &a, 0, out, &mut |r, o, v| if r < m { want[r * out + o] = v });
                 let scale = want.iter().fold(1f32, |acc, v| acc.max(v.abs()));
                 let mut ba = BlockActs::default();
                 ba.fill(kind, &x, m, inp);
