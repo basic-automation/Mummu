@@ -92,6 +92,12 @@ pub const fn rounded(width: usize, block: usize) -> usize {
 /// Units in a `Q8_0` block: every expert's down part starts on one.
 const Q8: usize = 32;
 
+/// Header key (`{arch}.` before it): the router only chooses which experts
+/// run, and each chosen expert is added with weight 1 (as gateless and voice
+/// experts are). Down parts are then written unscaled, so every expert on
+/// is the dense layer exactly (before the down parts' `Q8_0`).
+pub const SELECTION_ONLY: &str = "expert_selection_only";
+
 /// A tensor's raw bytes from the source file.
 fn raw(src: &GgufFile, name: &str) -> Result<(crate::gguf::GgufTensorInfo, Vec<u8>), String> {
     let t = src.tensor(name).ok_or_else(|| format!("{name} is not in {}", src.path.display()))?.clone();
@@ -177,11 +183,11 @@ pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher:
         (k("expert_feed_forward_length"), GgufValue::U32(widest as u32)),
         (k("expert_shared_count"), GgufValue::U32(u32::from(cores.iter().any(|&c| c > 0)))),
         (k("expert_shared_feed_forward_length"), shared_len),
-        // Every expert on (the tuning turns some off later): the weights are not
-        // made to sum to one again over those left, so an expert turned off just drops out.
-        (k("expert_weights_norm"), GgufValue::Bool(moe.k < moe.experts)),
+        // Weight 1 for each chosen expert: nothing to make sum to one.
+        (k("expert_weights_norm"), GgufValue::Bool(false)),
         (k("expert_gating_func"), GgufValue::U32(1)),
         (k("expert_route_block"), GgufValue::U32(moe.block as u32)),
+        (k(SELECTION_ONLY), GgufValue::Bool(true)),
         // Each layer's experts' real neuron counts, layer after layer.
         (k("expert_feed_forward_lengths"), GgufValue::Array(widths.iter().flatten().map(|&w| GgufValue::U32(w as u32)).collect())),
         (k("feed_forward.activation"), GgufValue::Str(act.name().into())),
@@ -199,7 +205,9 @@ pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher:
     for (l, (w, g)) in moe.weights.iter().zip(group).enumerate() {
         let b = |s: &str| format!("blk.{l}.{s}.weight");
         let hidden = w[3].dims()[2];
-        let (eg, eu, ed) = (host(w[3].clone()), host(w[4].clone()), host(w[5].clone()));
+        // The split's down parts carry its count of experts on (each chosen
+        // one weighted about 1/k); weight 1 takes them back to the source's.
+        let (eg, eu, ed) = (host(w[3].clone()), host(w[4].clone()), host(w[5].clone() / moe.k as f64));
         let h = w[3].dims()[1];
         // Each expert's real rows of a bank `[e, h, hidden]`, end to end.
         let real = |bank: &[f32]| -> Vec<f32> { (0..moe.experts).flat_map(|e| bank[e * h * hidden..(e * h + widths[l][e]) * hidden].to_vec()).collect() };
@@ -255,6 +263,7 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
     let arch = file.get("general.architecture").and_then(GgufValue::as_str).ok_or("no general.architecture")?.to_string();
     let num = |s: &str| file.get(&format!("{arch}.{s}")).and_then(GgufValue::as_u64).map(|v| v as usize).ok_or_else(|| format!("no {arch}.{s}"));
     let (experts, block) = (num("expert_count")?, num("expert_route_block")?);
+    let selection = file.get(&format!("{arch}.{SELECTION_ONLY}")).and_then(GgufValue::as_bool).unwrap_or(false);
     let shared: Vec<usize> = match file.get(&format!("{arch}.expert_shared_feed_forward_length")) {
         Some(GgufValue::Array(a)) => a.iter().map(|v| v.as_u64().map_or(0, |x| x as usize)).collect(),
         Some(v) => vec![v.as_u64().map_or(0, |x| x as usize); m.layers()],
@@ -305,7 +314,10 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
             }
             at += rounded(w, Q8);
         }
-        let ed = super::util::tensor(ed, [experts, h, hidden], dev);
+        // The converter's forward weighs chosen experts by softmax and its down
+        // parts carry k: with weight 1 in the file, scale by k (and below, every
+        // expert on, a zero router makes each weight exactly 1/k).
+        let ed = super::util::tensor(ed, [experts, h, hidden], dev) * if selection { k as f64 } else { 1.0 };
         let core = shared[l];
         let cp = align(core);
         let rows = |v: Vec<f32>| -> Tensor<3> {
@@ -329,6 +341,11 @@ pub fn read(file: &GgufFile, m: &super::teacher::Teacher, k: usize) -> Result<Mo
         if l % block == 0 {
             routers.push(super::util::tensor(get(&b("ffn_gate_inp"))?, [experts, hidden], dev));
         }
+    }
+    if selection && k == experts {
+        routers = routers.into_iter().map(|r| r.zeros_like()).collect();
+    } else if selection {
+        eprintln!("weight-1 file with {k} of {experts} on: the converter weighs the chosen by softmax (about 1/k each), not exactly 1");
     }
     Ok(Moe { experts, k, block, weights, routers })
 }
@@ -531,8 +548,8 @@ mod tests {
                     let rowv = &dv[r * 128..(r + 1) * 128];
                     assert!(rowv[at + w..at + 32].iter().all(|&v| v == 0.0), "expert {e}: padding not zero");
                     for (j, &c) in cols.iter().enumerate() {
-                        let want = 4.0 * source[r * 40 + c];
-                        assert!((rowv[at + j] - want).abs() <= 0.04 / 127.0 * 1.01 + 1e-7, "expert {e} unit {j} row {r}: {} vs {want}", rowv[at + j]);
+                        let want = source[r * 40 + c];
+                        assert!((rowv[at + j] - want).abs() <= 0.01 / 127.0 * 1.01 + 1e-7, "expert {e} unit {j} row {r}: {} vs {want}", rowv[at + j]);
                     }
                 }
                 at += 32;
@@ -551,6 +568,7 @@ mod tests {
         // Two of four on, a router that prefers different experts by token.
         let mut rng = Rng::new(9);
         moe.k = 2;
+        moe.rescale_from(4);
         moe.routers = vec![crate::convert::util::tensor((0..4 * 256).map(|_| (rng.next() % 2001) as f32 / 1000.0 - 1.0).collect(), [4, 256], &dev); 2];
         write(&src, &moe, &group, m.act, &out).unwrap();
         let back = GgufFile::open(&out).unwrap();
@@ -583,7 +601,8 @@ mod tests {
     /// agreement, the mean and worst gap in the log-probability of the whole
     /// model's choice, and the spread of the first router's softmax weights
     /// over the passages' tokens. `V3_UNIFORM=1` zeroes the router (every
-    /// expert weighted 1/k, the file's down parts carrying k).
+    /// expert weighted 1/k, the file's down parts carrying k; a weight-1 file
+    /// read with every expert on has it zeroed already).
     #[test]
     #[ignore = "needs a source model, its converted file and text"]
     fn converted_file_against_the_whole_model() {
@@ -596,8 +615,8 @@ mod tests {
         let src = GgufFile::open(Path::new(&srcp)).unwrap();
         let m = Teacher::open(&src, &dev).unwrap();
         let back = GgufFile::open(Path::new(&filep)).unwrap();
-        let mut moe = read(&back, &m, 0).unwrap();
-        moe.k = moe.experts;
+        let experts = back.metadata.iter().find(|(n, _)| n.ends_with(".expert_count")).and_then(|(_, v)| v.as_u64()).unwrap() as usize;
+        let mut moe = read(&back, &m, experts).unwrap();
         if var("V3_UNIFORM").is_some() {
             moe.routers = moe.routers.iter().map(|r| r.zeros_like()).collect();
         }
