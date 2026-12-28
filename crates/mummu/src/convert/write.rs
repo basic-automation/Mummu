@@ -205,10 +205,154 @@ fn q5_0_bytes(x: &[f32]) -> Vec<u8> {
     out
 }
 
+/// A down type by name: `q4_0`, `q5_0` or `q8_0`.
+///
+/// # Errors
+/// Any other name.
+pub fn down_type(name: &str) -> Result<GgmlType, String> {
+    match name {
+        "q4_0" => Ok(GgmlType::Q40),
+        "q5_0" => Ok(GgmlType::Q50),
+        "q8_0" => Ok(GgmlType::Q80),
+        other => Err(format!("down type {other}: q4_0, q5_0 or q8_0")),
+    }
+}
+
+/// ggml's `nearest_int` (round half to even, as its float trick does).
+fn nearest_int(v: f32) -> i32 {
+    v.round_ties_even() as i32
+}
+
+/// ggml's `make_qx_quants`, exactly: the scale of `x` on levels `-nmax..nmax-1`
+/// that minimises the weighted squared error, searched over 19 candidate
+/// scales around `-nmax/max`; `L` gets the levels plus `nmax`. Weights: `qw`,
+/// or for `rmse_type` 1 `x²` (2: 1, 3: `|x|`, else `sqrt|x|`).
+fn make_qx_quants(n: usize, nmax: i32, x: &[f32], l: &mut [i8], rmse_type: i32, qw: Option<&[f32]>) -> f32 {
+    let (mut max, mut amax) = (0f32, 0f32);
+    for &v in &x[..n] {
+        if v.abs() > amax {
+            amax = v.abs();
+            max = v;
+        }
+    }
+    if amax < 1e-15 {
+        l[..n].fill(0);
+        return 0.0;
+    }
+    let mut iscale = -(nmax as f32) / max;
+    let clamp = |q: i32| q.clamp(-nmax, nmax - 1);
+    if rmse_type == 0 {
+        for i in 0..n {
+            l[i] = (nmax + clamp(nearest_int(iscale * x[i]))) as i8;
+        }
+        return 1.0 / iscale;
+    }
+    let (rmse_type, return_early) = if rmse_type < 0 { (-rmse_type, true) } else { (rmse_type, false) };
+    let w = |i: usize| match qw {
+        Some(q) => q[i],
+        None => match rmse_type {
+            1 => x[i] * x[i],
+            2 => 1.0,
+            3 => x[i].abs(),
+            _ => x[i].abs().sqrt(),
+        },
+    };
+    let (mut sumlx, mut suml2) = (0f32, 0f32);
+    for i in 0..n {
+        let q = clamp(nearest_int(iscale * x[i]));
+        l[i] = (q + nmax) as i8;
+        let wi = w(i);
+        sumlx += wi * x[i] * q as f32;
+        suml2 += wi * (q * q) as f32;
+    }
+    let mut scale = if suml2 != 0.0 { sumlx / suml2 } else { 0.0 };
+    if return_early {
+        return if suml2 > 0.0 { 0.5 * (scale + 1.0 / iscale) } else { 1.0 / iscale };
+    }
+    let mut best = scale * sumlx;
+    for is in -9..=9 {
+        if is == 0 {
+            continue;
+        }
+        iscale = -(nmax as f32 + 0.1 * is as f32) / max;
+        sumlx = 0.0;
+        suml2 = 0.0;
+        for i in 0..n {
+            let q = clamp(nearest_int(iscale * x[i]));
+            let wi = w(i);
+            sumlx += wi * x[i] * q as f32;
+            suml2 += wi * (q * q) as f32;
+        }
+        if suml2 > 0.0 && sumlx * sumlx > best * suml2 {
+            for i in 0..n {
+                l[i] = (nmax + clamp(nearest_int(iscale * x[i]))) as i8;
+            }
+            scale = sumlx / suml2;
+            best = scale * sumlx;
+        }
+    }
+    scale
+}
+
+/// Per-block weights for the search: ggml's `quantize_row_q{4,5}_0_impl` with an
+/// importance matrix (`qw[j]·sqrt(σ² + x²)`, σ² the row's mean square), or,
+/// without one, `None` (make_qx_quants then weighs by `x²`).
+fn block_weights(row: &[f32], imatrix: Option<&[f32]>) -> Option<Vec<f32>> {
+    let im = imatrix?;
+    let sigma2 = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+    Some(row.iter().zip(im).map(|(x, q)| q * (sigma2 + x * x).sqrt()).collect())
+}
+
+/// `Q4_0` by the error-minimising search (ggml's `quantize_row_q4_0_impl`
+/// layout and `make_qx_quants(32, 8, ·, ·, 1, w)`).
+fn q4_0_search_bytes(x: &[f32], imatrix: Option<&[f32]>) -> Vec<u8> {
+    let wts = block_weights(x, imatrix);
+    let mut out = Vec::with_capacity(x.len() / 32 * 18);
+    let mut l = [0i8; 32];
+    for (ib, b) in x.chunks_exact(32).enumerate() {
+        let d = make_qx_quants(32, 8, b, &mut l, 1, wts.as_ref().map(|w| &w[32 * ib..32 * ib + 32]));
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        for j in 0..16 {
+            out.push((l[j] as u8) | ((l[j + 16] as u8) << 4));
+        }
+    }
+    out
+}
+
+/// `Q5_0` by the error-minimising search (`quantize_row_q5_0_impl`, `make_qx_quants(32, 16, …)`).
+fn q5_0_search_bytes(x: &[f32], imatrix: Option<&[f32]>) -> Vec<u8> {
+    let wts = block_weights(x, imatrix);
+    let mut out = Vec::with_capacity(x.len() / 32 * 22);
+    let mut l = [0i8; 32];
+    for (ib, b) in x.chunks_exact(32).enumerate() {
+        let d = make_qx_quants(32, 16, b, &mut l, 1, wts.as_ref().map(|w| &w[32 * ib..32 * ib + 32]));
+        out.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+        let (mut qh, mut qs) = (0u32, [0u8; 16]);
+        for j in 0..16 {
+            let (a, c) = (l[j] as u8, l[j + 16] as u8);
+            qs[j] = (a & 0x0F) | ((c & 0x0F) << 4);
+            qh |= u32::from((a & 0x10) >> 4) << j;
+            qh |= u32::from((c & 0x10) >> 4) << (j + 16);
+        }
+        out.extend_from_slice(&qh.to_le_bytes());
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Which `Q4_0` / `Q5_0` quantizer the writer uses: ggml's reference
+/// (`max/-8`, what llama-quantize does without an importance matrix) unless
+/// `QSEARCH` is set, then the error-minimising search.
+fn search() -> bool {
+    std::env::var_os("QSEARCH").is_some()
+}
+
 /// Types a quantized source's down part may be written in (blocks of 32):
-/// `Q4_0`, `Q5_0` or `Q8_0`, by ggml's reference quantizers.
+/// `Q4_0`, `Q5_0` (reference or searched, see [`search`]) or `Q8_0`.
 fn quantize32(ty: GgmlType, x: &[f32]) -> Vec<u8> {
     match ty {
+        GgmlType::Q40 if search() => q4_0_search_bytes(x, None),
+        GgmlType::Q50 if search() => q5_0_search_bytes(x, None),
         GgmlType::Q40 => q4_0_bytes(x),
         GgmlType::Q50 => q5_0_bytes(x),
         GgmlType::Q80 => crate::nn::kquant::q8_0_bytes(x),
@@ -301,7 +445,16 @@ pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher:
         let bytes = src.read_tensor_raw(&t.name).map_err(|e| format!("{}: {e}", t.name))?;
         tensors.push(Out { name: t.name.clone(), dims: t.dims.clone(), ty: type_id(t.dtype), bytes });
     }
+    // DOWN_LAYERS=q8_0,q5_0,...: one down type per layer (the per-layer search); else `down` everywhere.
+    let per_layer: Vec<GgmlType> = match std::env::var("DOWN_LAYERS") {
+        Ok(v) => v.split(',').map(down_type).collect::<Result<_, _>>()?,
+        Err(_) => Vec::new(),
+    };
+    if !per_layer.is_empty() && per_layer.len() != moe.weights.len() {
+        return Err(format!("DOWN_LAYERS has {} types for {} layers", per_layer.len(), moe.weights.len()));
+    }
     for (l, (w, g)) in moe.weights.iter().zip(group).enumerate() {
+        let down = per_layer.get(l).copied().unwrap_or(down);
         let b = |s: &str| format!("blk.{l}.{s}.weight");
         let hidden = w[3].dims()[2];
         // The split's down parts carry its count of experts on (each chosen
@@ -730,6 +883,102 @@ mod tests {
         let ids = [1, 7, 3, 9, 4, 2, 30];
         let (a, b) = (train::all_logprobs(&m, &moe, &ids), train::all_logprobs(&m, &read(&back, &m, 4).unwrap(), &ids));
         assert!(a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits()), "every expert on, read back, is not the split model bit for bit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Each layer's down loss alone: the file V3_BASE (Q8_0 down) with one layer's
+    /// expert and core weights taken from a lower file (V3_LOW=q5_0=<file>,q4_0=<file>),
+    /// KL from the whole model on V3_PASSAGES (default 8) x 64 tokens of V3_TEXT.
+    /// Prints `base kl <x>` then `layer <l> <type> kl <x> same <n>/<positions>`.
+    #[test]
+    #[ignore = "needs V3_SRC, V3_BASE, V3_LOW, V3_TEXT"]
+    fn per_layer_down_loss() {
+        let var = |k: &str| std::env::var(k).ok();
+        let (Some(srcp), Some(basep), Some(lowp), Some(textp)) = (var("V3_SRC"), var("V3_BASE"), var("V3_LOW"), var("V3_TEXT")) else {
+            eprintln!("skipped: V3_SRC, V3_BASE, V3_LOW, V3_TEXT");
+            return;
+        };
+        let dev = crate::backend::cpu_device();
+        let src = GgufFile::open(Path::new(&srcp)).unwrap();
+        let m = Teacher::open(&src, &dev).unwrap();
+        let open = |p: &str| {
+            let f = GgufFile::open(Path::new(p)).unwrap();
+            let e = f.metadata.iter().find(|(n, _)| n.ends_with(".expert_count")).and_then(|(_, v)| v.as_u64()).unwrap() as usize;
+            read(&f, &m, e).unwrap()
+        };
+        let base = open(&basep);
+        let lows: Vec<(String, Moe)> = lowp.split(',').map(|kv| { let (k, v) = kv.split_once('=').unwrap(); (k.to_string(), open(v)) }).collect();
+        let ids = crate::convert::util::read_npy_i32(Path::new(&textp)).unwrap();
+        let count = var("V3_PASSAGES").map_or(8, |v| v.parse().unwrap());
+        let passages = crate::convert::util::passages(&ids, 64, count, m.bos, &mut Rng::new(17));
+        struct Quiet;
+        impl crate::convert::teacher::Watch for Quiet {}
+        let vocab = m.head_weight().dims()[0];
+        let ls = |v: &[f32]| -> Vec<f32> {
+            v.chunks(vocab).flat_map(|r| {
+                let p = r.iter().copied().fold(f32::MIN, f32::max);
+                let z = r.iter().map(|x| f64::from(x - p).exp()).sum::<f64>().ln() as f32;
+                r.iter().map(move |x| x - p - z)
+            }).collect()
+        };
+        let wholes: Vec<Vec<f32>> = passages.iter().map(|p| {
+            let tokens = crate::convert::util::ints(p.iter().map(|&i| i64::from(i)).collect(), [1, p.len()], &dev);
+            ls(&crate::convert::util::host(m.head(m.body(&tokens, &mut Quiet))))
+        }).collect();
+        let n: usize = passages.iter().map(Vec::len).sum();
+        let measure = |moe: &Moe| -> (f64, usize) {
+            let (mut kl, mut same) = (0f64, 0usize);
+            for (p, w) in passages.iter().zip(&wholes) {
+                let s = ls(&train::all_logprobs(&m, moe, p));
+                for (a, b) in w.chunks(vocab).zip(s.chunks(vocab)) {
+                    kl += a.iter().zip(b).map(|(x, y)| f64::from(x.exp()) * f64::from(x - y)).sum::<f64>();
+                    let arg = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
+                    same += usize::from(arg(a) == arg(b));
+                }
+            }
+            (kl / n as f64, same)
+        };
+        let (k0, s0) = measure(&base);
+        println!("base kl {k0:.6e} same {s0}/{n}");
+        for l in 0..base.weights.len() {
+            for (name, low) in &lows {
+                let mut weights = base.weights.clone();
+                weights[l] = low.weights[l].clone();
+                let moe = Moe { experts: base.experts, k: base.k, block: base.block, weights, routers: base.routers.clone() };
+                let (k, s) = measure(&moe);
+                println!("layer {l} {name} kl {k:.6e} same {s}/{n}");
+            }
+        }
+    }
+
+    /// The error-minimising Q4_0 / Q5_0 search (make_qx_quants) is never worse
+    /// than the reference by its own measure, at the same size.
+    #[test]
+    fn the_searched_scale_never_does_worse_than_the_reference() {
+        let root = std::env::temp_dir().join(format!("mummu-write-qsearch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut rng = Rng::new(5);
+        // Heavy-tailed, like trained weights: a uniform value cubed.
+        let x: Vec<f32> = (0..32 * 64).map(|_| ((rng.next() % 20001) as f32 / 10000.0 - 1.0).powi(3) * 0.05).collect();
+        let tensors = vec![
+            Out { name: "a".into(), dims: vec![32, 64], ty: type_id(GgmlType::Q40), bytes: q4_0_bytes(&x) },
+            Out { name: "b".into(), dims: vec![32, 64], ty: type_id(GgmlType::Q40), bytes: q4_0_search_bytes(&x, None) },
+            Out { name: "c".into(), dims: vec![32, 64], ty: type_id(GgmlType::Q50), bytes: q5_0_bytes(&x) },
+            Out { name: "d".into(), dims: vec![32, 64], ty: type_id(GgmlType::Q50), bytes: q5_0_search_bytes(&x, None) },
+        ];
+        let path = root.join("q.gguf");
+        emit(&[], &tensors, 32, &path).unwrap();
+        let f = GgufFile::open(&path).unwrap();
+        let err = |n: &str, w: bool| {
+            let y = f.read_tensor_f32(n).unwrap();
+            x.iter().zip(&y).map(|(a, b)| (a - b) * (a - b) * if w { a * a } else { 1.0 }).sum::<f32>()
+        };
+        for (ty, r, s) in [("Q4_0", "a", "b"), ("Q5_0", "c", "d")] {
+            let (ea, eb) = (err(r, true), err(s, true));
+            // Each block's search starts from the reference scale and keeps it unless a candidate is better.
+            assert!(eb <= ea * 1.0001, "{ty}: searched {eb} vs reference {ea}");
+            println!("{ty}: searched / reference error, x²-weighted {:.3}, plain {:.3}", eb / ea, err(s, false) / err(r, false));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
