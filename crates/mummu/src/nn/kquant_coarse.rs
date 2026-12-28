@@ -410,7 +410,7 @@ mod tests {
         c.blocks[0] = Block { low: [255; 64], high: [255; 32] };
         for x in [wave(2 * QK, 0.2), vec![1.0; 2 * QK], vec![-1.0; 2 * QK]] {
             let a = Acts::quantize(Kind::Q4K, &x, 1, 2 * QK);
-            let x = Row { q: &a.qs, d: &a.d, mid: &[0.25, -3.0] };
+            let x = Row { q: &a.qs[..2 * QK], d: &a.d[..2], mid: &[0.25, -3.0] };
             let (mut got, mut want, mut wide) = ([0f32; 9], [0f32; 9], [0f32; 9]);
             products(&c.blocks, &c.scales, x, &mut got);
             plain(&c.blocks, &c.scales, x, &mut wide);
