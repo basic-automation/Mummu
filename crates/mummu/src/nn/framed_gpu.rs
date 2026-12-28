@@ -395,7 +395,9 @@ pub fn units(first: Units<'_>, choice: Option<(super::Choice<'_>, &Tensor<2, bur
         outs,
         k,
     ));
-    let ([_, _, plus], has) = frame(&mid, None, None, around.plus);
+    // No stand-in here: flattening one would copy it.
+    let has = u32::from(around.plus.is_some()) * PLUS;
+    let plus = around.plus.map_or_else(|| mid.clone(), |p| p.cast(FloatDType::F32));
     Tensor::from_dispatch(<burn::backend::Dispatch as FramedGpuOps>::framed_sums(
         mid.into_dispatch(),
         plus.into_dispatch(),
@@ -1235,6 +1237,7 @@ mod cube_impl {
         inp: u32,
         pitch: u32,
         wide: u32,
+        tap: u32,
         #[comptime] past: u32,
         #[comptime] code: u32,
         #[comptime] has: u32,
@@ -1262,7 +1265,7 @@ mod cube_impl {
             let p_n = comptime!(past as usize);
             let new = parts[plane] * parts[plane + 2 * r];
             let wb = d * usize::cast_from(wide);
-            let tb = d * comptime!(past as usize + 1);
+            let tb = d * usize::cast_from(tap);
             let mut sum = 0.0f32;
             // `window[j]` is read before `window[j + 1]` replaces it.
             #[unroll]
@@ -1672,7 +1675,7 @@ mod cube_impl {
                     it.w = vec![self.w[0].clone(); 2];
                     it.aux = vec![it.x.clone(); 2];
                     it.whole(c);
-                    launch_conv_step(&bcx, &step.0, &step.1, &step.2);
+                    launch_conv_step(&bcx, &step.0, &into_contiguous(step.1), &step.2);
                 }
             }
         }
@@ -1727,6 +1730,7 @@ mod cube_impl {
                     assert!(d == n && past > 0, "window {:?} for {n} channels", outs[1].meta);
                     long(&outs[1], n * past, "window");
                     long(&aux[0], n * (past + 1), "taps");
+                    assert!(aux[0].meta.shape()[0] == n && u32::try_from(aux[0].meta.strides()[0]).is_ok(), "taps {:?} for {n} channels", aux[0].meta);
                 }
                 Kind::Experts { k } => {
                     // A choice past the last expert is read as the last.
@@ -1851,6 +1855,7 @@ mod cube_impl {
                         inp,
                         pitch(&w[0]),
                         u(outs[1].meta.strides()[1]),
+                        u(aux[0].meta.strides()[0]),
                         outs[1].meta.shape()[2] as u32,
                         codes[0],
                         *has,
@@ -2268,7 +2273,10 @@ mod cube_impl {
             has: u32,
         ) -> (FloatTensor<Self>, FloatTensor<Self>) {
             let window = owned(window);
-            let [x, gamma, taps] = [x, gamma, taps].map(into_contiguous);
+            let [x, gamma] = [x, gamma].map(into_contiguous);
+            // Three numbers a channel, which the card spreads out: the kernel
+            // is told how far.
+            let taps = if taps.meta.strides()[2] == 1 { taps } else { into_contiguous(taps) };
             let n = window.meta.shape()[1];
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, n]));
             let it = Launch { kind: Kind::Conv, x, gamma, w: vec![w], aux: vec![taps], outs: vec![out.clone(), window.clone()], eps, codes: [code, 0, 0, 0], has };
