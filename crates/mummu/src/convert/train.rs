@@ -45,13 +45,25 @@ impl Moe {
                 let cg = f.gate.clone().select(0, ci.clone()).unsqueeze::<3>();
                 let cu = f.up.clone().select(0, ci.clone()).unsqueeze::<3>();
                 let cd = f.down.clone().select(1, ci).unsqueeze::<3>();
-                let idx: Vec<i64> = (0..experts as i32).flat_map(|e| of(g, e)).collect();
-                let h = idx.len() / experts;
-                let ei = ints(idx, [experts * h], dev);
+                // Experts of any width: each padded with neurons that give nothing
+                // (all-zero rows) up to the widest, so the banks stay rectangular.
+                let each: Vec<Vec<i64>> = (0..experts as i32).map(|e| of(g, e)).collect();
+                let h = each.iter().map(Vec::len).max().unwrap_or(0).max(1);
                 let width = m.width;
-                let eg = f.gate.clone().select(0, ei.clone()).reshape([experts, h, width]);
-                let eu = f.up.clone().select(0, ei.clone()).reshape([experts, h, width]);
-                let ed = f.down.clone().select(1, ei).transpose().reshape([experts, h, width]) * k as f64;
+                let pad = |w: &Tensor<2>, rows: &[i64]| -> Tensor<2> {
+                    let got: Option<Tensor<2>> = (!rows.is_empty()).then(|| w.clone().select(0, ints(rows.to_vec(), [rows.len()], dev)));
+                    let zero = (rows.len() < h).then(|| Tensor::<2>::zeros([h - rows.len(), width], dev));
+                    match (got, zero) {
+                        (Some(a), Some(z)) => Tensor::cat(vec![a, z], 0),
+                        (Some(a), None) => a,
+                        (None, Some(z)) => z,
+                        (None, None) => unreachable!(),
+                    }
+                };
+                let down_t = f.down.clone().transpose();
+                let eg = Tensor::stack::<3>(each.iter().map(|r| pad(&f.gate, r)).collect(), 0);
+                let eu = Tensor::stack::<3>(each.iter().map(|r| pad(&f.up, r)).collect(), 0);
+                let ed = Tensor::stack::<3>(each.iter().map(|r| pad(&down_t, r)).collect(), 0) * k as f64;
                 [cg, cu, cd, eg, eu, ed]
             })
             .collect();
@@ -139,7 +151,31 @@ impl Pass<'_> {
         if std::env::var("ORACLE").is_ok_and(|v| v == "neuron") {
             pe = pe.ones_like() / self.k as f64; // every expert, each kept neuron counted once
         }
-        if std::env::var("ORACLE").is_ok_and(|v| v != "neuron") {
+        if std::env::var("ORACLE").is_ok_and(|v| v == "budget") {
+            // The best this grouping could do with experts of any width: per
+            // token and layer, experts by output per neuron, kept until k/e of
+            // the routed neurons run (at least two experts).
+            let widths: Vec<f32> = host(w[3].clone().no_grad().abs().sum_dim(2).greater_elem(0.0).float().sum_dim(1).reshape([e]));
+            let total: f32 = widths.iter().sum();
+            let budget = total * self.k as f32 / e as f32;
+            let size = host(y.clone().no_grad().powf_scalar(2.0).sum_dim(2).sqrt().reshape([e, n * t]));
+            let rows = n * t;
+            let mut mask = vec![0.0f32; e * rows];
+            for r in 0..rows {
+                let mut order: Vec<usize> = (0..e).filter(|&j| widths[j] > 0.0).collect();
+                order.sort_by(|&a, &b| (size[b * rows + r] / widths[b]).total_cmp(&(size[a * rows + r] / widths[a])));
+                let mut used = 0.0;
+                for (c, &j) in order.iter().enumerate() {
+                    if c > 1 && used + widths[j] > budget {
+                        continue;
+                    }
+                    used += widths[j];
+                    mask[j * rows + r] = 1.0 / self.k as f32;
+                }
+            }
+            let m = super::util::tensor(mask, [e, rows, 1], &y.device());
+            pe = if y.device().is_autodiff() { Tensor::from_inner(m) } else { m };
+        } else if std::env::var("ORACLE").is_ok_and(|v| v != "neuron") {
             // The best this grouping could do: per token and layer, the k experts
             // with the largest output, each counted once (down parts carry k).
             let size = y.clone().no_grad().powf_scalar(2.0).sum_dim(2); // [e, n*t, 1]

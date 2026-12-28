@@ -24,7 +24,56 @@ fn outside(m: Tensor<2>, k: usize) -> Tensor<1> {
     ((keep.neg() + 1.0) * m).sum_dim(1).mean().reshape([1])
 }
 
+/// Shares left outside what runs when each token keeps its experts by
+/// importance per neuron until `budget` neurons run (at least two experts);
+/// `widths`: each expert's neurons.
+fn outside_budget(m: Tensor<2>, widths: &[f32], budget: f32) -> Tensor<1> {
+    let [rows, e] = m.dims();
+    let det = host(m.clone().no_grad());
+    let mut keep = vec![0.0f32; rows * e];
+    for r in 0..rows {
+        let mut order: Vec<usize> = (0..e).filter(|&j| widths[j] > 0.5).collect();
+        order.sort_by(|&a, &b| (det[r * e + b] / widths[b]).total_cmp(&(det[r * e + a] / widths[a])));
+        let mut used = 0.0;
+        for (c, &j) in order.iter().enumerate() {
+            if c > 1 && used + widths[j] > budget {
+                continue;
+            }
+            used += widths[j];
+            keep[r * e + j] = 1.0;
+        }
+    }
+    let k = tensor(keep, [rows, e], &m.clone().no_grad().device());
+    let keep = if m.device().is_autodiff() { Tensor::from_inner(k) } else { k };
+    ((keep.neg() + 1.0) * m).sum_dim(1).mean().reshape([1])
+}
+
 /// Importance `[tokens, routed]` of layer `l`'s routed neurons `rows`.
+/// Every expert keeps at least `min` neurons: an expert short of them takes
+/// the neurons that score it highest from experts above `min`.
+fn fill_min(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
+    let mut count = vec![0usize; e];
+    hard.iter().filter(|&&j| j >= 0).for_each(|&j| count[j as usize] += 1);
+    for j in 0..e {
+        if count[j] >= min {
+            continue;
+        }
+        let mut cand: Vec<usize> = (0..hard.len()).filter(|&i| hard[i] >= 0 && hard[i] as usize != j).collect();
+        cand.sort_by(|&a, &b| (score[b * e + j] - score[b * e + hard[b] as usize]).total_cmp(&(score[a * e + j] - score[a * e + hard[a] as usize])));
+        for i in cand {
+            if count[j] >= min {
+                break;
+            }
+            let from = hard[i] as usize;
+            if count[from] > min {
+                count[from] -= 1;
+                hard[i] = j as i32;
+                count[j] += 1;
+            }
+        }
+    }
+}
+
 fn importance(fire: &[f32], grad: &[f32], tokens: usize, l: usize, inter: usize, rows: &[usize], device: &Device) -> Tensor<2> {
     let nr = rows.len();
     let mut v = vec![0.0f32; tokens * nr];
@@ -79,22 +128,39 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     let mut z = tensor(z0, [total, e], device);
     let (mut m1, mut m2) = (z.zeros_like(), z.zeros_like());
     let env = |k: &str, d: f64| std::env::var(k).ok().map_or(d, |v| v.parse().unwrap());
-    let (rate, lb, lc) = (env("LEARN_RATE", 0.05), env("LEARN_BALANCE", 1.0), env("LEARN_CURVES", 0.1));
-    let ks = [2usize, 4, 8];
+    // RAGGED (default on): experts of any width up to LEARN_CAP times the
+    // mean, judged by importance kept per neuron run, not per expert.
+    let ragged = std::env::var("RAGGED").map_or(true, |v| v != "0");
+    let (rate, lb, lc) = (env("LEARN_RATE", 0.05), env("LEARN_BALANCE", if ragged { 0.0 } else { 1.0 }), env("LEARN_CURVES", 0.1));
+    // No expert wider than twice the mean: two always fit in the budget of 4.
+    let cap = if ragged { (cap as f64 * env("LEARN_CAP", 2.0)) as usize } else { cap };
+    let min_w = std::env::var("LEARN_MIN").map_or(32, |v| v.parse().unwrap());
+    let mean_w = (total / l_n) as f32 / e as f32;
+    let ks: &[usize] = if ragged { &[4, 8] } else { &[2, 4, 8] };
     let measure = |z: &Tensor<2>, data: &[Tensor<2>]| -> f32 {
         // Hard groups, as they will be used.
         let mut s = 0.0f32;
         for l in 0..l_n {
             let a = z.clone().slice([offset[l]..offset[l + 1], 0..e]);
-            let hard = balanced(&host(a), e, cap);
+            let sc = host(a);
+            let mut hard = balanced(&sc, e, cap);
+            if ragged {
+                fill_min(&sc, &mut hard, e, min_w);
+            }
             let onehot = tensor((0..rows[l].len() * e).map(|q| if hard[q / e] == (q % e) as i32 { 1.0 } else { 0.0 }).collect(), [rows[l].len(), e], device);
             let m = data[l].clone().matmul(onehot);
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
-            s += host(outside(m, 4))[0] / l_n as f32;
+            s += if ragged {
+                let mut w = vec![0.0f32; e];
+                hard.iter().filter(|&&j| j >= 0).for_each(|&j| w[j as usize] += 1.0);
+                host(outside_budget(m, &w, 4.0 * mean_w))[0]
+            } else {
+                host(outside(m, 4))[0]
+            } / l_n as f32;
         }
         s
     };
-    eprintln!("learning the grouping: importance outside the best 4 of {e} on other text {:.1}% before", 100.0 * measure(&z, &held));
+    eprintln!("learning the grouping: importance outside what runs at 4 of {e} experts' neurons on other text {:.1}% before", 100.0 * measure(&z, &held));
     let (ii, jj, ww) = (ints(pi, [np], device), ints(pj, [np], device), tensor(pw, [np, 1], device));
     let addev = device.clone().autodiff();
     for step in 1..=steps {
@@ -106,8 +172,15 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
             let al = a.clone().slice([offset[l]..offset[l + 1], 0..e]);
             let m = Tensor::<2>::from_inner(fit[l].clone()).matmul(al.clone());
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
-            for &k in &ks {
-                off = off + outside(m.clone(), k) / (ks.len() * l_n) as f64;
+            if ragged {
+                let w: Vec<f32> = host(al.clone().no_grad().sum_dim(0).reshape([e]));
+                for &k in ks {
+                    off = off + outside_budget(m.clone(), &w, k as f32 * mean_w) / (ks.len() * l_n) as f64;
+                }
+            } else {
+                for &k in ks {
+                    off = off + outside(m.clone(), k) / (ks.len() * l_n) as f64;
+                }
             }
             bal = bal + ((al.sum_dim(0) / cap as f64) - 1.0).powi_scalar(2).mean().reshape([1]) / l_n as f64;
         }
@@ -132,7 +205,11 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
     }
     let mut out = g;
     for l in 0..l_n {
-        let hard = balanced(&host(z.clone().slice([offset[l]..offset[l + 1], 0..e])), e, cap);
+        let sc = host(z.clone().slice([offset[l]..offset[l + 1], 0..e]));
+        let mut hard = balanced(&sc, e, cap);
+        if ragged {
+            fill_min(&sc, &mut hard, e, min_w);
+        }
         for (c, &i) in rows[l].iter().enumerate() {
             out[l][i] = hard[c];
         }

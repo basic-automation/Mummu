@@ -109,6 +109,9 @@ pub fn write(src: &GgufFile, moe: &Moe, act: super::teacher::Act, out: &Path) ->
         (k("expert_weights_norm"), GgufValue::Bool(moe.k < moe.experts)),
         (k("expert_gating_func"), GgufValue::U32(1)),
         (k("expert_route_block"), GgufValue::U32(moe.block as u32)),
+        // Experts of different widths: each layer's experts' real neuron counts,
+        // layer after layer; the banks are padded with all-zero neurons.
+        (k("expert_feed_forward_lengths"), GgufValue::Array(moe.weights.iter().flat_map(|w| host(w[3].clone().abs().sum_dim(2).greater_elem(0.0).float().sum_dim(1).reshape([moe.experts])).into_iter().map(|v| GgufValue::U32(v as u32))).collect())),
         (k("feed_forward.activation"), GgufValue::Str(act.name().into())),
     ];
     let mut meta: Vec<(String, GgufValue)> = src.metadata.iter().filter(|(n, _)| !set.iter().any(|(m, _)| m == n)).cloned().collect();
