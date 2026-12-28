@@ -497,7 +497,7 @@ pub trait FramedGpuOps: Backend {
 mod cube_impl {
     use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, SCALE, SIGMOID, TANH};
     use crate::nn::GELU_TANH;
-    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
+    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self, Cold, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -541,11 +541,11 @@ mod cube_impl {
             raw[at + 4] = w[blk + 21 + t];
             raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
         } else {
-            raw[at + 4] = w[blk + 1 + t];
+            raw[at + 4] = flat(w, blk, t, code);
         }
     }
 
-    /// Where a lane's two runs of 4 values start in a block (`Q8_0`: one).
+    /// Where a lane's two runs of 4 values start in a block (of 32: one).
     #[cube]
     fn starts(t: usize, #[comptime] code: u32) -> (usize, usize) {
         let mut a = 4 * t;
@@ -562,7 +562,7 @@ mod cube_impl {
 
     /// Whether two kinds hold the same values in the same lanes.
     const fn alike(a: u32, b: u32) -> bool {
-        a == b || (a < 2 && b < 2)
+        a == b || (a < 2 && b < 2) || (a >= 3 && b >= 3)
     }
 
     /// Bits `from..` of `q` moved to `to..`.
@@ -586,7 +586,7 @@ mod cube_impl {
     fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
         let d = f32::reinterpret(raw[at]);
         let q = raw[at + 4];
-        let runs = comptime!(if code == 3 { 1usize } else { 2usize });
+        let runs = comptime!(if code >= 3 { 1usize } else { 2usize });
         // Per run: what `Σ f x` and `Σ x` count.
         let mut by = Array::<f32>::new(2usize);
         let mut less = Array::<f32>::new(2usize);
@@ -620,8 +620,10 @@ mod cube_impl {
             }
             high = raw[at + 5] >> (2 * (u / 8));
         } else {
-            by[0usize] = d * 256.0f32;
-            less[0usize] = d * 384.0f32;
+            // Whole numbers from `-levels / 2` on.
+            let levels = comptime!(if code == 3 { 256.0f32 } else if code == 4 { 16.0f32 } else { 32.0f32 });
+            by[0usize] = d * levels;
+            less[0usize] = d * comptime!(if code == 3 { 384.0f32 } else if code == 4 { 24.0f32 } else { 48.0f32 });
         }
         let mut acc = 0.0f32;
         #[unroll]
@@ -639,6 +641,12 @@ mod cube_impl {
                 } else if comptime!(code == 2) {
                     bits = (shifted(q, comptime!((8 * i + 4 * r) as u32), 17u32) & 0x001E_0000) | ONE;
                     bits |= shifted(high, comptime!((8 * i + 4 * r) as u32), 21u32) & 0x0060_0000;
+                } else if comptime!(code == 4) {
+                    // `v + 8` in 4 bits.
+                    bits = (shifted(q ^ 0x0808_0808, comptime!((8 * i) as u32), 19u32) & 0x0078_0000) | ONE;
+                } else if comptime!(code == 5) {
+                    // `v + 16` in 5 bits.
+                    bits = (shifted(q ^ 0x1010_1010, comptime!((8 * i) as u32), 18u32) & 0x007C_0000) | ONE;
                 } else {
                     // `v + 128` in 8 bits.
                     bits = (shifted(q ^ 0x8080_8080, comptime!((8 * i) as u32), 15u32) & 0x007F_8000) | ONE;
@@ -717,14 +725,14 @@ mod cube_impl {
         #[comptime] tail: bool,
     ) {
         let bv = comptime!(block_values(codes[0]));
-        let nv = comptime!(if codes[0] == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if codes[0] >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let t = usize::cast_from(UNIT_POS_X) % lpb;
         let steps = comptime!(un as usize);
         // A second kind with its values elsewhere reads `x` for itself.
         let sets = comptime!(if two && !alike(codes[0], codes[1]) { 2usize } else { 1usize });
-        let all = comptime!(un as usize * if codes[0] == 3 { 4usize } else { 8usize });
+        let all = comptime!(un as usize * if codes[0] >= 3 { 4usize } else { 8usize });
         let mut raw = Array::<u32>::new(comptime!(2 * un as usize * RAW));
         let mut xs = Array::<f32>::new(comptime!(sets * all));
         let mut gs = Array::<f32>::new(comptime!(sets * all));
@@ -797,8 +805,8 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        let lpb = comptime!(if codes[0] == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if codes[0] == 3 { 8usize } else { 32usize });
+        let lpb = comptime!(if codes[0] >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if codes[0] >= 3 { 8usize } else { 32usize });
         let un = comptime!(unroll as usize);
         let nb = usize::cast_from(inp) / comptime!(block_values(codes[0]));
         let rows_w = (row * usize::cast_from(pitch.0), row * usize::cast_from(pitch.1));
@@ -858,7 +866,7 @@ mod cube_impl {
         #[comptime] unroll: u32,
         #[comptime] norm: u32,
     ) {
-        if comptime!(!two || (codes[0] == 3) == (codes[1] == 3)) {
+        if comptime!(!two || (codes[0] >= 3) == (codes[1] >= 3)) {
             dots::<N>(w, w2, x, gamma, row, 0usize, inp, pitch, 1.0f32, acc, sq, codes, two, unroll, norm);
         } else {
             let mut other = Array::<f32>::new(1usize);
@@ -2202,7 +2210,7 @@ mod tests {
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
         let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
-        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80].into_iter().enumerate() {
+        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
             let (l, w, b) = lin(kind, out, inp, 1 + s, true);

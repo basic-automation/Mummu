@@ -435,7 +435,7 @@ impl VisionTower {
         let projection = |n: &str, out: usize| -> Result<burn::nn::Linear, String> {
             // In the file's own form where a kernel runs it, else as floats.
             let name = format!("mm.{n}.weight");
-            let own = f.tensor(&name).and_then(|t| crate::gguf::kernel_kind(t.dtype)).filter(|_| kquant::supported(device));
+            let own = f.tensor(&name).and_then(|t| crate::nn::kquant::Kind::of(t.dtype)).filter(|_| kquant::supported(device));
             let blocks = own.zip(f.tensor_blocks(&name).map_err(|e| e.to_string())?).and_then(|(kind, b)| kquant::KQuantWeight::new(kind, out, merged, b));
             let weight = match blocks {
                 Some(w) => kquant::param(w, device, &crate::auto::file_id(&f.path)),

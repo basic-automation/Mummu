@@ -463,7 +463,7 @@ mod tests {
     fn the_best_rows_are_the_files() {
         let device = crate::backend::cpu_device();
         let (out, inp) = (6000, 512);
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).unwrap();
             let x = [wave(inp, 0.1), wave(inp, 5.0)].concat();
             let want = [w.matmul(&x[..inp], 1), w.matmul(&x[inp..], 1)].concat();

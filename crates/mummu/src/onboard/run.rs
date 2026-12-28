@@ -1825,6 +1825,19 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
     }
     let route: Option<Tensor<2>> = route.map(|r| r.flatten(0, 1));
     let choice = r.choice(&p.pool, route.as_ref());
+    let routing_of = |xt: &Tensor<2>| {
+            let _s = crate::prof::scope("moe.route");
+            match (choice, r.router()) {
+                (Some(c), _) => c.read(xt, r.n_experts),
+                (None, Some(own)) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, xt.clone()), r.n_experts, p.pool.top_k(r.top_k)),
+                (None, None) => unreachable!("a layer that follows has a choice"),
+            }
+    };
+    match p.pool.run_step_whole(p.layer, &xt, &|| routing_of(&xt)) {
+        Some((y, true)) => return p.pool.with_bias(p.layer, y).reshape([b, t, e]),
+        Some((y, false)) => return with_always(p, xt, y, step).reshape([b, t, e]),
+        None => {}
+    }
     // Router on the run device through the shared linear path; the members
     // run in the pool row, each where placement put it. A row wholly on the
     // run device routes there too, when that measures faster.
@@ -1832,14 +1845,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
         if let Some(y) = choice.and_then(|c| p.pool.run_routed_split(p.layer, c, &xt)) {
             return y;
         }
-        let routing = {
-            let _s = crate::prof::scope("moe.route");
-            match (choice, r.router()) {
-                (Some(c), _) => c.read(&xt, r.n_experts),
-                (None, Some(own)) => crate::nn::route_by(&own.gate, crate::nn::linear2(&own.linear, xt.clone()), r.n_experts, p.pool.top_k(r.top_k)),
-                (None, None) => unreachable!("a layer that follows has a choice"),
-            }
-        };
+        let routing = routing_of(&xt);
         p.pool.run_layer(p.layer, xt, &routing)
     };
     let routed = match choice {

@@ -125,11 +125,10 @@ impl Reader<'_> {
         Ok(n)
     }
 
-    /// The expert without a gate every token of layer `l` runs: `width`
-    /// units, `act` between `ffn_up_shexp` (and its bias) and
-    /// `ffn_down_shexp`.
-    fn plain_shared(&mut self, l: usize, width: usize, act: Activation, bias: bool) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
-        let one = self.src.packed_experts(l, "shexp", &[width], End { act, gated: false, bias })?;
+    /// The expert of `width` units every token of layer `l` runs, stored as
+    /// the ones it is routed to: `ffn_{gate,up,down}_shexp`.
+    fn plain_shared(&mut self, l: usize, width: usize, of: End) -> Result<Arc<dyn crate::nn::ExpertExec>, String> {
+        let one = self.src.packed_experts(l, "shexp", &[width], of)?;
         one.into_iter().next().ok_or_else(|| format!("blk.{l} has no shared expert"))
     }
 
@@ -230,6 +229,9 @@ impl Reader<'_> {
     fn parts(&mut self, l: usize, layer: &Layer) -> Result<Parts, String> {
         let b = |f: &str| format!("blk.{l}.{f}");
         let e = self.x.hidden;
+        // A layer whose experts lie end to end has what every token runs
+        // stored the same way, and runs it by the same kernels.
+        let packed = self.x.expert_widths.get(l).is_some_and(|w| !w.is_empty());
         let around = if self.x.streams.is_some() {
             Around::Streams([self.streams(&b("hc_attn"), true)?, self.streams(&b("hc_ffn"), true)?])
         } else {
@@ -267,12 +269,13 @@ impl Reader<'_> {
                 },
                 shared: shared
                     .iter()
-                    .filter(|_| ungated.is_none())
+                    .filter(|x| ungated.is_none() && !(packed && !x.gated))
                     .map(|x| Ok::<_, String>((self.shared(l, x.width, act)?, x.gated.then(|| self.src.vector(&b("ffn_gate_inp_shexp.weight")).map(Param::from_tensor)).transpose()?)))
                     .collect::<Result<_, _>>()?,
                 bias: ungated.filter(|u| u.down_bias).map(|_| self.src.vector(&b("ffn_down.bias"))).transpose()?,
                 plain: match (ungated, shared) {
-                    (Some(u), Some(x)) => Some(self.plain_shared(l, x.width, act, u.shared_bias)?),
+                    (Some(u), Some(x)) => Some(self.plain_shared(l, x.width, End { act, gated: false, bias: u.shared_bias })?),
+                    (None, Some(x)) if packed && !x.gated => Some(self.plain_shared(l, x.width, End { act, gated: true, bias: false })?),
                     _ => None,
                 },
             },

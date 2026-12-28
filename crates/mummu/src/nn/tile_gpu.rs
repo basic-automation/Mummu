@@ -132,7 +132,7 @@ pub trait TileGpuOps: Backend {
 pub(super) mod cube_impl {
     use super::{Cores, GELU, TileGpuOps};
     use crate::nn::GELU_TANH;
-    use crate::nn::kquant_gpu::{block_values, block_words};
+    use crate::nn::kquant_gpu::{block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self as pick, Like};
     use crate::nn::tile_int_gpu as int_tiles;
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -173,17 +173,17 @@ pub(super) mod cube_impl {
     #[cube]
     fn fetch(w: &Tensor<u32>, raw: &mut Array<u32>, row: usize, step: usize, t: usize, terms: usize, #[comptime] at: usize, #[comptime] code: u32) {
         let base = row * w.stride(0);
-        if comptime!(code == 3) {
+        if comptime!(code >= 3) {
             // Four 32-value blocks; past the row's end the last one again
             // (`x` is staged as zeros there).
             let last = terms / 32 - 1;
             #[unroll]
             for q in 0..4usize {
                 let b = step * 4 + q;
-                let blk = base + select(b < last, b, last) * 9;
+                let blk = base + select(b < last, b, last) * comptime!(block_words(code));
                 raw[at + 3 * q] = w[blk];
-                raw[at + 3 * q + 1] = w[blk + 1 + t];
-                raw[at + 3 * q + 2] = w[blk + 5 + t];
+                raw[at + 3 * q + 1] = flat(w, blk, t, code);
+                raw[at + 3 * q + 2] = flat(w, blk, t + 4, code);
             }
         } else {
             let bw = comptime!(block_words(code));
@@ -801,7 +801,7 @@ mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_tiles_match_host_to_f16() {
         let device = crate::backend::cuda_device();
-        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352)] {
+        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352), (Kind::Q40, 352), (Kind::Q50, 512)] {
             let out = 72;
             let w = random_weight(kind, out, inp, 11);
             let exact = w.dequantize_out_in();
@@ -833,7 +833,7 @@ mod tests {
     fn gpu_tiled_swiglu_matches_the_half_arm() {
         let device = crate::backend::cuda_device();
         let (inp, wide, m) = (512usize, 768usize, 67usize);
-        let kinds = [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q4K], [Kind::Q80, Kind::Q80, Kind::Q80]];
+        let kinds = [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q4K], [Kind::Q80, Kind::Q80, Kind::Q80], [Kind::Q4K, Kind::Q50, Kind::Q40]];
         for ([g, u, d], kind) in kinds.into_iter().flat_map(|k| [(k, Activation::Silu), (k, Activation::GeluTanh)]) {
             let up = |kind, out, inp, seed| GpuWeight::upload(&random_weight(kind, out, inp, seed), &device);
             let (g, u, d) = (up(g, wide, inp, 1), up(u, wide, inp, 2), up(d, inp, wide, 3));
@@ -858,7 +858,7 @@ mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_int_tiles_stay_close_to_exact() {
         let device = crate::backend::cuda_device();
-        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352)] {
+        for (kind, inp) in [(Kind::Q4K, 768), (Kind::Q5K, 512), (Kind::Q6K, 768), (Kind::Q80, 512), (Kind::Q80, 352), (Kind::Q40, 352), (Kind::Q50, 512)] {
             let out = 72;
             let w = random_weight(kind, out, inp, 11);
             let exact = w.dequantize_out_in();
@@ -890,6 +890,7 @@ mod tests {
             ([Kind::Q5K, Kind::Q6K, Kind::Q4K], 768),
             ([Kind::Q80, Kind::Q80, Kind::Q80], 768),
             ([Kind::Q4K, Kind::Q4K, Kind::Q80], 1408),
+            ([Kind::Q50, Kind::Q4K, Kind::Q40], 1408),
         ]
         .into_iter()
         .flat_map(|(k, wide)| [(k, wide, Activation::Silu), (k, wide, Activation::GeluTanh)])

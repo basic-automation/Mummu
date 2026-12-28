@@ -30,12 +30,29 @@ const fn id(t: GgmlType) -> u32 {
     }
 }
 
-/// `v` stored as `to`: f32, f16 or `Q8_0`.
+/// 32 values as a scale on whole numbers of 4 or 5 bits.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn small_block(b: &[f32], to: GgmlType) -> Vec<u8> {
+    let half = if to == GgmlType::Q40 { 8.0 } else { 16.0 };
+    let scale = half::f16::from_f32(b.iter().fold(0f32, |m, v| m.max(v.abs())) / (half - 1.0));
+    let by = if scale.to_f32() > 0.0 { 1.0 / scale.to_f32() } else { 0.0 };
+    let q: Vec<u8> = b.iter().map(|v| ((v * by).round() + half).clamp(0.0, 2.0 * half - 1.0) as u8).collect();
+    let mut out = scale.to_le_bytes().to_vec();
+    if to == GgmlType::Q50 {
+        // The fifth bits, then the lower four.
+        out.extend(q.iter().enumerate().fold(0u32, |m, (i, q)| m | u32::from(q >> 4) << i).to_le_bytes());
+    }
+    out.extend((0..16).map(|i| q[i] & 15 | (q[i + 16] & 15) << 4));
+    out
+}
+
+/// `v` stored as `to`: f32, f16, bf16, `Q8_0`, `Q4_0` or `Q5_0`.
 fn stored_as(v: &[f32], to: GgmlType) -> Vec<u8> {
     use rayon::prelude::*;
     match to {
         GgmlType::F32 => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
         GgmlType::F16 => v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect(),
+        GgmlType::BF16 => v.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect(),
         GgmlType::Q80 => v
             .par_chunks_exact(32)
             .flat_map_iter(|b| {
@@ -45,6 +62,7 @@ fn stored_as(v: &[f32], to: GgmlType) -> Vec<u8> {
                 half::f16::from_f32(scale).to_le_bytes().into_iter().chain(b.iter().map(move |v| (v * by).round() as i8 as u8)).collect::<Vec<u8>>()
             })
             .collect(),
+        GgmlType::Q40 | GgmlType::Q50 => v.par_chunks_exact(32).flat_map_iter(|b| small_block(b, to)).collect(),
         _ => panic!("no way to write {to:?} here"),
     }
 }
@@ -178,7 +196,7 @@ fn worst(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / peak
 }
 
-const MIXES: [(GgmlType, GgmlType); 5] = [(GgmlType::F32, GgmlType::F32), (GgmlType::F16, GgmlType::F16), (GgmlType::Q80, GgmlType::Q80), (GgmlType::Q80, GgmlType::F16), (GgmlType::F32, GgmlType::Q80)];
+const MIXES: [(GgmlType, GgmlType); 7] = [(GgmlType::BF16, GgmlType::BF16), (GgmlType::BF16, GgmlType::Q80), (GgmlType::F32, GgmlType::F32), (GgmlType::F16, GgmlType::F16), (GgmlType::Q80, GgmlType::Q80), (GgmlType::Q80, GgmlType::F16), (GgmlType::F32, GgmlType::Q80)];
 
 /// Experts end to end are the padded ones, in every mix of types a toy can be
 /// written in, all on or two of four, with a choice shared by a block of
@@ -341,7 +359,7 @@ fn malformed_experts_end_to_end_are_refused() {
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.1.ffn_down_exps.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.1.ffn_down_exps.weight"]);
     refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_down_shexp.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.0.ffn_down_shexp.weight"]);
     // A type no kernel multiplies.
-    refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_up_exps.weight" { (d, id(GgmlType::Q40)) } else { (d, t) }), &["blk.0.ffn_up_exps.weight", "Q4_0"]);
+    refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_up_exps.weight" { (d, id(GgmlType::Q41)) } else { (d, t) }), &["blk.0.ffn_up_exps.weight", "Q4_1"]);
     // And no pack is made of it.
     let dir = old.with_file_name("pack");
     let e = crate::pack::import_gguf(&good, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, 4), |_, _, _| {}).expect_err("refused");
@@ -379,6 +397,50 @@ fn a_matrix_end_to_end_is_a_view_of_the_file() {
     }
 }
 
+/// `Q4_0` and `Q5_0` answer as the same values in `Q8_0`, to the bit: they
+/// are read as that, once, and what cuts them into experts copies nothing.
+/// Blocks of a flat type as `Q8_0` ones: the same scales and whole numbers.
+fn as_q8(ty: GgmlType, raw: &[u8]) -> Vec<u8> {
+    let kind = crate::nn::kquant::Kind::of(ty).unwrap();
+    raw.chunks_exact(kind.block_bytes()).flat_map(|b| {
+        let one = [&[0x00, 0x3C], &b[2..]].concat();
+        let whole = crate::gguf::dequantize(ty, &one).unwrap();
+        b[..2].iter().copied().chain(whole.into_iter().map(|v| v as i8 as u8)).collect::<Vec<_>>()
+    }).collect()
+}
+
+fn small_types(on: &dyn Fn(&std::path::Path) -> Vec<f32>) {
+    let old = padded(4);
+    let small = |ty| beside(&old, "small.gguf", &end_to_end(&GgufFile::open(&old).unwrap(), ty, ty));
+    for ty in [GgmlType::Q40, GgmlType::Q50] {
+        let p = small(ty);
+        let got = on(&p);
+        let f = GgufFile::open(&p).unwrap();
+        let wide = |n: &str| f.tensors.iter().any(|t| t.name == n && t.dtype == ty);
+        // Its blocks as Q8_0 ones, the file otherwise as it is.
+        let header = f.metadata.iter().fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
+        let (mut h, mut payload) = (header, Vec::new());
+        for t in &f.tensors {
+            payload.resize(payload.len().next_multiple_of(32), 0);
+            let (ty, raw) = if wide(&t.name) { (GgmlType::Q80, as_q8(t.dtype, &f.tensor_blocks(&t.name).unwrap().unwrap())) } else { (t.dtype, f.read_tensor_raw(&t.name).unwrap()) };
+            h = h.tensor(&t.name, &t.dims, id(ty), payload.len() as u64);
+            payload.extend(raw);
+        }
+        let want = on(&beside(&old, "wide.gguf", &h.build_with_payload(&payload)));
+        assert!(worst(&got, &want) < 1e-6, "{ty:?}: {}", worst(&got, &want));
+        let down = f.tensors.iter().find(|t| t.name == "blk.0.ffn_down_exps.weight").unwrap();
+        let m = super::bank::mat(&f, down).unwrap();
+        assert_eq!(m.block(), 32);
+        assert!(m.shares(&m.cols(&(32..64))) && m.shares(&m.rows(&(1..3))), "a window is no copy");
+    }
+}
+
+#[test]
+fn small_whole_numbers_answer_as_q8() {
+    let host = crate::backend::cpu_device();
+    small_types(&|p| answers(&onboard_gguf(p, &host, Options::default()).unwrap().graph, &host));
+}
+
 /// Write `MUMMU_SPLIT_GGUF`, a real file with padded banks, again with its
 /// experts end to end, as `MUMMU_SPLIT_OUT`: gate, up and down in `Q8_0`, or
 /// in f16 with `MUMMU_SPLIT_F16`, which keeps its values as they are.
@@ -390,4 +452,18 @@ fn a_real_file_is_written_end_to_end() {
     let bytes = end_to_end(&GgufFile::open(&from).unwrap(), ty, ty);
     println!("{} bytes from {}", bytes.len(), std::fs::metadata(&from).unwrap().len());
     std::fs::write(&to, bytes).unwrap();
+}
+
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_small_whole_numbers_answer_as_q8() {
+    let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+    small_types(&|p| {
+        let mut g = onboard_gguf(p, &host, Options::default()).unwrap().graph;
+        let mut copies = super::rehome::Copies::default();
+        let _away: Vec<_> = super::rehome::parts(&g).iter().map(|p| super::rehome::send(&mut g, p, &gpu, &mut copies).unwrap()).collect();
+        let pool = super::moe::pool(&g).unwrap();
+        (0..pool.num_layers()).for_each(|l| assert!(pool.set_resident(l, &[0, 1, 2, 3], &gpu).is_ok()));
+        answers(&g, &gpu)
+    });
 }

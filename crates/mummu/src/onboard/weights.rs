@@ -138,7 +138,7 @@ pub struct FileWeights<'a> {
 #[must_use]
 pub fn native_bytes(t: &GgufTensorInfo, device: &Device) -> Option<u64> {
     let runs = !crate::import::float_load() && t.dims.len() == 2 && kquant::supported(device);
-    let kind = runs.then(|| crate::gguf::kernel_kind(t.dtype)).flatten()?;
+    let kind = runs.then(|| crate::nn::kquant::Kind::of(t.dtype)).flatten()?;
     t.dims[0].is_multiple_of(kind.block() as u64).then(|| crate::nn::kquant_gpu::blocks_bytes(kind, t.element_count()))
 }
 
@@ -226,7 +226,7 @@ impl<'a> FileWeights<'a> {
         let whole = size(info.dims[1])?;
         let order = self.paired.get(name).map(|&h| unpaired(out, h, self.rope_dim));
         let keep = !crate::import::float_load() && (self.repack == QuantPolicy::Off || want.kind == Kind::Table);
-        let native = (keep && kquant::supported(self.device)).then(|| crate::gguf::kernel_kind(info.dtype)).flatten().filter(|k| inp.is_multiple_of(k.block()));
+        let native = (keep && kquant::supported(self.device)).then(|| crate::nn::kquant::Kind::of(info.dtype)).flatten().filter(|k| inp.is_multiple_of(k.block()));
         if info.dtype != crate::gguf::GgmlType::F32 && want.kind == Kind::Matrix {
             crate::nn::refarith::register_linear(inp, out, info.dtype);
         }

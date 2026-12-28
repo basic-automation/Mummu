@@ -1242,15 +1242,18 @@ impl ExpertPool {
     #[must_use]
     pub fn with_plain(&self, layer: usize, xt: &Tensor<2>, sum: Tensor<2>) -> Tensor<2> {
         let (device, dtype) = (sum.device(), sum.dtype());
-        let mut sum = sum;
-        if let Some(b) = self.bias(layer) {
-            let w = b.dims()[0];
-            sum = sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]));
-        }
+        let mut sum = self.with_bias(layer, sum);
         for x in self.plain_always(layer) {
             sum = sum.add(crate::backend::move_to(x.run_tensor(xt.clone()), &device).cast(dtype));
         }
         sum
+    }
+
+    /// `sum [rows, hidden]` with `layer`'s bias, where it has one.
+    pub(crate) fn with_bias(&self, layer: usize, sum: Tensor<2>) -> Tensor<2> {
+        let Some(b) = self.bias(layer) else { return sum };
+        let (w, device, dtype) = (b.dims()[0], sum.device(), sum.dtype());
+        sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]))
     }
 
     /// The sum of `layer`'s always-on experts over `xt` (`None`: it has
@@ -1652,6 +1655,35 @@ impl ExpertPool {
         };
         let lends = bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled() && self.can_lend(layer);
         self.run_layer_lending(layer, xt, routing, host, least.filter(|_| lends))
+    }
+
+    /// One token's experts together with what every token runs, where all of
+    /// them are the file's blocks on the host: their products have the same
+    /// input, and one pair of parallel jobs does the work of two. On the
+    /// calling pool. `None`: they run apart, nothing ran.
+    pub fn run_step_whole(&self, layer: usize, xt: &Tensor<2>, routing: &dyn Fn() -> Routing) -> Option<(Tensor<2>, bool)> {
+        use std::sync::atomic::Ordering;
+        let [bt, h] = xt.dims();
+        let device = xt.device();
+        if bt != 1 || !crate::backend::is_flex(&device) || experts_only() || super::refarith::enabled() || self.bank(layer).is_some() || self.row_len(layer) == 0 {
+            return None;
+        }
+        let first = self.home(layer, 0);
+        first.packed()?;
+        let routing = routing();
+        let active: Vec<super::residency::Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, (rows, _))| !rows.is_empty()).collect();
+        let homes: Vec<std::sync::Arc<dyn ExpertExec>> = active.iter().map(|(e, _)| self.home(layer, *e)).collect();
+        let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
+        let whole = super::packed::row_of(&homes).and_then(|row| {
+            let _s = crate::prof::scope("moe.whole");
+            row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active)
+        });
+        let Some(y) = whole else {
+            return Some((self.run_layer(layer, xt.clone(), &routing), false));
+        };
+        active.iter().for_each(|(e, _)| drop(self.hits[layer][*e].fetch_add(1, Ordering::Relaxed)));
+        self.counted[layer].fetch_add(1, Ordering::Relaxed);
+        Some((Tensor::from_data(burn::tensor::TensorData::new(y, [1, h]), (&device, xt.dtype())), true))
     }
 
     /// [`Self::run_layer_read`] with the experts that are not resident and

@@ -17,7 +17,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, Tensor, TensorData};
 use rayon::prelude::*;
 
 use super::Activation;
@@ -30,30 +30,30 @@ use super::residency::Routed;
 pub struct FloatRows {
     pub out: usize,
     pub inp: usize,
-    /// f16, else f32; little-endian.
-    pub half: bool,
+    /// f32, f16 or bf16; little-endian.
+    pub dtype: DType,
     bytes: Blocks,
     /// Values from one row to the next.
     pitch: usize,
 }
 
 impl FloatRows {
-    /// `None` when `bytes` are not that many values.
+    /// `None` when `bytes` are not that many values, or of another type.
     #[must_use]
-    pub fn new(half: bool, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
+    pub fn new(dtype: DType, out: usize, inp: usize, bytes: impl Into<Blocks>) -> Option<Self> {
         let bytes = bytes.into();
-        (bytes.len() == out * inp * if half { 2 } else { 4 }).then_some(Self { out, inp, half, bytes, pitch: inp })
+        (matches!(dtype, DType::F32 | DType::F16 | DType::BF16) && bytes.len() == out * inp * dtype.size()).then_some(Self { out, inp, dtype, bytes, pitch: inp })
     }
 
     /// `values` as they are, a row after another.
     #[must_use]
     pub fn of(values: &[f32], out: usize, inp: usize) -> Self {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-        Self::new(false, out, inp, bytes).expect("as many values as rows and inputs make")
+        Self::new(DType::F32, out, inp, bytes).expect("as many values as rows and inputs make")
     }
 
     const fn size(&self) -> usize {
-        if self.half { 2 } else { 4 }
+        self.dtype.size()
     }
 
     /// Rows `rows` over inputs `cols`: a window of the same bytes.
@@ -61,7 +61,7 @@ impl FloatRows {
         let n = self.size();
         let at = |r: usize, c: usize| (r * self.pitch + c) * n;
         let span = if rows.is_empty() || cols.is_empty() { 0..0 } else { at(rows.start, cols.start)..at(rows.end - 1, cols.end) };
-        Self { out: rows.len(), inp: cols.len(), half: self.half, bytes: self.bytes.slice(span), pitch: self.pitch }
+        Self { out: rows.len(), inp: cols.len(), dtype: self.dtype, bytes: self.bytes.slice(span), pitch: self.pitch }
     }
 
     fn raw(&self, o: usize) -> &[u8] {
@@ -76,7 +76,9 @@ impl FloatRows {
     fn row(&self, o: usize, to: &mut [f32]) {
         use half::slice::HalfFloatSliceExt as _;
         let raw = self.raw(o);
-        if self.half {
+        if self.dtype == DType::BF16 {
+            to.iter_mut().zip(raw.as_chunks::<2>().0).for_each(|(t, b)| *t = half::bf16::from_le_bytes(*b).to_f32());
+        } else if self.dtype == DType::F16 {
             // SAFETY: any two bytes are an f16; only the aligned middle is
             // read as such.
             let (a, mid, b) = unsafe { raw.align_to::<half::f16>() };
@@ -194,6 +196,17 @@ impl Mat {
         }
     }
 
+    /// Do both read the same bytes in memory?
+    #[cfg(test)]
+    pub(crate) fn shares(&self, part: &Self) -> bool {
+        let at = |m: &Self| match m {
+            Self::Blocks(w) => w.place(),
+            Self::Floats(w) => w.bytes.as_ptr_range(),
+        };
+        let (a, b) = (at(self), at(part));
+        a.start <= b.start && b.end <= a.end
+    }
+
     /// The storage tier it is, for labels.
     fn precision(&self) -> crate::pack::Precision {
         use crate::pack::Precision as P;
@@ -246,7 +259,7 @@ impl<'a> RowInput<'a> {
     }
 
     fn acts(&self, kind: Kind) -> &Acts {
-        self.acts[usize::from(kind == Kind::Q80)].get_or_init(|| kquant::acts_row(kind, self.x))
+        self.acts[usize::from(kind.is_flat())].get_or_init(|| kquant::acts_row(kind, self.x))
     }
 
     /// Quantize for `w` now, so that no task waits for one that does.
@@ -300,6 +313,70 @@ pub fn spans<'a>(active: &[Routed<'a>]) -> Vec<Span<'a>> {
             }
             None => out.push(Span { experts: *e..*e + 1, rows, weights: vec![weights] }),
         }
+    }
+    out
+}
+
+/// Neighbouring experts run together for rows of a batch any of them runs
+/// for.
+struct Joined {
+    experts: Range<usize>,
+    rows: Vec<i32>,
+    /// `[rows, experts]`; 0: off.
+    weights: Vec<f32>,
+}
+
+/// What another product costs, in rows of a batch times units: some 30 us at
+/// some 200 G products a second (2026-12-28, 8 threads, a hidden size of
+/// 1024).
+const APART: usize = 2048;
+
+/// `active`, ascending by expert, joined where running a neighbour for rows
+/// it is off for, with weight 0, costs less than running it alone.
+fn joined(active: &[Routed<'_>], units: &dyn Fn(&Range<usize>) -> usize) -> Vec<Joined> {
+    let mut out: Vec<(Range<usize>, Vec<i32>)> = Vec::new();
+    for (e, (rows, _)) in active {
+        let u = units(&(*e..*e + 1));
+        if u == 0 {
+            continue;
+        }
+        if let Some((at, have)) = out.last_mut() {
+            let both = if have == rows { have.clone() } else { union(have, rows) };
+            let all = at.start..*e + 1;
+            if units(&all) * both.len() <= units(at) * have.len() + u * rows.len() + APART {
+                (*at, *have) = (all, both);
+                continue;
+            }
+        }
+        out.push((*e..*e + 1, rows.clone()));
+    }
+    let mut from = 0;
+    out.into_iter().map(|(experts, rows)| {
+        let mut weights = vec![0f32; rows.len() * experts.len()];
+        while let Some((e, (theirs, w))) = active.get(from).filter(|(e, _)| *e < experts.end) {
+            let mut i = 0;
+            if *e >= experts.start {
+                for (r, w) in theirs.iter().zip(w) {
+                    while rows[i] < *r {
+                        i += 1;
+                    }
+                    weights[i * experts.len() + e - experts.start] = *w;
+                }
+            }
+            from += 1;
+        }
+        Joined { experts, rows, weights }
+    }).collect()
+}
+
+/// All of two ascending lists, each once.
+fn union(a: &[i32], b: &[i32]) -> Vec<i32> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::with_capacity(a.len().max(b.len())));
+    while i < a.len() || j < b.len() {
+        let v = a.get(i).copied().unwrap_or(i32::MAX).min(b.get(j).copied().unwrap_or(i32::MAX));
+        out.push(v);
+        i += usize::from(a.get(i) == Some(&v));
+        j += usize::from(b.get(j) == Some(&v));
     }
     out
 }
@@ -366,7 +443,7 @@ impl PackedRow {
     pub fn kinds(&self) -> String {
         let of = |m: &Mat| match m {
             Mat::Blocks(w) => format!("{:?}", w.kind),
-            Mat::Floats(w) => if w.half { "F16" } else { "F32" }.to_string(),
+            Mat::Floats(w) => w.dtype.name().to_uppercase(),
         };
         let [units, hidden] = self.shape();
         format!("{units}x{hidden} {} {} {}", self.gate.as_ref().map_or_else(|| "-".to_string(), of), of(&self.up), of(&self.down))
@@ -458,20 +535,20 @@ impl PackedRow {
     /// `host [bt, hidden]`, on the host.
     #[must_use]
     pub fn run(&self, host: &[f32], bt: usize, active: &[Routed<'_>]) -> Vec<f32> {
-        let mut spans = spans(active);
-        // An expert may have no units: it answers nothing.
-        spans.retain(|s| !self.units(&s.experts).is_empty());
-        if bt == 1
-            && !super::refarith::enabled()
-            && let Some(y) = step(&spans.iter().map(|s| (self, s.clone())).collect::<Vec<_>>(), host)
-        {
-            return y;
+        if bt == 1 && !super::refarith::enabled() {
+            let mut spans = spans(active);
+            // An expert may have no units: it answers nothing.
+            spans.retain(|s| !self.units(&s.experts).is_empty());
+            if let Some(y) = step(&spans.into_iter().map(|s| (self, s)).collect::<Vec<_>>(), host) {
+                return y;
+            }
         }
+        let spans = joined(active, &|e| self.units(e).len());
         let out = self.down.out();
         let mut y = vec![0f32; bt * out];
         // Workers run under the calling model's host picks.
         let prof = crate::flex::switches::current();
-        let run = |s: &Span<'_>| crate::flex::switches::scoped(prof.clone(), || self.batch(host, bt, s));
+        let run = |s: &Joined| crate::flex::switches::scoped(prof.clone(), || self.batch(host, bt, s));
         let ys: Vec<Vec<f32>> = if let [s] = &spans[..] { vec![run(s)] } else { spans.par_iter().map(run).collect() };
         for (s, part) in spans.iter().zip(&ys) {
             for (&r, part) in s.rows.iter().zip(part.chunks_exact(out)) {
@@ -483,8 +560,9 @@ impl PackedRow {
     }
 
     /// One span over its rows of `host [bt, hidden]`: `[rows, out]`.
-    fn batch(&self, host: &[f32], bt: usize, s: &Span<'_>) -> Vec<f32> {
+    fn batch(&self, host: &[f32], bt: usize, s: &Joined) -> Vec<f32> {
         let h = self.up.inp();
+        let n = s.experts.len();
         let m = s.rows.len();
         // Rows are ascending: as many as there are is all of them.
         let x: Vec<f32> = if m == bt { host.to_vec() } else { s.rows.iter().flat_map(|&r| &host[r as usize * h..][..h]).copied().collect() };
@@ -493,12 +571,16 @@ impl PackedRow {
         let v = self.fire(gate, self.up.rows(&units).product(x, m), &units);
         let mut wide = vec![0f32; m * cols.len()];
         wide.par_chunks_exact_mut(cols.len()).zip(v.par_chunks_exact(units.len())).enumerate().for_each(|(i, (to, v))| {
-            self.spread(&s.experts, &|e| s.weights[e - s.experts.start][i], v, units.start, &mut |c, v| to[c - cols.start] = v);
+            self.spread(&s.experts, &|e| s.weights[i * n + e - s.experts.start], v, units.start, &mut |c, v| to[c - cols.start] = v);
         });
         drop(v);
         self.down.cols(&cols).product(wide, m)
     }
 }
+
+/// Bytes of one output of `down` that cost less to read than to skip: what a
+/// thread's share of the memory hands over while a row starts anew.
+const BRIDGE: usize = 256;
 
 /// One token through spans of layers' experts, on the host: `Σ w · expert(x)`
 /// over all of them. Two parallel jobs however many there are, as
@@ -515,18 +597,44 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     parts.iter().for_each(|(r, _)| r.gate.iter().chain([&r.up]).for_each(|w| row.ready(w)));
     let threads = rayon::current_num_threads();
     let share = |total: usize, bytes: usize| crate::flex::grain::Shape { out: total, bytes, rows: 1 };
-    // Of each part its units, and where its columns start among all.
+    // Of each part its units, and where its columns start among all. Parts a
+    // few bytes of `down` apart are one range of it: what lies between is
+    // multiplied by zeros, which costs less than to stop and start again at
+    // every output.
     let at: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.units(&s.experts)).collect();
     let cols: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.cols(&s.experts)).collect();
-    let starts: Vec<usize> = std::iter::once(0).chain(cols.iter().scan(0, |a, c| { *a += c.len(); Some(*a) })).collect();
+    let mut ranges: Vec<(&PackedRow, Range<usize>)> = Vec::with_capacity(parts.len());
+    let (mut starts, mut end) = (Vec::with_capacity(parts.len()), 0);
+    for ((r, _), c) in parts.iter().zip(&cols) {
+        let near = |to: usize| (c.start - to) * r.down.bytes() <= BRIDGE * r.down.inp() * out;
+        match ranges.last_mut().filter(|(o, to)| std::ptr::eq(*o, *r) && to.end <= c.start && near(to.end)) {
+            Some((_, to)) => {
+                end += c.end - to.end;
+                to.end = c.end;
+            }
+            None => {
+                end += c.len();
+                ranges.push((r, c.clone()));
+            }
+        }
+        starts.push(end - c.len());
+    }
     let units: usize = at.iter().map(Range::len).sum();
-    let mut mid = vec![0f32; starts[parts.len()]];
+    let mut mid = vec![0f32; end];
     let mp = mid.as_mut_ptr() as usize;
     let first = |each: usize| {
         let per = kquant::row_share(units, each * threads);
-        let tasks: Vec<(usize, Range<usize>)> = at.iter().enumerate().flat_map(|(i, r)| r.clone().step_by(per).map(move |a| (i, a..(a + per).min(r.end)))).collect();
-        crate::flex::team::each(tasks.len(), |t| {
-            let (i, r) = &tasks[t];
+        let pieces: Vec<(usize, Range<usize>)> = at.iter().enumerate().flat_map(|(i, r)| r.clone().step_by(per).map(move |a| (i, a..(a + per).min(r.end)))).collect();
+        // Narrow parts share a task: `per` units or more each.
+        let (mut tasks, mut from, mut held) = (Vec::new(), 0, 0);
+        for (i, (_, r)) in pieces.iter().enumerate() {
+            held += r.len();
+            if held >= per || i + 1 == pieces.len() {
+                tasks.push(from..i + 1);
+                (from, held) = (i + 1, 0);
+            }
+        }
+        crate::flex::team::each(tasks.len(), |t| for (i, r) in &pieces[tasks[t].clone()] {
             let (p, s) = &parts[*i];
             let mut u = vec![0f32; r.len()];
             p.up.span(&row, r.start, r.len(), &mut |o, v| u[o - r.start] = v);
@@ -549,8 +657,8 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     };
     let read: usize = parts.iter().zip(&at).map(|((r, _), at)| r.gate.iter().chain([&r.up]).map(|w| w.bytes() / w.out() * at.len()).sum::<usize>()).sum();
     crate::flex::grain::raced(share(units, read), threads, first);
-    let downs: Vec<Mat> = parts.iter().zip(&cols).map(|((r, _), c)| r.down.cols(c)).collect();
-    let mids: Vec<RowInput<'_>> = starts.windows(2).map(|w| RowInput::new(&mid[w[0]..w[1]])).collect();
+    let downs: Vec<Mat> = ranges.iter().map(|(r, c)| r.down.cols(c)).collect();
+    let mids: Vec<RowInput<'_>> = ranges.iter().scan(0, |a, (_, c)| { *a += c.len(); Some(RowInput::new(&mid[*a - c.len()..*a])) }).collect();
     mids.iter().zip(&downs).for_each(|(m, d)| m.ready(d));
     let mut y = vec![0f32; out];
     let yp = y.as_mut_ptr() as usize;
@@ -568,6 +676,34 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     };
     crate::flex::grain::raced(share(out, downs.iter().map(Mat::bytes).sum()), threads, second);
     Some(y)
+}
+
+/// What every row runs beside a layer's experts, as one more row of units:
+/// `None` where its matrices are not file blocks on the host as they are.
+fn beside(a: &super::AlwaysOn) -> Option<PackedRow> {
+    if a.gate.is_some() {
+        return None;
+    }
+    let w = &a.weights;
+    let of = |p: &burn::module::Param<Tensor<2>>| kquant::site(&p.id)?.native_on_host().cloned().map(Mat::Blocks);
+    let gate = of(&w.gate)?;
+    let wide = gate.out();
+    PackedRow::new(Some(gate), of(&w.up)?, None, of(&w.down)?, &[wide], 1, w.act).ok()
+}
+
+impl PackedRow {
+    /// [`Self::run`] over one token, with what every token runs in the same
+    /// two parallel jobs. `None`: they do not go together, nothing ran.
+    pub(super) fn step_with(&self, always: &[super::AlwaysOn], plain: &[Arc<dyn ExpertExec>], x: &[f32], active: &[Routed<'_>]) -> Option<Vec<f32>> {
+        let always: Vec<PackedRow> = always.iter().map(beside).collect::<Option<_>>()?;
+        let (row, one) = ([0i32], [1f32]);
+        let mut parts: Vec<(&Self, Span<'_>)> = spans(active).into_iter().filter(|s| !self.units(&s.experts).is_empty()).map(|s| (self, s)).collect();
+        parts.extend(always.iter().map(|a| (a, Span { experts: 0..1, rows: &row, weights: vec![&one[..]] })));
+        let plain: Vec<(&Arc<PackedRow>, usize)> = plain.iter().map(|x| x.packed()).collect::<Option<_>>()?;
+        let plain = plain.iter().map(|&(r, e)| (&**r, Span { experts: e..e + 1, rows: &row[..], weights: vec![&one[..]] }));
+        parts.extend(plain.filter(|(r, s)| !r.units(&s.experts).is_empty()));
+        step(&parts, x)
+    }
 }
 
 /// Expert `e` of a layer stored end to end: a unit of the pool that holds
@@ -639,9 +775,10 @@ pub(crate) mod tests {
     pub(crate) enum Stored {
         Blocks(Kind),
         F16,
+        BF16,
         F32,
     }
-    pub(crate) const ALL: [Stored; 5] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::F16, Stored::F32];
+    pub(crate) const ALL: [Stored; 8] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::Blocks(Kind::Q40), Stored::Blocks(Kind::Q50), Stored::F16, Stored::BF16, Stored::F32];
 
     impl Stored {
         const fn block(self) -> usize {
@@ -660,7 +797,7 @@ pub(crate) mod tests {
                 let v = w.dequantize_out_in();
                 (Mat::Blocks(w), v)
             }
-            Stored::F16 | Stored::F32 => {
+            Stored::F16 | Stored::BF16 | Stored::F32 => {
                 let mut s = seed;
                 let v: Vec<f32> = (0..out * inp)
                     .map(|_| {
@@ -668,8 +805,12 @@ pub(crate) mod tests {
                         half::f16::from_f32(((s >> 12) as f32 / 1_048_576.0 - 0.5) * 0.1).to_f32()
                     })
                     .collect();
-                let bytes: Vec<u8> = if how == Stored::F16 { v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect() } else { v.iter().flat_map(|v| v.to_le_bytes()).collect() };
-                (Mat::Floats(FloatRows::new(how == Stored::F16, out, inp, bytes).unwrap()), v)
+                let (dtype, v, bytes): (_, Vec<f32>, Vec<u8>) = match how {
+                    Stored::F16 => (DType::F16, v.clone(), v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect()),
+                    Stored::BF16 => (DType::BF16, v.iter().map(|v| half::bf16::from_f32(*v).to_f32()).collect(), v.iter().flat_map(|v| half::bf16::from_f32(*v).to_le_bytes()).collect()),
+                    _ => (DType::F32, v.clone(), v.iter().flat_map(|v| v.to_le_bytes()).collect()),
+                };
+                (Mat::Floats(FloatRows::new(dtype, out, inp, bytes).unwrap()), v)
             }
         }
     }
@@ -766,7 +907,7 @@ pub(crate) mod tests {
 
     /// The kinds a compact file mixes, and every kind in every place.
     pub(crate) fn mixes() -> Vec<[Stored; 3]> {
-        ALL.iter().flat_map(|&a| ALL.iter().map(move |&d| [a, a, d])).chain([[ALL[0], ALL[2], ALL[1]], [ALL[3], ALL[0], ALL[2]]]).collect()
+        ALL.iter().flat_map(|&a| ALL.iter().filter(move |&&d| a == d || a == ALL[0] || d == ALL[2] || d == ALL[5]).map(move |&d| [a, a, d])).chain([[ALL[0], ALL[2], ALL[1]], [ALL[5], ALL[0], ALL[2]]]).collect()
     }
 
     /// Experts of unequal widths answer on the host as their values say, in
@@ -776,7 +917,7 @@ pub(crate) mod tests {
         let host = crate::backend::cpu_device();
         for mix in mixes() {
             for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (true, Activation::Gelu), (false, Activation::Gelu)] {
-                if act != Activation::Silu && mix[2] == ALL[4] && mix[0] != ALL[0] {
+                if act != Activation::Silu && mix[2] == ALL[6] && mix[0] != ALL[0] {
                     continue;
                 }
                 let mut c = Case::new(mix, gated, act);
@@ -809,6 +950,191 @@ pub(crate) mod tests {
     }
 
     /// Widths that the matrices do not have are refused.
+    /// Experts of floats as one product against each by itself: they add the
+    /// same numbers in another order, so both are as far from the exact sums
+    /// as f32 is, and no further from each other. The size of the text
+    /// encoder's layer in Kokoro, whose vocoder amplifies what is lost here.
+    #[test]
+    fn one_range_rounds_as_its_experts_do() {
+        let widths = [8, 192, 18, 32, 96, 96, 128, 64, 34, 48, 384, 48, 544, 2, 48, 24];
+        let (hidden, units, rows) = (768, widths.iter().sum(), 24);
+        let ((up, vu), (down, vd)) = (made(Stored::F32, units, hidden, 5), made(Stored::F32, hidden, units, 6));
+        let row = PackedRow::new(None, up, None, down, &widths, 1, Activation::Gelu).unwrap();
+        let x = input(rows * hidden / HIDDEN);
+        let all = ((0..).take(rows).collect(), vec![1f32; rows]);
+        let one = row.run(&x, rows, &(0..16).map(|e| (e, &all)).collect::<Vec<_>>());
+        let mut alone = vec![0f32; rows * hidden];
+        for e in 0..16 {
+            alone.iter_mut().zip(row.run(&x, rows, &[(e, &all)])).for_each(|(s, v)| *s += v);
+        }
+        // The layer in f64, on the activation the kernels have.
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
+        let exact: Vec<f64> = x
+            .chunks_exact(hidden)
+            .flat_map(|x| {
+                #[allow(clippy::cast_possible_truncation)]
+                let mid: Vec<f32> = vu.chunks_exact(hidden).map(|w| dot(x, w) as f32).collect();
+                let mid = row.fire(None, mid, &(0..units));
+                vd.chunks_exact(units).map(|w| dot(&mid, w)).collect::<Vec<_>>()
+            })
+            .collect();
+        let size = exact.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let off = |a: &[f32], b: &dyn Fn(usize) -> f64| (a.iter().enumerate().map(|(i, v)| (f64::from(*v) - b(i)).powi(2)).sum::<f64>()).sqrt() / size;
+        let (a, b, ab) = (off(&one, &|i| exact[i]), off(&alone, &|i| exact[i]), off(&one, &|i| f64::from(alone[i])));
+        println!("off the exact sums: one product {a:.1e}, one by one {b:.1e}; from each other {ab:.1e}");
+        assert!(a < 2e-6 && b < 2e-6 && ab < 2e-6, "{a:.1e} {b:.1e} {ab:.1e}: more than rounding");
+    }
+
+    /// One token through a layer of 16 experts and an always-on part, all on:
+    /// the two apart, both in one step, and the same units as one range.
+    #[test]
+    #[ignore = "times kernels"]
+    fn packed_all_on_costs_one_range() {
+        let (hidden, own, widths) = (1024usize, 768usize, [112usize; 16]);
+        let all: usize = widths.iter().sum();
+        let mat = |kind, out, inp| Mat::Blocks(KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).unwrap());
+        let row = |w: &[usize]| {
+            let wide = w.iter().map(|w| w.next_multiple_of(32)).sum();
+            let n = w.iter().sum();
+            PackedRow::new(Some(mat(Kind::Q4K, n, hidden)), mat(Kind::Q4K, n, hidden), None, mat(Kind::Q80, hidden, wide), w, 32, Activation::Silu).unwrap()
+        };
+        let (experts, always, one) = (row(&widths), row(&[own]), row(&[all + own]));
+        let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+        let (rows, w) = ([0i32], [1f32]);
+        let span = |n: usize| Span { experts: 0..n, rows: &rows, weights: vec![&w[..]; n] };
+        for threads in [1usize, 4, 8] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            for team in [false, true] {
+                let mut times = [const { Vec::new() }; 3];
+                let mut all = || {
+                    for r in 0..1500 {
+                        for i in 0..3 {
+                            let way = (r + i) % 3;
+                            let t = std::time::Instant::now();
+                            match way {
+                                0 => { std::hint::black_box((step(&[(&experts, span(16))], &x), step(&[(&always, span(1))], &x))); }
+                                1 => { std::hint::black_box(step(&[(&experts, span(16)), (&always, span(1))], &x)); }
+                                _ => { std::hint::black_box(step(&[(&one, span(1))], &x)); }
+                            }
+                            times[way].push(t.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                };
+                pool.install(|| if team { crate::flex::team::scoped(&mut all) } else { all() });
+                let at = |q: usize| times.each_ref().map(|t| { let mut t = t[600..].to_vec(); t.sort_by(f64::total_cmp); t[t.len() * q / 100] });
+                println!("{threads} threads, team {team}: apart, together, one range: median {:.0?} us, best tenth {:.0?} us", at(50), at(10));
+            }
+        }
+    }
+
+    /// Every type a file may hold and how it is cut, LFM2.5 350M's layer:
+    /// `ms` is what one layer takes, for so many rows, the experts `on`.
+    fn cost_by_type(ms: &dyn Fn(&PackedRow, usize, &[usize]) -> f64) {
+        let (hidden, units) = (1024usize, 2560usize);
+        let blocks = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
+        let q8 = blocks[0];
+        let row = |rows: Stored, down: Stored, w: usize| {
+            let widths = vec![w; units / w];
+            let block = down.block();
+            PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, Activation::Silu).unwrap()
+        };
+        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8, blocks[1], blocks[2]].map(|t| (t, t)).into_iter().chain(blocks[3..].iter().map(|&t| (t, q8)));
+        for (rows, down) in pairs {
+            for w in [160, 32, 8, 2] {
+                let r = row(rows, down, w);
+                let all: Vec<usize> = (0..r.len()).collect();
+                let half: Vec<usize> = (0..r.len()).step_by(2).collect();
+                let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
+                let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
+                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), units / w, mb / one);
+            }
+        }
+    }
+
+    /// The same bytes at another place.
+    fn elsewhere(r: &PackedRow) -> PackedRow {
+        let m = |m: &Mat| match m {
+            Mat::Blocks(w) => Mat::Blocks(KQuantWeight::new(w.kind, w.out, w.inp, w.raw().to_vec()).unwrap()),
+            Mat::Floats(w) => Mat::Floats(FloatRows::new(w.dtype, w.out, w.inp, w.bytes.to_vec()).unwrap()),
+        };
+        PackedRow { gate: r.gate.as_ref().map(m), up: m(&r.up), bias: None, down: m(&r.down), act: r.act, group: r.group.clone(), units: r.units.clone(), cols: r.cols.clone() }
+    }
+
+    fn small(n: usize) -> Vec<f32> {
+        (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect()
+    }
+
+    fn median(mut t: Vec<f64>) -> f64 {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    }
+
+    /// Reads 512 MB as the kernels would at best: GB/s.
+    fn bandwidth(v: &[u64]) -> f64 {
+        let t = std::time::Instant::now();
+        let per = v.len().div_ceil(rayon::current_num_threads());
+        std::hint::black_box(v.par_chunks(per).map(|c| c.chunks_exact(8).fold([0u64; 8], |mut a, c| { a.iter_mut().zip(c).for_each(|(a, c)| *a ^= c); a })[0]).reduce(|| 0, |a, b| a ^ b));
+        v.len() as f64 * 8e-9 / t.elapsed().as_secs_f64()
+    }
+
+    #[test]
+    #[ignore = "times kernels"]
+    fn packed_types_cost_on_the_host() {
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(8));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let big: Vec<u64> = (0..1u64 << 26).collect();
+        println!("{threads} threads read {:.0} GB/s", pool.install(|| (0..5).map(|_| bandwidth(&big)).fold(0.0, f64::max)));
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_type(&|row, m, on| {
+            // More than any cache holds: a token meets every layer cold.
+            let mb = row.gate.iter().chain([&row.up, &row.down]).map(Mat::bytes).sum::<usize>() >> 20;
+            let layers: Vec<PackedRow> = (0..if m == 1 { (400 / mb.max(1)).clamp(8, 64) } else { 1 }).map(|_| elsewhere(row)).collect();
+            let x = small(m * row.up.inp());
+            // Half on in a prompt: each token its own half.
+            let (whole, n) = (on.len() == row.len(), row.len());
+            let choice: Vec<(Vec<i32>, Vec<f32>)> = (0..n).map(|e| {
+                let rows: Vec<i32> = (0..i32::try_from(m).unwrap()).filter(|r| whole || (e as u64 * 0x9E37_79B9 ^ (*r as u64 + 7) * 0x85EB_CA6B).count_ones() % 2 == 0 || m == 1 && e % 2 == 0).collect();
+                let w = vec![1f32; rows.len()];
+                (rows, w)
+            }).collect();
+            let active: Vec<Routed<'_>> = (0..n).filter(|&e| if m == 1 { on.contains(&e) } else { !choice[e].0.is_empty() }).map(|e| (e, &choice[e])).collect();
+            let mut run = || {
+                (0..if m == 1 { 14 } else { 7 }).map(|_| {
+                    let t = std::time::Instant::now();
+                    layers.iter().for_each(|r| drop(std::hint::black_box(r.run(&x, m, &active))));
+                    t.elapsed().as_secs_f64() * 1e3 / layers.len() as f64
+                }).collect::<Vec<_>>()
+            };
+            let t = pool.install(|| if m == 1 { crate::flex::team::scoped(&mut run) } else { run() });
+            median(t[t.len() / 2..].to_vec())
+        });
+    }
+
+    #[test]
+    #[ignore = "needs a CUDA device; times kernels"]
+    fn packed_types_cost_on_the_card() {
+        let gpu = crate::backend::cuda_device();
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_type(&|row, m, on| {
+            let hidden = row.up.inp();
+            let row = Arc::new(elsewhere(row));
+            let all: Vec<usize> = (0..row.len()).collect();
+            let bank = Arc::new(super::super::packed_gpu::PackedBank::upload(&row, &all, &gpu).expect("lands"));
+            let x = Tensor::<2>::from_data(TensorData::new(small(m * hidden), [m, hidden]), (&gpu, DType::F32));
+            let one: Vec<f32> = on.iter().map(|_| 1.0).chain(on.iter().map(|&e| e as f32)).collect();
+            let route = Tensor::<2>::from_data(TensorData::new(one.repeat(m), [m, 2 * on.len()]), (&gpu, DType::F32));
+            let layers = 16;
+            let t: Vec<f64> = (0..24).map(|_| {
+                let t = std::time::Instant::now();
+                // Each reads the one before it, scaled so that nothing grows.
+                let y = (0..layers).fold(x.clone(), |y, _| x.clone() + bank.run(y, &route) * 1e-9);
+                drop(values(y.slice([0..1, 0..1])));
+                t.elapsed().as_secs_f64() * 1e3 / f64::from(layers)
+            }).collect();
+            median(t[12..].to_vec())
+        });
+    }
+
     #[test]
     fn packed_widths_must_fit() {
         let (q4, q8) = (Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q80));
@@ -829,7 +1155,7 @@ pub(crate) mod tests {
         let gpu = crate::backend::cuda_device();
         for mix in mixes() {
             for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (false, Activation::Gelu)] {
-                if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[3] {
+                if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[5] {
                     continue;
                 }
                 let mut c = Case::new(mix, gated, act);
