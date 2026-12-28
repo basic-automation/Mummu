@@ -205,39 +205,3 @@ fn speech_gate_is_sensitive() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
-
-/// The fine-tuned vocoder variant ([`Kokoro::set_vocoder_variant`]) is
-/// dense weights in the original checkpoint's channel order; the converted
-/// file's vocoder stacks are experts, their channels in the file's order.
-/// The variant is refused there (it would sound wrong, not fail), before
-/// anything is fetched, with int8 on as without, and the model is left as
-/// it was: the same audio after the refusal.
-#[test]
-#[ignore = "needs the converted Kokoro file and a voice"]
-fn vocoder_variant_is_refused_on_a_file_of_experts() {
-    let mut model = mummu::init::tuning_first(|| Kokoro::load(&model_path(), &mummu::backend::cpu_device())).expect("load");
-    let voice = read_voice(&env("MUMMU_KOKORO_VOICE")).expect("voice");
-    let (_, ids) = speech_set().into_iter().next().expect("a sentence");
-    let say = |m: &Kokoro| m.synth(&ids, Kokoro::style_row(&voice, ids.len()), 1.0, None).expect("synth").pcm;
-    model.set_vocoder_variant(false).expect("default vocoder");
-    let refused = |m: &mut Kokoro| {
-        let e = m.set_vocoder_variant(true).expect_err("the variant on a file of experts");
-        assert!(e.to_string().contains("channel order") && !m.vocoder_variant(), "{e}");
-    };
-    let before = say(&model);
-    refused(&mut model);
-    assert_eq!(say(&model), before, "a refused variant changed the audio");
-    // int8 everywhere it applies, calibrated on Kokoro's own sample.
-    Tuner::<_, 3>(&mut model).quant_sites().into_iter().for_each(|(_, s)| s.begin_calibration());
-    Tuner::<_, 3>(&mut model).run_sample().expect("calibration sample");
-    let quantised = Tuner::<_, 3>(&mut model)
-        .quant_sites()
-        .into_iter()
-        .map(|(_, s)| s.quantise(None).map(|()| s.calibration().is_some()))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("quantise");
-    assert!(quantised.iter().any(|&q| q), "no site quantised");
-    let int8 = say(&model);
-    refused(&mut model);
-    assert_eq!(say(&model), int8, "a refused variant changed the int8 audio");
-}

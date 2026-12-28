@@ -21,8 +21,8 @@ use burn::tensor::{Device, Tensor, TensorData};
 
 use crate::audio::source::{Rng, harmonics};
 use crate::onboard::speech::{Facts, Speaker};
-use crate::onboard::knobs::{self, Sampled, Tuner};
-use crate::onboard::{Block, Graph};
+use crate::onboard::Graph;
+use crate::onboard::knobs::{Sampled, Tuner};
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
@@ -112,13 +112,7 @@ pub struct Kokoro {
     device: Device,
     /// [`crate::auto::file_id`] of the weights.
     id: String,
-    /// The vocoder variant's convs ([`PRUNED_ASSET`]) once fetched, or,
-    /// while the variant is installed, the original convs it replaced.
-    pruned: Option<Vec<SwapConv>>,
-    /// The fine-tuned pruned vocoder is installed (branch-drop level 3).
-    variant: bool,
-    /// Output stage ([`crate::audio::post`]) on: loudness and limiter, plus
-    /// the cleanup chain with the variant.
+    /// Output stage ([`crate::audio::post`]) on: loudness and limiter.
     post: bool,
     /// Whether [`crate::auto::tune`] finished or is deferred to
     /// [`crate::init`]'s background tune (see [`Kokoro::poll_tune`]).
@@ -185,21 +179,7 @@ impl Sampled<3> for Kokoro {
     fn graphs_mut(&mut self) -> [&mut Graph; 3] {
         [&mut self.net.durations, &mut self.net.prosody, &mut self.net.vocoder]
     }
-
-    fn beyond(&self, name: &str) -> Option<&'static str> {
-        (name == BRANCHES && variant_refused(&self.net.split).is_none()).then_some("one stack less, the others fine-tuned to match (mummu-models kokoro-v1) + cleanup chain")
-    }
-
-    fn set_beyond(&mut self, name: &str, on: bool) -> Result<(), String> {
-        if name == BRANCHES { self.set_vocoder_variant(on).map_err(|e| e.to_string()) } else { Ok(()) }
-    }
 }
-/// The knob this model has a setting more of. That one is the fine-tuned
-/// variant, the kernel-11 stack left out with the rest fine-tuned to match
-/// ([`PRUNED_ASSET`]), through the cleanup chain. An ordinary setting: auto
-/// judges it on the sample and races it like the others. It scores ~6 %
-/// WER on plain sentences but is unintelligible on the hard eval items.
-const BRANCHES: &str = "conv.branch_drop";
 
 fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
     t.into_data()
@@ -230,8 +210,6 @@ impl Kokoro {
             net,
             device: device.clone(),
             id: crate::auto::file_id(&file),
-            pruned: None,
-            variant: false,
             post: true,
             tuned: crate::auto::Tuned::Done,
         };
@@ -454,136 +432,7 @@ impl Kokoro {
     }
 }
 
-/// The fine-tuned pruned vocoder (branch-drop level 3): a GitHub release
-/// asset of `basic-automation/mummu-models` (tag `kokoro-v1`; see that
-/// repo's `kokoro/manifest.json`), cached under
-/// [`crate::persist::models_dir`] and checked against [`PRUNED_SHA256`].
-pub const PRUNED_ASSET: &str = "kokoro-vocoder-pruned-k11.safetensors";
-const PRUNED_URL: &str =
-    "https://github.com/basic-automation/mummu-models/releases/download/kokoro-v1/kokoro-vocoder-pruned-k11.safetensors";
-/// sha256 of [`PRUNED_ASSET`].
-pub const PRUNED_SHA256: &str = "7459a578c8783c27d16bc3a8967a760c30a38ce3f6f61ce7ff19896a271cb7e0";
-
-/// One vocoder conv the variant replaces: conv `second` of layer `layer` of
-/// residual stack `blk`, and the weights that are not installed right now.
-struct SwapConv {
-    blk: usize,
-    second: bool,
-    layer: usize,
-    w: Tensor<3>,
-    b: Tensor<1>,
-}
-
 impl Kokoro {
-    /// The vocoder's residual stacks that are averaged, in the file's order.
-    fn stacks(&mut self) -> Vec<&mut crate::onboard::styled::ResStack> {
-        let blocks = self.net.vocoder.nodes.iter_mut().map(|n| &mut n.block);
-        blocks.filter_map(|b| if let Block::Stacks(s) = b { s.drop_at.is_some().then_some(&mut s.stacks) } else { None }).flatten().collect()
-    }
-
-    /// Fetch (once; cached and sha256-checked) and parse the variant's convs.
-    fn fetch_pruned(&mut self) -> Res<()> {
-        if self.pruned.is_some() {
-            return Ok(());
-        }
-        let path = crate::persist::models_dir().join("kokoro-v1").join(PRUNED_ASSET);
-        crate::hub::fetch_file_sha256(PRUNED_URL, &path, PRUNED_SHA256, |_| {})
-            .map_err(|e| KokoroError::Weights(e.to_string()))?;
-        self.pruned = Some(self.read_pruned(&path)?);
-        Ok(())
-    }
-
-    /// Parse the variant's safetensors: `decoder.generator.resblocks.{i}.
-    /// convs{1,2}.{j}.{weight,bias}`, shapes checked against the model.
-    fn read_pruned(&self, path: &Path) -> Res<Vec<SwapConv>> {
-        let bad = |m: &str| KokoroError::Weights(format!("{}: {m}", path.display()));
-        let h = crate::safetensors::SafetensorsHeader::open(path).map_err(|e| bad(&e.to_string()))?;
-        let bytes = std::fs::read(path).map_err(|e| bad(&e.to_string()))?;
-        let data = |name: &str| -> Res<(Vec<f32>, Vec<usize>)> {
-            let (_, e) = h.tensors.iter().find(|(n, _)| n == name).ok_or_else(|| bad(&format!("missing {name}")))?;
-            if e.dtype != "F32" {
-                return Err(bad(&format!("{name}: dtype {}", e.dtype)));
-            }
-            let (a, b) = (h.data_offset + e.offsets.0, h.data_offset + e.offsets.1);
-            let raw = bytes.get(a as usize..b as usize).ok_or_else(|| bad("data"))?;
-            Ok((
-                raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
-                e.shape.iter().map(|d| *d as usize).collect(),
-            ))
-        };
-        let dev = &self.device;
-        let mut out = Vec::new();
-        for (name, _) in &h.tensors {
-            let Some(stem) = name.strip_suffix(".weight") else { continue };
-            let parts: Vec<&str> = stem.split('.').collect();
-            let [_, _, "resblocks", blk, which, layer] = parts[..] else {
-                return Err(bad(&format!("unexpected tensor {name}")));
-            };
-            let (blk, layer): (usize, usize) = (blk.parse().map_err(|_| bad(name))?, layer.parse().map_err(|_| bad(name))?);
-            let second = which == "convs2";
-            let (w, wsh) = data(name)?;
-            let (b, bsh) = data(&format!("{stem}.bias"))?;
-            let shape: [usize; 3] = wsh.clone().try_into().map_err(|_| bad(&format!("{name}: shape {wsh:?}")))?;
-            let fdt = crate::backend::float_dtype(dev);
-            out.push(SwapConv {
-                blk,
-                second,
-                layer,
-                w: Tensor::from_data(TensorData::new(w, shape), (dev, fdt)),
-                b: Tensor::<1>::from_data(TensorData::new(b, [bsh[0]]), (dev, fdt)),
-            });
-        }
-        if out.is_empty() {
-            return Err(bad("no convs"));
-        }
-        Ok(out)
-    }
-
-    /// Install (`true`) or remove the fine-tuned pruned vocoder: the
-    /// kernel-11 branch dropped, the other branches fine-tuned to match the
-    /// full vocoder (offline, complex-spectrum loss),
-    /// with the full cleanup chain ([`crate::audio::post::Config::clean`])
-    /// on its output. This is level 3 of the `conv.branch_drop`
-    /// knob, which [`crate::auto`] picks only when it passes the speech
-    /// judge on the tuning sample and is faster on this machine; call this
-    /// to force it either way. The weights are fetched
-    /// on first use ([`PRUNED_ASSET`]).
-    ///
-    /// # Errors
-    /// The weights cannot be fetched, verified or parsed, or an int8 or
-    /// expert rebuild fails.
-    pub fn set_vocoder_variant(&mut self, on: bool) -> Res<()> {
-        if on && let Some(why) = variant_refused(&self.net.split) {
-            return Err(KokoroError::Weights(why));
-        }
-        if on {
-            self.fetch_pruned()?;
-        }
-        if on != self.variant {
-            let mut swaps = self.pruned.take().unwrap_or_default();
-            let mut stacks = self.stacks();
-            for s in &mut swaps {
-                let stack = stacks.get_mut(s.blk).ok_or_else(|| KokoroError::Weights(format!("no residual stack {}", s.blk)))?;
-                (s.w, s.b) = stack.swap(s.layer, s.second, s.w.clone(), s.b.clone()).map_err(KokoroError::Weights)?;
-            }
-            self.pruned = Some(swaps);
-            self.variant = on;
-            // The stack it was tuned without; off again, every stack (a lower
-            // drop level without the fine-tune is a different, judged setting).
-            let graphs = self.graphs();
-            if let Some(s) = knobs::settings(&graphs).into_iter().find(|s| s.name == BRANCHES) {
-                (s.set)(if on { s.count - 1 } else { 0 });
-            }
-        }
-        Ok(())
-    }
-
-    /// Is the fine-tuned pruned vocoder installed?
-    #[must_use]
-    pub const fn vocoder_variant(&self) -> bool {
-        self.variant
-    }
-
     /// Turn the output stage off (raw vocoder output, as the reference
     /// implementation produces it: what parity tests compare) or back on.
     pub const fn set_post_processing(&mut self, on: bool) {
@@ -591,37 +440,16 @@ impl Kokoro {
     }
 
     /// The output stage in use: loudness and limiter on every output (the
-    /// vocoder alone is about −30 dBFS), the whole chain with the variant.
+    /// vocoder alone is about −30 dBFS).
     fn post_config(&self) -> crate::audio::post::Config {
         use crate::audio::post::Config;
-        match (self.post, self.variant) {
-            (false, _) => Config::default(),
-            (true, false) => Config::level(),
-            (true, true) => Config::clean(),
-        }
+        if self.post { Config::level() } else { Config::default() }
     }
 
     fn post_process(&self, pcm: Vec<f32>) -> Vec<f32> {
         let cfg = self.post_config();
         if cfg.is_empty() { pcm } else { crate::audio::post::process(&cfg, &pcm, SAMPLE_RATE) }
     }
-}
-
-/// Why the fine-tuned pruned vocoder ([`PRUNED_ASSET`]) cannot go into a
-/// model whose file split the parts `split` into experts: `None` when it
-/// can. The variant is dense weights for the vocoder's residual stacks in
-/// the checkpoint's channel order; a stack split into experts holds its
-/// channels in the file's order and runs them as experts, so the swap would
-/// sound wrong rather than fail.
-fn variant_refused(split: &[String]) -> Option<String> {
-    let stacks: Vec<&String> = split.iter().filter(|p| p.starts_with("decoder.generator.resblocks.")).collect();
-    let first = stacks.first()?;
-    Some(format!(
-        "the fine-tuned pruned vocoder ({PRUNED_ASSET}) is dense weights in the original checkpoint's channel order, \
-         but this file split {} of the vocoder's residual-stack convs into experts (e.g. '{first}'), whose channels are in \
-         the file's order: it cannot be installed into this model",
-        stacks.len()
-    ))
 }
 
 /// The model file at `path`: itself, or the one `.gguf` in the directory.
@@ -672,16 +500,5 @@ mod tests {
         assert_eq!(Kokoro::style_row(&v, 1)[0], 0.0);
         assert_eq!(Kokoro::style_row(&v, 2)[0], 1.0);
         assert_eq!(Kokoro::style_row(&v, 99)[0], 2.0);
-    }
-
-    /// The pruned vocoder is dense, in the checkpoint's channel order: a
-    /// file that split the vocoder's residual stacks into experts refuses
-    /// it, saying why; one that split only other parts takes it.
-    #[test]
-    fn the_pruned_vocoder_is_refused_where_its_stacks_are_experts() {
-        let s = |v: &[&str]| v.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
-        assert!(variant_refused(&s(&["decoder.decode.0.conv1", "predictor.shared.forward", "text_encoder.cnn.0.0"])).is_none());
-        let why = variant_refused(&s(&["decoder.decode.0.conv1", "decoder.generator.resblocks.0.convs1.0", "decoder.generator.resblocks.5.convs1.2"])).unwrap();
-        assert!(why.contains(PRUNED_ASSET) && why.contains("2 of the vocoder's residual-stack convs") && why.contains("channel order"), "{why}");
     }
 }
