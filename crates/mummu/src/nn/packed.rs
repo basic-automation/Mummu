@@ -317,6 +317,70 @@ pub fn spans<'a>(active: &[Routed<'a>]) -> Vec<Span<'a>> {
     out
 }
 
+/// Neighbouring experts run together for rows of a batch any of them runs
+/// for.
+struct Joined {
+    experts: Range<usize>,
+    rows: Vec<i32>,
+    /// `[rows, experts]`; 0: off.
+    weights: Vec<f32>,
+}
+
+/// What another product costs, in rows of a batch times units: some 30 us at
+/// some 200 G products a second (2026-12-28, 8 threads, a hidden size of
+/// 1024).
+const APART: usize = 2048;
+
+/// `active`, ascending by expert, joined where running a neighbour for rows
+/// it is off for, with weight 0, costs less than running it alone.
+fn joined(active: &[Routed<'_>], units: &dyn Fn(&Range<usize>) -> usize) -> Vec<Joined> {
+    let mut out: Vec<(Range<usize>, Vec<i32>)> = Vec::new();
+    for (e, (rows, _)) in active {
+        let u = units(&(*e..*e + 1));
+        if u == 0 {
+            continue;
+        }
+        if let Some((at, have)) = out.last_mut() {
+            let both = if have == rows { have.clone() } else { union(have, rows) };
+            let all = at.start..*e + 1;
+            if units(&all) * both.len() <= units(at) * have.len() + u * rows.len() + APART {
+                (*at, *have) = (all, both);
+                continue;
+            }
+        }
+        out.push((*e..*e + 1, rows.clone()));
+    }
+    let mut from = 0;
+    out.into_iter().map(|(experts, rows)| {
+        let mut weights = vec![0f32; rows.len() * experts.len()];
+        while let Some((e, (theirs, w))) = active.get(from).filter(|(e, _)| *e < experts.end) {
+            let mut i = 0;
+            if *e >= experts.start {
+                for (r, w) in theirs.iter().zip(w) {
+                    while rows[i] < *r {
+                        i += 1;
+                    }
+                    weights[i * experts.len() + e - experts.start] = *w;
+                }
+            }
+            from += 1;
+        }
+        Joined { experts, rows, weights }
+    }).collect()
+}
+
+/// All of two ascending lists, each once.
+fn union(a: &[i32], b: &[i32]) -> Vec<i32> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::with_capacity(a.len().max(b.len())));
+    while i < a.len() || j < b.len() {
+        let v = a.get(i).copied().unwrap_or(i32::MAX).min(b.get(j).copied().unwrap_or(i32::MAX));
+        out.push(v);
+        i += usize::from(a.get(i) == Some(&v));
+        j += usize::from(b.get(j) == Some(&v));
+    }
+    out
+}
+
 impl PackedRow {
     /// `gate` and `up` with a row a unit, `down` with a column a unit, each
     /// expert's columns rounded up to `block`: that of the type `down` is
@@ -471,20 +535,20 @@ impl PackedRow {
     /// `host [bt, hidden]`, on the host.
     #[must_use]
     pub fn run(&self, host: &[f32], bt: usize, active: &[Routed<'_>]) -> Vec<f32> {
-        let mut spans = spans(active);
-        // An expert may have no units: it answers nothing.
-        spans.retain(|s| !self.units(&s.experts).is_empty());
-        if bt == 1
-            && !super::refarith::enabled()
-            && let Some(y) = step(&spans.iter().map(|s| (self, s.clone())).collect::<Vec<_>>(), host)
-        {
-            return y;
+        if bt == 1 && !super::refarith::enabled() {
+            let mut spans = spans(active);
+            // An expert may have no units: it answers nothing.
+            spans.retain(|s| !self.units(&s.experts).is_empty());
+            if let Some(y) = step(&spans.into_iter().map(|s| (self, s)).collect::<Vec<_>>(), host) {
+                return y;
+            }
         }
+        let spans = joined(active, &|e| self.units(e).len());
         let out = self.down.out();
         let mut y = vec![0f32; bt * out];
         // Workers run under the calling model's host picks.
         let prof = crate::flex::switches::current();
-        let run = |s: &Span<'_>| crate::flex::switches::scoped(prof.clone(), || self.batch(host, bt, s));
+        let run = |s: &Joined| crate::flex::switches::scoped(prof.clone(), || self.batch(host, bt, s));
         let ys: Vec<Vec<f32>> = if let [s] = &spans[..] { vec![run(s)] } else { spans.par_iter().map(run).collect() };
         for (s, part) in spans.iter().zip(&ys) {
             for (&r, part) in s.rows.iter().zip(part.chunks_exact(out)) {
@@ -496,8 +560,9 @@ impl PackedRow {
     }
 
     /// One span over its rows of `host [bt, hidden]`: `[rows, out]`.
-    fn batch(&self, host: &[f32], bt: usize, s: &Span<'_>) -> Vec<f32> {
+    fn batch(&self, host: &[f32], bt: usize, s: &Joined) -> Vec<f32> {
         let h = self.up.inp();
+        let n = s.experts.len();
         let m = s.rows.len();
         // Rows are ascending: as many as there are is all of them.
         let x: Vec<f32> = if m == bt { host.to_vec() } else { s.rows.iter().flat_map(|&r| &host[r as usize * h..][..h]).copied().collect() };
@@ -506,12 +571,16 @@ impl PackedRow {
         let v = self.fire(gate, self.up.rows(&units).product(x, m), &units);
         let mut wide = vec![0f32; m * cols.len()];
         wide.par_chunks_exact_mut(cols.len()).zip(v.par_chunks_exact(units.len())).enumerate().for_each(|(i, (to, v))| {
-            self.spread(&s.experts, &|e| s.weights[e - s.experts.start][i], v, units.start, &mut |c, v| to[c - cols.start] = v);
+            self.spread(&s.experts, &|e| s.weights[i * n + e - s.experts.start], v, units.start, &mut |c, v| to[c - cols.start] = v);
         });
         drop(v);
         self.down.cols(&cols).product(wide, m)
     }
 }
+
+/// Bytes of one output of `down` that cost less to read than to skip: what a
+/// thread's share of the memory hands over while a row starts anew.
+const BRIDGE: usize = 256;
 
 /// One token through spans of layers' experts, on the host: `Σ w · expert(x)`
 /// over all of them. Two parallel jobs however many there are, as
@@ -528,18 +597,44 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     parts.iter().for_each(|(r, _)| r.gate.iter().chain([&r.up]).for_each(|w| row.ready(w)));
     let threads = rayon::current_num_threads();
     let share = |total: usize, bytes: usize| crate::flex::grain::Shape { out: total, bytes, rows: 1 };
-    // Of each part its units, and where its columns start among all.
+    // Of each part its units, and where its columns start among all. Parts a
+    // few bytes of `down` apart are one range of it: what lies between is
+    // multiplied by zeros, which costs less than to stop and start again at
+    // every output.
     let at: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.units(&s.experts)).collect();
     let cols: Vec<Range<usize>> = parts.iter().map(|(r, s)| r.cols(&s.experts)).collect();
-    let starts: Vec<usize> = std::iter::once(0).chain(cols.iter().scan(0, |a, c| { *a += c.len(); Some(*a) })).collect();
+    let mut ranges: Vec<(&PackedRow, Range<usize>)> = Vec::with_capacity(parts.len());
+    let (mut starts, mut end) = (Vec::with_capacity(parts.len()), 0);
+    for ((r, _), c) in parts.iter().zip(&cols) {
+        let near = |to: usize| (c.start - to) * r.down.bytes() <= BRIDGE * r.down.inp() * out;
+        match ranges.last_mut().filter(|(o, to)| std::ptr::eq(*o, *r) && to.end <= c.start && near(to.end)) {
+            Some((_, to)) => {
+                end += c.end - to.end;
+                to.end = c.end;
+            }
+            None => {
+                end += c.len();
+                ranges.push((r, c.clone()));
+            }
+        }
+        starts.push(end - c.len());
+    }
     let units: usize = at.iter().map(Range::len).sum();
-    let mut mid = vec![0f32; starts[parts.len()]];
+    let mut mid = vec![0f32; end];
     let mp = mid.as_mut_ptr() as usize;
     let first = |each: usize| {
         let per = kquant::row_share(units, each * threads);
-        let tasks: Vec<(usize, Range<usize>)> = at.iter().enumerate().flat_map(|(i, r)| r.clone().step_by(per).map(move |a| (i, a..(a + per).min(r.end)))).collect();
-        crate::flex::team::each(tasks.len(), |t| {
-            let (i, r) = &tasks[t];
+        let pieces: Vec<(usize, Range<usize>)> = at.iter().enumerate().flat_map(|(i, r)| r.clone().step_by(per).map(move |a| (i, a..(a + per).min(r.end)))).collect();
+        // Narrow parts share a task: `per` units or more each.
+        let (mut tasks, mut from, mut held) = (Vec::new(), 0, 0);
+        for (i, (_, r)) in pieces.iter().enumerate() {
+            held += r.len();
+            if held >= per || i + 1 == pieces.len() {
+                tasks.push(from..i + 1);
+                (from, held) = (i + 1, 0);
+            }
+        }
+        crate::flex::team::each(tasks.len(), |t| for (i, r) in &pieces[tasks[t].clone()] {
             let (p, s) = &parts[*i];
             let mut u = vec![0f32; r.len()];
             p.up.span(&row, r.start, r.len(), &mut |o, v| u[o - r.start] = v);
@@ -562,8 +657,8 @@ fn step(parts: &[(&PackedRow, Span<'_>)], x: &[f32]) -> Option<Vec<f32>> {
     };
     let read: usize = parts.iter().zip(&at).map(|((r, _), at)| r.gate.iter().chain([&r.up]).map(|w| w.bytes() / w.out() * at.len()).sum::<usize>()).sum();
     crate::flex::grain::raced(share(units, read), threads, first);
-    let downs: Vec<Mat> = parts.iter().zip(&cols).map(|((r, _), c)| r.down.cols(c)).collect();
-    let mids: Vec<RowInput<'_>> = starts.windows(2).map(|w| RowInput::new(&mid[w[0]..w[1]])).collect();
+    let downs: Vec<Mat> = ranges.iter().map(|(r, c)| r.down.cols(c)).collect();
+    let mids: Vec<RowInput<'_>> = ranges.iter().scan(0, |a, (_, c)| { *a += c.len(); Some(RowInput::new(&mid[*a - c.len()..*a])) }).collect();
     mids.iter().zip(&downs).for_each(|(m, d)| m.ready(d));
     let mut y = vec![0f32; out];
     let yp = y.as_mut_ptr() as usize;
@@ -947,8 +1042,8 @@ pub(crate) mod tests {
                 let all: Vec<usize> = (0..r.len()).collect();
                 let half: Vec<usize> = (0..r.len()).step_by(2).collect();
                 let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
-                let (one, prompt, some) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half));
-                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} |", r.kinds(), units / w, mb / one);
+                let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
+                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), units / w, mb / one);
             }
         }
     }
@@ -986,14 +1081,20 @@ pub(crate) mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let big: Vec<u64> = (0..1u64 << 26).collect();
         println!("{threads} threads read {:.0} GB/s", pool.install(|| (0..5).map(|_| bandwidth(&big)).fold(0.0, f64::max)));
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, every 2nd on |");
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             // More than any cache holds: a token meets every layer cold.
             let mb = row.gate.iter().chain([&row.up, &row.down]).map(Mat::bytes).sum::<usize>() >> 20;
             let layers: Vec<PackedRow> = (0..if m == 1 { (400 / mb.max(1)).clamp(8, 64) } else { 1 }).map(|_| elsewhere(row)).collect();
             let x = small(m * row.up.inp());
-            let all = ((0..).take(m).collect(), vec![1f32; m]);
-            let active: Vec<Routed<'_>> = on.iter().map(|&e| (e, &all)).collect();
+            // Half on in a prompt: each token its own half.
+            let (whole, n) = (on.len() == row.len(), row.len());
+            let choice: Vec<(Vec<i32>, Vec<f32>)> = (0..n).map(|e| {
+                let rows: Vec<i32> = (0..i32::try_from(m).unwrap()).filter(|r| whole || (e as u64 * 0x9E37_79B9 ^ (*r as u64 + 7) * 0x85EB_CA6B).count_ones() % 2 == 0 || m == 1 && e % 2 == 0).collect();
+                let w = vec![1f32; rows.len()];
+                (rows, w)
+            }).collect();
+            let active: Vec<Routed<'_>> = (0..n).filter(|&e| if m == 1 { on.contains(&e) } else { !choice[e].0.is_empty() }).map(|e| (e, &choice[e])).collect();
             let mut run = || {
                 (0..if m == 1 { 14 } else { 7 }).map(|_| {
                     let t = std::time::Instant::now();
@@ -1010,7 +1111,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device; times kernels"]
     fn packed_types_cost_on_the_card() {
         let gpu = crate::backend::cuda_device();
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, every 2nd on |");
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             let hidden = row.up.inp();
             let row = Arc::new(elsewhere(row));
