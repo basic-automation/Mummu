@@ -198,3 +198,15 @@ required-features = ["convert"]
 [[example]]
 name = "convert-kokoro-write"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-rank-split"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-rank-judge"
+required-features = ["convert"]
+
+[[example]]
+name = "convert-encoder-write"
+required-features = ["convert"]

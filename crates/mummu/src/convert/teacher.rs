@@ -7,6 +7,8 @@
 //!   after attention and after the feed-forward part, global attention every
 //!   sixth layer and a sliding window elsewhere, the embedding scaled.
 //! - `qwen2`: biased queries, keys and values, silu.
+//! - `qwen3`: normed queries and keys, no biases, silu (also the embedders
+//!   and rerankers built on it: [`super::rank`]).
 //! - `lfm2`: short convolutions (`shortconv`) where a layer has no key heads,
 //!   attention with normed queries and keys elsewhere, the last norm
 //!   `token_embd_norm`.
@@ -223,9 +225,9 @@ impl Teacher {
         let theta = n("rope.freq_base").unwrap_or(10_000.0);
         let (act, embed_scale, out_norm_name) = match arch.as_str() {
             "gemma3" => (Act::GeluTanh, (width as f64).sqrt(), "output_norm.weight"),
-            "qwen2" | "qwen35" => (Act::Silu, 1.0, "output_norm.weight"),
+            "qwen2" | "qwen3" | "qwen35" => (Act::Silu, 1.0, "output_norm.weight"),
             "lfm2" => (Act::Silu, 1.0, "token_embd_norm.weight"),
-            other => return Err(format!("conversion knows gemma3, qwen2, lfm2 and qwen35, not {other:?}")),
+            other => return Err(format!("conversion knows gemma3, qwen2, qwen3, lfm2 and qwen35, not {other:?}")),
         };
         let has = |s: &str| f.tensor(s).is_some();
         let interval = n("full_attention_interval").unwrap_or(1.0) as usize;
@@ -279,7 +281,7 @@ impl Teacher {
             });
         }
         let inter = layers[0].ffn.gate.dims()[0];
-        let add_bos = f.get("tokenizer.ggml.add_bos_token").and_then(GgufValue::as_bool).unwrap_or(arch != "qwen2" && arch != "qwen35");
+        let add_bos = f.get("tokenizer.ggml.add_bos_token").and_then(GgufValue::as_bool).unwrap_or(!matches!(arch.as_str(), "qwen2" | "qwen3" | "qwen35"));
         let bos = f.get("tokenizer.ggml.bos_token_id").and_then(|v| match v {
             GgufValue::U32(x) => i32::try_from(*x).ok(),
             GgufValue::I32(x) => Some(*x),
@@ -554,6 +556,25 @@ impl Teacher {
             watch.after(l, &x);
         }
         x
+    }
+
+    /// The last norm of a state `[n, t, width]`: what an embedder pools.
+    pub fn final_norm(&self, x: Tensor<3>) -> Tensor<3> {
+        self.norm(&self.out_norm, x)
+    }
+
+    /// The head's rows, one a token (the token table when tied).
+    #[must_use]
+    pub fn head_weight(&self) -> Tensor<2> {
+        self.output.as_ref().unwrap_or(&self.embed).clone()
+    }
+
+    /// Logits of only the tokens `rows` from a state `[n, t, width]`:
+    /// `[n, t, rows]` (a reranker reads two).
+    pub fn head_rows(&self, x: Tensor<3>, rows: &[i64]) -> Tensor<3> {
+        let out = self.output.as_ref().unwrap_or(&self.embed);
+        let w = out.clone().select(0, Tensor::<1, Int>::from_data(TensorData::new(rows.to_vec(), [rows.len()]), &self.device));
+        self.final_norm(x).matmul(w.transpose().unsqueeze())
     }
 
     /// Log-probabilities of the next token from a state `[n, t, width]`.

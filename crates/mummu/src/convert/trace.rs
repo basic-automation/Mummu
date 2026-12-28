@@ -1,9 +1,9 @@
 //! What every neuron of every feed-forward layer fires on a sample of text:
 //! the patterns the splines are fitted to.
 
-use burn::tensor::Tensor;
+use burn::tensor::{Device, Int, Tensor};
 
-use super::teacher::{Teacher, Watch};
+use super::teacher::{Ffn, Teacher, Watch};
 use super::util::{Rng, host, ints};
 
 /// Patterns of every neuron (`layer * inter + i`), on tokens the splines are
@@ -56,30 +56,82 @@ impl Watch for Probe {
     }
 }
 
-/// Per layer, the gradient of the passage's answers (the log-likelihood of
-/// each next token) by every neuron's firing at tokens `at`: `[at, inter]`.
-fn sensitivity(ad: &Teacher, plain: &burn::tensor::Device, p: &[i32], at: &[i64]) -> Vec<Vec<f32>> {
+/// A model the tracing reads: feed-forward layers inside a body that turns
+/// token ids into a final state.
+pub trait Body {
+    fn layers(&self) -> usize;
+    /// The widest layer's neurons.
+    fn inter(&self) -> usize;
+    /// Layer `l`'s feed-forward weights (an ungated part repeats `up` as `gate`).
+    fn ffn(&self, l: usize) -> &Ffn;
+    fn device(&self) -> &Device;
+    /// The state after the last layer, `[1, t, width]`, telling `watch` what each layer fired.
+    fn body<W: Watch>(&self, ids: &Tensor<2, Int>, watch: &mut W) -> Tensor<3>;
+    /// Log-probabilities of the next token from a final state (a causal language model's head).
+    fn head(&self, _x: Tensor<3>) -> Tensor<3> {
+        panic!("this model has no next-token head: trace it with a readout")
+    }
+}
+
+impl Body for Teacher {
+    fn layers(&self) -> usize {
+        Teacher::layers(self)
+    }
+    fn inter(&self) -> usize {
+        self.inter
+    }
+    fn ffn(&self, l: usize) -> &Ffn {
+        Teacher::ffn(self, l)
+    }
+    fn device(&self) -> &Device {
+        &self.device
+    }
+    fn body<W: Watch>(&self, ids: &Tensor<2, Int>, watch: &mut W) -> Tensor<3> {
+        Teacher::body(self, ids, watch)
+    }
+    fn head(&self, x: Tensor<3>) -> Tensor<3> {
+        Teacher::head(self, x)
+    }
+}
+
+/// What the gradients of a tracing measure.
+pub enum Objective<'a> {
+    /// The passage's answers: the log-likelihood of each next token.
+    NextToken,
+    /// One number per passage from its final state `[1, t, width]` (on the
+    /// autodiff device): passage `i`'s share of a ranking objective, say.
+    Readout(&'a dyn Fn(usize, Tensor<3>) -> Tensor<1>),
+}
+
+/// Per layer, the gradient of passage `i`'s objective by every neuron's
+/// firing at tokens `at`: `[at, inter]`.
+fn sensitivity<M: Body>(ad: &M, plain: &Device, p: &[i32], at: &[i64], obj: &Objective, i: usize) -> Vec<Vec<f32>> {
     let t = p.len();
-    let ids = ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], &ad.device);
+    let ids = ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], ad.device());
     let mut probe = Probe(Vec::new());
     let x = ad.body(&ids, &mut probe);
-    // The answers' gradient at the last state, 64 positions at a time, then back through every layer at once.
-    let xd = Tensor::from_inner(x.clone().no_grad()).require_grad();
-    let width = x.dims()[2];
-    let mut gx = Tensor::<3>::zeros([1, t, width], plain);
-    let mut i = 0;
-    while i < t - 1 {
-        let j = (i + 64).min(t - 1);
-        let got = ad.head(xd.clone().slice([0..1, i..j, 0..width]));
-        let next = ints(p[i + 1..j + 1].iter().map(|&v| i64::from(v)).collect(), [1, j - i, 1], &ad.device);
-        let ll = got.gather(2, next).sum();
-        let g = ll.backward();
-        if let Some(d) = xd.grad(&g) {
-            gx = gx + Tensor::<3>::zeros([1, t, width], plain).slice_assign([0..1, i..j, 0..width], d.slice([0..1, i..j, 0..width]));
+    let g = match obj {
+        Objective::NextToken => {
+            // The answers' gradient at the last state, 64 positions at a time, then back through every layer at once.
+            let xd = Tensor::from_inner(x.clone().no_grad()).require_grad();
+            let width = x.dims()[2];
+            let mut gx = Tensor::<3>::zeros([1, t, width], plain);
+            let mut i = 0;
+            while i < t - 1 {
+                let j = (i + 64).min(t - 1);
+                let got = ad.head(xd.clone().slice([0..1, i..j, 0..width]));
+                let next = ints(p[i + 1..j + 1].iter().map(|&v| i64::from(v)).collect(), [1, j - i, 1], ad.device());
+                let ll = got.gather(2, next).sum();
+                let g = ll.backward();
+                if let Some(d) = xd.grad(&g) {
+                    gx = gx + Tensor::<3>::zeros([1, t, width], plain).slice_assign([0..1, i..j, 0..width], d.slice([0..1, i..j, 0..width]));
+                }
+                i = j;
+            }
+            (x * Tensor::from_inner(gx)).sum().backward()
         }
-        i = j;
-    }
-    let g = (x * Tensor::from_inner(gx)).sum().backward();
+        Objective::Readout(f) => f(i, x).backward(),
+    };
     let idx = ints(at.to_vec(), [at.len()], plain);
     probe.0.iter().map(|z| host(z.grad(&g).expect("probe gradient").squeeze_dim::<2>(0).select(0, idx.clone()))).collect()
 }
@@ -111,62 +163,71 @@ impl Watch for Keep {
 /// (never the first); every fourth passage is only judged on.
 #[must_use]
 pub fn trace(m: &Teacher, ad: Option<&Teacher>, passages: &[Vec<i32>], at: usize, seed: u64) -> Traced {
-    let (layers, inter) = (m.layers(), m.inter);
+    trace_with(m, ad, passages, at, seed, &Objective::NextToken, None)
+}
+
+/// [`trace`] of any [`Body`], with gradients (when `ad` is given) of
+/// `objective`, and the passages judged on (not fitted) marked in `held`
+/// (default: every fourth). A passage shorter than `at + 1` tokens gives
+/// all its tokens but the first.
+#[must_use]
+pub fn trace_with<M: Body>(m: &M, ad: Option<&M>, passages: &[Vec<i32>], at: usize, seed: u64, objective: &Objective, held: Option<&[bool]>) -> Traced {
+    let (layers, inter) = (m.layers(), m.inter());
     let mut rng = Rng::new(seed);
     let mut keep = Keep { at: Vec::new(), xs: vec![Vec::new(); layers], kept: vec![Vec::new(); layers], first: vec![vec![0.0; inter]; layers] };
     let mut sens: Vec<Vec<Vec<f32>>> = vec![Vec::new(); layers];
-    for p in passages {
+    let mut counts = Vec::with_capacity(passages.len());
+    for (pi, p) in passages.iter().enumerate() {
         let t = p.len();
+        assert!(t >= 2, "passage {pi} has {t} tokens: a passage needs its first token and one more");
         keep.at = rng.order(t - 1).into_iter().take(at).map(|i| (i + 1) as i64).collect();
-        let ids = ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], &m.device);
+        counts.push(keep.at.len());
+        let ids = ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], m.device());
         let _ = m.body(&ids, &mut keep);
         if let Some(ad) = ad {
-            let s = sensitivity(ad, &m.device, p, &keep.at);
+            let s = sensitivity(ad, m.device(), p, &keep.at, objective, pi);
             for (l, v) in s.into_iter().enumerate() {
                 sens[l].push(v);
             }
         }
     }
-    let held_of = |i: usize| i % 4 == 3;
-    let n_fit = passages.len() - passages.len() / 4;
-    let (fit_tokens, held_tokens) = (n_fit * at, (passages.len() - n_fit) * at);
+    let held_of = |i: usize| held.map_or(i % 4 == 3, |h| h[i]);
+    let fit_tokens: usize = counts.iter().enumerate().filter(|&(i, _)| !held_of(i)).map(|(_, c)| c).sum();
+    let held_tokens: usize = counts.iter().enumerate().filter(|&(i, _)| held_of(i)).map(|(_, c)| c).sum();
     let neurons = layers * inter;
-    let lay_out = |src: &Vec<Vec<Vec<f32>>>| {
-        let mut fit = vec![0.0f32; neurons * fit_tokens];
-        let mut held = vec![0.0f32; neurons * held_tokens];
+    let lay = |src: &Vec<Vec<Vec<f32>>>, width: usize| {
+        let mut fit = vec![0.0f32; layers * width * fit_tokens];
+        let mut held = vec![0.0f32; layers * width * held_tokens];
         for l in 0..layers {
             let (mut cf, mut ch) = (0, 0);
             for (i, k) in src[l].iter().enumerate() {
+                let c = counts[i];
                 let (dst, tokens, col) = if held_of(i) { (&mut held, held_tokens, &mut ch) } else { (&mut fit, fit_tokens, &mut cf) };
-                for a in 0..at {
-                    for n in 0..inter {
-                        dst[(l * inter + n) * tokens + *col + a] = k[a * inter + n];
+                for a in 0..c {
+                    for n in 0..width {
+                        dst[(l * width + n) * tokens + *col + a] = k[a * width + n];
                     }
                 }
-                *col += at;
+                *col += c;
             }
         }
         (fit, held)
     };
-    let (fit, held) = lay_out(&keep.kept);
-    let (gfit, gheld) = if ad.is_some() { lay_out(&sens) } else { (Vec::new(), Vec::new()) };
+    let (fit, held) = lay(&keep.kept, inter);
+    let (gfit, gheld) = if ad.is_some() { lay(&sens, inter) } else { (Vec::new(), Vec::new()) };
     // The two ways in: gate and up pre-activations, and the state's length.
-    let (mut gsrc, mut usrc): (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>) = (vec![Vec::new(); layers], vec![Vec::new(); layers]);
-    let (mut xl_fit, mut xl_held) = (vec![0.0f32; layers * fit_tokens], vec![0.0f32; layers * held_tokens]);
+    let (mut gsrc, mut usrc, mut lsrc): (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>) = (vec![Vec::new(); layers], vec![Vec::new(); layers], vec![Vec::new(); layers]);
     for l in 0..layers {
         let ffn = m.ffn(l);
-        let (mut cf, mut ch) = (0, 0);
-        for (i, xs) in keep.xs[l].iter().enumerate() {
+        for xs in &keep.xs[l] {
             gsrc[l].push(host(xs.clone().matmul(ffn.gate.clone().transpose())));
             usrc[l].push(host(xs.clone().matmul(ffn.up.clone().transpose())));
-            let len = host(xs.clone().powi_scalar(2).sum_dim(1).sqrt());
-            let (dst, tokens, col) = if held_of(i) { (&mut xl_held, held_tokens, &mut ch) } else { (&mut xl_fit, fit_tokens, &mut cf) };
-            dst[l * tokens + *col..l * tokens + *col + at].copy_from_slice(&len);
-            *col += at;
+            lsrc[l].push(host(xs.clone().powi_scalar(2).sum_dim(1).sqrt()));
         }
     }
-    let (gate_fit, gate_held) = lay_out(&gsrc);
-    let (up_fit, up_held) = lay_out(&usrc);
+    let (gate_fit, gate_held) = lay(&gsrc, inter);
+    let (up_fit, up_held) = lay(&usrc, inter);
+    let (xl_fit, xl_held) = lay(&lsrc, 1);
     let mut gate_len = Vec::with_capacity(neurons);
     let mut up_len = Vec::with_capacity(neurons);
     for l in 0..layers {

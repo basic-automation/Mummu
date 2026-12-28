@@ -14,6 +14,8 @@
 pub mod teacher;
 pub mod whisper;
 pub mod kokoro;
+pub mod encoder;
+pub mod rank;
 pub mod angles;
 pub mod group;
 pub mod learn;
