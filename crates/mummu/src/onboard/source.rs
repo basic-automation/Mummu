@@ -124,9 +124,8 @@ impl Sources {
         let width = crate::nn::static_kv::dtype_width(crate::backend::float_dtype(device)) as u64;
         Some(match self.level(e, rank)? {
             Precision::F16 | Precision::F32 => n * width,
-            // A signed byte a weight and its scales; Q4 with its packed twin.
-            Precision::Q8 if crate::backend::is_flex(device) => n + n / 8,
-            Precision::Q4 if crate::backend::is_flex(device) => n + n / 8 + n / 16 * 9,
+            // A signed byte a weight and its scales.
+            Precision::Q8 | Precision::Q4 if crate::backend::is_flex(device) => n + n / 8,
             Precision::Q2 if crate::backend::is_flex(device) => n + n / 32,
             // What it is stored in, and what the allocator pads that by.
             p => e.precisions.get(&p).map_or(0, |b| (b.values_len + b.scales_len) / 20 * 21),

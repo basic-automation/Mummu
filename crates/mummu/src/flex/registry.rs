@@ -28,26 +28,43 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use super::kernels::PackedQ4;
 
-/// Is the packed host path enabled?
+/// Do host products of Q4 weights go through a packed twin?
 ///
-/// Always, unless [`force_disable`] — tests of the baseline i8 path use it.
+/// No, unless a test or a measurement [`enable`]s it. A twin is not the weight
+/// it stands for: its scales run along K, the weight's along N, so its values
+/// are another 4-bit rounding. On the same activations that moved answers by
+/// 4 nats (`OLMoE`) to 12.5 (LFM2.5) from the stored weight's, about
+/// twice as far from the file's (KL 0.27 against 0.12, 1.27 against 0.64). It is faster, which no choice of auto's may buy with that.
 #[must_use]
 pub fn enabled() -> bool {
-    !FORCE_OFF.load(std::sync::atomic::Ordering::Relaxed) && super::switches::twin_on()
+    ON.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Serializes tests that flip [`force_disable`] with tests that need the
-/// twin path on (one process runs them in parallel).
+/// Serializes tests that [`enable`] the twin with those that need it off (one
+/// process runs them in parallel).
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Programmatic kill switch (stronger than the env): tests of the baseline
-/// i8 path flip it on around their measurement, and an operator hook can
-/// too. Not a per-thread toggle — callers serialize.
-pub fn force_disable(v: bool) {
-    FORCE_OFF.store(v, std::sync::atomic::Ordering::Relaxed);
+/// Process-wide, for tests and measurements of the packed kernels: callers
+/// serialize.
+pub fn enable(v: bool) {
+    ON.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The twin on, and no other test beside it, until it is dropped.
+#[cfg(test)]
+pub(crate) fn enabled_here() -> impl Drop {
+    struct Here(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    impl Drop for Here {
+        fn drop(&mut self) {
+            enable(false);
+        }
+    }
+    let here = Here(TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner));
+    enable(true);
+    here
 }
 
 /// A registered packed twin plus a fingerprint of the slab (and scales) it
@@ -153,8 +170,7 @@ pub fn insert(values_i8: &[i8], packed: Arc<PackedQ4>) {
 ///
 /// `scales` is the device
 /// grid's `[K, N/32]` blocks-along-N layout. Callers gate on [`enabled`];
-/// this function always answers so direct users (tests, probes) are not
-/// coupled to the kill switch.
+/// this function always answers, for direct users (tests, probes).
 #[must_use]
 pub fn resolve(values_i8: &[i8], scales: &[f32], k: usize, n: usize) -> Option<Arc<PackedQ4>> {
     let slab = bytes_of(values_i8);

@@ -12,6 +12,7 @@ use burn::tensor::Tensor;
 use mummu_num::f32_from_u32;
 
 use crate::constrain::Constraint;
+use crate::models::BestOnly;
 
 /// Hard ceiling on the vocab a sampled step will read back to the CPU
 /// (~4 MB of f32 at the bound); anything larger is a wiring bug, not a model.
@@ -573,6 +574,12 @@ pub async fn generate_loop_from<S: Into<StepOut>>(
     assert!(max_tokens >= 1, "generate_loop: max_tokens must be >= 1");
 
     let mut picker = Picker::new(opts);
+    // A constraint may turn the best token down and ask for the next.
+    let best = picker.reads_best_only() && constraint.is_none();
+    let mut step = |ids: &[u32], past: usize, need: bool| {
+        let _best = BestOnly::carry(best);
+        step(ids, past, need)
+    };
     let StepOut { mut logits, mut argmax } = {
         let _s = crate::prof::scope("prefill");
         // Chunked prefill: feeding the prompt in slices bounds the widest
@@ -861,6 +868,7 @@ where
     };
     let is_eos = |id: u32| model.is_eos(id);
     let mut picker = Picker::new(opts);
+    let best = picker.reads_best_only();
     let mut mtp = if mode == Mode::Off { None } else { model.mtp_drafter() };
     // An MTP drafter reads the trunk's rows of every position; a resumed
     // prefill would never run the shared ones here, so it does not resume.
@@ -887,6 +895,7 @@ where
             let end = recorder.as_ref().map_or(end, |r| r.stop(done, end));
             let ids = &prompt_ids[done..end];
             if end == prompt_ids.len() {
+                let _best = BestOnly::carry(best);
                 last = Some(model.forward(ids, done, &mut cache, device));
             } else {
                 model.forward_advance(ids, done, &mut cache, device);
@@ -913,6 +922,8 @@ where
     // draw" drifts toward the argmax — a loss of the sampler's spread that
     // the regret judge cannot see — so sampling stays exact.
     picker.accept = crate::spec::ACCEPT_STEPS.get(accept).copied().filter(|&r| r < 1.0 && opts.temperature == 0.0);
+    // Lossy acceptance reads how likely the draft and the pick are.
+    let best_of_rows = picker.reads_best_only();
     let vocab32 = u32::try_from(vocab).expect("vocab size fits u32");
     let check = |id: u32, at: usize| {
         if id >= vocab32 {
@@ -1035,6 +1046,7 @@ where
             // prefix a restored snapshot still has to see).
             let logits = {
                 let _s = crate::prof::scope("step");
+                let _best = BestOnly::carry(best);
                 model.forward(&pending, past, &mut cache, device)
             };
             feed(model, &cache, &mut mtp, past, pending.len());
@@ -1068,10 +1080,14 @@ where
             let check_started = std::time::Instant::now();
             let (kept, follow) = {
                 let _s = crate::prof::scope("verify.head");
-                let first = model.head_logits(h.clone().narrow(0, p - 1, 1)).expect("a model with forward_rows_hidden has head_logits");
+                let head = |h| {
+                    let _best = BestOnly::carry(best_of_rows);
+                    model.head_logits(h).expect("a model with forward_rows_hidden has head_logits")
+                };
+                let first = head(h.clone().narrow(0, p - 1, 1));
                 let a0 = argmax_id(first).await?;
                 if a0 == draft[0] {
-                    let rest = model.head_logits(h.narrow(0, p, draft.len())).expect("head_logits");
+                    let rest = head(h.narrow(0, p, draft.len()));
                     let ids = rest
                         .argmax(1)
                         .into_data_async()
@@ -1119,6 +1135,7 @@ where
         }
         let rows = {
             let _s = crate::prof::scope("verify");
+            let _best = BestOnly::carry(best_of_rows);
             model.forward_rows(&ids, past, &mut cache, device)
         };
         if rows.dims()[0] != ids.len() {
@@ -1224,6 +1241,14 @@ impl Picker {
     #[must_use]
     pub fn greedy(&self) -> bool {
         self.opts.temperature == 0.0
+    }
+
+    /// Whether a pick and a check of drafts read of a row only which logit is
+    /// the largest: greedy, every draft kept only where it is the pick. A
+    /// constraint is the caller's to ask about.
+    #[must_use]
+    pub fn reads_best_only(&self) -> bool {
+        self.greedy() && self.accept.is_none()
     }
 
     /// How many of a row's top logits a pick consults: 1 when greedy, else

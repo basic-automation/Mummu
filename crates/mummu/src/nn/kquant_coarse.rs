@@ -2,13 +2,15 @@
 //! can matter again from the file's own blocks.
 //!
 //! A decode step reads the whole output layer, usually the widest blocks of
-//! the file, to find a few candidate tokens. A 3-bit copy of it finds the
-//! same candidates with half the bytes; the best
-//! [`crate::flex::head::head_k`] rows and all that tie with them are then
-//! computed as the file defines them, so their logits are the bits of the
-//! one-pass layer. The rest keep their 3-bit values: they only add to the
-//! sum of a full softmax. Whether that is worth the copy is auto's to judge
-//! and race ([`crate::flex::switches::two_pass_head_knob`]).
+//! the file, to find one token. A 3-bit copy of it finds the candidates with
+//! half the bytes; the best [`crate::flex::head::head_k`] rows and all that tie
+//! with them are then computed as the file defines them, so their logits are
+//! the bits of the one-pass layer. The rest keep their 3-bit values, which can
+//! be far off, and a likely token can be among them. So only a request that
+//! reads nothing but the best token runs this ([`crate::models::BestOnly`]):
+//! not sampling, a grammar, the acceptance of drafts by their probability, or
+//! what auto judges by. Whether that is worth the copy is auto's to race
+//! ([`crate::flex::switches::two_pass_head_knob`]).
 //!
 //! Why 3 bits: on the logits of real text 2 bits cost 5% perplexity on
 //! qwen2.5 and 3 bits 0.5%. Scaling each column by its own size first made

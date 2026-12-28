@@ -190,7 +190,7 @@ pub(crate) static TOGGLE_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(()
 static FORCE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Programmatic kill switch (stronger than the env). Not per-thread —
-/// callers serialize, exactly like `flex::registry::force_disable`.
+/// callers serialize, as those of `flex::registry::enable` do.
 pub fn force_disable(v: bool) {
     FORCE_OFF.store(v, std::sync::atomic::Ordering::Relaxed);
 }

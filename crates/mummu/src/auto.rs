@@ -585,7 +585,7 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// on other devices. v12 (v11 is another branch's): `weights-precision`
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
-/// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
+/// settings were new limits.
 /// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
@@ -1071,10 +1071,16 @@ fn knobs_key(id: &str) -> String {
     format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint())
 }
 
+/// Saved picks as the knobs are now ([`crate::flex::switches::still_offered`]).
+fn offered(picks: &mut [(String, usize)]) {
+    picks.iter_mut().for_each(|(n, s)| *s = crate::flex::switches::still_offered(n, *s));
+}
+
 /// The picks saved under `id`, unless they are known to have been timed on
 /// another device than `on` (empty: any).
 fn saved_knobs(id: &str, on: &str) -> Option<KnobCache> {
-    let c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    let mut c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    offered(&mut c.picks);
     (on.is_empty() || c.on.is_empty() || c.on == on).then_some(c)
 }
 
@@ -1250,6 +1256,10 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // What a tune that was stopped had settled: the search goes on behind it.
     let partial = format!("{key}-partial");
     let stopped = crate::persist::read(&partial).and_then(|s| serde_json::from_str::<Partial>(&s).ok()).filter(|p| p.on == on);
+    let stopped = stopped.map(|mut p| {
+        offered(&mut p.picks);
+        p
+    });
     // One on a guessed placement is where to start on the timed one.
     let stopped = stopped.and_then(|p| {
         if elsewhere(&p.guess, &now) {
@@ -1700,6 +1710,8 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
         self.id.clone()
     }
     fn run_sample(&self) -> Result<Output, String> {
+        // Timed as a request for the best token runs; judged on every logit.
+        let _best = crate::models::BestOnly::carry(!crate::flex::switches::judging());
         self.sample.run(self.model, &self.device)
     }
     fn run_affected(&self) -> Result<(), String> {
@@ -1813,8 +1825,8 @@ fn graph_key(id: &str, split: bool, device: &burn::tensor::Device) -> String {
 /// If that was the card, it is moved to the card's own, and stays final.
 fn part_shared_picks(id: &str) {
     let shared = format!("graph-{id}");
-    // Every host is offered this one, no card is.
-    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n == "host-vnni-limit");
+    // Every host is offered one of these, no card is.
+    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n.starts_with("host-"));
     let Some(c) = saved_knobs(&shared, "").filter(|c| c.on.is_empty() && !hosts(c)) else { return };
     let card = format!("graph-{id}-card");
     if saved_knobs(&card, "").is_none()
@@ -4194,6 +4206,30 @@ mod knob_tests {
         }
     }
 
+    /// The integer tensor cores were setting 3 of `gpu-prefill-half`. A tune
+    /// that chose them, finished or stopped, runs at setting 2, and nothing
+    /// is raced again for it.
+    #[test]
+    fn a_saved_choice_of_the_integer_cores_is_not_used() {
+        let level = |m: &HalfArm| crate::flex::switches::scoped(Some(Arc::clone(&m.profile)), crate::flex::switches::lossy_prefill);
+        let key = knobs_key("half-arm");
+        let picks = |k: &str| format!("\"picks\":[[\"gpu-prefill-half\",3]{k}],\"busy\":false,\"on\":\"\"");
+        crate::persist::write(&key, &format!("{{\"state\":null,\"loss\":0.001,{}}}", picks(",[\"k\",1]")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "the saved picks");
+        assert_eq!(level(&m), 2);
+        assert_eq!(cached_pick("half-arm", "gpu-prefill-half"), Some(2));
+        crate::persist::remove(&key);
+        crate::persist::write(&format!("{key}-partial"), &format!("{{{}}}", picks("")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "a stopped tune");
+        assert_eq!(level(&m), 2);
+        // Nor by whoever sets it past what is offered.
+        (m.half.1)(3);
+        assert_eq!(level(&m), 2);
+        crate::persist::remove(&key);
+    }
+
     /// Three knobs no setting of which is worth it; says which were tried,
     /// and is stopped when it comes to `stop_at`.
     struct Stopped {
@@ -4743,6 +4779,33 @@ mod knob_tests {
         assert!(!pool_priority_normal(0.080, 0.100));
     }
 
+    /// The two-pass output layer is timed as a request for the best token
+    /// runs it and judged on the one pass's logits, which is what every
+    /// other choice made with it on is judged on too.
+    #[test]
+    fn a_two_pass_head_is_timed_and_never_judged_by() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let mut toy = crate::onboard::toys::Toy::plain();
+        (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
+        let stored = crate::disk::Stored::open_gguf(&toy.file(true), &device).unwrap();
+        let g = &stored.graph;
+        let sample = Arc::new(LmSample::new(vec![3, 1, 4], 4));
+        let m = LmKnobs::new(g, "two-pass-toy".into(), sample, device.clone(), Vec::new(), (Ledger::of("two-pass-toy", &device), ledger::KNOBS));
+        let same = |a: &Output, b: &Output| a.ppl_loss(b).is_none_or(|l| l == (0.0, 0.0)) && a.distance(b) == 0.0;
+        let base = m.run_sample().unwrap();
+        crate::flex::switches::two_pass_head_knob(&g.host).1(1);
+        assert!(same(&crate::flex::switches::judged(|| m.run_sample()).unwrap(), &base));
+        // Another test may be judging, which all of the process sees.
+        use crate::flex::switches::judging;
+        let timed = (0..100).find_map(|_| {
+            let free = !judging();
+            let out = m.run_sample().unwrap();
+            (free && !judging()).then_some(out)
+        });
+        assert!(timed.is_none_or(|t| !same(&t, &base)), "the race times two passes");
+    }
+
     #[test]
     fn graph_knobs_offer_the_host_switches_on_the_host_only() {
         let cpu = crate::backend::cpu_device();
@@ -4750,9 +4813,8 @@ mod knob_tests {
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
         assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
-        let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
-        let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
-        assert!(l < t, "the limit is raced before twin vs i8");
+        assert!(!names.contains(&"host-vnni-limit".to_string()), "no limit to what the packed kernels may round: they round twice");
+        assert!(!names.contains(&"host-twin-gemv".to_string()), "a twin is another rounding of the weight, not a kernel for it");
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
@@ -5128,7 +5190,7 @@ mod device_tests {
     fn a_shared_entry_goes_to_the_device_it_was_timed_on() {
         let (host, card) = (|id: &str| knobs_key(&format!("graph-{id}")), |id: &str| knobs_key(&format!("graph-{id}-card")));
         let save = |key: &str, knob: &str| crate::persist::write(key, &format!("{{\"state\":null,\"picks\":[[\"weights-precision\",1],[\"{knob}\",0]],\"busy\":false,\"loss\":0.0}}"));
-        save(&host("shared-host"), "host-vnni-limit");
+        save(&host("shared-host"), "host-prefill-int");
         part_shared_picks("shared-host");
         assert!(crate::persist::read(&host("shared-host")).is_some() && crate::persist::read(&card("shared-host")).is_none());
         save(&host("shared-card"), "gpu-prefill-half");
