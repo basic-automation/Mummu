@@ -1524,12 +1524,37 @@ fn the_experts_gate_is_the_headers_or_the_familys() {
     }
 }
 
+/// What the kernels may add to a converted model's numbers, in nats: at one
+/// position, and on average.
+const ADDED: (f64, f64) = (0.1, 5e-3);
+
+/// How far a converted file may be from its converter's numbers, which are
+/// the original's in f32: at one position and on average, by the type of its
+/// experts' `down`, the one matrix that is rounded again (`gate` and `up` are
+/// the original's bits).
+fn stored_limits(path: &std::path::Path) -> (f64, f64) {
+    use crate::gguf::GgmlType;
+    let f = crate::gguf::GgufFile::open(path).unwrap();
+    let down = f.tensors.iter().find(|t| t.name.ends_with("ffn_down_exps.weight")).expect("experts");
+    // LFM2.5 350M, 128 tokens, 2026-12-28: f16 0.068 and 0.0035, Q8_0 0.81
+    // and 0.053, Q5_0 8.0 and 0.52, Q4_0 18.8 and 1.07.
+    match down.dtype {
+        GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => (0.1, 5e-3),
+        GgmlType::Q80 => (1.0, 0.07),
+        GgmlType::Q50 => (10.0, 0.65),
+        _ => (25.0, 1.4),
+    }
+}
+
 /// A converted model against the converter's own numbers: `MUMMU_SPLIT_GGUF`,
 /// and beside it `<name>.reference.json` with `ids` and, a position, the
 /// likeliest next tokens with their log-probabilities. On the processor, on
 /// the card, and with every other part and half of the experts there; as one
 /// prompt and token by token; as the file is run, and with its blocks read as
-/// floats, which rounds nothing.
+/// floats, which rounds nothing. Two things are held apart: how far the file's
+/// numbers are from the converter's, which its types decide
+/// ([`stored_limits`]), and how far any run is from the same numbers in
+/// floats, which is what the kernels add.
 #[test]
 #[ignore = "needs a converted model and its reference"]
 fn a_converted_model_is_what_its_converter_says() {
@@ -1544,16 +1569,22 @@ fn a_converted_model_is_what_its_converter_says() {
         .map(|p| p.as_array().unwrap().iter().map(|e| (usize::try_from(e[0].as_u64().unwrap()).unwrap(), e[1].as_f64().unwrap())).collect())
         .collect();
     assert_eq!(ids.len(), top.len());
-    let (mut worst, mut worst_mean) = (0f64, 0f64);
+    let limits = stored_limits(&path);
+    // Of the first run, which rounds nothing, every value the others are
+    // compared by.
+    let mut plain: Vec<f64> = Vec::new();
+    let (mut added, mut added_mean) = (0f64, 0f64);
     let mut told = |what: &str, exact: bool, rows: &[Vec<f32>]| {
         let (mut most, mut at, mut sum, mut n, mut first) = (0f64, 0, 0f64, 0usize, 0usize);
+        let mut here = Vec::with_capacity(8 * rows.len());
         for (p, (row, want)) in rows.iter().zip(&top).enumerate() {
             assert!(row.iter().all(|v| v.is_finite()), "{what}: position {p}");
             let peak = row.iter().copied().fold(f32::MIN, f32::max);
             let all = row.iter().map(|v| f64::from(v - peak).exp()).sum::<f64>().ln();
             first += usize::from(row[want[0].0].to_bits() == peak.to_bits());
             for &(id, lp) in want {
-                let by = (f64::from(row[id] - peak) - all - lp).abs();
+                here.push(f64::from(row[id] - peak) - all);
+                let by = (here[n] - lp).abs();
                 if by > most {
                     (most, at) = (by, p);
                 }
@@ -1561,9 +1592,17 @@ fn a_converted_model_is_what_its_converter_says() {
                 n += 1;
             }
         }
-        println!("{what}, {}: most {most:.2e} (position {at}), mean {:.2e}, first choices {first} of {}", if exact { "as floats" } else { "as stored" }, sum / n as f64, rows.len());
-        worst = worst.max(most);
-        worst_mean = worst_mean.max(sum / n as f64);
+        let mean = sum / n as f64;
+        println!("{what}, {}: most {most:.2e} (position {at}), mean {mean:.2e}, first choices {first} of {}", if exact { "as floats" } else { "as stored" }, rows.len());
+        if plain.is_empty() {
+            assert!(most < limits.0 && mean < limits.1, "the file is {most} from its converter's numbers, mean {mean}; its types allow {limits:?}");
+            plain = here;
+            return;
+        }
+        let by: Vec<f64> = here.iter().zip(&plain).map(|(a, b)| (a - b).abs()).collect();
+        let (most, mean) = (by.iter().copied().fold(0.0, f64::max), by.iter().sum::<f64>() / by.len() as f64);
+        println!("    from the first run: most {most:.2e}, mean {mean:.2e}");
+        (added, added_mean) = (added.max(most), added_mean.max(mean));
     };
     let mut devices = vec!["processor"];
     if crate::backend::inventory().has_gpu() {
@@ -1575,7 +1614,7 @@ fn a_converted_model_is_what_its_converter_says() {
         #[cfg(not(feature = "cuda"))]
         let card = crate::backend::gpu_device;
         let d = if on == "processor" { host() } else { card() };
-        for exact in [false, true] {
+        for exact in [true, false] {
             let made = || onboard_gguf(&path, &host(), Options::default()).unwrap().graph;
             let mut g = if exact { crate::import::with_float_load(made) } else { made() };
             let pool = super::moe::pool(&g).unwrap();
@@ -1615,14 +1654,10 @@ fn a_converted_model_is_what_its_converter_says() {
         let vocab = whole.len() / ids.len();
         told("pack, processor, one prompt", true, &whole.chunks(vocab).map(<[f32]>::to_vec).collect::<Vec<_>>());
     }
-    println!("worst of all runs: {worst:.2e}, mean {worst_mean:.2e}");
-    // The file holds the experts in f16; its numbers are from before that.
-    // With every expert on, f16 rounding of all of them adds up: a position
-    // may be some hundredths of a nat apart, the mean stays in thousandths.
-    // As stored has the same limits: what the kernels round of their inputs
-    // may add thousandths. (Token by token LFM2.5 was 0.12 off while a row
-    // with one value 13,854 times its block's median was rounded as others.)
-    assert!(worst < 0.1 && worst_mean < 5e-3, "apart by {worst}, mean {worst_mean}");
+    println!("the kernels add at most {added:.2e}, mean {added_mean:.2e}");
+    // (Token by token LFM2.5 was 0.12 off while a row with one value 13,854
+    // times its block's median was rounded as others.)
+    assert!(added < ADDED.0 && added_mean < ADDED.1, "the kernels add {added}, mean {added_mean}");
 }
 
 /// The header's own stop token, and every control token that says it ends a
