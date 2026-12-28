@@ -150,7 +150,7 @@ impl Whisper {
         c * (var + 1e-5).sqrt().recip() * w.0.clone().reshape([1, 1, d]) + w.1.clone().reshape([1, 1, d])
     }
 
-    fn attend(&self, w: &Attn, x: &Tensor<3>, mem: &Tensor<3>, causal: bool) -> Tensor<3> {
+    fn attend(&self, w: &Attn, x: &Tensor<3>, mem: &Tensor<3>, causal: bool, seen: Option<(usize, &mut dyn FnMut(usize, &Tensor<4>))>) -> Tensor<3> {
         let ([n, t, d], s) = (x.dims(), mem.dims()[1]);
         let (h, hd) = (self.heads, d / self.heads);
         let split = |y: Tensor<3>, len: usize| y.reshape([n, len, h, hd]).swap_dims(1, 2);
@@ -162,7 +162,11 @@ impl Whisper {
             let m = Tensor::<2, Bool>::tril_mask([t, s], 0, &self.device).unsqueeze::<4>(); // true above the diagonal
             sc = sc.mask_fill(m, f32::NEG_INFINITY);
         }
-        let y = activation::softmax(sc, 3).matmul(v).swap_dims(1, 2).reshape([n, t, d]);
+        let p = activation::softmax(sc, 3);
+        if let Some((l, f)) = seen {
+            f(l, &p);
+        }
+        let y = p.matmul(v).swap_dims(1, 2).reshape([n, t, d]);
         lin_b(&y, &w.o)
     }
 
@@ -175,11 +179,11 @@ impl Whisper {
     fn block(&self, l: usize, x: Tensor<3>, mem: Option<&Tensor<3>>, watch: &mut impl Watch) -> Tensor<3> {
         let w = if l < self.enc.len() { &self.enc[l] } else { &self.dec[l - self.enc.len()] };
         let h = Self::norm(&w.attn_norm, x.clone());
-        let x = x + self.attend(&w.attn, &h, &h, mem.is_some());
+        let x = x + self.attend(&w.attn, &h, &h, mem.is_some(), None);
         let x = match (&w.cross, mem) {
             (Some((cn, ca)), Some(m)) => {
                 let h = Self::norm(cn, x.clone());
-                x.clone() + self.attend(ca, &h, m, false)
+                x.clone() + self.attend(ca, &h, m, false, Some((l, &mut |l, p| watch.crossed(l, p))))
             }
             _ => x,
         };
@@ -317,4 +321,301 @@ pub fn judge(clips: &[Clip], mut hear: impl FnMut(&[f32]) -> String) -> (f64, Ve
         said.push(h);
     }
     (edits / words.max(1) as f64, said)
+}
+
+impl Whisper {
+    /// The same model on the autodiff backend, for gradients.
+    #[must_use]
+    pub fn on_autodiff(&self) -> Self {
+        fn a<const D: usize>(t: &Tensor<D>) -> Tensor<D> {
+            Tensor::from_inner(t.clone())
+        }
+        let ln = |l: &Ln| Ln(a(&l.0), a(&l.1));
+        let wb = |(w, b): &(Tensor<2>, Tensor<1>)| (a(w), a(b));
+        let at = |x: &Attn| Attn { q: wb(&x.q), k: a(&x.k), v: wb(&x.v), o: wb(&x.o) };
+        let layer = |w: &Layer| Layer {
+            attn_norm: ln(&w.attn_norm),
+            attn: at(&w.attn),
+            cross: w.cross.as_ref().map(|(n, c)| (ln(n), at(c))),
+            ffn_norm: ln(&w.ffn_norm),
+            ffn: Ffn { gate: a(&w.ffn.gate), up: a(&w.ffn.up), down: a(&w.ffn.down) },
+            up_b: a(&w.up_b),
+            down_b: a(&w.down_b),
+        };
+        Self {
+            width: self.width,
+            inter: self.inter,
+            heads: self.heads,
+            conv: [(a(&self.conv[0].0), a(&self.conv[0].1)), (a(&self.conv[1].0), a(&self.conv[1].1))],
+            enc_pos: a(&self.enc_pos),
+            enc: self.enc.iter().map(layer).collect(),
+            enc_norm: ln(&self.enc_norm),
+            embed: a(&self.embed),
+            dec_pos: a(&self.dec_pos),
+            dec: self.dec.iter().map(layer).collect(),
+            dec_norm: ln(&self.dec_norm),
+            config: self.config.clone(),
+            tokenizer: self.tokenizer.clone(),
+            filters: self.filters.clone(),
+            device: self.device.clone().autodiff(),
+        }
+    }
+
+    /// The prompt and transcript tokens of `clip`, ending with the end token.
+    pub fn forced(&self, clip: &Clip) -> Vec<i32> {
+        let mut ids = self.prompt();
+        ids.extend(self.text_ids(&clip.text.to_lowercase()));
+        ids.push(self.config.eos_token_id as i32);
+        ids
+    }
+
+    /// Teacher-forced log-probability of every transcript token of `clip`, summed.
+    pub fn forced_logprob(&self, clip: &Clip, watch: &mut impl Watch) -> Tensor<1> {
+        let ids = self.forced(clip);
+        let t = ids.len();
+        let mem = self.encode(self.mel(&clip.pcm), watch);
+        let x = Tensor::<2, Int>::from_data(TensorData::new(ids.clone(), [1, t]), &self.device);
+        let lp = self.decode(&x, &mem, watch);
+        let p = self.prompt().len();
+        let next = Tensor::<3, Int>::from_data(TensorData::new(ids[p..].to_vec(), [1, t - p, 1]), &self.device);
+        let v = lp.dims()[2];
+        lp.slice([0..1, p - 1..t - 1, 0..v]).gather(2, next).sum()
+    }
+}
+
+/// What one run of a clip leaves for the tracing: each layer's normed input
+/// and firing, and the decoder's cross-attention.
+#[derive(Default)]
+struct Seen {
+    xs: Vec<Option<Tensor<2>>>,
+    fires: Vec<Option<Tensor<2>>>,
+    cross: Vec<Tensor<2>>,
+    probes: Vec<Tensor<3>>,
+    probe: bool,
+}
+
+impl Watch for Seen {
+    fn nudge(&mut self, _l: usize, fire: Tensor<3>) -> Tensor<3> {
+        if !self.probe {
+            return fire;
+        }
+        let z = Tensor::<3>::zeros(fire.dims(), &fire.device()).require_grad();
+        self.probes.push(z.clone());
+        fire + z
+    }
+    fn fired(&mut self, l: usize, x: &Tensor<3>, fire: &Tensor<3>) {
+        if self.probe {
+            return;
+        }
+        if self.xs.len() <= l {
+            self.xs.resize(l + 1, None);
+            self.fires.resize(l + 1, None);
+        }
+        self.xs[l] = Some(x.clone().squeeze_dim(0));
+        self.fires[l] = Some(fire.clone().squeeze_dim(0));
+    }
+    fn crossed(&mut self, _l: usize, p: &Tensor<4>) {
+        if !self.probe {
+            let [_, h, t, s] = p.dims();
+            self.cross.push(p.clone().sum_dim(1).reshape([t, s]) / h as f64);
+        }
+    }
+}
+
+/// The tracing of Whisper for [`super::split_traced`]: a column is a
+/// transcript token. The decoder's layers are read at that token; the
+/// encoder's at the frames the token attends to (its cross-attention,
+/// averaged over heads and layers), so one column follows a path through
+/// the encoder and the decoder both. With `ad`, the curves are weighted by
+/// how each neuron moves the transcript's log-probability, back-propagated
+/// through the whole model; an encoder neuron's at a token is its frames'
+/// gradients under the same attention.
+#[must_use]
+pub fn trace(m: &Whisper, ad: Option<&Whisper>, clips: &[Clip], at: usize) -> super::trace::Traced {
+    use super::util::host;
+    let (layers, inter, enc) = (m.layers(), m.inter, m.encoder_layers());
+    let p0 = m.prompt().len();
+    let mut cols: Vec<Vec<Vec<f32>>> = vec![Vec::new(); 4]; // fire, grad, pre-activation, |x| ; each [layer][..]
+    let mut per = vec![vec![Vec::<Vec<f32>>::new(); layers]; 4];
+    let mut first = vec![vec![0.0f32; inter]; layers];
+    let mut counts = Vec::new();
+    for clip in clips {
+        let ids = m.forced(clip);
+        let t = ids.len();
+        let mut seen = Seen::default();
+        let mem = m.encode(m.mel(&clip.pcm), &mut seen);
+        let x = Tensor::<2, Int>::from_data(TensorData::new(ids.clone(), [1, t]), &m.device);
+        let _ = m.decode(&x, &mem, &mut seen);
+        // Columns: the positions that predict a transcript token, at most `at`.
+        let cols_at: Vec<usize> = (p0 - 1..t - 1).take(at).collect();
+        let k = cols_at.len();
+        let idx = Tensor::<1, Int>::from_data(TensorData::new(cols_at.iter().map(|&c| c as i64).collect::<Vec<_>>(), [k]), &m.device);
+        let attn = seen.cross.iter().cloned().reduce(|a, b| a + b).expect("cross-attention") / seen.cross.len() as f64; // [t, frames]
+        let attn = attn.select(0, idx.clone()); // [k, frames]
+        let grads: Option<Vec<Tensor<2>>> = ad.map(|ad| {
+            let mut probe = Seen { probe: true, ..Seen::default() };
+            let g = ad.forced_logprob(clip, &mut probe).backward();
+            probe.probes.iter().map(|z| z.grad(&g).expect("probe gradient").squeeze_dim::<2>(0)).collect()
+        });
+        for l in 0..layers {
+            let (xs, fire) = (seen.xs[l].clone().unwrap(), seen.fires[l].clone().unwrap());
+            let pick = |v: Tensor<2>| if l < enc { attn.clone().matmul(v) } else { v.select(0, idx.clone()) };
+            let xk = pick(xs);
+            per[0][l].push(host(pick(fire.clone())));
+            per[2][l].push(host(xk.clone().matmul(m.ffn(l).up.clone().transpose())));
+            per[3][l].push(host(xk.powi_scalar(2).sum_dim(1).sqrt()));
+            if let Some(g) = &grads {
+                per[1][l].push(host(pick(g[l].clone().abs())));
+            }
+            let f0 = host(fire.slice([0..1, 0..inter]).abs());
+            first[l].iter_mut().zip(f0).for_each(|(s, v)| *s += v);
+        }
+        counts.push(k);
+    }
+    drop(cols);
+    // Lay the columns out as the text tracing does: [neuron][column], one clip in four held out.
+    let held_of = |i: usize| i % 4 == 3;
+    let fit_tokens: usize = counts.iter().enumerate().filter(|(i, _)| !held_of(*i)).map(|(_, c)| c).sum();
+    let held_tokens: usize = counts.iter().enumerate().filter(|(i, _)| held_of(*i)).map(|(_, c)| c).sum();
+    let lay = |src: &Vec<Vec<Vec<f32>>>, width: usize| {
+        let mut fit = vec![0.0f32; layers * width * fit_tokens];
+        let mut held = vec![0.0f32; layers * width * held_tokens];
+        for l in 0..layers {
+            let (mut cf, mut ch) = (0, 0);
+            for (i, v) in src[l].iter().enumerate() {
+                let k = counts[i];
+                let (dst, tokens, col) = if held_of(i) { (&mut held, held_tokens, &mut ch) } else { (&mut fit, fit_tokens, &mut cf) };
+                for a in 0..k {
+                    for n in 0..width {
+                        dst[(l * width + n) * tokens + *col + a] = v[a * width + n];
+                    }
+                }
+                *col += k;
+            }
+        }
+        (fit, held)
+    };
+    let (fit, held) = lay(&per[0], inter);
+    let (gfit, gheld) = if ad.is_some() { lay(&per[1], inter) } else { (Vec::new(), Vec::new()) };
+    let (up_fit, up_held) = lay(&per[2], inter);
+    let (xlen_fit, xlen_held) = lay(&per[3], 1);
+    let mut up_len = Vec::new();
+    let mut down = Vec::new();
+    for l in 0..layers {
+        up_len.extend(host(m.ffn(l).up.clone().powi_scalar(2).sum_dim(1).sqrt()));
+        down.extend(host(m.ffn(l).down.clone().powi_scalar(2).sum_dim(0).sqrt()));
+    }
+    super::trace::Traced {
+        layers,
+        inter,
+        fit,
+        fit_tokens,
+        held,
+        held_tokens,
+        first: first.into_iter().flatten().map(|v| v / clips.len() as f32).collect(),
+        down,
+        gfit,
+        gheld,
+        gate_fit: up_fit.clone(),
+        gate_held: up_held.clone(),
+        up_fit,
+        up_held,
+        xlen_fit,
+        xlen_held,
+        gate_len: up_len.clone(),
+        up_len,
+    }
+}
+
+/// Write Whisper as a mixture of experts, every expert on, in the layout of
+/// "File layout for voice-model experts (v1)": per block of each half, the
+/// neurons of `group` (-1: always on) as a shared expert
+/// (`ffn_up_shexp` with its bias, `ffn_down_shexp`) and the experts packed
+/// one after another at their true widths (`ffn_up_exps` [N, in] with its
+/// bias, `ffn_down_exps` [out, N]), the output bias once (`ffn_down.bias`),
+/// and a router (`ffn_gate_inp`). Writes `model.gguf` with the checkpoint's
+/// `config.json`, `tokenizer.json` and `generation_config.json` beside it in `out`.
+///
+/// # Errors
+/// The checkpoint cannot be read or `out` written.
+pub fn write(src_dir: &Path, group: &[Vec<i32>], experts: usize, out: &Path) -> Result<(), String> {
+    use super::write::{emit, f32_out};
+    use crate::gguf::GgufValue;
+    let f = crate::onboard::hf::open(src_dir, false).map_err(|e| e.to_string())?;
+    let n = |k: &str| match f.get(&format!("whisper.{k}")) {
+        Some(GgufValue::U64(v)) => *v as usize,
+        _ => 0,
+    };
+    let enc = n("encoder.block_count");
+    let read = |name: &str| f.read_tensor_f32(name).map_err(|e| format!("{name}: {e}"));
+    let ffn = |name: &str| [".ffn_up.weight", ".ffn_up.bias", ".ffn_down.weight", ".ffn_down.bias"].iter().any(|s| name.ends_with(s));
+    let mut tensors = Vec::new();
+    for t in f.tensors.iter().filter(|t| !ffn(&t.name)) {
+        let dims: Vec<usize> = t.dims.iter().rev().map(|&d| d as usize).collect();
+        tensors.push(f32_out(t.name.clone(), &dims, &read(&t.name)?));
+    }
+    let mut lengths: [Vec<GgufValue>; 2] = [Vec::new(), Vec::new()];
+    let mut shared: [Vec<GgufValue>; 2] = [Vec::new(), Vec::new()];
+    for (l, g) in group.iter().enumerate() {
+        let (half, i, hi) = if l < enc { ("enc", l, 0) } else { ("dec", l - enc, 1) };
+        let p = format!("{half}.blk.{i}");
+        let (up, upb, down, downb) = (read(&format!("{p}.ffn_up.weight"))?, read(&format!("{p}.ffn_up.bias"))?, read(&format!("{p}.ffn_down.weight"))?, read(&format!("{p}.ffn_down.bias"))?);
+        let inter = g.len();
+        let width = up.len() / inter;
+        let out_w = down.len() / inter;
+        let rows = |idx: &[usize]| idx.iter().flat_map(|&j| up[j * width..(j + 1) * width].iter().copied()).collect::<Vec<f32>>();
+        let biases = |idx: &[usize]| idx.iter().map(|&j| upb[j]).collect::<Vec<f32>>();
+        let cols = |idx: &[usize]| (0..out_w).flat_map(|o| idx.iter().map(move |&j| (o, j))).map(|(o, j)| down[o * inter + j]).collect::<Vec<f32>>();
+        let core: Vec<usize> = (0..inter).filter(|&j| g[j] < 0).collect();
+        let mut order = Vec::new();
+        for e in 0..experts {
+            let mine: Vec<usize> = (0..inter).filter(|&j| g[j] == e as i32).collect();
+            lengths[hi].push(GgufValue::U32(mine.len() as u32));
+            order.extend(mine);
+        }
+        shared[hi].push(GgufValue::U32(core.len() as u32));
+        let nn = order.len();
+        tensors.push(f32_out(format!("{p}.ffn_up_shexp.weight"), &[core.len(), width], &rows(&core)));
+        tensors.push(f32_out(format!("{p}.ffn_up_shexp.bias"), &[core.len()], &biases(&core)));
+        tensors.push(f32_out(format!("{p}.ffn_down_shexp.weight"), &[out_w, core.len()], &cols(&core)));
+        tensors.push(f32_out(format!("{p}.ffn_up_exps.weight"), &[nn, width], &rows(&order)));
+        tensors.push(f32_out(format!("{p}.ffn_up_exps.bias"), &[nn], &biases(&order)));
+        // Every expert on: the softmax gives each about 1/experts, so each expert's down part is scaled by experts.
+        let scaled: Vec<f32> = cols(&order).iter().map(|v| v * experts as f32).collect();
+        tensors.push(f32_out(format!("{p}.ffn_down_exps.weight"), &[out_w, nn], &scaled));
+        tensors.push(f32_out(format!("{p}.ffn_down.bias"), &[out_w], &downb));
+        // The router: each expert's mean up row, small, so every expert starts alike (all of them run).
+        let mut r = vec![0.0f32; experts * width];
+        for e in 0..experts {
+            let mine: Vec<usize> = (0..inter).filter(|&j| g[j] == e as i32).collect();
+            for &j in &mine {
+                for c in 0..width {
+                    r[e * width + c] += 0.01 * up[j * width + c] / mine.len() as f32;
+                }
+            }
+        }
+        tensors.push(f32_out(format!("{p}.ffn_gate_inp.weight"), &[experts, width], &r));
+    }
+    let mut meta: Vec<(String, GgufValue)> = f.metadata.clone();
+    for (hi, h) in ["encoder", "decoder"].iter().enumerate() {
+        let k = |s: &str| format!("whisper.{h}.{s}");
+        meta.extend([
+            (k("expert_count"), GgufValue::U32(experts as u32)),
+            (k("expert_used_count"), GgufValue::U32(experts as u32)),
+            (k("expert_weights_norm"), GgufValue::Bool(false)),
+            (k("expert_gating_func"), GgufValue::U32(1)),
+            (k("expert_route_block"), GgufValue::U32(1)),
+            (k("expert_shared_count"), GgufValue::U32(1)),
+            (k("expert_feed_forward_lengths"), GgufValue::Array(lengths[hi].clone())),
+            (k("expert_shared_feed_forward_length"), GgufValue::Array(shared[hi].clone())),
+        ]);
+    }
+    std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    emit(&meta, &tensors, 32, &out.join("model.gguf"))?;
+    for name in ["config.json", "tokenizer.json", "generation_config.json"] {
+        if src_dir.join(name).is_file() {
+            std::fs::copy(src_dir.join(name), out.join(name)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }

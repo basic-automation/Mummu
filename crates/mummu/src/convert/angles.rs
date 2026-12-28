@@ -11,8 +11,16 @@ use rayon::prelude::*;
 use super::teacher::Act;
 use super::trace::Traced;
 
+fn erf(x: f32) -> f32 {
+    // Abramowitz and Stegun 7.1.26
+    let t = 1.0 / (1.0 + 0.327_591_1 * x.abs());
+    let y = 1.0 - (((((1.061_405_4 * t - 1.453_152_1) * t) + 1.421_413_7) * t - 0.284_496_74) * t + 0.254_829_6) * t * (-x * x).exp();
+    y.copysign(x)
+}
+
 fn act(a: Act, g: f32) -> f32 {
     match a {
+        Act::Gelu => 0.5 * g * (1.0 + erf(g / std::f32::consts::SQRT_2)),
         Act::Silu => g / (1.0 + (-g).exp()),
         Act::GeluTanh => {
             let k = (2.0f32 / std::f32::consts::PI).sqrt();
@@ -23,6 +31,7 @@ fn act(a: Act, g: f32) -> f32 {
 
 fn slope(a: Act, g: f32) -> f32 {
     match a {
+        Act::Gelu => 0.5 * (1.0 + erf(g / std::f32::consts::SQRT_2)) + g * (-0.5 * g * g).exp() / (2.0 * std::f32::consts::PI).sqrt(),
         Act::Silu => {
             let s = 1.0 / (1.0 + (-g).exp());
             s * (1.0 + g * (1.0 - s))
@@ -75,8 +84,14 @@ fn blocks(t: &Traced, a: Act, held: bool, w: [f32; 3]) -> (Vec<f32>, Vec<f32>) {
                 let gf = grad[q];
                 wr[s] = gf.abs();
                 // d answers / d cos = d answers / d fire * d fire / d pre-activation * d pre-activation / d cos
-                wr[tok + s] = (gf * up[q] * slope(a, gate[q])).abs() * xl * t.gate_len[i];
-                wr[2 * tok + s] = (gf * act(a, gate[q])).abs() * xl * t.up_len[i];
+                if a == Act::Gelu {
+                    // Ungated: gate and up are the one pre-activation.
+                    wr[tok + s] = (gf * slope(a, up[q])).abs() * xl * t.up_len[i];
+                    wr[2 * tok + s] = wr[tok + s];
+                } else {
+                    wr[tok + s] = (gf * up[q] * slope(a, gate[q])).abs() * xl * t.gate_len[i];
+                    wr[2 * tok + s] = (gf * act(a, gate[q])).abs() * xl * t.up_len[i];
+                }
             }
             for b in 0..3 {
                 let r = &mut wr[b * tok..(b + 1) * tok];

@@ -68,11 +68,11 @@ fn type_id(t: GgmlType) -> u32 {
 }
 
 /// A tensor to write: name, ggml dims (fastest first), type id, bytes.
-struct Out {
-    name: String,
-    dims: Vec<u64>,
-    ty: u32,
-    bytes: Vec<u8>,
+pub(crate) struct Out {
+    pub(crate) name: String,
+    pub(crate) dims: Vec<u64>,
+    pub(crate) ty: u32,
+    pub(crate) bytes: Vec<u8>,
 }
 
 fn f16(name: String, t: Tensor<3>) -> Out {
@@ -149,19 +149,28 @@ pub fn write(src: &GgufFile, moe: &Moe, act: super::teacher::Act, out: &Path) ->
             t.dims.truncate(2);
         }
     }
-    let align = src.alignment;
+    emit(&meta, &tensors, src.alignment, out)
+}
+
+/// An f32 tensor to write, its dims outermost first (as burn has them).
+pub(crate) fn f32_out(name: String, dims: &[usize], v: &[f32]) -> Out {
+    Out { name, dims: dims.iter().rev().map(|&d| d as u64).collect(), ty: 0, bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect() }
+}
+
+/// Write a GGUF file of `meta` and `tensors` to `out` (through a temporary file).
+pub(crate) fn emit(meta: &[(String, GgufValue)], tensors: &[Out], align: u64, out: &Path) -> Result<(), String> {
     let mut head = Vec::new();
     head.extend_from_slice(b"GGUF");
     head.extend_from_slice(&3u32.to_le_bytes());
     head.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
     head.extend_from_slice(&(meta.len() as u64).to_le_bytes());
-    for (n, v) in &meta {
+    for (n, v) in meta {
         put_str(&mut head, n);
         head.extend_from_slice(&kind(v).to_le_bytes());
         put_value(&mut head, v);
     }
     let mut offset = 0u64;
-    for t in &tensors {
+    for t in tensors {
         put_str(&mut head, &t.name);
         head.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
         for d in &t.dims {
@@ -175,7 +184,7 @@ pub fn write(src: &GgufFile, moe: &Moe, act: super::teacher::Act, out: &Path) ->
     let tmp = out.with_extension("new");
     let mut o = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?);
     o.write_all(&head).map_err(|e| e.to_string())?;
-    for t in &tensors {
+    for t in tensors {
         o.write_all(&t.bytes).map_err(|e| e.to_string())?;
         let pad = (t.bytes.len() as u64).div_ceil(align) * align - t.bytes.len() as u64;
         o.write_all(&vec![0u8; pad as usize]).map_err(|e| e.to_string())?;

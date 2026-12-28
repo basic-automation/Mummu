@@ -58,6 +58,8 @@ fn per_layer(f: &GgufFile, key: &str, l: usize) -> Result<f64, String> {
 pub enum Act {
     GeluTanh,
     Silu,
+    /// Exact gelu on an ungated part (`fire = gelu(up x + b)`, Whisper).
+    Gelu,
 }
 
 impl Act {
@@ -66,6 +68,7 @@ impl Act {
         match self {
             Self::GeluTanh => crate::nn::Activation::GeluTanh.apply(x),
             Self::Silu => activation::silu(x),
+            Self::Gelu => activation::gelu(x),
         }
     }
 
@@ -75,6 +78,7 @@ impl Act {
         match self {
             Self::GeluTanh => "gelu_pytorch_tanh",
             Self::Silu => "silu",
+            Self::Gelu => "gelu",
         }
     }
 }
@@ -167,6 +171,8 @@ pub trait Watch {
     }
     /// The state after layer `l`.
     fn after(&mut self, _l: usize, _x: &Tensor<3>) {}
+    /// Cross-attention of layer `l` (`[n, heads, t, frames]`), in models that have one.
+    fn crossed(&mut self, _l: usize, _p: &Tensor<4>) {}
 }
 
 impl Watch for () {}

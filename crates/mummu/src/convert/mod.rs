@@ -83,6 +83,14 @@ pub fn split(m: &teacher::Teacher, ids: &[i32], plan: &Plan, device: &Device) ->
     let t = trace::trace(m, ad.as_ref(), &runs, plan.at, plan.seed + 1);
     drop(ad);
     eprintln!("traced {} layers x {} neurons, {} tokens fitted, {} held out, {:.0}s", t.layers, t.inter, t.fit_tokens, t.held_tokens, t0.elapsed().as_secs_f32());
+    split_traced(t, m.act, plan, device)
+}
+
+/// The grouping of what [`trace::trace`] (or a model's own tracing) saw:
+/// splines through every layer, then learned. Every model goes through this.
+#[must_use]
+pub fn split_traced(t: trace::Traced, act: teacher::Act, plan: &Plan, device: &Device) -> Vec<Vec<i32>> {
+    let t0 = std::time::Instant::now();
     if !plan.splines {
         let never: Vec<bool> = (0..t.layers * t.inter).map(|i| { let l = t.fit[i * t.fit_tokens..(i + 1) * t.fit_tokens].iter().map(|v| v * v).sum::<f32>().sqrt() / (t.fit_tokens as f32).sqrt(); t.first[i] > 4.0 * l }).collect();
         return group::by_firing(&t, &never, plan.experts, plan.core, plan.seed + 4, device).0;
@@ -90,7 +98,7 @@ pub fn split(m: &teacher::Teacher, ids: &[i32], plan: &Plan, device: &Device) ->
     // One that fires far harder on a first token (over 4 times its usual) stands in for nobody, and always runs.
     let never: Vec<bool> = (0..t.layers * t.inter).map(|i| { let l = t.fit[i * t.fit_tokens..(i + 1) * t.fit_tokens].iter().map(|v| v * v).sum::<f32>().sqrt() / (t.fit_tokens as f32).sqrt(); t.first[i] > 4.0 * l }).collect();
     // Splines of more dimensions: the angles of attack through gate and up besides the firing.
-    let t = if plan.angles > 0.0 { angles::with_angles(t, m.act, [1.0, plan.angles, plan.angles]) } else { t };
+    let t = if plan.angles > 0.0 { angles::with_angles(t, act, [1.0, plan.angles, plan.angles]) } else { t };
     let mut p = splines::Patterns::new(t.fit.clone(), t.fit_tokens, t.held.clone(), t.held_tokens, device);
     if plan.backprop {
         p = p.weighted(t.gfit.clone(), t.gheld.clone());
