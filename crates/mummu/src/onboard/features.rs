@@ -1595,7 +1595,7 @@ impl Look<'_> {
     /// where each starts.
     fn widths(&self, l: usize, ffn: FeedForward) -> Result<Vec<usize>, String> {
         const KEY: &str = WIDTHS;
-        let FeedForward::Routed { width, experts, ungated, .. } = ffn else { return Ok(Vec::new()) };
+        let FeedForward::Routed { width, experts, ungated, shared, .. } = ffn else { return Ok(Vec::new()) };
         if ungated.is_none() && self.end_to_end(l).is_none() {
             return Ok(Vec::new());
         }
@@ -1605,8 +1605,18 @@ impl Look<'_> {
         if !all.len().is_multiple_of(experts) {
             return Err(format!("{KEY} has {} widths, which {experts} experts a layer do not make up", all.len()));
         }
-        if own.contains(&0) || own.iter().try_fold(0usize, |a, &w| a.checked_add(w)) != Some(width) {
+        if own.iter().try_fold(0usize, |a, &w| a.checked_add(w)) != Some(width) {
             return Err(format!("{KEY} says blk.{l}'s experts are {own:?} wide, its {width} units do not make that up"));
+        }
+        // The part every token runs, by the header: one width, or one a layer.
+        // (Files of experts without a gate say one that is not theirs.)
+        const SHARED: &str = "expert_shared_feed_forward_length";
+        if let Some(says) = self.m.get(SHARED).filter(|s| ungated.is_none() || s.as_array().is_some()) {
+            let says = says.as_array().map_or_else(|| uint(says), |v| v.get(l).and_then(uint));
+            let has = shared.map_or(0, |s| s.width);
+            if says != Some(has) {
+                return Err(format!("{SHARED} says {says:?} for blk.{l}, whose units that always run are {has}"));
+            }
         }
         Ok(own.to_vec())
     }

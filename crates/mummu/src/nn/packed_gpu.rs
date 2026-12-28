@@ -29,9 +29,10 @@ const LANE: usize = 32;
 /// The owner of a lane nobody fills.
 const NOBODY: u32 = u32::MAX;
 
-/// Columns expert `e` takes in a bank.
+/// Columns expert `e` takes in a bank: at least a lane, so that one without
+/// units has a slot too.
 fn columns(row: &PackedRow, e: usize) -> usize {
-    row.cols(&(e..e + 1)).len().next_multiple_of(row.down.block().max(LANE))
+    row.cols(&(e..e + 1)).len().max(1).next_multiple_of(row.down.block().max(LANE))
 }
 
 /// Has `device` the kernels of a [`PackedBank`]?

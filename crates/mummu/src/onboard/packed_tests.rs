@@ -12,6 +12,7 @@ use crate::gguf::{GgmlType, GgufFile, GgufValue};
 use crate::models::CausalLm as _;
 
 const KEY: &str = "expert_feed_forward_lengths";
+const SHARED: &str = "expert_shared_feed_forward_length";
 
 fn values(t: Tensor<2>) -> Vec<f32> {
     t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
@@ -60,7 +61,10 @@ fn widths_of(f: &GgufFile) -> Vec<Vec<usize>> {
 /// to end: gate and up stored as `rows`, down as `down`. All else is copied.
 fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
     let widths = widths_of(f);
-    let mut header = f.metadata.iter().fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
+    let mut header = f.metadata.iter().filter(|(k, _)| !k.ends_with(SHARED)).fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
+    // The part every token runs has a width in each layer.
+    let shared = |l: usize| f.tensors.iter().find(|t| t.name == format!("blk.{l}.ffn_up_shexp.weight")).map_or(0, |t| i32::try_from(t.dims[1]).unwrap());
+    header = header.kv_i32_array(&format!("{}.{SHARED}", f.architecture().unwrap()), &(0..widths.len()).map(shared).collect::<Vec<_>>());
     let mut payload: Vec<u8> = Vec::new();
     for t in &f.tensors {
         payload.resize(payload.len().next_multiple_of(32), 0);
@@ -101,7 +105,7 @@ fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
 }
 
 /// Widths no block has, of a toy's four experts 64 wide at most.
-const WIDTHS: [[i32; 4]; 4] = [[40, 64, 7, 33], [1, 64, 20, 50], [64, 64, 64, 64], [3, 5, 64, 31]];
+const WIDTHS: [[i32; 4]; 4] = [[40, 64, 7, 33], [1, 64, 0, 50], [64, 64, 64, 64], [3, 5, 64, 31]];
 
 /// A toy with an always-on part of 44 units and `top_k` of four experts, one
 /// choice for all of its layers, written with padded banks. `share`: one in
@@ -274,6 +278,11 @@ fn malformed_experts_end_to_end_are_refused() {
     };
     refused(&again(&|k, v| list(&|a| a[1] = a[0].clone(), k, v), &same), &[KEY, "blk.0"]);
     refused(&again(&|k, v| list(&|a| drop(a.pop()), k, v), &same), &[KEY]);
+    // So is the width of what every token runs, one for all layers or each its own.
+    let shared = |to: GgufValue| again(&move |k, v| Some(if k.ends_with(SHARED) { to.clone() } else { v.clone() }), &same);
+    assert!(onboard_gguf(&shared(GgufValue::U32(44)), &host, Options::default()).is_ok());
+    refused(&shared(GgufValue::U32(64)), &[SHARED, "blk.0"]);
+    refused(&shared(GgufValue::Array([44, 45, 44, 44].map(GgufValue::I32).to_vec())), &[SHARED, "blk.1"]);
     // Two widths changed places between blocks: as many units, other columns.
     let widths = |k: &str, v: &GgufValue| list(&|a| { a[0] = GgufValue::I32(33); a[3] = GgufValue::I32(40); a[1] = GgufValue::I32(63); a[2] = GgufValue::I32(8); }, k, v);
     assert!(onboard_gguf(&again(&widths, &same), &host, Options::default()).is_ok(), "the same columns, which only the values could tell");

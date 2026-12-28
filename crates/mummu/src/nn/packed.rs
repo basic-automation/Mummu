@@ -313,7 +313,7 @@ impl PackedRow {
         let (units, cols) = (ends(&|w| w), ends(&|w| w.next_multiple_of(block)));
         let (n, wide) = (units[widths.len()], cols[widths.len()]);
         let gates = gate.as_ref().is_none_or(|g| (g.out(), g.inp()) == (n, up.inp()));
-        if widths.is_empty() || widths.contains(&0) || up.out() != n || !gates || down.inp() != wide || bias.as_ref().is_some_and(|b| b.len() != n) {
+        if n == 0 || up.out() != n || !gates || down.inp() != wide || bias.as_ref().is_some_and(|b| b.len() != n) {
             let shape = |m: &Mat| [m.out(), m.inp()];
             return Err(format!("experts {widths:?} wide make {n} units and {wide} columns; gate {:?}, up {:?}, down {:?}", gate.as_ref().map(shape), shape(&up), shape(&down)));
         }
@@ -383,6 +383,13 @@ impl PackedRow {
         use crate::nn::{DeviceExpert, ExpertWeights, PlainExpert};
         let one = e..e + 1;
         let (units, cols) = (self.units(&one), self.cols(&one));
+        if units.is_empty() {
+            // No device takes a matrix of nothing: one unit that is zero.
+            let none = |out, inp| Mat::Floats(FloatRows::of(&vec![0.0; out * inp], out, inp));
+            let (hidden, out) = (self.up.inp(), self.down.out());
+            let one = Self::new(self.gate.as_ref().map(|_| none(1, hidden)), none(1, hidden), self.bias.as_ref().map(|_| vec![0.0]), none(out, 1), &[1], 1, self.act);
+            return one.expect("one unit").floats(0, device);
+        }
         let part = |m: &Mat| match m.rows(&units) {
             Mat::Blocks(w) => w.dequantize_out_in(),
             Mat::Floats(w) => w.rows(0..w.out),
@@ -448,7 +455,9 @@ impl PackedRow {
     /// `host [bt, hidden]`, on the host.
     #[must_use]
     pub fn run(&self, host: &[f32], bt: usize, active: &[Routed<'_>]) -> Vec<f32> {
-        let spans = spans(active);
+        let mut spans = spans(active);
+        // An expert may have no units: it answers nothing.
+        spans.retain(|s| !self.units(&s.experts).is_empty());
         if bt == 1
             && !super::refarith::enabled()
             && let Some(y) = step(&spans.iter().map(|s| (self, s.clone())).collect::<Vec<_>>(), host)
@@ -618,8 +627,9 @@ pub(crate) mod tests {
     use crate::nn::moe::{ExpertPool, Routing};
 
     pub(crate) const HIDDEN: usize = 256;
-    /// None a multiple of 32, one narrower than any block, one wider.
-    pub(crate) const WIDTHS: [usize; 6] = [40, 7, 97, 1, 300, 33];
+    /// None a multiple of 32, one narrower than any block, one wider, one
+    /// without a unit.
+    pub(crate) const WIDTHS: [usize; 7] = [40, 7, 97, 1, 300, 33, 0];
 
     /// How a projection is stored: blocks, f16 or f32.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -790,9 +800,9 @@ pub(crate) mod tests {
             spans(&active).iter().map(|s| s.experts.clone()).collect::<Vec<_>>()
         };
         let [all, some, own] = choices(5);
-        assert_eq!(ranges(&all), [0..6]);
-        assert_eq!(ranges(&some), [0..1, 2..4, 5..6]);
-        assert_eq!(ranges(&own), [0..1, 1..2, 2..3, 3..4, 4..5, 5..6]);
+        assert_eq!(ranges(&all), [0..7]);
+        assert_eq!(ranges(&some), [0..1, 2..4, 5..7]);
+        assert_eq!(ranges(&own), [0..1, 1..2, 2..3, 3..4, 4..5, 5..6, 6..7]);
     }
 
     /// Widths that the matrices do not have are refused.
@@ -833,13 +843,13 @@ pub(crate) mod tests {
                         }
                     }
                 };
-                pool.set_resident(0, &[0, 1, 2, 3, 4, 5], &gpu).unwrap();
+                pool.set_resident(0, &[0, 1, 2, 3, 4, 5, 6], &gpu).unwrap();
                 let bank = pool.bank(0).unwrap();
                 assert!(bank.whole() && bank.launches());
                 assert_eq!(bank.bytes(), pool.expert_device_bytes(0).iter().sum::<u64>());
                 check("whole");
                 pool.set_resident(0, &[4, 0, 2], &gpu).unwrap();
-                check("three of six");
+                check("three of seven");
                 if blocks {
                     // Into the places of wider ones, and not of narrower.
                     assert!(pool.exchange(0, &[1, 2, 5]).is_some());

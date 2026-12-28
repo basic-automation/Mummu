@@ -137,7 +137,10 @@ impl Reader<'_> {
     /// blocks of units: the other two get as many, the last ones zeros.
     fn shared(&mut self, l: usize, width: usize, act: Activation) -> Result<SwiGluMlp, String> {
         let wide = self.x.shared_columns(l, width);
-        let mut filled = |p: &str| self.src.matrix_filled(&format!("blk.{l}.ffn_{p}_shexp.weight"), wide);
+        let mut filled = |p: &str| {
+            let name = format!("blk.{l}.ffn_{p}_shexp.weight");
+            if wide == width { self.src.matrix(&name) } else { self.src.matrix_filled(&name, wide) }
+        };
         let (gate, up) = (filled("gate")?, filled("up")?);
         Ok(SwiGluMlp { gate_proj: Linear { weight: gate, bias: None }, up_proj: Linear { weight: up, bias: None }, down_proj: self.linear(&format!("blk.{l}.ffn_down_shexp.weight"))?, act })
     }
