@@ -191,6 +191,9 @@ pub fn trace_with<M: Body>(m: &M, ad: Option<&M>, passages: &[Vec<i32>], at: usi
                 sens[l].push(v);
             }
         }
+        // Passages differ in length, so each leaves pool pages of new sizes:
+        // hand them back (the 4B's trace filled the card in 8 passages).
+        crate::backend::return_memory(m.device());
     }
     let held_of = |i: usize| held.map_or(i % 4 == 3, |h| h[i]);
     let fit_tokens: usize = counts.iter().enumerate().filter(|&(i, _)| !held_of(i)).map(|(_, c)| c).sum();

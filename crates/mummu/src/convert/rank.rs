@@ -391,6 +391,9 @@ impl Ranker {
             None => self.scores(items, None),
         };
         eprintln!("scored {} queries whole in {:.0}s: {}", items.len(), t0.elapsed().as_secs_f32(), metrics(items, &scores));
+        if let Some(d) = &self.decoder {
+            crate::backend::return_memory(&d.device);
+        }
         let mut passages = Vec::new();
         let mut held = Vec::new();
         // Per passage: the gradient of the objective by its unit vector, or by its score.
