@@ -283,13 +283,14 @@ impl Embedder {
     /// not an embedder this crate implements, a pooling mode it does not
     /// implement, or a weight load that fails its check.
     pub fn load_from_dir(dir: &Path, device: &Device) -> Result<Self, ImportError> {
+        // First: whether it runs here at all comes before what is beside it.
+        let trunk = crate::onboard::onboard_trunk(dir, device)?;
         let sentence = SentenceConfig::from_dir(dir)?;
         let tok_path = crate::import::required_file(dir, "tokenizer.json")?;
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| ImportError::Parse {
             file: tok_path.clone(),
             reason: e.to_string(),
         })?;
-        let trunk = crate::onboard::onboard_trunk(dir, device)?;
         let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
         // Only a decoder's last token has seen the whole input.
         let decoder = !trunk.state.is_empty();
@@ -306,6 +307,7 @@ impl Embedder {
     pub fn load_from_gguf(path: &Path, device: &Device) -> Result<Self, ImportError> {
         let in_file = |reason: String| ImportError::Parse { file: path.to_path_buf(), reason };
         let f = crate::gguf::GgufFile::open_sharded(path).map_err(|e| in_file(e.to_string()))?;
+        let trunk = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
         let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).map_err(in_file)?;
         let pooling = f
             .get("general.architecture")
@@ -319,7 +321,6 @@ impl Embedder {
             Some(3) => Some(Pooling::LastToken),
             Some(other) => return Err(in_file(format!("pooling type {other} makes no sentence vector"))),
         };
-        let trunk = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
         let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
         let decoder = !trunk.state.is_empty();
         Self::assemble(trunk, decoder, tokenizer, SentenceConfig { pooling, ..Default::default() }, positions, path)

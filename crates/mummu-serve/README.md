@@ -14,7 +14,7 @@ be converted to a mixture first. There is no dense path in mummu, and none may b
 | ------ | ------------- | ------------------------------------------------- |
 | GET    | `/`           | the embedded chat UI                              |
 | GET    | `/api/health` | device policy + GPU adapter inventory             |
-| GET    | `/api/models` | the registry catalog with `installed` flags       |
+| GET    | `/api/models` | the registry catalog with `installed` flags: `models` (chat), `retrieval`, `voice` |
 | POST   | `/api/pull`   | `{"model": name}` — download, SSE progress frames |
 | POST   | `/api/chat`   | messages + options — SSE `delta`/`done` frames    |
 | POST   | `/api/unload` | drop the resident model (frees VRAM/RAM)          |

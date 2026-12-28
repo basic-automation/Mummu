@@ -498,8 +498,7 @@ fn an_lstm_unit_left_out_gives_nothing_and_keeps_its_cell() {
 /// a decoder pair, a residual stack of the vocoder and of its noise branch,
 /// a text-encoder conv, `asr_res`, each LSTM). Each speaks without errors,
 /// all finite; and each part left out changes what is said (its router is
-/// read), against the same file with every expert on. The pruned vocoder
-/// is refused.
+/// read), against the same file with every expert on.
 #[test]
 #[ignore = "needs the official Kokoro checkpoint and golden files"]
 fn a_kokoro_file_with_experts_left_out_speaks() {
@@ -524,11 +523,7 @@ fn a_kokoro_file_with_experts_left_out_speaks() {
 
     let file = temp("kokoro-some-on");
     with_used(&base, &file, &|_, n| n.div_ceil(2)).unwrap();
-    let mut model = load(&file);
-    // Its vocoder stacks are experts: the dense pruned vocoder is refused
-    // (before anything is fetched), and the model is left as it was.
-    let refused = model.set_vocoder_variant(true).map(|()| ()).expect_err("the pruned vocoder into a file of experts");
-    assert!(refused.to_string().contains("channel order") && !model.vocoder_variant(), "{refused}");
+    let model = load(&file);
     for (i, ids) in lines.iter().enumerate() {
         let pcm = say(&model, ids);
         let want: Vec<f32> = std::fs::read(golden.join(format!("s{i}.pcm.f32"))).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();

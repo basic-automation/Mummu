@@ -658,27 +658,4 @@ impl ResStack {
         }
         out
     }
-
-    /// Other weights for conv `second` of layer `j`; returns the ones it had.
-    ///
-    /// # Errors
-    /// There is no such conv, it has no bias, a shape differs, or int8 cannot
-    /// be rebuilt.
-    pub fn swap(&mut self, j: usize, second: bool, w: Tensor<3>, b: Tensor<1>) -> Result<(Tensor<3>, Tensor<1>), String> {
-        let c = if second { self.convs2.get_mut(j) } else { self.convs1.get_mut(j) }.ok_or_else(|| format!("no layer {j}"))?;
-        let (had, bias) = (c.weight(), c.bias().ok_or("conv without bias")?);
-        if had.dims() != w.dims() || bias.dims() != b.dims() {
-            return Err(format!("layer {j}: {:?}, the model has {:?}", w.dims(), had.dims()));
-        }
-        let int8 = c.int8().is_some();
-        c.set_weights(w, Some(b));
-        if int8 {
-            let amax = c.amax().map(<[f32]>::to_vec);
-            crate::auto::QuantSite::quantise(c, amax)?;
-        }
-        if let Some(spec) = self.moe[j].as_ref().map(|m| m.spec.clone()) {
-            self.moe[j] = Some(spec.into());
-        }
-        Ok((had, bias))
-    }
 }

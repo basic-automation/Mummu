@@ -100,6 +100,7 @@ flate2 = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }
 sha2 = { workspace = true }
+tar = { workspace = true }
 once_cell = { workspace = true }
 burn-flex = { workspace = true }
 rayon = { workspace = true }

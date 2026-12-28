@@ -220,10 +220,10 @@ fn build_tags() -> serde_json::Value {
     let models: Vec<_> = manager
         .catalog()
         .iter()
-        // Chat models and embedders, as ollama lists both. A reranker is
-        // left out: ollama has no such model, and a chat UI offering one
-        // would only invite a chat it refuses.
-        .filter(|s| s.task() != mummu::registry::Task::Rerank)
+        // Chat models and embedders, as ollama lists both. A reranker or a
+        // voice model is left out: ollama has no such model, and a chat UI
+        // offering one would only invite a chat it refuses.
+        .filter(|s| matches!(s.task(), mummu::registry::Task::Generate | mummu::registry::Task::Embed))
         .filter(|s| engine::is_installed(s, &root))
         .map(|s| model_entry(s, &root))
         .collect();
@@ -325,11 +325,13 @@ struct NameRequest {
 /// and [`engine::thinks`] read the same places a request is served from.
 /// An embedder reports "embedding" alone, as ollama does for `all-minilm`;
 /// it cannot chat, so "completion" would only invite a chat that fails. A
-/// reranker has no ollama word, so it gets its own.
+/// reranker or a voice model has no ollama word, so it gets its own.
 fn capabilities(spec: &ModelSpec, root: &Path) -> Vec<&'static str> {
     match spec.task() {
         mummu::registry::Task::Embed => return vec!["embedding"],
         mummu::registry::Task::Rerank => return vec!["rerank"],
+        mummu::registry::Task::Transcribe => return vec!["transcription"],
+        mummu::registry::Task::Speak => return vec!["speech"],
         mummu::registry::Task::Generate => {}
     }
     let mut caps = vec!["completion"];
@@ -1697,7 +1699,11 @@ mod tests {
                 Architecture::Olmoe => &["completion"],
                 Architecture::MiniLm | Architecture::Qwen3Embed => &["embedding"],
                 Architecture::Qwen3Rerank => &["rerank"],
-                Architecture::Other | Architecture::Embedder => unreachable!("only for found models"),
+                // Its own file says the rest, once it is on disk.
+                Architecture::Other => &["completion"],
+                Architecture::Transcriber => &["transcription"],
+                Architecture::Speaker => &["speech"],
+                Architecture::Embedder => unreachable!("only for found models"),
             };
             assert_eq!(capabilities(&spec, &root), expected, "{}", spec.name);
         }

@@ -385,6 +385,33 @@ async fn a_dense_model_is_listed_as_refused_and_never_answers() {
     assert_eq!(test_support::loads(), loads, "nothing was loaded");
 }
 
+/// A dense search model is refused wherever search asks: by its name, and
+/// when a request names none and it is all there is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dense_search_model_is_refused_by_every_search_request() {
+    let f = Folder::new("dense-search").await;
+    // Pooled, as harrier; ranked, as Qwen3-Reranker's GGUF.
+    f.put("finder", &Make { dense: true, top_k: 0, pooling: Some(3), ..Make::seeded(1) }.model("qwen3", None));
+    f.put("ranker", &Make { dense: true, top_k: 0, pooling: Some(4), ..Make::seeded(1) }.model("qwen3", None));
+    let loads = test_support::loads();
+    let why = "must be converted to a mixture of experts first";
+    let docs = json!(["one", "two"]);
+    for (path, body) in [
+        ("/api/embed", json!({"model": "finder", "input": "x"})),
+        ("/v1/embeddings", json!({"model": "finder", "input": "x"})),
+        ("/v1/rerank", json!({"model": "ranker", "query": "q", "documents": docs})),
+        ("/v1/rerank", json!({"query": "q", "documents": docs})),
+        ("/api/rag", json!({"query": "q", "documents": docs, "embed_model": "finder"})),
+        ("/api/rag", json!({"query": "q", "documents": docs, "rerank_model": "ranker"})),
+        ("/api/rag", json!({"query": "q", "documents": docs})),
+    ] {
+        let named = body.get("model").or(body.get("embed_model")).or(body.get("rerank_model")).is_some();
+        let (status, e) = if path == "/api/rag" { native(path, Some(body.clone())).await } else { ollama(path, Some(body.clone())).await };
+        assert!(status == if named { 400 } else { 409 } && e.contains(why), "{path} {body}: {status} {e}");
+    }
+    assert_eq!(test_support::loads(), loads, "nothing was loaded");
+}
+
 /// The text `model` answers with, greedily.
 async fn answer(model: &str, json: bool) -> String {
     let mut body = json!({"model": model, "prompt": "Hi there", "stream": false, "options": {"temperature": 0, "num_predict": 12}});

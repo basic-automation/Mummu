@@ -776,19 +776,19 @@ async fn models() -> Response {
                 "installed": engine::is_installed(s, &root),
             })
         };
-        // `models` stays the chat list (the UI's picker); embedders and
-        // rerankers ride beside it, pullable by the same name.
-        let (chat, retrieval): (Vec<_>, Vec<_>) = manager
-            .catalog()
-            .iter()
-            .partition(|s| s.task() == mummu::registry::Task::Generate);
-        let list: Vec<_> = chat.into_iter().map(entry).collect();
-        let retrieval: Vec<_> = retrieval.into_iter().map(entry).collect();
+        // `models` stays the chat list (the UI's picker); embedders,
+        // rerankers and voice models ride beside it, pullable by the same name.
+        use mummu::registry::Task;
+        let of = |tasks: &[Task]| -> Vec<_> { manager.catalog().iter().filter(|s| tasks.contains(&s.task())).map(entry).collect() };
+        let list = of(&[Task::Generate]);
+        let retrieval = of(&[Task::Embed, Task::Rerank]);
+        let voice = of(&[Task::Transcribe, Task::Speak]);
         json_response(
             200,
             &json!({
                 "models": list,
                 "retrieval": retrieval,
+                "voice": voice,
                 // In the models folder and not served, with the reason.
                 "refused": manager.refused(),
                 "device": engine::device_label(),

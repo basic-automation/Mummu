@@ -247,9 +247,9 @@ fn metadata(arch: &str, c: &Value) -> Result<Vec<(String, GgufValue)>, String> {
 /// only on the token ids; checked before a weight is looked at.
 ///
 /// # Errors
-/// A missing or malformed `config.json` or shard; metadata beside it that
-/// contradicts it; a setting no block here does; a tensor without a GGUF
-/// name, or of a type a GGUF cannot hold.
+/// A dense model; a missing or malformed `config.json` or shard; metadata
+/// beside it that contradicts it; a setting no block here does; a tensor
+/// without a GGUF name, or of a type a GGUF cannot hold.
 pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
     let path = required_file(dir, "config.json")?;
     let parse = |file: &Path, reason: String| ImportError::Parse { file: file.to_path_buf(), reason };
@@ -257,17 +257,6 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
     let config: Value = serde_json::from_slice(&bytes).map_err(|e| parse(&path, e.to_string()))?;
     let arch = config.get("model_type").and_then(Value::as_str).ok_or_else(|| parse(&path, "no model_type".into()))?;
     let metadata = metadata(arch, &config).map_err(|e| parse(&path, e))?;
-    if generates {
-        let eos: Vec<u32> = metadata
-            .iter()
-            .filter(|(k, _)| k == "tokenizer.ggml.eos_token_id")
-            .flat_map(|(_, v)| v.as_array().map_or_else(|| vec![v], |a| a.iter().collect()))
-            .filter_map(|v| v.as_u64().and_then(|v| u32::try_from(v).ok()))
-            .collect();
-        crate::tokenizer::validate_checkpoint_dir(dir, &eos, super::arch::facts(arch).tool_calls)?;
-    } else {
-        crate::tokenizer::validate_tokenizer_ids(dir)?;
-    }
 
     // Safetensors, else the state dict older checkpoints shipped.
     let dict = dir.join("pytorch_model.bin");
@@ -278,8 +267,27 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
         Err(other) => return Err(parse(dir, other.to_string())),
     };
     let mut f = GgufFile { path: shards[0].clone(), version: 3, metadata, tensors: Vec::new(), alignment: 1, data_offset: 0, shards: Vec::new() };
+    let mut read = Ok(());
     for path in shards {
-        if path.extension().is_some_and(|e| e == "safetensors") { shard(&mut f, path)? } else { state_dict(&mut f, path)? }
+        read = read.and(if path.extension().is_some_and(|e| e == "safetensors") { shard(&mut f, path) } else { state_dict(&mut f, path) });
+    }
+    // A dense model is refused as one, whatever else no block takes of it;
+    // but experts may be in the tensors that have no name here.
+    if read.is_ok() || f.get(&format!("{arch}.expert_count")).is_none() {
+        super::mixture::check_routers(&f).map_err(|e| parse(dir, e))?;
+    }
+    read?;
+    if generates {
+        let eos: Vec<u32> = f
+            .metadata
+            .iter()
+            .filter(|(k, _)| k == "tokenizer.ggml.eos_token_id")
+            .flat_map(|(_, v)| v.as_array().map_or_else(|| vec![v], |a| a.iter().collect()))
+            .filter_map(|v| v.as_u64().and_then(|v| u32::try_from(v).ok()))
+            .collect();
+        crate::tokenizer::validate_checkpoint_dir(dir, &eos, super::arch::facts(arch).tool_calls)?;
+    } else {
+        crate::tokenizer::validate_tokenizer_ids(dir)?;
     }
     if f.get(&format!("{arch}.rope.freq_base")).is_none() && !f.tensors.iter().any(|t| t.name.ends_with("position_embd.weight")) {
         return Err(parse(&path, "no rope_theta, and no table of positions".into()));
@@ -291,22 +299,25 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
     Ok(f)
 }
 
-/// Add the tensors of one safetensors file to `f`.
+/// Add the tensors of one safetensors file to `f`: all that have a place, then
+/// the error of the first that has none.
 fn shard(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
     let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
     let h = SafetensorsHeader::open(&path).map_err(|e| bad(e.to_string()))?;
     let start = f.tensors.len();
+    let mut read = Ok(());
     for (name, t) in h.tensors.iter().filter(|(n, _)| !beside(n)) {
         let dtype = match t.dtype.as_str() {
-            "F32" => GgmlType::F32,
-            "F16" => GgmlType::F16,
-            "BF16" => GgmlType::BF16,
-            other => return Err(bad(format!("'{name}' is {other}, not a float type"))),
+            "F32" => Ok(GgmlType::F32),
+            "F16" => Ok(GgmlType::F16),
+            "BF16" => Ok(GgmlType::BF16),
+            other => Err(format!("'{name}' is {other}, not a float type")),
         };
-        entry(f, name, &t.shape, dtype, t.offsets.0).map_err(bad)?;
+        read = read.and(dtype.and_then(|dtype| entry(f, name, &t.shape, dtype, t.offsets.0)));
     }
+    let read = read.map_err(bad);
     f.shards.push(GgufShard { path, data_offset: h.data_offset, tensors: start..f.tensors.len(), held: None });
-    Ok(())
+    read
 }
 
 /// The tensors of `d` that `of` names, as a header with `metadata`: a part of
@@ -331,15 +342,19 @@ fn state_dict(f: &mut GgufFile, path: PathBuf) -> Result<(), ImportError> {
 fn held(f: &mut GgufFile, path: PathBuf, d: &StateDict) -> Result<(), ImportError> {
     let bad = |reason: String| ImportError::Parse { file: path.clone(), reason };
     let start = f.tensors.len();
-    let mut bytes = Vec::new();
+    let (mut bytes, mut read) = (Vec::new(), Ok(()));
     for t in d.tensors.iter().filter(|t| !beside(&t.name)) {
-        let dtype = t.dtype.ok_or_else(|| bad(format!("'{}' is not a float type", t.name)))?;
         let shape: Vec<u64> = t.shape.iter().map(|&d| d as u64).collect();
-        entry(f, &t.name, &shape, dtype, bytes.len() as u64).map_err(bad)?;
-        t.append(&mut bytes).map_err(bad)?;
+        let dtype = t.dtype.ok_or_else(|| format!("'{}' is not a float type", t.name));
+        let entered = dtype.and_then(|dtype| entry(f, &t.name, &shape, dtype, bytes.len() as u64));
+        if entered.is_ok() {
+            t.append(&mut bytes).map_err(bad)?;
+        }
+        read = read.and(entered);
     }
+    let read = read.map_err(bad);
     f.shards.push(GgufShard { path, data_offset: 0, tensors: start..f.tensors.len(), held: Some(Arc::new(bytes)) });
-    Ok(())
+    read
 }
 
 fn beside(name: &str) -> bool {

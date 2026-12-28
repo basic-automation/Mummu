@@ -50,6 +50,16 @@ pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
     whole.map_or_else(|| x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f))), |why| Err(dense(&named(f), &why)))
 }
 
+/// Does any tensor of a checkpoint's header hold a router? Asked ahead of
+/// [`check`], before anything else about the checkpoint can be wrong.
+///
+/// # Errors
+/// It has feed-forward parts and no router.
+pub(super) fn check_routers(f: &GgufFile) -> Result<(), String> {
+    let has = |part: &str| f.tensors.iter().any(|t| t.name.contains(part));
+    if has(".ffn_") && !has(".ffn_gate_inp.") { Err(dense(&named(f), "no layer has a router that picks experts")) } else { Ok(()) }
+}
+
 /// A layer without a router runs the choice of one that has one, over as
 /// many experts, of which as many are picked.
 fn follows(x: &Features, l: usize, ffn: FeedForward) -> Result<(), String> {

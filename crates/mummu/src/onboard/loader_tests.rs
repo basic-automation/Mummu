@@ -2055,3 +2055,123 @@ fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
     let dense = pair(&Toy::halves().map(Toy::plain_dense));
     not_split(&super::onboard_pair_gguf(&dense, &host()).err().expect("refused"));
 }
+
+/// A tokenizer of the header's own, for what reads one out of a GGUF.
+fn spoken(header: crate::gguf::tests::TestGguf) -> crate::gguf::tests::TestGguf {
+    let tokens: Vec<String> = (0..super::toys::VOCAB).map(|i| if i < 26 { char::from(b'a' + u8::try_from(i).unwrap()).into() } else { format!("w{i}") }).collect();
+    let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    header
+        .kv_str("tokenizer.ggml.model", "gpt2")
+        .kv_str("tokenizer.ggml.pre", "qwen2")
+        .kv_str_array("tokenizer.ggml.tokens", &tokens)
+        .kv_i32_array("tokenizer.ggml.token_type", &[1; super::toys::VOCAB])
+        .kv_str_array("tokenizer.ggml.merges", &[])
+}
+
+/// Search models as they are published, all dense: a BERT sentence encoder
+/// (`MiniLM`), the same with a classifier's head, a Qwen3 decoder that is
+/// pooled (harrier) or asked for yes or no (`Qwen3-Reranker`). As a directory
+/// and as a GGUF, every way in says that it is dense and what to do.
+#[test]
+fn a_dense_search_model_is_refused_at_every_way_in() {
+    use crate::embed::Embedder;
+    use crate::rerank::Reranker;
+    let bert_name = |n: &str| {
+        let mut n = format!("bert.{}", n.replace("blk.", "encoder.layer."));
+        for (ours, hf) in [
+            ("attn_output_norm", "attention.output.LayerNorm"),
+            ("layer_output_norm", "output.LayerNorm"),
+            ("attn_output", "attention.output.dense"),
+            ("attn_q", "attention.self.query"),
+            ("attn_k", "attention.self.key"),
+            ("attn_v", "attention.self.value"),
+            ("ffn_up", "intermediate.dense"),
+            ("ffn_down", "output.dense"),
+            ("token_embd_norm", "embeddings.LayerNorm"),
+            ("token_embd", "embeddings.word_embeddings"),
+            ("position_embd", "embeddings.position_embeddings"),
+            ("token_types", "embeddings.token_type_embeddings"),
+        ] {
+            n = n.replace(ours, hf);
+        }
+        // Only the classifier's own head stands outside the trunk.
+        n.strip_prefix("bert.classifier").map_or(n.clone(), |rest| format!("classifier{rest}"))
+    };
+    let qwen_name = |n: &str| {
+        let mut n = n.replace("blk.", "model.layers.").replace("token_embd", "model.embed_tokens").replace("output_norm", "model.norm");
+        for (ours, hf) in [("attn_output", "self_attn.o_proj"), ("attn_norm", "input_layernorm"), ("ffn_norm", "post_attention_layernorm"), ("attn_q", "self_attn.q_proj"), ("attn_k", "self_attn.k_proj"), ("attn_v", "self_attn.v_proj"), ("ffn_gate", "mlp.gate_proj"), ("ffn_up", "mlp.up_proj"), ("ffn_down", "mlp.down_proj")] {
+            n = n.replace(ours, hf);
+        }
+        if n == "output.weight" { "lm_head.weight".into() } else { n }
+    };
+    let bert = Toy::sentence().plain_dense();
+    let mut qwen = Toy::plain().dense();
+    qwen.arch = "qwen3";
+    let bert_config = |class: &str| format!(r#"{{"architectures": ["{class}"], "model_type": "bert", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "intermediate_size": 128, "max_position_embeddings": 32, "type_vocab_size": 2, "layer_norm_eps": 1e-6, "hidden_act": "gelu"}}"#);
+    let qwen_config = |class: &str| format!(r#"{{"architectures": ["{class}"], "model_type": "qwen3", "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 32, "max_position_embeddings": 512, "eos_token_id": 0, "rope_theta": 10000.0, "rms_norm_eps": 1e-6, "tie_word_embeddings": false}}"#);
+    let mut scored = stored(&bert);
+    scored.push(("classifier.weight".into(), vec![64, 1], vec![0.5; 64]));
+    let headless: Vec<_> = stored(&qwen).into_iter().filter(|(n, ..)| n != "output.weight").collect();
+    let dirs = [
+        ("MiniLM", directory(stored(&bert), bert_name, &bert_config("BertModel"))),
+        ("a cross-encoder", directory(scored, bert_name, &bert_config("BertForSequenceClassification"))),
+        ("harrier", directory(headless, qwen_name, &qwen_config("Qwen3Model"))),
+        ("Qwen3-Reranker", directory(stored(&qwen), qwen_name, &qwen_config("Qwen3ForCausalLM"))),
+    ];
+    let d = host();
+    for (what, dir) in &dirs {
+        // As the models folder looks at it.
+        let root = std::env::temp_dir().join(format!("mummu-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("m")).unwrap();
+        for f in ["config.json", "model.safetensors"] {
+            std::fs::copy(dir.join(f), root.join("m").join(f)).unwrap();
+        }
+        std::fs::write(root.join("m/tokenizer.json"), b"{}").unwrap();
+        let folder = crate::manage::ModelManager::new(root.clone());
+        let folder = folder.refusal("m").unwrap_or_else(|| panic!("{what} is not refused")).to_owned();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(folder.contains("converted to a mixture of experts"), "{what}: {folder}");
+        for e in [
+            onboard_trunk(dir, &d).err().expect("refused").to_string(),
+            onboard_dir(dir, &d).err().expect("refused").to_string(),
+            Embedder::load_from_dir(dir, &d).err().expect("refused").to_string(),
+            Reranker::load_from_dir(dir, &d).err().expect("refused").to_string(),
+            crate::disk::Stored::open_dir(dir, &d).err().expect("refused"),
+        ] {
+            not_split(&e);
+        }
+    }
+    // Pooled one way or another, ranked, or not said.
+    for (t, pooling) in [(&bert, Some(1)), (&bert, None), (&qwen, Some(3)), (&qwen, Some(4)), (&qwen, None)] {
+        let header = |h| pooling.map_or(h, |p| t.header().kv_u32(&format!("{}.pooling_type", t.arch), p));
+        let path = write(header(t.header()), stored(t), false);
+        not_split(&Embedder::load_from_gguf(&path, &d).err().expect("refused").to_string());
+        not_split(&onboard_gguf(&path, &d, Options::default()).err().expect("refused"));
+    }
+}
+
+/// What a search model's file of experts needs from the loader is there: a
+/// decoder and an encoder with experts, gated or not, give a vector from one
+/// GGUF. (How a query is prompted is not in such a file, see
+/// [`crate::embed::Embedder::load_from_gguf`].)
+#[test]
+fn a_search_models_file_of_experts_embeds() {
+    use crate::embed::Embedder;
+    let _path = steady();
+    let mut encoder = Toy::shared_ungated(2, &[8, 24, 16, 16]);
+    encoder.arch = "bert";
+    encoder.x.passes = 1;
+    encoder.x.table = 64;
+    let mut decoder = Toy::routed();
+    decoder.arch = "qwen3";
+    for (what, t, pooling) in [("gated decoder", decoder, 3), ("decoder", Toy::ungated(4), 3), ("gated encoder", Toy::sentence(), 1), ("encoder", encoder, 1)] {
+        let header = spoken(t.header()).kv_u32(&format!("{}.pooling_type", t.arch), pooling);
+        let path = write(header, stored(&t), false);
+        let e = Embedder::load_from_gguf(&path, &host()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let v = pollster::block_on(e.embed("abc", crate::embed::TextKind::Document, None, &host())).unwrap().vector;
+        assert!(v.len() == 64 && v.iter().all(|x| x.is_finite()) && v.iter().any(|x| *x != 0.0), "{what}: {v:?}");
+    }
+}
