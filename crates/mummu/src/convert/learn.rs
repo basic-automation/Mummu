@@ -80,6 +80,50 @@ fn fill_min(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
     }
 }
 
+/// Widths made powers of two (at least `min`), so experts pack: each expert
+/// goes to the nearest power of two, the largest overshoots are halved until
+/// they fit in the routed neurons, the smallest shortfalls doubled while room
+/// is left; neurons then move by score to fill each expert to its width, and
+/// the few left over (fewer than `min`) join the always-on expert.
+fn pow2_widths(score: &[f32], hard: &mut [i32], e: usize, min: usize) {
+    let n = hard.len();
+    let mut want = vec![0usize; e];
+    hard.iter().filter(|&&j| j >= 0).for_each(|&j| want[j as usize] += 1);
+    let near = |w: usize| -> usize {
+        let w = w.max(min);
+        let lo = 1usize << (usize::BITS - 1 - w.leading_zeros());
+        if w - lo <= 2 * lo - w { lo } else { 2 * lo }
+    };
+    let mut p: Vec<usize> = want.iter().map(|&w| near(w)).collect();
+    while p.iter().sum::<usize>() > n {
+        // Halve the one furthest above what it wanted (by ratio), if it can go lower.
+        let j = (0..e).filter(|&j| p[j] > min).max_by(|&a, &b| (p[a] as f64 / want[a].max(1) as f64).total_cmp(&(p[b] as f64 / want[b].max(1) as f64)));
+        let Some(j) = j else { break };
+        p[j] /= 2;
+    }
+    loop {
+        let room = n - p.iter().sum::<usize>();
+        let j = (0..e).filter(|&j| p[j] <= room).min_by(|&a, &b| (p[a] as f64 / want[a].max(1) as f64).total_cmp(&(p[b] as f64 / want[b].max(1) as f64)));
+        match j {
+            Some(j) if (p[j] as f64) < want[j] as f64 * 1.5 => p[j] *= 2,
+            _ => break,
+        }
+    }
+    // Fill: every neuron by its best score margin, experts take until full.
+    let mut order: Vec<(usize, usize)> = (0..n).flat_map(|i| (0..e).map(move |j| (i, j))).collect();
+    order.sort_by(|&(a, x), &(b, y)| score[b * e + y].total_cmp(&score[a * e + x]));
+    let (mut got, mut room) = (vec![-2i32; n], p.clone());
+    for (i, j) in order {
+        if got[i] == -2 && room[j] > 0 {
+            got[i] = j as i32;
+            room[j] -= 1;
+        }
+    }
+    for (h, g) in hard.iter_mut().zip(got) {
+        *h = if g >= 0 { g } else { super::group::ALWAYS };
+    }
+}
+
 fn importance(fire: &[f32], grad: &[f32], tokens: usize, l: usize, inter: usize, rows: &[usize], device: &Device) -> Tensor<2> {
     let nr = rows.len();
     let mut v = vec![0.0f32; tokens * nr];
@@ -215,6 +259,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
         let mut hard = balanced(&sc, e, cap);
         if ragged {
             fill_min(&sc, &mut hard, e, min_w);
+            pow2_widths(&sc, &mut hard, e, min_w);
         }
         for (c, &i) in rows[l].iter().enumerate() {
             out[l][i] = hard[c];
