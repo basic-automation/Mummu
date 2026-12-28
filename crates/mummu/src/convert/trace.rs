@@ -71,6 +71,16 @@ pub trait Body {
     fn head(&self, _x: Tensor<3>) -> Tensor<3> {
         panic!("this model has no next-token head: trace it with a readout")
     }
+    /// The state before the first layer, when the body can run one layer at a
+    /// time ([`Self::one_layer`]): then a readout's backward pass goes one layer
+    /// at a time, holding one layer's graph on the card, not all of them.
+    fn embed_ids(&self, _ids: &Tensor<2, Int>) -> Option<Tensor<3>> {
+        None
+    }
+    /// Layer `l` of [`Self::body`] alone (only called when [`Self::embed_ids`] gives a state).
+    fn one_layer<W: Watch>(&self, _l: usize, _x: Tensor<3>, _watch: &mut W) -> Tensor<3> {
+        unreachable!("one_layer without embed_ids")
+    }
 }
 
 impl Body for Teacher {
@@ -92,6 +102,12 @@ impl Body for Teacher {
     fn head(&self, x: Tensor<3>) -> Tensor<3> {
         Teacher::head(self, x)
     }
+    fn embed_ids(&self, ids: &Tensor<2, Int>) -> Option<Tensor<3>> {
+        Some(Teacher::embed(self, ids))
+    }
+    fn one_layer<W: Watch>(&self, l: usize, x: Tensor<3>, watch: &mut W) -> Tensor<3> {
+        Teacher::one_layer(self, l, x, watch)
+    }
 }
 
 /// What the gradients of a tracing measure.
@@ -108,6 +124,30 @@ pub enum Objective<'a> {
 fn sensitivity<M: Body>(ad: &M, plain: &Device, p: &[i32], at: &[i64], obj: &Objective, i: usize) -> Vec<Vec<f32>> {
     let t = p.len();
     let ids = ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], ad.device());
+    if let (Objective::Readout(f), Some(x0)) = (obj, ad.embed_ids(&ids)) {
+        // One layer at a time: the states between layers without a graph,
+        // then back from the readout, each layer run again with its graph.
+        // The same gradients as through the whole body at once.
+        let idx = ints(at.to_vec(), [at.len()], plain);
+        let mut xs = vec![x0];
+        for l in 0..ad.layers() {
+            let x = ad.one_layer(l, xs[l].clone(), &mut ());
+            xs.push(x);
+        }
+        let xf = xs.pop().expect("a state").require_grad();
+        let g = f(i, xf.clone()).backward();
+        let mut gx = xf.grad(&g).expect("readout gradient");
+        let mut out = vec![Vec::new(); ad.layers()];
+        for l in (0..ad.layers()).rev() {
+            let xin = xs.pop().expect("a state").require_grad();
+            let mut probe = Probe(Vec::new());
+            let y = ad.one_layer(l, xin.clone(), &mut probe);
+            let g = (y * Tensor::from_inner(gx)).sum().backward();
+            out[l] = host(probe.0[0].grad(&g).expect("probe gradient").squeeze_dim::<2>(0).select(0, idx.clone()));
+            gx = xin.grad(&g).expect("state gradient");
+        }
+        return out;
+    }
     let mut probe = Probe(Vec::new());
     let x = ad.body(&ids, &mut probe);
     let g = match obj {

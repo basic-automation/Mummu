@@ -604,14 +604,20 @@ impl Teacher {
     pub fn body(&self, ids: &Tensor<2, Int>, watch: &mut impl Watch) -> Tensor<3> {
         let mut x = self.embed(ids);
         for l in 0..self.layers() {
-            let ffn = &self.layers[l].ffn;
-            x = self.layer(l, x, |h| {
-                let f = watch.nudge(l, self.fire(ffn, h.clone()));
-                watch.fired(l, &h, &f);
-                mmw(f, &ffn.down)
-            });
-            watch.after(l, &x);
+            x = self.one_layer(l, x, watch);
         }
+        x
+    }
+
+    /// Layer `l` of [`Self::body`] alone.
+    pub fn one_layer(&self, l: usize, x: Tensor<3>, watch: &mut impl Watch) -> Tensor<3> {
+        let ffn = &self.layers[l].ffn;
+        let x = self.layer(l, x, |h| {
+            let f = watch.nudge(l, self.fire(ffn, h.clone()));
+            watch.fired(l, &h, &f);
+            mmw(f, &ffn.down)
+        });
+        watch.after(l, &x);
         x
     }
 
