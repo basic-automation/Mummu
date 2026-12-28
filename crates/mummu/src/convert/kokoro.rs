@@ -34,6 +34,9 @@ use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation};
 
 use super::teacher::Watch;
 
+mod write;
+pub use write::{dense_from_file, permuted_dict, read_groups, unit_order, write};
+
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;
 /// Floats per voice style row.
@@ -235,9 +238,27 @@ pub fn round_durations(d: &Tensor<1>) -> Vec<i32> {
     d.clone().into_data().convert::<f32>().try_into_vec::<f32>().unwrap_or_default().iter().map(|v| v.round_ties_even().max(1.0) as i32).collect()
 }
 
+/// A checkpoint in memory: name → (shape, values), `.module.` dropped.
+pub type Dict = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+/// `kokoro-v1_0.pth` read whole (float tensors only; weight norms left as
+/// `weight_g` / `weight_v`).
+///
+/// # Errors
+/// The file cannot be read.
+pub fn read_dict(pth: &Path) -> Result<Dict, String> {
+    let dict = crate::pytorch::StateDict::open(pth)?;
+    let mut out = Dict::new();
+    for e in dict.tensors.into_iter().filter(|e| e.dtype.is_some()) {
+        let name = e.name.replacen(".module.", ".", 1);
+        out.insert(name, (e.shape.clone(), e.values()?));
+    }
+    Ok(out)
+}
+
 /// Values by the names in the file, each taken once.
 struct Reader {
-    at: HashMap<String, crate::pytorch::Entry>,
+    at: Dict,
     device: Device,
     sites: Vec<SiteInfo>,
 }
@@ -248,8 +269,7 @@ impl Reader {
     }
 
     fn take(&mut self, n: &str) -> Result<(Vec<usize>, Vec<f32>), String> {
-        let e = self.at.remove(n).ok_or_else(|| format!("missing tensor `{n}`"))?;
-        Ok((e.shape.clone(), e.values()?))
+        self.at.remove(n).ok_or_else(|| format!("missing tensor `{n}`"))
     }
 
     fn up<const D: usize>(&self, shape: Vec<usize>, v: Vec<f32>, n: &str) -> Result<Tensor<D>, String> {
@@ -313,7 +333,7 @@ impl Reader {
 
     /// A conv that keeps the length.
     fn same(&mut self, of: &str, dil: usize) -> Result<Conv, String> {
-        let k = [".weight_v", ".weight"].iter().find_map(|s| self.at.get(&format!("{of}{s}")).map(|e| e.shape[2])).ok_or_else(|| format!("missing tensor `{of}`"))?;
+        let k = [".weight_v", ".weight"].iter().find_map(|s| self.at.get(&format!("{of}{s}")).map(|e| e.0[2])).ok_or_else(|| format!("missing tensor `{of}`"))?;
         self.conv_any(of, 1, (k * dil - dil) / 2, dil, 1, false, 0)
     }
 
@@ -356,7 +376,7 @@ impl Reader {
         let part = |n: &str| format!("{of}.{n}");
         let norm1 = self.lin(&part("norm1.fc"))?;
         let pool = if self.has(&part("pool.weight_v")) || self.has(&part("pool.weight")) {
-            let groups = self.at.get(&part("pool.weight_v")).or_else(|| self.at.get(&part("pool.weight"))).map_or(1, |e| e.shape[0]);
+            let groups = self.at.get(&part("pool.weight_v")).or_else(|| self.at.get(&part("pool.weight"))).map_or(1, |e| e.0[0]);
             let p = self.conv_any(&part("pool"), 2, 1, 1, groups, true, 1)?;
             self.feed(p.site, Slice::one(format!("{of}.conv1.weight"), 1));
             Some(p)
@@ -397,8 +417,7 @@ impl Reader {
     fn drop_affine(&mut self, of: &str) {
         for n in ["weight", "bias"] {
             let name = format!("{of}.norm.{n}");
-            if let Some(e) = self.at.remove(&name) {
-                let v = e.values().unwrap_or_default();
+            if let Some((_, v)) = self.at.remove(&name) {
                 let want = if n == "weight" { 1.0 } else { 0.0 };
                 assert!(v.iter().all(|x| *x == want), "`{name}` is not identity");
             }
@@ -639,12 +658,16 @@ impl Kokoro {
     /// # Errors
     /// The file cannot be read, or a tensor is missing or of another shape.
     pub fn open(pth: &Path, device: &Device) -> Result<Self, String> {
-        let dict = crate::pytorch::StateDict::open(pth)?;
-        let at = dict.tensors.into_iter().map(|mut e| {
-            e.name = e.name.replacen(".module.", ".", 1);
-            (e.name.clone(), e)
-        });
-        let mut r = Reader { at: at.collect(), device: device.clone(), sites: Vec::new() };
+        Self::from_dict(read_dict(pth)?, device)
+    }
+
+    /// The model from a checkpoint in memory (as [`read_dict`] gives it, or
+    /// rebuilt from a converted file by [`dense_from_file`]).
+    ///
+    /// # Errors
+    /// A tensor is missing or of another shape, or one is left unused.
+    pub fn from_dict(at: Dict, device: &Device) -> Result<Self, String> {
+        let mut r = Reader { at, device: device.clone(), sites: Vec::new() };
         let r = &mut r;
 
         // PL-BERT: one ALBERT layer, its feed-forward part traced at each depth.

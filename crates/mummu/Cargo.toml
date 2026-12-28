@@ -194,3 +194,7 @@ required-features = ["convert"]
 [[example]]
 name = "convert-kokoro-split"
 required-features = ["convert"]
+
+[[example]]
+name = "convert-kokoro-write"
+required-features = ["convert"]
