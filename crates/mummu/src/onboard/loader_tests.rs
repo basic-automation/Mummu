@@ -63,7 +63,7 @@ fn told(x: &Features) -> impl PartialEq + std::fmt::Debug + use<> {
         (x.hidden, x.vocab, x.eps, x.rope.clone(), x.scales, x.layers.clone(), x.draft, x.drafts),
         (x.streams, x.delta, x.output, x.out_norm, x.eos.clone(), x.max_positions),
         (x.stem.clone(), x.norm, x.post, x.causal, x.positions, x.table, x.passes, x.given),
-        (x.local.clone(), x.caps),
+        (x.local.clone(), x.caps, x.expert_widths.clone()),
     )
 }
 
@@ -826,6 +826,25 @@ struct ByHand<'a> {
     read: std::cell::RefCell<std::collections::HashMap<usize, usize>>,
 }
 
+/// `act` of `g`, in f64.
+fn bend(act: crate::nn::Activation, g: f64) -> f64 {
+    match act {
+        crate::nn::Activation::Silu => g / (1.0 + (-g).exp()),
+        crate::nn::Activation::GeluTanh => 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()),
+        // erf by its series.
+        crate::nn::Activation::Gelu => {
+            let z = g / 2f64.sqrt();
+            let erf = (0..60).scan(z, |term, n| {
+                let now = *term / f64::from(2 * n + 1);
+                *term *= -z * z / f64::from(n + 1);
+                Some(now)
+            });
+            0.5 * g * (1.0 + 2.0 / std::f64::consts::PI.sqrt() * erf.sum::<f64>())
+        }
+        other => panic!("no formula for {other:?}"),
+    }
+}
+
 impl<'a> ByHand<'a> {
     fn new(t: &'a Toy) -> Self {
         Self { t, of: stored(t).into_iter().map(|(n, _, v)| (n, v.into_iter().map(f64::from).collect())).collect(), scores: std::cell::RefCell::default(), read: std::cell::RefCell::default() }
@@ -848,10 +867,42 @@ impl<'a> ByHand<'a> {
         x.iter().zip(&self.of[name]).map(|(v, g)| v * g / (mean + 1e-6).sqrt()).collect()
     }
 
+    /// Layer `l`'s experts without a gate: the units of the `top_k` best
+    /// scored experts fire, the others give nothing, and every unit's output
+    /// is added plainly, the down bias once. With every expert on, the dense
+    /// part they were split from, units nowhere cut.
+    fn ungated(&self, l: usize, x: &[f64]) -> Vec<f64> {
+        let FeedForward::Routed { act, top_k, ungated: Some(u), .. } = self.t.x.layers[l].ffn else { panic!("experts without a gate") };
+        let b = |f: &str| format!("blk.{l}.{f}");
+        let mut scores = self.times(&b("ffn_gate_inp.weight"), x);
+        if u.router_bias {
+            scores.iter_mut().zip(&self.of[&b("ffn_gate_inp.bias")]).for_each(|(s, b)| *s += b);
+        }
+        let mut best: Vec<usize> = (0..scores.len()).collect();
+        best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+        best.truncate(top_k);
+        let widths = &self.t.x.expert_widths[l];
+        let on: Vec<bool> = widths.iter().enumerate().flat_map(|(e, &w)| std::iter::repeat_n(best.contains(&e), w)).collect();
+        let mut mid = self.times(&b("ffn_up_exps.weight"), x);
+        assert_eq!(mid.len(), on.len(), "a unit a row");
+        for (j, m) in mid.iter_mut().enumerate() {
+            let pre = *m + if u.up_bias { self.of[&b("ffn_up_exps.bias")][j] } else { 0.0 };
+            *m = if on[j] { bend(act, pre) } else { 0.0 };
+        }
+        let mut out = self.times(&b("ffn_down_exps.weight"), &mid);
+        if u.down_bias {
+            out.iter_mut().zip(&self.of[&b("ffn_down.bias")]).for_each(|(o, b)| *o += b);
+        }
+        out
+    }
+
     /// Layer `l`'s feed-forward part: the two of four experts with the best
     /// scores, by their shares of the two, and one every token runs. A layer
     /// without a router takes the scores of the last one before it that has.
     fn routed(&self, l: usize, x: &[f64]) -> Vec<f64> {
+        if matches!(self.t.x.layers[l].ffn, FeedForward::Routed { ungated: Some(_), .. }) {
+            return self.ungated(l, x);
+        }
         let own = |l: usize| format!("blk.{l}.ffn_gate_inp.weight");
         if self.of.contains_key(&own(l)) {
             self.scores.borrow_mut().entry(l).or_default().push(self.times(&own(l), x));
@@ -860,21 +911,7 @@ impl<'a> ByHand<'a> {
         let at = *self.read.borrow_mut().entry(l).and_modify(|n| *n += 1).or_insert(0);
         let scores = self.scores.borrow()[&leader][at].clone();
         let FeedForward::Routed { act, shared, .. } = self.t.x.layers[l].ffn else { panic!("a routed layer") };
-        let bent = |g: f64| match act {
-            crate::nn::Activation::Silu => g / (1.0 + (-g).exp()),
-            crate::nn::Activation::GeluTanh => 0.5 * g * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (g + 0.044_715 * g.powi(3))).tanh()),
-            // erf by its series.
-            crate::nn::Activation::Gelu => {
-                let z = g / 2f64.sqrt();
-                let erf = (0..60).scan(z, |term, n| {
-                    let now = *term / f64::from(2 * n + 1);
-                    *term *= -z * z / f64::from(n + 1);
-                    Some(now)
-                });
-                0.5 * g * (1.0 + 2.0 / std::f64::consts::PI.sqrt() * erf.sum::<f64>())
-            }
-            other => panic!("no formula for {other:?}"),
-        };
+        let bent = |g: f64| bend(act, g);
         let mut best: Vec<usize> = (0..scores.len()).collect();
         best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
         best.truncate(2);
@@ -1764,4 +1801,204 @@ fn a_header_cannot_make_a_dense_model_a_mixture() {
         let told = picking(t.clone(), experts, top_k);
         refused(told.header(), stored(&t));
     }
+}
+
+/// The keys of `t`'s header, as its file holds them.
+fn keys_of(t: &Toy) -> Vec<(String, crate::gguf::GgufValue)> {
+    let f = GgufFile::open(&t.file(false)).unwrap();
+    f.metadata.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// `n` values in `-0.5..0.5`, the same for a seed.
+fn spread(n: usize, seed: u64) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            #[allow(clippy::cast_precision_loss)]
+            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
+            u - 0.5
+        })
+        .collect()
+}
+
+/// One layer of experts without a gate, of five widths, through the pool
+/// on `d`: with every expert on (whatever the router says) it is the part it
+/// was split from, `gelu(up·x + b)` then `down` and its bias, worked out here
+/// in f64 over the whole matrices; with the router's best two, only their
+/// units fire. Each row's choice is worked out here too.
+fn ungated_layer(d: &Device, within: f64) {
+    use super::ir::{By, ExpertLayer, Routed, Router};
+    use crate::nn::{Activation, ExpertPool, Gate, Score};
+    let widths = [3usize, 8, 1, 4, 16];
+    let (hidden, rows, e) = (16usize, 11usize, widths.len());
+    let units: usize = widths.iter().sum();
+    // As a file has them: a row of `hidden` a unit, a row of units an output.
+    let (up, up_bias, down, down_bias) = (spread(units * hidden, 1), spread(units, 2), spread(hidden * units, 3), spread(hidden, 4));
+    // The router `[hidden, e]`, as a linear holds it, with a bias.
+    let (router, router_bias, x) = (spread(hidden * e, 5), spread(e, 6), spread(rows * hidden, 7));
+    let f = |v: &[f32]| v.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
+    let (up64, down64, x64) = (f(&up), f(&down), f(&x));
+    for top_k in [e, 2] {
+        let pool = std::sync::Arc::new(ExpertPool::new(vec![super::bank::ungated_row(&up, Some(&up_bias), &down, &widths, Activation::Gelu, d).unwrap()]));
+        pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], d)));
+        let tensor = |v: &[f32], shape: [usize; 2]| crate::import::device_tensor(v.to_vec(), shape, d);
+        let layer = ExpertLayer {
+            pool: std::sync::Arc::clone(&pool),
+            layer: 0,
+            routed: Routed {
+                n_experts: e,
+                top_k,
+                by: By::Router(Router {
+                    linear: crate::nn::linear_from(tensor(&router, [hidden, e]), Some(crate::import::device_tensor(router_bias.clone(), [e], d))),
+                    gate: Gate { score: Score::Softmax, renormalize: true, bias: None, weighted: false },
+                }),
+            },
+        };
+        let got = values(super::run::routed(&layer, tensor(&x, [rows, hidden]).reshape([1, rows, hidden]), None, false).reshape([rows, hidden]));
+        let mut worst = 0f64;
+        for (r, xr) in x64.chunks(hidden).enumerate() {
+            let scores: Vec<f64> = (0..e).map(|j| f64::from(router_bias[j]) + xr.iter().enumerate().map(|(i, v)| v * f64::from(router[i * e + j])).sum::<f64>()).collect();
+            let mut best: Vec<usize> = (0..e).collect();
+            best.sort_by(|a, b| scores[*b].total_cmp(&scores[*a]));
+            best.truncate(top_k);
+            let on: Vec<bool> = widths.iter().enumerate().flat_map(|(j, &w)| std::iter::repeat_n(best.contains(&j), w)).collect();
+            let fire: Vec<f64> = (0..units)
+                .map(|u| if on[u] { bend(Activation::Gelu, f64::from(up_bias[u]) + up64[u * hidden..][..hidden].iter().zip(xr).map(|(a, b)| a * b).sum::<f64>()) } else { 0.0 })
+                .collect();
+            let want: Vec<f64> = (0..hidden).map(|o| f64::from(down_bias[o]) + down64[o * units..][..units].iter().zip(&fire).map(|(a, b)| a * b).sum::<f64>()).collect();
+            let peak = want.iter().fold(0f64, |m, v| m.max(v.abs()));
+            worst = worst.max(got[r * hidden..][..hidden].iter().zip(&want).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max) / peak);
+        }
+        println!("experts without a gate, {top_k} of {e} on: apart by {worst:.2e} at most (of the row's largest)");
+        assert!(worst < within, "{top_k} of {e} experts: apart by {worst}");
+    }
+}
+
+#[test]
+fn experts_without_a_gate_add_up_to_the_part_they_were_split_from() {
+    ungated_layer(&host(), 1e-5);
+}
+
+/// A model whose experts have no gate is found by what its file holds, read
+/// back as written, and runs as the numbers say: every expert on, and two of
+/// four, in prompts whole and in pieces and in the fixed-shape step.
+fn ungated_models(d: &Device, within: f64) {
+    let ids: Vec<u32> = (0..23u32).map(|i| (i * 7 + 3) % 90).collect();
+    for top_k in [4, 2] {
+        let t = Toy::ungated(top_k);
+        let path = t.file(false);
+        let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{top_k} of 4: {e}"));
+        assert_eq!(told(&x), told(&t.x), "{top_k} of 4");
+        let want = by_hand(&t, &ids);
+        holds(&format!("{top_k} of 4, from the file"), &onboard_gguf(&path, d, Options::default()).unwrap().graph, &ids, &want, d, within);
+        holds(&format!("{top_k} of 4, built"), &t.graph(d), &ids, &want, d, within);
+    }
+}
+
+#[test]
+fn a_model_whose_experts_have_no_gate_is_what_its_numbers_say() {
+    let _path = steady();
+    ungated_models(&host(), 2e-4);
+}
+
+/// The same on the card: the experts at home on the host (a file's), and on
+/// the card itself (built there).
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_experts_without_a_gate_are_what_their_numbers_say() {
+    let _path = steady();
+    #[cfg(feature = "cuda")]
+    {
+        let d = crate::backend::cuda_device();
+        // TF32 products, as `gpu_a_model_is_what_its_numbers_say`.
+        ungated_layer(&d, 4.0 * 2f64.powi(-10));
+        ungated_models(&d, 4.0 * 2f64.powi(-10));
+    }
+}
+
+/// What the header must say of experts without a gate, and what may not
+/// stand beside them, is refused by name; no gate is made up for them.
+#[test]
+fn experts_without_a_gate_are_held_to_their_widths() {
+    let t = Toy::ungated(2);
+    let k = |s: &str| format!("{}.{s}", t.arch);
+    // Widths that do not make up the units.
+    let mut wrong = t.clone();
+    wrong.x.expert_widths[1] = vec![24, 8, 4, 8];
+    let e = refused(wrong.header(), stored(&t));
+    assert!(e.contains("expert_feed_forward_lengths") && e.contains("blk.1"), "{e}");
+    // No widths at all.
+    let header = keys_of(&t).iter().filter(|(key, _)| *key != k("expert_feed_forward_lengths")).fold(crate::gguf::tests::TestGguf::new(), |h, (key, v)| h.kv_value(key, v));
+    let e = refused(header, stored(&t));
+    assert!(e.contains("expert_feed_forward_lengths"), "{e}");
+    // A gate bank beside them makes them experts with a gate, whose other
+    // tensors are not there.
+    let mut more = stored(&t);
+    more.push(("blk.0.ffn_gate_exps.weight".into(), vec![64, 16, 4], vec![0.1; 64 * 16 * 4]));
+    assert!(onboard_gguf(&write(t.header(), more, false), &host(), Options::default()).is_err());
+    // The graph has no gate anywhere: its experts are plain ones.
+    let g = load(&t.file(false));
+    let pool = super::moe::pool(&g).expect("a pool");
+    for l in 0..2 {
+        for e in 0..4 {
+            assert!(pool.home(l, e).act().is_none() && pool.home(l, e).kquant_sites().is_none(), "blk.{l} expert {e}");
+        }
+        assert!(pool.bias(l).is_some(), "blk.{l}'s down bias");
+    }
+}
+
+/// A Whisper GGUF holds both halves under the names a checkpoint's are read
+/// as (`enc.blk.0.…`, `dec.token_embd.weight`, keys `whisper.encoder.…`);
+/// with experts without a gate it loads as two graphs, each the half it was
+/// written from. The dense one is refused.
+#[test]
+fn an_encoder_decoders_gguf_with_experts_loads_as_its_halves() {
+    let _path = steady();
+    let with_experts = |mut t: Toy| {
+        for l in t.x.layers.iter_mut() {
+            l.ffn = FeedForward::Routed {
+                width: 32,
+                experts: 4,
+                top_k: 4,
+                by: super::features::Chosen::Router(super::features::Route { score: crate::nn::Score::Softmax, renormalize: true, biased: false }),
+                act: crate::nn::Activation::Gelu,
+                shared: None,
+                ungated: Some(super::features::Ungated { up_bias: true, down_bias: true, router_bias: false }),
+            };
+        }
+        t.x.expert_widths = vec![vec![4, 12, 8, 8], vec![16, 4, 8, 4]];
+        t
+    };
+    let halves = Toy::halves().map(with_experts);
+    let pair = |halves: &[Toy; 2]| {
+        // One header: each half's keys under its own name, the rest shared.
+        let mut header = crate::gguf::tests::TestGguf::new();
+        for (t, half) in halves.iter().zip(["encoder", "decoder"]) {
+            for (key, v) in keys_of(t) {
+                match key.strip_prefix("whisper.") {
+                    Some(own) => header = header.kv_value(&format!("whisper.{half}.{own}"), &v),
+                    None if half == "encoder" => header = header.kv_value(&key, &v),
+                    None => {}
+                }
+            }
+        }
+        let tensors = halves.iter().zip(["enc.", "dec."]).flat_map(|(t, p)| stored(t).into_iter().map(move |(n, d, v)| (format!("{p}{n}"), d, v))).collect::<Vec<_>>();
+        write(header, tensors, false)
+    };
+    let path = pair(&halves);
+    let (enc, dec) = super::onboard_pair_gguf(&path, &host()).unwrap();
+    for (what, t, g) in [("encoder", &halves[0], &enc), ("decoder", &halves[1], &dec)] {
+        let alone = t.file(false);
+        near(what, &answers(&load(&alone), false), &answers(g, false));
+    }
+    // Whisper's own loader takes the GGUF out of its directory.
+    let dir = path.into_dir();
+    std::fs::write(dir.join("config.json"), r#"{"num_mel_bins": 8, "max_target_positions": 32, "decoder_start_token_id": 1, "eos_token_id": 0}"#).unwrap();
+    let e = crate::models::whisper::Whisper::load(&dir, &host()).err().expect("no tokenizer").to_string();
+    assert!(e.contains("tokenizer.json"), "{e}");
+    let dense = pair(&Toy::halves().map(Toy::plain_dense));
+    not_split(&super::onboard_pair_gguf(&dense, &host()).err().expect("refused"));
 }

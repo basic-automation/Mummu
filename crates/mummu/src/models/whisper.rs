@@ -49,10 +49,13 @@ fn f32s<const D: usize>(t: Tensor<D>) -> Vec<f32> {
 }
 
 impl Whisper {
-    /// Load `dir/{config.json, model.safetensors, tokenizer.json}`.
+    /// Load `dir/{config.json, tokenizer.json}` and the model: the one GGUF
+    /// in `dir` when there is one (both halves in one file,
+    /// [`crate::onboard::onboard_pair_gguf`]), else its safetensors.
     ///
     /// # Errors
-    /// A file is missing or malformed, or the checkpoint doesn't fit.
+    /// A file is missing or malformed, more than one GGUF, or the checkpoint
+    /// doesn't fit.
     pub fn load(dir: &Path, device: &Device) -> Result<Self, ImportError> {
         let parse = |file: std::path::PathBuf, reason: String| ImportError::Parse { file, reason };
         let cfg_path = required_file(dir, "config.json")?;
@@ -60,7 +63,10 @@ impl Whisper {
         let config: WhisperConfig = serde_json::from_slice(&bytes).map_err(|e| parse(cfg_path, e.to_string()))?;
         let tok_path = required_file(dir, "tokenizer.json")?;
         let tokenizer = tokenizers::Tokenizer::from_file(&tok_path).map_err(|e| parse(tok_path, e.to_string()))?;
-        let (encoder, decoder) = crate::onboard::onboard_pair(dir, device)?;
+        let (encoder, decoder) = match model_gguf(dir)? {
+            Some(path) => crate::onboard::onboard_pair_gguf(&path, device).map_err(|reason| parse(path, reason))?,
+            None => crate::onboard::onboard_pair(dir, device)?,
+        };
         let mel_filters = mel_filters(config.num_mel_bins);
         Ok(Self { config, encoder, decoder, tokenizer, device: device.clone(), mel_filters })
     }
@@ -137,6 +143,22 @@ impl Whisper {
             new = vec![id];
         }
         (out, lps)
+    }
+}
+
+/// The GGUF in `dir`, if it has one.
+fn model_gguf(dir: &Path) -> Result<Option<std::path::PathBuf>, ImportError> {
+    let read = |e: std::io::Error| ImportError::Parse { file: dir.to_path_buf(), reason: e.to_string() };
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .map_err(read)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .collect();
+    found.sort();
+    match found.len() {
+        0 | 1 => Ok(found.pop()),
+        _ => Err(ImportError::Parse { file: dir.to_path_buf(), reason: format!("{} GGUF files, one model is loaded: {found:?}", found.len()) }),
     }
 }
 

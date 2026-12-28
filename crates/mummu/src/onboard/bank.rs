@@ -132,6 +132,35 @@ fn row(f: &GgufFile, parts: &[Part; 3], n: usize, act: Activation, policy: Quant
         .collect())
 }
 
+/// The experts without a gate of one layer ([`super::features::Ungated`]),
+/// from its whole matrices as a file stores them: `up` every unit's row of
+/// `hidden` values (`[in, units]`), `bias` a value a unit, `down` every
+/// output's row over the units (`[units, out]`). The units are stored expert
+/// after expert at `widths`, nothing padded. On `device`, as floats.
+///
+/// # Errors
+/// Matrices that do not make up `widths`.
+pub fn ungated_row(up: &[f32], bias: Option<&[f32]>, down: &[f32], widths: &[usize], act: Activation, device: &Device) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+    let units: usize = widths.iter().sum();
+    if units == 0 || !up.len().is_multiple_of(units) || down.len() != up.len() || bias.is_some_and(|b| b.len() != units) {
+        return Err(format!("experts {widths:?} wide over {} up and {} down values", up.len(), down.len()));
+    }
+    let hidden = up.len() / units;
+    let tier = crate::tier::Tier { device: 0, precision: crate::pack::Precision::F32 };
+    let mut start = 0;
+    Ok(widths
+        .iter()
+        .map(|&w| {
+            let span = start..start + w;
+            start += w;
+            let up = &up[span.start * hidden..span.end * hidden];
+            let down: Vec<f32> = down.chunks_exact(units).flat_map(|row| row[span.clone()].iter().copied()).collect();
+            let bias = bias.map(|b| &b[span.clone()]);
+            Arc::new(crate::nn::PlainExpert::from_rows(up, bias, &down, [hidden, w], act, device, tier)) as Arc<dyn ExpertExec>
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,3 +271,4 @@ mod tests {
         std::fs::remove_file(p).unwrap();
     }
 }
+

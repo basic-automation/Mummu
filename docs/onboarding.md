@@ -30,7 +30,15 @@ generalised so that every other model gets it too.**
    chooses, the others run its choice, which reaches them as a value of the
    run (`ir::Block::Route`), a row a token. A layer without either cannot be
    written down (`ir::By`), and nothing at load time turns a dense layer into
-   experts.
+   experts. Experts may have no gate (a split Whisper or ALBERT part:
+   `act(up·x + up_bias)` then `down`): one `ffn_up_exps` `[in, units]` with
+   its bias, one `ffn_down_exps` `[units, out]`, the units stored expert after
+   expert unpadded at the widths in `<arch>.expert_feed_forward_lengths`, and
+   `ffn_down.bias` added to the output once (`features::Ungated`,
+   `nn::PlainExpert`). Their outputs are added plainly: the router only
+   chooses, so with every expert on the layer is the part it was split from.
+   No gate is made up for them; they run expert by expert in plain tensor
+   products, not in the kernels that run gated banks.
 3. **Generalise, don't keep or drop.** When a model has something no other
    model has, it becomes a shared block, a pool feature or a runner feature,
    so every model can use it. The only things left model-specific are weight

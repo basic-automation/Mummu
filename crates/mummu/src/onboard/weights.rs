@@ -57,6 +57,17 @@ pub trait Weights {
     /// As [`Self::matrix`].
     fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String>;
 
+    /// The experts of layer `l` that have no gate
+    /// ([`super::features::Ungated`]): its units cut at `widths`, `act`
+    /// between the two matrices, with the up bias when `up_bias`.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`], or a source that holds no such experts.
+    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let _ = (widths, act, up_bias);
+        Err(format!("{} cannot give blk.{l}'s experts without a gate", self.whose()))
+    }
+
     /// The n-gram rows and their hash, for a layer that mixes in `width`
     /// values a token.
     ///
@@ -301,6 +312,22 @@ impl Weights for FileWeights<'_> {
         Ok(out)
     }
 
+    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let mut read = |field: &str| -> Result<Vec<f32>, String> {
+            let name = format!("blk.{l}.{field}");
+            let (at, _) = self.places.get(&name).ok_or_else(|| format!("no model here has a '{name}'"))?;
+            let info = &self.f.tensors[*at];
+            let v = self.f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
+            self.step(info.byte_len());
+            Ok(v)
+        };
+        let up = read("ffn_up_exps.weight")?;
+        let bias = up_bias.then(|| read("ffn_up_exps.bias")).transpose()?;
+        let down = read("ffn_down_exps.weight")?;
+        // At home on the host, like every bank: placement moves what it moves.
+        super::bank::ungated_row(&up, bias.as_deref(), &down, widths, act, &crate::backend::cpu_device())
+    }
+
     fn ngram(&mut self, width: usize) -> Result<PleInput, String> {
         let hash = PleHash::from_gguf(self.f)?;
         let table = PleTable::open(self.f, hash.total_rows())?;
@@ -447,6 +474,14 @@ impl Weights for Made {
             out.push((0..n).map(one).collect());
         }
         Ok(out)
+    }
+
+    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let read = |field: &str| self.stored(&format!("blk.{l}.{field}")).map(|(_, v)| v);
+        let up = read("ffn_up_exps.weight")?;
+        let bias = up_bias.then(|| read("ffn_up_exps.bias")).transpose()?;
+        let down = read("ffn_down_exps.weight")?;
+        super::bank::ungated_row(&up, bias.as_deref(), &down, widths, act, &self.device)
     }
 
     fn ngram(&mut self, _: usize) -> Result<PleInput, String> {

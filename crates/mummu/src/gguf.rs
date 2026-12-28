@@ -1870,6 +1870,22 @@ pub(crate) mod tests {
             self
         }
 
+        /// `value` under `key`, in the type it has (what a file read back
+        /// holds: numbers, flags, text and arrays of them).
+        pub(crate) fn kv_value(self, key: &str, value: &super::GgufValue) -> Self {
+            use super::GgufValue as V;
+            match value {
+                V::U32(v) => self.kv_u32(key, *v),
+                V::F32(v) => self.kv_f32(key, *v),
+                V::Bool(v) => self.kv_bool(key, *v),
+                V::Str(v) => self.kv_str(key, v),
+                V::Array(a) if a.iter().all(|v| matches!(v, V::Str(_))) => self.kv_str_array(key, &a.iter().filter_map(V::as_str).collect::<Vec<_>>()),
+                V::Array(a) if a.iter().all(|v| matches!(v, V::F32(_))) => self.kv_f32_array(key, &a.iter().map(|v| if let V::F32(f) = v { *f } else { 0.0 }).collect::<Vec<_>>()),
+                V::Array(a) => self.kv_i32_array(key, &a.iter().map(|v| v.as_i64().and_then(|v| i32::try_from(v).ok()).expect("a small whole number")).collect::<Vec<_>>()),
+                other => panic!("no test writer for {other:?}"),
+            }
+        }
+
         pub(crate) fn tensor(
             mut self,
             name: &str,

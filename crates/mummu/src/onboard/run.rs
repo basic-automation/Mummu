@@ -1779,7 +1779,7 @@ pub(super) fn framed_here(p: &super::ir::ExpertLayer, device: &Device) -> bool {
 fn framed_layer(p: &super::ir::ExpertLayer, x: Tensor<2>, route: Option<&Tensor<2>>, around: crate::nn::Around<'_>) -> Tensor<2> {
     let norm = around.norm;
     let choice = p.routed.choice(&p.pool, route).expect("checked by `takes`");
-    let sum = p.pool.run_routed_framed(p.layer, choice, x.clone(), around);
+    let sum = p.pool.with_bias(p.layer, p.pool.run_routed_framed(p.layer, choice, x.clone(), around));
     p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, x.clone(), norm, Some(sum)))
 }
 
@@ -1823,9 +1823,13 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
     with_always(p, xt, routed.reshape([b * t, e]), step).reshape([b, t, e])
 }
 
-/// `sum` plus the experts every row of `xt [rows, E]` runs. `step`: as
+/// `sum` plus the experts every row of `xt [rows, E]` runs, and the layer's
+/// bias ([`crate::nn::ExpertPool::set_bias`]). `step`: as
 /// [`routed`]'s; only such a row is worth framed launches.
 pub(super) fn with_always(p: &super::ir::ExpertLayer, xt: Tensor<2>, sum: Tensor<2>, step: bool) -> Tensor<2> {
+    // What the layer adds whichever experts ran: the down bias of a part
+    // split without a gate.
+    let sum = p.pool.with_bias(p.layer, sum);
     if step && xt.dims()[0] == 1 && xt.dtype() == burn::tensor::DType::F32 && framed_here(p, &xt.device()) {
         return p.pool.always(p.layer).iter().fold(sum, |sum, a| crate::nn::framed_gpu::always(a, xt.clone(), None, Some(sum)));
     }
@@ -2092,7 +2096,7 @@ mod layer_tests {
                         top_k: k,
                         by: By::Router(Router {
                             linear: crate::nn::linear_from(Tensor::from_data(TensorData::new(rw.clone(), [E, n]), &gpu), None),
-                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None },
+                            gate: crate::nn::Gate { score: crate::nn::Score::Softmax, renormalize: renorm, bias: None, weighted: true },
                         }),
                     },
                 };

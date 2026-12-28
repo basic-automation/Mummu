@@ -431,19 +431,24 @@ pub struct Gate {
     /// Added to the scores for the choice alone, `[e]`: the weights are the
     /// bare scores.
     pub bias: Option<burn::module::Param<Tensor<1>>>,
+    /// The chosen experts' outputs are multiplied by their scores. `false`:
+    /// they are plainly added, every weight one, and the scores only choose
+    /// (experts without a gate, [`PlainExpert`]: a split layer whose parts
+    /// sum to the whole with every expert on).
+    pub weighted: bool,
 }
 
 impl Gate {
     #[must_use]
     pub const fn softmax(renormalize: bool) -> Self {
-        Self { score: Score::Softmax, renormalize, bias: None }
+        Self { score: Score::Softmax, renormalize, bias: None, weighted: true }
     }
 
-    /// `Some(renormalize)` for a softmax without a bias, which the routing
-    /// kernels on a device compute.
+    /// `Some(renormalize)` for a weighted softmax without a bias, which the
+    /// routing kernels on a device compute.
     #[must_use]
     pub fn plain(&self) -> Option<bool> {
-        (self.score == Score::Softmax && self.bias.is_none()).then_some(self.renormalize)
+        (self.score == Score::Softmax && self.bias.is_none() && self.weighted).then_some(self.renormalize)
     }
 }
 
@@ -524,7 +529,9 @@ fn picked(gate: &Gate, logits: Tensor<2>, e: usize, top_k: usize) -> (Tensor<2>,
             (probs.gather(1, idx.clone()), idx)
         }
     };
-    let vals = if gate.renormalize {
+    let vals = if !gate.weighted {
+        vals.ones_like()
+    } else if gate.renormalize {
         vals.clone().div(vals.sum_dim(1))
     } else {
         vals
@@ -917,6 +924,120 @@ where
     }
 }
 
+/// An expert without a gate: `act(x·up + up_bias)·down`, its units a slice
+/// of a layer whose feed-forward part was split as it is, with no gate
+/// (Whisper's, ALBERT's). The layer's down bias belongs to its output, not to
+/// an expert ([`ExpertPool::set_bias`]).
+///
+/// Plain tensor products on its device, in that device's float type: no
+/// kernel that runs several experts at once takes it ([`ExpertExec::act`]
+/// is `None`), so the pool runs it by itself.
+pub struct PlainExpert {
+    /// `[hidden, width]`.
+    pub up: Param<Tensor<2>>,
+    /// `[width]`.
+    pub up_bias: Option<Tensor<1>>,
+    /// `[width, hidden]`.
+    pub down: Param<Tensor<2>>,
+    pub act: super::Activation,
+    pub device: Device,
+    pub tier: crate::tier::Tier,
+}
+
+impl PlainExpert {
+    /// From GGUF-order values on `device`: `up` `width` rows of `hidden`,
+    /// `down` `hidden` rows of `width` (each row an output's).
+    ///
+    /// # Panics
+    /// Values that do not make those shapes.
+    #[must_use]
+    pub fn from_rows(up: &[f32], up_bias: Option<&[f32]>, down: &[f32], [hidden, width]: [usize; 2], act: super::Activation, device: &Device, tier: crate::tier::Tier) -> Self {
+        assert_eq!(up.len(), hidden * width, "up is width rows of hidden");
+        assert_eq!(down.len(), hidden * width, "down is hidden rows of width");
+        assert!(up_bias.is_none_or(|b| b.len() == width), "a bias a unit");
+        // Rows of outputs, `[out, in]`, turned to `[in, out]`.
+        let t = |v: &[f32], [out, inp]: [usize; 2]| -> Tensor<2> { crate::import::device_tensor(v.to_vec(), [out, inp], device).transpose() };
+        Self {
+            up: Param::from_tensor(t(up, [width, hidden])),
+            up_bias: up_bias.map(|b| crate::import::device_tensor(b.to_vec(), [width], device)),
+            down: Param::from_tensor(t(down, [hidden, width])),
+            act,
+            device: device.clone(),
+            tier,
+        }
+    }
+
+    /// Units it has.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.up.val().dims()[1]
+    }
+
+    /// Over `x [rows, hidden]` already on its device.
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let up = self.up.val();
+        let mut h = x.cast(up.dtype()).matmul(up);
+        if let Some(b) = &self.up_bias {
+            let w = b.dims()[0];
+            h = h.add(b.clone().reshape([1, w]));
+        }
+        self.act.apply(h).matmul(self.down.val())
+    }
+}
+
+impl ExpertExec for PlainExpert {
+    fn param_ids(&self) -> Vec<burn::module::ParamId> {
+        vec![self.up.id, self.down.id]
+    }
+
+    fn tier(&self) -> crate::tier::Tier {
+        self.tier
+    }
+
+    fn resident_bytes(&self) -> u64 {
+        let n = |d: &[usize]| d.iter().product::<usize>() as u64;
+        let width = super::static_kv::dtype_width(self.up.val().dtype()) as u64;
+        width * (n(&self.up.val().dims()) + n(&self.down.val().dims()) + self.up_bias.as_ref().map_or(0, |b| n(&b.dims())))
+    }
+
+    fn run(&self, x: &[f32], rows: usize, hidden: usize) -> Vec<f32> {
+        debug_assert_eq!(x.len(), rows * hidden);
+        let xt = crate::import::device_tensor(x.to_vec(), [rows, hidden], &self.device);
+        self.forward(xt).into_data().convert::<f32>().try_to_vec::<f32>().expect("expert output read back")
+    }
+
+    fn run_tensor(&self, x: Tensor<2>) -> Tensor<2> {
+        let caller = x.device();
+        let dtype = x.dtype();
+        crate::backend::move_to(self.run_tensor_resident(x), &caller).cast(dtype)
+    }
+
+    fn run_tensor_resident(&self, x: Tensor<2>) -> Tensor<2> {
+        self.forward(crate::backend::move_to(x, &self.device))
+    }
+
+    fn copy_to(&self, device: &Device) -> Option<std::sync::Arc<dyn ExpertExec>> {
+        let dtype = crate::backend::float_dtype(device);
+        let mv = |p: &Param<Tensor<2>>| Param::from_tensor(crate::backend::move_to(p.val(), device).cast(dtype));
+        Some(std::sync::Arc::new(Self {
+            up: mv(&self.up),
+            up_bias: self.up_bias.clone().map(|b| crate::backend::move_to(b, device).cast(dtype)),
+            down: mv(&self.down),
+            act: self.act,
+            device: device.clone(),
+            tier: self.tier,
+        }))
+    }
+
+    fn on_host(&self) -> bool {
+        crate::backend::is_flex(&self.device)
+    }
+
+    fn resident_on(&self, device: &Device) -> bool {
+        self.device == *device
+    }
+}
+
 /// A pooled expert's weight, ready to multiply (see
 /// [`crate::nn::linear::matmul_ready`]).
 #[cfg(test)]
@@ -942,6 +1063,10 @@ pub struct ExpertPool {
     /// Per layer, the experts every token runs beside the routed ones
     /// ([`AlwaysOn`]).
     always: Vec<std::sync::RwLock<Vec<AlwaysOn>>>,
+    /// Per layer, what is added to its output whichever experts ran
+    /// (`[hidden]`): the down bias of a feed-forward part split without a
+    /// gate, which belongs to no expert ([`PlainExpert`]).
+    biases: Vec<std::sync::RwLock<Option<Tensor<1>>>>,
     /// The launches the race of the recorded step picked ([`Self::set_framed`]).
     apart: std::sync::atomic::AtomicBool,
     /// A sequence layer's keep-fraction (f32 bits, [`Self::run_seq`]): the
@@ -1015,6 +1140,7 @@ impl ExpertPool {
         Self {
             counted: (0..slots.len()).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             always,
+            biases: (0..slots.len()).map(|_| std::sync::RwLock::default()).collect(),
             apart: std::sync::atomic::AtomicBool::new(false),
             keep: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
             k_cap: std::sync::atomic::AtomicUsize::new(0),
@@ -1050,6 +1176,27 @@ impl ExpertPool {
     /// Every token of `layer` runs `experts` beside those it is routed to.
     pub fn set_always(&self, layer: usize, experts: Vec<AlwaysOn>) {
         *self.always[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = experts;
+    }
+
+    /// Every output row of `layer` gets `bias` added, whichever experts ran.
+    pub fn set_bias(&self, layer: usize, bias: Option<Tensor<1>>) {
+        *self.biases[layer].write().unwrap_or_else(std::sync::PoisonError::into_inner) = bias;
+    }
+
+    /// What [`Self::set_bias`] gave `layer`.
+    #[must_use]
+    pub fn bias(&self, layer: usize) -> Option<Tensor<1>> {
+        self.biases[layer].read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// `sum [rows, hidden]` with `layer`'s bias added, on `sum`'s device and
+    /// in its float type.
+    #[must_use]
+    pub fn with_bias(&self, layer: usize, sum: Tensor<2>) -> Tensor<2> {
+        let Some(b) = self.bias(layer) else { return sum };
+        let w = b.dims()[0];
+        let b = crate::backend::move_to(b, &sum.device()).cast(sum.dtype()).reshape([1, w]);
+        sum.add(b)
     }
 
     /// The sum of `layer`'s always-on experts over `xt` (`None`: it has

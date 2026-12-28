@@ -5,7 +5,7 @@
 use burn::tensor::Device;
 
 use super::arch::RopePairs;
-use super::features::{Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams};
+use super::features::{Attention, Caps, Chosen, Features, LayerRows, Learned, NormKind, StemConv, FeedForward, Indexer, Layer, Mixer, Ngram, Output, QkNorm, Rotary, Route, Scales, SharedExpert, Streams, Ungated};
 use super::ir::Graph;
 use super::weights::Made;
 use crate::nn::ple::PleHash;
@@ -47,7 +47,7 @@ const fn layer(mixer: Mixer, ffn: FeedForward) -> Layer {
 const SOFTMAX: Route = Route { score: Score::Softmax, renormalize: true, biased: false };
 
 const fn routed(shared: Option<SharedExpert>) -> FeedForward {
-    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared }
+    FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(SOFTMAX), act: Activation::Silu, shared, ungated: None }
 }
 
 const EXPERTS: FeedForward = routed(None);
@@ -94,6 +94,7 @@ impl Toy {
             folded: None,
             eos: vec![0],
             max_positions: Some(512),
+            expert_widths: Vec::new(),
         };
         Self { name: "", arch, x }
     }
@@ -121,7 +122,7 @@ impl Toy {
 
     /// Routed experts, q/k norms over the projection.
     pub fn routed() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { renormalize: false, ..SOFTMAX }), act: Activation::Silu, shared: None, ungated: None };
         Self::new("olmoe", vec![layer(Mixer::Attention(attention(Some(QkNorm::Projection))), ffn); 2])
     }
 
@@ -189,7 +190,7 @@ impl Toy {
 
     /// Experts scored each on its own, with a bias on the choice; the rotation's divisors in the file.
     pub fn biased() -> Self {
-        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, biased: true }), act: Activation::Silu, shared: None };
+        let ffn = FeedForward::Routed { width: 32, experts: 4, top_k: 2, by: Chosen::Router(Route { score: Score::Sigmoid, renormalize: true, biased: true }), act: Activation::Silu, shared: None, ungated: None };
         let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
         let mut t = Self::new("lfm2moe", vec![layer(Mixer::ShortConv { kernel: 3 }, ffn), layer(attn, ffn)]);
         t.x.rope.stored = true;
@@ -374,6 +375,27 @@ impl Toy {
         Self::borrowing().gelu().blocks_of(2)
     }
 
+    /// Experts without a gate, as Whisper's and ALBERT's feed-forward parts
+    /// split: exact `GELU` between two matrices with biases, the units of a
+    /// layer stored expert after expert at widths of their own, a bias on the
+    /// router and on the output. The router picks `top_k` of four.
+    pub fn ungated(top_k: usize) -> Self {
+        let ffn = |width| FeedForward::Routed {
+            width,
+            experts: 4,
+            top_k,
+            by: Chosen::Router(SOFTMAX),
+            act: Activation::Gelu,
+            shared: None,
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: true }),
+        };
+        let attn = Mixer::Attention(attention(Some(QkNorm::Head)));
+        let mut t = Self::new("qwen3", vec![layer(attn, ffn(64)), layer(attn, ffn(48))]);
+        t.x.output = Output::Tied;
+        t.x.expert_widths = vec![vec![8, 16, 24, 16], vec![24, 8, 4, 12]];
+        t
+    }
+
     /// Layers that share a router or have another gate than `SiLU`.
     pub fn shared_choices() -> Vec<Self> {
         Self::all().into_iter().skip_while(|t| t.name != "pairs").collect()
@@ -504,8 +526,17 @@ impl Toy {
         }
         // What the family has is not said again.
         let act = x.layers.iter().find_map(|l| if let FeedForward::Routed { act, .. } = l.ffn { Some(act) } else { None }).unwrap_or(Activation::Silu);
-        if super::arch::facts(self.arch).gate != act {
-            g = g.kv_str(&k("feed_forward.activation"), if act == Activation::Silu { "silu" } else { "gelu_pytorch_tanh" });
+        let ungated = x.layers.iter().any(|l| matches!(l.ffn, FeedForward::Routed { ungated: Some(_), .. }));
+        if super::arch::facts(self.arch).gate != act || ungated {
+            g = g.kv_str(&k("feed_forward.activation"), match act {
+                Activation::Silu => "silu",
+                Activation::Gelu => "gelu",
+                _ => "gelu_pytorch_tanh",
+            });
+        }
+        if ungated {
+            let all: Vec<i32> = x.expert_widths.iter().flatten().map(|&w| i32::try_from(w).expect("small")).collect();
+            g = g.kv_i32_array(&k("expert_feed_forward_lengths"), &all);
         }
         let leader = |l: &Layer| if let FeedForward::Routed { by: Chosen::Block { leader }, .. } = l.ffn { Some(leader) } else { None };
         let block = 1 + x.layers.iter().filter(|l| leader(l) == Some(0)).count();
