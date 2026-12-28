@@ -293,7 +293,9 @@ pub fn open(dir: &Path, generates: bool) -> Result<GgufFile, ImportError> {
         return Err(parse(&path, "no rope_theta, and no table of positions".into()));
     }
     let tied = config.get("tie_word_embeddings").and_then(Value::as_bool);
-    if tied == Some(false) && f.tensor("output.weight").is_none() {
+    // What is only pooled reads no head, tied or not.
+    let answers = generates || f.tensors.iter().any(|t| t.name.starts_with("dec."));
+    if answers && tied == Some(false) && f.tensor("output.weight").is_none() {
         return Err(parse(dir, "config.json says the head is not tied, and there is no lm_head.weight".into()));
     }
     Ok(f)

@@ -15,7 +15,8 @@
 //! (`modules.json`, `1_Pooling/config.json`,
 //! `config_sentence_transformers.json`, `sentence_bert_config.json`), so a
 //! new checkpoint of a supported architecture embeds the way its authors
-//! evaluated it without a line changing here. When those files are absent
+//! evaluated it without a line changing here. A GGUF says the same in its
+//! header ([`SentenceConfig::from_gguf`]). When those files are absent
 //! the architecture's own convention stands in (mean + normalize for BERT,
 //! last-token + normalize for a decoder).
 
@@ -25,6 +26,7 @@ use burn::tensor::Device;
 use serde_json::Value;
 use tokenizers::Tokenizer;
 
+use crate::gguf::{GgufFile, GgufValue};
 use crate::import::ImportError;
 
 /// How token states become one sentence vector.
@@ -69,6 +71,16 @@ pub struct SentenceConfig {
     pub prompts: Vec<(String, String)>,
     /// `sentence_bert_config.json`'s `max_seq_length`.
     pub max_seq_length: Option<usize>,
+}
+
+/// `name` in `f` as `read` takes it; there and not `what`, an error.
+pub(crate) fn key<'a, T>(f: &'a GgufFile, name: &str, what: &str, read: impl Fn(&'a GgufValue) -> Option<T>) -> Result<Option<T>, String> {
+    f.get(name).map(|v| read(v).ok_or_else(|| format!("{name} must be {what}"))).transpose()
+}
+
+/// The longest input a search model's GGUF wants, prompt included.
+pub(crate) fn max_tokens_of(f: &GgufFile) -> Result<Option<usize>, String> {
+    key(f, "search.max_tokens", "a number above 0", |v| usize::try_from(v.as_u64()?).ok().filter(|&n| n > 0))
 }
 
 /// Largest sentence-transformers JSON file read (they are a few hundred bytes).
@@ -165,6 +177,33 @@ impl SentenceConfig {
                 .filter(|&n| n > 0);
         }
         Ok(out)
+    }
+
+    /// What a GGUF says of it: `{arch}.pooling_type` (llama.cpp's), and
+    /// `search.normalize`, `search.max_tokens`, `search.prompt.query` and
+    /// `search.prompt.document`, which llama.cpp has no names for. Each is
+    /// optional; one of the wrong type is a loud error.
+    ///
+    /// # Errors
+    ///
+    /// The key, and what it should be.
+    pub fn from_gguf(f: &GgufFile) -> Result<Self, String> {
+        let pooling = format!("{}.pooling_type", f.architecture().unwrap_or_default());
+        let pooling = match key(f, &pooling, "a number", GgufValue::as_u64)? {
+            None | Some(0) => None,
+            Some(1) => Some(Pooling::Mean),
+            Some(2) => Some(Pooling::Cls),
+            Some(3) => Some(Pooling::LastToken),
+            Some(other) => return Err(format!("pooling type {other} makes no sentence vector")),
+        };
+        let normalize = key(f, "search.normalize", "true or false", |v| if let GgufValue::Bool(b) = v { Some(*b) } else { None })?;
+        let mut prompts = Vec::new();
+        for kind in ["query", "document"] {
+            if let Some(text) = key(f, &format!("search.prompt.{kind}"), "a string", GgufValue::as_str)? {
+                prompts.push((kind.to_owned(), text.to_owned()));
+            }
+        }
+        Ok(Self { pooling, normalize, prompts, max_seq_length: max_tokens_of(f)? })
     }
 
     /// The prompt a **query** gets: the checkpoint's `query` prompt, else
@@ -297,8 +336,8 @@ impl Embedder {
         Self::assemble(trunk, decoder, tokenizer, sentence, positions, &tok_path)
     }
 
-    /// Load the embedder of one GGUF file: the network, tokenizer and pooling
-    /// are all in it.
+    /// Load the embedder of one GGUF file: the network, the tokenizer
+    /// and what [`SentenceConfig::from_gguf`] reads are all in it.
     ///
     /// # Errors
     ///
@@ -306,24 +345,13 @@ impl Embedder {
     /// network, tokenizer or pooling this crate does not implement.
     pub fn load_from_gguf(path: &Path, device: &Device) -> Result<Self, ImportError> {
         let in_file = |reason: String| ImportError::Parse { file: path.to_path_buf(), reason };
-        let f = crate::gguf::GgufFile::open_sharded(path).map_err(|e| in_file(e.to_string()))?;
+        let f = GgufFile::open_sharded(path).map_err(|e| in_file(e.to_string()))?;
         let trunk = crate::onboard::trunk_of(&f, device).map_err(in_file)?;
         let tokenizer = crate::tokenizer::tokenizer_from_gguf(&f).map_err(in_file)?;
-        let pooling = f
-            .get("general.architecture")
-            .and_then(crate::gguf::GgufValue::as_str)
-            .and_then(|arch| f.get(&format!("{arch}.pooling_type")))
-            .and_then(crate::gguf::GgufValue::as_u64);
-        let pooling = match pooling {
-            None | Some(0) => None,
-            Some(1) => Some(Pooling::Mean),
-            Some(2) => Some(Pooling::Cls),
-            Some(3) => Some(Pooling::LastToken),
-            Some(other) => return Err(in_file(format!("pooling type {other} makes no sentence vector"))),
-        };
+        let sentence = SentenceConfig::from_gguf(&f).map_err(in_file)?;
         let positions = trunk.max_positions.unwrap_or(MAX_EMBED_TOKENS);
         let decoder = !trunk.state.is_empty();
-        Self::assemble(trunk, decoder, tokenizer, SentenceConfig { pooling, ..Default::default() }, positions, path)
+        Self::assemble(trunk, decoder, tokenizer, sentence, positions, path)
     }
 
     fn assemble(
