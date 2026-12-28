@@ -261,6 +261,14 @@ mod tests {
                 let want: f64 = x.iter().zip(&kept).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
                 let Some(got) = half_dot(&x, &raw.concat(), brain) else { return };
                 assert!((f64::from(got) - want).abs() < 1e-5, "{n} values, brain {brain}: {got} for {want}");
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("f16c") {
+                    // The narrower kernel too, whichever was picked.
+                    let raw = raw.concat();
+                    // SAFETY: just detected; the lengths agree.
+                    let got = unsafe { if brain { half_dot_avx2::<true>(&x, &raw) } else { half_dot_avx2::<false>(&x, &raw) } };
+                    assert!((f64::from(got) - want).abs() < 1e-5, "{n} values, brain {brain}, avx2: {got} for {want}");
+                }
             }
         }
     }
