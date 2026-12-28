@@ -782,7 +782,13 @@ impl GgufFile {
     pub fn tensor_blocks(&self, name: &str) -> Result<Option<crate::nn::kquant::Blocks>, GgufError> {
         let Some(dtype) = self.tensor(name).map(|t| t.dtype).filter(|&t| kernel_kind(t).is_some()) else { return Ok(None) };
         let blocks = self.tensor_mapped(name)?;
-        Ok(Some(if crate::nn::kquant::Kind::of(dtype).is_some() { blocks } else { widened(dtype, &blocks).into() }))
+        if crate::nn::kquant::Kind::of(dtype).is_some() {
+            return Ok(Some(blocks));
+        }
+        let wide = widened(dtype, &blocks).into();
+        // Nothing reads the file's bytes again: they are not held beside these.
+        blocks.release_resident();
+        Ok(Some(wide))
     }
 
     /// [`Self::read_tensor_raw`], dequantized to f32 (row-major, the

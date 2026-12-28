@@ -101,7 +101,7 @@ impl Kind {
 /// (zero-copy: the page cache is the only copy, as in llama.cpp).
 #[derive(Clone)]
 pub enum Blocks {
-    Owned(Vec<u8>),
+    Owned(std::sync::Arc<Vec<u8>>, std::ops::Range<usize>),
     Mapped(std::sync::Arc<memmap2::Mmap>, std::ops::Range<usize>),
 }
 
@@ -109,20 +109,19 @@ impl std::ops::Deref for Blocks {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         match self {
-            Self::Owned(v) => v,
+            Self::Owned(v, r) => &v[r.clone()],
             Self::Mapped(m, r) => &m[r.clone()],
         }
     }
 }
 
 impl Blocks {
-    /// Bytes `r` of these blocks: a narrower window of the same map
-    /// (owned bytes are copied).
+    /// Bytes `r` of these blocks: a narrower window of the same bytes.
     #[must_use]
     pub fn slice(&self, r: std::ops::Range<usize>) -> Self {
         assert!(r.start <= r.end && r.end <= self.len(), "blocks slice {r:?} of {}", self.len());
         match self {
-            Self::Owned(v) => Self::Owned(v[r].to_vec()),
+            Self::Owned(v, w) => Self::Owned(std::sync::Arc::clone(v), w.start + r.start..w.start + r.end),
             Self::Mapped(m, w) => Self::Mapped(std::sync::Arc::clone(m), w.start + r.start..w.start + r.end),
         }
     }
@@ -152,7 +151,7 @@ impl Blocks {
 impl std::fmt::Debug for Blocks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Owned(v) => write!(f, "Owned({} B)", v.len()),
+            Self::Owned(_, r) => write!(f, "Owned({} B)", r.len()),
             Self::Mapped(_, r) => write!(f, "Mapped({r:?})"),
         }
     }
@@ -160,7 +159,8 @@ impl std::fmt::Debug for Blocks {
 
 impl From<Vec<u8>> for Blocks {
     fn from(v: Vec<u8>) -> Self {
-        Self::Owned(v)
+        let all = 0..v.len();
+        Self::Owned(std::sync::Arc::new(v), all)
     }
 }
 
@@ -261,6 +261,12 @@ impl KQuantWeight {
     pub fn raw(&self) -> &[u8] {
         assert!(self.contiguous(), "a window of a weight's inputs is not one run of blocks");
         &self.bytes
+    }
+
+    /// Where its bytes are, between those of other inputs too.
+    #[cfg(test)]
+    pub(super) fn place(&self) -> std::ops::Range<*const u8> {
+        self.bytes.as_ptr_range()
     }
 
     /// Stored bytes.
@@ -1877,7 +1883,7 @@ impl Site {
     /// The upload did not land.
     pub(super) fn uploaded(mut w: KQuantWeight, device: &Device, guard: &mut SiteGuard) -> Result<Arc<Self>, String> {
         let gpu = super::kquant_gpu::GpuBank::upload(&[&w], device)?.member(0);
-        w.bytes = Blocks::Owned(Vec::new());
+        w.bytes = Vec::new().into();
         let id = ParamId::new();
         let s = Arc::new(Self::made(w, Some(gpu), device, "packed-experts", NATIVE));
         if let Ok(mut r) = registry().write() {

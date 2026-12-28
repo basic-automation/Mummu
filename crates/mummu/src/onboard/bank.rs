@@ -156,10 +156,10 @@ pub(super) fn mat(f: &GgufFile, t: &GgufTensorInfo) -> Result<Mat, String> {
     let got = if let Some(dtype) = float {
         FloatRows::new(dtype, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Floats)
     } else {
-        match Kind::of(t.dtype) {
-            Some(kind) => KQuantWeight::new(kind, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Blocks),
-            // Types read as another one would be a second copy of the experts.
-            None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, bf16, Q8_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
+        // Types a wider one holds exactly are written again as that, once.
+        match crate::gguf::kernel_kind(t.dtype).zip(f.tensor_blocks(&t.name).map_err(e)?) {
+            Some((kind, blocks)) => KQuantWeight::new(kind, out, inp, blocks).map(Mat::Blocks),
+            None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, bf16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
         }
     };
     got.ok_or_else(|| format!("{}: '{}' is not {out} rows of {inp} {} values", super::mixture::named(f), t.name, t.dtype.canonical_name()))

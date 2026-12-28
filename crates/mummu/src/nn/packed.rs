@@ -196,6 +196,17 @@ impl Mat {
         }
     }
 
+    /// Do both read the same bytes in memory?
+    #[cfg(test)]
+    pub(crate) fn shares(&self, part: &Self) -> bool {
+        let at = |m: &Self| match m {
+            Self::Blocks(w) => w.place(),
+            Self::Floats(w) => w.bytes.as_ptr_range(),
+        };
+        let (a, b) = (at(self), at(part));
+        a.start <= b.start && b.end <= a.end
+    }
+
     /// The storage tier it is, for labels.
     fn precision(&self) -> crate::pack::Precision {
         use crate::pack::Precision as P;
@@ -918,14 +929,37 @@ pub(crate) mod tests {
         }
     }
 
-    /// A layer all on by the type its experts are stored in: `ms` a layer for
-    /// one token and for a prompt.
-    fn cost_by_type(ms: &dyn Fn(PackedRow, usize) -> f64) {
+    /// Every type a file may hold and how it is cut, LFM2.5 350M's layer:
+    /// `ms` is what one layer takes, for so many rows, the experts `on`.
+    fn cost_by_type(ms: &dyn Fn(&PackedRow, usize, &[usize]) -> f64) {
         let (hidden, units) = (1024usize, 2560usize);
-        for [rows, down] in [[ALL[0], ALL[2]], [ALL[2], ALL[2]], [Stored::F16; 2], [Stored::BF16; 2], [Stored::F32; 2]] {
-            let row = || PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units, 3).0, &[units], 1, Activation::Silu).unwrap();
-            println!("{rows:?} and {down:?}: one token {:.3} ms, 256 tokens {:.2} ms", ms(row(), 1), ms(row(), 256));
+        let blocks = [Kind::Q80, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
+        let q8 = blocks[0];
+        let row = |rows: Stored, down: Stored, w: usize| {
+            let widths = vec![w; units / w];
+            let block = down.block();
+            PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, Activation::Silu).unwrap()
+        };
+        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8].map(|t| (t, t)).into_iter().chain(blocks[1..].iter().map(|&t| (t, q8)));
+        for (rows, down) in pairs {
+            for w in [160, 32, 8, 2] {
+                let r = row(rows, down, w);
+                let all: Vec<usize> = (0..r.len()).collect();
+                let half: Vec<usize> = (0..r.len()).step_by(2).collect();
+                let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
+                let (one, prompt, some) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half));
+                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} |", r.kinds(), units / w, mb / one);
+            }
         }
+    }
+
+    /// The same bytes at another place.
+    fn elsewhere(r: &PackedRow) -> PackedRow {
+        let m = |m: &Mat| match m {
+            Mat::Blocks(w) => Mat::Blocks(KQuantWeight::new(w.kind, w.out, w.inp, w.raw().to_vec()).unwrap()),
+            Mat::Floats(w) => Mat::Floats(FloatRows::new(w.dtype, w.out, w.inp, w.bytes.to_vec()).unwrap()),
+        };
+        PackedRow { gate: r.gate.as_ref().map(m), up: m(&r.up), bias: None, down: m(&r.down), act: r.act, group: r.group.clone(), units: r.units.clone(), cols: r.cols.clone() }
     }
 
     fn small(n: usize) -> Vec<f32> {
@@ -937,18 +971,34 @@ pub(crate) mod tests {
         t[t.len() / 2]
     }
 
+    /// Reads 512 MB as the kernels would at best: GB/s.
+    fn bandwidth(v: &[u64]) -> f64 {
+        let t = std::time::Instant::now();
+        let per = v.len().div_ceil(rayon::current_num_threads());
+        std::hint::black_box(v.par_chunks(per).map(|c| c.chunks_exact(8).fold([0u64; 8], |mut a, c| { a.iter_mut().zip(c).for_each(|(a, c)| *a ^= c); a })[0]).reduce(|| 0, |a, b| a ^ b));
+        v.len() as f64 * 8e-9 / t.elapsed().as_secs_f64()
+    }
+
     #[test]
     #[ignore = "times kernels"]
     fn packed_types_cost_on_the_host() {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
-        cost_by_type(&|row, m| {
+        let threads = std::thread::available_parallelism().map_or(8, |n| n.get().min(8));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let big: Vec<u64> = (0..1u64 << 26).collect();
+        println!("{threads} threads read {:.0} GB/s", pool.install(|| (0..5).map(|_| bandwidth(&big)).fold(0.0, f64::max)));
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, every 2nd on |");
+        cost_by_type(&|row, m, on| {
+            // More than any cache holds: a token meets every layer cold.
+            let mb = row.gate.iter().chain([&row.up, &row.down]).map(Mat::bytes).sum::<usize>() >> 20;
+            let layers: Vec<PackedRow> = (0..if m == 1 { (400 / mb.max(1)).clamp(8, 64) } else { 1 }).map(|_| elsewhere(row)).collect();
             let x = small(m * row.up.inp());
             let all = ((0..).take(m).collect(), vec![1f32; m]);
+            let active: Vec<Routed<'_>> = on.iter().map(|&e| (e, &all)).collect();
             let mut run = || {
-                (0..if m == 1 { 600 } else { 12 }).map(|_| {
+                (0..if m == 1 { 14 } else { 7 }).map(|_| {
                     let t = std::time::Instant::now();
-                    std::hint::black_box(row.run(&x, m, &[(0, &all)]));
-                    t.elapsed().as_secs_f64() * 1e3
+                    layers.iter().for_each(|r| drop(std::hint::black_box(r.run(&x, m, &active))));
+                    t.elapsed().as_secs_f64() * 1e3 / layers.len() as f64
                 }).collect::<Vec<_>>()
             };
             let t = pool.install(|| if m == 1 { crate::flex::team::scoped(&mut run) } else { run() });
@@ -958,21 +1008,26 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs a CUDA device; times kernels"]
-    fn gpu_packed_types_cost() {
+    fn packed_types_cost_on_the_card() {
         let gpu = crate::backend::cuda_device();
-        cost_by_type(&|row, m| {
+        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, every 2nd on |");
+        cost_by_type(&|row, m, on| {
             let hidden = row.up.inp();
-            let one = row.experts().remove(0).copy_to(&gpu).expect("lands");
+            let row = Arc::new(elsewhere(row));
+            let all: Vec<usize> = (0..row.len()).collect();
+            let bank = Arc::new(super::super::packed_gpu::PackedBank::upload(&row, &all, &gpu).expect("lands"));
             let x = Tensor::<2>::from_data(TensorData::new(small(m * hidden), [m, hidden]), (&gpu, DType::F32));
+            let one: Vec<f32> = on.iter().map(|_| 1.0).chain(on.iter().map(|&e| e as f32)).collect();
+            let route = Tensor::<2>::from_data(TensorData::new(one.repeat(m), [m, 2 * on.len()]), (&gpu, DType::F32));
             let layers = 16;
-            let t: Vec<f64> = (0..40).map(|_| {
+            let t: Vec<f64> = (0..24).map(|_| {
                 let t = std::time::Instant::now();
                 // Each reads the one before it, scaled so that nothing grows.
-                let y = (0..layers).fold(x.clone(), |y, _| x.clone() + one.run_tensor_resident(y) * 1e-9);
+                let y = (0..layers).fold(x.clone(), |y, _| x.clone() + bank.run(y, &route) * 1e-9);
                 drop(values(y.slice([0..1, 0..1])));
                 t.elapsed().as_secs_f64() * 1e3 / f64::from(layers)
             }).collect();
-            median(t[20..].to_vec())
+            median(t[12..].to_vec())
         });
     }
 
