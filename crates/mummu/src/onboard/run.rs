@@ -1834,7 +1834,7 @@ pub(super) fn routed(p: &super::ir::ExpertLayer, x: Tensor<3>, route: Option<Ten
             }
     };
     match p.pool.run_step_whole(p.layer, &xt, &|| routing_of(&xt)) {
-        Some((y, true)) => return p.pool.with_plain(p.layer, &xt, y).reshape([b, t, e]),
+        Some((y, true)) => return p.pool.with_bias(p.layer, y).reshape([b, t, e]),
         Some((y, false)) => return with_always(p, xt, y, step).reshape([b, t, e]),
         None => {}
     }

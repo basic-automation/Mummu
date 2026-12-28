@@ -694,11 +694,14 @@ fn beside(a: &super::AlwaysOn) -> Option<PackedRow> {
 impl PackedRow {
     /// [`Self::run`] over one token, with what every token runs in the same
     /// two parallel jobs. `None`: they do not go together, nothing ran.
-    pub(super) fn step_with(&self, always: &[super::AlwaysOn], x: &[f32], active: &[Routed<'_>]) -> Option<Vec<f32>> {
+    pub(super) fn step_with(&self, always: &[super::AlwaysOn], plain: &[Arc<dyn ExpertExec>], x: &[f32], active: &[Routed<'_>]) -> Option<Vec<f32>> {
         let always: Vec<PackedRow> = always.iter().map(beside).collect::<Option<_>>()?;
         let (row, one) = ([0i32], [1f32]);
         let mut parts: Vec<(&Self, Span<'_>)> = spans(active).into_iter().filter(|s| !self.units(&s.experts).is_empty()).map(|s| (self, s)).collect();
         parts.extend(always.iter().map(|a| (a, Span { experts: 0..1, rows: &row, weights: vec![&one[..]] })));
+        let plain: Vec<(&Arc<PackedRow>, usize)> = plain.iter().map(|x| x.packed()).collect::<Option<_>>()?;
+        let plain = plain.iter().map(|&(r, e)| (&**r, Span { experts: e..e + 1, rows: &row[..], weights: vec![&one[..]] }));
+        parts.extend(plain.filter(|(r, s)| !r.units(&s.experts).is_empty()));
         step(&parts, x)
     }
 }

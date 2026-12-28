@@ -1242,15 +1242,18 @@ impl ExpertPool {
     #[must_use]
     pub fn with_plain(&self, layer: usize, xt: &Tensor<2>, sum: Tensor<2>) -> Tensor<2> {
         let (device, dtype) = (sum.device(), sum.dtype());
-        let mut sum = sum;
-        if let Some(b) = self.bias(layer) {
-            let w = b.dims()[0];
-            sum = sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]));
-        }
+        let mut sum = self.with_bias(layer, sum);
         for x in self.plain_always(layer) {
             sum = sum.add(crate::backend::move_to(x.run_tensor(xt.clone()), &device).cast(dtype));
         }
         sum
+    }
+
+    /// `sum [rows, hidden]` with `layer`'s bias, where it has one.
+    pub(crate) fn with_bias(&self, layer: usize, sum: Tensor<2>) -> Tensor<2> {
+        let Some(b) = self.bias(layer) else { return sum };
+        let (w, device, dtype) = (b.dims()[0], sum.device(), sum.dtype());
+        sum.add(crate::backend::move_to(b, &device).cast(dtype).reshape([1, w]))
     }
 
     /// The sum of `layer`'s always-on experts over `xt` (`None`: it has
@@ -1673,7 +1676,7 @@ impl ExpertPool {
         let host = xt.clone().into_data().convert::<f32>().try_into_vec::<f32>().expect("host values");
         let whole = super::packed::row_of(&homes).and_then(|row| {
             let _s = crate::prof::scope("moe.whole");
-            row.step_with(&self.always(layer), &host, &active)
+            row.step_with(&self.always(layer), &self.plain_always(layer), &host, &active)
         });
         let Some(y) = whole else {
             return Some((self.run_layer(layer, xt.clone(), &routing), false));
