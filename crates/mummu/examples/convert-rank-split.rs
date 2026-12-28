@@ -26,10 +26,13 @@ fn main() {
     }
     eprintln!("{} questions; tracing {n} ({} held out); {} experts, {} always on", items.len(), items[..n].iter().filter(|i| i.held).count(), plan.experts, plan.core);
     let t = r.trace(&items[..n], plan.at, plan.seed + 1);
-    let g = split_traced(t, r.act(), &plan, &dev);
+    // The model is not needed any more: its room on the card goes to the curves.
+    let (act, kind) = (r.act(), format!("{:?}", r.kind));
+    drop(r);
+    let g = split_traced(t, act, &plan, &dev);
     let bytes: Vec<u8> = g.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
     std::fs::write(&a[2], bytes).unwrap();
-    let json = serde_json::json!({"model": a[1], "kind": format!("{:?}", r.kind), "experts": plan.experts, "core": plan.core, "items": n, "at": plan.at, "learn": plan.learn, "angles": plan.angles, "questions": questions});
+    let json = serde_json::json!({"model": a[1], "kind": kind, "experts": plan.experts, "core": plan.core, "items": n, "at": plan.at, "learn": plan.learn, "angles": plan.angles, "questions": questions});
     std::fs::write(format!("{}.json", a[2]), serde_json::to_vec_pretty(&json).unwrap()).unwrap();
     for (l, row) in g.iter().enumerate() {
         let mut w = vec![0usize; plan.experts];
