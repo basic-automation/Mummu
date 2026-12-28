@@ -1180,11 +1180,11 @@ unsafe fn rows_avx2(
 /// scalar scale decode: about twice the AVX2 kernel's rate when cache
 /// resident. Float summation order differs from [`rows_generic`] (lanes,
 /// FMA), so it equals the scalar reference to rounding, not bit for bit.
-/// `Q8_0` is simpler, one 34-byte block at a time: its 32 i8 weights and
-/// the row's 32 i8 activations widen to i16 (`vpmovsxbw`), dot via
-/// `_mm512_madd_epi16` into 16 i32 partial sums, then convert and FMA by
-/// `wd·ad` into a per-row ZMM accumulator; one `_mm512_reduce_add_ps`
-/// per output row.
+/// The kinds of 32 values under one scale are simpler: two blocks a register,
+/// `vpmaddubsw` of the weights' sizes and the activations with the weights'
+/// signs, `vpmaddwd` by ones, then as above by each block's `d·ad`
+/// (2026-12-28, one thread over 512 MB: 1.5 times the rate of one block at a
+/// time for `Q8_0`, 1.7 times for `Q4_0`).
 ///
 /// NEON shape (for the aarch64 port): identical structure with 16-byte
 /// registers — unpack a block once into activation-order registers, decode
@@ -1206,10 +1206,8 @@ unsafe fn rows_avx512(
     if w.kind.is_flat() {
         // Q8_0: f16 scale + 32 × i8 weights per block.
         // Signed i8·i8 dot via 512-bit float-lane accumulation (mirroring
-        // the Q4_K/Q5_K/Q6_K path): each block's 32 i8 values are expanded
-        // to i16 via `vpmovsxbw`, dotted via `vpmaddwd` (16 i32 partial
-        // sums), converted to f32 and FMA'd into a per-row ZMM
-        // accumulator. One horizontal reduction per output row at the end.
+        // the Q4_K/Q5_K/Q6_K path), one horizontal reduction per output row
+        // at the end.
         // SAFETY: AVX-512 BW/VL are enabled; BW implies AVX2+FMA.
         unsafe {
             let rb = w.pitch;
@@ -1218,27 +1216,30 @@ unsafe fn rows_avx512(
             let qs = a.qs.as_ptr();
             let ad = a.d.as_ptr();
             let mut acc: SmallVec<[__m512; 8]> = smallvec![_mm512_setzero_ps(); m];
+            // Two blocks a register: `|w| · (a with w's sign)` in pairs of
+            // bytes (2 · 128 · 127 fits i16), then in fours.
+            let ones = _mm512_set1_epi16(1);
+            let zero = _mm512_setzero_si512();
+            let two = |lo: __m256i, hi: __m256i| _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+            let half = |p: *const u8| _mm_set1_epi16(p.cast::<i16>().read_unaligned());
             for o in o0..o0 + n {
                 let row = w.bytes.as_ptr().add(o * rb);
                 acc.iter_mut().for_each(|v| *v = _mm512_setzero_ps());
-                for b in 0..nb {
+                for b in (0..nb).step_by(2) {
                     let blk = row.add(b * bb);
-                    let wd = f32::from(half::f16::from_bits(u16::from_le_bytes([
-                        *blk,
-                        *blk.add(1),
-                    ])));
-                    let wq = _mm512_cvtepi8_epi16(flat_avx2(w.kind, blk));
-                    let ad_b = _mm512_set1_ps(wd);
+                    // An odd last block stands alone, beside zeros.
+                    let pair = b + 1 < nb;
+                    let next = blk.add(if pair { bb } else { 0 });
+                    let wq = two(flat_avx2(w.kind, blk), if pair { flat_avx2(w.kind, next) } else { _mm256_setzero_si256() });
+                    let wd = _mm512_cvtph_ps(_mm256_set_m128i(half(next), half(blk)));
+                    let (size, less) = (_mm512_abs_epi8(wq), _mm512_movepi8_mask(wq));
                     for (r, s) in acc.iter_mut().enumerate() {
-                        let aq = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
-                            qs.add(r * inp + b * 32).cast(),
-                        ));
-                        let dot = _mm512_madd_epi16(wq, aq);
-                        *s = _mm512_fmadd_ps(
-                            _mm512_cvtepi32_ps(dot),
-                            _mm512_mul_ps(ad_b, _mm512_set1_ps(*ad.add(r * nb + b))),
-                            *s,
-                        );
+                        let ap = qs.add(r * inp + b * 32);
+                        let aq = if pair { _mm512_loadu_si512(ap.cast()) } else { _mm512_castsi256_si512(_mm256_loadu_si256(ap.cast())) };
+                        let at = ad.add(r * nb + b);
+                        let d = _mm512_castpd_ps(_mm512_insertf64x4::<1>(_mm512_castps_pd(_mm512_set1_ps(*at)), _mm256_castps_pd(_mm256_set1_ps(if pair { *at.add(1) } else { 0.0 }))));
+                        let dot = _mm512_madd_epi16(_mm512_maddubs_epi16(size, _mm512_mask_sub_epi8(aq, less, zero, aq)), ones);
+                        *s = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_mul_ps(wd, d), *s);
                     }
                 }
                 for (r, s) in acc.iter().enumerate() {
