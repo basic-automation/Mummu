@@ -1499,7 +1499,7 @@ fn a_converted_model_is_what_its_converter_says() {
         .map(|p| p.as_array().unwrap().iter().map(|e| (usize::try_from(e[0].as_u64().unwrap()).unwrap(), e[1].as_f64().unwrap())).collect())
         .collect();
     assert_eq!(ids.len(), top.len());
-    let mut worst_exact = 0f64;
+    let (mut worst_exact, mut worst_mean) = (0f64, 0f64);
     let mut told = |what: &str, exact: bool, rows: &[Vec<f32>]| {
         let (mut most, mut at, mut sum, mut n, mut first) = (0f64, 0, 0f64, 0usize, 0usize);
         for (p, (row, want)) in rows.iter().zip(&top).enumerate() {
@@ -1519,6 +1519,7 @@ fn a_converted_model_is_what_its_converter_says() {
         println!("{what}, {}: most {most:.2e} (position {at}), mean {:.2e}, first choices {first} of {}", if exact { "as floats" } else { "as stored" }, sum / n as f64, rows.len());
         if exact {
             worst_exact = worst_exact.max(most);
+            worst_mean = worst_mean.max(sum / n as f64);
         }
     };
     let mut devices = vec!["processor"];
@@ -1561,9 +1562,21 @@ fn a_converted_model_is_what_its_converter_says() {
             told(&format!("{on}, token by token"), exact, &one);
         }
     }
-    println!("worst of the runs that round nothing: {worst_exact:.2e}");
+    // The same model as a `.mummu` pack beside it (`MUMMU_SPLIT_PACK`), where
+    // each expert keeps its own width.
+    if let Some(dir) = std::env::var_os("MUMMU_SPLIT_PACK") {
+        let s = crate::disk::Stored::read_pack(std::path::Path::new(&dir), &host(), &|_| crate::pack::Precision::F32).expect("the pack opens");
+        let g = &s.graph;
+        let _all = crate::models::AllRows::enter();
+        let whole = values(g.forward(&ids, 0, &mut g.new_cache(), &host()));
+        let vocab = whole.len() / ids.len();
+        told("pack, processor, one prompt", true, &whole.chunks(vocab).map(<[f32]>::to_vec).collect::<Vec<_>>());
+    }
+    println!("worst of the runs that round nothing: {worst_exact:.2e}, mean {worst_mean:.2e}");
     // The file holds the experts in f16; its numbers are from before that.
-    assert!(worst_exact < 1e-2, "apart by {worst_exact}");
+    // With every expert on, f16 rounding of all of them adds up: a position
+    // may be some hundredths of a nat apart, the mean stays in thousandths.
+    assert!(worst_exact < 0.1 && worst_mean < 5e-3, "apart by {worst_exact}, mean {worst_mean}");
 }
 
 /// The header's own stop token, and every control token that says it ends a

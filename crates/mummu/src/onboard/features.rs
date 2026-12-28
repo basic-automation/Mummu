@@ -371,7 +371,7 @@ const IMAGE: [&str; 2] = ["v.", "mm."];
 
 /// Metadata that changes nothing here: sizes the tensors state themselves,
 /// and what the kinds of layers below already say.
-const UNDERSTOOD: [&str; 69] = [
+const UNDERSTOOD: [&str; 70] = [
     "attention.shared_kv_layers",
     "attention.key_length_swa",
     "attention.value_length_swa",
@@ -391,6 +391,10 @@ const UNDERSTOOD: [&str; 69] = [
     "expert_shared_count",
     "expert_route_block",
     "expert_feed_forward_length",
+    // Experts of different widths: each expert's own, a layer after another.
+    // A GGUF bank is padded to its widest with neurons that give nothing; a
+    // pack keeps each expert at its own width.
+    "expert_feed_forward_lengths",
     "expert_shared_feed_forward_length",
     "expert_weights_norm",
     "pooling_type",
