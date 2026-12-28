@@ -94,6 +94,17 @@ impl Held {
     }
 }
 
+/// `x · w` as a bank runs it, `w` on `device`.
+#[cfg(all(test, feature = "cuda"))]
+pub(super) fn product_of(w: &Mat, device: &Device) -> impl Fn(Tensor<2>) -> Tensor<2> + use<> {
+    let mut guard = SiteGuard::default();
+    let held = Held::of(w.clone(), w.gathered(), [w.out(), w.inp()], device, &mut guard).expect("lands");
+    move |x| {
+        let _ = &guard;
+        held.product(x)
+    }
+}
+
 /// Some experts of one [`PackedRow`] on a card.
 pub struct PackedBank {
     row: Arc<PackedRow>,

@@ -1027,27 +1027,54 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every type a file may hold and how it is cut, LFM2.5 350M's layer:
-    /// `ms` is what one layer takes, for so many rows, the experts `on`.
+    /// Every type a file may hold, `gate` and `up` with the same `down` and
+    /// with the smaller ones.
+    fn type_pairs() -> Vec<(Stored, Stored)> {
+        let [q8, q4, q5, k4, k5, k6] = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
+        [Stored::F32, Stored::F16, Stored::BF16, q8, q4, q5].map(|t| (t, t)).into_iter().chain([(k4, q8), (k4, q4), (k4, q5), (k5, q8), (k6, q8)]).collect()
+    }
+
+    /// How those types are cut, the layers of LFM2.5 350M (its median width
+    /// first) and of all-MiniLM-L6-v2, which has no gate: `ms` is what one
+    /// layer takes, for so many rows, the experts `on`.
     fn cost_by_type(ms: &dyn Fn(&PackedRow, usize, &[usize]) -> f64) {
-        let (hidden, units) = (1024usize, 2560usize);
-        let blocks = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
-        let q8 = blocks[0];
-        let row = |rows: Stored, down: Stored, w: usize| {
-            let widths = vec![w; units / w];
-            let block = down.block();
-            PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, Activation::Silu).unwrap()
-        };
-        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8, blocks[1], blocks[2]].map(|t| (t, t)).into_iter().chain(blocks[3..].iter().map(|&t| (t, q8)));
-        for (rows, down) in pairs {
-            for w in [160, 32, 8, 2] {
-                let r = row(rows, down, w);
-                let all: Vec<usize> = (0..r.len()).collect();
-                let half: Vec<usize> = (0..r.len()).step_by(2).collect();
-                let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
-                let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
-                println!("| {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), units / w, mb / one);
+        for (hidden, units, gated, cuts) in [(1024usize, 2560usize, true, &[160usize, 48, 8, 2][..]), (384, 1536, false, &[48, 2])] {
+            for (rows, down) in type_pairs() {
+                if hidden % rows.block() != 0 {
+                    continue;
+                }
+                for &w in cuts {
+                    let (widths, block) = (vec![w; units / w], down.block());
+                    let units = units / w * w;
+                    let made_up = |seed| made(rows, units, hidden, seed).0;
+                    let r = PackedRow::new(gated.then(|| made_up(1)), made_up(2), None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, if gated { Activation::Silu } else { Activation::GeluTanh }).unwrap();
+                    let all: Vec<usize> = (0..r.len()).collect();
+                    let half: Vec<usize> = (0..r.len()).step_by(2).collect();
+                    let mb = r.gate.iter().chain([&r.up, &r.down]).map(Mat::bytes).sum::<usize>() as f64 / 1e6;
+                    let (one, prompt, some, half_prompt) = (ms(&r, 1, &all), ms(&r, 256, &all), ms(&r, 1, &half), ms(&r, 256, &half));
+                    println!("| {hidden}: {} {} | {w} | {mb:.1} | {one:.3} | {:.1} | {prompt:.1} | {some:.3} | {half_prompt:.1} |", r.kinds(), r.len(), mb / one);
+                }
             }
+        }
+    }
+
+    /// The products alone, LFM2.5 350M's: `ms` is what `x · w` takes for so
+    /// many rows.
+    fn cost_by_part(ms: &dyn Fn(&Mat, usize) -> f64) {
+        println!("| part | type | MB | ms a token | GB/s | ms 256 tokens |");
+        for (part, out, inp) in [("gate or up", 2560, 1024), ("down", 1024, 2560)] {
+            for t in [Stored::F32, Stored::F16, Stored::BF16].into_iter().chain([Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks)) {
+                let w = made(t, out, inp, 5).0;
+                let (mb, one, prompt) = (w.bytes() as f64 / 1e6, ms(&w, 1), ms(&w, 256));
+                println!("| {part} | {} | {mb:.1} | {one:.3} | {:.1} | {prompt:.2} |", kind_name(&w), mb / one);
+            }
+        }
+    }
+
+    fn kind_name(m: &Mat) -> String {
+        match m {
+            Mat::Blocks(w) => format!("{:?}", w.kind),
+            Mat::Floats(w) => w.dtype.name().to_uppercase(),
         }
     }
 
@@ -1084,7 +1111,26 @@ pub(crate) mod tests {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
         let big: Vec<u64> = (0..1u64 << 26).collect();
         println!("{threads} threads read {:.0} GB/s", pool.install(|| (0..5).map(|_| bandwidth(&big)).fold(0.0, f64::max)));
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_part(&|w, m| {
+            let copies: Vec<Mat> = (0..if m == 1 { ((400 << 20) / w.bytes()).clamp(8, 128) } else { 1 }).map(|_| match w {
+                Mat::Blocks(w) => Mat::Blocks(KQuantWeight::new(w.kind, w.out, w.inp, w.raw().to_vec()).unwrap()),
+                Mat::Floats(w) => Mat::Floats(FloatRows::new(w.dtype, w.out, w.inp, w.bytes.to_vec()).unwrap()),
+            }).collect();
+            let x = small(m * w.inp());
+            let one = |w: &Mat| {
+                let row = RowInput::new(&x);
+                row.ready(w);
+                let per = w.out() / (4 * threads);
+                crate::flex::team::each(w.out().div_ceil(per), |t| w.span(&row, t * per, per.min(w.out() - t * per), &mut |_, v| { std::hint::black_box(v); }));
+            };
+            let mut run = || (0..14).map(|_| {
+                let t = std::time::Instant::now();
+                copies.iter().for_each(|w| if m == 1 { one(w) } else { drop(std::hint::black_box(w.product(x.clone(), m))) });
+                t.elapsed().as_secs_f64() * 1e3 / copies.len() as f64
+            }).collect::<Vec<_>>();
+            median(pool.install(|| if m == 1 { crate::flex::team::scoped(&mut run) } else { run() })[7..].to_vec())
+        });
+        println!("| hidden: types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             // More than any cache holds: a token meets every layer cold.
             let mb = row.gate.iter().chain([&row.up, &row.down]).map(Mat::bytes).sum::<usize>() >> 20;
@@ -1114,7 +1160,19 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device; times kernels"]
     fn packed_types_cost_on_the_card() {
         let gpu = crate::backend::cuda_device();
-        println!("| types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
+        cost_by_part(&|w, m| {
+            let product = super::super::packed_gpu::product_of(w, &gpu);
+            let x = Tensor::<2>::from_data(TensorData::new(small(m * w.inp()), [m, w.inp()]), (&gpu, DType::F32));
+            let t: Vec<f64> = (0..24).map(|_| {
+                let t = std::time::Instant::now();
+                // Every product waits for the one before it.
+                let y = (0..16).fold(x.clone(), |x_, _| x.clone() + product(x_).slice([0..m, 0..1]) * 1e-9);
+                drop(values(y.slice([0..1, 0..1])));
+                t.elapsed().as_secs_f64() * 1e3 / 16.0
+            }).collect();
+            median(t[12..].to_vec())
+        });
+        println!("| hidden: types, experts | units each | MB a layer | ms a token | GB/s | ms 256 tokens | ms a token, half on | ms 256 tokens, half on |");
         cost_by_type(&|row, m, on| {
             let hidden = row.up.inp();
             let row = Arc::new(elsewhere(row));
