@@ -35,7 +35,7 @@ use burn::tensor::{Device, FloatDType, Int, Tensor, TensorData, activation};
 use super::teacher::Watch;
 
 mod write;
-pub use write::{dense_from_file, permuted_dict, read_groups, unit_order, write};
+pub use write::{dense_from_file, permuted_dict, read_groups, unit_order, write, write_with};
 
 /// Output sample rate.
 pub const SAMPLE_RATE: u32 = 24_000;

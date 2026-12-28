@@ -5,9 +5,10 @@
 //! Each expert site, named by its tensor prefix `P`, keeps its units in
 //! expert order, experts one after another at their true widths (`_exps`,
 //! `P.expert_feed_forward_lengths`). The text encoder's feed-forward part
-//! (under `bert.` in a text model's names, keys under `kokoro.bert.`) keeps
-//! its always-on units as a shared expert (`_shexp`); elsewhere they are
-//! expert 0 and the router's bias keeps it chosen. The order is applied once
+//! is under `bert.` in a text model's names (keys under `kokoro.bert.`).
+//! Every site keeps its always-on units as a shared expert (`_shexp`, `P.
+//! expert_shared_feed_forward_length`) before the experts ([`write_with`]
+//! can make them expert 0 instead, kept chosen by the router's bias). The order is applied once
 //! to every tensor that indexes the units (the readers' columns, norms and
 //! residual streams they flow into), so no index table is needed and the
 //! model stays the same function.
@@ -466,6 +467,17 @@ fn shexp(out: &str) -> String {
 /// # Errors
 /// A file cannot be read or written, or the grouping does not fit the model.
 pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), String> {
+    write_with(src_pth, group_bin, out_dir, true)
+}
+
+/// [`write`], with the always-on units of the conv and LSTM sites as a
+/// shared expert (`_shexp`, `shared`) or as their expert 0 (kept chosen by
+/// the router's bias; for a loader that reads shared experts only in the
+/// text encoder).
+///
+/// # Errors
+/// As [`write`].
+pub fn write_with(src_pth: &Path, group_bin: &Path, out_dir: &Path, shared: bool) -> Result<(), String> {
     let Converted { d, sites, orders, experts } = convert(src_pth, group_bin)?;
     let mut tensors: Vec<Out> = Vec::new();
     let mut used: HashSet<String> = HashSet::new();
@@ -480,8 +492,8 @@ pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), Str
         // the loader's names; elsewhere the always-on units are expert 0,
         // which the router's bias keeps chosen.
         let text = s.p.starts_with(TEXT);
-        let always = !text && *core > 0;
-        let (core, widths): (usize, Vec<usize>) = if text || *core == 0 { (*core, widths.clone()) } else { (0, std::iter::once(*core).chain(widths.iter().copied()).collect()) };
+        let always = !text && !shared && *core > 0;
+        let (core, widths): (usize, Vec<usize>) = if text || shared || *core == 0 { (*core, widths.clone()) } else { (0, std::iter::once(*core).chain(widths.iter().copied()).collect()) };
         let units = core + widths.iter().sum::<usize>();
         let mut parts_meta = Vec::new();
         for p in &s.parts {
@@ -548,11 +560,10 @@ pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), Str
             (k("expert_used_count"), GgufValue::U32(e as u32)),
             (format!("convert.{}.parts", s.p), GgufValue::Array(parts_meta)),
         ]);
-        if text {
-            if core > 0 {
-                meta.push((k("expert_shared_feed_forward_length"), GgufValue::U32(core as u32)));
-            }
-        } else {
+        if core > 0 {
+            meta.push((k("expert_shared_feed_forward_length"), GgufValue::U32(core as u32)));
+        }
+        if !text {
             meta.extend([
                 (k("rate"), GgufValue::Str(s.rate.into())),
                 (k("route_reads"), GgufValue::Str(format!("{}.{}", s.p, up.out))),

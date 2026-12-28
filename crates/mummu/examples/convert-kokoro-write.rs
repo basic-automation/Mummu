@@ -5,11 +5,11 @@
 //! (in the file's unit order), and stage by stage on the golden sentences
 //! (the reference's durations fed to the alignment), samples against the
 //! golden ones for both.
-//! Env: `KOKORO_PTH`, `KOKORO_VOICE`, `KOKORO_GOLDEN`, `LIMIT` (sentences, 4).
+//! Env: `KOKORO_PTH`, `KOKORO_VOICE`, `KOKORO_GOLDEN`, `LIMIT` (sentences, 4), `SHEXP`.
 use std::path::{Path, PathBuf};
 
 use burn::tensor::Tensor;
-use mummu::convert::kokoro::{Kokoro, dense_from_file, permuted_dict, read_groups, style_row, unit_order, write};
+use mummu::convert::kokoro::{Kokoro, dense_from_file, permuted_dict, read_groups, style_row, unit_order, write_with};
 
 const K: &str = "/home/physics515/Projects/mummu-scratch-keep";
 const SEED: u64 = 42;
@@ -86,7 +86,8 @@ fn main() {
     let golden = env("KOKORO_GOLDEN", &format!("{K}/golden"));
 
     let t0 = std::time::Instant::now();
-    write(&pth, &group, &out).unwrap();
+    // SHEXP=0: always-on units as expert 0 (for a loader without shared experts at the sites).
+    write_with(&pth, &group, &out, std::env::var("SHEXP").map_or(true, |v| v != "0")).unwrap();
     let size = std::fs::metadata(out.join("model.gguf")).unwrap().len();
     println!("wrote {} ({:.1} MB) in {:.1}s", out.join("model.gguf").display(), size as f64 / 1e6, t0.elapsed().as_secs_f64());
 
