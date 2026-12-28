@@ -1,10 +1,11 @@
-//! Where a prompt's time goes on an accelerator: a tuned GGUF model's prefill
+//! Where a prompt's time goes on an accelerator, or with `cpu` on the host: a tuned GGUF model's prefill
 //! timed as it runs, then with the host's time per profiler scope, then with
 //! every scope waiting for the device ([`mummu::prof::set_sync`]), so that each
 //! scope's own time is its kernels'. The waits undo the backend's fusion across scopes: the synced
 //! total is larger than the real one, its shares are what to read.
 //!
-//! `prefill-profile <gguf> [tuned] <tokens>...`
+//! `prefill-profile <gguf> [cpu] [int] [tuned] <tokens>...`; `int`: the host may
+//! round activations, whatever auto picked.
 
 use std::time::Instant;
 
@@ -13,7 +14,8 @@ use mummu::models::CausalLm;
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let path = std::path::PathBuf::from(&a[1]);
-    let device = mummu::backend::cuda_device();
+    let host = a.iter().any(|s| s == "cpu");
+    let device = if host { mummu::backend::cpu_device() } else { mummu::backend::cuda_device() };
     let ob = mummu::onboard::onboard_gguf(&path, &device, mummu::onboard::Options::default()).expect("load");
     let mut m = ob.graph;
     let sample = ob.tokenizer.expect("tokenizer").encode(mummu::auto::LM_SAMPLE_TEXT, false).unwrap().get_ids().to_vec();
@@ -22,6 +24,9 @@ fn main() {
     let races = mummu::auto::tune_served(&mut m, &mummu::auto::file_id(&path), sample, &device, || ()).expect("tune");
     if let Some(knobs) = races.knobs.filter(|_| a.iter().any(|s| s == "tuned")) {
         knobs.run(&mut m, || false).expect("tune");
+    }
+    if a.iter().any(|s| s == "int") {
+        (mummu::flex::switches::int_prefill_knob(m.host_picks()).1)(1);
     }
     let prefill = |n: usize| {
         let ids: Vec<u32> = (0..n as u32).map(|i| 100 + (i * 37) % 5000).collect();
@@ -50,6 +55,9 @@ fn main() {
     for &n in &sizes {
         let (ms, queued) = profiled(n);
         println!("{n} tokens, nothing waited for: {ms:.1} ms, {queued:.1} ms to queue it (the host's self time, us)\n{}", mummu::prof::folded());
+    }
+    if host {
+        return;
     }
     mummu::prof::set_sync(|| {
         let _ = burn::tensor::Device::sync(&mummu::backend::cuda_device());

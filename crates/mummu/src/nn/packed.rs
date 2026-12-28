@@ -596,13 +596,23 @@ impl PackedRow {
         // Rows are ascending: as many as there are is all of them.
         let x: Vec<f32> = if m == bt { host.to_vec() } else { s.rows.iter().flat_map(|&r| &host[r as usize * h..][..h]).copied().collect() };
         let (units, cols) = (self.units(&s.experts), self.cols(&s.experts));
-        let gate = self.gate.as_ref().map(|g| g.rows(&units).product(x.clone(), m));
-        let v = self.fire(gate, self.up.rows(&units).product(x, m), &units);
+        let gate = self.gate.as_ref().map(|g| {
+            let _s = crate::prof::scope("exp.gate");
+            g.rows(&units).product(x.clone(), m)
+        });
+        let up = {
+            let _s = crate::prof::scope("exp.up");
+            self.up.rows(&units).product(x, m)
+        };
+        let prof_fire = crate::prof::scope("exp.fire");
+        let v = self.fire(gate, up, &units);
         let mut wide = vec![0f32; m * cols.len()];
         wide.par_chunks_exact_mut(cols.len()).zip(v.par_chunks_exact(units.len())).enumerate().for_each(|(i, (to, v))| {
             self.spread(&s.experts, &|e| s.weights[i * n + e - s.experts.start], v, units.start, &mut |c, v| to[c - cols.start] = v);
         });
         drop(v);
+        drop(prof_fire);
+        let _s = crate::prof::scope("exp.down");
         self.down.cols(&cols).product(wide, m)
     }
 }

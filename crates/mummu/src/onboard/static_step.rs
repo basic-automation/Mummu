@@ -304,6 +304,13 @@ impl Graph {
             }
     }
 
+    /// The host picks this model runs with, for a profile of one of them.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn host_picks(&self) -> &std::sync::Arc<crate::flex::switches::Profile> {
+        &self.host
+    }
+
     /// Of how many routed experts a layer runs how many for a token, as the
     /// pool's knob has it now. `None`: no layer routes.
     #[must_use]
