@@ -50,6 +50,9 @@ pub enum Kind {
     Q5K,
     Q6K,
     Q80,
+    /// The older types: whole numbers of 4 and 5 bits under one scale.
+    Q40,
+    Q50,
 }
 
 impl Kind {
@@ -62,17 +65,23 @@ impl Kind {
             G::Q5K => Some(Self::Q5K),
             G::Q6K => Some(Self::Q6K),
             G::Q80 => Some(Self::Q80),
+            G::Q40 => Some(Self::Q40),
+            G::Q50 => Some(Self::Q50),
             _ => None,
         }
+    }
+
+    /// Is a block 32 whole numbers under one scale? The kernels of these take
+    /// the same rows of input and differ in how a block is read ([`flat`]).
+    #[must_use]
+    pub const fn is_flat(self) -> bool {
+        matches!(self, Self::Q80 | Self::Q40 | Self::Q50)
     }
 
     /// Elements per block.
     #[must_use]
     pub const fn block(self) -> usize {
-        match self {
-            Self::Q80 => 32,
-            _ => QK,
-        }
+        if self.is_flat() { 32 } else { QK }
     }
 
     /// Bytes per block.
@@ -83,6 +92,8 @@ impl Kind {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q80 => 34,
+            Self::Q40 => 18,
+            Self::Q50 => 22,
         }
     }
 
@@ -93,6 +104,8 @@ impl Kind {
             Self::Q5K => G::Q5K,
             Self::Q6K => G::Q6K,
             Self::Q80 => G::Q80,
+            Self::Q40 => G::Q40,
+            Self::Q50 => G::Q50,
         }
     }
 }
@@ -464,7 +477,7 @@ impl Acts {
     /// Runs `f` on `x` quantized for `kind`, reusing this thread's last
     /// quantization when the input is bit-identical ([`ActCache`]).
     fn with_cached<R>(kind: Kind, x: &[f32], m: usize, inp: usize, f: impl FnOnce(&Acts) -> R) -> R {
-        let q80 = kind == Kind::Q80;
+        let q80 = kind.is_flat();
         // Only decode-sized inputs are cached: a prefill-sized miss would
         // pay a full compare and copy, and every pool thread would keep
         // m·inp floats alive. Above the cap, quantize without the cache.
@@ -563,7 +576,7 @@ impl Acts {
     fn left_of(kind: Kind, x: &[f32], inp: usize) -> Vec<f32> {
         let mut qs = vec![0i8; x.len()];
         let mut d = vec![0f32; x.len() / kind.block()];
-        let mut sums = vec![0i32; if kind == Kind::Q80 { 0 } else { d.len() * 16 }];
+        let mut sums = vec![0i32; if kind.is_flat() { 0 } else { d.len() * 16 }];
         Self::fill_rows(kind, x, inp, &mut qs, &mut d, &mut sums);
         Self::left(kind, x, &qs, &d)
     }
@@ -572,7 +585,7 @@ impl Acts {
     fn more_of(kind: Kind, x: &[f32], inp: usize) -> Vec<Vec<f32>> {
         let left = Self::left_of(kind, x, inp);
         let mut d = vec![0f32; x.len() / kind.block()];
-        let mut sums = vec![0i32; if kind == Kind::Q80 { 0 } else { d.len() * 16 }];
+        let mut sums = vec![0i32; if kind.is_flat() { 0 } else { d.len() * 16 }];
         let mut qs = vec![0i8; x.len()];
         Self::fill_rows(kind, &left, inp, &mut qs, &mut d, &mut sums);
         let third = Self::coarse(kind, x, &d).then(|| Self::left(kind, &left, &qs, &d));
@@ -587,7 +600,7 @@ impl Acts {
             v.clear();
             v.resize(n, z);
         }
-        let sums = if kind == Kind::Q80 { 0 } else { m * nb * 16 };
+        let sums = if kind.is_flat() { 0 } else { m * nb * 16 };
         reset(&mut self.qs, 2 * m * inp, 0i8);
         reset(&mut self.d, 2 * m * nb, 0f32);
         reset(&mut self.bsums, 2 * sums, 0i32);
@@ -631,7 +644,7 @@ crate::flex::elementwise::simd! {
     fn quantize_acts(kind: Kind, x: &[f32], qs: &mut [i8], d: &mut [f32], bsums: &mut [i32]) {
         let bl = kind.block();
         for (b, (xb, qb)) in x.chunks_exact(bl).zip(qs.chunks_exact_mut(bl)).enumerate() {
-            if kind == Kind::Q80 {
+            if kind.is_flat() {
                 // quantize_row_q8_0_ref: d = amax/127 stored as f16.
                 let dd = amax(xb) / 127.0;
                 let id = if dd == 0.0 { 0.0 } else { 1.0 / dd };
@@ -741,7 +754,92 @@ fn unpack(kind: Kind, b: &[u8], u: &mut Unpacked) {
                 }
             }
         }
-        Kind::Q80 => unreachable!("Q8_0 is dotted per 32-block"),
+        Kind::Q80 | Kind::Q40 | Kind::Q50 => unreachable!("dotted per 32-block"),
+    }
+}
+
+/// The 32 whole numbers of a block of a flat kind ([`Kind::is_flat`]).
+#[inline(always)]
+fn flat(kind: Kind, b: &[u8]) -> [i8; 32] {
+    let mut v = [0i8; 32];
+    match kind {
+        Kind::Q40 => {
+            for (j, &c) in b[2..18].iter().enumerate() {
+                v[j] = (c & 0x0F) as i8 - 8;
+                v[j + 16] = (c >> 4) as i8 - 8;
+            }
+        }
+        Kind::Q50 => {
+            let high = u32::from_le_bytes([b[2], b[3], b[4], b[5]]);
+            for (j, &c) in b[6..22].iter().enumerate() {
+                v[j] = ((c & 0x0F) | ((high >> j & 1) << 4) as u8) as i8 - 16;
+                v[j + 16] = ((c >> 4) | ((high >> (j + 16) & 1) << 4) as u8) as i8 - 16;
+            }
+        }
+        _ => v.copy_from_slice(bytemuck_i8(&b[2..34])),
+    }
+    v
+}
+
+/// [`flat`] in one register.
+///
+/// # Safety
+/// `b` addresses a block of `kind`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::cast_ptr_alignment)]
+unsafe fn flat_avx2(kind: Kind, b: *const u8) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // SAFETY: each load is inside the block, whose size the kind says.
+    unsafe {
+        let halves = |p: *const u8| {
+            let v = _mm_loadu_si128(p.cast());
+            _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(v), v), _mm256_set1_epi8(0x0F))
+        };
+        match kind {
+            Kind::Q40 => _mm256_sub_epi8(halves(b.add(2)), _mm256_set1_epi8(8)),
+            Kind::Q50 => {
+                // Every value's bit in a byte of its own; where it is clear
+                // the number is 16 less.
+                let high = _mm256_set1_epi32(b.add(2).cast::<i32>().read_unaligned());
+                let from = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+                let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+                let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(high, from), bit), bit);
+                _mm256_or_si256(halves(b.add(6)), _mm256_andnot_si256(set, _mm256_set1_epi8(0xF0_u8.cast_signed())))
+            }
+            _ => _mm256_loadu_si256(b.add(2).cast()),
+        }
+    }
+}
+
+/// [`flat`] in two registers.
+///
+/// # Safety
+/// `b` addresses a block of `kind`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn flat_neon(kind: Kind, b: *const u8) -> (std::arch::aarch64::int8x16_t, std::arch::aarch64::int8x16_t) {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is baseline; each load is inside the block.
+    unsafe {
+        match kind {
+            Kind::Q40 => {
+                let (v, eight) = (vld1q_u8(b.add(2)), vdupq_n_s8(8));
+                (vsubq_s8(vreinterpretq_s8_u8(vandq_u8(v, vdupq_n_u8(0x0F))), eight), vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(v)), eight))
+            }
+            Kind::Q50 => {
+                let v = vld1q_u8(b.add(6));
+                let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+                // Where its high bit is clear a number is 16 less.
+                let with = |low: uint8x16_t, h: *const u8| {
+                    let high = vcombine_u8(vdup_n_u8(*h), vdup_n_u8(*h.add(1)));
+                    vreinterpretq_s8_u8(vorrq_u8(low, vbicq_u8(vdupq_n_u8(0xF0), vtstq_u8(high, bit))))
+                };
+                (with(vandq_u8(v, vdupq_n_u8(0x0F)), b.add(2)), with(vshrq_n_u8::<4>(v), b.add(4)))
+            }
+            _ => (vld1q_s8(b.add(2).cast()), vld1q_s8(b.add(18).cast())),
+        }
     }
 }
 
@@ -802,9 +900,9 @@ fn rows_generic(
         acc.iter_mut().for_each(|v| *v = 0.0);
         for b in 0..a.nb {
             let blk = &row[b * bb..(b + 1) * bb];
-            if w.kind == Kind::Q80 {
+            if w.kind.is_flat() {
                 let wd = f16(&blk[0..2]);
-                let wq: &[i8] = bytemuck_i8(&blk[2..34]);
+                let wq = &flat(w.kind, blk);
                 for (r, s) in acc.iter_mut().enumerate() {
                     let aq = &a.qs[r * inp + b * 32..];
                     *s += idot::<32>(wq, aq) as f32 * (wd * a.d[r * a.nb + b]);
@@ -898,7 +996,7 @@ unsafe fn rows_avx2(
             acc.iter_mut().for_each(|v| *v = 0.0);
             for b in 0..nb {
                 let blk = row.add(b * bb);
-                if w.kind == Kind::Q80 {
+                if w.kind.is_flat() {
                     // Four blocks per reduction; the float adds stay one
                     // block at a time, in order.
                     if b % 4 != 0 {
@@ -912,7 +1010,7 @@ unsafe fn rows_avx2(
                         let bk = blk.add(k * bb);
                         wd[k] =
                             f32::from(half::f16::from_bits(u16::from_le_bytes([*bk, *bk.add(1)])));
-                        wq[k] = _mm256_loadu_si256(bk.add(2).cast());
+                        wq[k] = flat_avx2(w.kind, bk);
                         ax[k] = _mm256_abs_epi8(wq[k]);
                     }
                     for (r, s) in acc.iter_mut().enumerate() {
@@ -1026,7 +1124,7 @@ unsafe fn rows_avx2(
                             );
                         }
                     }
-                    Kind::Q80 => unreachable!(),
+                    Kind::Q80 | Kind::Q40 | Kind::Q50 => unreachable!(),
                 }
                 let qw: [__m256i; 8] =
                     std::array::from_fn(|j| _mm256_load_si256(qp.add(j * 32).cast()));
@@ -1105,7 +1203,7 @@ unsafe fn rows_avx512(
     put: &mut dyn FnMut(usize, usize, f32),
 ) {
     use std::arch::x86_64::*;
-    if w.kind == Kind::Q80 {
+    if w.kind.is_flat() {
         // Q8_0: f16 scale + 32 × i8 weights per block.
         // Signed i8·i8 dot via 512-bit float-lane accumulation (mirroring
         // the Q4_K/Q5_K/Q6_K path): each block's 32 i8 values are expanded
@@ -1129,8 +1227,7 @@ unsafe fn rows_avx512(
                         *blk,
                         *blk.add(1),
                     ])));
-                    let wq =
-                        _mm512_cvtepi8_epi16(_mm256_loadu_si256(blk.add(2).cast()));
+                    let wq = _mm512_cvtepi8_epi16(flat_avx2(w.kind, blk));
                     let ad_b = _mm512_set1_ps(wd);
                     for (r, s) in acc.iter_mut().enumerate() {
                         let aq = _mm512_cvtepi8_epi16(_mm256_loadu_si256(
@@ -1412,9 +1509,9 @@ unsafe fn rows_neon<const DOT: bool>(
             for b in 0..nb {
                 let blk = row.add(b * bb);
                 let bsl = std::slice::from_raw_parts(blk, bb);
-                if w.kind == Kind::Q80 {
+                if w.kind.is_flat() {
                     let wd = f16(&bsl[0..2]);
-                    let (w0, w1) = (vld1q_s8(blk.add(2).cast()), vld1q_s8(blk.add(18).cast()));
+                    let (w0, w1) = flat_neon(w.kind, blk);
                     for (r, s) in acc.iter_mut().enumerate() {
                         let ap = qs.add(r * inp + b * 32);
                         let v = dot16(
@@ -1485,7 +1582,7 @@ unsafe fn rows_neon<const DOT: bool>(
                             }
                         }
                     }
-                    Kind::Q80 => unreachable!(),
+                    Kind::Q80 | Kind::Q40 | Kind::Q50 => unreachable!(),
                 }
                 for (r, s) in acc.iter_mut().enumerate() {
                     let rbk = r * nb + b;
@@ -1772,7 +1869,7 @@ pub(crate) fn experts_step(sites: &[[Arc<Site>; 3]], weights: &[f32], x: &[f32],
     }
     let _s = crate::prof::scope("kq.experts");
     // `x` once per activation format, whoever reads it.
-    let q80 = |k: Kind| k == Kind::Q80;
+    let q80 = Kind::is_flat;
     let quantized = |q: bool| sites.iter().flat_map(|s| &s[..2]).find(|s| q80(s.w.kind) == q).map(|s| Acts::quantize(s.w.kind, x, 1, hidden));
     let (q8, q8k) = (quantized(true), quantized(false));
     let acts = |k: Kind| if q80(k) { q8.as_ref() } else { q8k.as_ref() }.expect("quantized above");
@@ -2461,7 +2558,7 @@ impl Site {
             F32 => P::F32,
             Q8 => P::Q8,
             _ => match self.w.kind {
-                Kind::Q4K | Kind::Q5K => P::Q4,
+                Kind::Q4K | Kind::Q5K | Kind::Q40 | Kind::Q50 => P::Q4,
                 Kind::Q6K | Kind::Q80 => P::Q8,
             },
         }
@@ -2856,7 +2953,7 @@ pub(crate) mod tests {
     fn experts_in_one_step_are_the_experts_one_by_one() {
         let (hidden, mid) = (512, 256);
         let x: Vec<f32> = (0..hidden).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
-        for kinds in [[Kind::Q5K, Kind::Q5K, Kind::Q6K], [Kind::Q4K, Kind::Q80, Kind::Q80], [Kind::Q6K; 3]] {
+        for kinds in [[Kind::Q5K, Kind::Q5K, Kind::Q6K], [Kind::Q4K, Kind::Q80, Kind::Q80], [Kind::Q4K, Kind::Q50, Kind::Q40], [Kind::Q6K; 3]] {
             for n in [1usize, 3, 8] {
                 let s = experts(kinds, n, hidden, mid);
                 let w: Vec<f32> = (0..n).map(|i| 1.0 / (i + 2) as f32).collect();
@@ -2947,7 +3044,7 @@ pub(crate) mod tests {
                     blk[2..4].copy_from_slice(&half(0.003));
                 }
                 Kind::Q6K => blk[208..210].copy_from_slice(&half(0.004)),
-                Kind::Q80 => blk[0..2].copy_from_slice(&half(0.02)),
+                Kind::Q80 | Kind::Q40 | Kind::Q50 => blk[0..2].copy_from_slice(&half(0.02)),
             }
             b.extend(blk);
         }
@@ -2959,7 +3056,7 @@ pub(crate) mod tests {
     /// llama.cpp's leaves.
     #[test]
     fn every_kind_matches_its_dequantized_weight() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp, m) = (40, 512, 3);
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             let mut s = 3u64;
@@ -3051,7 +3148,7 @@ pub(crate) mod tests {
     /// still say it.
     #[test]
     fn a_row_keeps_what_stands_beside_an_outlier() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp, bl) = (40, 768, kind.block());
             let mut raw = blocks(kind, out, inp);
             // The first weight of a block, where the outlier is, is zero.
@@ -3073,6 +3170,11 @@ pub(crate) mod tests {
                         b[128] = b[128] & 0xFC | 2;
                     }
                     Kind::Q80 => b[2] = 0,
+                    Kind::Q40 => b[2] = b[2] & 0xF0 | 8,
+                    Kind::Q50 => {
+                        b[2] |= 1;
+                        b[6] &= 0xF0;
+                    }
                 }
             }
             let w = KQuantWeight::new(kind, out, inp, raw).expect("blocks");
@@ -3092,7 +3194,7 @@ pub(crate) mod tests {
     /// AVX2 and NEON bit for bit, AVX-512 to float rounding.
     #[test]
     fn simd_kernel_is_bit_identical_to_scalar() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (37, 768);
             let w = KQuantWeight::new(kind, out, inp, blocks(kind, out, inp)).expect("blocks");
             for m in 1..=8 {

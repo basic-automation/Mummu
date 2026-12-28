@@ -393,7 +393,7 @@ mod tests {
 
         let xs: Vec<f32> = (0..tokens * inp).map(|i| ((i * 37 % 101) as f32 - 50.0) / 500.0).collect();
         let x = Tensor::<2>::from_data(TensorData::new(xs, [tokens, inp]), &device);
-        for kinds in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q80]] {
+        for kinds in [[Kind::Q4K, Kind::Q4K, Kind::Q6K], [Kind::Q5K, Kind::Q6K, Kind::Q80], [Kind::Q50, Kind::Q4K, Kind::Q40]] {
             let stack = |p: usize, out, inp| (0..n).map(|e| random_weight(kinds[p], out, inp, (10 * p + e) as u64 + 1)).collect::<Vec<_>>();
             let hosts = [stack(0, wide, inp), stack(1, wide, inp), stack(2, inp, wide)];
             let banks = hosts.each_ref().map(|ws| GpuBank::upload(&ws.iter().collect::<Vec<_>>(), &device).unwrap());

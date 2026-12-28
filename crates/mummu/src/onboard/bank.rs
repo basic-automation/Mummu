@@ -53,7 +53,7 @@ fn parts(f: &GgufFile, layer: &str, n: usize, hidden: usize) -> Result<[Part; 3]
         if e != n {
             return Err(format!("{name}: {e} experts, the header says {n}"));
         }
-        let kind = crate::gguf::kernel_kind(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
+        let kind = crate::nn::kquant::Kind::of(info.dtype).filter(|k| inp.is_multiple_of(k.block()));
         Ok(Part { name, each: Vec::new(), inp, out, kind })
     };
     let [g, u, d] = [part("gate")?, part("up")?, part("down")?];
@@ -156,8 +156,7 @@ pub(super) fn mat(f: &GgufFile, t: &GgufTensorInfo) -> Result<Mat, String> {
     let got = if let Some(dtype) = float {
         FloatRows::new(dtype, out, inp, f.tensor_mapped(&t.name).map_err(e)?).map(Mat::Floats)
     } else {
-        // Types a wider one holds exactly are written again as that, once.
-        match crate::gguf::kernel_kind(t.dtype).zip(f.tensor_blocks(&t.name).map_err(e)?) {
+        match crate::nn::kquant::Kind::of(t.dtype).zip(f.tensor_blocks(&t.name).map_err(e)?) {
             Some((kind, blocks)) => KQuantWeight::new(kind, out, inp, blocks).map(Mat::Blocks),
             None => return Err(format!("{}: '{}' is stored as {}: experts end to end run as f32, f16, bf16, Q8_0, Q4_0, Q5_0, Q4_K, Q5_K or Q6_K", super::mixture::named(f), t.name, t.dtype.canonical_name())),
         }

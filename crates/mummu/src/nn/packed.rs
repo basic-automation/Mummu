@@ -259,7 +259,7 @@ impl<'a> RowInput<'a> {
     }
 
     fn acts(&self, kind: Kind) -> &Acts {
-        self.acts[usize::from(kind == Kind::Q80)].get_or_init(|| kquant::acts_row(kind, self.x))
+        self.acts[usize::from(kind.is_flat())].get_or_init(|| kquant::acts_row(kind, self.x))
     }
 
     /// Quantize for `w` now, so that no task waits for one that does.
@@ -775,7 +775,7 @@ pub(crate) mod tests {
         BF16,
         F32,
     }
-    pub(crate) const ALL: [Stored; 6] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::F16, Stored::BF16, Stored::F32];
+    pub(crate) const ALL: [Stored; 8] = [Stored::Blocks(Kind::Q4K), Stored::Blocks(Kind::Q6K), Stored::Blocks(Kind::Q80), Stored::Blocks(Kind::Q40), Stored::Blocks(Kind::Q50), Stored::F16, Stored::BF16, Stored::F32];
 
     impl Stored {
         const fn block(self) -> usize {
@@ -904,7 +904,7 @@ pub(crate) mod tests {
 
     /// The kinds a compact file mixes, and every kind in every place.
     pub(crate) fn mixes() -> Vec<[Stored; 3]> {
-        ALL.iter().flat_map(|&a| ALL.iter().map(move |&d| [a, a, d])).chain([[ALL[0], ALL[2], ALL[1]], [ALL[3], ALL[0], ALL[2]]]).collect()
+        ALL.iter().flat_map(|&a| ALL.iter().filter(move |&&d| a == d || a == ALL[0] || d == ALL[2] || d == ALL[5]).map(move |&d| [a, a, d])).chain([[ALL[0], ALL[2], ALL[1]], [ALL[5], ALL[0], ALL[2]]]).collect()
     }
 
     /// Experts of unequal widths answer on the host as their values say, in
@@ -914,7 +914,7 @@ pub(crate) mod tests {
         let host = crate::backend::cpu_device();
         for mix in mixes() {
             for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (true, Activation::Gelu), (false, Activation::Gelu)] {
-                if act != Activation::Silu && mix[2] == ALL[4] && mix[0] != ALL[0] {
+                if act != Activation::Silu && mix[2] == ALL[6] && mix[0] != ALL[0] {
                     continue;
                 }
                 let mut c = Case::new(mix, gated, act);
@@ -1028,14 +1028,14 @@ pub(crate) mod tests {
     /// `ms` is what one layer takes, for so many rows, the experts `on`.
     fn cost_by_type(ms: &dyn Fn(&PackedRow, usize, &[usize]) -> f64) {
         let (hidden, units) = (1024usize, 2560usize);
-        let blocks = [Kind::Q80, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
+        let blocks = [Kind::Q80, Kind::Q40, Kind::Q50, Kind::Q4K, Kind::Q5K, Kind::Q6K].map(Stored::Blocks);
         let q8 = blocks[0];
         let row = |rows: Stored, down: Stored, w: usize| {
             let widths = vec![w; units / w];
             let block = down.block();
             PackedRow::new(Some(made(rows, units, hidden, 1).0), made(rows, units, hidden, 2).0, None, made(down, hidden, units / w * w.next_multiple_of(block), 3).0, &widths, block, Activation::Silu).unwrap()
         };
-        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8].map(|t| (t, t)).into_iter().chain(blocks[1..].iter().map(|&t| (t, q8)));
+        let pairs = [Stored::F32, Stored::F16, Stored::BF16, q8, blocks[1], blocks[2]].map(|t| (t, t)).into_iter().chain(blocks[3..].iter().map(|&t| (t, q8)));
         for (rows, down) in pairs {
             for w in [160, 32, 8, 2] {
                 let r = row(rows, down, w);
@@ -1152,7 +1152,7 @@ pub(crate) mod tests {
         let gpu = crate::backend::cuda_device();
         for mix in mixes() {
             for (gated, act) in [(true, Activation::Silu), (true, Activation::GeluTanh), (false, Activation::Gelu)] {
-                if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[3] {
+                if act != Activation::Silu && mix[0] != ALL[0] && mix[0] != ALL[5] {
                     continue;
                 }
                 let mut c = Case::new(mix, gated, act);

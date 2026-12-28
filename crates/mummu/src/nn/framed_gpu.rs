@@ -497,7 +497,7 @@ pub trait FramedGpuOps: Backend {
 mod cube_impl {
     use super::{BIAS, FramedGpuOps, NORM, PAIR, PLUS, SCALE, SIGMOID, TANH};
     use crate::nn::GELU_TANH;
-    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words};
+    use crate::nn::kquant_gpu::{KQuantGpuOps, block_values, block_words, cube_impl::flat};
     use crate::nn::launch::{self, Cold, Like};
     use crate::nn::step_gpu::cube_impl::{launch_conv_step, owned};
     use burn::backend::tensor::{FloatTensor, IntTensor};
@@ -541,7 +541,7 @@ mod cube_impl {
             raw[at + 4] = w[blk + 21 + t];
             raw[at + 5] = w[blk + 5 + n * 8 + t % 8];
         } else {
-            raw[at + 4] = w[blk + 1 + t];
+            raw[at + 4] = flat(w, blk, t, code);
         }
     }
 
@@ -562,7 +562,7 @@ mod cube_impl {
 
     /// Whether two kinds hold the same values in the same lanes.
     const fn alike(a: u32, b: u32) -> bool {
-        a == b || (a < 2 && b < 2)
+        a == b || (a < 2 && b < 2) || (a >= 3 && b >= 3)
     }
 
     /// Bits `from..` of `q` moved to `to..`.
@@ -586,7 +586,7 @@ mod cube_impl {
     fn share(raw: &Array<u32>, at: usize, t: usize, xs: &Array<f32>, x_at: usize, #[comptime] code: u32) -> f32 {
         let d = f32::reinterpret(raw[at]);
         let q = raw[at + 4];
-        let runs = comptime!(if code == 3 { 1usize } else { 2usize });
+        let runs = comptime!(if code >= 3 { 1usize } else { 2usize });
         // Per run: what `Σ f x` and `Σ x` count.
         let mut by = Array::<f32>::new(2usize);
         let mut less = Array::<f32>::new(2usize);
@@ -2202,7 +2202,7 @@ mod tests {
             (l, w.dequantize_out_in(), b.unwrap_or_else(|| vec![0.0; out]))
         };
         let configs: Vec<_> = [[1u32, 1u32], [4, 2], [8, 4], [2, 4]].into_iter().flat_map(|[r, u]| (0..4).map(move |how| [r, u, how])).collect();
-        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80].into_iter().enumerate() {
+        for (i, kind) in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50].into_iter().enumerate() {
             let s = 10 * i as u64;
             let out = 72usize;
             let (l, w, b) = lin(kind, out, inp, 1 + s, true);

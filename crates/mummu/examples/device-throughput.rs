@@ -149,6 +149,7 @@ fn main(@builtin(workgroup_id) g: vec3<u32>, @builtin(local_invocation_id) l: ve
                     let _ = writeln!(s, "    a{k} += xd[db + {k}u] * d * f32(i{k});");
                 }
             }
+            Kind::Q40 | Kind::Q50 => unimplemented!("not measured here"),
             Kind::Q80 => {
                 s += "    let bo = p.w0 + row * p.row + b * 34u; let o = bo >> 2u; let odd = (bo & 2u) != 0u;\n";
                 for i in 0..9 {

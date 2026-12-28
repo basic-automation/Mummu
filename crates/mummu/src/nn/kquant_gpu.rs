@@ -51,6 +51,8 @@ const fn code(kind: Kind) -> u32 {
         Kind::Q5K => 1,
         Kind::Q6K => 2,
         Kind::Q80 => 3,
+        Kind::Q40 => 4,
+        Kind::Q50 => 5,
     }
 }
 
@@ -60,13 +62,15 @@ pub(super) const fn block_words(code: u32) -> usize {
         0 => 38,
         1 => 46,
         2 => 53,
+        4 => 5,
+        5 => 6,
         _ => 9,
     }
 }
 
 /// Values per block.
 pub(super) const fn block_values(code: u32) -> usize {
-    if code == 3 { 32 } else { 256 }
+    if code >= 3 { 32 } else { 256 }
 }
 
 fn f16_bits_to_f32_bits(b: &[u8]) -> u32 {
@@ -112,7 +116,8 @@ fn lay_block(code: u32, b: &[u8], to: &mut [u32]) {
         }
         _ => {
             to[0] = f16_bits_to_f32_bits(&b[0..2]);
-            words_into(&b[2..34], &mut to[1..]);
+            // Q8_0: i8[32]; Q4_0: qs[16]; Q5_0: qh[4] then qs[16].
+            words_into(&b[2..], &mut to[1..]);
         }
     }
 }
@@ -723,6 +728,28 @@ pub(super) mod cube_impl {
         (w >> (i * 8)) & 0xFF
     }
 
+    /// Four whole numbers of a block of 32 under one scale, values `4t..4t +
+    /// 4`, as i8 in a word: how `Q8_0` has them, and `Q4_0` and `Q5_0` packed.
+    #[cube]
+    pub(in crate::nn) fn flat(w: &Tensor<u32>, blk: usize, t: usize, #[comptime] code: u32) -> u32 {
+        if comptime!(code == 3) {
+            w[blk + 1 + t]
+        } else {
+            // Low nibbles are values 0..16, high ones 16..32.
+            let half = u32::cast_from(t / 4 * 4);
+            if comptime!(code == 4) {
+                // Less 8, and its sign to the byte's top.
+                let v = ((w[blk + 1 + t % 4] >> half) & 0x0F0F_0F0F) ^ 0x0808_0808;
+                v | ((v & 0x0808_0808) * 0x1E)
+            } else {
+                let bits = (w[blk + 1] >> u32::cast_from(4 * t)) & 0xF;
+                let high = (bits * 0x0020_4081) & 0x0101_0101;
+                let v = (((w[blk + 2 + t % 4] >> half) & 0x0F0F_0F0F) | (high << 4)) ^ 0x1010_1010;
+                v | ((v & 0x1010_1010) * 0x0E)
+            }
+        }
+    }
+
     /// Lane `t`'s values of the block at word `blk`: `vals[i]` belongs at
     /// `pos[i]` within the block. 8 values for the 256-blocks (lane in
     /// 0..32), 4 for Q8_0 (lane in 0..8).
@@ -802,7 +829,7 @@ pub(super) mod cube_impl {
             }
         } else {
             let d = f32::reinterpret(w[blk]);
-            let q = w[blk + 1 + t];
+            let q = flat(w, blk, t, code);
             #[unroll]
             for i in 0..4u32 {
                 let mut v = i32::cast_from(byte(q, i));
@@ -826,11 +853,11 @@ pub(super) mod cube_impl {
         let lane = usize::cast_from(UNIT_POS_X);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
         let vs = N::value();
         // Lanes per block, blocks per plane step.
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
-        let bps = comptime!(32 / if code == 3 { 8usize } else { 32usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
+        let bps = comptime!(32 / if code >= 3 { 8usize } else { 32usize });
         let step = comptime!(bps * unroll as usize);
         let nb = x.shape(1) / bv;
         let mut acc = 0.0f32;
@@ -1198,8 +1225,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let pitch = out.stride(0);
         let id = ABSOLUTE_POS;
@@ -1240,8 +1267,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let unit = ABSOLUTE_POS;
         let t = unit % lpb;
@@ -1273,8 +1300,8 @@ pub(super) mod cube_impl {
         let k_len = out.shape(1);
         let bw = comptime!(block_words(code));
         let bv = comptime!(block_values(code));
-        let nv = comptime!(if code == 3 { 4usize } else { 8usize });
-        let lpb = comptime!(if code == 3 { 8usize } else { 32usize });
+        let nv = comptime!(if code >= 3 { 4usize } else { 8usize });
+        let lpb = comptime!(if code >= 3 { 8usize } else { 32usize });
         let nb = k_len / bv;
         let pitch = out.stride(0);
         let id = ABSOLUTE_POS;
@@ -1629,7 +1656,7 @@ pub(super) mod cube_impl {
             let [n] = ids.meta.shape().dims::<1>();
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n * inp / block_values(code) * lpb;
             kq_rows_kernel::launch::<R>(
                 &client,
@@ -1686,7 +1713,7 @@ pub(super) mod cube_impl {
         fn kq_dequant(w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let out = empty_device::<R, f32>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n_out * inp / block_values(code) * lpb;
             kq_dequant_kernel::launch::<R>(
                 &client,
@@ -1702,7 +1729,7 @@ pub(super) mod cube_impl {
         fn kq_matmul_half(x: FloatTensor<Self>, w: IntTensor<Self>, code: u32, n_out: usize, inp: usize) -> FloatTensor<Self> {
             let client = w.client.clone();
             let w16 = empty_device::<R, half::f16>(client.clone(), w.device.clone(), Shape::new([n_out, inp]));
-            let lpb = if code == 3 { 8 } else { 32 };
+            let lpb = if code >= 3 { 8 } else { 32 };
             let units = n_out * inp / block_values(code) * lpb;
             kq_dequant_half_kernel::launch::<R>(
                 &client,
@@ -2057,7 +2084,7 @@ pub(crate) mod tests {
                     b[2..4].copy_from_slice(&h(0.003));
                 }
                 Kind::Q6K => b[208..210].copy_from_slice(&h(0.002)),
-                Kind::Q80 => b[0..2].copy_from_slice(&h(0.004)),
+                Kind::Q80 | Kind::Q40 | Kind::Q50 => b[0..2].copy_from_slice(&h(0.004)),
             }
             bytes.extend(b);
         }
@@ -2111,7 +2138,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_half_matches_host_to_f16() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (72, 512);
             let w = random_weight(kind, out, inp, 11 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2155,7 +2182,7 @@ pub(crate) mod tests {
     #[ignore = "needs a CUDA device"]
     fn gpu_kquant_matches_host_decode() {
         let device = crate::backend::cuda_device();
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (out, inp) = (40, 512);
             let w = random_weight(kind, out, inp, 7 + code(kind) as u64);
             let host = w.dequantize_out_in();
@@ -2355,7 +2382,7 @@ mod upload_tests {
     /// before it, for every kind of block, and so are they for a reader.
     #[test]
     fn weights_laid_out_on_the_way_are_the_same_words() {
-        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64)] {
+        for (kind, inp) in [(Kind::Q4K, 512), (Kind::Q5K, 512), (Kind::Q6K, 256), (Kind::Q80, 64), (Kind::Q40, 64), (Kind::Q50, 64)] {
             let out = 130;
             let ws: Vec<Arc<KQuantWeight>> = (0..3)
                 .map(|i| {
@@ -2387,7 +2414,7 @@ mod layout_tests {
 
     #[test]
     fn a_block_is_laid_out_as_the_kernels_read_it() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let code = code(kind);
             let mut seed = 7u32;
             let b: Vec<u8> = (0..kind.block_bytes())
@@ -2404,7 +2431,7 @@ mod layout_tests {
                     [vec![f(&b[0..2]), f(&b[2..4])], words(&sc), words(&mn), words(&b[16..])].concat()
                 }
                 2 => [vec![f(&b[208..210])], words(&b[192..208]), words(&b[128..192]), words(&b[0..128])].concat(),
-                _ => [vec![f(&b[0..2])], words(&b[2..34])].concat(),
+                _ => [vec![f(&b[0..2])], words(&b[2..])].concat(),
             };
             let mut got = vec![0; block_words(code)];
             lay_block(code, &b, &mut got);
@@ -2416,7 +2443,7 @@ mod layout_tests {
     #[test]
     #[ignore = "a measurement"]
     fn how_fast_a_block_is_laid_out() {
-        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80] {
+        for kind in [Kind::Q4K, Kind::Q5K, Kind::Q6K, Kind::Q80, Kind::Q40, Kind::Q50] {
             let (code, n) = (code(kind), 4096);
             let b = vec![0x35u8; n * kind.block_bytes()];
             let mut to = vec![0u32; n * block_words(code)];

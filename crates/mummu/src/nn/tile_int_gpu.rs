@@ -21,7 +21,7 @@ use cubecl::cmma::MmaDefinition;
 use cubecl::prelude::*;
 use half::f16;
 
-use super::kquant_gpu::block_words;
+use super::kquant_gpu::{block_words, cube_impl::flat};
 use super::launch::{self as pick, Like};
 use super::GELU_TANH;
 use super::tile_gpu::{GELU, cube_impl::Group};
@@ -120,17 +120,17 @@ const fn subs(code: u32) -> usize {
 #[cube]
 fn fetch(w: &Tensor<u32>, raw: &mut Array<u32>, row: usize, step: usize, t: usize, terms: usize, #[comptime] at: usize, #[comptime] code: u32) {
     let base = row * w.stride(0);
-    if comptime!(code == 3) {
+    if comptime!(code >= 3) {
         // Eight 32-value blocks; past the row's end the last one again (`x`'s
         // codes are zeros there).
         let last = terms / 32 - 1;
         #[unroll]
         for q in 0..8usize {
             let b = step * 8 + q;
-            let blk = base + select(b < last, b, last) * 9;
+            let blk = base + select(b < last, b, last) * comptime!(block_words(code));
             raw[at + 3 * q] = w[blk];
-            raw[at + 3 * q + 1] = w[blk + 1 + t];
-            raw[at + 3 * q + 2] = w[blk + 5 + t];
+            raw[at + 3 * q + 1] = flat(w, blk, t, code);
+            raw[at + 3 * q + 2] = flat(w, blk, t + 4, code);
         }
     } else {
         let blk = base + step * comptime!(block_words(code));
@@ -169,7 +169,7 @@ fn fetch(w: &Tensor<u32>, raw: &mut Array<u32>, row: usize, step: usize, t: usiz
 /// Sub-block `b`'s two registers of the lane, codes as i8 in u32.
 #[cube]
 fn codes(raw: &Array<u32>, #[comptime] at: usize, #[comptime] b: usize, #[comptime] r: usize, #[comptime] code: u32) -> u32 {
-    if comptime!(code == 3) {
+    if comptime!(code >= 3) {
         raw[at + 3 * b + 1 + r]
     } else if comptime!(code == 2) {
         if comptime!(r == 1) {
@@ -196,7 +196,7 @@ fn codes(raw: &Array<u32>, #[comptime] at: usize, #[comptime] b: usize, #[compti
 /// Sub-block `b`'s scale (without the block's own for the k-quants).
 #[cube]
 fn scale_of(raw: &Array<u32>, #[comptime] at: usize, #[comptime] b: usize, #[comptime] code: u32) -> f32 {
-    if comptime!(code == 3) {
+    if comptime!(code >= 3) {
         f32::reinterpret(raw[at + 3 * b])
     } else {
         let w = raw[comptime!(at + if code == 2 { 1 } else { 2 } + b / 4)];

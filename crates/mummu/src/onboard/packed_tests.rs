@@ -399,6 +399,16 @@ fn a_matrix_end_to_end_is_a_view_of_the_file() {
 
 /// `Q4_0` and `Q5_0` answer as the same values in `Q8_0`, to the bit: they
 /// are read as that, once, and what cuts them into experts copies nothing.
+/// Blocks of a flat type as `Q8_0` ones: the same scales and whole numbers.
+fn as_q8(ty: GgmlType, raw: &[u8]) -> Vec<u8> {
+    let kind = crate::nn::kquant::Kind::of(ty).unwrap();
+    raw.chunks_exact(kind.block_bytes()).flat_map(|b| {
+        let one = [&[0x00, 0x3C], &b[2..]].concat();
+        let whole = crate::gguf::dequantize(ty, &one).unwrap();
+        b[..2].iter().copied().chain(whole.into_iter().map(|v| v as i8 as u8)).collect::<Vec<_>>()
+    }).collect()
+}
+
 fn small_types(on: &dyn Fn(&std::path::Path) -> Vec<f32>) {
     let old = padded(4);
     let small = |ty| beside(&old, "small.gguf", &end_to_end(&GgufFile::open(&old).unwrap(), ty, ty));
@@ -412,7 +422,7 @@ fn small_types(on: &dyn Fn(&std::path::Path) -> Vec<f32>) {
         let (mut h, mut payload) = (header, Vec::new());
         for t in &f.tensors {
             payload.resize(payload.len().next_multiple_of(32), 0);
-            let (ty, raw) = if wide(&t.name) { (GgmlType::Q80, f.tensor_blocks(&t.name).unwrap().unwrap().to_vec()) } else { (t.dtype, f.read_tensor_raw(&t.name).unwrap()) };
+            let (ty, raw) = if wide(&t.name) { (GgmlType::Q80, as_q8(t.dtype, &f.tensor_blocks(&t.name).unwrap().unwrap())) } else { (t.dtype, f.read_tensor_raw(&t.name).unwrap()) };
             h = h.tensor(&t.name, &t.dims, id(ty), payload.len() as u64);
             payload.extend(raw);
         }
