@@ -2,7 +2,8 @@
 //! [<group.bin> <moe dir> [k] [block]]`, on CUDA. Without a split model it asks
 //! the whole one and writes its answers to `WHOLE` (default
 //! `<questions>.whole.json`); with one, it compares with those answers.
-//! `IDS=<json>` checks the prompt tokens against another tokenizer's.
+//! `FILE=<gguf>` asks the split model read back from a converted file
+//! (layout v3) instead. `IDS=<json>` checks the prompt tokens against another tokenizer's.
 use std::path::Path;
 
 use mummu::convert::{judge, teacher::Teacher, train};
@@ -38,6 +39,12 @@ fn main() {
         let mut moe = train::Moe::new(&m, &group, experts, k, block);
         if a[4] != "none" {
             moe.load(Path::new(&a[4])).unwrap();
+        }
+        // FILE=<converted.gguf> (layout v3): ask the split model as written.
+        if let Ok(p) = std::env::var("FILE") {
+            let back = mummu::gguf::GgufFile::open(Path::new(&p)).unwrap();
+            moe = mummu::convert::write::read(&back, &m, k).unwrap();
+            eprintln!("from {p}");
         }
         if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
         let only = std::env::var("ONLY").ok();

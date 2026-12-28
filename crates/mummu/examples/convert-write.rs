@@ -1,6 +1,7 @@
-//! Write a trained split model as a mixture-of-experts GGUF:
+//! Write a split model as a mixture-of-experts GGUF (layout v3):
 //! `convert-write <gguf> <group.bin> <moe dir> <out.gguf> [k] [block]`, then
-//! read it back and compare every expert and router with the trained ones.
+//! read it back: gate and up bytes against the source rows, down parts
+//! (`Q8_0`) and routers against the split model's.
 use std::path::Path;
 
 use mummu::convert::{teacher::Teacher, train, util, write};
@@ -20,19 +21,24 @@ fn main() {
     moe.load(Path::new(&a[3])).unwrap();
     if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
     let out = Path::new(&a[4]);
-    write::write(&f, &moe, m.act, out).unwrap();
+    write::write(&f, &moe, &group, m.act, out).unwrap();
     let back = mummu::gguf::GgufFile::open(out).unwrap();
     let dense = back.tensors.iter().filter(|t| t.name.ends_with(".ffn_gate.weight") || t.name.ends_with(".ffn_up.weight") || t.name.ends_with(".ffn_down.weight")).count();
-    let mut worst = 0.0f32;
-    for (l, w) in moe.weights.iter().enumerate() {
-        for (name, t) in [("ffn_gate_exps", w[3].clone()), ("ffn_down_exps", w[5].clone().swap_dims(1, 2)), ("ffn_up_shexp", w[1].clone())] {
-            let got = back.read_tensor_f32(&format!("blk.{l}.{name}.weight")).unwrap();
-            let want = util::host(t);
-            for (x, y) in got.iter().zip(&want) {
-                worst = worst.max((x - y).abs() / y.abs().max(1e-3));
-            }
+    // Read back: every expert's gate/up rows dequantize to the split model's
+    // exactly (the source's own bytes), down within Q8_0 rounding.
+    let read = write::read(&back, &m, k).unwrap();
+    let (mut worst, mut exact) = (0.0f32, true);
+    for (w, r) in moe.weights.iter().zip(&read.weights) {
+        for i in [0, 1, 3, 4] {
+            exact &= util::host(w[i].clone()).iter().zip(util::host(r[i].clone())).all(|(a, b)| a.to_bits() == b.to_bits());
+        }
+        for i in [2, 5] {
+            let (a, b) = (util::host(w[i].clone()), util::host(r[i].clone()));
+            let top = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            worst = worst.max(a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max) / top);
         }
     }
+    assert!(exact, "gate/up rows read back differ from the split model's");
     let routers = back.tensors.iter().filter(|t| t.name.ends_with("ffn_gate_inp.weight")).count();
     // A reference for the loader: a fixed text's token ids and, at every
     // position, the split model's top 8 next tokens with their log-probabilities.
@@ -49,8 +55,8 @@ fn main() {
                 r
             })
             .collect();
-        let json = serde_json::json!({"ids": ids, "top8_next": rows, "note": "log-probabilities of the next token after each position, from the split model in f32 (converter), before the f16 write"});
+        let json = serde_json::json!({"ids": ids, "top8_next": rows, "note": "log-probabilities of the next token after each position, from the split model in f32 (converter), before the write (down parts Q8_0)"});
         std::fs::write(out.with_extension("reference.json"), serde_json::to_vec(&json).unwrap()).unwrap();
     }
-    println!("{}: {} tensors, {dense} dense feed-forward tensors, {routers} routers, worst relative error {worst:.4} (f16)", out.display(), back.tensors.len());
+    println!("{}: {} tensors, {dense} dense feed-forward tensors, {routers} routers, down worst error {worst:.4} of the largest down weight (Q8_0); gate/up exact; {} bytes against the source's {}", out.display(), back.tensors.len(), std::fs::metadata(out).unwrap().len(), std::fs::metadata(&a[1]).unwrap().len());
 }
