@@ -1710,6 +1710,8 @@ impl<M: crate::models::CausalLm> AutoModel for LmKnobs<'_, M> {
         self.id.clone()
     }
     fn run_sample(&self) -> Result<Output, String> {
+        // Timed as a request for the best token runs; judged on every logit.
+        let _best = crate::models::BestOnly::carry(!crate::flex::switches::judging());
         self.sample.run(self.model, &self.device)
     }
     fn run_affected(&self) -> Result<(), String> {
@@ -4775,6 +4777,33 @@ mod knob_tests {
         assert!(pool_priority_normal(0.100, 0.080));
         assert!(!pool_priority_normal(0.100, 0.099));
         assert!(!pool_priority_normal(0.080, 0.100));
+    }
+
+    /// The two-pass output layer is timed as a request for the best token
+    /// runs it and judged on the one pass's logits, which is what every
+    /// other choice made with it on is judged on too.
+    #[test]
+    fn a_two_pass_head_is_timed_and_never_judged_by() {
+        let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let device = crate::backend::cpu_device();
+        let mut toy = crate::onboard::toys::Toy::plain();
+        (toy.x.hidden, toy.x.table, toy.x.vocab) = (256, 256, 2048);
+        let stored = crate::disk::Stored::open_gguf(&toy.file(true), &device).unwrap();
+        let g = &stored.graph;
+        let sample = Arc::new(LmSample::new(vec![3, 1, 4], 4));
+        let m = LmKnobs::new(g, "two-pass-toy".into(), sample, device.clone(), Vec::new(), (Ledger::of("two-pass-toy", &device), ledger::KNOBS));
+        let same = |a: &Output, b: &Output| a.ppl_loss(b).is_none_or(|l| l == (0.0, 0.0)) && a.distance(b) == 0.0;
+        let base = m.run_sample().unwrap();
+        crate::flex::switches::two_pass_head_knob(&g.host).1(1);
+        assert!(same(&crate::flex::switches::judged(|| m.run_sample()).unwrap(), &base));
+        // Another test may be judging, which all of the process sees.
+        use crate::flex::switches::judging;
+        let timed = (0..100).find_map(|_| {
+            let free = !judging();
+            let out = m.run_sample().unwrap();
+            (free && !judging()).then_some(out)
+        });
+        assert!(timed.is_none_or(|t| !same(&t, &base)), "the race times two passes");
     }
 
     #[test]

@@ -25,7 +25,8 @@
 //!   setting 3 and are not offered: they moved the answers of a model with
 //!   outliers in its activations by 1.7 nats, and its perplexity got better.
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
-//!   or in two ([`crate::nn::kquant::coarse`]).
+//!   or in two ([`crate::nn::kquant::coarse`]) where the best token is all
+//!   that is read ([`crate::models::BestOnly`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
 //!   conv kernel.
 
@@ -151,7 +152,7 @@ impl Profile {
     pub fn set_draft_ways(&self, ways: Option<Arc<super::ways::Ways>>) {
         *self.draft_ways.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ways;
     }
-    /// Does the output layer run in two passes?
+    /// May the output layer run in two passes?
     #[must_use]
     pub fn two_pass_head(&self) -> bool {
         self.two_pass_head.load(Ordering::Relaxed)
@@ -351,7 +352,8 @@ pub fn gpu_share_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-prefill-gpu-share".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.gpu_share.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two.
+/// `host-head-two-pass` on `p`: 0 one pass over the file's blocks, 1 two
+/// where nothing but the best token is read.
 #[must_use]
 pub fn two_pass_head_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);

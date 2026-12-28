@@ -654,12 +654,14 @@ impl Graph {
             // So does the caller's device stream (a split graph has host
             // threads and runs on an accelerator).
             let all = crate::models::AllRows::active();
+            let best = crate::models::BestOnly::active();
             let stream = crate::home::current_stream();
             // And what may stop it, asked at every node.
             let ask = crate::init::asked();
             let on = |p: &rayon::ThreadPool, team: bool| {
                 p.install(|| {
                     let _rows = crate::models::AllRows::carry(all);
+                    let _best = crate::models::BestOnly::carry(best);
                     let run = || crate::init::asking(ask, || crate::home::on_stream(stream, f));
                     if team { crate::flex::team::scoped(run) } else { run() }
                 })
@@ -1475,6 +1477,7 @@ impl Graph {
             return crate::nn::framed_gpu::param(&p, rows, Some(n), None);
         }
         if self.host.two_pass_head()
+            && crate::models::BestOnly::active()
             && let Some(y) = self.head_param(head).and_then(|p| crate::nn::kquant::coarse::head(&p, &rows))
         {
             return y;
