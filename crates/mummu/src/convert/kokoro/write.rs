@@ -1,13 +1,16 @@
-//! Kokoro's experts written as a file (voice layout v1), and read back as
-//! a whole model for the check that every expert on equals the original.
+//! Kokoro's experts written as a file (voice layout v1, in the names the
+//! loader reads: `onboard::voice`), and read back as a whole model for the
+//! check that every expert on equals the original.
 //!
-//! The layout (see the design notes, "File layout for voice-model experts
-//! (v1)"): each expert site, named by its tensor prefix `P`, keeps its units
-//! in expert order, always-on units first (`_shexp`), then experts one after
-//! another at their true widths (`_exps`), `P.expert_feed_forward_lengths`
-//! their widths. The order is applied once to every tensor that indexes the
-//! units (the readers' columns, norms and residual streams they flow into),
-//! so no index table is needed and the model stays the same function.
+//! Each expert site, named by its tensor prefix `P`, keeps its units in
+//! expert order, experts one after another at their true widths (`_exps`,
+//! `P.expert_feed_forward_lengths`). The text encoder's feed-forward part
+//! (under `bert.` in a text model's names, keys under `kokoro.bert.`) keeps
+//! its always-on units as a shared expert (`_shexp`); elsewhere they are
+//! expert 0 and the router's bias keeps it chosen. The order is applied once
+//! to every tensor that indexes the units (the readers' columns, norms and
+//! residual streams they flow into), so no index table is needed and the
+//! model stays the same function.
 //!
 //! Sites with experts: ALBERT's feed-forward part (one set of weights at all
 //! 12 depths: one unit order, taken from the grouping of depth 0), each
@@ -166,7 +169,7 @@ fn plan(d: &Dict) -> Result<Vec<Site>, String> {
     // ALBERT's feed-forward part.
     let a = "bert.encoder.albert_layer_groups.0.albert_layers.0";
     sites.push(Site {
-        p: a.into(),
+        p: "bert.blk.0".into(),
         key: "bert.depth0.ffn".into(),
         rate: "token",
         act: "gelu_tanh",
@@ -216,7 +219,7 @@ fn plan(d: &Dict) -> Result<Vec<Site>, String> {
         };
         sites.extend(lstm(&format!("{te}.{}", 2 * k), "token", &readers, None)?);
     }
-    sites.extend(lstm("predictor.lstm", "token", &|_, _| Ok(vec![]), Some("predictor.duration_proj.linear_layer.weight"))?);
+    sites.extend(lstm("predictor.lstm", "token", &|dir, h| Ok(vec![("predictor.duration_proj.linear_layer.weight".into(), 1, dir * h)]), None)?);
     let shared_readers = |dir: usize, h: usize| -> Result<Vec<(String, usize, usize)>, String> {
         let mut o = Vec::new();
         block_input(d, "predictor.F0.0", dir * h, &mut o)?;
@@ -228,7 +231,7 @@ fn plan(d: &Dict) -> Result<Vec<Site>, String> {
     for i in 0..3 {
         let c = format!("text_encoder.cnn.{i}");
         let k = shape(d, &format!("{c}.0.weight"))?[2];
-        let mut other = Vec::new();
+        let mut other = vec![(format!("{c}.1.gamma"), 0, 0), (format!("{c}.1.beta"), 0, 0)];
         if i < 2 {
             other.push((format!("text_encoder.cnn.{}.0.weight", i + 1), 1, 0));
         } else {
@@ -240,7 +243,7 @@ fn plan(d: &Dict) -> Result<Vec<Site>, String> {
             key: format!("{c}.0"),
             rate: "token",
             act: "layer_norm,leaky_relu:0.2",
-            parts: vec![part("ffn_up_exps.weight", format!("{c}.0.weight"), 0, vec![0]), part("ffn_up_exps.bias", format!("{c}.0.bias"), 0, vec![0]), part("norm_exps.weight", format!("{c}.1.gamma"), 0, vec![0]), part("norm_exps.bias", format!("{c}.1.beta"), 0, vec![0])],
+            parts: vec![part("ffn_up_exps.weight", format!("{c}.0.weight"), 0, vec![0]), part("ffn_up_exps.bias", format!("{c}.0.bias"), 0, vec![0])],
             router_off: 0,
             down_bias: None,
             other,
@@ -431,6 +434,27 @@ pub fn permuted_dict(src_pth: &Path, group_bin: &Path) -> Result<Dict, String> {
     convert(src_pth, group_bin).map(|c| c.d)
 }
 
+/// Where the text encoder's tensors are in the file.
+const TEXT: &str = "bert.";
+
+/// The router bias that keeps a site's always-on units (its expert 0) chosen.
+const ALWAYS_BIAS: f32 = 100.0;
+
+/// A text-encoder tensor's name in the file: what the loader's importer
+/// (`onboard::hf::part`) calls it, under `bert.`; `None` for what it leaves
+/// out (the pooler).
+fn text_name(pth: &Path, n: &str, sh: &[usize], v: &[f32]) -> Result<Option<String>, String> {
+    let (sh2, v2) = (sh.to_vec(), v.to_vec());
+    let e = crate::pytorch::Entry {
+        name: n.to_string(),
+        shape: sh.to_vec(),
+        dtype: Some(crate::gguf::GgmlType::F32),
+        data: std::sync::Arc::new(move || Ok(burn::tensor::TensorData::new(v2.clone(), sh2.clone()))),
+    };
+    let f = crate::onboard::hf::part(pth, &crate::pytorch::StateDict { tensors: vec![e] }, Vec::new(), TEXT)?;
+    Ok(f.tensors.first().map(|t| format!("{TEXT}{}", t.name)))
+}
+
 fn shexp(out: &str) -> String {
     out.replace("_exps", "_shexp")
 }
@@ -448,21 +472,21 @@ pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), Str
     let mut meta: Vec<(String, GgufValue)> = vec![
         ("general.architecture".into(), GgufValue::Str("kokoro".into())),
         ("general.name".into(), GgufValue::Str("Kokoro-82M, experts every one on".into())),
-        ("kokoro.layout".into(), GgufValue::U32(1)),
-        ("kokoro.expert_count".into(), GgufValue::U32(experts as u32)),
-        ("kokoro.expert_used_count".into(), GgufValue::U32(experts as u32)),
-        ("kokoro.expert_weights_norm".into(), GgufValue::Bool(false)),
-        ("kokoro.expert_gating_func".into(), GgufValue::U32(1)),
-        ("kokoro.expert_route_block".into(), GgufValue::U32(1)),
-        ("kokoro.expert_shared_count".into(), GgufValue::U32(1)),
-        ("kokoro.sites".into(), GgufValue::Array(sites.iter().map(|s| GgufValue::Str(s.p.clone())).collect())),
+        ("convert.layout".into(), GgufValue::U32(1)),
+        ("convert.sites".into(), GgufValue::Array(sites.iter().map(|s| GgufValue::Str(s.p.clone())).collect())),
     ];
     for (s, (_, core, widths)) in sites.iter().zip(&orders) {
+        // Only the text encoder's feed-forward part has a shared expert in
+        // the loader's names; elsewhere the always-on units are expert 0,
+        // which the router's bias keeps chosen.
+        let text = s.p.starts_with(TEXT);
+        let always = !text && *core > 0;
+        let (core, widths): (usize, Vec<usize>) = if text || *core == 0 { (*core, widths.clone()) } else { (0, std::iter::once(*core).chain(widths.iter().copied()).collect()) };
         let units = core + widths.iter().sum::<usize>();
         let mut parts_meta = Vec::new();
         for p in &s.parts {
             let (ss, v) = d.get(&p.src).ok_or_else(|| format!("missing tensor `{}`", p.src))?;
-            for (name, from, n) in [(shexp(p.out), 0, *core), (p.out.to_string(), *core, units - core)] {
+            for (name, from, n) in [(shexp(p.out), 0, core), (p.out.to_string(), core, units - core)] {
                 if n == 0 {
                     continue;
                 }
@@ -486,11 +510,13 @@ pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), Str
             let offs = p.offs.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",");
             parts_meta.push(GgufValue::Str(format!("{}|{}|{}|{offs}|{dims}", p.out, p.src, p.axis)));
         }
+        let kp = if text { "kokoro.bert".to_string() } else { s.p.clone() };
+        let k = |x: &str| format!("{kp}.{x}");
         if let Some(b) = &s.down_bias {
             let (bs, bv) = d.get(b).ok_or_else(|| format!("missing tensor `{b}`"))?;
             tensors.push(f32_out(format!("{}.ffn_down.bias", s.p), bs, bv));
             used.insert(b.clone());
-            meta.push((format!("{}.ffn_down.bias_of", s.p), GgufValue::Str(b.clone())));
+            meta.push((format!("convert.{}.ffn_down.bias_of", s.p), GgufValue::Str(b.clone())));
         }
         // The router: 0.01 × each expert's mean input row (summed over a conv's taps), near-uniform.
         let up = &s.parts[0];
@@ -498,35 +524,60 @@ pub fn write(src_pth: &Path, group_bin: &Path, out_dir: &Path) -> Result<(), Str
         let per = uv.len() / us[0];
         let inp = us[1];
         let taps = per / inp;
-        let mut r = vec![0.0f32; experts * inp];
+        let e = widths.len();
+        let mut r = vec![0.0f32; e * inp];
         let mut at = up.offs[s.router_off] + core;
-        for (e, &w) in widths.iter().enumerate() {
+        for (j, &w) in widths.iter().enumerate() {
             for u in at..at + w {
                 for c in 0..inp {
                     let row: f32 = uv[u * per + c * taps..u * per + (c + 1) * taps].iter().sum();
-                    r[e * inp + c] += 0.01 * row / w as f32;
+                    r[j * inp + c] += 0.01 * row / w as f32;
                 }
             }
             at += w;
         }
-        tensors.push(f32_out(format!("{}.ffn_gate_inp.weight", s.p), &[experts, inp], &r));
-        let k = |x: &str| format!("{}.{x}", s.p);
+        tensors.push(f32_out(format!("{}.ffn_gate_inp.weight", s.p), &[e, inp], &r));
+        if always {
+            let mut b = vec![0.0f32; e];
+            b[0] = ALWAYS_BIAS;
+            tensors.push(f32_out(format!("{}.ffn_gate_inp.bias", s.p), &[e], &b));
+        }
         meta.extend([
             (k("expert_feed_forward_lengths"), GgufValue::Array(widths.iter().map(|&w| GgufValue::U32(w as u32)).collect())),
-            (k("expert_shared_feed_forward_length"), GgufValue::U32(*core as u32)),
-            (k("rate"), GgufValue::Str(s.rate.into())),
-            (k("route_reads"), GgufValue::Str(format!("{}.{}", s.p, up.out))),
-            (k("activation"), GgufValue::Str(s.act.into())),
-            (k("parts"), GgufValue::Array(parts_meta)),
+            (k("expert_count"), GgufValue::U32(e as u32)),
+            (k("expert_used_count"), GgufValue::U32(e as u32)),
+            (format!("convert.{}.parts", s.p), GgufValue::Array(parts_meta)),
         ]);
-        meta.extend(s.meta.iter().map(|(n, v)| (k(n), v.clone())));
+        if text {
+            if core > 0 {
+                meta.push((k("expert_shared_feed_forward_length"), GgufValue::U32(core as u32)));
+            }
+        } else {
+            meta.extend([
+                (k("rate"), GgufValue::Str(s.rate.into())),
+                (k("route_reads"), GgufValue::Str(format!("{}.{}", s.p, up.out))),
+                (k("activation"), GgufValue::Str(s.act.into())),
+                (k("always_on_expert"), GgufValue::Bool(always)),
+            ]);
+            meta.extend(s.meta.iter().map(|(n, v)| (k(n), v.clone())));
+        }
     }
+    // The text encoder's other tensors in a text model's names (as the loader's
+    // own importer names them), the rest under the checkpoint's names.
     let mut rest: Vec<&String> = d.keys().filter(|k| !used.contains(*k)).collect();
     rest.sort();
+    let mut names = Vec::new();
     for n in rest {
-        let (s, v) = &d[n];
-        tensors.push(f32_out(n.clone(), s, v));
+        let (sh, v) = &d[n];
+        if n.starts_with(TEXT) {
+            let Some(g) = text_name(src_pth, n, sh, v)? else { continue };
+            names.push(GgufValue::Str(format!("{g}|{n}")));
+            tensors.push(f32_out(g, sh, v));
+        } else {
+            tensors.push(f32_out(n.clone(), sh, v));
+        }
     }
+    meta.push(("convert.bert.names".into(), GgufValue::Array(names)));
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
     emit(&meta, &tensors, 32, &out_dir.join("model.gguf"))?;
     if let Some(cfg) = src_pth.parent().map(|p| p.join("config.json")).filter(|p| p.is_file()) {
@@ -547,17 +598,18 @@ pub fn dense_from_file(dir: &Path) -> Result<Dict, String> {
         let t = f.tensor(n).ok_or_else(|| format!("missing tensor `{n}`"))?;
         Ok((t.dims.iter().rev().map(|&x| x as usize).collect(), f.read_tensor_f32(n).map_err(|e| e.to_string())?))
     };
-    if f.get("kokoro.layout").and_then(GgufValue::as_u64) != Some(1) {
+    if f.get("convert.layout").and_then(GgufValue::as_u64) != Some(1) {
         return Err("not a Kokoro file of voice layout v1".into());
     }
-    let sites: Vec<String> = f.get("kokoro.sites").and_then(GgufValue::as_array).ok_or("no kokoro.sites")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+    let sites: Vec<String> = f.get("convert.sites").and_then(GgufValue::as_array).ok_or("no convert.sites")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
     let mut d = Dict::new();
     let mut made: HashSet<String> = HashSet::new();
     for p in &sites {
-        let g = |k: &str| f.get(&format!("{p}.{k}"));
-        let core = g("expert_shared_feed_forward_length").and_then(GgufValue::as_u64).ok_or("no shared length")? as usize;
+        let kp = if p.starts_with(TEXT) { "kokoro.bert" } else { p.as_str() };
+        let g = |k: &str| f.get(&format!("{kp}.{k}"));
+        let core = g("expert_shared_feed_forward_length").and_then(GgufValue::as_u64).unwrap_or(0) as usize;
         let routed: usize = g("expert_feed_forward_lengths").and_then(GgufValue::as_array).ok_or("no lengths")?.iter().filter_map(GgufValue::as_u64).sum::<u64>() as usize;
-        for spec in g("parts").and_then(GgufValue::as_array).ok_or("no parts")? {
+        for spec in f.get(&format!("convert.{p}.parts")).and_then(GgufValue::as_array).ok_or("no parts")? {
             let spec = spec.as_str().ok_or("part")?;
             let q: Vec<&str> = spec.split('|').collect();
             let [out, src, axis, offs, dims] = q[..] else { return Err(format!("{p}: part `{spec}`")) };
@@ -581,15 +633,18 @@ pub fn dense_from_file(dir: &Path) -> Result<Dict, String> {
             }
         }
         made.insert(format!("{p}.ffn_gate_inp.weight"));
-        if let Some(b) = g("ffn_down.bias_of").and_then(GgufValue::as_str) {
+        made.insert(format!("{p}.ffn_gate_inp.bias"));
+        if let Some(b) = f.get(&format!("convert.{p}.ffn_down.bias_of")).and_then(GgufValue::as_str) {
             let n = format!("{p}.ffn_down.bias");
             d.insert(b.to_string(), read(&n)?);
             made.insert(n);
         }
     }
+    // The text encoder's tensors back under the checkpoint's names.
+    let back: HashMap<String, String> = f.get("convert.bert.names").and_then(GgufValue::as_array).unwrap_or(&[]).iter().filter_map(|v| v.as_str()?.split_once('|').map(|(a, b)| (a.to_string(), b.to_string()))).collect();
     for t in &f.tensors {
         if !made.contains(&t.name) {
-            d.insert(t.name.clone(), read(&t.name)?);
+            d.insert(back.get(&t.name).cloned().unwrap_or_else(|| t.name.clone()), read(&t.name)?);
         }
     }
     // The LSTMs' biases were summed into `bias_ih`.

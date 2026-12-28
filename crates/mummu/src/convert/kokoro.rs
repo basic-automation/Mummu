@@ -1169,10 +1169,17 @@ impl Kokoro {
         t
     }
 
-    /// The sites a conversion splits: all but the output heads (under 32 units).
+    /// The sites a conversion splits, whatever their width: all but the
+    /// output heads read as values (`F0_proj`, `N_proj`, `conv_post`) and
+    /// the decoder's pitch and energy convs when they make one channel
+    /// (`F0_conv`, `N_conv`), as the loader takes them.
     #[must_use]
     pub fn traced_sites(&self) -> Vec<usize> {
-        (0..self.sites.len()).filter(|&s| self.sites[s].units >= 32).collect()
+        let head = |s: &SiteInfo| {
+            let n = s.name.as_str();
+            ["predictor.F0_proj", "predictor.N_proj", "decoder.generator.conv_post"].contains(&n) || (["decoder.F0_conv", "decoder.N_conv"].contains(&n) && s.units == 1)
+        };
+        (0..self.sites.len()).filter(|&s| !head(&self.sites[s])).collect()
     }
 
     /// The activation of each of [`Self::traced_sites`] as the angles see it:
