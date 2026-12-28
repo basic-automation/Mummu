@@ -353,18 +353,22 @@ async fn what_is_not_supported_is_listed_with_its_reason_and_answers_with_it() {
 }
 
 /// A dense model is never served: neither found in the folder nor put under a
-/// name of the catalogue's, nor called a mixture by its header, nor cut into
-/// experts that all run; and the client is told why.
+/// name of the catalogue's, nor called a mixture by its header; and the
+/// client is told why. A mixture whose router runs every expert is one (no
+/// limit on how many run, user 2026-12-27): it is listed to run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dense_model_is_listed_as_refused_and_never_answers() {
     let f = Folder::new("dense").await;
     let of = |dense, top_k| Make { dense, top_k, ..Make::seeded(1) }.model(ARCH, Some(TEMPLATE));
-    let names = ["olmoe-1b-7b-0125-instruct-q4km", "whole", "claims", "every"];
-    names.iter().zip([of(true, 0), of(true, 0), of(true, 2), of(false, 4)]).for_each(|(n, bytes)| f.put(n, &bytes));
+    let names = ["olmoe-1b-7b-0125-instruct-q4km", "whole", "claims"];
+    names.iter().zip([of(true, 0), of(true, 0), of(true, 2)]).for_each(|(n, bytes)| f.put(n, &bytes));
+    f.put("every", &of(false, 4));
     let loads = test_support::loads();
     let why = "must be converted to a mixture of experts first";
     let (_, listed) = native("/api/models", None).await;
     let listed: Value = serde_json::from_str(&listed).expect("json");
+    assert!(listed["models"].as_array().is_some_and(|m| m.iter().any(|m| m["name"] == "every")), "every expert on is listed to run: {listed}");
+    assert!(!listed["refused"].as_array().is_some_and(|r| r.iter().any(|r| r["name"] == "every")), "{listed}");
     for name in names {
         let said = listed["refused"].as_array().and_then(|r| r.iter().find(|r| r["name"] == name)).unwrap_or_else(|| panic!("{name} in {listed}"));
         assert!(said["reason"].as_str().is_some_and(|r| r.contains(why)), "{listed}");
