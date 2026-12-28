@@ -244,6 +244,7 @@ mod tests {
     /// error rate over all their words; `MUMMU_WHISPER_WANT_WER` (percent),
     /// when set, is what it must be within `MUMMU_WHISPER_WITHIN` (default
     /// 0.1) points of. `MUMMU_WHISPER_DEVICE=cuda` runs the rest on the card.
+    /// Loads as floats (nothing packed) unless `MUMMU_WHISPER_AS_STORED` is set.
     #[test]
     #[ignore = "needs a converted Whisper and LibriSpeech clips"]
     fn a_converted_whisper_transcribes_as_the_whole_model() {
@@ -258,9 +259,13 @@ mod tests {
             Ok("cpu") | Err(_) => crate::backend::cpu_device(),
             Ok(other) => panic!("MUMMU_WHISPER_DEVICE {other}: cpu or cuda"),
         };
+        // As floats unless MUMMU_WHISPER_AS_STORED: nothing is packed, so no
+        // quantized host shortcut (host-vnni-limit, host-twin-gemv) runs.
+        let floats = std::env::var_os("MUMMU_WHISPER_AS_STORED").is_none();
         let t0 = std::time::Instant::now();
-        let w = Whisper::load(&dir, &device).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        eprintln!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
+        let load = || Whisper::load(&dir, &device).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        let w = if floats { crate::import::with_float_load(load) } else { load() };
+        eprintln!("loaded {} in {:.1} s", if floats { "as floats" } else { "as stored" }, t0.elapsed().as_secs_f64());
         let all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
         let mut seen = std::collections::HashSet::new();
         let (mut errors, mut words, mut clips) = (0f64, 0usize, 0usize);
