@@ -154,12 +154,16 @@ fn down_q8(hidden: usize, parts: &[(usize, Vec<f32>)]) -> (u64, Vec<u8>) {
 /// same types, the router f32.
 ///
 /// # Errors
-/// The source cannot be read (a split source is refused), the split
-/// model's gate or up parts are not the source's rows, or `out` cannot be
-/// written.
+/// The source cannot be read (a split source is refused), `out` already
+/// exists (a new version takes a new name), the split model's gate or up
+/// parts are not the source's rows, or `out` cannot be written.
 pub fn write(src: &GgufFile, moe: &Moe, group: &[Vec<i32>], act: super::teacher::Act, out: &Path) -> Result<(), String> {
     if !src.shards.is_empty() {
         return Err("a split source file is not supported here".into());
+    }
+    // Never in place: another job may be reading the file under that name.
+    if out.exists() {
+        return Err(format!("{} exists: write each version under a new name", out.display()));
     }
     if group.len() != moe.weights.len() {
         return Err(format!("{} layers of grouping for {} layers of experts", group.len(), moe.weights.len()));
@@ -570,6 +574,8 @@ mod tests {
         moe.k = 2;
         moe.rescale_from(4);
         moe.routers = vec![crate::convert::util::tensor((0..4 * 256).map(|_| (rng.next() % 2001) as f32 / 1000.0 - 1.0).collect(), [4, 256], &dev); 2];
+        assert!(write(&src, &moe, &group, m.act, &out).unwrap_err().contains("new name"), "a file is never replaced");
+        let out = root.join("v3-two.gguf");
         write(&src, &moe, &group, m.act, &out).unwrap();
         let back = GgufFile::open(&out).unwrap();
         let read = super::read(&back, &m, 2).unwrap();
