@@ -841,6 +841,41 @@ pub(crate) mod tests {
     }
 
     /// Widths that the matrices do not have are refused.
+    /// Experts of floats as one product against each by itself: they add the
+    /// same numbers in another order, so both are as far from the exact sums
+    /// as f32 is, and no further from each other. The size of the text
+    /// encoder's layer in Kokoro, whose vocoder amplifies what is lost here.
+    #[test]
+    fn one_range_rounds_as_its_experts_do() {
+        let widths = [8, 192, 18, 32, 96, 96, 128, 64, 34, 48, 384, 48, 544, 2, 48, 24];
+        let (hidden, units, rows) = (768, widths.iter().sum(), 24);
+        let ((up, vu), (down, vd)) = (made(Stored::F32, units, hidden, 5), made(Stored::F32, hidden, units, 6));
+        let row = PackedRow::new(None, up, None, down, &widths, 1, Activation::Gelu).unwrap();
+        let x = input(rows * hidden / HIDDEN);
+        let all = ((0..).take(rows).collect(), vec![1f32; rows]);
+        let one = row.run(&x, rows, &(0..16).map(|e| (e, &all)).collect::<Vec<_>>());
+        let mut alone = vec![0f32; rows * hidden];
+        for e in 0..16 {
+            alone.iter_mut().zip(row.run(&x, rows, &[(e, &all)])).for_each(|(s, v)| *s += v);
+        }
+        // The layer in f64, on the activation the kernels have.
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
+        let exact: Vec<f64> = x
+            .chunks_exact(hidden)
+            .flat_map(|x| {
+                #[allow(clippy::cast_possible_truncation)]
+                let mid: Vec<f32> = vu.chunks_exact(hidden).map(|w| dot(x, w) as f32).collect();
+                let mid = row.fire(None, mid, &(0..units));
+                vd.chunks_exact(units).map(|w| dot(&mid, w)).collect::<Vec<_>>()
+            })
+            .collect();
+        let size = exact.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let off = |a: &[f32], b: &dyn Fn(usize) -> f64| (a.iter().enumerate().map(|(i, v)| (f64::from(*v) - b(i)).powi(2)).sum::<f64>()).sqrt() / size;
+        let (a, b, ab) = (off(&one, &|i| exact[i]), off(&alone, &|i| exact[i]), off(&one, &|i| f64::from(alone[i])));
+        println!("off the exact sums: one product {a:.1e}, one by one {b:.1e}; from each other {ab:.1e}");
+        assert!(a < 2e-6 && b < 2e-6 && ab < 2e-6, "{a:.1e} {b:.1e} {ab:.1e}: more than rounding");
+    }
+
     /// One token through a layer of 16 experts and an always-on part, all on:
     /// the two apart, both in one step, and the same units as one range.
     #[test]

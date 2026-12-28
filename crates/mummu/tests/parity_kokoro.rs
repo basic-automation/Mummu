@@ -241,9 +241,13 @@ fn kokoro_matches_pytorch_fp32() {
 /// with each expert on its own ([`mummu::nn::set_experts_only`]). A conv's
 /// experts are views run by the layer's own grouped executor; the text
 /// encoder's feed-forward experts are summed, one by one instead of in one
-/// product, which adds the floats in another order. So the two speak with
-/// the same durations and samples within 100 dB of each other (rounding),
-/// not bit for bit.
+/// product, which adds the floats in another order: a layer's outputs move by
+/// 3 to 7 parts in ten million (`one_range_rounds_as_its_experts_do` holds
+/// that bar, where the rounding is made). The vocoder makes far more of it.
+/// Measured 2026-12-28 on the three sentences: one product against one by one
+/// 42.0, 32.3 and 42.4 dB; one by one against the same added in reverse, so
+/// rounding and nothing else, 42.4, 37.2 and 35.3 dB. The bar is 4 dB under
+/// the least of the six: what moves the sound more is no rounding.
 #[test]
 #[ignore = "needs the converted Kokoro file + golden files"]
 fn kokoro_experts_alone_match_grouped() {
@@ -272,6 +276,6 @@ fn kokoro_experts_alone_match_grouped() {
         assert_eq!(a.durations, b.durations, "sentence {i}: durations");
         let (sa, sb, sab) = (snr(&a.pcm, &want), snr(&b.pcm, &want), snr(&b.pcm, &a.pcm));
         println!("sentence {i}: vs reference: grouped {sa:.1} dB, experts alone {sb:.1} dB; experts vs grouped {sab:.1} dB");
-        assert!(sab >= 100.0, "sentence {i}: experts alone ({sb:.1} dB) vs grouped ({sa:.1} dB): {sab:.1} dB apart, more than rounding");
+        assert!(sab >= 28.0, "sentence {i}: experts alone ({sb:.1} dB) vs grouped ({sa:.1} dB): {sab:.1} dB apart, more than rounding");
     }
 }
