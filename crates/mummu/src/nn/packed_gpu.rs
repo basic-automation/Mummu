@@ -240,9 +240,8 @@ impl PackedBank {
         &self.row
     }
 
-    /// Can experts change places in it: are all its weights blocks?
-    #[must_use]
-    pub fn exchanges(&self) -> bool {
+    /// Are all its weights blocks?
+    fn all_blocks(&self) -> bool {
         self.gate.iter().chain([&self.up, &self.down]).all(|h| h.blocks().is_some())
     }
 
@@ -262,28 +261,40 @@ impl PackedBank {
     /// meanwhile; `done` gets what to wait for.
     ///
     /// # Errors
-    /// It does not fit, or the weights are not blocks.
+    /// It does not fit.
     pub(super) fn write(&self, e: usize, slot: usize, done: &mut Vec<Tensor<1>>) -> Result<(), String> {
-        if !self.fits(slot, e) || !self.exchanges() {
+        if !self.fits(slot, e) {
             return Err(format!("expert {e} does not fit slot {slot}"));
         }
         let (at, n) = (self.slots[slot].0, columns(&self.row, e));
-        let words = |m: &Mat, by_row: bool, out: usize, inp: usize| -> Result<Tensor<2, Int>, String> {
-            let Mat::Blocks(w) = m else { return Err("not blocks".into()) };
-            let w = KQuantWeight::new(w.kind, out, inp, laid(&self.row, m, &[e], by_row)).ok_or("not whole blocks")?;
-            Ok(super::kquant_gpu::words_on(&w, &self.device))
-        };
         let hidden = self.row.up.inp();
+        let put = |held: &Held, m: &Mat, by_row: bool| -> Result<Tensor<1>, String> {
+            let [out, inp] = if by_row { [n, hidden] } else { [m.out(), n] };
+            let bytes = laid(&self.row, m, &[e], by_row);
+            match (held, m) {
+                (Held::Blocks(site), Mat::Blocks(w)) => {
+                    let (into, code, ..) = site.gpu_native().ok_or("not as stored")?.parts();
+                    let new = super::kquant_gpu::words_on(&KQuantWeight::new(w.kind, out, inp, bytes).ok_or("not whole blocks")?, &self.device);
+                    if by_row {
+                        return Ok(super::kquant_gpu::write_rows(&into, new, at));
+                    }
+                    let first = at / super::kquant_gpu::block_values(code) * super::kquant_gpu::block_words(code);
+                    Ok(Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_write_cols(into.into_dispatch(), new.into_dispatch(), first)))
+                }
+                (Held::Floats(into), Mat::Floats(w)) => {
+                    let new = Tensor::<2>::from_data(TensorData::from_bytes_vec(bytes, [out, inp], w.dtype), (&self.device, w.dtype));
+                    Ok(write_floats(into, new, if by_row { [at, 0] } else { [0, at] }))
+                }
+                _ => Err("not as stored".into()),
+            }
+        };
         for (held, m) in self.gate.iter().zip(&self.row.gate).chain([(&self.up, &self.row.up)]) {
-            done.push(super::kquant_gpu::write_rows(&held.blocks().ok_or("not blocks")?.parts().0, words(m, true, n, hidden)?, at));
+            done.push(put(held, m, true)?);
         }
-        let (into, code, out, _) = self.down.blocks().ok_or("not blocks")?.parts();
-        let new = words(&self.row.down, false, out, n)?;
-        let first = at / super::kquant_gpu::block_values(code) * super::kquant_gpu::block_words(code);
-        done.push(Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_write_cols(into.into_dispatch(), new.into_dispatch(), first)));
+        done.push(put(&self.down, &self.row.down, false)?);
         if let (Some(b), Some(v)) = (&self.bias, &self.row.bias) {
             let new = Tensor::<2>::from_data(TensorData::new(laid_bias(&self.row, v, &[e]), [1, n]), (&self.device, DType::F32));
-            done.push(Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_write_floats(b.clone().into_dispatch(), new.into_dispatch(), at)));
+            done.push(write_floats(b, new, [0, at]));
         }
         Ok(())
     }
@@ -346,7 +357,7 @@ impl PackedBank {
     fn level(&self, m: usize) -> u32 {
         use crate::flex::switches;
         let level = if m > 1 && switches::half_prefill_on() && !super::refarith::enabled() { u32::from(switches::lossy_prefill()) } else { 0 };
-        if level > 0 && self.gate.is_some() && self.exchanges() && super::kquant_gpu::gates(self.row.act) && super::tile_gpu::supported(&self.device) { level } else { 0 }
+        if level > 0 && self.gate.is_some() && self.all_blocks() && super::kquant_gpu::gates(self.row.act) && super::tile_gpu::supported(&self.device) { level } else { 0 }
     }
 
     /// The three products apart, exact where their routes are.
@@ -387,6 +398,11 @@ impl PackedBank {
             cores,
         )))
     }
+}
+
+/// [`PackedOps::packed_write_floats`].
+fn write_floats(into: &Tensor<2>, new: Tensor<2>, at: [usize; 2]) -> Tensor<1> {
+    Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_write_floats(into.clone().into_dispatch(), new.into_dispatch(), at))
 }
 
 /// [`PackedBank::owner`] of a bank whose experts are where `slot_of` says.
@@ -495,8 +511,9 @@ pub trait PackedOps: Backend {
     /// Write `new [rows, n]` over columns `at..at + n` of `into`, in its own
     /// buffer; done once the scalar has been waited for.
     fn packed_write_cols(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self>;
-    /// The same for f32.
-    fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: usize) -> FloatTensor<Self>;
+    /// The same for f32, f16 and bf16 in their own type, from row `at[0]` and
+    /// column `at[1]` on.
+    fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self>;
 }
 
 #[cfg(feature = "cuda")]
@@ -600,12 +617,12 @@ mod cube_impl {
     }
 
     #[cube(launch)]
-    fn write_cols_kernel<N: Numeric>(into: &mut Tensor<N>, new: &Tensor<N>, done: &mut Tensor<f32>, at: u32) {
+    fn write_at_kernel<N: Numeric>(into: &mut Tensor<N>, new: &Tensor<N>, done: &mut Tensor<f32>, row: u32, col: u32) {
         let cols = new.shape(1);
         let i = ABSOLUTE_POS;
         if i < new.shape(0) * cols {
             let (r, c) = (i / cols, i % cols);
-            let to = r * into.stride(0) + usize::cast_from(at) + c;
+            let to = (usize::cast_from(row) + r) * into.stride(0) + usize::cast_from(col) + c;
             into[to] = new[r * new.stride(0) + c];
         }
         if i == 0 {
@@ -613,14 +630,14 @@ mod cube_impl {
         }
     }
 
-    fn write_cols<N: Numeric, R: CubeRuntime>(into: CubeTensor<R>, new: CubeTensor<R>, at: usize) -> CubeTensor<R> {
+    fn write_at<N: Numeric, R: CubeRuntime>(into: CubeTensor<R>, new: CubeTensor<R>, [row, col]: [usize; 2]) -> CubeTensor<R> {
         let client = into.client.clone();
         let done = empty_device_dtype(client.clone(), into.device.clone(), Shape::new([1]), DType::F32);
         let [rows, cols] = new.meta.shape().dims::<2>();
         let [have, wide] = into.meta.shape().dims::<2>();
-        assert!(rows <= have && at + cols <= wide, "{cols} columns at {at} of {wide}");
+        assert!(row + rows <= have && col + cols <= wide, "[{rows}, {cols}] at [{row}, {col}] of [{have}, {wide}]");
         let small = |n: usize| u32::try_from(n).expect("words fit u32");
-        write_cols_kernel::launch::<N, R>(&client, CubeCount::Static(small((rows * cols).div_ceil(256)), 1, 1), CubeDim::new_1d(256), into.into_tensor_arg(), new.into_tensor_arg(), done.clone().into_tensor_arg(), small(at));
+        write_at_kernel::launch::<N, R>(&client, CubeCount::Static(small((rows * cols).div_ceil(256)), 1, 1), CubeDim::new_1d(256), into.into_tensor_arg(), new.into_tensor_arg(), done.clone().into_tensor_arg(), small(row), small(col));
         done
     }
 
@@ -672,11 +689,17 @@ mod cube_impl {
         }
 
         fn packed_write_cols(into: IntTensor<Self>, new: IntTensor<Self>, at: usize) -> FloatTensor<Self> {
-            write_cols::<u32, R>(into, new, at)
+            write_at::<u32, R>(into, new, [0, at])
         }
 
-        fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: usize) -> FloatTensor<Self> {
-            write_cols::<f32, R>(into, new, at)
+        fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self> {
+            assert_eq!(into.dtype, new.dtype, "written as it is stored");
+            match into.dtype {
+                DType::F16 => write_at::<f16, R>(into, new, at),
+                DType::BF16 => write_at::<half::bf16, R>(into, new, at),
+                DType::F32 => write_at::<f32, R>(into, new, at),
+                other => panic!("{other:?} is no stored float"),
+            }
         }
     }
 }
@@ -700,7 +723,7 @@ mod fusion_impl {
         Half,
         Row,
         Cols { at: usize },
-        Floats { at: usize },
+        Floats { at: [usize; 2] },
     }
 
     #[derive(Clone, Debug)]
@@ -775,7 +798,7 @@ mod fusion_impl {
             register::<B>(&client, "mummu_packed_write_cols", &[into.into_ir(), new.into_ir()], Shape::new([1]), What::Cols { at })
         }
 
-        fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: usize) -> FloatTensor<Self> {
+        fn packed_write_floats(into: FloatTensor<Self>, new: FloatTensor<Self>, at: [usize; 2]) -> FloatTensor<Self> {
             let client = into.client.clone();
             register::<B>(&client, "mummu_packed_write_floats", &[into.into_ir(), new.into_ir()], Shape::new([1]), What::Floats { at })
         }

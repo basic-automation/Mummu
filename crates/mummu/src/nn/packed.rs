@@ -1248,7 +1248,6 @@ pub(crate) mod tests {
                 }
                 let mut c = Case::new(mix, gated, act);
                 let pool = c.pool();
-                let blocks = mix.iter().all(|m| matches!(m, Stored::Blocks(_)));
                 let limit = if mix.iter().any(|m| matches!(m, Stored::Blocks(_))) { 3e-2 } else { 2e-3 };
                 let check = |what: &str| {
                     for rows in [1, 40] {
@@ -1267,18 +1266,16 @@ pub(crate) mod tests {
                 check("whole");
                 pool.set_resident(0, &[4, 0, 2], &gpu).unwrap();
                 check("three of seven");
-                if blocks {
-                    // Into the places of wider ones, and not of narrower.
-                    assert!(pool.exchange(0, &[1, 2, 5]).is_some());
-                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 5]);
-                    check("after an exchange");
-                    let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 5, into: 3 }]);
-                    assert!(lost.is_empty() && sent.is_some());
-                    check("with one on its way");
-                    assert!(pool.exchange_later(sent, &[]).1.is_none());
-                    assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
-                    check("all landed");
-                }
+                // Into the places of wider ones, and not of narrower.
+                assert!(pool.exchange(0, &[1, 2, 5]).is_some());
+                assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 5]);
+                check("after an exchange");
+                let (lost, sent) = pool.exchange_later(None, &[crate::nn::fresh::Swap { row: 0, out: 5, into: 3 }]);
+                assert!(lost.is_empty() && sent.is_some());
+                check("with one on its way");
+                assert!(pool.exchange_later(sent, &[]).1.is_none());
+                assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
+                check("all landed");
             }
         }
     }
