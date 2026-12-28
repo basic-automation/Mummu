@@ -114,6 +114,116 @@ simd! {
     }
 }
 
+/// `x · w`, `w` one row of f16 or, `brain`, bf16 as stored: read, made f32
+/// and multiplied in registers. `None` without a kernel for this processor.
+pub(super) fn half_dot(x: &[f32], w: &[u8], brain: bool) -> Option<f32> {
+    assert_eq!(w.len(), 2 * x.len(), "a row's length");
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx512f") && std::arch::is_x86_feature_detected!("avx512bw") {
+            // SAFETY: just detected; the lengths agree.
+            return Some(unsafe { if brain { half_dot_avx512::<true>(x, w) } else { half_dot_avx512::<false>(x, w) } });
+        }
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && std::arch::is_x86_feature_detected!("f16c") {
+            // SAFETY: as above.
+            return Some(unsafe { if brain { half_dot_avx2::<true>(x, w) } else { half_dot_avx2::<false>(x, w) } });
+        }
+        None
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: NEON is in every aarch64; the lengths agree.
+    return Some(unsafe { if brain { half_dot_neon::<true>(x, w) } else { half_dot_neon::<false>(x, w) } });
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = brain;
+        None
+    }
+}
+
+/// The values from `at` on, which fill no register.
+fn half_tail(x: &[f32], w: &[u8], at: usize, brain: bool) -> f32 {
+    let one = |b: &[u8; 2]| if brain { half::bf16::from_le_bytes(*b).to_f32() } else { half::f16::from_le_bytes(*b).to_f32() };
+    x[at..].iter().zip(w[2 * at..].as_chunks::<2>().0).map(|(x, w)| x * one(w)).sum()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn half_dot_avx512<const BRAIN: bool>(x: &[f32], w: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let whole = x.len() / 64 * 64;
+    let mut s = [_mm512_setzero_ps(); 4];
+    let mut i = 0;
+    while i < whole {
+        #[allow(clippy::needless_range_loop)]
+        for j in 0..4 {
+            // SAFETY: values `i + 16j..` and sixteen on are inside both.
+            unsafe {
+                let h = _mm256_loadu_si256(w.as_ptr().add(2 * (i + 16 * j)).cast());
+                let v = if BRAIN { _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(h))) } else { _mm512_cvtph_ps(h) };
+                s[j] = _mm512_fmadd_ps(v, _mm512_loadu_ps(x.as_ptr().add(i + 16 * j)), s[j]);
+            }
+        }
+        i += 64;
+    }
+    _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s[0], s[1]), _mm512_add_ps(s[2], s[3]))) + half_tail(x, w, whole, BRAIN)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn half_dot_avx2<const BRAIN: bool>(x: &[f32], w: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let whole = x.len() / 64 * 64;
+    let mut s = [_mm256_setzero_ps(); 8];
+    let mut i = 0;
+    while i < whole {
+        #[allow(clippy::needless_range_loop)]
+        for j in 0..8 {
+            // SAFETY: values `i + 8j..` and eight on are inside both.
+            unsafe {
+                let h = _mm_loadu_si128(w.as_ptr().add(2 * (i + 8 * j)).cast());
+                let v = if BRAIN { _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(h))) } else { _mm256_cvtph_ps(h) };
+                s[j] = _mm256_fmadd_ps(v, _mm256_loadu_ps(x.as_ptr().add(i + 8 * j)), s[j]);
+            }
+        }
+        i += 64;
+    }
+    let mut all = [0f32; 8];
+    let sum = s.into_iter().reduce(|a, b| _mm256_add_ps(a, b)).expect("eight");
+    // SAFETY: eight floats.
+    unsafe { _mm256_storeu_ps(all.as_mut_ptr(), sum) };
+    all.iter().sum::<f32>() + half_tail(x, w, whole, BRAIN)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn half_dot_neon<const BRAIN: bool>(x: &[f32], w: &[u8]) -> f32 {
+    use std::arch::aarch64::*;
+    let whole = x.len() / 32 * 32;
+    // SAFETY: every load is of values `i..i + 32`, inside both; `fcvtl` from
+    // half to single is in every aarch64 and reads registers alone.
+    unsafe {
+        let mut s = [vdupq_n_f32(0.0); 8];
+        let mut i = 0;
+        while i < whole {
+            #[allow(clippy::needless_range_loop)]
+            for j in 0..4 {
+                let h = vld1q_u16(w.as_ptr().add(2 * (i + 8 * j)).cast());
+                let (a, b): (float32x4_t, float32x4_t);
+                if BRAIN {
+                    a = vreinterpretq_f32_u32(vshll_n_u16::<16>(vget_low_u16(h)));
+                    b = vreinterpretq_f32_u32(vshll_high_n_u16::<16>(h));
+                } else {
+                    std::arch::asm!("fcvtl {a:v}.4s, {h:v}.4h", "fcvtl2 {b:v}.4s, {h:v}.8h", h = in(vreg) h, a = out(vreg) a, b = lateout(vreg) b, options(pure, nomem, nostack));
+                }
+                s[2 * j] = vfmaq_f32(s[2 * j], a, vld1q_f32(x.as_ptr().add(i + 8 * j)));
+                s[2 * j + 1] = vfmaq_f32(s[2 * j + 1], b, vld1q_f32(x.as_ptr().add(i + 8 * j + 4)));
+            }
+            i += 32;
+        }
+        let sum = s.into_iter().reduce(|a, b| vaddq_f32(a, b)).expect("eight");
+        vaddvq_f32(sum) + half_tail(x, w, whole, BRAIN)
+    }
+}
+
 simd! {
     /// `sum += Σ x[i] · w[i]`, four inputs to a pass over the sum.
     fn axpys(x: &[f32], w: &[f32], sum: &mut [f32]) {
@@ -139,6 +249,21 @@ simd! {
 mod tests {
     use super::*;
     use burn::tensor::TensorData;
+
+    /// A row in f16 or bf16 as the same numbers in f64, whatever its length.
+    #[test]
+    fn half_rows_are_their_numbers() {
+        for n in [0, 1, 31, 32, 33, 64, 200, 1024, 2561] {
+            let x: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 40.0).collect();
+            let v: Vec<f32> = (0..n).map(|i| ((i * 71 % 997) as f32 - 498.0) / 7e4).collect();
+            for brain in [false, true] {
+                let (raw, kept): (Vec<[u8; 2]>, Vec<f32>) = v.iter().map(|&v| if brain { let h = half::bf16::from_f32(v); (h.to_le_bytes(), h.to_f32()) } else { let h = half::f16::from_f32(v); (h.to_le_bytes(), h.to_f32()) }).unzip();
+                let want: f64 = x.iter().zip(&kept).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum();
+                let Some(got) = half_dot(&x, &raw.concat(), brain) else { return };
+                assert!((f64::from(got) - want).abs() < 1e-5, "{n} values, brain {brain}: {got} for {want}");
+            }
+        }
+    }
 
     /// The general product's values, in either layout and at uneven sizes,
     /// and the same bits on a team as alone.

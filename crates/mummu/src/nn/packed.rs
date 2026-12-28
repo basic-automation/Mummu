@@ -259,6 +259,11 @@ impl Mat {
         const AT_ONCE: usize = 8;
         match self {
             Self::Blocks(w) => kquant::row_span(w, x.acts(w.kind), o0, n, p),
+            Self::Floats(w) if w.dtype != DType::F32 && n > 0 && super::float_row::half_dot(&[], &[], false).is_some() => {
+                for o in o0..o0 + n {
+                    p(o, super::float_row::half_dot(x.x, w.raw(o), w.dtype == DType::BF16).expect("the processor has it"));
+                }
+            }
             Self::Floats(w) => {
                 let mut y = [0f32; AT_ONCE];
                 for from in (o0..o0 + n).step_by(AT_ONCE) {
