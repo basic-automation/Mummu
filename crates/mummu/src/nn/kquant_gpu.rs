@@ -719,7 +719,7 @@ pub(super) mod cube_impl {
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
-    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
+    use burn_cubecl::{CubeBackend, CubeRuntime, ops::numeric::empty_device, tensor::CubeTensor};
     use cubecl::prelude::*;
 
     /// Byte `i` of `w` as u32.
@@ -1435,6 +1435,23 @@ pub(super) mod cube_impl {
                 unroll,
             );
         }
+    }
+
+    /// `t` with its values one behind the other. The card starts every row at
+    /// a multiple of its alignment, so one row alone counts as spread out
+    /// though nothing lies in between: that is said, not copied.
+    pub(in crate::nn) fn into_contiguous<R: CubeRuntime>(t: CubeTensor<R>) -> CubeTensor<R> {
+        if t.is_contiguous() || t.qparams.is_some() {
+            return burn_cubecl::kernel::into_contiguous(t);
+        }
+        let shape = t.meta.shape().clone();
+        let mut behind = 1;
+        let dense = (0..shape.num_dims()).rev().all(|d| {
+            let fits = shape[d] == 1 || t.meta.strides()[d] == behind;
+            behind *= shape[d];
+            fits
+        });
+        if dense { CubeTensor::new_contiguous(t.client, t.device, shape, t.handle, t.dtype) } else { burn_cubecl::kernel::into_contiguous(t) }
     }
 
     /// One GEMV with epilogue `epi` (see [`kq_gemv_kernel`]); `w2`/`aux`

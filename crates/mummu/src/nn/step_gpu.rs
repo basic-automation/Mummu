@@ -165,7 +165,8 @@ pub(super) mod cube_impl {
     use crate::nn::launch::{self, Like};
     use burn::backend::tensor::{FloatTensor, IntTensor};
     use burn::tensor::Shape;
-    use burn_cubecl::{CubeBackend, CubeRuntime, kernel::into_contiguous, ops::numeric::empty_device, tensor::CubeTensor};
+    use burn_cubecl::{CubeBackend, CubeRuntime, ops::numeric::empty_device, tensor::CubeTensor};
+    use crate::nn::kquant_gpu::cube_impl::into_contiguous;
     use cubecl::prelude::*;
 
     /// Below any score, yet finite: `exp(NEG - m)` is 0, never `0·∞`.

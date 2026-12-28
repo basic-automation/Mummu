@@ -526,10 +526,11 @@ mod cube_impl {
     use burn::tensor::{DType, Shape};
     use burn_cubecl::{
         CubeBackend, CubeRuntime,
-        kernel::{cast, into_contiguous},
+        kernel::cast,
         ops::numeric::empty_device_dtype,
         tensor::CubeTensor,
     };
+    use crate::nn::kquant_gpu::cube_impl::into_contiguous;
     use cubecl::prelude::*;
     use half::f16;
 
