@@ -17,12 +17,12 @@ use sha2::{Digest, Sha256};
 
 /// Streaming copy granularity: big enough to amortize syscalls, small enough
 /// to keep progress callbacks responsive.
-const CHUNK_BYTES: usize = 64 * 1024;
+pub(crate) const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Hard per-file ceiling — larger than any model shard we'd fetch (shards are
 /// conventionally ≤ ~10 GB); anything past this is a wiring bug or a hostile
 /// server, not a model.
-const MAX_FILE_BYTES: u64 = 64 << 30;
+pub(crate) const MAX_FILE_BYTES: u64 = 64 << 30;
 
 /// Ceiling on shards in an index — the largest public checkpoints ship tens.
 const MAX_SHARDS: usize = 512;
@@ -120,14 +120,14 @@ pub fn shards_from_index(index_json: &[u8], index_path: &Path) -> Result<Vec<Str
 }
 
 /// The in-flight twin of `dest` (`<dest>.part`).
-fn part_path(dest: &Path) -> PathBuf {
+pub(crate) fn part_path(dest: &Path) -> PathBuf {
     let mut p = dest.as_os_str().to_owned();
     p.push(".part");
     PathBuf::from(p)
 }
 
 /// Lowercase hex of a digest.
-fn hex64(bytes: &[u8]) -> String {
+pub(crate) fn hex64(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     debug_assert_eq!(bytes.len(), 32, "sha256 digests are 32 bytes");
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -224,7 +224,7 @@ fn repo_has_file(url: &str) -> Result<bool, HubError> {
 }
 
 /// Streaming sha256 of a file on disk, as lowercase hex.
-fn sha256_hex_of_file(path: &Path) -> Result<String, HubError> {
+pub(crate) fn sha256_hex_of_file(path: &Path) -> Result<String, HubError> {
     let io_err = |e: std::io::Error| HubError::Io {
         path: path.to_path_buf(),
         reason: e.to_string(),
@@ -347,47 +347,6 @@ pub fn fetch_file_with(
         }
     }
     download(url, dest, &mut on_progress)
-}
-
-/// Fetch `url` into `dest` and check it against a **known** sha256 (lowercase
-/// hex): for files whose host announces no digest (GitHub release assets),
-/// where the caller pins it instead. A cached `dest` is re-hashed and kept
-/// only when it matches; a mismatch (on disk or freshly streamed) deletes the
-/// file, and a fresh stream that mismatches is an error.
-///
-/// # Errors
-///
-/// As [`fetch_file`], plus [`HubError::Corrupt`] when the downloaded bytes
-/// do not hash to `sha256`.
-pub fn fetch_file_sha256(
-    url: &str,
-    dest: &Path,
-    sha256: &str,
-    mut on_progress: impl FnMut(Progress<'_>),
-) -> Result<(), HubError> {
-    let rm = |p: &Path| {
-        std::fs::remove_file(p).map_err(|e| HubError::Io {
-            path: p.to_path_buf(),
-            reason: e.to_string(),
-        })
-    };
-    if dest.exists() {
-        if sha256_hex_of_file(dest)? == sha256 {
-            return Ok(());
-        }
-        rm(dest)?;
-    }
-    download(url, dest, &mut on_progress)?;
-    let computed = sha256_hex_of_file(dest)?;
-    if computed != sha256 {
-        rm(dest)?;
-        return Err(HubError::Corrupt {
-            url: url.into(),
-            expected: sha256.into(),
-            computed,
-        });
-    }
-    Ok(())
 }
 
 /// The streaming GET behind [`fetch_file_with`]: resume, hash, length-check,

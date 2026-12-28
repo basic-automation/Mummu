@@ -60,8 +60,9 @@ fn files(dir: &Path) -> Files {
 }
 
 /// What `root` holds besides the `known` names: the models, and what could
-/// not be one. A known name whose folder lacks the known files is looked at
-/// too, and served from what is there.
+/// not be one. A known name is looked at too where its folder lacks the
+/// known files, to be served from what is there, or where only its file says
+/// how it is spoken to.
 pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec<Refused>) {
     let (mut models, mut refused) = (Vec::new(), Vec::new());
     let Ok(entries) = std::fs::read_dir(root) else { return (models, refused) };
@@ -69,7 +70,7 @@ pub(crate) fn discover(root: &Path, known: &[ModelSpec]) -> (Vec<ModelSpec>, Vec
     paths.sort();
     for path in paths {
         let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-        if name.starts_with('.') || known.iter().any(|s| s.name == name && s.is_installed(root)) {
+        if name.starts_with('.') || known.iter().any(|s| s.name == name && !s.read_from_file() && s.is_installed(root)) {
             continue;
         }
         let found = if path.is_dir() { look(&path, &name) } else { loose(&path) };
@@ -160,6 +161,7 @@ fn read(dir: &Path, name: &str, files: &Files) -> Result<Option<ModelSpec>, Stri
         revision: "local".into(),
         architecture,
         format,
+        files: Vec::new(),
         disk_bytes_estimate: bytes,
         file: Some(Arc::new(file)),
     };
@@ -255,7 +257,10 @@ fn checkpoint(dir: &Path) -> Result<(Architecture, FileFacts), String> {
     let config: serde_json::Value = serde_json::from_str(&config).map_err(|e| format!("config.json: {e}"))?;
     let class = config.get("architectures").and_then(|a| a.get(0)).and_then(serde_json::Value::as_str).unwrap_or_default();
     if class.ends_with("ForSequenceClassification") {
-        return Err(format!("{class}: a classifier's head is not implemented"));
+        return Err(format!(
+            "{class}: a classifier's head is not implemented. A reranker is served from the checkpoint of a language model that \
+             answers yes or no (Qwen3-Reranker), converted to a mixture of experts"
+        ));
     }
     let words = if dir.join(crate::tok_config::FILE_NAME).is_file() {
         TokenizerConfig::from_dir(dir).map_err(|e| e.to_string())?
@@ -459,6 +464,26 @@ mod tests {
         // Its own file, once there, is the catalogue's again.
         root.put(name, "OLMoE-1B-7B-0125-Instruct-Q4_K_M.gguf", &file(Toy::plain(), "qwen2", |g| g));
         assert!(root.find(name).unwrap().file.is_none());
+    }
+
+    /// A converted language model of the catalogue is spoken to by the
+    /// template in its file; a voice model is not looked for in it.
+    #[test]
+    fn an_installed_release_is_read_where_its_file_says_how_it_is_spoken_to() {
+        use crate::registry::Task;
+        let root = Root::new("release");
+        let of = |t: Task| crate::registry::catalog().into_iter().find(|s| !s.files.is_empty() && s.task() == t).unwrap();
+        let (chat, voice) = (of(Task::Generate), of(Task::Transcribe));
+        for s in [&chat, &voice] {
+            let WeightFormat::Gguf { file: name } = &s.format else { panic!("a GGUF") };
+            root.put(&s.name, name, &file(Toy::plain(), "zorblax", |g| g));
+        }
+        let found = root.find(&chat.name).unwrap();
+        assert_eq!(found.file.unwrap().words.chat_template.as_deref(), Some("{{ messages[0].content }}"));
+        let found = root.find(&voice.name).unwrap();
+        assert_eq!((found.task(), found.file), (Task::Transcribe, None));
+        assert_eq!(root.manager().refused(), []);
+        assert!(root.manager().pullable(&chat.name).unwrap().files == chat.files);
     }
 
     #[test]

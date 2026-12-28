@@ -148,6 +148,9 @@ ureq = "3"
 # Stream-verifies downloads against the Hub's announced LFS sha256
 # (X-Linked-ETag); SHA-NI accelerated, ~GB/s — negligible next to the network.
 sha2 = "0.11"
+# Release assets that are several files (`mummu::release`); no `xattr`: only
+# plain files and folders are taken out.
+tar = { version = "0.4", default-features = false }
 
 serde = { version = "1", features = ["derive"] }
 # The async runtime. mummu is async end to end (not just the server): burn

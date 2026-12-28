@@ -329,7 +329,7 @@ fn would_place(spec: &ModelSpec, root: &Path) -> Option<BackendChoice> {
                 .as_ref()
                 .filter(|r| r.is(&dir, &source))
                 .map(|r| r.backend),
-            Task::Generate => None,
+            Task::Generate | Task::Transcribe | Task::Speak => None,
         }
     };
     slot_backend().or_else(|| place(resident_bytes(spec, root) + WORKING_BYTES).ok())
@@ -555,14 +555,27 @@ fn named(name: &str, task: Task) -> Result<ModelSpec, Failure> {
         });
     }
     if spec.task() != task {
-        let what = match task {
-            Task::Embed => "an embedding model",
-            Task::Rerank => "a reranker",
-            Task::Generate => "a chat model",
-        };
-        return Err(Failure::bad(format!("{name:?} is not {what}")));
+        let article = if task == Task::Embed { "an" } else { "a" };
+        return Err(Failure::bad(format!("{name:?} is not {article} {}", called(task))));
     }
     Ok(spec)
+}
+
+/// What is in the models folder and refused, with the reasons: when no model
+/// can serve a request, the one put there for it is likely among them.
+fn unserved(manager: &mummu::manage::ModelManager) -> String {
+    manager.refused().iter().map(|r| format!("; {} in the models folder cannot be served: {}", r.name, r.reason)).collect()
+}
+
+/// What a model for `task` is called.
+const fn called(task: Task) -> &'static str {
+    match task {
+        Task::Embed => "embedding model",
+        Task::Rerank => "reranker",
+        Task::Generate => "chat model",
+        Task::Transcribe => "speech recognition model",
+        Task::Speak => "speech model",
+    }
 }
 
 /// The model a request that names none gets for `task`: the best installed
@@ -580,14 +593,9 @@ fn default_model(task: Task) -> Result<ModelSpec, Failure> {
         .cloned()
         .collect();
     if installed.is_empty() {
-        let what = match task {
-            Task::Embed => "embedding model",
-            Task::Rerank => "reranker",
-            Task::Generate => "chat model",
-        };
         return Err(Failure {
             status: 409,
-            message: format!("no {what} is installed"),
+            message: format!("no {} is installed{}", called(task), unserved(&manager)),
         });
     }
     if let Some(on_card) = installed
@@ -1431,8 +1439,10 @@ fn plan_rag(req: RagBody) -> Result<RagPlan, Failure> {
         (None, None) => {
             return Err(Failure {
                 status: 409,
-                message: "RAG needs an embedding model or a reranker installed"
-                    .into(),
+                message: format!(
+                    "RAG needs an embedding model or a reranker installed{}",
+                    unserved(&crate::manager_of(&models_root()))
+                ),
             });
         }
         (None, Some(_)) if chunks.len() > MAX_DOCUMENTS => {

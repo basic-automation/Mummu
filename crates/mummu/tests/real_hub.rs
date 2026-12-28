@@ -21,6 +21,7 @@ fn small_spec() -> mummu::registry::ModelSpec {
         revision: "main".into(),
         architecture: mummu::registry::Architecture::Embedder,
         format: mummu::registry::WeightFormat::Safetensors,
+        files: Vec::new(),
         disk_bytes_estimate: 0,
         file: None,
     }
