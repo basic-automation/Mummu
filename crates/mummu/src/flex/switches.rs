@@ -25,9 +25,10 @@
 //!   arm (weights decoded to f16, activations rounded to f16, f32
 //!   accumulation) where it races faster, or must stay on the exact f32
 //!   arms. Setting 0 (exact) is the reference; the half arm wins only
-//!   through the judge. Setting 2 sums 128 terms at a time in f16, setting 3
-//!   adds the integer tensor cores (weights as their codes, activations as i8
-//!   with a scale per 256).
+//!   through the judge. Setting 2 sums 128 terms at a time in f16. The
+//!   integer tensor cores (activations as i8 with a scale per 256) were
+//!   setting 3 and are not offered: they moved the answers of a model with
+//!   outliers in its activations by 1.7 nats, and its perplexity got better.
 //! - `host-head-two-pass`: the output layer in one pass over the file's blocks,
 //!   or in two ([`crate::nn::kquant::coarse`]).
 //! - `host-conv-kernel` (aarch64 with `i8mm` only): `smmla` vs `sdot`
@@ -84,7 +85,7 @@ pub struct Profile {
     device_batch: AtomicUsize,
     team: AtomicBool,
     draft_team: AtomicBool,
-    /// 0 exact, 1 f16 tensor cores too, 2 integer ones too.
+    /// 0 exact, 1 f16 tensor cores too, 2 their f16 sums.
     half_prefill: AtomicU8,
     gpu_share: AtomicBool,
     two_pass_head: AtomicBool,
@@ -380,13 +381,27 @@ pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may
-/// pick the f16 tensor-core arm, 2 its f16 sums, 3 the integer one as well.
+/// pick the f16 tensor-core arm, 2 its f16 sums as well.
 /// From 1 on the backend's tuner may also round a float product's factors
 /// ([`crate::nn::full_gpu`]).
 #[must_use]
 pub fn half_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "gpu-prefill-half".into(), settings: 4, raced_inside: true }, Box::new(move |s| p.half_prefill.store(s as u8, Ordering::Relaxed)))
+    (
+        Knob { name: HALF_PREFILL.into(), settings: HALF_PREFILL_SETTINGS, raced_inside: true },
+        Box::new(move |s| p.half_prefill.store(s.min(HALF_PREFILL_SETTINGS - 1) as u8, Ordering::Relaxed)),
+    )
+}
+
+const HALF_PREFILL: &str = "gpu-prefill-half";
+const HALF_PREFILL_SETTINGS: usize = 3;
+
+/// The setting a pick saved for `knob` stands for now: one it no longer has
+/// is the most it still offers of the same arms, which was judged on the way
+/// to it.
+#[must_use]
+pub fn still_offered(knob: &str, setting: usize) -> usize {
+    if knob == HALF_PREFILL { setting.min(HALF_PREFILL_SETTINGS - 1) } else { setting }
 }
 
 /// `host-prefill-gpu-share` on `p`: 0 the host alone, 1 a GPU in the host's
@@ -525,15 +540,14 @@ mod tests {
         // A worse one is never taken, however fast.
         assert_eq!(pick(probe(int_prefill_knob, read, |s| if s == 1 { 1 } else { 20 }, |s| s == 1)), (0, 0));
         assert!(!int_prefill_on());
-        // Four settings, each allowing the arms of the one before: the last
-        // that ties on quality.
+        // Three settings, each allowing the arms of the one before: the last
+        // that ties on quality. The integer tensor cores are none of them.
         let read = || usize::from(lossy_prefill());
-        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (3, 3));
-        // The integer arm is worse, the f16 sums are not; then only f16 is not.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s == 3)), (2, 2));
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s >= 2)), (1, 1));
+        assert_eq!(pick(probe(half_prefill_knob, read, |_| 5, |_| false)), (2, 2));
+        // The f16 sums are worse.
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3][s], |s| s == 2)), (1, 1));
         // All are worse, however fast: exact.
-        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3, 1][s], |s| s > 0)), (0, 0));
+        assert_eq!(pick(probe(half_prefill_knob, read, |s| [20, 5, 3][s], |s| s > 0)), (0, 0));
         assert!(!half_prefill_on());
     }
 

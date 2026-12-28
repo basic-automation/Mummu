@@ -1071,10 +1071,16 @@ fn knobs_key(id: &str) -> String {
     format!("{KNOBS_KEY}-{id}-{}", crate::persist::cpu_fingerprint())
 }
 
+/// Saved picks as the knobs are now ([`crate::flex::switches::still_offered`]).
+fn offered(picks: &mut [(String, usize)]) {
+    picks.iter_mut().for_each(|(n, s)| *s = crate::flex::switches::still_offered(n, *s));
+}
+
 /// The picks saved under `id`, unless they are known to have been timed on
 /// another device than `on` (empty: any).
 fn saved_knobs(id: &str, on: &str) -> Option<KnobCache> {
-    let c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    let mut c: KnobCache = serde_json::from_str(&crate::persist::read(&knobs_key(id))?).ok()?;
+    offered(&mut c.picks);
     (on.is_empty() || c.on.is_empty() || c.on == on).then_some(c)
 }
 
@@ -1250,6 +1256,10 @@ fn tune_knobs_with<M: AutoModel>(m: &mut M, quant: Option<&[bool]>, reference: O
     // What a tune that was stopped had settled: the search goes on behind it.
     let partial = format!("{key}-partial");
     let stopped = crate::persist::read(&partial).and_then(|s| serde_json::from_str::<Partial>(&s).ok()).filter(|p| p.on == on);
+    let stopped = stopped.map(|mut p| {
+        offered(&mut p.picks);
+        p
+    });
     // One on a guessed placement is where to start on the timed one.
     let stopped = stopped.and_then(|p| {
         if elsewhere(&p.guess, &now) {
@@ -4192,6 +4202,30 @@ mod knob_tests {
         fn more_rows(&self, _: usize, _: usize) -> Result<Option<Vec<f64>>, String> {
             Ok(Some(vec![if self.forced() { self.loss } else { 0.0 }; 127]))
         }
+    }
+
+    /// The integer tensor cores were setting 3 of `gpu-prefill-half`. A tune
+    /// that chose them, finished or stopped, runs at setting 2, and nothing
+    /// is raced again for it.
+    #[test]
+    fn a_saved_choice_of_the_integer_cores_is_not_used() {
+        let level = |m: &HalfArm| crate::flex::switches::scoped(Some(Arc::clone(&m.profile)), crate::flex::switches::lossy_prefill);
+        let key = knobs_key("half-arm");
+        let picks = |k: &str| format!("\"picks\":[[\"gpu-prefill-half\",3]{k}],\"busy\":false,\"on\":\"\"");
+        crate::persist::write(&key, &format!("{{\"state\":null,\"loss\":0.001,{}}}", picks(",[\"k\",1]")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "the saved picks");
+        assert_eq!(level(&m), 2);
+        assert_eq!(cached_pick("half-arm", "gpu-prefill-half"), Some(2));
+        crate::persist::remove(&key);
+        crate::persist::write(&format!("{key}-partial"), &format!("{{{}}}", picks("")));
+        let mut m = HalfArm::new(0.0);
+        assert_eq!(tune_knobs(&mut m).unwrap(), [2, 1], "a stopped tune");
+        assert_eq!(level(&m), 2);
+        // Nor by whoever sets it past what is offered.
+        (m.half.1)(3);
+        assert_eq!(level(&m), 2);
+        crate::persist::remove(&key);
     }
 
     /// Three knobs no setting of which is worth it; says which were tried,
