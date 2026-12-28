@@ -75,7 +75,11 @@ impl Held {
     fn product(&self, x: Tensor<2>) -> Tensor<2> {
         match self {
             Self::Blocks(s) => s.forward(x),
-            Self::Floats(w) if w.dtype() != DType::F32 => {
+            // The backend's product reads bf16 rows as f16 ones (cubecl
+            // 0.11.0-pre.3, 2026-12-28: off by 39 times the answer). They are
+            // f32 while it runs.
+            Self::Floats(w) if w.dtype() == DType::BF16 => super::linear::product(x.cast(FloatDType::F32), w.clone().cast(FloatDType::F32).transpose()),
+            Self::Floats(w) if w.dtype() == DType::F16 => {
                 Tensor::from_dispatch(<burn::backend::Dispatch as PackedOps>::packed_half(x.cast(FloatDType::F32).into_dispatch(), w.clone().into_dispatch()))
             }
             Self::Floats(w) => super::linear::product(x.cast(FloatDType::F32), w.clone().transpose()),
