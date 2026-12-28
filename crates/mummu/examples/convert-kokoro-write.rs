@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use burn::tensor::Tensor;
-use mummu::convert::kokoro::{Kokoro, dense_from_file, permuted_dict, read_groups, style_row, unit_order, write_with};
+use mummu::convert::kokoro::{Kokoro, checkpoint_dict, checkpoint_order_from_file, dense_from_file, permuted_dict, read_groups, style_row, unit_order, write_with};
 
 const K: &str = "/home/physics515/Projects/mummu-scratch-keep";
 const SEED: u64 = 42;
@@ -106,6 +106,21 @@ fn main() {
     }
     println!("weights rebuilt from the file: {} tensors, {values} values, max |d| {worst:.3e}; {} missing {:?}", want.len(), missing.len(), &missing[..missing.len().min(5)]);
 
+    // And put back in the checkpoint's order: the checkpoint, bit for bit.
+    let back = checkpoint_order_from_file(&out, &group).unwrap();
+    let ck = checkpoint_dict(&pth).unwrap();
+    let (mut same, mut differ, mut absent) = (0usize, Vec::new(), Vec::new());
+    for (n, (s, v)) in &ck {
+        match back.get(n) {
+            Some((s2, v2)) if s == s2 && v.iter().zip(v2).all(|(a, b)| a.to_bits() == b.to_bits()) => same += 1,
+            Some(_) => differ.push(n.clone()),
+            None => absent.push(n.clone()),
+        }
+    }
+    println!("in the checkpoint's order: {same} of {} tensors bit for bit; differ {differ:?}; not in the file {absent:?}", ck.len());
+    if std::env::var_os("ONLY_WEIGHTS").is_some() {
+        return;
+    }
     let m0 = Kokoro::open(&pth, &dev).unwrap();
     let m1 = Kokoro::from_dict(dense, &dev).unwrap();
     // The channel orders of the stages that come out of a reordered LSTM.

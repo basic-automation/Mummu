@@ -456,6 +456,45 @@ fn text_name(pth: &Path, n: &str, sh: &[usize], v: &[f32]) -> Result<Option<Stri
     Ok(f.tensors.first().map(|t| format!("{TEXT}{}", t.name)))
 }
 
+/// The checkpoint as the writer reads it: weight norms folded, each LSTM's
+/// biases summed into `bias_ih` (`bias_hh` gone).
+///
+/// # Errors
+/// The file cannot be read.
+pub fn checkpoint_dict(src_pth: &Path) -> Result<Dict, String> {
+    read_dict(src_pth).map(folded)
+}
+
+/// A file's weights ([`dense_from_file`]) put back in the checkpoint's unit
+/// order, with the grouping it was written from: to be compared with
+/// [`checkpoint_dict`] bit for bit (`bias_hh`, all zeros, left out).
+///
+/// # Errors
+/// As [`dense_from_file`], or the grouping does not fit.
+pub fn checkpoint_order_from_file(dir: &Path, group_bin: &Path) -> Result<Dict, String> {
+    let (experts, rows) = read_groups(group_bin)?;
+    let mut d = dense_from_file(dir)?;
+    d.retain(|k, _| !k.contains(".bias_hh_l0"));
+    let sites = plan(&d)?;
+    for s in sites.iter().rev() {
+        let row = rows.get(&s.key).ok_or_else(|| format!("no grouping for `{}`", s.key))?;
+        let perm = unit_order(row, experts).0;
+        let mut inv = vec![0usize; perm.len()];
+        for (i, &p) in perm.iter().enumerate() {
+            inv[p] = i;
+        }
+        for (n, axis, off) in s.other.iter().rev() {
+            permute(&mut d, n, *axis, *off, &inv)?;
+        }
+        for p in s.parts.iter().rev() {
+            for &off in &p.offs {
+                permute(&mut d, &p.src, p.axis, off, &inv)?;
+            }
+        }
+    }
+    Ok(d)
+}
+
 fn shexp(out: &str) -> String {
     out.replace("_exps", "_shexp")
 }
