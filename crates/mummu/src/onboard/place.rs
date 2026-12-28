@@ -589,20 +589,20 @@ impl Devices for Card<'_> {
         }
         let row = item - self.parts.len();
         let Some(pool) = self.pool.as_deref() else { return Ok(()) };
-        let held = pool.bank(row).map_or(0, |b| b.len()) as u64;
+        let held = pool.bank(row).map_or(0, |b| b.bytes());
         let device = &self.device;
         let _ = on_stream(self.stream, || pool.set_resident(row, &[], device));
-        self.bytes = self.bytes.saturating_sub(held * self.rows[item].unit_bytes);
+        self.bytes = self.bytes.saturating_sub(held);
         Ok(())
     }
 
     fn exchange(&mut self, _d: usize, item: usize, experts: &[u16]) -> bool {
         let (Some(row), Some(pool)) = (item.checked_sub(self.parts.len()), self.pool.as_deref()) else { return false };
         let t = Instant::now();
-        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.len()) as u64;
+        let held = |p: &ExpertPool| p.bank(row).map_or(0, |b| b.bytes());
         let before = held(pool);
         let sent = on_stream(self.stream, || pool.exchange(row, experts));
-        self.bytes = self.bytes.saturating_sub((before - held(pool).min(before)) * self.rows[item].unit_bytes);
+        self.bytes = self.bytes.saturating_sub(before - held(pool).min(before));
         if let Some(b) = sent {
             self.sent.0 += b;
             self.sent.1 += t.elapsed().as_secs_f64();
@@ -641,9 +641,18 @@ fn describe_rows(g: &Graph, pool: &Arc<ExpertPool>, classes: &mut Vec<String>) -
         .map(|l| {
             let k = routed(g).find(|r| r.layer == l).map_or(1, |r| r.way().top_k);
             let (unit_bytes, units) = (pool.unit_device_bytes(l), pool.routed_len(l));
-            let kinds = pool.home(l, 0).kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
-            let class = class_of(classes, format!("row {unit_bytes} {units} {k} {kinds}"));
-            Row { unit_bytes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None, levels: Vec::new() }
+            let home = pool.home(l, 0);
+            // Experts end to end cost what their layer does, whatever each
+            // one's width.
+            let (key, sizes) = match home.packed() {
+                Some((row, _)) => (format!("row {} {units} {k}", row.kinds()), pool.expert_device_bytes(l)),
+                None => {
+                    let kinds = home.kquant_sites().map_or_else(String::new, |s| s.iter().map(|x| format!("{:?} ", x.kind())).collect());
+                    (format!("row {unit_bytes} {units} {k} {kinds}"), Vec::new())
+                }
+            };
+            let class = class_of(classes, key);
+            Row { unit_bytes, sizes, units, k, class, calls: f64::from(u8::from(main(l))), uses: None, levels: Vec::new() }
         })
         .collect()
 }
@@ -667,7 +676,7 @@ fn describe_parts(g: &Graph, parts: &[(Of, Part)], device: &Device, classes: &mu
                 .collect();
             let unit_bytes = rehome::bytes(h, p, device);
             let class = levels.first().map_or_else(|| class_of(classes, format!("{of:?} {unit_bytes} {kinds}")), |l| l.class);
-            Row { unit_bytes, units: 1, k: 1, class, calls: 1.0, uses: None, levels }
+            Row { unit_bytes, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels }
         })
         .collect()
 }
@@ -1042,7 +1051,7 @@ fn time_rows(card: &mut Card<'_>, r: usize, t: usize, hidden: usize) -> RowTimes
         card.release(r).ok()?;
         card.settle();
         let on: Vec<u16> = (0..n).filter_map(|e| u16::try_from(e).ok()).collect();
-        let need = card.rows[r].unit_bytes * n as u64;
+        let need = card.rows[r].held(&on);
         if n > 0 && (card.room(0)? < need || card.put(0, r, &on).is_err()) {
             return None;
         }
@@ -1551,7 +1560,12 @@ pub(super) fn place_loaded(g: &mut Graph) {
         b => b.routed().and_then(|r| r.way().router()),
     });
     let Some((device, id)) = routed(g).next().zip(router).map(|(r, router)| {
-        let id = r.pool.home(r.layer, 0).kquant_sites().map_or_else(|| "float".to_string(), |s| s[0].group().to_string());
+        let home = r.pool.home(r.layer, 0);
+        let id = match (home.packed(), home.kquant_sites()) {
+            (Some((row, _)), _) => row.group().to_string(),
+            (None, Some(s)) => s[0].group().to_string(),
+            (None, None) => "float".to_string(),
+        };
         (router.linear.weight.val().device(), id)
     }) else {
         return;
@@ -2577,7 +2591,7 @@ mod tests {
     /// After an undone move free room is still filled, by whole rows alone.
     #[test]
     fn filling_free_room_is_no_forecast() {
-        let rows: Vec<Row> = [1, 4, 4].map(|units| Row { unit_bytes: 1, units, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() }).into();
+        let rows: Vec<Row> = [1, 4, 4].map(|units| Row { unit_bytes: 1, sizes: Vec::new(), units, k: 1, class: 0, calls: 1.0, uses: None, levels: Vec::new() }).into();
         let all = |n: u16| Some((0, (0..n).collect::<Vec<u16>>()));
         let held = vec![None, all(4), None];
         assert!(only_fills(&held, &vec![all(1), all(4), all(4)], &rows));
@@ -2621,8 +2635,8 @@ mod tests {
     /// reads every byte, then experts; a table only looked up in stays home.
     #[test]
     fn a_guessed_plan_fills_the_card() {
-        let part = |mib: u64, class| Row { unit_bytes: mib << 20, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
-        let row = Row { unit_bytes: 2 << 20, units: 256, k: 8, class: 2, calls: 1.0, uses: None, levels: Vec::new() };
+        let part = |mib: u64, class| Row { unit_bytes: mib << 20, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let row = Row { unit_bytes: 2 << 20, sizes: Vec::new(), units: 256, k: 8, class: 2, calls: 1.0, uses: None, levels: Vec::new() };
         // A table, then four layers of a part and a row of experts each.
         let mut rows = vec![part(500, 0)];
         rows.extend((0..4).map(|_| part(40, 1)));
@@ -2949,7 +2963,7 @@ mod tests {
     /// A state over fake costs: four parts of 1 GiB, a card that runs them
     /// twice as fast as the host.
     fn state(slow: [f64; 2]) -> State {
-        let row = |class| Row { unit_bytes: 1 << 30, units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
+        let row = |class| Row { unit_bytes: 1 << 30, sizes: Vec::new(), units: 1, k: 1, class, calls: 1.0, uses: None, levels: Vec::new() };
         State {
             id: "fake".into(),
             device: crate::backend::cpu_device(),

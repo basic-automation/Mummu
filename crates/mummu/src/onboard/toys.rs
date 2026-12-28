@@ -95,6 +95,7 @@ impl Toy {
             eos: vec![0],
             max_positions: Some(512),
             expert_widths: Vec::new(),
+            down_blocks: Vec::new(),
         };
         Self { name: "", arch, x }
     }

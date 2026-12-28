@@ -1855,7 +1855,11 @@ fn ungated_layer(d: &Device, within: f64) {
     let copies = if crate::backend::is_flex(d) { vec![false] } else { vec![false, true] };
     for (top_k, copied) in copies.into_iter().flat_map(|c| [(e, c), (2, c)]) {
         let home = if copied { host() } else { d.clone() };
-        let pool = std::sync::Arc::new(ExpertPool::new(vec![super::bank::ungated_row(&up, Some(&up_bias), &down, &widths, Activation::Gelu, &home).unwrap()]));
+        let pool = std::sync::Arc::new(ExpertPool::new(vec![{
+            use crate::nn::packed::{FloatRows, Mat, PackedRow};
+            let mat = |v: &[f32], out, inp| Mat::Floats(FloatRows::of(v, out, inp));
+            PackedRow::new(None, mat(&up, units, hidden), Some(up_bias.clone()), mat(&down, hidden, units), &widths, Activation::Gelu).unwrap().experts()
+        }]));
         pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], &home)));
         if copied {
             let all: Vec<u16> = (0..u16::try_from(e).unwrap()).collect();

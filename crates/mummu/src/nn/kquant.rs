@@ -171,7 +171,11 @@ pub struct KQuantWeight {
     pub kind: Kind,
     pub out: usize,
     pub inp: usize,
+    /// From the first byte of the first row to the last byte of the last.
     bytes: Blocks,
+    /// Bytes from one row to the next: more than a row's own where this is a
+    /// window of some inputs of a wider weight ([`Self::split_cols`]).
+    pitch: usize,
 }
 
 impl KQuantWeight {
@@ -186,7 +190,50 @@ impl KQuantWeight {
             out,
             inp,
             bytes,
+            pitch: inp / kind.block() * kind.block_bytes(),
         })
+    }
+
+    /// Is it a view of a mapped file?
+    #[cfg(test)]
+    pub(crate) const fn is_mapped(&self) -> bool {
+        matches!(self.bytes, Blocks::Mapped(..))
+    }
+
+    /// Bytes of rows `r` with what lies between them.
+    fn span(&self, r: &std::ops::Range<usize>) -> std::ops::Range<usize> {
+        if r.is_empty() { 0..0 } else { r.start * self.pitch..(r.end - 1) * self.pitch + self.row_bytes() }
+    }
+
+    /// Row `o`'s blocks.
+    #[inline(always)]
+    fn row(&self, o: usize) -> &[u8] {
+        &self.bytes[o * self.pitch..o * self.pitch + self.row_bytes()]
+    }
+
+    /// Do the rows lie one behind the other?
+    fn contiguous(&self) -> bool {
+        self.pitch == self.row_bytes()
+    }
+
+    /// Inputs `r` (whole blocks) of every row as a weight of their own: a
+    /// window of the same bytes, whose rows stay as far apart as these.
+    ///
+    /// # Panics
+    /// `r` is not whole blocks of the inputs.
+    #[must_use]
+    pub fn split_cols(&self, r: &std::ops::Range<usize>) -> Self {
+        let (b, bb) = (self.kind.block(), self.kind.block_bytes());
+        assert!(r.start.is_multiple_of(b) && r.end.is_multiple_of(b) && r.start <= r.end && r.end <= self.inp, "inputs {r:?} of {} in blocks of {b}", self.inp);
+        let (from, row) = (r.start / b * bb, r.len() / b * bb);
+        let end = if self.out == 0 { from } else { (self.out - 1) * self.pitch + from + row };
+        Self { kind: self.kind, out: self.out, inp: r.len(), bytes: self.bytes.slice(from..end), pitch: self.pitch }
+    }
+
+    /// These rows' blocks one row behind the other, copied.
+    #[must_use]
+    pub fn gathered(&self) -> Vec<u8> {
+        (0..self.out).flat_map(|o| self.row(o)).copied().collect()
     }
 
     /// Output rows `r` as a weight of their own: rows are whole blocks, so
@@ -194,8 +241,7 @@ impl KQuantWeight {
     /// of the same bytes (no copy when mapped).
     #[must_use]
     pub fn split_rows(&self, r: std::ops::Range<usize>) -> Self {
-        let rb = self.row_bytes();
-        Self { kind: self.kind, out: r.len(), inp: self.inp, bytes: self.bytes.slice(r.start * rb..r.end * rb) }
+        Self { kind: self.kind, out: r.len(), inp: self.inp, bytes: self.bytes.slice(self.span(&r)), pitch: self.pitch }
     }
 
     /// [`Blocks::release_resident`] on this weight's blocks.
@@ -208,15 +254,19 @@ impl KQuantWeight {
     }
 
     /// The file's blocks, as stored.
+    ///
+    /// # Panics
+    /// The rows have others' inputs between them ([`Self::split_cols`]).
     #[must_use]
     pub fn raw(&self) -> &[u8] {
+        assert!(self.contiguous(), "a window of a weight's inputs is not one run of blocks");
         &self.bytes
     }
 
     /// Stored bytes.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.bytes.len()
+        self.out * self.row_bytes()
     }
 
     /// The weight dequantized exactly as the file defines it, burn layout
@@ -250,14 +300,13 @@ impl KQuantWeight {
     #[must_use]
     pub fn dequantize_out_in(&self) -> Vec<f32> {
         use rayon::prelude::*;
-        let rb = self.row_bytes();
         // Rows between two looks at whether the tune this is for is wanted.
         const LOOK: usize = 8192;
         let mut v = vec![0f32; self.out * self.inp];
-        for (v, bytes) in v.chunks_mut(self.inp * LOOK).zip(self.bytes.chunks(rb * LOOK)) {
+        for (at, v) in v.chunks_mut(self.inp * LOOK).enumerate() {
             crate::init::checkpoint();
-            v.par_chunks_mut(self.inp).zip(bytes.par_chunks(rb)).for_each(|(dst, src)| {
-                let row = crate::gguf::dequantize(self.kind.ggml(), src).expect("whole blocks");
+            v.par_chunks_mut(self.inp).enumerate().for_each(|(o, dst)| {
+                let row = crate::gguf::dequantize(self.kind.ggml(), self.row(at * LOOK + o)).expect("whole blocks");
                 dst.copy_from_slice(&row);
             });
         }
@@ -272,46 +321,16 @@ impl KQuantWeight {
         use rayon::prelude::*;
         const TILE: usize = 64;
         assert_eq!(x.len(), m * self.inp, "activation shape");
-        let (inp, out, rb) = (self.inp, self.out, self.row_bytes());
+        let (inp, out) = (self.inp, self.out);
         let mut y = vec![0f32; m * out];
         let yp = y.as_mut_ptr() as usize;
         (0..out.div_ceil(TILE)).into_par_iter().for_each(|t| {
             let o0 = t * TILE;
             let nt = TILE.min(out - o0);
-            let tile =
-                crate::gguf::dequantize(self.kind.ggml(), &self.bytes[o0 * rb..(o0 + nt) * rb])
-                    .expect("whole blocks");
-            #[cfg(target_vendor = "apple")]
+            let decoded = |b: &[u8]| crate::gguf::dequantize(self.kind.ggml(), b).expect("whole blocks");
+            let tile = if self.contiguous() { decoded(&self.bytes[self.span(&(o0..o0 + nt))]) } else { (o0..o0 + nt).flat_map(|o| decoded(self.row(o))).collect() };
             // SAFETY: each task writes only columns [o0, o0+nt) of `y`.
-            unsafe {
-                crate::apple::product_into(x, &tile, [m, inp, nt], (yp as *mut f32).add(o0), out);
-            }
-            #[cfg(not(target_vendor = "apple"))]
-            // SAFETY: each task writes only columns [o0, o0+nt) of `y`;
-            // strides describe `x` [m, inp], `tile`ᵀ [inp, nt] and `y`.
-            unsafe {
-                gemm::gemm(
-                    m,
-                    nt,
-                    inp,
-                    (yp as *mut f32).add(o0),
-                    1,
-                    out as isize,
-                    false,
-                    x.as_ptr(),
-                    1,
-                    inp as isize,
-                    tile.as_ptr(),
-                    inp as isize,
-                    1,
-                    0.0,
-                    1.0,
-                    false,
-                    false,
-                    false,
-                    gemm::Parallelism::None,
-                );
-            }
+            unsafe { tile_product(x, &tile, [m, inp, nt], (yp as *mut f32).add(o0), out) };
         });
         y
     }
@@ -337,6 +356,26 @@ impl KQuantWeight {
         let mut y = vec![0f32; m * self.out];
         Acts::with_cached(self.kind, x, m, self.inp, |a| simd::rows(&mut [group::Job { w: self, a, y: &mut y }]));
         y
+    }
+}
+
+/// `x [m, inp] · tileᵀ`, `tile` `nt` rows of `inp`, into `nt` columns of the
+/// `[m, out]` floats at `y`.
+///
+/// # Safety
+/// `y` holds `m` rows `out` apart with `nt` columns nobody else touches.
+pub(super) unsafe fn tile_product(x: &[f32], tile: &[f32], [m, inp, nt]: [usize; 3], y: *mut f32, out: usize) {
+    assert!(x.len() == m * inp && tile.len() == nt * inp, "a tile's shape");
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: the caller's.
+    unsafe {
+        crate::apple::product_into(x, tile, [m, inp, nt], y, out);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    // SAFETY: the caller's; strides describe `x` [m, inp], `tile`ᵀ [inp, nt]
+    // and `y`.
+    unsafe {
+        gemm::gemm(m, nt, inp, y, 1, out as isize, false, x.as_ptr(), 1, inp as isize, tile.as_ptr(), inp as isize, 1, 0.0, 1.0, false, false, false, gemm::Parallelism::None);
     }
 }
 
@@ -742,7 +781,6 @@ fn rows_generic(
     n: usize,
     put: &mut dyn FnMut(usize, usize, f32),
 ) {
-    let rb = w.row_bytes();
     let bb = w.kind.block_bytes();
     let inp = w.inp;
     let mut acc: SmallVec<[f32; 8]> = smallvec![0f32; a.m];
@@ -754,7 +792,7 @@ fn rows_generic(
         dmin: 0.0,
     };
     for o in o0..o0 + n {
-        let row = &w.bytes[o * rb..(o + 1) * rb];
+        let row = w.row(o);
         acc.iter_mut().for_each(|v| *v = 0.0);
         for b in 0..a.nb {
             let blk = &row[b * bb..(b + 1) * bb];
@@ -828,7 +866,7 @@ unsafe fn rows_avx2(
     // (block and row geometry is checked by `KQuantWeight::new` and
     // `Acts::quantize`).
     unsafe {
-        let rb = w.row_bytes();
+        let rb = w.pitch;
         let bb = w.kind.block_bytes();
         let (inp, nb, m) = (w.inp, a.nb, a.m);
         let qs = a.qs.as_ptr();
@@ -1070,7 +1108,7 @@ unsafe fn rows_avx512(
         // accumulator. One horizontal reduction per output row at the end.
         // SAFETY: AVX-512 BW/VL are enabled; BW implies AVX2+FMA.
         unsafe {
-            let rb = w.row_bytes();
+            let rb = w.pitch;
             let bb = w.kind.block_bytes();
             let (inp, nb, m) = (w.inp, a.nb, a.m);
             let qs = a.qs.as_ptr();
@@ -1141,7 +1179,7 @@ unsafe fn rows_avx512(
     // derived from a slice and stays inside it (block and row geometry is
     // checked by `KQuantWeight::new` and `Acts::quantize`).
     unsafe {
-        let rb = w.row_bytes();
+        let rb = w.pitch;
         let bb = w.kind.block_bytes();
         let (inp, nb, m) = (w.inp, a.nb, a.m);
         let qs = a.qs.as_ptr();
@@ -1350,7 +1388,7 @@ unsafe fn rows_neon<const DOT: bool>(
     // derived from a slice and offset within it (geometry checked by
     // `KQuantWeight::new` and `Acts::quantize`).
     unsafe {
-        let rb = w.row_bytes();
+        let rb = w.pitch;
         let bb = w.kind.block_bytes();
         let (inp, nb, m) = (w.inp, a.nb, a.m);
         let qs = a.qs.as_ptr();
@@ -1509,7 +1547,7 @@ mod simd {
         let threads = rayon::current_num_threads();
         let shape = crate::flex::grain::Shape {
             out: jobs.iter().map(|j| j.w.out).sum(),
-            bytes: jobs.iter().map(|j| j.w.raw().len()).sum(),
+            bytes: jobs.iter().map(|j| j.w.bytes()).sum(),
             rows: jobs.first().map_or(0, |j| j.a.rows()),
         };
         crate::flex::grain::raced(shape, threads, |each| cut(jobs, f, each * threads));
@@ -1819,6 +1857,63 @@ pub struct Site {
     share: shared::Share,
 }
 
+impl Site {
+    /// `w` on the host as a site no param names: what runs through it takes
+    /// the routes raced for its shape, and no precision knob reaches it.
+    pub(super) fn unlisted(w: KQuantWeight) -> Self {
+        Self::made(w, None, &crate::backend::cpu_device(), "", NATIVE)
+    }
+
+    /// `w` uploaded to `device`, listed (a race that waits finds it by that)
+    /// until `guard` drops, in a group no precision knob covers. The host
+    /// keeps no copy.
+    ///
+    /// # Errors
+    /// The upload did not land.
+    pub(super) fn uploaded(mut w: KQuantWeight, device: &Device, guard: &mut SiteGuard) -> Result<Arc<Self>, String> {
+        let gpu = super::kquant_gpu::GpuBank::upload(&[&w], device)?.member(0);
+        w.bytes = Blocks::Owned(Vec::new());
+        let id = ParamId::new();
+        let s = Arc::new(Self::made(w, Some(gpu), device, "packed-experts", NATIVE));
+        if let Ok(mut r) = registry().write() {
+            r.insert(id, Arc::clone(&s));
+        }
+        guard.0.push(id);
+        Ok(s)
+    }
+
+    fn made(w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight>, device: &Device, group: &str, mode: u8) -> Self {
+        let route = shared_route(&w, device);
+        Self {
+            w,
+            gpu,
+            mode: AtomicU8::new(mode),
+            alt: Mutex::new(None),
+            route,
+            device: device.clone(),
+            group: group.to_string(),
+            coarse: Mutex::new(None),
+            share: shared::Share::default(),
+        }
+    }
+}
+
+/// Output rows `[o0, o0 + n)` of the one-row product of `w` with `a`, each
+/// handed to `p` as (output row, value).
+pub(super) fn row_span(w: &KQuantWeight, a: &Acts, o0: usize, n: usize, p: &mut dyn FnMut(usize, f32)) {
+    simd::span(w, a, o0, n, &mut |_, o, v| p(o, v));
+}
+
+/// One activation row for weights of `kind`.
+pub(super) fn acts_row(kind: Kind, x: &[f32]) -> Acts {
+    Acts::quantize(kind, x, 1, x.len())
+}
+
+/// Output rows a task when `rows` are one job of `pieces` tasks.
+pub(super) fn row_share(rows: usize, pieces: usize) -> usize {
+    simd::share(rows, 1, pieces)
+}
+
 fn registry() -> &'static RwLock<HashMap<ParamId, Arc<Site>>> {
     static R: OnceLock<RwLock<HashMap<ParamId, Arc<Site>>>> = OnceLock::new();
     R.get_or_init(RwLock::default)
@@ -2006,18 +2101,7 @@ impl Drop for SiteGuard {
 }
 
 fn insert(id: ParamId, w: KQuantWeight, gpu: Option<super::kquant_gpu::GpuWeight>, device: &Device, group: &str, mode: u8) {
-    let route = shared_route(&w, device);
-    let s = Site {
-        w,
-        gpu,
-        mode: AtomicU8::new(mode),
-        alt: Mutex::new(None),
-        route,
-        device: device.clone(),
-        group: group.to_string(),
-        coarse: Mutex::new(None),
-        share: shared::Share::default(),
-    };
+    let s = Site::made(w, gpu, device, group, mode);
     if let Ok(mut r) = registry().write() {
         r.insert(id, Arc::new(s));
     }
@@ -3261,12 +3345,11 @@ impl Site {
     /// them: `[ids.len(), in]` f32 (an embedding gather over the blocks).
     #[must_use]
     pub fn rows(&self, ids: &[u32]) -> Vec<f32> {
-        let rb = self.w.row_bytes();
         let mut out = Vec::with_capacity(ids.len() * self.w.inp);
         for &i in ids {
             let i = i as usize;
             assert!(i < self.w.out, "row {i} outside {} rows", self.w.out);
-            let row = crate::gguf::dequantize(self.w.kind.ggml(), &self.w.bytes[i * rb..(i + 1) * rb]).expect("whole blocks");
+            let row = crate::gguf::dequantize(self.w.kind.ggml(), self.w.row(i)).expect("whole blocks");
             out.extend_from_slice(&row);
         }
         out

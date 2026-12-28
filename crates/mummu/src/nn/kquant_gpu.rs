@@ -140,6 +140,12 @@ pub const fn blocks_bytes(kind: Kind, n: u64) -> u64 {
     n / block_values(c) as u64 * block_words(c) as u64 * 4
 }
 
+/// `w`'s blocks as device words on their way into a bank ([`write_rows`]).
+pub(super) fn words_on(w: &KQuantWeight, device: &Device) -> Tensor<2, Int> {
+    let (words, row) = layout_words(&[w]);
+    rows_of(words, w.out, row, device)
+}
+
 /// The device words of `w`'s blocks, `[out, in / block · words]`, laid out
 /// in parallel and uploaded. An exact-size allocation of its own
 /// ([`crate::backend::persistent`]): weights live as long as the model, and

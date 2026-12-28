@@ -339,10 +339,14 @@ pub struct Features {
     pub eos: Vec<u32>,
     pub max_positions: Option<usize>,
     /// Per block (trunk, then the draft layer), the widths of its experts in
-    /// the order they are stored, where they have no gate ([`Ungated`]);
-    /// empty for every other block, and no entries at all when no block has
-    /// such experts.
+    /// the order they are stored, where they lie end to end: always without a
+    /// gate ([`Ungated`]), and with one in a compact file. Empty for every
+    /// other block, and no entries at all when no block has such experts.
     pub expert_widths: Vec<Vec<usize>>,
+    /// Per block, what the down matrices of its experts end to end and of
+    /// their always-on part round a width up to: the block their types store
+    /// a row in. No entry: 1.
+    pub down_blocks: Vec<[usize; 2]>,
 }
 
 /// How a tensor is stored, and what for.
@@ -693,6 +697,20 @@ impl<'a> Names<'a> {
         Some(((0..).take_while(|e| self.has(l, &format!("ffn_gate_exps.{e}.weight"))).count(), width))
     }
 
+    /// The units of a layer's experts end to end with a gate: a bank of two
+    /// dimensions, where one of more than one expert has three.
+    fn end_to_end(&self, l: usize) -> Option<usize> {
+        match self.dims(&format!("blk.{l}.ffn_gate_exps.weight"))?.as_slice() {
+            &[_, units] => usize::try_from(units).ok(),
+            _ => None,
+        }
+    }
+
+    /// Values a block of `field` of block `l`; 1 when it is not there.
+    fn block(&self, f: &GgufFile, l: usize, field: &str) -> usize {
+        self.index.get(format!("blk.{l}.{field}").as_str()).map_or(1, |&i| usize::try_from(f.tensors[i].dtype.block_size()).unwrap_or(1).max(1))
+    }
+
     /// The units of a layer's experts without a gate ([`Ungated`]): one
     /// matrix `ffn_up_exps.weight` `[in, units]`, and no gate bank at all.
     fn ungated(&self, l: usize) -> Option<usize> {
@@ -901,10 +919,11 @@ impl Features {
             return Err("layers that run more than once and share a choice of experts are not implemented".into());
         }
         let delta = layers.iter().chain(&draft).any(|l| l.mixer == Mixer::DeltaNet).then(|| look.delta(eps, facts.delta_gate)).transpose()?;
-        let mut expert_widths = layers.iter().chain(&draft).enumerate().map(|(l, layer)| look.widths(l, layer.ffn)).collect::<Result<Vec<_>, _>>()?;
+        let mut expert_widths = layers.iter().chain(&draft).enumerate().map(|(l, layer)| look.widths(l, layer.ffn)).collect::<Result<Vec<_>, _>>().map_err(|e| format!("{}: {e}", super::mixture::named(f)))?;
         if expert_widths.iter().all(Vec::is_empty) {
             expert_widths.clear();
         }
+        let down_blocks = (0..expert_widths.len()).map(|l| ["exps", "shexp"].map(|p| if expert_widths[l].is_empty() { 1 } else { names.block(f, l, &format!("ffn_down_{p}.weight")) })).collect();
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
         // Without learned positions to norm, some call the final norm the
         // table's.
@@ -959,6 +978,7 @@ impl Features {
             eos: stops(f, &m).into_iter().filter(|&e| table.is_none() || usize::try_from(e).is_ok_and(|e| e < vocab)).collect(),
             max_positions,
             expert_widths,
+            down_blocks,
         };
         if !tower {
             super::mixture::check(&out, f)?;
@@ -1153,13 +1173,13 @@ impl Features {
                 t("proj.weight", Matrix, &[r.width, e]);
                 t("post_norm.weight", Vector, &[e]);
             }
-            let ffn = |t: &mut dyn FnMut(&str, Kind, &[usize]), suffix: &str, width: usize| {
+            let ffn = |t: &mut dyn FnMut(&str, Kind, &[usize]), suffix: &str, width: usize, wide: usize| {
                 t(&format!("ffn_gate{suffix}.weight"), Matrix, &[e, width]);
                 t(&format!("ffn_up{suffix}.weight"), Matrix, &[e, width]);
-                t(&format!("ffn_down{suffix}.weight"), Matrix, &[width, e]);
+                t(&format!("ffn_down{suffix}.weight"), Matrix, &[wide, e]);
             };
             match layer.ffn {
-                FeedForward::Unrouted { width } => ffn(&mut t, "", width),
+                FeedForward::Unrouted { width } => ffn(&mut t, "", width, width),
                 FeedForward::Tower { width, bias, .. } => {
                     for (n, dims) in [("up", [e, width]), ("down", [width, e])] {
                         t(&format!("ffn_{n}.weight"), Matrix, &dims);
@@ -1178,13 +1198,16 @@ impl Features {
                             t("exp_probs_b.bias", Vector, &[experts]);
                         }
                     }
+                    let packed = self.expert_widths.get(l).filter(|w| !w.is_empty());
+                    // The columns of their down matrix, each expert's whole blocks.
+                    let wide = packed.map_or(width, |w| w.iter().map(|w| w.next_multiple_of(self.down_block(l)[0])).sum());
                     if let Some(u) = ungated {
                         // Every unit of the layer, expert after expert.
                         t("ffn_up_exps.weight", Matrix, &[e, width]);
                         if u.up_bias {
                             t("ffn_up_exps.bias", Vector, &[width]);
                         }
-                        t("ffn_down_exps.weight", Matrix, &[width, e]);
+                        t("ffn_down_exps.weight", Matrix, &[wide, e]);
                         if u.down_bias {
                             t("ffn_down.bias", Vector, &[e]);
                         }
@@ -1193,15 +1216,19 @@ impl Features {
                             if u.shared_bias {
                                 t("ffn_up_shexp.bias", Vector, &[s.width]);
                             }
-                            t("ffn_down_shexp.weight", Matrix, &[s.width, e]);
+                            t("ffn_down_shexp.weight", Matrix, &[self.shared_columns(l, s.width), e]);
                         }
+                    } else if packed.is_some() {
+                        t("ffn_gate_exps.weight", Matrix, &[e, width]);
+                        t("ffn_up_exps.weight", Matrix, &[e, width]);
+                        t("ffn_down_exps.weight", Matrix, &[wide, e]);
                     } else {
                         t("ffn_gate_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_up_exps.weight", Kind::Bank, &[e, width, experts]);
                         t("ffn_down_exps.weight", Kind::Bank, &[width, e, experts]);
                     }
                     if let Some(s) = shared.filter(|_| ungated.is_none()) {
-                        ffn(&mut t, "_shexp", s.width);
+                        ffn(&mut t, "_shexp", s.width, self.shared_columns(l, s.width));
                         if s.gated {
                             t("ffn_gate_inp_shexp.weight", Vector, &[e]);
                         }
@@ -1240,6 +1267,20 @@ impl Features {
         out
     }
 
+    /// What block `l`'s down matrices round widths up to
+    /// ([`Self::down_blocks`]).
+    #[must_use]
+    pub fn down_block(&self, l: usize) -> [usize; 2] {
+        self.down_blocks.get(l).copied().unwrap_or([1, 1])
+    }
+
+    /// Columns the down matrix of block `l`'s always-on part of `width` units
+    /// has.
+    #[must_use]
+    pub fn shared_columns(&self, l: usize, width: usize) -> usize {
+        width.next_multiple_of(self.down_block(l)[1])
+    }
+
     /// Where every tensor of the model is in `f`, nothing left over.
     ///
     /// # Errors
@@ -1263,7 +1304,7 @@ impl Features {
                     _ => have == w.dims,
                 };
                 if !same {
-                    return Err(format!("'{}' is {have:?}, the model's other tensors want {:?}", w.name, w.dims));
+                    return Err(format!("{}: '{}' is {have:?}, the model's other tensors want {:?}", super::mixture::named(f), w.name, w.dims));
                 }
                 taken.insert(i);
                 out.insert(w.name, (i, None));
@@ -1416,6 +1457,9 @@ fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
 }
 
 /// What a layer's kind is decided from.
+/// The key that says how wide the experts are where they lie end to end.
+const WIDTHS: &str = "expert_feed_forward_lengths";
+
 struct Look<'a> {
     m: &'a Meta<'a>,
     names: &'a Names<'a>,
@@ -1476,11 +1520,13 @@ impl Look<'_> {
         let says = self.m.get("feed_forward.activation").map(|v| v.as_str().ok_or_else(|| format!("feed_forward.activation {v:?} names no activation"))).transpose()?;
         let width = self.names.dim(l, "ffn_down.weight", 0).unwrap_or(0);
         let ungated = self.names.ungated(l);
-        let routed = self.names.experts(l).or_else(|| {
-            // Without a gate, the router (or the header) says how many experts.
-            let experts = self.names.dim(l, "ffn_gate_inp.weight", 1).or_else(|| self.m.size("expert_count"))?;
-            Some((experts, ungated?))
-        });
+        // Without a gate, or end to end, the router (or the header) says how
+        // many experts.
+        let count = || self.names.dim(l, "ffn_gate_inp.weight", 1).or_else(|| self.m.size("expert_count"));
+        let routed = match self.end_to_end(l).or(ungated) {
+            Some(units) => count().map(|experts| (experts, units)),
+            None => self.names.experts(l),
+        };
         let ffn = match (has("ffn_gate.weight"), routed) {
             (true, Some(_)) => return Err(format!("blk.{l} has a dense part beside its routed experts, which is not implemented")),
             (true, None) => FeedForward::Unrouted { width },
@@ -1537,15 +1583,29 @@ impl Look<'_> {
         Ok(Layer { mixer, cross, ffn, attn_norm, ffn_norm, twice, scaled: has("layer_output_scale.weight"), ngram: has("ple_key.weight").then(|| self.ngram(l)).transpose()? })
     }
 
-    /// The widths of the experts of block `l` when they have no gate, from
-    /// `expert_feed_forward_lengths` (one a layer and expert, layer after
-    /// layer): they are stored unpadded, so the widths say where each starts.
+    /// The units of block `l`'s experts with a gate when they lie end to end.
+    /// A bank of three dimensions whose last is one may be written with two:
+    /// a single expert whose width nobody says is read as that.
+    fn end_to_end(&self, l: usize) -> Option<usize> {
+        self.names.end_to_end(l).filter(|_| self.m.get(WIDTHS).is_some() || self.m.size("expert_count") != Some(1))
+    }
+
+    /// The widths of the experts of block `l` when they lie end to end, from
+    /// [`WIDTHS`] (one a layer and expert, layer after layer): the widths say
+    /// where each starts.
     fn widths(&self, l: usize, ffn: FeedForward) -> Result<Vec<usize>, String> {
-        const KEY: &str = "expert_feed_forward_lengths";
-        let FeedForward::Routed { width, experts, ungated: Some(_), .. } = ffn else { return Ok(Vec::new()) };
-        let all = self.m.sizes(KEY).ok_or_else(|| format!("the header does not say the widths of blk.{l}'s experts without a gate ({}.{KEY})", self.m.arch))?;
+        const KEY: &str = WIDTHS;
+        let FeedForward::Routed { width, experts, ungated, .. } = ffn else { return Ok(Vec::new()) };
+        if ungated.is_none() && self.end_to_end(l).is_none() {
+            return Ok(Vec::new());
+        }
+        let all = self.m.get(KEY).ok_or_else(|| format!("blk.{l}'s experts lie end to end and the header does not say their widths ({}.{KEY})", self.m.arch))?;
+        let all = all.as_array().and_then(|v| v.iter().map(uint).collect::<Option<Vec<_>>>()).ok_or_else(|| format!("{KEY} is no list of widths"))?;
         let own = all.get(l * experts..(l + 1) * experts).ok_or_else(|| format!("{KEY} has {} widths, none for blk.{l}'s {experts} experts", all.len()))?;
-        if own.contains(&0) || own.iter().sum::<usize>() != width {
+        if !all.len().is_multiple_of(experts) {
+            return Err(format!("{KEY} has {} widths, which {experts} experts a layer do not make up", all.len()));
+        }
+        if own.contains(&0) || own.iter().try_fold(0usize, |a, &w| a.checked_add(w)) != Some(width) {
             return Err(format!("{KEY} says blk.{l}'s experts are {own:?} wide, its {width} units do not make that up"));
         }
         Ok(own.to_vec())

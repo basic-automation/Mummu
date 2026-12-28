@@ -724,6 +724,12 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// The layer's experts end to end, when this is one of those, and which:
+    /// neighbours of one row run together ([`super::packed`]).
+    fn packed(&self) -> Option<(&std::sync::Arc<super::packed::PackedRow>, usize)> {
+        None
+    }
+
     /// `SwiGLU` on `[rows, hidden]` **as a tensor**: burn 0.22 has one tensor
     /// type across devices, so this moves data only when the caller's device
     /// differs from the expert's — and not at all when they match, which is
@@ -1408,12 +1414,20 @@ impl ExpertPool {
     }
 
     /// Does a decode step of `layer` run without the host: every expert in
-    /// one native bank on `device`, and the device-made route chosen? Then
+    /// one bank on `device` that takes a device-made route
+    /// ([`super::residency::RowBank::launches`]), and the device-made route chosen? Then
     /// the step can be recorded.
     #[must_use]
     pub fn routes_on_device(&self, layer: usize, device: &Device) -> bool {
         self.grouped.verdict() == 1
-            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.native().is_some())
+            && self.bank(layer).is_some_and(|b| b.whole() && b.device() == device && b.launches())
+    }
+
+    /// Has [`Self::run_routed_framed`] kernels for how `layer`'s experts lie
+    /// on their device?
+    #[must_use]
+    pub fn frames(&self, layer: usize) -> bool {
+        self.bank(layer).is_some_and(|b| b.native().is_some())
     }
 
     /// The routed experts of a layer that [`Self::routes_on_device`] for one
@@ -1475,10 +1489,12 @@ impl ExpertPool {
             return per_expert(xt);
         }
         let Some(bank) = self.bank(layer).filter(|b| b.whole() && *b.device() == xt.device()) else { return per_expert(xt) };
-        let Some(banks) = bank.native() else { return per_expert(xt) };
+        if !bank.launches() {
+            return per_expert(xt);
+        }
         let device_routed = |x: Tensor<2>| {
             let route = choice.on_card(&x);
-            super::kquant_gpu::moe_swiglu(&banks[0], &banks[1], &banks[2], bank.act(), x, &route, choice.k())
+            bank.launch(x, &route, choice.k())
         };
         if verdict == 1 {
             return device_routed(xt.clone()).unwrap_or_else(|| per_expert(xt));
@@ -1609,7 +1625,7 @@ impl ExpertPool {
             0 => None,
             n => Some(n),
         };
-        let lends = bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled();
+        let lends = bt > 1 && super::kquant_gpu::supported(&device) && !experts_only() && !super::refarith::enabled() && self.can_lend(layer);
         self.run_layer_lending(layer, xt, routing, host, least.filter(|_| lends))
     }
 
@@ -1680,6 +1696,13 @@ impl ExpertPool {
     /// `Σ w·expert(x)` over host-side experts (`execs[i]` runs `active[i]`),
     /// `[bt, h]` row-major. `device` only decides the activation's backend.
     fn run_homes(host: &[f32], [bt, h]: [usize; 2], active: &[super::residency::Routed<'_>], execs: &[std::sync::Arc<dyn ExpertExec>], device: &Device) -> Vec<f32> {
+        // Experts end to end: neighbours in one product.
+        if !experts_only()
+            && let Some(row) = super::packed::row_of(execs)
+        {
+            let run = || row.run(host, bt, active);
+            return if rayon::current_thread_index().is_some() { run() } else { expert_cpu_pool().install(run) };
+        }
         // One-token decode over host-packed experts: every active expert's
         // gate/up GEMVs in one grouped call, then their down GEMVs in one —
         // the per-expert `swiglu`'s kernels and activation ops, so the same
@@ -2141,6 +2164,13 @@ impl ExpertPool {
     /// ([`Self::lend_by_clock`] sets it).
     pub fn set_lend(&self, least: Option<usize>) {
         self.lend.store(least.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Can experts of `layer` go to a card for one batch of rows? Those end to
+    /// end run at home when they are not resident: no copy of them is made for
+    /// a prompt yet.
+    fn can_lend(&self, layer: usize) -> bool {
+        self.row_len(layer) > 0 && self.home(layer, 0).packed().is_none()
     }
 
     /// Are some of layer `layer`'s experts not on `device`?

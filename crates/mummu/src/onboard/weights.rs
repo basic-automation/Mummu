@@ -14,11 +14,24 @@ use crate::gguf::{GgufFile, GgufTensorInfo};
 use crate::nn::ExpertExec;
 use crate::nn::kquant::{self, KQuantWeight};
 use crate::nn::Activation;
+use crate::nn::packed::PackedRow;
+#[cfg(any(test, feature = "toy-models"))]
+use crate::nn::packed::{FloatRows, Mat};
 use crate::nn::ple::{PleHash, PleInput, PleTable};
 use crate::quant::QuantPolicy;
 
 /// Experts as pool units, `[row][expert]`.
 pub type Rows = Vec<Vec<Arc<dyn ExpertExec>>>;
+
+/// What experts end to end have besides their two matrices.
+#[derive(Debug, Clone, Copy)]
+pub struct End {
+    /// On the gate, or between the two matrices without one.
+    pub act: Activation,
+    pub gated: bool,
+    /// A bias on the up matrix's output.
+    pub bias: bool,
+}
 
 /// Weights by GGUF name.
 pub trait Weights {
@@ -57,15 +70,23 @@ pub trait Weights {
     /// As [`Self::matrix`].
     fn experts(&mut self, layers: &[usize], n: usize, act: Activation) -> Result<Rows, String>;
 
-    /// The experts of layer `l` that have no gate
-    /// ([`super::features::Ungated`]): its units cut at `widths`, `act`
-    /// between the two matrices, with the up bias when `up_bias`.
+    /// [`Self::matrix`] with rows of zeros behind it up to `rows`: for the
+    /// input matrices of a part whose down matrix has as many columns.
+    ///
+    /// # Errors
+    /// As [`Self::matrix`], or a source that stores nothing so.
+    fn matrix_filled(&mut self, name: &str, rows: usize) -> Result<Param<Tensor<2>>, String> {
+        Err(format!("{} cannot fill '{name}' up to {rows} units", self.whose()))
+    }
+
+    /// The experts of layer `l` that lie end to end in the matrices
+    /// `ffn_{gate,up,down}_{part}`: its units cut at `widths`.
     ///
     /// # Errors
     /// As [`Self::matrix`], or a source that holds no such experts.
-    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
-        let _ = (widths, act, up_bias);
-        Err(format!("{} cannot give blk.{l}'s experts without a gate", self.whose()))
+    fn packed_experts(&mut self, l: usize, part: &str, widths: &[usize], of: End) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let _ = (widths, of);
+        Err(format!("{} cannot give blk.{l}'s '{part}' end to end", self.whose()))
     }
 
     /// The n-gram rows and their hash, for a layer that mixes in `width`
@@ -312,20 +333,46 @@ impl Weights for FileWeights<'_> {
         Ok(out)
     }
 
-    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
-        let mut read = |field: &str| -> Result<Vec<f32>, String> {
-            let name = format!("blk.{l}.{field}");
+    fn matrix_filled(&mut self, name: &str, rows: usize) -> Result<Param<Tensor<2>>, String> {
+        let out = self.wants.get(name).map_or(0, |w| w.dims[1]);
+        if out == rows as u64 {
+            return self.matrix(name);
+        }
+        let ([inp, out], w, blocky) = self.rows(name)?;
+        let fill = rows.checked_sub(out).ok_or_else(|| format!("'{name}' has {out} units, more than {rows}"))?;
+        Ok(match w {
+            Ok(w) => {
+                // A block of zero bytes holds zeros in every kind.
+                let mut v = w.raw().to_vec();
+                v.resize(v.len() / out * (out + fill), 0);
+                kquant::param(KQuantWeight::new(w.kind, rows, inp, v).ok_or_else(|| format!("'{name}': not whole blocks"))?, self.device, &self.group)
+            }
+            Err(mut v) => {
+                v.resize(rows * inp, 0.0);
+                let policy = if self.repack == QuantPolicy::Off && blocky && !crate::import::float_load() { QuantPolicy::Q8 } else { self.repack };
+                Param::from_tensor(crate::import::packed_or_float(&v, rows, inp, policy, self.device))
+            }
+        })
+    }
+
+    /// In the types the file has them in, whatever [`Self::repack`] says: a
+    /// view of the mapped file, at home on the host like every bank.
+    fn packed_experts(&mut self, l: usize, part: &str, widths: &[usize], of: End) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let f = self.f;
+        let mut at = |field: &str| -> Result<&GgufTensorInfo, String> {
+            let name = format!("blk.{l}.ffn_{field}");
             let (at, _) = self.places.get(&name).ok_or_else(|| format!("no model here has a '{name}'"))?;
-            let info = &self.f.tensors[*at];
-            let v = self.f.read_tensor_f32(&info.name).map_err(|e| e.to_string())?;
+            let info = &f.tensors[*at];
             self.step(info.byte_len());
-            Ok(v)
+            Ok(info)
         };
-        let up = read("ffn_up_exps.weight")?;
-        let bias = up_bias.then(|| read("ffn_up_exps.bias")).transpose()?;
-        let down = read("ffn_down_exps.weight")?;
-        // At home on the host, like every bank: placement moves what it moves.
-        super::bank::ungated_row(&up, bias.as_deref(), &down, widths, act, &crate::backend::cpu_device())
+        let gate = if of.gated { Some(at(&format!("gate_{part}.weight"))?) } else { None };
+        let (up, down) = (at(&format!("up_{part}.weight"))?, at(&format!("down_{part}.weight"))?);
+        let bias = if of.bias { Some(at(&format!("up_{part}.bias"))?) } else { None };
+        let mat = |t| super::bank::mat(f, t);
+        let bias = bias.map(|b| f.read_tensor_f32(&b.name).map_err(|e| e.to_string())).transpose()?;
+        let row = PackedRow::new(gate.map(mat).transpose()?, mat(up)?, bias, mat(down)?, widths, of.act);
+        Ok(row.map_err(|e| format!("{}: blk.{l}: {e}", self.whose()))?.of(&self.group).experts())
     }
 
     fn ngram(&mut self, width: usize) -> Result<PleInput, String> {
@@ -476,12 +523,23 @@ impl Weights for Made {
         Ok(out)
     }
 
-    fn ungated_experts(&mut self, l: usize, widths: &[usize], act: Activation, up_bias: bool) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
-        let read = |field: &str| self.stored(&format!("blk.{l}.{field}")).map(|(_, v)| v);
-        let up = read("ffn_up_exps.weight")?;
-        let bias = up_bias.then(|| read("ffn_up_exps.bias")).transpose()?;
-        let down = read("ffn_down_exps.weight")?;
-        super::bank::ungated_row(&up, bias.as_deref(), &down, widths, act, &self.device)
+    fn matrix_filled(&mut self, name: &str, rows: usize) -> Result<Param<Tensor<2>>, String> {
+        let (d, mut v) = self.stored(name)?;
+        let inp = d[0];
+        v.resize(rows * usize::try_from(inp).map_err(|e| e.to_string())?, 0.0);
+        Ok(self.matrix_of(&v, &[inp, rows as u64]))
+    }
+
+    fn packed_experts(&mut self, l: usize, part: &str, widths: &[usize], of: End) -> Result<Vec<Arc<dyn ExpertExec>>, String> {
+        let read = |field: &str| self.stored(&format!("blk.{l}.ffn_{field}"));
+        let mat = |field: &str| {
+            let (d, v) = read(&format!("{field}_{part}.weight"))?;
+            let size = |i: usize| usize::try_from(d[i]).map_err(|e| e.to_string());
+            Ok::<_, String>(Mat::Floats(FloatRows::of(&v, size(1)?, size(0)?)))
+        };
+        let gate = of.gated.then(|| mat("gate")).transpose()?;
+        let bias = of.bias.then(|| read(&format!("up_{part}.bias"))).transpose()?.map(|(_, v)| v);
+        Ok(PackedRow::new(gate, mat("up")?, bias, mat("down")?, widths, of.act)?.experts())
     }
 
     fn ngram(&mut self, _: usize) -> Result<PleInput, String> {

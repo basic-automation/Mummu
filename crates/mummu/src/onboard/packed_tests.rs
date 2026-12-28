@@ -1,0 +1,329 @@
+//! Files whose experts lie end to end, against the same experts in padded
+//! banks: made here from any such file ([`end_to_end`]), so that no converter
+//! has a say in what is right.
+
+use burn::tensor::Tensor;
+
+use super::features::{FeedForward, SharedExpert};
+use super::toys::{Toy, write};
+use super::{Options, onboard_gguf};
+use crate::gguf::tests::TestGguf;
+use crate::gguf::{GgmlType, GgufFile, GgufValue};
+use crate::models::CausalLm as _;
+
+const KEY: &str = "expert_feed_forward_lengths";
+
+fn values(t: Tensor<2>) -> Vec<f32> {
+    t.into_data().convert::<f32>().try_into_vec::<f32>().unwrap()
+}
+
+const fn id(t: GgmlType) -> u32 {
+    let mut i = 0;
+    loop {
+        if let Some(o) = GgmlType::from_id(i)
+            && o as u32 == t as u32
+        {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// `v` stored as `to`: f32, f16 or `Q8_0`.
+fn stored_as(v: &[f32], to: GgmlType) -> Vec<u8> {
+    use rayon::prelude::*;
+    match to {
+        GgmlType::F32 => v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        GgmlType::F16 => v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect(),
+        GgmlType::Q80 => v
+            .par_chunks_exact(32)
+            .flat_map_iter(|b| {
+                let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                let by = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                half::f16::from_f32(scale).to_le_bytes().into_iter().chain(b.iter().map(move |v| (v * by).round() as i8 as u8)).collect::<Vec<u8>>()
+            })
+            .collect(),
+        _ => panic!("no way to write {to:?} here"),
+    }
+}
+
+/// The widths the header of `f` gives, a list a layer.
+fn widths_of(f: &GgufFile) -> Vec<Vec<usize>> {
+    let key = |k: &str| f.get(&format!("{}.{k}", f.architecture().unwrap())).unwrap();
+    let n = usize::try_from(key("expert_count").as_u64().unwrap()).unwrap();
+    let all: Vec<usize> = key(KEY).as_array().unwrap().iter().map(|v| usize::try_from(v.as_i64().unwrap()).unwrap()).collect();
+    all.chunks(n).map(<[usize]>::to_vec).collect()
+}
+
+/// `f`, whose experts lie in banks padded to the widest, with its experts end
+/// to end: gate and up stored as `rows`, down as `down`. All else is copied.
+fn end_to_end(f: &GgufFile, rows: GgmlType, down: GgmlType) -> Vec<u8> {
+    let widths = widths_of(f);
+    let mut header = f.metadata.iter().fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
+    let mut payload: Vec<u8> = Vec::new();
+    for t in &f.tensors {
+        payload.resize(payload.len().next_multiple_of(32), 0);
+        let at = payload.len() as u64;
+        let layer = t.name.strip_prefix("blk.").and_then(|n| n.split_once('.')).and_then(|(l, _)| l.parse::<usize>().ok());
+        let is_down = t.name.contains(".ffn_down_");
+        let part = if t.name.ends_with("_exps.weight") { Some(false) } else if t.name.ends_with("shexp.weight") && !t.name.contains("gate_inp") { Some(true) } else { None };
+        let Some(shared) = part else {
+            header = header.tensor(&t.name, &t.dims, id(t.dtype), at);
+            payload.extend(f.read_tensor_raw(&t.name).unwrap());
+            continue;
+        };
+        let v = f.read_tensor_f32(&t.name).unwrap();
+        let size = |i: usize| usize::try_from(t.dims[i]).unwrap();
+        let (inp, out) = (size(0), size(1));
+        // Every expert's own part of its bank, one after another.
+        let own = if shared { vec![if is_down { inp } else { out }] } else { widths[layer.unwrap()].clone() };
+        let bank = |e: usize| &v[e * inp * out..(e + 1) * inp * out];
+        let (dims, v, to) = if is_down {
+            let block = usize::try_from(down.block_size()).unwrap();
+            let wide: usize = own.iter().map(|w| w.next_multiple_of(block)).sum();
+            let mut all = Vec::with_capacity(wide * out);
+            for o in 0..out {
+                for (e, &w) in own.iter().enumerate() {
+                    all.extend_from_slice(&bank(e)[o * inp..o * inp + w]);
+                    all.resize(all.len() + w.next_multiple_of(block) - w, 0.0);
+                }
+            }
+            ([wide as u64, out as u64], all, down)
+        } else {
+            let all: Vec<f32> = own.iter().enumerate().flat_map(|(e, &w)| bank(e)[..w * inp].iter().copied()).collect();
+            ([inp as u64, own.iter().sum::<usize>() as u64], all, rows)
+        };
+        header = header.tensor(&t.name, &dims, id(to), at);
+        payload.extend(stored_as(&v, to));
+    }
+    header.build_with_payload(&payload)
+}
+
+/// Widths no block has, of a toy's four experts 64 wide at most.
+const WIDTHS: [[i32; 4]; 4] = [[40, 64, 7, 33], [1, 64, 20, 50], [64, 64, 64, 64], [3, 5, 64, 31]];
+
+/// A toy with an always-on part of 44 units and `top_k` of four experts, one
+/// choice for all of its layers, written with padded banks. `share`: one in
+/// two layers instead.
+fn padded(top_k: usize) -> super::toys::Written {
+    let mut t = Toy::converted();
+    for l in &mut t.x.layers {
+        if let FeedForward::Routed { top_k: k, shared, width, experts, .. } = &mut l.ffn {
+            assert_eq!(*experts, 4);
+            *width = 64;
+            *k = top_k;
+            *shared = Some(SharedExpert { width: 44, gated: false });
+        }
+    }
+    let made = t.weights(&crate::backend::cpu_device());
+    let tensors: Vec<_> = t
+        .x
+        .tensors()
+        .into_iter()
+        .map(|w| {
+            let (dims, mut v) = made.stored(&w.name).unwrap();
+            if let Some((l, field)) = w.name.strip_prefix("blk.").and_then(|n| n.split_once('.')).filter(|(_, f)| f.ends_with("_exps.weight")) {
+                let widths = WIDTHS[l.parse::<usize>().unwrap()];
+                let (inp, out) = (dims[0] as usize, dims[1] as usize);
+                for (i, v) in v.iter_mut().enumerate() {
+                    let unit = if field.starts_with("ffn_down") { i % inp } else { i / inp % out };
+                    if unit >= widths[i / (inp * out)] as usize {
+                        *v = 0.0;
+                    }
+                }
+            }
+            (w.name, dims, v)
+        })
+        .collect();
+    let all: Vec<i32> = WIDTHS[..t.x.layers.len()].iter().flatten().copied().collect();
+    write(t.header().kv_i32_array(&format!("{}.{KEY}", t.arch), &all), tensors, false)
+}
+
+/// A file of these bytes beside `of`.
+fn beside(of: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let p = of.with_file_name(name);
+    std::fs::write(&p, bytes).unwrap();
+    p
+}
+
+/// Eight tokens as a prompt, then two more, on `d`.
+fn answers(g: &super::Graph, d: &burn::tensor::Device) -> Vec<f32> {
+    let _all = crate::models::AllRows::enter();
+    let mut c = g.new_cache();
+    let mut out = values(g.forward(&[3, 17, 5, 9, 40, 2, 11, 28], 0, &mut c, d));
+    for (i, id) in [33u32, 8].into_iter().enumerate() {
+        out.extend(values(g.forward(&[id], 8 + i, &mut c, d)));
+    }
+    out
+}
+
+fn worst(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let peak = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+    a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / peak
+}
+
+const MIXES: [(GgmlType, GgmlType); 5] = [(GgmlType::F32, GgmlType::F32), (GgmlType::F16, GgmlType::F16), (GgmlType::Q80, GgmlType::Q80), (GgmlType::Q80, GgmlType::F16), (GgmlType::F32, GgmlType::Q80)];
+
+/// Experts end to end are the padded ones, in every mix of types a toy can be
+/// written in, all on or two of four, with a choice shared by a block of
+/// layers and an always-on part whose width is no whole block.
+#[test]
+fn experts_end_to_end_are_the_padded_ones() {
+    let host = crate::backend::cpu_device();
+    for top_k in [4, 2] {
+        let old = padded(top_k);
+        let f = GgufFile::open(&old).unwrap();
+        let want = answers(&onboard_gguf(&old, &host, Options::default()).unwrap().graph, &host);
+        for (rows, down) in MIXES {
+            let new = beside(&old, "packed.gguf", &end_to_end(&f, rows, down));
+            let g = onboard_gguf(&new, &host, Options::default()).unwrap().graph;
+            let pool = super::moe::pool(&g).unwrap();
+            for (l, widths) in WIDTHS.iter().enumerate().take(pool.num_layers()) {
+                for (e, &w) in widths.iter().enumerate() {
+                    let home = pool.home(l, e);
+                    let (row, at) = home.packed().expect("a view of its layer's units");
+                    assert_eq!((at, row.units(&(e..e + 1)).len()), (e, w as usize));
+                }
+            }
+            let limit = if matches!((rows, down), (GgmlType::F32, GgmlType::F32)) { 1e-4 } else if down == GgmlType::F16 && rows == GgmlType::F16 { 1e-3 } else { 2e-2 };
+            let apart = worst(&answers(&g, &host), &want);
+            println!("{rows:?} and {down:?}, {top_k} of 4 on: apart by {apart:.1e}");
+            assert!(apart < limit, "{rows:?} and {down:?}, {top_k} on: {apart}");
+        }
+    }
+}
+
+/// The same on a card: every expert there, or every other one.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_experts_end_to_end_are_the_padded_ones() {
+    use super::rehome;
+    let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+    for top_k in [4, 2] {
+        let old = padded(top_k);
+        let f = GgufFile::open(&old).unwrap();
+        let want = answers(&onboard_gguf(&old, &host, Options::default()).unwrap().graph, &host);
+        for (rows, down) in MIXES {
+            let new = beside(&old, "packed.gguf", &end_to_end(&f, rows, down));
+            let mut g = onboard_gguf(&new, &host, Options::default()).unwrap().graph;
+            let mut copies = rehome::Copies::default();
+            for p in rehome::parts(&g) {
+                rehome::send(&mut g, &p, &gpu, &mut copies).unwrap();
+            }
+            let pool = super::moe::pool(&g).unwrap();
+            for step in [1, 2] {
+                for l in 0..pool.num_layers() {
+                    let on: Vec<u16> = (0..4).step_by(step).collect();
+                    pool.set_resident(l, &on, &gpu).unwrap();
+                }
+                for on_card in [true, false] {
+                    pool.set_device_routed(on_card);
+                    let apart = worst(&answers(&g, &gpu), &want);
+                    println!("{rows:?} and {down:?}, {top_k} of 4 on, every {step}. there, chosen there {on_card}: apart by {apart:.1e}");
+                    assert!(apart < 2e-2, "{rows:?} and {down:?}, {top_k} on, every {step}. there: {apart}");
+                }
+            }
+        }
+    }
+}
+
+/// A header and tensors that do not agree are refused, and the file named.
+#[test]
+fn malformed_experts_end_to_end_are_refused() {
+    let host = crate::backend::cpu_device();
+    let old = padded(4);
+    let good = beside(&old, "good.gguf", &end_to_end(&GgufFile::open(&old).unwrap(), GgmlType::Q80, GgmlType::Q80));
+    let f = GgufFile::open(&good).unwrap();
+    // The file again, a key's value or a tensor's shape and type changed.
+    type Dims = (Vec<u64>, u32);
+    let again = |key: &dyn Fn(&str, &GgufValue) -> Option<GgufValue>, tensor: &dyn Fn(&str, Dims) -> Dims| {
+        let mut h = f.metadata.iter().filter_map(|(k, v)| Some((k, key(k, v)?))).fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, &v));
+        let mut payload = Vec::new();
+        for t in &f.tensors {
+            payload.resize(payload.len().next_multiple_of(32), 0);
+            let (dims, ty) = tensor(&t.name, (t.dims.clone(), id(t.dtype)));
+            h = h.tensor(&t.name, &dims, ty, payload.len() as u64);
+            let mut raw = f.read_tensor_raw(&t.name).unwrap();
+            if ty != id(t.dtype) || dims != t.dims {
+                raw.resize(raw.len() * 2, 0);
+            }
+            payload.extend(raw);
+        }
+        beside(&old, "bad.gguf", &h.build_with_payload(&payload))
+    };
+    let same_key = |_: &str, v: &GgufValue| Some(v.clone());
+    let same = |_: &str, d: Dims| d;
+    let refused = |p: &std::path::Path, says: &[&str]| {
+        let e = onboard_gguf(p, &host, Options::default()).err().expect("refused");
+        assert!(e.contains("bad.gguf"), "names the file: {e}");
+        says.iter().for_each(|s| assert!(e.contains(s), "{s}: {e}"));
+    };
+    let is = |k: &str| k.ends_with(KEY);
+    assert!(onboard_gguf(&again(&same_key, &same), &host, Options::default()).is_ok(), "unchanged it loads");
+    refused(&again(&|k, v| (!is(k)).then(|| v.clone()), &same), &[KEY, "blk.0"]);
+    let list = |change: &dyn Fn(&mut Vec<GgufValue>), k: &str, v: &GgufValue| {
+        let mut all = if is(k) { v.as_array().unwrap().to_vec() } else { return Some(v.clone()) };
+        change(&mut all);
+        Some(GgufValue::Array(all))
+    };
+    refused(&again(&|k, v| list(&|a| a[1] = a[0].clone(), k, v), &same), &[KEY, "blk.0"]);
+    refused(&again(&|k, v| list(&|a| drop(a.pop()), k, v), &same), &[KEY]);
+    // Two widths changed places between blocks: as many units, other columns.
+    let widths = |k: &str, v: &GgufValue| list(&|a| { a[0] = GgufValue::I32(33); a[3] = GgufValue::I32(40); a[1] = GgufValue::I32(63); a[2] = GgufValue::I32(8); }, k, v);
+    assert!(onboard_gguf(&again(&widths, &same), &host, Options::default()).is_ok(), "the same columns, which only the values could tell");
+    let widths = |k: &str, v: &GgufValue| list(&|a| { a[0] = GgufValue::I32(65); a[1] = GgufValue::I32(39); }, k, v);
+    refused(&again(&widths, &same), &["blk.0.ffn_down_exps.weight"]);
+    refused(&again(&same_key, &|n, (d, t)| if n == "blk.1.ffn_down_exps.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.1.ffn_down_exps.weight"]);
+    refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_down_shexp.weight" { (vec![d[0] + 32, d[1]], t) } else { (d, t) }), &["blk.0.ffn_down_shexp.weight"]);
+    // A type no kernel multiplies.
+    refused(&again(&same_key, &|n, (d, t)| if n == "blk.0.ffn_up_exps.weight" { (d, id(GgmlType::Q40)) } else { (d, t) }), &["blk.0.ffn_up_exps.weight", "Q4_0"]);
+    // And no pack is made of it.
+    let dir = old.with_file_name("pack");
+    let e = crate::pack::import_gguf(&good, &dir, &crate::pack::Precision::ALL, &|t| crate::disk::import_action(t, 4), |_, _, _| {}).expect_err("refused");
+    assert!(e.contains("good.gguf") && e.contains("end to end") && !dir.exists(), "{e}");
+}
+
+/// The stored blocks reach the kernels as the file has them: views of its
+/// map, in any type.
+#[test]
+fn a_matrix_end_to_end_is_a_view_of_the_file() {
+    use crate::nn::kquant::Kind;
+    use crate::nn::kquant::tests::blocks;
+    use crate::nn::packed::Mat;
+    const N: usize = 256;
+    for (ty, bytes) in [
+        (GgmlType::Q4K, blocks(Kind::Q4K, 9, N)),
+        (GgmlType::Q6K, blocks(Kind::Q6K, 9, N)),
+        (GgmlType::Q80, blocks(Kind::Q80, 9, N)),
+        (GgmlType::F16, (0..9 * N * 2).map(|i| (i % 60) as u8).collect()),
+        (GgmlType::F32, (0..9 * N * 4).map(|i| (i % 60) as u8).collect()),
+    ] {
+        let raw = TestGguf::new().kv_str("general.architecture", "test").tensor("m.weight", &[N as u64, 9], id(ty), 0).build_with_payload(&bytes);
+        let dir = std::env::temp_dir().join(format!("mummu-view-{}-{ty:?}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.gguf");
+        std::fs::write(&p, raw).unwrap();
+        let f = GgufFile::open(&p).unwrap();
+        let m = super::bank::mat(&f, &f.tensors[0]).unwrap();
+        assert_eq!((m.out(), m.inp(), m.bytes()), (9, N, bytes.len()), "{ty:?}");
+        assert!(m.mapped() && m.rows(&(2..5)).mapped() && m.cols(&(0..N)).mapped(), "{ty:?}");
+        assert_eq!(m.gathered(), bytes, "{ty:?}");
+        assert_eq!(matches!(m, Mat::Blocks(_)), ty.block_size() > 1);
+        drop(f);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Write `MUMMU_SPLIT_GGUF`, a real file with padded banks, again with its
+/// experts end to end, as `MUMMU_SPLIT_OUT`: gate, up and down in `Q8_0`.
+#[test]
+#[ignore = "writes a real model's file"]
+fn a_real_file_is_written_end_to_end() {
+    let (from, to) = ["MUMMU_SPLIT_GGUF", "MUMMU_SPLIT_OUT"].map(|k| std::path::PathBuf::from(std::env::var_os(k).expect(k))).into();
+    let bytes = end_to_end(&GgufFile::open(&from).unwrap(), GgmlType::Q80, GgmlType::Q80);
+    println!("{} bytes from {}", bytes.len(), std::fs::metadata(&from).unwrap().len());
+    std::fs::write(&to, bytes).unwrap();
+}

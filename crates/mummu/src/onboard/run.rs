@@ -521,9 +521,15 @@ impl Graph {
                         ffn = ffn.max(activation_peak_per_token_bytes(a.weights.gate.val().dims()[1]));
                     }
                     let r = &p.routed;
-                    let width = p.pool.home(p.layer, 0).kquant_sites().map_or(self.hidden, |s| s[0].shape().0);
-                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + r.top_k)) as u64;
-                    routed = routed.max(rows + activation_peak_per_token_bytes(width * r.top_k));
+                    let home = p.pool.home(p.layer, 0);
+                    // Of experts end to end every unit runs for each token,
+                    // and no token's row is gathered.
+                    let (units, gathered) = match home.packed() {
+                        Some((row, _)) => (row.shape()[0], 0),
+                        None => (home.kquant_sites().map_or(self.hidden, |s| s[0].shape().0) * r.top_k, r.top_k),
+                    };
+                    let rows = 4 * (r.n_experts + 2 * self.hidden * (1 + gathered)) as u64;
+                    routed = routed.max(rows + activation_peak_per_token_bytes(units));
                 }
                 _ => {}
             }
@@ -1328,7 +1334,7 @@ impl Graph {
             Block::Experts(p) => {
                 // All of its launches or none: one description, one form.
                 let routed = p.routed.router().is_none_or(|r| r.gate.plain().is_some()) && p.pool.routes_on_device(p.layer, device) && !WITHOUT_EXPERTS.get();
-                let here = routed && framed_here(p, device);
+                let here = routed && p.pool.frames(p.layer) && framed_here(p, device);
                 (here, here)
             }
             Block::Head(h) => (!self.host.two_pass_head() && self.head_param(h).is_some_and(|p| fits(&p, device)), false),
