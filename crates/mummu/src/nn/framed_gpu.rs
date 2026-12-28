@@ -2240,7 +2240,8 @@ mod cube_impl {
             k: usize,
         ) -> FloatTensor<Self> {
             let [x, gamma, route] = [x, gamma, route].map(into_contiguous);
-            let owner = into_contiguous(owner);
+            // What stands in for it where nothing is chosen is a weight.
+            let owner = if has & OWNED != 0 { into_contiguous(owner) } else { owner };
             let out = empty_device::<R, f32>(x.client.clone(), x.device.clone(), Shape::new([1, outs.iter().sum()]));
             let small = |n: usize| u32::try_from(n).expect("a size fits u32");
             let kind = Kind::Units { k: small(k), na: small(outs[0]) };
