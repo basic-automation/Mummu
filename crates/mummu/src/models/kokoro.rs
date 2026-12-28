@@ -6,9 +6,11 @@
 //! predictor) and a speed. Output: 24 kHz mono PCM plus the per-token frame
 //! durations (one frame = 600 samples = 25 ms at 1×, pads included).
 //!
-//! The network is three graphs of the shared blocks, built off the official
-//! `kokoro-v1_0.pth` by [`crate::onboard::speech`], after `hexgrad/kokoro`'s
-//! `KModel.forward_with_tokens`; they run, and are tuned, like any graph.
+//! The network is three graphs of the shared blocks, built by
+//! [`crate::onboard::speech`] off a converted Kokoro-82M: its file of experts
+//! ([`crate::onboard::voice`]; the official `kokoro-v1_0.pth` is dense and is
+//! not loaded), after `hexgrad/kokoro`'s `KModel.forward_with_tokens`; they
+//! run, and are tuned, like any graph.
 //! What is here is what surrounds them: the inputs and their checks, the
 //! host's excitation between them, windows for streaming, the output stage,
 //! and the sample they are tuned on. Batch size is 1.
@@ -207,20 +209,20 @@ fn readback<const D: usize>(t: Tensor<D>) -> Res<Vec<f32>> {
 }
 
 impl Kokoro {
-    /// Load the official `kokoro-v1_0.pth` (Kokoro-82M v1.0). It never waits
+    /// Load a converted Kokoro-82M v1.0: its file of experts (a GGUF, or a
+    /// directory holding one), the only form it loads from. It never waits
     /// for a tune: with none known it runs on safe defaults while one goes on
     /// in the background ([`Self::poll_tune`] switches over;
     /// [`crate::init::tuning_first`] waits instead).
     ///
     /// # Errors
     ///
-    /// When the file can't be read or a tensor is missing or mis-shaped.
+    /// When the file can't be read, is dense (no experts), or a tensor is
+    /// missing or mis-shaped.
     pub fn load(pth: &Path, device: &Device) -> Res<Self> {
         let bad = |e: String| KokoroError::Weights(format!("{}: {e}", pth.display()));
-        let mut dict = crate::pytorch::StateDict::open(pth).map_err(KokoroError::Weights)?;
-        // `bert.module.embeddings...` → `bert.embeddings...`
-        dict.tensors.iter_mut().for_each(|t| t.name = t.name.replacen(".module.", ".", 1));
-        let mut net = Speaker::build(pth, &dict, &FACTS, device).map_err(bad)?;
+        let file = model_file(pth).map_err(bad)?;
+        let mut net = Speaker::open(&file, &FACTS, device).map_err(bad)?;
         for g in [&mut net.durations, &mut net.prosody] {
             (g.pool, g.host) = (std::sync::Arc::clone(&net.vocoder.pool), std::sync::Arc::clone(&net.vocoder.host));
         }
@@ -595,6 +597,24 @@ impl Kokoro {
     fn post_process(&self, pcm: Vec<f32>) -> Vec<f32> {
         let cfg = self.post_config();
         if cfg.is_empty() { pcm } else { crate::audio::post::process(&cfg, &pcm, SAMPLE_RATE) }
+    }
+}
+
+/// The model file at `path`: itself, or the one `.gguf` in the directory.
+fn model_file(path: &Path) -> Result<std::path::PathBuf, String> {
+    if !path.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    let mut found: Vec<_> = std::fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "gguf"))
+        .collect();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err("no .gguf in the directory".into()),
+        n => Err(format!("{n} .gguf files in the directory: which is the model?")),
     }
 }
 

@@ -27,7 +27,7 @@ fn stacks<'a>(graphs: &[&'a Graph]) -> impl Iterator<Item = &'a Stacks> {
 }
 
 fn lstms<'a>(graphs: &[&'a Graph]) -> impl Iterator<Item = &'a MoeLayer<BiLstm>> {
-    graphs.iter().flat_map(|g| &g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false } = &n.block { Some(layer) } else { None })
+    graphs.iter().flat_map(|g| &g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false, .. } = &n.block { Some(layer) } else { None })
 }
 
 /// The settings `graphs` offer, mildest effect first.
@@ -148,7 +148,7 @@ fn stacks_mut<'a>(graphs: &'a mut [&mut Graph]) -> Vec<&'a mut Stacks> {
 }
 
 fn lstms_mut<'a>(graphs: &'a mut [&mut Graph]) -> impl Iterator<Item = &'a mut MoeLayer<BiLstm>> {
-    graphs.iter_mut().flat_map(|g| &mut g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false } = &mut n.block { Some(layer) } else { None })
+    graphs.iter_mut().flat_map(|g| &mut g.nodes).filter_map(|n| if let Block::Lstm { layer, exact: false, .. } = &mut n.block { Some(layer) } else { None })
 }
 
 /// Every setting exact, and what they need recorded on the next runs.
@@ -389,6 +389,7 @@ mod tests {
             convs: [conv(s), conv(s + 2)],
             norms: [affine(s + 4), affine(s + 6)],
             slopes: [made([1, 16, 1], s + 8).add_scalar(1.5), made([1, 16, 1], s + 9).add_scalar(1.5)],
+            gate: None,
         };
         ResStack::new(vec![layer(seed), layer(seed + 20)], group)
     }
@@ -396,7 +397,7 @@ mod tests {
     fn lstm(seed: u64, exact: bool) -> Block {
         let h = 8;
         let whh = made([2 * h * 4 * h], seed).into_data().try_into_vec::<f32>().unwrap();
-        Block::Lstm { layer: layers::lstm(BiLstm::new(made([16, 8 * h], seed + 1), made([8 * h], seed + 2), whh, h)), exact }
+        Block::Lstm { layer: layers::lstm(BiLstm::new(made([16, 8 * h], seed + 1), made([8 * h], seed + 2), whh, h)), exact, gates: [None, None] }
     }
 
     /// Rows through two LSTMs and stacks: a graph no model here is.

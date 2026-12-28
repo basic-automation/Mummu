@@ -283,8 +283,19 @@ pub enum Block {
     ConvT(MoeLayer<ConvT>),
     /// A bidirectional LSTM over the rows, its directions the experts:
     /// `[1, t, d]` → `[1, t, 2h]`. `exact`: its output decides how many rows
-    /// follow, so it is never reduced.
-    Lstm { layer: MoeLayer<BiLstm>, exact: bool },
+    /// follow, so it is never reduced. `gates`: per direction, a file's
+    /// router when its experts may be left out
+    /// ([`super::voice::gated_lstm`]).
+    Lstm { layer: MoeLayer<BiLstm>, exact: bool, gates: [Option<std::sync::Arc<super::voice::Gate>>; 2] },
+    /// Between the convs of a file's pair whose experts may be left out:
+    /// `(y [1, c, t], style [1, 1, s], x [1, ci, t])`: the norm `fc` over
+    /// the frames where each channel ran, `act`, and the channels left out
+    /// 0 (or their fill). The router reads `x`, the first conv's input.
+    Gated { fc: MoeLayer<Linear>, gate: std::sync::Arc<super::voice::Gate>, act: crate::nn::Activation },
+    /// `(y, x)`: `y` where its units ran, 0 (or their fill) where they did
+    /// not; the router reads `x` `[1, ci, t]`. `time_major`: `y` is
+    /// `[1, t, c]`.
+    Masked { gate: std::sync::Arc<super::voice::Gate>, time_major: bool },
     /// A norm over time whose scale and shift a projection reads off a style
     /// row: `(x [1, c, t], style [1, 1, s])`.
     AdaIn(MoeLayer<Linear>),
@@ -397,6 +408,8 @@ impl Block {
             Self::Side(_) => "side",
             Self::ConvT(_) => "conv_t",
             Self::Lstm { .. } => "lstm",
+            Self::Gated { .. } => "gated",
+            Self::Masked { .. } => "masked",
             Self::AdaIn(_) => "ada_in",
             Self::AdaNorm(_) => "ada_norm",
             Self::Stacks(_) => "stacks",

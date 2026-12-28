@@ -1849,9 +1849,18 @@ fn ungated_layer(d: &Device, within: f64) {
     let (router, router_bias, x) = (spread(hidden * e, 5), spread(e, 6), spread(rows * hidden, 7));
     let f = |v: &[f32]| v.iter().map(|&v| f64::from(v)).collect::<Vec<_>>();
     let (up64, down64, x64) = (f(&up), f(&down), f(&x));
-    for top_k in [e, 2] {
-        let pool = std::sync::Arc::new(ExpertPool::new(vec![super::bank::ungated_row(&up, Some(&up_bias), &down, &widths, Activation::Gelu, d).unwrap()]));
-        pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], d)));
+    // On a card: built there, and (as a file's are) built at home and
+    // copied there as the row's residents.
+    let copies = if crate::backend::is_flex(d) { vec![false] } else { vec![false, true] };
+    for (top_k, copied) in copies.into_iter().flat_map(|c| [(e, c), (2, c)]) {
+        let home = if copied { host() } else { d.clone() };
+        let pool = std::sync::Arc::new(ExpertPool::new(vec![super::bank::ungated_row(&up, Some(&up_bias), &down, &widths, Activation::Gelu, &home).unwrap()]));
+        pool.set_bias(0, Some(crate::import::device_tensor(down_bias.clone(), [hidden], &home)));
+        if copied {
+            let all: Vec<u16> = (0..u16::try_from(e).unwrap()).collect();
+            pool.set_resident(0, &all, d).expect("experts without a gate copied to the card");
+            assert!(pool.bank(0).is_some());
+        }
         let tensor = |v: &[f32], shape: [usize; 2]| crate::import::device_tensor(v.to_vec(), shape, d);
         let layer = ExpertLayer {
             pool: std::sync::Arc::clone(&pool),
@@ -1880,7 +1889,7 @@ fn ungated_layer(d: &Device, within: f64) {
             let peak = want.iter().fold(0f64, |m, v| m.max(v.abs()));
             worst = worst.max(got[r * hidden..][..hidden].iter().zip(&want).map(|(a, b)| (f64::from(*a) - b).abs()).fold(0f64, f64::max) / peak);
         }
-        println!("experts without a gate, {top_k} of {e} on: apart by {worst:.2e} at most (of the row's largest)");
+        println!("experts without a gate{}, {top_k} of {e} on: apart by {worst:.2e} at most (of the row's largest)", if copied { ", copied to the card" } else { "" });
         assert!(worst < within, "{top_k} of {e} experts: apart by {worst}");
     }
 }
@@ -1925,6 +1934,39 @@ fn gpu_experts_without_a_gate_are_what_their_numbers_say() {
         ungated_layer(&d, 4.0 * 2f64.powi(-10));
         ungated_models(&d, 4.0 * 2f64.powi(-10));
     }
+}
+
+/// PL-BERT's one layer of experts without a gate, run at every pass: with
+/// every expert on, how the units are cut into experts changes nothing; a
+/// router that picks some chooses at each pass, from that pass's input.
+#[test]
+fn a_shared_layer_of_experts_without_a_gate_chooses_at_every_pass() {
+    let _path = steady();
+    let d = host();
+    let run = |t: &Toy| {
+        let path = t.file(false);
+        let x = Features::of(&GgufFile::open(&path).unwrap()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(told(&x), told(&t.x));
+        let g = load(&path);
+        let built = answers(&t.graph(&d), false);
+        let got = answers(&g, false);
+        near("from the file and built", &built, &got);
+        (g, got)
+    };
+    let (g, four) = run(&Toy::shared_ungated(4, &[8, 16, 24, 16]));
+    assert!(four.iter().any(|v| v.abs() > 1e-2));
+    let pool = super::moe::pool(&g).expect("experts");
+    assert_eq!(pool.num_layers(), 1, "one row for every pass");
+    let experts = g.nodes.iter().filter(|n| matches!(n.block, super::ir::Block::Experts(_))).count();
+    assert_eq!(experts, 3, "the experts at each of three passes");
+    // The same units and weights cut in two, both on: the router (of other
+    // rows) chooses nothing, so the numbers are the same.
+    let (_, halves) = run(&Toy::shared_ungated(2, &[40, 24]));
+    near("cut in two", &four, &halves);
+    // Some experts off: other numbers, all finite.
+    let (_, some) = run(&Toy::shared_ungated(2, &[8, 16, 24, 16]));
+    assert!(some.iter().all(|v| v.is_finite()));
+    assert!(some.iter().zip(&four).any(|(a, b)| (a - b).abs() > 1e-4), "two of four on is not all four");
 }
 
 /// What the header must say of experts without a gate, and what may not

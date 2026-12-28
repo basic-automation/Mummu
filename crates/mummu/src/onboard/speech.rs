@@ -7,9 +7,12 @@
 //! 3. [`Speaker::vocoder`]: features and the excitation made from the pitch
 //!    → samples.
 //!
-//! Which layers there are, and their sizes, are read off the state dict's
-//! tensors; what it leaves out is [`Facts`]. The text encoder in front is a
-//! sentence encoder like any other and goes through the one builder
+//! They are read from a voice model's file of experts ([`super::voice`]):
+//! which layers there are, and their sizes, are read off its tensors (under
+//! the checkpoint's names once the experts are put back in place); what it
+//! leaves out is [`Facts`]. A part split into experts runs as those experts
+//! (their widths, the file's). The text encoder in front is a sentence
+//! encoder like any other and goes through the one builder
 //! ([`super::build`]).
 
 use std::collections::HashMap;
@@ -22,7 +25,8 @@ use burn::tensor::{Device, Tensor, TensorData};
 use super::ir::{Block, Graph, Modality, Origin, Slot};
 use super::layers::{self, EXPERTS, MoeLayer};
 use super::styled::{Layer, Levels, ResStack, Stacks};
-use crate::gguf::GgufValue;
+use super::voice::{self, Sites};
+use crate::gguf::GgufFile;
 use crate::nn::conv::{Conv, ConvSpec, ConvT, Pad, Reload};
 use crate::nn::lstm::BiLstm;
 use crate::nn::stft::Stft;
@@ -65,9 +69,19 @@ struct Reader<'a> {
     dict: &'a StateDict,
     at: HashMap<&'a str, usize>,
     device: &'a Device,
+    sites: &'a Sites,
+    /// The sites the graphs run.
+    used: std::collections::HashSet<String>,
 }
 
 impl Reader<'_> {
+    /// The router of site `p` when its experts may be left out.
+    fn gate(&mut self, p: &str) -> Option<Arc<voice::Gate>> {
+        let site = self.sites.get(p)?;
+        self.used.insert(p.to_string());
+        voice::Gate::of(site)
+    }
+
     fn has(&self, name: &str) -> bool {
         self.at.contains_key(name)
     }
@@ -149,7 +163,15 @@ impl Reader<'_> {
         let bias = self.bias(of)?;
         let (w, again) = self.conv_weight(of)?;
         let spec = ConvSpec::new(w.dims()[2]).with_stride(stride).with_dilation(dilation).with_pad(Pad::Explicit(pad, pad));
-        Ok(layers::conv(Conv::new(w, bias, spec).with_reload(again), EXPERTS))
+        let c = Conv::new(w, bias, spec).with_reload(again);
+        Ok(match self.sites.get(of) {
+            // Its experts, as the file cut them.
+            Some(site) => {
+                self.used.insert(of.to_string());
+                layers::conv_ranges(c, &site.ranges())
+            }
+            None => layers::conv(c, EXPERTS),
+        })
     }
 
     /// A conv that keeps the length.
@@ -172,7 +194,8 @@ impl Reader<'_> {
         let b = Tensor::cat(vec![b("")?, b("_reverse")?], 0);
         let h = hf.dims()[0];
         let whh = Tensor::stack::<3>(vec![hf, hr], 0).into_data().convert::<f32>().try_into_vec::<f32>().map_err(|e| format!("{e:?}"))?;
-        Ok(Block::Lstm { layer: layers::lstm(BiLstm::new(Tensor::cat(vec![f?, r?], 1), b, whh, h)), exact })
+        let gates = ["forward", "reverse"].map(|d| self.gate(&format!("{of}.{d}")));
+        Ok(Block::Lstm { layer: layers::lstm(BiLstm::new(Tensor::cat(vec![f?, r?], 1), b, whh, h)), exact, gates })
     }
 
     /// How many of `of`'s children `0.`, `1.`, ... there are.
@@ -213,17 +236,23 @@ impl Wire {
         let part = |n: &str| format!("{of}.{n}");
         let mut y = self.node(Block::AdaIn(r.linear(&part("norm1.fc"))?), &[x, style]);
         y = self.act(slope, y);
-        let pool = part("pool.weight_v");
-        let doubles = r.has(&pool);
+        let pool = [".weight_v", ".weight"].map(|s| format!("{of}.pool{s}")).into_iter().find(|n| r.has(n));
+        let doubles = pool.is_some();
         let mut short = x;
-        if doubles {
+        if let Some(pool) = pool {
             let groups = r.shape(&pool)?[0];
             y = self.node(r.conv_t(&part("pool"), 2, 1, 1, groups)?, &[y]);
             short = self.node(Block::Repeat(2), &[short]);
         }
+        let into = y;
         y = self.node(Block::Conv { layer: r.same(&part("conv1"), 1)?, site }, &[y]);
-        y = self.node(Block::AdaIn(r.linear(&part("norm2.fc"))?), &[y, style]);
-        y = self.act(slope, y);
+        y = match r.gate(&part("conv1")) {
+            Some(gate) => self.node(Block::Gated { fc: r.linear(&part("norm2.fc"))?, gate, act: slope }, &[y, style, into]),
+            None => {
+                let y = self.node(Block::AdaIn(r.linear(&part("norm2.fc"))?), &[y, style]);
+                self.act(slope, y)
+            }
+        };
         y = self.node(Block::Conv { layer: r.same(&part("conv2"), 1)?, site }, &[y]);
         if [".weight_v", ".weight"].iter().any(|s| r.has(&format!("{of}.conv1x1{s}"))) {
             short = self.node(Block::Conv { layer: r.conv(&part("conv1x1"), 1, 0, 1)?, site }, &[short]);
@@ -233,37 +262,51 @@ impl Wire {
     }
 }
 
-/// The text encoder's graph: the tensors under `bert.`, an architecture the
-/// one builder knows.
-fn text(path: &Path, dict: &StateDict, facts: &Facts, device: &Device) -> Result<Graph, String> {
-    let key = |k: &str| format!("{}.{k}", facts.text);
-    let size = |v: usize| GgufValue::U64(v as u64);
-    let metadata = vec![
-        ("general.architecture".to_string(), GgufValue::Str(facts.text.into())),
-        (key("block_count"), size(facts.text_layers)),
-        (key("attention.head_count"), size(facts.text_heads)),
-    ];
-    let f = super::hf::part(path, dict, metadata, "bert.")?;
+/// The text encoder's graph: the tensors under [`voice::TEXT`], an
+/// architecture the one builder knows (which refuses it without experts).
+fn text(f: &GgufFile, facts: &Facts, device: &Device) -> Result<Graph, String> {
+    let defaults = [("block_count", facts.text_layers as u64), ("attention.head_count", facts.text_heads as u64)];
+    let f = voice::text(f, facts.text, &defaults)?;
     super::load(&f, &super::features::Features::of(&f)?, device, super::Options::default())
 }
 
 impl Speaker {
-    /// The graphs of the state dict read from `path`, over `device`.
+    /// The graphs of the voice model's file of experts at `path`, over
+    /// `device`.
     ///
     /// # Errors
-    /// A tensor missing, of another shape, or left over.
-    pub fn build(path: &Path, dict: &StateDict, facts: &Facts, device: &Device) -> Result<Self, String> {
-        let at = dict.tensors.iter().enumerate().filter(|(_, t)| !t.name.starts_with("bert.")).map(|(i, t)| (&t.name[..], i)).collect();
-        let mut r = Reader { dict, at, device };
+    /// The file can't be read; it has no experts (a dense model is
+    /// refused); a tensor is missing, of another shape, or left over.
+    pub fn open(path: &Path, facts: &Facts, device: &Device) -> Result<Self, String> {
+        let f = Arc::new(GgufFile::open_sharded(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let sites = voice::sites(&f)?;
+        if sites.is_empty() {
+            return Err(format!(
+                "'{}' is a dense model: a voice model's parts must be converted to a mixture of experts first (no part of it has a router)",
+                path.display()
+            ));
+        }
+        let dict = voice::state_dict(&f, &sites)?;
+        Self::build(&dict, text(&f, facts, device)?, facts, &sites, device)
+    }
+
+    /// The graphs of `dict` (the file's tensors under the checkpoint's
+    /// names) behind the text encoder `text`.
+    fn build(dict: &StateDict, text: Graph, facts: &Facts, sites: &Sites, device: &Device) -> Result<Self, String> {
+        let at = dict.tensors.iter().enumerate().map(|(i, t)| (&t.name[..], i)).collect();
+        let mut r = Reader { dict, at, device, sites, used: std::collections::HashSet::new() };
         let r = &mut r;
         // The decoder's int8 sites come first: its entry, then each block.
         let sites = 1 + r.count("decoder.decode");
         let out = Self {
-            durations: Self::durations(r, text(path, dict, facts, device)?)?,
+            durations: Self::durations(r, text)?,
             prosody: Self::prosody(r)?,
             vocoder: Self::vocoder(r, facts, sites)?,
             mix: (r.take("decoder.generator.m_source.l_linear.weight")?.1, r.take("decoder.generator.m_source.l_linear.bias")?.1[0]),
         };
+        if let Some(p) = r.sites.keys().find(|p| !r.used.contains(*p)) {
+            return Err(format!("the file's site '{p}' is no part this model runs"));
+        }
         if r.at.is_empty() {
             return Ok(out);
         }
@@ -313,11 +356,21 @@ impl Speaker {
         for i in 0..r.count("text_encoder.cnn") {
             let of = |n: &str| format!("text_encoder.cnn.{i}.{n}");
             x = w.node(Block::Transpose, &[x]);
+            let into = x;
+            let gate = r.gate(&of("0"));
             x = w.node(Block::Conv { layer: r.same(&of("0"), 1)?, site: None }, &[x]);
+            // A channel left out counts as 0 in the norm (whose divisor
+            // stays every channel), and is 0 to its reader.
+            if let Some(gate) = &gate {
+                x = w.node(Block::Masked { gate: Arc::clone(gate), time_major: false }, &[x, into]);
+            }
             x = w.node(Block::Transpose, &[x]);
             let ln = layer_norm_from(r.vector(&of("1.gamma"))?, Some(r.vector(&of("1.beta"))?), 1e-5);
             x = w.node(Block::LayerNorm(ln), &[x]);
             x = w.act(Activation::Leaky(0.2), x);
+            if let Some(gate) = gate {
+                x = w.node(Block::Masked { gate, time_major: true }, &[x, into]);
+            }
         }
         let x = w.node(r.lstm("text_encoder.lstm", false)?, &[x]);
         let x = w.node(Block::Expand { min: 1 }, &[x, lengths]);
@@ -391,6 +444,7 @@ fn stack(r: &mut Reader<'_>, of: &str, facts: &Facts, group: usize) -> Result<Re
             convs: [r.same(&format!("{of}.convs1.{j}"), d)?, r.same(&format!("{of}.convs2.{j}"), 1)?],
             norms: [r.linear(&format!("{of}.adain1.{j}.fc"))?, r.linear(&format!("{of}.adain2.{j}.fc"))?],
             slopes: [r.tensor(&format!("{of}.alpha1.{j}"))?, r.tensor(&format!("{of}.alpha2.{j}"))?],
+            gate: r.gate(&format!("{of}.convs1.{j}")),
         })
     };
     Ok(ResStack::new(facts.dilations.iter().enumerate().map(layer).collect::<Result<_, _>>()?, group))
@@ -399,45 +453,17 @@ fn stack(r: &mut Reader<'_>, of: &str, facts: &Facts, group: usize) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::onboard::toys::Toy;
 
-    /// The words of a voice are read by an encoder like any other: one with a
-    /// feed-forward part for every token is refused, and the voice with it.
+    /// A voice model's file whose parts have no router is dense, and refused
+    /// before anything is built.
     #[test]
-    fn a_voice_with_a_dense_text_encoder_is_refused() {
-        let host = crate::backend::cpu_device();
-        let made = Toy::shared().plain_dense();
-        let weights = made.weights(&host);
-        let names = |n: &str| {
-            let mut n = n.replace("blk.0.", "bert.encoder.albert_layer_groups.0.albert_layers.0.");
-            for (ours, theirs) in [
-                ("attn_output_norm", "attention.LayerNorm"),
-                ("layer_output_norm", "full_layer_layer_norm"),
-                ("attn_output", "attention.dense"),
-                ("attn_q", "attention.query"),
-                ("attn_k", "attention.key"),
-                ("attn_v", "attention.value"),
-                ("ffn_up", "ffn"),
-                ("ffn_down", "ffn_output"),
-                ("token_embd_norm", "bert.embeddings.LayerNorm"),
-                ("token_embd_proj", "bert.encoder.embedding_hidden_mapping_in"),
-                ("token_embd", "bert.embeddings.word_embeddings"),
-                ("position_embd", "bert.embeddings.position_embeddings"),
-                ("token_types", "bert.embeddings.token_type_embeddings"),
-            ] {
-                n = n.replace(ours, theirs);
-            }
-            n
-        };
-        let entry = |w: super::super::features::Want| {
-            let (dims, v) = weights.stored(&w.name).unwrap();
-            let shape: Vec<usize> = dims.iter().rev().map(|&d| usize::try_from(d).unwrap()).collect();
-            let data = burn::tensor::TensorData::new(v, shape.clone());
-            crate::pytorch::Entry { name: names(&w.name), shape, dtype: Some(crate::gguf::GgmlType::F32), data: std::sync::Arc::new(move || Ok(data.clone())) }
-        };
-        let dict = StateDict { tensors: made.x.tensors().into_iter().map(entry).collect() };
-        let facts = Facts { text: "albert", text_layers: 3, text_heads: 2, stages: &[], dilations: &[], n_fft: 8, hop: 2 };
-        let e = Speaker::build(Path::new("voice.pth"), &dict, &facts, &host).err().expect("refused");
-        assert!(e.contains("'voice.pth' is a dense model") && e.contains("must be converted to a mixture of experts first"), "{e}");
+    fn a_voice_model_without_experts_is_refused() {
+        let bytes = crate::gguf::tests::TestGguf::new().kv_str("general.architecture", "kokoro").tensor("decoder.generator.conv_post.weight", &[7, 128, 22], 0, 0).build_with_payload(&vec![0u8; 7 * 128 * 22 * 4]);
+        let path = std::env::temp_dir().join(format!("mummu-dense-voice-{}.gguf", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let facts = Facts { text: "albert", text_layers: 12, text_heads: 12, stages: &[], dilations: &[], n_fft: 20, hop: 5 };
+        let e = Speaker::open(&path, &facts, &crate::backend::cpu_device()).err().expect("refused");
+        std::fs::remove_file(&path).ok();
+        assert!(e.contains("is a dense model") && e.contains("mixture of experts"), "{e}");
     }
 }

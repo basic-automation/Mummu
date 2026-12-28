@@ -293,6 +293,25 @@ impl Toy {
         t
     }
 
+    /// [`Self::shared`] with experts without a gate (and an expert every
+    /// token runs) in its one layer: PL-BERT's feed-forward part as a voice
+    /// model's file holds it. One router chooses at every pass, from that
+    /// pass's input; `widths` add up to 64.
+    pub fn shared_ungated(top_k: usize, widths: &[usize]) -> Self {
+        let mut t = Self::shared();
+        t.x.layers[0].ffn = FeedForward::Routed {
+            width: widths.iter().sum(),
+            experts: widths.len(),
+            top_k,
+            by: Chosen::Router(SOFTMAX),
+            act: Activation::Gelu,
+            shared: Some(SharedExpert { width: 12, gated: false }),
+            ungated: Some(Ungated { up_bias: true, down_bias: true, router_bias: false, shared_bias: true }),
+        };
+        t.x.expert_widths = vec![widths.to_vec()];
+        t
+    }
+
     /// Both halves of an encoder-decoder: frames through a stem of
     /// convolutions, and a causal decoder that attends to what comes out.
     pub fn halves() -> [Self; 2] {

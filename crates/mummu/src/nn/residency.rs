@@ -578,9 +578,10 @@ impl ExpertPool {
         }
         let homes: Vec<Arc<dyn ExpertExec>> = experts.iter().map(|&e| self.home(layer, usize::from(e))).collect();
         let bytes = homes.iter().map(|h| h.device_bytes()).sum();
-        let act = act_of(&homes)?;
+        let gates = act_of(&homes);
         let sites = homes.iter().map(|h| h.kquant_sites()).collect::<Option<Vec<_>>>().filter(|_| super::kquant::supported(device));
         if let Some(sites) = sites {
+            let act = gates?;
             // Every slot's sites, freed with the last executor.
             let mut guard = SiteGuard::default();
             let mut put = |p: usize| super::kquant::resident(&sites.iter().map(|s| Arc::clone(&s[p])).collect::<Vec<_>>(), device, &mut guard);
@@ -609,6 +610,13 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Device::sync(device).map_err(|e| format!("the upload did not land: {e:?}"))?;
+        // Copies run themselves: a gate's activation only matters to the
+        // kernels of native banks, which experts without a gate never get.
+        let act = match gates {
+            Ok(a) => a,
+            Err(_) if homes.iter().all(|h| h.act().is_none()) => Activation::Silu,
+            Err(e) => return Err(e),
+        };
         Ok(RowBank { device: device.clone(), members: RwLock::new(Members { slot_of, slots }), table: None, banks: None, act, bytes })
     }
 

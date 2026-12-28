@@ -1068,7 +1068,23 @@ impl Graph {
                 },
                 Block::Conv { layer, .. } => layer.forward(arg(0)),
                 Block::ConvT(l) => l.forward(arg(0)),
-                Block::Lstm { layer, .. } => layer.forward(arg(0)),
+                Block::Lstm { layer, gates, .. } => {
+                    if gates.iter().any(Option::is_some) {
+                        super::voice::gated_lstm(layer.inner(), arg(0), gates)
+                    } else {
+                        layer.forward(arg(0))
+                    }
+                }
+                Block::Gated { fc, gate, act } => {
+                    let mask = gate.mask(&arg(2));
+                    let style = arg(1);
+                    let s = style.dims()[2];
+                    gate.off(act.apply(super::voice::masked_adain(fc, arg(0), style.reshape([1, s]), &mask)), &mask)
+                }
+                Block::Masked { gate, time_major } => {
+                    let mask = gate.mask(&arg(1));
+                    if *time_major { gate.off(arg(0).swap_dims(1, 2), &mask).swap_dims(1, 2) } else { gate.off(arg(0), &mask) }
+                }
                 Block::AdaIn(fc) => super::styled::adain(fc, arg(0), arg(1)),
                 Block::AdaNorm(fc) => super::styled::ada_layer_norm(fc, arg(0), arg(1)),
                 Block::Stacks(s) => s.forward(arg(0), arg(1), arg(2)),

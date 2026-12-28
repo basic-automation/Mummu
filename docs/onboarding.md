@@ -38,7 +38,17 @@ generalised so that every other model gets it too.**
    `nn::PlainExpert`). Their outputs are added plainly: the router only
    chooses, so with every expert on the layer is the part it was split from.
    No gate is made up for them; they run expert by expert in plain tensor
-   products, not in the kernels that run gated banks.
+   products, not in the kernels that run gated banks. A voice model (Kokoro)
+   loads only from its file of experts (`onboard::voice`): the text encoder
+   under `bert.` in text-model names, every other part under the
+   checkpoint's names, and each part split into experts (a conv pair, a conv,
+   an LSTM direction) named by its prefix and found by its router; its
+   expert tensors stand in for the checkpoint's, units in the file's order.
+   With every expert on, the network is the original; a router that leaves
+   units out zeroes them after the norm and activation between a pair's
+   convs (the norm counting only the frames they ran), and an LSTM unit left
+   out gives 0 and keeps its cell (`voice::Gate`, `ir::Block::Gated`,
+   `ir::Block::Masked`, `voice::gated_lstm`).
 3. **Generalise, don't keep or drop.** When a model has something no other
    model has, it becomes a shared block, a pool feature or a runner feature,
    so every model can use it. The only things left model-specific are weight

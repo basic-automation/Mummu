@@ -70,7 +70,7 @@ pub fn movable(g: &Graph) -> Result<(), String> {
         let ok = match &n.block {
             Block::PosEmbed { .. } | Block::PosSlice(_) => false,
             // Their experts are views of weights a move would leave behind.
-            Block::Linear(_) | Block::Conv { .. } | Block::ConvT(_) | Block::Lstm { .. } | Block::AdaIn(_) | Block::AdaNorm(_) | Block::Stacks(_) => false,
+            Block::Linear(_) | Block::Conv { .. } | Block::ConvT(_) | Block::Lstm { .. } | Block::AdaIn(_) | Block::AdaNorm(_) | Block::Stacks(_) | Block::Gated { .. } => false,
             _ => true,
         };
         if !ok {

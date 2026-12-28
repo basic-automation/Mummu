@@ -34,6 +34,9 @@ pub struct Layer {
     pub convs: [MoeLayer<Conv>; 2],
     pub norms: [MoeLayer<Linear>; 2],
     pub slopes: [Tensor<3>; 2],
+    /// The router of a file's pair (the first conv's channels, read by the
+    /// second), when experts may be left out ([`super::voice::Gate`]).
+    pub gate: Option<Arc<super::voice::Gate>>,
 }
 
 /// Style-conditioned affine: `fc(s)` → `(gamma, beta)`, each `[C]` as `[1, C]`.
@@ -102,6 +105,8 @@ pub struct ResStack {
     rec: Option<Vec<(Mutex<ConvMoeCalib>, [Mutex<Teal>; 2])>>,
     /// Per pair: column norms of `convs2[j]` (calibration only).
     w2norm: Vec<Vec<f32>>,
+    /// Per pair: a file's router, when experts may be left out.
+    gates: Vec<Option<Arc<super::voice::Gate>>>,
 }
 
 /// The channel experts of a pair of convs. Their int8 weights are a second
@@ -232,8 +237,9 @@ impl ResStack {
     #[must_use]
     pub fn new(layers: Vec<Layer>, group: usize) -> Self {
         let n = layers.len();
-        let mut b = Self { group, convs1: vec![], convs2: vec![], adain1: vec![], adain2: vec![], alpha1: vec![], alpha2: vec![], alpha_host: [vec![], vec![]], moe: vec![], teal: vec![], rec: None, w2norm: vec![] };
-        for Layer { convs: [c1, c2], norms: [n1, n2], slopes: [a1, a2] } in layers {
+        let mut b = Self { group, convs1: vec![], convs2: vec![], adain1: vec![], adain2: vec![], alpha1: vec![], alpha2: vec![], alpha_host: [vec![], vec![]], moe: vec![], teal: vec![], rec: None, w2norm: vec![], gates: vec![] };
+        for Layer { convs: [c1, c2], norms: [n1, n2], slopes: [a1, a2], gate } in layers {
+            b.gates.push(gate);
             b.convs1.push(c1);
             b.convs2.push(c2);
             b.adain1.push(n1);
@@ -248,9 +254,10 @@ impl ResStack {
         b
     }
 
-    /// On the int8 host path once its convs are quantised.
+    /// On the int8 host path once its convs are quantised (never while a
+    /// file's router may leave experts out: that is the float path's).
     fn host(&self) -> bool {
-        self.convs1[0].int8().is_some()
+        self.convs1[0].int8().is_some() && self.gates.iter().all(Option::is_none)
     }
 
     /// Int8 path on a time-major `[t][c]` host buffer with moments `st`:
@@ -395,8 +402,16 @@ impl ResStack {
     fn fwd(&self, mut x: Tensor<3>, s: &Tensor<2>) -> Tensor<3> {
         for j in 0..self.convs1.len() {
             let t = snake(adain_by(&self.adain1[j], x.clone(), s), &self.alpha1[j]);
-            let t = self.convs1[j].forward(t);
-            let t = snake(adain_by(&self.adain2[j], t, s), &self.alpha2[j]);
+            let t = if let Some(gate) = &self.gates[j] {
+                // The units its router leaves out: no part of the norm's
+                // statistics, and nothing (or their fill) to the second conv.
+                let mask = gate.mask(&t);
+                let t = self.convs1[j].forward(t);
+                gate.off(snake(super::voice::masked_adain(&self.adain2[j], t, s.clone(), &mask), &self.alpha2[j]), &mask)
+            } else {
+                let t = self.convs1[j].forward(t);
+                snake(adain_by(&self.adain2[j], t, s), &self.alpha2[j])
+            };
             x = self.convs2[j].forward(t) + x;
         }
         x

@@ -266,6 +266,12 @@ mod tests {
         let load = || Whisper::load(&dir, &device).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
         let w = if floats { crate::import::with_float_load(load) } else { load() };
         eprintln!("loaded {} in {:.1} s", if floats { "as floats" } else { "as stored" }, t0.elapsed().as_secs_f64());
+        for (half, g) in [("encoder", &w.encoder), ("decoder", &w.decoder)] {
+            if let Some(pool) = crate::onboard::moe::pool(g) {
+                let on = (0..pool.num_layers()).filter(|&l| pool.bank(l).is_some()).count();
+                eprintln!("{half}: experts of {on} of {} rows resident on the run device", pool.num_layers());
+            }
+        }
         let all: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(&refs).unwrap()).unwrap();
         let mut seen = std::collections::HashSet::new();
         let (mut errors, mut words, mut clips) = (0f64, 0usize, 0usize);

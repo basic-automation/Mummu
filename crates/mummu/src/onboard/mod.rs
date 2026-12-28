@@ -38,6 +38,7 @@ pub mod speech;
 pub mod static_step;
 pub mod styled;
 pub mod teacher;
+pub mod voice;
 pub mod run;
 pub mod weights;
 
@@ -178,3 +179,5 @@ pub(crate) mod reference;
 pub mod toys;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod voice_tests;
