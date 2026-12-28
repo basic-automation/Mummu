@@ -36,16 +36,19 @@ fn main() {
         let k: usize = a.get(5).map_or(4, |v| v.parse().unwrap());
         let block: usize = a.get(6).map_or(m.layers(), |v| v.parse().unwrap());
         let experts = (*flat.iter().max().unwrap() + 1) as usize;
-        let mut moe = train::Moe::new(&m, &group, experts, k, block);
-        if a[4] != "none" {
-            moe.load(Path::new(&a[4])).unwrap();
-        }
-        // FILE=<converted.gguf> (layout v3): ask the split model as written.
-        if let Ok(p) = std::env::var("FILE") {
+        // FILE=<converted.gguf> (layout v3): ask the split model as written
+        // (only that copy is built: two would not fit on the card).
+        let mut moe = if let Ok(p) = std::env::var("FILE") {
             let back = mummu::gguf::GgufFile::open(Path::new(&p)).unwrap();
-            moe = mummu::convert::write::read(&back, &m, k).unwrap();
             eprintln!("from {p}");
-        }
+            mummu::convert::write::read(&back, &m, k).unwrap()
+        } else {
+            let mut moe = train::Moe::new(&m, &group, experts, k, block);
+            if a[4] != "none" {
+                moe.load(Path::new(&a[4])).unwrap();
+            }
+            moe
+        };
         if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
         let only = std::env::var("ONLY").ok();
         let got = judge::answers(&asker, &sets, only.as_deref(), |ids| train::next_logprobs(&m, &moe, ids)).unwrap();
