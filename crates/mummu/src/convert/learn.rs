@@ -8,7 +8,7 @@
 //! the neurons it runs with, in every layer, both ways: neurons joined by a
 //! curve are drawn to the same path.
 
-use burn::tensor::{Device, Tensor, activation};
+use burn::tensor::{DType, Device, Tensor, activation};
 
 use super::group::balanced;
 use super::trace::Traced;
@@ -154,7 +154,8 @@ fn importance(fire: &[f32], grad: &[f32], tokens: usize, off: usize, rows: &[usi
             v[s * nr + c] = (fire[o + s] * grad[o + s]).abs();
         }
     }
-    tensor(v, [pt, nr], device)
+    // Stored bf16 (f32's range: products with gradients are tiny), f32 at use: all layers stay on the card.
+    tensor(v, [pt, nr], device).cast(DType::BF16)
 }
 
 /// Regroup `g` (experts of equal width `cap`, `ALWAYS` kept) by `steps` of Adam.
@@ -225,7 +226,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
             }
             let nr = rows[l].len();
             let onehot = tensor((0..pad16(nr) * e).map(|q| if q / e < nr && hard[q / e] == (q % e) as i32 { 1.0 } else { 0.0 }).collect(), [pad16(nr), e], device);
-            let m = data[l].clone().matmul(onehot);
+            let m = data[l].clone().cast(DType::F32).matmul(onehot);
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
             s += if ragged {
                 let mut w = vec![0.0f32; e];
@@ -253,7 +254,7 @@ pub fn learn(t: &Traced, g: Vec<Vec<i32>>, near: &[Vec<usize>], shares: &[Vec<f3
             // Zero rows for the padded neurons (the importance is padded the same way).
             let nr = offset[l + 1] - offset[l];
             let alp = if pad16(nr) > nr { Tensor::cat(vec![al.clone(), Tensor::<2>::zeros([pad16(nr) - nr, e], &addev)], 0) } else { al.clone() };
-            let m = Tensor::<2>::from_inner(fit[l].clone()).matmul(alp);
+            let m = Tensor::<2>::from_inner(fit[l].clone().cast(DType::F32)).matmul(alp);
             let m = m.clone() / m.sum_dim(1).clamp_min(1e-12);
             if ragged {
                 let w: Vec<f32> = host(al.clone().no_grad().sum_dim(0).reshape([e]));

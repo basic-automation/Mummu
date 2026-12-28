@@ -7,7 +7,7 @@ use burn::tensor::{Device, Tensor};
 use rayon::prelude::*;
 
 use super::trace::Traced;
-use super::util::{Rng, host, ints, pad16, padded, tensor};
+use super::util::{Rng, host, pad16, tensor};
 
 /// `group[layer][neuron]`: an expert, or `ALWAYS` for the part every token runs.
 pub const ALWAYS: i32 = -1;
@@ -29,9 +29,20 @@ pub(crate) fn balanced(score: &[f32], e: usize, cap: usize) -> Vec<i32> {
 }
 
 /// What each neuron gives on each fitted token (firing times its output
-/// weights' length), each row of length one, on the card; and its strength.
-/// Rows and tokens are padded with zeros to multiples of 16 (no score sees them).
-fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
+/// weights' length), each row of length one, kept on the host: the steps take
+/// the rows they read to the card in pieces under [`MAX_BUF`] (cubecl takes at
+/// most a quarter of the card in one buffer, and neurons x tokens grows past it).
+pub struct Prof {
+    v: Vec<f32>,
+    tok: usize,
+    device: Device,
+}
+
+/// At most this many f32 values in one buffer on the card (1 GB).
+const MAX_BUF: usize = 1 << 28;
+
+/// The profile, and each neuron's strength.
+fn profile(t: &Traced, device: &Device) -> (Prof, Vec<f32>) {
     let tok = t.fit_tokens;
     let mut give = t.fit.clone();
     give.par_chunks_mut(tok).zip(&t.down).for_each(|(r, d)| r.iter_mut().for_each(|v| *v = v.abs() * d));
@@ -44,32 +55,53 @@ fn profile(t: &Traced, device: &Device) -> (Tensor<2>, Vec<f32>) {
         let l = r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
         r.iter_mut().for_each(|v| *v /= l);
     });
-    let (n, pt) = (t.total(), pad16(tok));
-    (tensor(padded(&give, tok, pt, pad16(n) - n), [pad16(n), pt], device), strength)
+    (Prof { v: give, tok, device: device.clone() }, strength)
 }
 
-/// Unit-length centres of each path's profiles: `[e, tokens]`.
-fn centres(prof: &Tensor<2>, flat: &[i32], e: usize) -> Tensor<2> {
-    let dev = prof.device();
-    // As wide as the padded profile; the padded neurons belong to no path.
-    let n = prof.dims()[0];
-    let mut onehot = vec![0.0f32; e * n];
-    let mut count = vec![0.0f32; e];
-    for (i, &g) in flat.iter().enumerate() {
-        if g >= 0 {
-            onehot[g as usize * n + i] = 1.0;
-            count[g as usize] += 1.0;
-        }
+/// Unit-length centres of each path's profiles: `[e, tokens]` (tokens padded to 16), on the card.
+fn centres(prof: &Prof, flat: &[i32], e: usize) -> Tensor<2> {
+    let tok = prof.tok;
+    let (sum, count) = prof
+        .v
+        .par_chunks(tok)
+        .zip(flat.par_iter())
+        .fold(|| (vec![0.0f64; e * tok], vec![0.0f64; e]), |(mut s, mut c), (r, &g)| {
+            if g >= 0 {
+                let g = g as usize;
+                s[g * tok..(g + 1) * tok].iter_mut().zip(r).for_each(|(a, &b)| *a += f64::from(b));
+                c[g] += 1.0;
+            }
+            (s, c)
+        })
+        .reduce(|| (vec![0.0f64; e * tok], vec![0.0f64; e]), |(mut s, mut c), (s2, c2)| {
+            s.iter_mut().zip(s2).for_each(|(a, b)| *a += b);
+            c.iter_mut().zip(c2).for_each(|(a, b)| *a += b);
+            (s, c)
+        });
+    let pt = pad16(tok);
+    let mut out = vec![0.0f32; e * pt];
+    for g in 0..e {
+        let row = &sum[g * tok..(g + 1) * tok];
+        let mean: Vec<f64> = row.iter().map(|v| v / count[g].max(1.0)).collect();
+        let len = mean.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+        out[g * pt..g * pt + tok].iter_mut().zip(&mean).for_each(|(o, v)| *o = (v / len) as f32);
     }
-    let c = tensor(onehot, [e, n], &dev).matmul(prof.clone()) / tensor(count, [e, 1], &dev).clamp_min(1.0);
-    let len = c.clone().powi_scalar(2).sum_dim(1).sqrt().clamp_min(1e-12);
-    c / len
+    tensor(out, [e, pt], &prof.device)
 }
 
 /// Scores of the free neurons of layer `l` against the centres: `[rows, e]`.
-fn against(prof: &Tensor<2>, off: usize, rows: &[usize], cent: &Tensor<2>) -> Vec<f32> {
-    let idx = ints(rows.iter().map(|&r| (off + r) as i64).collect(), [rows.len()], &prof.device());
-    host(prof.clone().select(0, idx).matmul(cent.clone().transpose()))
+fn against(prof: &Prof, off: usize, rows: &[usize], cent: &Tensor<2>) -> Vec<f32> {
+    let (tok, pt) = (prof.tok, pad16(prof.tok));
+    let per = (MAX_BUF / pt).max(16) / 16 * 16;
+    let mut out = Vec::with_capacity(rows.len() * cent.dims()[0]);
+    for part in rows.chunks(per) {
+        let np = pad16(part.len());
+        let mut v = vec![0.0f32; np * pt];
+        v.par_chunks_mut(pt).zip(part.par_iter()).for_each(|(o, &r)| o[..tok].copy_from_slice(&prof.v[(off + r) * tok..(off + r + 1) * tok]));
+        let s = host(tensor(v, [np, pt], &prof.device).matmul(cent.clone().transpose()));
+        out.extend_from_slice(&s[..part.len() * cent.dims()[0]]);
+    }
+    out
 }
 
 /// The first grouping: `core` neurons of each layer run for every token,
@@ -79,7 +111,7 @@ fn against(prof: &Tensor<2>, off: usize, rows: &[usize], cent: &Tensor<2>) -> Ve
 /// go to `e` paths of equal width whose neurons fire on the same tokens in
 /// every layer.
 #[must_use]
-pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: u64, device: &Device) -> (Vec<Vec<i32>>, Tensor<2>) {
+pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: u64, device: &Device) -> (Vec<Vec<i32>>, Prof) {
     let l_n = t.layers;
     // Each layer's always-on part in proportion to its width (`core` of the
     // widest), grown until the rest splits into `e` equal experts; a layer
@@ -138,7 +170,7 @@ pub fn by_firing(t: &Traced, first_giant: &[bool], e: usize, core: usize, seed: 
 /// Experts as paths traced by the splines (`near`, `shares` per neuron),
 /// starting from `g`; `prof` is [`by_firing`]'s profile.
 #[must_use]
-pub fn by_splines(mut g: Vec<Vec<i32>>, prof: &Tensor<2>, near: &[Vec<usize>], shares: &[Vec<f32>], e: usize) -> Vec<Vec<i32>> {
+pub fn by_splines(mut g: Vec<Vec<i32>>, prof: &Prof, near: &[Vec<usize>], shares: &[Vec<f32>], e: usize) -> Vec<Vec<i32>> {
     let l_n = g.len();
     let offs: Vec<usize> = g.iter().scan(0, |a, r| { let o = *a; *a += r.len(); Some(o) }).collect();
     let total: usize = g.iter().map(Vec::len).sum();

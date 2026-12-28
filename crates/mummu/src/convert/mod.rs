@@ -102,9 +102,9 @@ pub fn split_traced(t: trace::Traced, act: teacher::Act, plan: &Plan, device: &D
     let never: Vec<bool> = (0..t.total()).map(|i| { let l = t.fit[i * t.fit_tokens..(i + 1) * t.fit_tokens].iter().map(|v| v * v).sum::<f32>().sqrt() / (t.fit_tokens as f32).sqrt(); t.first[i] > 4.0 * l }).collect();
     // Splines of more dimensions: the angles of attack through gate and up besides the firing.
     let t = if plan.angles > 0.0 { angles::with_angles(t, act, [1.0, plan.angles, plan.angles]) } else { t };
-    let mut p = splines::Patterns::new(t.fit.clone(), t.fit_tokens, t.held.clone(), t.held_tokens, device);
+    let mut p = splines::Patterns::new(&t.fit, t.fit_tokens, &t.held, t.held_tokens, device);
     if plan.backprop {
-        p = p.weighted(t.gfit.clone(), t.gheld.clone());
+        p = p.weighted(&t.gfit, &t.gheld);
     }
     eprintln!("{} neurons fire far harder on a first token: always on", never.iter().filter(|&&v| v).count());
     let (g, prof) = group::by_firing(&t, &never, plan.experts, plan.core, plan.seed + 4, device);

@@ -9,13 +9,48 @@
 use burn::tensor::{DType, Device, Tensor};
 use rayon::prelude::*;
 
-use super::util::{host, host_int, ints, pad16, padded, tensor, tensor_f16};
+use super::util::{host, pad16, tensor};
 
-/// Patterns scaled to length `sqrt(tokens)` (so half precision would hold them), on the card,
-/// tokens padded with zeros to a multiple of 16 (the card's matmuls need it; zeros add nothing).
+/// Rows of a matrix kept on the host in half precision, `w` wide (tokens padded
+/// with zeros to a multiple of 16: the card's matmuls need it; zeros add nothing).
+/// Only the rows a step reads go to the card, so no buffer there grows with
+/// neurons x tokens (cubecl takes at most a quarter of the card in one buffer).
+pub struct Rows {
+    pub v: Vec<half::f16>,
+    pub w: usize,
+}
+
+impl Rows {
+    /// `v` (`tokens` a row), each row times `scale[row]`.
+    fn new(v: &[f32], tokens: usize, scale: impl Fn(usize, &[f32]) -> f32 + Sync) -> Self {
+        let w = pad16(tokens);
+        let n = if tokens == 0 { 0 } else { v.len() / tokens };
+        let mut out = vec![half::f16::ZERO; n * w];
+        out.par_chunks_mut(w).zip(v.par_chunks(tokens.max(1))).enumerate().for_each(|(i, (o, r))| {
+            let s = scale(i, r);
+            o.iter_mut().zip(r).for_each(|(o, &x)| *o = half::f16::from_f32(x * s));
+        });
+        Self { v: out, w }
+    }
+
+    /// The rows `idx` on the card, f32: `[idx.len(), w]`.
+    #[must_use]
+    pub fn get(&self, idx: &[usize], device: &Device) -> Tensor<2> {
+        let w = self.w;
+        let mut out = vec![half::f16::ZERO; idx.len() * w];
+        out.par_chunks_mut(w).zip(idx.par_iter()).for_each(|(o, &i)| o.copy_from_slice(&self.v[i * w..(i + 1) * w]));
+        Tensor::<2>::from_data(burn::tensor::TensorData::new(out, [idx.len(), w]), device).cast(DType::F32)
+    }
+}
+
+/// At most this many f32 values in one buffer on the card (1 GB).
+const MAX_BUF: usize = 1 << 28;
+
+/// Patterns scaled to length `sqrt(tokens)` (so half precision holds them), on the host;
+/// steps take the rows they read to the card.
 pub struct Patterns {
-    pub fit: Tensor<2>,
-    pub held: Tensor<2>,
+    pub fit: Rows,
+    pub held: Rows,
     /// Each neuron's length before scaling.
     pub long: Vec<f32>,
     pub root: f32,
@@ -23,64 +58,57 @@ pub struct Patterns {
     /// Per neuron and token, how much its firing moves the answers (back-
     /// propagated), each row of mean square one: a curve is fitted closest
     /// where its neuron matters. `None`: every token alike.
-    pub weight: Option<(Tensor<2>, Tensor<2>)>,
+    pub weight: Option<(Rows, Rows)>,
     /// Tokens fitted and held out, before padding.
     pub tokens: (usize, usize),
+    device: Device,
 }
 
 impl Patterns {
     #[must_use]
-    pub fn new(mut fit: Vec<f32>, fit_tokens: usize, mut held: Vec<f32>, held_tokens: usize, device: &Device) -> Self {
+    pub fn new(fit: &[f32], fit_tokens: usize, held: &[f32], held_tokens: usize, device: &Device) -> Self {
         let n = fit.len() / fit_tokens;
         let root = (fit_tokens as f32).sqrt();
         let long: Vec<f32> = fit.par_chunks(fit_tokens).map(|r| r.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12)).collect();
-        fit.par_chunks_mut(fit_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
-        held.par_chunks_mut(held_tokens).zip(&long).for_each(|(r, l)| r.iter_mut().for_each(|v| *v = *v / l * root));
-        let (pf, ph) = (pad16(fit_tokens), pad16(held_tokens));
         Self {
-            fit: tensor_f16(&padded(&fit, fit_tokens, pf, 0), [n, pf], device),
-            held: tensor_f16(&padded(&held, held_tokens, ph, 0), [n, ph], device),
+            fit: Rows::new(fit, fit_tokens, |i, _| root / long[i]),
+            held: Rows::new(held, held_tokens, |i, _| root / long[i]),
             long,
             root,
             n,
             weight: None,
             tokens: (fit_tokens, held_tokens),
+            device: device.clone(),
         }
     }
 
     /// Fit curves where each neuron matters: `gfit`, `gheld` are the
     /// back-propagated gradients by firing, laid out like the patterns.
     #[must_use]
-    pub fn weighted(mut self, mut gfit: Vec<f32>, mut gheld: Vec<f32>) -> Self {
-        let dev = self.fit.device();
+    pub fn weighted(mut self, gfit: &[f32], gheld: &[f32]) -> Self {
         let (tf, th) = self.tokens;
-        let scale = |v: &mut [f32], t: usize| {
-            v.par_chunks_mut(t).for_each(|r| {
-                let ms = (r.iter().map(|x| x * x).sum::<f32>() / t as f32).sqrt().max(1e-20);
-                r.iter_mut().for_each(|x| *x = x.abs() / ms);
-            });
-        };
-        scale(&mut gfit, tf);
-        scale(&mut gheld, th);
-        let (pf, ph) = (self.fit.dims()[1], self.held.dims()[1]);
-        self.weight = Some((tensor_f16(&padded(&gfit, tf, pf, 0), [self.n, pf], &dev), tensor_f16(&padded(&gheld, th, ph, 0), [self.n, ph], &dev)));
+        let ms = |t: usize| move |_: usize, r: &[f32]| 1.0 / (r.iter().map(|x| x * x).sum::<f32>() / t as f32).sqrt().max(1e-20);
+        let abs = |v: &[f32]| v.par_iter().map(|x| x.abs()).collect::<Vec<f32>>();
+        self.weight = Some((Rows::new(&abs(gfit), tf, ms(tf)), Rows::new(&abs(gheld), th, ms(th))));
         self
     }
 
     /// For each of `these`, the `m` of `among` most like it, either way round, itself left out.
     #[must_use]
     pub fn near(&self, these: &[usize], among: &[usize], m: usize) -> Vec<Vec<usize>> {
-        let dev = self.fit.device();
+        let dev = &self.device;
         let mut out = Vec::with_capacity(these.len());
-        for part in these.chunks(2048) {
-            let pi = ints(part.iter().map(|&i| i as i64).collect(), [part.len()], &dev);
-            let y = self.fit.clone().select(0, pi).cast(DType::F32);
+        // Rows a buffer: at most 2048 / 16384 as before, fewer when the patterns are long.
+        let fits = (MAX_BUF / self.fit.w) / 16 * 16;
+        let (pn, an) = (fits.clamp(16, 2048), fits.clamp(16, 16384));
+        for part in these.chunks(pn) {
+            let y = self.fit.get(part, dev);
             let mut best: Vec<Vec<(f32, usize)>> = vec![Vec::new(); part.len()];
-            for some in among.chunks(16384) {
+            for some in among.chunks(an) {
                 // Columns padded to a multiple of 16 with repeats of the first (left unread).
                 let w = pad16(some.len());
-                let si = ints((0..w).map(|j| some[if j < some.len() { j } else { 0 }] as i64).collect(), [w], &dev);
-                let x = self.fit.clone().select(0, si).cast(DType::F32);
+                let si: Vec<usize> = (0..w).map(|j| some[if j < some.len() { j } else { 0 }]).collect();
+                let x = self.fit.get(&si, dev);
                 // Picked on the host: burn's top-k over long rows is far slower than reading them back.
                 let c = host(y.clone().matmul(x.transpose()).abs() / f64::from(self.root * self.root));
                 let k = m.min(some.len());
@@ -112,21 +140,20 @@ impl Patterns {
     /// and the part of each neuron's firing held on the other text.
     #[must_use]
     pub fn fitted(&self, these: &[usize], near: &[Vec<usize>], may: &[bool], k: usize) -> (Vec<Vec<f32>>, Vec<f32>) {
-        let dev = self.fit.device();
+        let dev = &self.device;
         let m = near[0].len();
-        let (t_fit, t_held) = (self.fit.dims()[1], self.held.dims()[1]);
+        let (t_fit, t_held) = (self.fit.w, self.held.w);
         let (mut shares, mut held) = (Vec::with_capacity(these.len()), Vec::with_capacity(these.len()));
-        // SPLINE_CHUNK: neurons fitted at once (default 256); smaller needs less
-        // of the card ([chunk, near, tokens] f32 a piece).
-        let chunk = std::env::var("SPLINE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize);
+        // SPLINE_CHUNK: neurons fitted at once (default 256), fewer when a
+        // [chunk, near, tokens] f32 piece would pass MAX_BUF.
+        let chunk = std::env::var("SPLINE_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(256usize).min((MAX_BUF / (m * t_fit.max(t_held))).max(1));
         for (t, nn) in these.chunks(chunk).zip(near.chunks(chunk)) {
             let b = t.len();
-            let ti = ints(t.iter().map(|&i| i as i64).collect(), [b], &dev);
-            let ni = ints(nn.iter().flatten().map(|&i| i as i64).collect(), [b * m], &dev);
-            let mut x = self.fit.clone().select(0, ni.clone()).cast(DType::F32).reshape([b, m, t_fit]) / f64::from(self.root);
-            let mut y = self.fit.clone().select(0, ti.clone()).cast(DType::F32).reshape([b, t_fit, 1]) / f64::from(self.root);
+            let flat: Vec<usize> = nn.iter().flatten().copied().collect();
+            let mut x = self.fit.get(&flat, dev).reshape([b, m, t_fit]) / f64::from(self.root);
+            let mut y = self.fit.get(t, dev).reshape([b, t_fit, 1]) / f64::from(self.root);
             if let Some((wf, _)) = &self.weight {
-                let w = wf.clone().select(0, ti.clone()).cast(DType::F32);
+                let w = wf.get(t, dev);
                 x = x * w.clone().reshape([b, 1, t_fit]);
                 y = y * w.reshape([b, t_fit, 1]);
             }
@@ -139,11 +166,11 @@ impl Patterns {
                     curve(&g[r * m * m..(r + 1) * m * m], &xy[r * m..(r + 1) * m], &open, m, k)
                 })
                 .collect();
-            let wt = tensor(w.iter().flatten().copied().collect(), [b, 1, m], &dev);
-            let mut h = self.held.clone().select(0, ni).cast(DType::F32).reshape([b, m, t_held]);
-            let mut yh = self.held.clone().select(0, ti.clone()).cast(DType::F32).reshape([b, 1, t_held]);
+            let wt = tensor(w.iter().flatten().copied().collect(), [b, 1, m], dev);
+            let mut h = self.held.get(&flat, dev).reshape([b, m, t_held]);
+            let mut yh = self.held.get(t, dev).reshape([b, 1, t_held]);
             if let Some((_, wh)) = &self.weight {
-                let w = wh.clone().select(0, ti).cast(DType::F32).reshape([b, 1, t_held]);
+                let w = wh.get(t, dev).reshape([b, 1, t_held]);
                 h = h * w.clone();
                 yh = yh * w;
             }
