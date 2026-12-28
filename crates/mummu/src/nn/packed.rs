@@ -853,32 +853,37 @@ pub(crate) mod tests {
         down: Vec<f32>,
         cols: Vec<usize>,
         act: Activation,
+        widths: Vec<usize>,
     }
 
     impl Case {
-        pub(crate) fn new([g, u, d]: [Stored; 3], gated: bool, act: Activation) -> Self {
-            let units: usize = WIDTHS.iter().sum();
+        pub(crate) fn new(mix: [Stored; 3], gated: bool, act: Activation) -> Self {
+            Self::of(mix, gated, act, &WIDTHS)
+        }
+
+        fn of([g, u, d]: [Stored; 3], gated: bool, act: Activation, widths: &[usize]) -> Self {
+            let units: usize = widths.iter().sum();
             let mut cols = vec![0];
-            WIDTHS.iter().for_each(|w| cols.push(cols[cols.len() - 1] + w.next_multiple_of(d.block())));
+            widths.iter().for_each(|w| cols.push(cols[cols.len() - 1] + w.next_multiple_of(d.block())));
             let gate = gated.then(|| made(g, units, HIDDEN, 1));
             let (up, uv) = made(u, units, HIDDEN, 2);
-            let (down, dv) = made(d, HIDDEN, cols[WIDTHS.len()], 3);
+            let (down, dv) = made(d, HIDDEN, cols[widths.len()], 3);
             let bias = (!gated).then(|| (0..units).map(|i| (i % 5) as f32 * 0.1 - 0.2).collect::<Vec<f32>>());
             let (gate, gv) = gate.unzip();
-            let row = PackedRow::new(gate, up, bias.clone(), down, &WIDTHS, d.block(), act).unwrap();
-            Self { row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
+            let row = PackedRow::new(gate, up, bias.clone(), down, widths, d.block(), act).unwrap();
+            Self { widths: widths.to_vec(), row: Some(row), gate: gv, up: uv, bias, down: dv, cols, act }
         }
 
         /// What every expert adds to a token, by its values alone.
         fn expert(&self, x: &[f32], e: usize) -> Vec<f64> {
-            let start: usize = WIDTHS[..e].iter().sum();
-            let wide = self.cols[WIDTHS.len()];
+            let start: usize = self.widths[..e].iter().sum();
+            let wide = self.cols[self.widths.len()];
             let dot = |m: &[f32], u: usize| m[u * HIDDEN..(u + 1) * HIDDEN].iter().zip(x).map(|(a, b)| f64::from(*a) * f64::from(*b)).sum::<f64>();
             let bend = |v: f64| {
                 let t = Tensor::<1>::from_data(TensorData::new(vec![v as f32], [1]), &crate::backend::cpu_device()).reshape([1, 1]);
                 f64::from(values(self.act.apply(t))[0])
             };
-            let mid: Vec<f64> = (0..WIDTHS[e])
+            let mid: Vec<f64> = (0..self.widths[e])
                 .map(|i| {
                     let (u, b) = (start + i, self.bias.as_ref().map_or(0.0, |b| f64::from(b[start + i])));
                     match &self.gate {
@@ -1277,6 +1282,55 @@ pub(crate) mod tests {
                 assert_eq!(pool.bank(0).unwrap().experts(), [1, 2, 3]);
                 check("all landed");
             }
+        }
+    }
+
+    /// One token through framed launches: some experts by a choice, or every
+    /// one with nothing to choose, alone and with another part's units in the
+    /// same launches, norm and residual inside.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn gpu_framed_packed_rows_answer_as_their_values() {
+        use crate::nn::{Around, Choice, framed_gpu, packed_gpu};
+        let gpu = crate::backend::cuda_device();
+        let row = |v: &[f32]| Tensor::<2>::from_data(TensorData::new(v.to_vec(), [1, v.len()]), (&gpu, burn::tensor::DType::F32));
+        let (x, plus) = (input(1), (0..HIDDEN).map(|i| (i % 9) as f32 - 4.0).collect::<Vec<_>>());
+        let mut norm = crate::nn::rms_norm(HIDDEN, 1e-5, &gpu);
+        let gamma: Vec<f32> = (0..HIDDEN).map(|i| 0.5 + (i % 7) as f32 / 4.0).collect();
+        norm.gamma = burn::module::Param::from_tensor(Tensor::<1>::from_data(TensorData::new(gamma.clone(), [HIDDEN]), &gpu));
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / HIDDEN as f32 + 1e-5).sqrt();
+        let normed: Vec<f32> = x.iter().zip(&gamma).map(|(x, g)| x / rms * g).collect();
+        for (i, mix) in mixes().into_iter().filter(|m| m.iter().all(|s| matches!(s, Stored::Blocks(_)))).enumerate() {
+            let act = if i % 2 == 0 { Activation::Silu } else { Activation::GeluTanh };
+            let mut c = Case::new(mix, true, act);
+            let all: Vec<usize> = (0..WIDTHS.len()).collect();
+            let bank = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(c.row.take().unwrap()), &all, &gpu).expect("lands"));
+            // Another row of one expert, its types the other way round.
+            let mut other = Case::of([mix[2], mix[0], mix[1]], true, act, &[90]);
+            let beside = Arc::new(packed_gpu::PackedBank::upload(&Arc::new(other.row.take().unwrap()), &[0], &gpu).expect("lands"));
+            assert!(bank.frames());
+            let (one, whole) = (([0i32].to_vec(), vec![1f32]), choices(1));
+            let ones = Routing { tokens: 1, per_expert: vec![one.clone(); WIDTHS.len()] };
+            let more = other.want(&normed, &Routing { tokens: 1, per_expert: vec![one] });
+            for c3 in [[1u32, 1, 0], [4, 2, 1], [8, 4, 3]] {
+                // The launches' shapes are raced elsewhere, for minutes.
+                framed_gpu::pin(Some(c3));
+                for (j, routing) in whole.iter().chain([&ones]).enumerate() {
+                    let active: Vec<Routed<'_>> = routing.per_expert.iter().enumerate().filter(|(_, r)| !r.0.is_empty()).collect();
+                    let route = packed_gpu::route_of(&active, 1, &gpu);
+                    let want = c.want(&normed, routing);
+                    for with in [None, Some(&*beside)] {
+                        let want: Vec<f64> = want.iter().zip(&more).zip(&plus).map(|((w, m), p)| w + if with.is_some() { *m } else { 0.0 } + f64::from(*p)).collect();
+                        for made in [Some(Choice::Made(&route)), None].into_iter().take(if j == whole.len() { 2 } else { 1 }) {
+                            let got = values(bank.framed(made, with, row(&x), Around { norm: Some(&norm), plus: Some(row(&plus)) }));
+                            let d = apart(&got, &want);
+                            assert!(d < 1e-4, "{mix:?} {act:?} {c3:?}, choice {j}, chosen {}, beside {}: {d:.2e}", made.is_some(), with.is_some());
+                        }
+                    }
+                }
+            }
+            framed_gpu::pin(None);
         }
     }
 

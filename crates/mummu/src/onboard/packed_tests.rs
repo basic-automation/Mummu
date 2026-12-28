@@ -515,3 +515,47 @@ fn gpu_layers_may_have_down_in_types_of_their_own() {
     downs_of_every_type(&|p| on_card(p, &host, &gpu, &[0, 1, 2, 3]));
     downs_of_every_type(&|p| on_card(p, &host, &gpu, &[1, 3]));
 }
+
+/// How many experts run is a knob of a live model: with all of a router that
+/// only chooses nothing chooses, with fewer the card does again, and a step
+/// recorded before says neither. A prompt, single tokens, recorded ones; all
+/// experts on the card, and half of them.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a CUDA device"]
+fn gpu_a_live_layer_follows_how_many_experts_run() {
+    use crate::capture::{StepMode, greedy_decode, replays};
+    let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
+    let old = toy(4, Some(true), &|_, _| {});
+    let file = beside(&old, "live.gguf", &end_to_end(&GgufFile::open(&old).unwrap(), GgmlType::Q80, GgmlType::Q80));
+    // What the file's values say, at every setting.
+    let exact = crate::import::with_float_load(|| onboard_gguf(&file, &host, Options::default())).unwrap().graph;
+    let all = super::moe::pool(&exact).unwrap();
+    let mut want = std::collections::BTreeMap::new();
+    for cap in [0, 2, 3] {
+        all.set_top_k_cap(cap);
+        want.insert(cap, answers(&exact, &host));
+    }
+    assert!(worst(&want[&2], &want[&0]) > 1e-3 && worst(&want[&3], &want[&0]) > 1e-3, "the knob does something");
+    let mut g = onboard_gguf(&file, &host, Options::default()).unwrap().graph;
+    let mut copies = super::rehome::Copies::default();
+    let _away: Vec<_> = super::rehome::parts(&g).iter().map(|p| super::rehome::send(&mut g, p, &gpu, &mut copies).unwrap()).collect();
+    g.static_on().store(true, std::sync::atomic::Ordering::Relaxed);
+    let pool = super::moe::pool(&g).unwrap();
+    pool.set_device_routed(true);
+    for there in [&[0u16, 1, 2, 3][..], &[1, 3]] {
+        (0..pool.num_layers()).for_each(|l| assert!(pool.set_resident(l, there, &gpu).is_ok()));
+        for cap in [0, 2, 0, 3, 2, 0] {
+            pool.set_top_k_cap(cap);
+            assert_eq!(g.experts_on(), Some((if cap == 0 { 4 } else { cap }, 4)));
+            assert!(g.nodes.iter().filter_map(|n| n.block.routed()).all(|r| r.way().every(&r.pool) == (cap == 0)));
+            let apart = worst(&answers(&g, &gpu), &want[&cap]);
+            println!("{there:?} there, cap {cap}: apart by {apart:.1e}");
+            assert!(apart < 1e-2, "{there:?} there, cap {cap}: {apart}");
+            let from = replays();
+            let [plain, recorded] = [StepMode::Dynamic, StepMode::Captured].map(|m| greedy_decode(&g, &[3, 17, 5, 9], 12, &gpu, m));
+            assert_eq!(plain, recorded, "{there:?} there, cap {cap}");
+            assert_eq!(replays() > from, there.len() == 4, "whole layers are recorded whole");
+        }
+    }
+}

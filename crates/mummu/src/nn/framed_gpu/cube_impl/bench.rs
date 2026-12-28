@@ -134,7 +134,7 @@ fn bench_framed() {
                                 aux: if routed { vec![route.clone()] } else { vec![plus.clone(); 2] },
                                 outs: vec![out.clone()],
                                 eps: 1e-5,
-                                codes: [code, code, 0],
+                                codes: [code, code, 0, 0],
                                 has,
                             };
                             l.run([per, un, how]);

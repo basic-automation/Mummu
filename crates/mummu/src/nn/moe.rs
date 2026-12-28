@@ -749,6 +749,11 @@ pub trait ExpertExec: Send + Sync {
         None
     }
 
+    /// The bank on a card it is run from, where its experts lie end to end.
+    fn bank(&self) -> Option<&std::sync::Arc<super::packed_gpu::PackedBank>> {
+        None
+    }
+
     /// The layer's experts end to end, when this is one of those, and which:
     /// neighbours of one row run together ([`super::packed`]).
     fn packed(&self) -> Option<(&std::sync::Arc<super::packed::PackedRow>, usize)> {
@@ -1455,13 +1460,41 @@ impl ExpertPool {
     /// on their device?
     #[must_use]
     pub fn frames(&self, layer: usize) -> bool {
-        self.bank(layer).is_some_and(|b| b.native().is_some())
+        self.bank(layer).is_some_and(|b| b.packed().map_or_else(|| b.native().is_some(), |p| p.frames()))
+    }
+
+    /// Everything `layer` runs for one row but its always-on experts with a
+    /// gate, in framed launches, where [`Self::routes_on_device`] and
+    /// [`Self::frames`] say so: what `choice` names, or with `every` all its
+    /// experts, weight one, whoever would choose; its bias; and the experts
+    /// every token runs, one of them in the same launches.
+    #[must_use]
+    pub fn run_framed(&self, layer: usize, choice: Choice<'_>, every: bool, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
+        let bank = self.bank(layer).expect("routes on the device");
+        let plain = self.plain_always(layer);
+        let normed = |x: Tensor<2>| around.norm.map_or_else(|| x.clone(), |n| super::kquant_gpu::rms_norm(n, x.clone()));
+        let rest: Vec<usize> = (0..plain.len()).collect();
+        let (mut sum, rest) = if let Some(p) = bank.packed() {
+            let with = p.beside(&plain);
+            let rest = rest.into_iter().filter(|i| with.is_none_or(|w| w.0 != *i)).collect();
+            (p.framed((!every).then_some(choice), with.map(|w| &**w.1), x.clone(), around.clone()), rest)
+        } else {
+            (self.run_routed_framed(layer, choice, x.clone(), around.clone()), rest)
+        };
+        sum = self.with_bias(layer, sum);
+        if !rest.is_empty() {
+            let x = normed(x);
+            for i in rest {
+                sum = sum.add(plain[i].run_tensor(x.clone()));
+            }
+        }
+        sum
     }
 
     /// The routed experts of a layer that [`Self::routes_on_device`] for one
     /// row `x [1, in]`, with what stands `around` them.
     #[must_use]
-    pub fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
+    fn run_routed_framed(&self, layer: usize, choice: Choice<'_>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
         let bank = self.bank(layer).expect("routes on the device");
         let [g, u, d] = bank.native().expect("routes on the device");
         super::framed_gpu::experts(choice, [g, u, d], bank.act(), x, around).expect("a bank's shapes fit")

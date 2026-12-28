@@ -565,7 +565,7 @@ fn moved<M: ModuleMapper>(b: &Block, m: &mut M) -> Option<Block> {
                 top_k: r.top_k,
                 by: match &r.by {
                     By::Router(own) => By::Router(own.map(m)),
-                    By::Block { leader } => By::Block { leader: *leader },
+                    By::Block { leader, ones } => By::Block { leader: *leader, ones: *ones },
                 },
             },
         }),

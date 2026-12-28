@@ -339,6 +339,46 @@ impl PackedBank {
         tiles(c[0]).unwrap_or_else(|| self.apart(x.clone(), route))
     }
 
+    /// Has [`Self::framed`] kernels for its experts?
+    #[must_use]
+    pub fn frames(&self) -> bool {
+        self.gate.is_some() && self.all_blocks() && super::framed_gpu::gated(self.row.act) && !super::refarith::enabled()
+    }
+
+    /// Is every expert of the row here, in room of its own?
+    fn all(&self) -> bool {
+        self.slots.len() == self.row.len() && self.slots.iter().enumerate().all(|(e, s)| s.1 == columns(&self.row, e))
+    }
+
+    /// `[gate, up, down]`, all blocks.
+    fn units(&self) -> Option<super::framed_gpu::Units<'_>> {
+        Some([self.gate.as_ref()?.blocks()?, self.up.blocks()?, self.down.blocks()?])
+    }
+
+    /// For one decode row `x`, `around` it what stands there: the experts
+    /// `choice` names, `None`: every one of the row with weight one, and in
+    /// the same launches all of `beside`, a bank of one expert.
+    ///
+    /// # Panics
+    /// Without the kernels ([`Self::frames`]), or experts elsewhere where all
+    /// are to run.
+    #[must_use]
+    pub fn framed(&self, choice: Option<super::Choice<'_>>, beside: Option<&Self>, x: Tensor<2>, around: super::Around<'_>) -> Tensor<2> {
+        assert!(choice.is_some() || self.all(), "every expert is to run and some are elsewhere");
+        let beside = beside.map(|b| b.units().expect("a bank with kernels"));
+        super::framed_gpu::units(self.units().expect("a bank with kernels"), choice.map(|c| (c, &self.owner)), beside, self.row.act, x, around)
+    }
+
+    /// Can `other` run in [`Self::framed`] with this?
+    fn takes(&self, other: &Self) -> bool {
+        other.frames() && other.all() && other.row.len() == 1 && other.row.act == self.row.act && other.device == self.device
+    }
+
+    /// The first of `execs` that runs in the same launches as these.
+    pub(super) fn beside<'a>(&self, execs: &'a [Arc<dyn ExpertExec>]) -> Option<(usize, &'a Arc<Self>)> {
+        execs.iter().enumerate().find_map(|(i, x)| x.bank().filter(|b| self.takes(b)).map(|b| (i, b)))
+    }
+
     /// Times the ways a prompt can go: 0 the three products by their own
     /// routes, else the tiles' levels.
     fn race(&self, x: &Tensor<2>, route: &Tensor<2>, level: u32, t: &super::launch::Timer<'_>) -> Option<(super::launch::Config, f64)> {
@@ -460,6 +500,10 @@ impl ExpertExec for PackedCopy {
 
     fn resident_on(&self, device: &Device) -> bool {
         self.bank.device == *device
+    }
+
+    fn bank(&self) -> Option<&Arc<PackedBank>> {
+        Some(&self.bank)
     }
 
     fn act(&self) -> Option<super::Activation> {

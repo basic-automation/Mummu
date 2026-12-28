@@ -349,6 +349,7 @@ mod x86 {
                         let mn = u64::from(u[1] & K1) | u64::from(((u[2] >> 4) & K2) | (((u[1] >> 6) & K3) << 4)) << 32;
                         let mins = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(mn.cast_signed()));
                         let scales = _mm_cvtepu8_epi16(_mm_cvtsi64_si128(sc.cast_signed()));
+                        #[allow(unused_variables)]
                         let top = $top!(blk);
                         macro_rules! two {
                             ($c:expr) => {{
