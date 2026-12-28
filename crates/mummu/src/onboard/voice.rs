@@ -109,6 +109,9 @@ pub struct Site {
     /// Positions a choice holds for, the router reading their mean
     /// (`P.chunk_length`, default 1).
     pub chunk: usize,
+    /// Units that always run (`P.*_shexp`), before the experts' in unit
+    /// order: added plain, never masked.
+    pub core: usize,
 }
 
 impl Site {
@@ -146,20 +149,18 @@ impl Site {
     /// The units of each expert.
     #[must_use]
     pub fn ranges(&self) -> Vec<std::ops::Range<usize>> {
-        let mut at = 0;
-        self.widths
-            .iter()
-            .map(|w| {
-                at += w;
-                at - w..at
-            })
-            .collect()
+        let mut at = self.core;
+        let experts = self.widths.iter().map(|w| {
+            at += w;
+            at - w..at
+        });
+        (self.core > 0).then_some(0..self.core).into_iter().chain(experts).collect()
     }
 
     /// Units in all.
     #[must_use]
     pub fn units(&self) -> usize {
-        self.widths.iter().sum()
+        self.core + self.widths.iter().sum::<usize>()
     }
 }
 
@@ -228,6 +229,18 @@ pub fn sites(f: &GgufFile) -> Result<Sites, String> {
             return Err(format!("'{p}' has a router but no experts: neither ffn_up_exps nor lstm_ih_exps"));
         };
         let k = |s| key(f, arch, p, s);
+        // The units that always run: the up tensor's `_shexp`, along its
+        // unit axis.
+        let core = match &kind {
+            Kind::Lstm { .. } => dims(f, &format!("{p}.lstm_ih_shexp.weight")).map(|d| d.get(1).copied().unwrap_or(0)),
+            Kind::Pair(_) | Kind::Conv => dims(f, &format!("{p}.ffn_up_shexp.weight")).map(|d| d.first().copied().unwrap_or(0)),
+        }
+        .unwrap_or(0);
+        if let Some(said) = k("expert_shared_feed_forward_length").and_then(GgufValue::as_i64) {
+            if usize::try_from(said).ok() != Some(core) {
+                return Err(format!("'{p}.expert_shared_feed_forward_length' says {said}, its units that always run are {core}"));
+            }
+        }
         let widths: Vec<usize> = k("expert_feed_forward_lengths")
             .and_then(GgufValue::as_array)
             .ok_or_else(|| format!("'{p}' says nothing of its experts' widths ({p}.expert_feed_forward_lengths)"))?
@@ -263,7 +276,7 @@ pub fn sites(f: &GgufFile) -> Result<Sites, String> {
         let reads = k("route_reads").and_then(GgufValue::as_str).map(str::to_string);
         let fill = if has("fill_exps") { Some(values(f, &format!("{p}.fill_exps"))?) } else { None };
         if fill.as_ref().is_some_and(|v| v.len() != units) {
-            return Err(format!("'{p}.fill_exps' is not one a unit"));
+            return Err(format!("'{p}.fill_exps' is not one an expert's unit ({units})"));
         }
         let chunk = match k("chunk_length") {
             Some(v) => v.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|&c| c > 0).ok_or_else(|| format!("'{p}.chunk_length' is not a whole number above 0"))?,
@@ -271,7 +284,7 @@ pub fn sites(f: &GgufFile) -> Result<Sites, String> {
         };
         // Every expert on is fine; a router that cannot choose is not.
         super::mixture::check_scores(&super::mixture::named(f), &format!("'{p}'"), &router.weight, router.bias.as_deref(), e, used)?;
-        out.insert(p.to_string(), Site { kind, widths, used, router, rate, reads, fill, chunk });
+        out.insert(p.to_string(), Site { kind, widths, used, router, rate, reads, fill, chunk, core });
     }
     Ok(out)
 }
@@ -313,6 +326,39 @@ fn entry(f: &Arc<GgufFile>, name: String, from: &str, shape: Vec<usize>) -> Resu
         shape,
         dtype: Some(crate::gguf::GgmlType::F32),
         data: Arc::new(move || Ok(TensorData::new(values(&f, &from)?, s.clone()))),
+    })
+}
+
+/// `f`'s tensors `parts` (their names and shapes) put one after another
+/// along `axis`, read as `name` of `shape`.
+fn joined(f: &Arc<GgufFile>, name: String, parts: Vec<(String, Vec<usize>)>, axis: usize, shape: Vec<usize>) -> Result<Entry, String> {
+    if parts.len() == 1 {
+        return entry(f, name, &parts[0].0, shape);
+    }
+    let first = &parts[0].1;
+    if parts.iter().any(|(_, d)| d.len() != first.len() || d.iter().enumerate().any(|(i, &x)| i != axis && x != first[i])) {
+        return Err(format!("{:?} do not join along axis {axis}", parts.iter().map(|(n, d)| format!("{n} {d:?}")).collect::<Vec<_>>()));
+    }
+    let total: usize = parts.iter().map(|(_, d)| d.iter().product::<usize>()).sum();
+    if total != shape.iter().product::<usize>() {
+        return Err(format!("'{name}': {total} values, not {shape:?}"));
+    }
+    let outer: usize = first[..axis].iter().product();
+    let (f, s) = (Arc::clone(f), shape.clone());
+    Ok(Entry {
+        name,
+        shape,
+        dtype: Some(crate::gguf::GgmlType::F32),
+        data: Arc::new(move || {
+            let read = parts.iter().map(|(n, d)| Ok((values(&f, n)?, d.iter().product::<usize>() / outer))).collect::<Result<Vec<_>, String>>()?;
+            let mut v = Vec::with_capacity(s.iter().product());
+            for o in 0..outer {
+                for (x, run) in &read {
+                    v.extend_from_slice(&x[o * run..(o + 1) * run]);
+                }
+            }
+            Ok(TensorData::new(v, s.clone()))
+        }),
     })
 }
 
@@ -402,45 +448,61 @@ pub fn state_dict(f: &Arc<GgufFile>, sites: &Sites) -> Result<StateDict, String>
         for r in ["ffn_gate_inp.weight", "ffn_gate_inp.bias", "fill_exps"] {
             take(r);
         }
+        // An expert tensor with the units that always run before it, if
+        // any (`_shexp`), joined along the unit axis `axis`: names and the
+        // joined shape.
+        let mut both = |exps: &str, axis: usize| -> Option<(Vec<(String, Vec<usize>)>, Vec<usize>)> {
+            let (name, d) = take(exps)?;
+            let mut parts = vec![(name, d.clone())];
+            let mut shape = d;
+            if let Some((core, dc)) = exps.contains("_exps").then(|| take(&exps.replacen("_exps", "_shexp", 1))).flatten() {
+                shape[axis] += dc.get(axis).copied().unwrap_or(0);
+                parts.insert(0, (core, dc));
+            }
+            Some((parts, shape))
+        };
         match &s.kind {
             Kind::Lstm { lstm, reverse } => {
                 let sfx = if *reverse { "_reverse" } else { "" };
-                let (ih, dih) = take("lstm_ih_exps.weight").ok_or_else(|| format!("missing '{p}.lstm_ih_exps.weight'"))?;
-                let (hh, dhh) = take("lstm_hh_exps.weight").ok_or_else(|| format!("missing '{p}.lstm_hh_exps.weight'"))?;
-                let (b, db) = take("lstm_exps.bias").ok_or_else(|| format!("missing '{p}.lstm_exps.bias'"))?;
-                if dhh != [4, n, n] || db != [4, n] {
-                    return Err(format!("'{p}': {dhh:?} and {db:?} beside {n} units, not [4, N, N] and [4, N]"));
+                let (ih, dih) = both("lstm_ih_exps.weight", 1).ok_or_else(|| format!("missing '{p}.lstm_ih_exps.weight'"))?;
+                let (hh, dhh) = both("lstm_hh_exps.weight", 1).ok_or_else(|| format!("missing '{p}.lstm_hh_exps.weight'"))?;
+                let (b, db) = both("lstm_exps.bias", 1).ok_or_else(|| format!("missing '{p}.lstm_exps.bias'"))?;
+                if dhh != [4, n, n] || db != [4, n] || dih.len() != 3 || dih[1] != n {
+                    return Err(format!("'{p}': {dih:?}, {dhh:?} and {db:?} beside {n} units, not [4, N, in], [4, N, N] and [4, N]"));
                 }
-                out.push(entry(f, format!("{lstm}.weight_ih_l0{sfx}"), &ih, vec![4 * n, dih[2]])?);
-                out.push(entry(f, format!("{lstm}.weight_hh_l0{sfx}"), &hh, vec![4 * n, n])?);
-                out.push(entry(f, format!("{lstm}.bias_ih_l0{sfx}"), &b, vec![4 * n])?);
+                out.push(joined(f, format!("{lstm}.weight_ih_l0{sfx}"), ih, 1, vec![4 * n, dih[2]])?);
+                out.push(joined(f, format!("{lstm}.weight_hh_l0{sfx}"), hh, 1, vec![4 * n, n])?);
+                out.push(joined(f, format!("{lstm}.bias_ih_l0{sfx}"), b, 1, vec![4 * n])?);
                 out.push(zeros(format!("{lstm}.bias_hh_l0{sfx}"), vec![4 * n]));
             }
             Kind::Pair(_) | Kind::Conv => {
-                let (up, d) = take("ffn_up_exps.weight").ok_or_else(|| format!("missing '{p}.ffn_up_exps.weight'"))?;
-                out.push(entry(f, format!("{p}.weight"), &up, d)?);
-                if let Some((b, d)) = take("ffn_up_exps.bias") {
-                    out.push(entry(f, format!("{p}.bias"), &b, d)?);
+                let (up, d) = both("ffn_up_exps.weight", 0).ok_or_else(|| format!("missing '{p}.ffn_up_exps.weight'"))?;
+                if d.first() != Some(&n) {
+                    return Err(format!("'{p}.ffn_up_exps.weight' with its units that always run is {d:?}, not [{n}, in, k]"));
+                }
+                out.push(joined(f, format!("{p}.weight"), up, 0, d)?);
+                if let Some((b, d)) = both("ffn_up_exps.bias", 0) {
+                    out.push(joined(f, format!("{p}.bias"), b, 0, d)?);
                 }
                 if let Kind::Pair(pair) = &s.kind {
-                    let (down, d) = take("ffn_down_exps.weight").ok_or_else(|| format!("missing '{p}.ffn_down_exps.weight'"))?;
+                    let (down, d) = both("ffn_down_exps.weight", 1).ok_or_else(|| format!("missing '{p}.ffn_down_exps.weight'"))?;
                     if d.len() != 3 || d[1] != n {
-                        return Err(format!("'{down}' is {d:?}, not [out, {n}, k]"));
+                        return Err(format!("'{p}.ffn_down_exps.weight' is {d:?}, not [out, {n}, k]"));
                     }
-                    out.push(entry(f, format!("{}.weight", pair.second), &down, d)?);
-                    if let Some((b, d)) = take("ffn_down.bias") {
-                        out.push(entry(f, format!("{}.bias", pair.second), &b, d)?);
+                    out.push(joined(f, format!("{}.weight", pair.second), down, 1, d)?);
+                    if let Some((b, d)) = both("ffn_down.bias", 0) {
+                        out.push(joined(f, format!("{}.bias", pair.second), b, 0, d)?);
                     }
-                    let (ada, d) = take("ada_exps.weight").ok_or_else(|| format!("missing '{p}.ada_exps.weight'"))?;
-                    let [2, m, style] = d[..] else { return Err(format!("'{ada}' is {d:?}, not [2, N, style]")) };
+                    let (ada, d) = both("ada_exps.weight", 1).ok_or_else(|| format!("missing '{p}.ada_exps.weight'"))?;
+                    let [2, m, style] = d[..] else { return Err(format!("'{p}.ada_exps.weight' is {d:?}, not [2, N, style]")) };
                     if m != n {
-                        return Err(format!("'{ada}' is {d:?} beside {n} units"));
+                        return Err(format!("'{p}.ada_exps.weight' is {d:?} beside {n} units"));
                     }
-                    out.push(entry(f, format!("{}.weight", pair.norm), &ada, vec![2 * n, style])?);
-                    let (ab, _) = take("ada_exps.bias").ok_or_else(|| format!("missing '{p}.ada_exps.bias'"))?;
-                    out.push(entry(f, format!("{}.bias", pair.norm), &ab, vec![2 * n])?);
-                    match (&pair.snake, take("snake_exps.alpha")) {
-                        (Some(to), Some((a, _))) => out.push(entry(f, to.clone(), &a, vec![1, n, 1])?),
+                    out.push(joined(f, format!("{}.weight", pair.norm), ada, 1, vec![2 * n, style])?);
+                    let (ab, _) = both("ada_exps.bias", 1).ok_or_else(|| format!("missing '{p}.ada_exps.bias'"))?;
+                    out.push(joined(f, format!("{}.bias", pair.norm), ab, 1, vec![2 * n])?);
+                    match (&pair.snake, both("snake_exps.alpha", 0)) {
+                        (Some(to), Some((a, _))) => out.push(joined(f, to.clone(), a, 0, vec![1, n, 1])?),
                         (None, None) => {}
                         (Some(_), None) => return Err(format!("missing '{p}.snake_exps.alpha'")),
                         (None, Some(_)) => return Err(format!("'{p}' has snake slopes, but no snake between its convs")),
@@ -453,7 +515,7 @@ pub fn state_dict(f: &Arc<GgufFile>, sites: &Sites) -> Result<StateDict, String>
         if t.name.starts_with(TEXT) || taken.contains(&t.name) {
             continue;
         }
-        if t.name.contains("_exps.") || t.name.contains(".ffn_gate_inp.") || t.name.ends_with(".ffn_down.bias") {
+        if t.name.contains("_exps.") || t.name.contains("_shexp.") || t.name.contains(".ffn_gate_inp.") || t.name.ends_with(".ffn_down.bias") {
             return Err(format!("'{}' belongs to no site (a site is found by its router, '<site>.ffn_gate_inp.weight')", t.name));
         }
         let shape = dims(f, &t.name).unwrap_or_default();
@@ -471,8 +533,8 @@ pub fn state_dict(f: &Arc<GgufFile>, sites: &Sites) -> Result<StateDict, String>
 pub struct Gate {
     router: Router,
     used: usize,
-    /// The expert each unit belongs to.
-    expert_of: Vec<usize>,
+    /// The expert each unit belongs to (`None`: it always runs).
+    expert_of: Vec<Option<usize>>,
     fill: Option<Vec<f32>>,
     chunk: usize,
 }
@@ -484,8 +546,11 @@ impl Gate {
         if site.all_on() {
             return None;
         }
-        let expert_of = site.widths.iter().enumerate().flat_map(|(e, &w)| std::iter::repeat_n(e, w)).collect();
-        Some(std::sync::Arc::new(Self { router: site.router.clone(), used: site.used, expert_of, fill: site.fill.clone(), chunk: site.chunk }))
+        let experts = site.widths.iter().enumerate().flat_map(|(e, &w)| std::iter::repeat_n(Some(e), w));
+        let expert_of = std::iter::repeat_n(None, site.core).chain(experts).collect();
+        // A fill for each expert's unit; the units that always run never stand at one.
+        let fill = site.fill.as_ref().map(|v| std::iter::repeat_n(0.0, site.core).chain(v.iter().copied()).collect());
+        Some(std::sync::Arc::new(Self { router: site.router.clone(), used: site.used, expert_of, fill, chunk: site.chunk }))
     }
 
     /// Units it chooses among.
@@ -532,8 +597,8 @@ impl Gate {
             let mut on = vec![false; e];
             scores.iter().take(self.used).for_each(|&(_, j)| on[j] = true);
             for row in out[start * u..end * u].chunks_exact_mut(u) {
-                for (o, &ex) in row.iter_mut().zip(&self.expert_of) {
-                    *o = f32::from(u8::from(on[ex]));
+                for (o, ex) in row.iter_mut().zip(&self.expert_of) {
+                    *o = f32::from(u8::from(ex.is_none_or(|e| on[e])));
                 }
             }
         }

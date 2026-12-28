@@ -393,7 +393,7 @@ fn a_kokoro_file_of_experts_all_on_speaks_as_the_reference() {
 }
 
 fn site(widths: &[usize], used: usize, inputs: usize, weight: Vec<f32>, chunk: usize, fill: Option<Vec<f32>>) -> voice::Site {
-    voice::Site { kind: Kind::Conv, widths: widths.to_vec(), used, router: voice::Router { weight, bias: None, inputs }, rate: Rate::Frame, reads: None, fill, chunk }
+    voice::Site { kind: Kind::Conv, widths: widths.to_vec(), used, router: voice::Router { weight, bias: None, inputs }, rate: Rate::Frame, reads: None, fill, chunk, core: 0 }
 }
 
 /// A router picks its `used` experts of the highest scores for each chunk
@@ -563,6 +563,23 @@ fn a_kokoro_file_with_experts_left_out_speaks() {
         println!("{p}, 1 expert on: {} samples (every expert on: {}), SNR {snr:.1} dB against every expert on", pcm.len(), every.len());
         assert!(snr < 100.0, "{p}: its router is not read (the same samples as with every expert on)");
     }
+    // Each site's first expert as units that always run: every expert on,
+    // the same samples; experts left out around them, finite and changed.
+    with_core(&base, &file).unwrap();
+    let cored = say(&load(&file), &lines[0]);
+    assert_eq!(cored, every, "units that always run, every expert on: the same bits");
+    let half = temp("kokoro-core-half");
+    with_used(&file, &half, &|_, n| n.div_ceil(2)).unwrap();
+    let pcm = say(&load(&half), &lines[0]);
+    let snr = if pcm.len() == every.len() {
+        let noise: f64 = pcm.iter().zip(&every).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+        10.0 * (every.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / noise.max(1e-30)).log10()
+    } else {
+        f64::NEG_INFINITY
+    };
+    println!("first expert always on, half the others: {} samples, SNR {snr:.1} dB against every expert on", pcm.len());
+    assert!(!pcm.is_empty() && pcm.iter().all(|v| v.is_finite()) && snr < 100.0);
+    std::fs::remove_file(&half).ok();
     std::fs::remove_file(&file).ok();
     std::fs::remove_file(&base).ok();
 }
@@ -777,4 +794,134 @@ fn a_unit_left_out_before_a_norm_is_zero_whatever_its_fill() {
     };
     assert_eq!(run(true), vec![1.0, 0.0, 3.0, 0.0, 5.0, 0.0]);
     assert_eq!(run(false), vec![1.0, 7.0, 3.0, -3.0, 5.0, -3.0]);
+}
+
+/// Units that always run (`_shexp`) come before the experts' in unit order:
+/// each tensor of a site is its `_shexp` and its `_exps` joined along the
+/// unit axis; the router chooses among the experts only, and a gate keeps
+/// the units that always run on.
+#[test]
+fn units_that_always_run_come_first_and_are_never_left_out() {
+    let seq = |n: usize, k: f32| (0..n).map(|i| k + i as f32).collect::<Vec<f32>>();
+    let (core, n, inp, out, k, style, h) = (2, 4, 3, 2, 3, 2, 2);
+    let mut w = Writer::new("kokoro");
+    let p = "decoder.decode.0.conv1";
+    put_site(&mut w, p, &[1, 3], inp, "frame");
+    w.u32(&format!("{p}.expert_used_count"), 1);
+    w.u32(&format!("{p}.expert_shared_feed_forward_length"), core);
+    let put = |w: &mut Writer, name: &str, core_shape: &[usize], exps_shape: &[usize], k0: f32| {
+        w.tensor(&format!("{p}.{}", name.replacen("_exps", "_shexp", 1)), core_shape, &seq(core_shape.iter().product(), k0));
+        w.tensor(&format!("{p}.{name}"), exps_shape, &seq(exps_shape.iter().product(), k0 + 1000.0));
+    };
+    put(&mut w, "ffn_up_exps.weight", &[core, inp, k], &[n, inp, k], 0.0);
+    put(&mut w, "ffn_up_exps.bias", &[core], &[n], 100.0);
+    put(&mut w, "ffn_down_exps.weight", &[out, core, k], &[out, n, k], 200.0);
+    put(&mut w, "ada_exps.weight", &[2, core, style], &[2, n, style], 300.0);
+    put(&mut w, "ada_exps.bias", &[2, core], &[2, n], 400.0);
+    w.tensor(&format!("{p}.ffn_down.bias"), &[out], &seq(out, 500.0));
+    let q = "predictor.shared.forward";
+    put_site(&mut w, q, &[1, 1], inp, "frame");
+    let total = 1 + 2;
+    w.tensor(&format!("{q}.lstm_ih_shexp.weight"), &[4, 1, inp], &seq(4 * inp, 0.0));
+    w.tensor(&format!("{q}.lstm_ih_exps.weight"), &[4, h, inp], &seq(4 * h * inp, 1000.0));
+    w.tensor(&format!("{q}.lstm_hh_shexp.weight"), &[4, 1, total], &seq(4 * total, 0.0));
+    w.tensor(&format!("{q}.lstm_hh_exps.weight"), &[4, h, total], &seq(4 * h * total, 1000.0));
+    w.tensor(&format!("{q}.lstm_shexp.bias"), &[4, 1], &seq(4, 0.0));
+    w.tensor(&format!("{q}.lstm_exps.bias"), &[4, h], &seq(4 * h, 1000.0));
+    let path = temp("core");
+    w.write(&path);
+    let f = std::sync::Arc::new(GgufFile::open(&path).unwrap());
+    let sites = voice::sites(&f).unwrap();
+    assert_eq!((sites[p].core, sites[p].units(), sites[p].ranges()), (core, core + n, vec![0..2, 2..3, 3..6]));
+    assert_eq!((sites[q].core, sites[q].units()), (1, total));
+    let d = voice::state_dict(&f, &sites).unwrap();
+    let get = |name: &str| {
+        let e = d.tensors.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("no {name}"));
+        (e.shape.clone(), e.values().unwrap())
+    };
+    // Joined along the unit axis: per outer index, the core's run, then the experts'.
+    let join = |outer: usize, a: Vec<f32>, b: Vec<f32>| -> Vec<f32> {
+        let (ra, rb) = (a.len() / outer, b.len() / outer);
+        (0..outer).flat_map(|o| a[o * ra..(o + 1) * ra].iter().chain(&b[o * rb..(o + 1) * rb]).copied().collect::<Vec<_>>()).collect()
+    };
+    assert_eq!(get(&format!("{p}.weight")), (vec![core + n, inp, k], join(1, seq(core * inp * k, 0.0), seq(n * inp * k, 1000.0))));
+    assert_eq!(get(&format!("{p}.bias")), (vec![core + n], join(1, seq(core, 100.0), seq(n, 1100.0))));
+    assert_eq!(get("decoder.decode.0.conv2.weight"), (vec![out, core + n, k], join(out, seq(out * core * k, 200.0), seq(out * n * k, 1200.0))));
+    assert_eq!(get("decoder.decode.0.conv2.bias"), (vec![out], seq(out, 500.0)));
+    assert_eq!(get("decoder.decode.0.norm2.fc.weight"), (vec![2 * (core + n), style], join(2, seq(2 * core * style, 300.0), seq(2 * n * style, 1300.0))));
+    assert_eq!(get("decoder.decode.0.norm2.fc.bias"), (vec![2 * (core + n)], join(2, seq(2 * core, 400.0), seq(2 * n, 1400.0))));
+    assert_eq!(get("predictor.shared.weight_ih_l0"), (vec![4 * total, inp], join(4, seq(4 * inp, 0.0), seq(4 * h * inp, 1000.0))));
+    assert_eq!(get("predictor.shared.weight_hh_l0"), (vec![4 * total, total], join(4, seq(4 * total, 0.0), seq(4 * h * total, 1000.0))));
+    assert_eq!(get("predictor.shared.bias_ih_l0"), (vec![4 * total], join(4, seq(4, 0.0), seq(4 * h, 1000.0))));
+    std::fs::remove_file(&path).ok();
+    // The gate: units 0 and 1 always on; one of the experts (1 unit, 3 units).
+    let g = voice::Gate::of(&sites[p]).unwrap();
+    let m = g.choose(&[1.0, -2.0, 0.5, -1.0, 3.0, 0.0], 2);
+    for row in m.chunks(core + n) {
+        assert_eq!(&row[..core], &[1.0, 1.0]);
+        assert!(row[core..] == [1.0, 0.0, 0.0, 0.0] || row[core..] == [0.0, 1.0, 1.0, 1.0], "{row:?}");
+    }
+}
+
+/// [`write_all_on`]'s file again with each site's first expert made units
+/// that always run (`_shexp`): its rows cut from every expert tensor along
+/// the unit axis, its router row and width dropped.
+fn with_core(from: &Path, to: &Path) -> Result<(), String> {
+    let f = GgufFile::open(from).map_err(|e| e.to_string())?;
+    let read = |n: &str| -> (Vec<usize>, Vec<f32>) { (f.tensor(n).unwrap().dims.iter().rev().map(|&d| d as usize).collect(), f.read_tensor_f32(n).unwrap()) };
+    let sites: Vec<String> = f.tensors.iter().filter_map(|t| t.name.strip_suffix(".ffn_gate_inp.weight")).filter(|p| !p.starts_with(voice::TEXT)).map(str::to_string).collect();
+    let width0 = |p: &str| -> usize { f.get(&format!("{p}.expert_feed_forward_lengths")).and_then(|v| v.as_array()).unwrap()[0].as_i64().unwrap() as usize };
+    let axis = |name: &str| -> Option<usize> {
+        [("lstm_ih_exps.weight", 1), ("lstm_hh_exps.weight", 1), ("lstm_exps.bias", 1), ("ffn_up_exps.weight", 0), ("ffn_up_exps.bias", 0), ("ffn_down_exps.weight", 1), ("ada_exps.weight", 1), ("ada_exps.bias", 1), ("snake_exps.alpha", 0)]
+            .iter()
+            .find(|(s, _)| name.ends_with(&format!(".{s}")))
+            .map(|&(_, a)| a)
+    };
+    let cut = |shape: &[usize], v: &[f32], axis: usize, from: usize, n: usize| -> (Vec<usize>, Vec<f32>) {
+        let outer: usize = shape[..axis].iter().product();
+        let inner: usize = shape[axis + 1..].iter().product();
+        let mut out = Vec::new();
+        for o in 0..outer {
+            out.extend_from_slice(&v[(o * shape[axis] + from) * inner..(o * shape[axis] + from + n) * inner]);
+        }
+        let mut s = shape.to_vec();
+        s[axis] = n;
+        (s, out)
+    };
+    let mut w = Writer::new("kokoro");
+    for (k, v) in &f.metadata {
+        if k == "general.architecture" {
+            continue;
+        }
+        let site = sites.iter().find(|p| k.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('.')));
+        let v = match (site, k.rsplit_once('.').map(|x| x.1)) {
+            (Some(_), Some("expert_feed_forward_lengths")) => crate::gguf::GgufValue::Array(v.as_array().unwrap()[1..].to_vec()),
+            (Some(p), Some("expert_used_count")) => {
+                let e = f.get(&format!("{p}.expert_feed_forward_lengths")).and_then(|v| v.as_array()).unwrap().len() as u64;
+                crate::gguf::GgufValue::U32(v.as_u64().unwrap().min(e - 1) as u32)
+            }
+            _ => v.clone(),
+        };
+        w.with(|h| h.kv_value(k, &v));
+    }
+    for t in &f.tensors {
+        let (shape, v) = read(&t.name);
+        let site = sites.iter().find(|p| t.name.strip_prefix(p.as_str()).is_some_and(|r| r.starts_with('.')));
+        match (site, axis(&t.name)) {
+            (Some(p), Some(a)) => {
+                let c = width0(p);
+                let (sc, vc) = cut(&shape, &v, a, 0, c);
+                let (se, ve) = cut(&shape, &v, a, c, shape[a] - c);
+                w.tensor(&t.name.replacen("_exps", "_shexp", 1), &sc, &vc);
+                w.tensor(&t.name, &se, &ve);
+            }
+            (Some(_), None) if t.name.ends_with(".ffn_gate_inp.weight") => {
+                let (s, r) = cut(&shape, &v, 0, 1, shape[0] - 1);
+                w.tensor(&t.name, &s, &r);
+            }
+            _ => w.tensor(&t.name, &shape, &v),
+        }
+    }
+    w.write(to);
+    Ok(())
 }
