@@ -41,6 +41,17 @@ fn f32w(w: &Tensor<2>) -> Tensor<2> {
     if w.dtype() == DType::F32 { w.clone() } else { w.clone().cast(DType::F32) }
 }
 
+/// `x · wᵀ`. With `CONVERT_MATMUL=bf16` and a bf16 weight the product is
+/// taken in bf16, so a traced backward keeps the stored weight, not an f32
+/// copy of it (the 4B's trace ran out of card on those copies).
+fn mmw(x: Tensor<3>, w: &Tensor<2>) -> Tensor<3> {
+    if w.dtype() == DType::BF16 && std::env::var("CONVERT_MATMUL").is_ok_and(|v| v == "bf16") {
+        x.cast(DType::BF16).matmul(w.clone().transpose().unsqueeze()).cast(DType::F32)
+    } else {
+        x.matmul(f32w(w).transpose().unsqueeze())
+    }
+}
+
 fn weight<const D: usize>(src: &Src, name: &str, device: &Device) -> Result<Tensor<D>, String> {
     weight_f32(src, name, device).map(compact)
 }
@@ -242,7 +253,7 @@ pub trait Watch {
 impl Watch for () {}
 
 fn lin(x: &Tensor<3>, w: &Tensor<2>) -> Tensor<3> {
-    x.clone().matmul(f32w(w).transpose().unsqueeze())
+    mmw(x.clone(), w)
 }
 
 impl Teacher {
@@ -509,7 +520,7 @@ impl Teacher {
             Some(g) => y * activation::sigmoid(g),
             None => y,
         };
-        y.swap_dims(1, 2).reshape([n, t, h * hd]).matmul(f32w(&w.o).transpose().unsqueeze())
+        mmw(y.swap_dims(1, 2).reshape([n, t, h * hd]), &w.o)
     }
 
     /// A causal depthwise convolution of `x` `[n, t, c]` with `kernel` `[c, k]`.
@@ -597,7 +608,7 @@ impl Teacher {
             x = self.layer(l, x, |h| {
                 let f = watch.nudge(l, self.fire(ffn, h.clone()));
                 watch.fired(l, &h, &f);
-                f.matmul(f32w(&ffn.down).transpose().unsqueeze())
+                mmw(f, &ffn.down)
             });
             watch.after(l, &x);
         }
@@ -620,13 +631,13 @@ impl Teacher {
     pub fn head_rows(&self, x: Tensor<3>, rows: &[i64]) -> Tensor<3> {
         let out = self.output.as_ref().unwrap_or(&self.embed);
         let w = out.clone().select(0, Tensor::<1, Int>::from_data(TensorData::new(rows.to_vec(), [rows.len()]), &self.device));
-        self.final_norm(x).matmul(f32w(&w).transpose().unsqueeze())
+        mmw(self.final_norm(x), &w)
     }
 
     /// Log-probabilities of the next token from a state `[n, t, width]`.
     pub fn head(&self, x: Tensor<3>) -> Tensor<3> {
         let out = self.output.as_ref().unwrap_or(&self.embed);
-        let logits = self.norm(&self.out_norm, x).matmul(f32w(out).transpose().unsqueeze());
+        let logits = mmw(self.norm(&self.out_norm, x), out);
         activation::log_softmax(logits, 2)
     }
 }
