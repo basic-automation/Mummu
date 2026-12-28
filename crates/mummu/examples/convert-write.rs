@@ -18,6 +18,7 @@ fn main() {
     let experts = (*flat.iter().max().unwrap() + 1) as usize;
     let mut moe = train::Moe::new(&m, &group, experts, k, block);
     moe.load(Path::new(&a[3])).unwrap();
+    if let Ok(t) = std::env::var("TRAINED_K") { moe.rescale_from(t.parse().unwrap()); }
     let out = Path::new(&a[4]);
     write::write(&f, &moe, m.act, out).unwrap();
     let back = mummu::gguf::GgufFile::open(out).unwrap();
