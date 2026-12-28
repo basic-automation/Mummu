@@ -113,9 +113,9 @@ fn padded(top_k: usize) -> super::toys::Written {
     toy(top_k, None, &|_, _| {})
 }
 
-/// [`padded`], its tensors through `change`; `weighted`: what the header says
-/// of its router, if anything.
-fn toy(top_k: usize, weighted: Option<bool>, change: &dyn Fn(&str, &mut [f32])) -> super::toys::Written {
+/// [`padded`], its tensors through `change`; `only`: what the header says of
+/// its router only choosing, if anything.
+fn toy(top_k: usize, only: Option<bool>, change: &dyn Fn(&str, &mut [f32])) -> super::toys::Written {
     let mut t = Toy::converted();
     for l in &mut t.x.layers {
         if let FeedForward::Routed { top_k: k, shared, width, experts, .. } = &mut l.ffn {
@@ -148,8 +148,8 @@ fn toy(top_k: usize, weighted: Option<bool>, change: &dyn Fn(&str, &mut [f32])) 
         .collect();
     let all: Vec<i32> = WIDTHS[..t.x.layers.len()].iter().flatten().copied().collect();
     let mut header = t.header().kv_i32_array(&format!("{}.{KEY}", t.arch), &all);
-    if let Some(w) = weighted {
-        header = header.kv_value(&format!("{}.expert_weighted", t.arch), &GgufValue::Bool(w));
+    if let Some(only) = only {
+        header = header.kv_value(&format!("{}.expert_selection_only", t.arch), &GgufValue::Bool(only));
     }
     write(header, tensors, false)
 }
@@ -214,14 +214,14 @@ fn experts_end_to_end_are_the_padded_ones() {
 
 const ROUTER: &str = "ffn_gate_inp.weight";
 
-/// `expert_weighted` false: the router chooses and no more. With every expert
+/// `expert_selection_only`: the router chooses and no more. With every expert
 /// on it has no say at all, the layer is the plain sum of its parts; with some
 /// off it still says which.
 #[test]
 fn a_router_that_only_chooses_adds_each_expert_whole() {
     let host = crate::backend::cpu_device();
-    let run = |top_k, weighted, change: &dyn Fn(&str, &mut [f32])| {
-        let old = toy(top_k, weighted, change);
+    let run = |top_k, only, change: &dyn Fn(&str, &mut [f32])| {
+        let old = toy(top_k, only, change);
         let new = beside(&old, "packed.gguf", &end_to_end(&GgufFile::open(&old).unwrap(), GgmlType::F32, GgmlType::F32));
         [&*old, new.as_path()].map(|p| answers(&onboard_gguf(p, &host, Options::default()).unwrap().graph, &host))
     };
@@ -229,20 +229,28 @@ fn a_router_that_only_chooses_adds_each_expert_whole() {
     // Scores that are all a quarter, of parts four times as large.
     let even = |n: &str, v: &mut [f32]| v.iter_mut().for_each(|v| if n.ends_with(ROUTER) { *v *= 1e-7 } else if n.ends_with("ffn_down_exps.weight") { *v *= 4.0 });
     let [want, _] = run(4, None, &even);
-    for got in run(4, Some(false), &|_, _| {}).into_iter().chain(run(4, Some(false), &backward)) {
+    for got in run(4, Some(true), &|_, _| {}).into_iter().chain(run(4, Some(true), &backward)) {
         assert!(worst(&got, &want) < 1e-4, "{}", worst(&got, &want));
     }
     let [weighed, _] = run(4, None, &|_, _| {});
-    let [said, _] = run(4, Some(true), &|_, _| {});
+    let [said, _] = run(4, Some(false), &|_, _| {});
     assert!(worst(&said, &weighed) < 1e-6, "silent, a softmax weighs");
     assert!(worst(&weighed, &want) > 1e-3, "weights change the answers: {}", worst(&weighed, &want));
-    let [[a, b], [c, _]] = [run(2, Some(false), &|_, _| {}), run(2, Some(false), &backward)];
+    let [[a, b], [c, _]] = [run(2, Some(true), &|_, _| {}), run(2, Some(true), &backward)];
     assert!(worst(&a, &b) < 1e-4, "both layouts choose alike");
     assert!(worst(&a, &c) > 1e-3 && worst(&a, &want) > 1e-3, "two of four are the router's");
     // One that cannot choose is refused as ever.
-    let alike = toy(4, Some(false), &|n, v| if n.ends_with(ROUTER) { v.fill(0.0) });
+    let alike = toy(4, Some(true), &|n, v| if n.ends_with(ROUTER) { v.fill(0.0) });
     let e = onboard_gguf(&alike, &host, Options::default()).err().expect("refused");
     assert!(e.contains("scores every expert alike"), "{e}");
+    // Nor can the weights sum to one as well.
+    let chosen = toy(4, Some(true), &|_, _| {});
+    let f = GgufFile::open(&chosen).unwrap();
+    let tensors: Vec<_> = f.tensors.iter().map(|t| (t.name.clone(), t.dims.clone(), f.read_tensor_f32(&t.name).unwrap())).collect();
+    let header = f.metadata.iter().filter(|(k, _)| !k.ends_with("expert_weights_norm")).fold(TestGguf::new(), |h, (k, v)| h.kv_value(k, v));
+    let both = write(header.kv_value(&format!("{}.expert_weights_norm", f.architecture().unwrap()), &GgufValue::Bool(true)), tensors, false);
+    let e = onboard_gguf(&both, &host, Options::default()).err().expect("refused");
+    assert!(e.contains("expert_selection_only") && e.contains("expert_weights_norm"), "{e}");
 }
 
 /// The same on a card: every expert there, or every other one.
@@ -252,8 +260,8 @@ fn a_router_that_only_chooses_adds_each_expert_whole() {
 fn gpu_experts_end_to_end_are_the_padded_ones() {
     use super::rehome;
     let (host, gpu) = (crate::backend::cpu_device(), crate::backend::cuda_device());
-    for (top_k, weighted) in [(4, None), (2, None), (4, Some(false)), (2, Some(false))] {
-        let old = toy(top_k, weighted, &|_, _| {});
+    for (top_k, only) in [(4, None), (2, None), (4, Some(true)), (2, Some(true))] {
+        let old = toy(top_k, only, &|_, _| {});
         let f = GgufFile::open(&old).unwrap();
         let want = answers(&onboard_gguf(&old, &host, Options::default()).unwrap().graph, &host);
         for (rows, down) in MIXES {

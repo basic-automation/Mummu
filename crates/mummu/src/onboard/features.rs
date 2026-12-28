@@ -91,7 +91,7 @@ pub struct Route {
     pub score: Score,
     pub renormalize: bool,
     /// The chosen experts are multiplied by their scores; else each counts
-    /// whole and the router only chooses ([`WEIGHTED`]).
+    /// whole and the router only chooses ([`SELECTION_ONLY`]).
     pub weighted: bool,
     /// The file has a bias on the scores for the choice alone.
     pub biased: bool,
@@ -480,7 +480,7 @@ const UNDERSTOOD: [&str; 71] = [
     "rows_given",
     "rope.scaling_beta",
     "expert_gating_func",
-    WEIGHTED,
+    SELECTION_ONLY,
     "attention.scale",
     "embedding_scale",
     "residual_scale",
@@ -1463,10 +1463,10 @@ fn stops(f: &GgufFile, m: &Meta<'_>) -> Vec<u32> {
 /// What a layer's kind is decided from.
 /// The key that says how wide the experts are where they lie end to end.
 const WIDTHS: &str = "expert_feed_forward_lengths";
-/// `false`: a router only chooses, and each expert it chose is added with
-/// weight one, as the parts of a split layer are. Where the header is silent,
-/// experts with a gate are weighed by their scores and those without are not.
-const WEIGHTED: &str = "expert_weighted";
+/// `true`: a router only chooses, and each expert it chose is added with
+/// weight one, as the parts of a split layer are. Without it experts with a
+/// gate are weighed by their scores, those that have none never are.
+const SELECTION_ONLY: &str = "expert_selection_only";
 
 struct Look<'a> {
     m: &'a Meta<'a>,
@@ -1562,6 +1562,11 @@ impl Look<'_> {
                     Some(_) => says.map_or_else(|| self.facts.activation.ok_or_else(|| format!("the header does not say which activation blk.{l}'s experts without a gate have")), named)?,
                     None => says.map_or(Ok(self.facts.gate), named)?,
                 };
+                let only = self.m.get(SELECTION_ONLY).map_or(Ok(false), |v| v.as_bool().ok_or_else(|| format!("{SELECTION_ONLY} {v:?} is neither true nor false")))?;
+                let norm = self.m.get("expert_weights_norm").and_then(GgufValue::as_bool);
+                if only && norm == Some(true) {
+                    return Err(format!("{SELECTION_ONLY} gives every chosen expert weight one, and expert_weights_norm has their weights sum to one: the file cannot say both"));
+                }
                 let route = Route {
                     // llama.cpp's numbers.
                     score: match self.m.size("expert_gating_func") {
@@ -1569,11 +1574,8 @@ impl Look<'_> {
                         Some(2) => Score::Sigmoid,
                         Some(other) => return Err(format!("expert_gating_func {other} is not implemented (softmax, sigmoid)")),
                     },
-                    renormalize: self.m.get("expert_weights_norm").and_then(GgufValue::as_bool).unwrap_or(self.facts.renormalize),
-                    weighted: match self.m.get(WEIGHTED) {
-                        None => ungated.is_none(),
-                        Some(v) => v.as_bool().ok_or_else(|| format!("{WEIGHTED} {v:?} is neither true nor false"))?,
-                    },
+                    renormalize: norm.unwrap_or(self.facts.renormalize),
+                    weighted: ungated.is_none() && !only,
                     biased: has("exp_probs_b.bias"),
                 };
                 FeedForward::Routed { width, experts, top_k, by: self.chosen(l, route)?, act, shared, ungated }
