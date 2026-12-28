@@ -814,11 +814,20 @@ mod tests {
         let vocab = m.head_weight().dims()[0];
         let (mut same, mut n, mut sum, mut worst) = (0usize, 0usize, 0f64, 0f32);
         let (mut lo, mut hi) = (f32::INFINITY, 0f32);
+        // V3_DUMP=<prefix>: the passages (<prefix>.ids: per passage a u32 length, then its ids) and the
+        // split's log-probabilities (<prefix>.split: f32 [positions, vocab]), to hold another runtime against.
+        let dump = var("V3_DUMP");
+        let (mut ids_out, mut split_out): (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         for p in &passages {
             let t = p.len();
             let tokens = crate::convert::util::ints(p.iter().map(|&i| i64::from(i)).collect(), [1, t], &dev);
             let whole = crate::convert::util::host(m.head(m.body(&tokens, &mut Quiet)));
             let split = train::all_logprobs(&m, &moe, p);
+            if dump.is_some() {
+                ids_out.extend((p.len() as u32).to_le_bytes());
+                ids_out.extend(p.iter().flat_map(|&i| (i as u32).to_le_bytes()));
+                split_out.extend(split.iter().flat_map(|x| x.to_le_bytes()));
+            }
             for pos in 0..t {
                 let (a, b) = (&whole[pos * vocab..(pos + 1) * vocab], &split[pos * vocab..(pos + 1) * vocab]);
                 let arg = |v: &[f32]| v.iter().enumerate().max_by(|x, y| x.1.total_cmp(y.1)).unwrap().0;
@@ -842,6 +851,10 @@ mod tests {
                 lo = lo.min(*v);
                 hi = hi.max(*v);
             }
+        }
+        if let Some(d) = &dump {
+            std::fs::write(format!("{d}.ids"), &ids_out).unwrap();
+            std::fs::write(format!("{d}.split"), &split_out).unwrap();
         }
         println!(
             "{n} positions over {} passages: first choice the same {same}/{n} ({:.1}%), log-prob of the whole model's choice off by {:.3} on average, {worst:.3} at worst; first router's weights {lo:.4}..{hi:.4} (uniform {:.4})",
