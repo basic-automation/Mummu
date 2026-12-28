@@ -474,7 +474,7 @@ impl Teacher {
         let q = tile(l2(mixed.clone().slice([0..n, 0..t, 0..kd]).reshape([n, t, hk, ds]))).swap_dims(1, 2);
         let k = tile(l2(mixed.clone().slice([0..n, 0..t, kd..2 * kd]).reshape([n, t, hk, ds]))).swap_dims(1, 2);
         let v = mixed.slice([0..n, 0..t, 2 * kd..2 * kd + hv * ds]).reshape([n, t, hv, ds]).swap_dims(1, 2);
-        let o = recurrence(q * (1.0 / (ds as f64).sqrt()), k, v, g, beta, 32); // [n, hv, t, ds]
+        let o = recurrence(q * (1.0 / (ds as f64).sqrt()), k, v, g, beta, std::env::var("DELTA_CHUNK").map_or(8, |v| v.parse().unwrap())); // [n, hv, t, ds]; chunks of 8: at 32 the card's rounding in the series inverse put Qwen3.5 0.37 nats off llama.cpp (8: 0.077)
         let normed = self.norm(&w.norm, o.swap_dims(1, 2)); // [n, t, hv, ds]
         let gated = normed * activation::silu(z.reshape([n, t, hv, ds]));
         lin(&gated.reshape([n, t, hv * ds]), &w.out)

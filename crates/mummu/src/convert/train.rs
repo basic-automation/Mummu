@@ -42,13 +42,19 @@ impl Moe {
                 let f = m.ffn(l);
                 let core = of(g, ALWAYS);
                 let ci = ints(core.clone(), [core.len()], dev);
-                let cg = f.gate.clone().select(0, ci.clone()).unsqueeze::<3>();
-                let cu = f.up.clone().select(0, ci.clone()).unsqueeze::<3>();
-                let cd = f.down.clone().select(1, ci).unsqueeze::<3>();
+                // Widths padded with all-zero neurons to a multiple of 8, so the
+                // card's matmuls get rows aligned to 16 bytes.
+                let align = |n: usize| n.div_ceil(8) * 8;
+                let cpad = align(core.len()) - core.len();
+                let zrows = |r: usize| Tensor::<2>::zeros([r, m.width], dev);
+                let pad_rows = |t: Tensor<2>| if cpad == 0 { t } else { Tensor::cat(vec![t, zrows(cpad)], 0) };
+                let cg = pad_rows(f.gate.clone().select(0, ci.clone())).unsqueeze::<3>();
+                let cu = pad_rows(f.up.clone().select(0, ci.clone())).unsqueeze::<3>();
+                let cd = pad_rows(f.down.clone().select(1, ci).transpose()).transpose().unsqueeze::<3>();
                 // Experts of any width: each padded with neurons that give nothing
                 // (all-zero rows) up to the widest, so the banks stay rectangular.
                 let each: Vec<Vec<i64>> = (0..experts as i32).map(|e| of(g, e)).collect();
-                let h = each.iter().map(Vec::len).max().unwrap_or(0).max(1);
+                let h = align(each.iter().map(Vec::len).max().unwrap_or(0).max(1));
                 let width = m.width;
                 let pad = |w: &Tensor<2>, rows: &[i64]| -> Tensor<2> {
                     let got: Option<Tensor<2>> = (!rows.is_empty()).then(|| w.clone().select(0, ints(rows.to_vec(), [rows.len()], dev)));
