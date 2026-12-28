@@ -540,7 +540,7 @@ mod tests {
             assert_eq!(back.files, s.files);
         }
         let of = |t: Task| from.iter().filter(|s| s.task() == t).count();
-        assert_eq!((of(Task::Generate), of(Task::Transcribe), of(Task::Speak)), (5, 3, 1));
+        assert_eq!((of(Task::Generate), of(Task::Transcribe), of(Task::Speak)), (6, 3, 1));
     }
 
     #[test]
