@@ -12,10 +12,9 @@ use crate::gguf::GgufValue;
 /// Units in a `Q8_0` block.
 pub const Q8: usize = 32;
 /// Header key (`{arch}.` before it), Bool true: the router only chooses
-/// which experts run and each chosen one is added with weight one. Proposed
-/// in any-model-to-moe.md (v3, 2026-12-28), the same name as
-/// `write::SELECTION_ONLY` of the text writer: if it is renamed, rename here.
-pub const SELECTION_ONLY: &str = "expert_selection_only";
+/// which experts run and each chosen one is added with weight one: the text
+/// writer's, so both kinds of file say it alike.
+pub use super::super::write::SELECTION_ONLY;
 
 /// ggml's type id of `Q8_0`.
 const Q8_ID: u32 = 8;
