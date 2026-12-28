@@ -22,9 +22,10 @@ generalised so that every other model gets it too.**
    (`crate::onboard`). A model's own code is limited to mapping its weights and
    config onto shared blocks.
 2. **Every feed-forward layer is routed.** Its experts are rows of the
-   `ExpertPool`, and its router picks at most half of them for each token.
-   Experts every token runs may stand beside the routed ones, no wider than
-   what the router picks. Layers in a row may share one router when the
+   `ExpertPool`, and its router picks among them for each token. How many run
+   is not limited: tuning turns experts off for the hardware, and a model not
+   yet tuned on comparable hardware runs all of them. Experts every token runs
+   may stand beside the routed ones. Layers in a row may share one router when the
    header's `<arch>.expert_route_block` says how many: the first of them
    chooses, the others run its choice, which reaches them as a value of the
    run (`ir::Block::Route`), a row a token. A layer without either cannot be

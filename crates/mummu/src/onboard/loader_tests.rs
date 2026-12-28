@@ -1422,7 +1422,7 @@ fn a_layer_without_a_router_needs_one_to_follow() {
     let t = Toy::converted();
     let e = refused(t.header(), rewritten(&t, "blk.0.ffn_gate_inp.weight", |v, _| v.fill(0.0)));
     not_split(&e);
-    not_split(&refused(picking(t.clone(), 4, 3).header(), stored(&picking(t, 4, 3))));
+    load(&write(picking(t.clone(), 4, 3).header(), stored(&picking(t, 4, 3)), false));
     // A draft layer runs without the trunk.
     let mut t = Toy::delta_routed_draft();
     t.x.layers.push(t.x.layers[0]);
@@ -1650,50 +1650,14 @@ fn one_layer_without_a_router_refuses_the_model() {
     not_split(&refused(t.header(), stored(&t)));
 }
 
-/// A router that picks more than half of the experts is refused, down to one
-/// that picks them all: a dense layer cut in pieces, whether the pieces are
-/// one or many, with an expert beside them or not.
+/// No limit on how many experts a router runs: half, more, all of them, or
+/// an always-on expert wider than what it picks all load (tuning turns
+/// experts off for the hardware; untuned, every expert runs).
 #[test]
-fn a_router_that_picks_more_than_half_is_refused() {
-    for t in Toy::all() {
-        for (experts, top_k) in [(1, 1), (4, 4), (4, 3), (5, 3)] {
-            let t = picking(t.clone(), experts, top_k);
-            let path = t.file(false);
-            for e in [
-                super::open(&path, &host()).err(),
-                crate::disk::Stored::open_gguf(&path, &host()).err(),
-                Features::of(&GgufFile::open(&path).unwrap()).err(),
-            ] {
-                let e = e.expect("refused");
-                not_split(&e);
-                assert!(e.contains(&format!("picks {top_k} of {experts} experts")), "{}: {e}", t.name);
-            }
-        }
+fn a_router_may_run_any_number_of_its_experts() {
+    for (experts, top_k) in [(4, 4), (4, 3), (5, 3), (5, 2)] {
+        load(&picking(Toy::routed(), experts, top_k).file(false));
     }
-    // Half is a choice.
-    load(&picking(Toy::routed(), 5, 2).file(false));
-    // The draft layer alone, which no header can say.
-    let t = Toy::delta_routed_draft();
-    let path = t.file(false);
-    let f = GgufFile::open(&path).unwrap();
-    let mut x = Features::of(&f).unwrap();
-    super::mixture::check(&x, &f).unwrap();
-    let Some(FeedForward::Routed { experts, top_k, .. }) = x.draft.as_mut().map(|d| &mut d.ffn) else { panic!("a routed draft layer") };
-    *top_k = *experts;
-    not_split(&super::mixture::check(&x, &f).unwrap_err());
-    // The same said by a checkpoint directory's config.json.
-    let t = Toy::routed();
-    let all = config(&t, "").replace(r#""num_experts_per_tok": 2"#, r#""num_experts_per_tok": 4"#);
-    let dir = checkpoint(&t, &all);
-    not_split(&onboard_dir(&dir, &host()).err().expect("refused").to_string());
-    not_split(&onboard_trunk(&dir, &host()).err().expect("refused").to_string());
-    not_split(&crate::disk::Stored::open_dir(&dir, &host()).err().expect("refused"));
-}
-
-/// Experts every token runs may be as wide as what the router picks beside
-/// them, not wider: a dense layer with a few routed neurons next to it.
-#[test]
-fn more_always_on_than_routed_is_refused() {
     let shared = |t: &Toy, wide: usize| {
         let mut t = t.clone();
         for l in t.x.layers.iter_mut().chain(&mut t.x.draft) {
@@ -1703,16 +1667,8 @@ fn more_always_on_than_routed_is_refused() {
         }
         t
     };
-    // Two experts of 32 are picked. With a gate on the shared one or none.
     for t in [Toy::delta_routed_draft(), Toy::mixture()] {
-        load(&shared(&t, 64).file(false));
-        let wide = shared(&t, 96);
-        let path = wide.file(false);
-        for e in [super::open(&path, &host()).err(), crate::disk::Stored::open_gguf(&path, &host()).err()] {
-            let e = e.expect("refused");
-            not_split(&e);
-            assert!(e.contains("runs 96 neurons") && e.contains("picks only 64"), "{e}");
-        }
+        load(&shared(&t, 96).file(false));
     }
 }
 

@@ -2,12 +2,12 @@
 //! passes it, a file's header in [`Features::of`] and a pack's manifest in
 //! [`crate::disk`], before a weight is read.
 //!
-//! Every layer, a draft layer too, needs a router that picks at most half of
-//! its experts for each token, and what it picks must be at least as wide as
-//! the experts every token runs beside them. Layers in a row may share one
-//! router when the header says so (`expert_route_block`): the first of them
-//! has it, the others run the experts it chose. Mixtures trained with layers
-//! without a router ahead of the routed ones are refused as well.
+//! Every layer, a draft layer too, needs a router that picks among its
+//! experts. How many it runs is not limited here: tuning turns experts on and
+//! off for the hardware (the user: "There shouldn't be any limit to how many
+//! are on or off"), and a model not yet tuned on comparable hardware runs
+//! every expert. Mixtures trained with layers without a router ahead of the
+//! routed ones are refused as well.
 //!
 //! The router itself is read when the graph is built ([`check_router`]): one
 //! that scores every expert alike, or whose stored bias outweighs any score,
@@ -44,12 +44,7 @@ pub(crate) fn named_pack(pack: &crate::pack::Pack) -> String {
 /// It is not; the message names it and the first layer that is not split.
 pub(super) fn check(x: &Features, f: &GgufFile) -> Result<(), String> {
     let whole = x.blocks().find_map(|(l, layer)| match layer.ffn {
-        FeedForward::Routed { experts, top_k, .. } if 2 * top_k > experts => {
-            Some(format!("the router of blk.{l} picks {top_k} of {experts} experts for every token, more than half"))
-        }
-        FeedForward::Routed { width, top_k, shared, .. } => shared
-            .filter(|s| s.width > top_k * width)
-            .map(|s| format!("every token runs {} neurons of blk.{l}, its router picks only {}", s.width, top_k * width)),
+        FeedForward::Routed { .. } => None,
         FeedForward::Unrouted { .. } | FeedForward::Tower { .. } => Some(format!("no router picks experts in blk.{l}'s feed-forward part")),
     });
     whole.map_or_else(|| x.blocks().try_for_each(|(l, layer)| follows(x, l, layer.ffn)).map_err(|e| format!("{}: {e}", named(f))), |why| Err(dense(&named(f), &why)))

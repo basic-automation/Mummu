@@ -594,7 +594,7 @@ mod tests {
         assert!(Stored::open_pack(&dir, "dense-pack", &host).is_err());
         assert!(Stored::read_pack(&dir, &host, &|_| Precision::F32).is_err());
 
-        // A router that picks every expert, in a pack.
+        // A router that runs every expert, in a pack: no limit on how many run.
         let mut t = Toy::routed();
         for l in &mut t.x.layers {
             if let crate::onboard::features::FeedForward::Routed { experts, top_k, .. } = &mut l.ffn {
@@ -602,7 +602,8 @@ mod tests {
             }
         }
         let file = t.file(false);
-        refused(&import(&file), false);
+        let dir = import(&file);
+        Stored::open_pack(&dir, "all-on-pack", &host).expect("every expert on opens");
         // A real mixture opens until spans without a router are put on it.
         let file = Toy::routed().file(false);
         let dir = import(&file);
