@@ -249,6 +249,67 @@ pub fn trace_with<M: Body>(m: &M, ad: Option<&M>, passages: &[Vec<i32>], at: usi
 }
 
 impl Traced {
+    /// Save to `path` (raw little-endian), so the grouping can run in a
+    /// process of its own: on the card, the trace's memory pool otherwise
+    /// keeps the room the grouping needs.
+    ///
+    /// # Errors
+    /// `path` cannot be written.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let us = |w: &mut std::io::BufWriter<std::fs::File>, v: usize| w.write_all(&(v as u64).to_le_bytes());
+        us(&mut w, self.layers)?;
+        us(&mut w, self.inter)?;
+        us(&mut w, self.fit_tokens)?;
+        us(&mut w, self.held_tokens)?;
+        us(&mut w, self.units.len())?;
+        for &u in &self.units {
+            us(&mut w, u)?;
+        }
+        for v in self.vectors() {
+            us(&mut w, v.len())?;
+            for c in v.chunks(1 << 16) {
+                let b: Vec<u8> = c.iter().flat_map(|x| x.to_le_bytes()).collect();
+                w.write_all(&b)?;
+            }
+        }
+        w.flush()
+    }
+
+    /// What [`Traced::save`] wrote.
+    ///
+    /// # Errors
+    /// `path` cannot be read or is cut short.
+    pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::io::Read;
+        let mut r = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut us = || -> std::io::Result<usize> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            Ok(u64::from_le_bytes(b) as usize)
+        };
+        let (layers, inter, fit_tokens, held_tokens, n) = (us()?, us()?, us()?, us()?, us()?);
+        let units = (0..n).map(|_| us()).collect::<std::io::Result<Vec<_>>>()?;
+        drop(us);
+        let mut vec = || -> std::io::Result<Vec<f32>> {
+            let mut b = [0u8; 8];
+            r.read_exact(&mut b)?;
+            let len = u64::from_le_bytes(b) as usize;
+            let mut bytes = vec![0u8; len * 4];
+            r.read_exact(&mut bytes)?;
+            Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        };
+        let mut t = Self { layers, inter, units, fit: vec()?, fit_tokens, held: vec()?, held_tokens, first: vec()?, down: vec()?, gfit: vec()?, gheld: vec()?, gate_fit: vec()?, gate_held: vec()?, up_fit: vec()?, up_held: vec()?, xlen_fit: vec()?, xlen_held: vec()?, gate_len: vec()?, up_len: vec()? };
+        t.units.shrink_to_fit();
+        Ok(t)
+    }
+
+    /// Every vector, in the order [`Traced::save`] writes them.
+    fn vectors(&self) -> [&Vec<f32>; 14] {
+        [&self.fit, &self.held, &self.first, &self.down, &self.gfit, &self.gheld, &self.gate_fit, &self.gate_held, &self.up_fit, &self.up_held, &self.xlen_fit, &self.xlen_held, &self.gate_len, &self.up_len]
+    }
+
     /// Where layer `l`'s neurons start.
     #[must_use]
     pub fn off(&self, l: usize) -> usize {
