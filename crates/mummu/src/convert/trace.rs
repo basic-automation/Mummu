@@ -138,8 +138,9 @@ fn sensitivity<M: Body>(ad: &M, plain: &Device, p: &[i32], at: &[i64], obj: &Obj
 
 struct Keep {
     at: Vec<i64>,
-    /// Per layer, the sampled tokens' normed states `[at, width]`, one entry a passage.
-    xs: Vec<Vec<Tensor<2>>>,
+    /// Per layer, the sampled tokens' normed states `[at, width]` (row-major,
+    /// on the host: on the card they filled it), one entry a passage.
+    xs: Vec<Vec<Vec<f32>>>,
     /// Per layer, the sampled tokens' firings `[at, inter]`, one entry a passage.
     kept: Vec<Vec<Vec<f32>>>,
     first: Vec<Vec<f32>>,
@@ -150,7 +151,7 @@ impl Watch for Keep {
         let [_, _, inter] = fire.dims();
         let f: Tensor<2> = fire.clone().squeeze_dim(0);
         let idx = ints(self.at.clone(), [self.at.len()], &f.device());
-        self.xs[l].push(_x.clone().squeeze_dim::<2>(0).select(0, idx.clone()).no_grad());
+        self.xs[l].push(host(_x.clone().squeeze_dim::<2>(0).select(0, idx.clone()).no_grad()));
         self.kept[l].push(host(f.clone().select(0, idx)));
         let b = host(f.slice([0..1, 0..inter]).abs());
         for (s, v) in self.first[l].iter_mut().zip(b) {
@@ -219,7 +220,9 @@ pub fn trace_with<M: Body>(m: &M, ad: Option<&M>, passages: &[Vec<i32>], at: usi
     let (mut gsrc, mut usrc, mut lsrc): (Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>, Vec<Vec<Vec<f32>>>) = (vec![Vec::new(); layers], vec![Vec::new(); layers], vec![Vec::new(); layers]);
     for l in 0..layers {
         let ffn = m.ffn(l);
+        let width = ffn.gate.dims()[1];
         for xs in &keep.xs[l] {
+            let xs = super::util::tensor(xs.clone(), [xs.len() / width, width], m.device());
             gsrc[l].push(host(xs.clone().matmul(ffn.gate.clone().transpose())));
             usrc[l].push(host(xs.clone().matmul(ffn.up.clone().transpose())));
             lsrc[l].push(host(xs.clone().powi_scalar(2).sum_dim(1).sqrt()));
