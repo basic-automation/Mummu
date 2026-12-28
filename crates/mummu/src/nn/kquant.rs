@@ -367,7 +367,7 @@ impl KQuantWeight {
     /// Does [`Self::matmul_gemm`] run here?
     #[must_use]
     pub fn has_gemm(&self) -> bool {
-        panel::covers(self.kind) && panel::available()
+        panel::available()
     }
 
     /// `y[m, out] = x[m, in] · Wᵀ` on the host.
@@ -2364,7 +2364,7 @@ pub fn swiglu_tiled(x: &Tensor<2>, weights: [&Param<Tensor<2>>; 3], act: super::
 /// machine does not race again at its first prompt of a new size.
 fn route_key(kind: Kind, inp: usize, out: usize, bucket: usize, device: &Device) -> String {
     let machine = crate::persist::machine_fingerprint();
-    format!("kq-route-v2-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
+    format!("kq-route-v3-{machine}-{device:?}-{kind:?}-{inp}x{out}-b{bucket}")
 }
 
 fn routes() -> &'static RwLock<HashMap<String, u8>> {
