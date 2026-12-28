@@ -63,7 +63,7 @@ pub trait Body {
     /// The widest layer's neurons.
     fn inter(&self) -> usize;
     /// Layer `l`'s feed-forward weights (an ungated part repeats `up` as `gate`).
-    fn ffn(&self, l: usize) -> &Ffn;
+    fn ffn(&self, l: usize) -> Ffn;
     fn device(&self) -> &Device;
     /// The state after the last layer, `[1, t, width]`, telling `watch` what each layer fired.
     fn body<W: Watch>(&self, ids: &Tensor<2, Int>, watch: &mut W) -> Tensor<3>;
@@ -80,7 +80,7 @@ impl Body for Teacher {
     fn inter(&self) -> usize {
         self.inter
     }
-    fn ffn(&self, l: usize) -> &Ffn {
+    fn ffn(&self, l: usize) -> Ffn {
         Teacher::ffn(self, l)
     }
     fn device(&self) -> &Device {

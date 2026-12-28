@@ -324,8 +324,8 @@ impl super::trace::Body for Encoder {
     fn inter(&self) -> usize {
         self.inter
     }
-    fn ffn(&self, l: usize) -> &Ffn {
-        &self.layers[l].ffn
+    fn ffn(&self, l: usize) -> Ffn {
+        self.layers[l].ffn.clone()
     }
     fn device(&self) -> &Device {
         &self.device

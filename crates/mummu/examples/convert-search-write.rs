@@ -5,14 +5,15 @@
 //! the file back and checks: the dense model rebuilt from it equals the
 //! checkpoint bit for bit (layout v3, every tensor in its own type); its own tokenizer cuts texts as the checkpoint's
 //! does; every expert on ranks held-out questions as the whole model does.
-//! Env: `QUESTIONS`, `LIMIT` (held-out queries compared, default 16).
+//! Env: `QUESTIONS`, `LIMIT` (held-out queries compared, default 16),
+//! `DEVICE=cuda` for the model runs.
 use std::path::Path;
 
 use mummu::convert::{encoder, rank, train};
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let dev = mummu::backend::cpu_device();
+    let dev = if std::env::var("DEVICE").is_ok_and(|d| d == "cuda") { mummu::backend::cuda_device() } else { mummu::backend::cpu_device() };
     let (src, out) = (Path::new(&a[1]), Path::new(&a[3]));
     let kind = rank::kind(src).unwrap();
     let mut r = rank::Ranker::open(src, &dev).unwrap();
@@ -85,9 +86,15 @@ fn main() {
             let (d, g) = rank::write::dense_from_file(&back).unwrap();
             let m = mummu::convert::teacher::Teacher::open_over(&back, Some(&d), &dev).unwrap();
             drop(d);
-            let moe = train::Moe::new(&m, &g, experts, experts, 1);
-            r.decoder = Some(m);
-            r.scores(&held, Some(&rank::Converted::Decoder(&moe)))
+            if std::env::var("CONVERT_WEIGHTS").is_ok_and(|v| v == "bf16") {
+                eprintln!("CONVERT_WEIGHTS=bf16: every expert on, rebuilt dense from the file (banks would not fit)");
+                r.decoder = Some(m);
+                r.scores(&held, None)
+            } else {
+                let moe = train::Moe::new(&m, &g, experts, experts, 1);
+                r.decoder = Some(m);
+                r.scores(&held, Some(&rank::Converted::Decoder(&moe)))
+            }
         }
     };
     let worst = whole.iter().flatten().zip(all_on.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);

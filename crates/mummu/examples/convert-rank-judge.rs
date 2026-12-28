@@ -14,7 +14,8 @@
 //! and `MOE_DIR` (trained weights from `convert-train`; without it the
 //! routers are fitted on the traced questions' texts, as training starts).
 //! Env: `QUESTIONS`, `LIMIT` (held-out queries, default 200), `DISTRACTORS`,
-//! `DEVICE=cuda`.
+//! `DEVICE=cuda`; `CONVERT_WEIGHTS=bf16` keeps large matrices bf16 on the
+//! device (a written file is then judged rebuilt dense, not as banks).
 use std::path::Path;
 
 use mummu::convert::{encoder, rank, train};
@@ -44,7 +45,7 @@ fn main() {
         }
         _ if Path::new(moe).is_dir() || moe.ends_with(".gguf") => {
             // A file convert-search-write wrote: the network as the file has it,
-            // every expert on (its router is zero, so `K` below the count changes nothing).
+            // every expert on, summed plainly (`K` below the count changes nothing here).
             let p = Path::new(moe);
             let file = mummu::gguf::GgufFile::open(&if p.is_dir() { p.join("model.gguf") } else { p.to_path_buf() }).unwrap();
             let (d, g) = mummu::convert::rank::write::dense_from_file(&file).unwrap();
@@ -52,10 +53,18 @@ fn main() {
             r.decoder = None;
             let m = mummu::convert::teacher::Teacher::open_over(&file, Some(&d), &dev).unwrap();
             drop(d);
-            let split = train::Moe::new(&m, &g, experts, experts, 1);
-            r.decoder = Some(m);
-            eprintln!("{experts} experts, all on");
-            r.scores(&held, Some(&rank::Converted::Decoder(&split)))
+            if std::env::var("CONVERT_WEIGHTS").is_ok_and(|v| v == "bf16") {
+                // Banks of experts in f32 would not fit beside the model: the
+                // file's network rebuilt as one matrix a part (every expert on).
+                r.decoder = Some(m);
+                eprintln!("{experts} experts, all on, rebuilt dense from the file (CONVERT_WEIGHTS=bf16)");
+                r.scores(&held, None)
+            } else {
+                let split = train::Moe::new(&m, &g, experts, experts, 1);
+                r.decoder = Some(m);
+                eprintln!("{experts} experts, all on");
+                r.scores(&held, Some(&rank::Converted::Decoder(&split)))
+            }
         }
         _ => {
             let m = r.decoder.as_ref().unwrap();

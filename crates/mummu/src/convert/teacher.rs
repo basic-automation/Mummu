@@ -15,7 +15,7 @@
 //! - `qwen35`: gated `DeltaNet` layers and, every `full_attention_interval`th,
 //!   attention with an output gate and rotation on part of each head.
 
-use burn::tensor::{Bool, Device, Int, Tensor, TensorData, activation};
+use burn::tensor::{Bool, DType, Device, Int, Tensor, TensorData, activation};
 
 use crate::gguf::{GgufFile, GgufValue};
 
@@ -27,7 +27,25 @@ struct Src<'a> {
 }
 
 /// A weight by name, as f32 on `device`.
+/// `CONVERT_WEIGHTS=bf16`: large matrices (a million values or more) are
+/// kept in bf16 on the device and turned back into f32 where they are used
+/// ([`f32w`]), so a model twice the size fits (Qwen3-Reranker-4B on the
+/// card). Exact for a bf16 checkpoint: its values are bf16 to begin with.
+fn compact<const D: usize>(t: Tensor<D>) -> Tensor<D> {
+    let big = D == 2 && t.dims().iter().product::<usize>() >= 1 << 20;
+    if big && std::env::var("CONVERT_WEIGHTS").is_ok_and(|v| v == "bf16") { t.cast(DType::BF16) } else { t }
+}
+
+/// A weight as f32 for the maths, whatever [`compact`] stored it as.
+fn f32w(w: &Tensor<2>) -> Tensor<2> {
+    if w.dtype() == DType::F32 { w.clone() } else { w.clone().cast(DType::F32) }
+}
+
 fn weight<const D: usize>(src: &Src, name: &str, device: &Device) -> Result<Tensor<D>, String> {
+    weight_f32(src, name, device).map(compact)
+}
+
+fn weight_f32<const D: usize>(src: &Src, name: &str, device: &Device) -> Result<Tensor<D>, String> {
     if let Some((dims, v)) = src.over.and_then(|o| o.get(name)) {
         let mut dims = dims.clone();
         while dims.len() < D {
@@ -224,7 +242,7 @@ pub trait Watch {
 impl Watch for () {}
 
 fn lin(x: &Tensor<3>, w: &Tensor<2>) -> Tensor<3> {
-    x.clone().matmul(w.clone().transpose().unsqueeze())
+    x.clone().matmul(f32w(w).transpose().unsqueeze())
 }
 
 impl Teacher {
@@ -398,8 +416,9 @@ impl Teacher {
     }
 
     #[must_use]
-    pub fn ffn(&self, l: usize) -> &Ffn {
-        &self.layers[l].ffn
+    pub fn ffn(&self, l: usize) -> Ffn {
+        let f = &self.layers[l].ffn;
+        Ffn { gate: f32w(&f.gate), up: f32w(&f.up), down: f32w(&f.down) }
     }
 
     /// RMS norm over the last dimension, times `w`.
@@ -414,6 +433,7 @@ impl Teacher {
     pub fn embed(&self, ids: &Tensor<2, Int>) -> Tensor<3> {
         let [n, t] = ids.dims();
         let x = self.embed.clone().select(0, ids.clone().reshape([n * t])).reshape([n, t, self.width]);
+        let x = if x.dtype() == DType::F32 { x } else { x.cast(DType::F32) };
         if self.embed_scale == 1.0 { x } else { x * self.embed_scale }
     }
 
@@ -489,7 +509,7 @@ impl Teacher {
             Some(g) => y * activation::sigmoid(g),
             None => y,
         };
-        y.swap_dims(1, 2).reshape([n, t, h * hd]).matmul(w.o.clone().transpose().unsqueeze())
+        y.swap_dims(1, 2).reshape([n, t, h * hd]).matmul(f32w(&w.o).transpose().unsqueeze())
     }
 
     /// A causal depthwise convolution of `x` `[n, t, c]` with `kernel` `[c, k]`.
@@ -577,7 +597,7 @@ impl Teacher {
             x = self.layer(l, x, |h| {
                 let f = watch.nudge(l, self.fire(ffn, h.clone()));
                 watch.fired(l, &h, &f);
-                f.matmul(ffn.down.clone().transpose().unsqueeze())
+                f.matmul(f32w(&ffn.down).transpose().unsqueeze())
             });
             watch.after(l, &x);
         }
@@ -592,7 +612,7 @@ impl Teacher {
     /// The head's rows, one a token (the token table when tied).
     #[must_use]
     pub fn head_weight(&self) -> Tensor<2> {
-        self.output.as_ref().unwrap_or(&self.embed).clone()
+        f32w(self.output.as_ref().unwrap_or(&self.embed))
     }
 
     /// Logits of only the tokens `rows` from a state `[n, t, width]`:
@@ -600,13 +620,13 @@ impl Teacher {
     pub fn head_rows(&self, x: Tensor<3>, rows: &[i64]) -> Tensor<3> {
         let out = self.output.as_ref().unwrap_or(&self.embed);
         let w = out.clone().select(0, Tensor::<1, Int>::from_data(TensorData::new(rows.to_vec(), [rows.len()]), &self.device));
-        self.final_norm(x).matmul(w.transpose().unsqueeze())
+        self.final_norm(x).matmul(f32w(&w).transpose().unsqueeze())
     }
 
     /// Log-probabilities of the next token from a state `[n, t, width]`.
     pub fn head(&self, x: Tensor<3>) -> Tensor<3> {
         let out = self.output.as_ref().unwrap_or(&self.embed);
-        let logits = self.norm(&self.out_norm, x).matmul(out.clone().transpose().unsqueeze());
+        let logits = self.norm(&self.out_norm, x).matmul(f32w(out).transpose().unsqueeze());
         activation::log_softmax(logits, 2)
     }
 }
