@@ -60,7 +60,7 @@ fn real_weight_tensor_through_the_twin_stays_inside_its_bound_and_is_faster() {
     let wq = mummu::quant::quantize_weight(mummu::quant::QuantPolicy::Q4, weight);
 
     // A realistic activation: unit-scale noise with a mild heavy tail, the
-    // regime the quality gate must NOT trip on.
+    // shape real ones have.
     let x_host: Vec<f32> = (0..in_w)
         .map(|i| {
             let t = f32_from_usize(i) * 0.7311;

@@ -585,7 +585,7 @@ fn sample_distance(out: &Output, base: &Output) -> f64 {
 /// on other devices. v12 (v11 is another branch's): `weights-precision`
 /// no longer offers a setting holding more than 4x the native bytes, so a
 /// 4-bit group's setting 1 is now Q8, not f32. v13: `host-vnni-limit`'s
-/// settings are new limits ([`crate::flex::switches::VNNI_LIMIT_STEPS`]).
+/// settings were new limits.
 /// v14: `host-prefill-int` (quality-judged gate on the k-quant prefill
 /// integer / panel arms). v15: text knobs judged by the 3% PPL / 3% speed
 /// budgets and the % speed vs % quality trade (picks judged by mean KL before).
@@ -1823,8 +1823,8 @@ fn graph_key(id: &str, split: bool, device: &burn::tensor::Device) -> String {
 /// If that was the card, it is moved to the card's own, and stays final.
 fn part_shared_picks(id: &str) {
     let shared = format!("graph-{id}");
-    // Every host is offered this one, no card is.
-    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n == "host-vnni-limit");
+    // Every host is offered one of these, no card is.
+    let hosts = |c: &KnobCache| c.picks.iter().any(|(n, _)| n.starts_with("host-"));
     let Some(c) = saved_knobs(&shared, "").filter(|c| c.on.is_empty() && !hosts(c)) else { return };
     let card = format!("graph-{id}-card");
     if saved_knobs(&card, "").is_none()
@@ -4784,9 +4784,7 @@ mod knob_tests {
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, true).into_iter().map(|(k, _)| k.name).collect();
         assert!(names.contains(&"host-fused-gdn".to_string()));
         assert!(names.contains(&"host-prefill-int".to_string()), "the prefill integer arms are judged per model");
-        let l = names.iter().position(|n| n == "host-vnni-limit").unwrap();
-        let t = names.iter().position(|n| n == "host-twin-gemv").unwrap();
-        assert!(l < t, "the limit is raced before twin vs i8");
+        assert!(!names.contains(&"host-vnni-limit".to_string()), "no limit to what the packed kernels may round: they round twice");
         let names: Vec<String> =
             crate::flex::switches::host_knobs(&std::sync::Arc::default(), &cpu, false).into_iter().map(|(k, _)| k.name).collect();
         assert!(!names.contains(&"host-fused-gdn".to_string()));
@@ -5162,7 +5160,7 @@ mod device_tests {
     fn a_shared_entry_goes_to_the_device_it_was_timed_on() {
         let (host, card) = (|id: &str| knobs_key(&format!("graph-{id}")), |id: &str| knobs_key(&format!("graph-{id}-card")));
         let save = |key: &str, knob: &str| crate::persist::write(key, &format!("{{\"state\":null,\"picks\":[[\"weights-precision\",1],[\"{knob}\",0]],\"busy\":false,\"loss\":0.0}}"));
-        save(&host("shared-host"), "host-vnni-limit");
+        save(&host("shared-host"), "host-prefill-int");
         part_shared_picks("shared-host");
         assert!(crate::persist::read(&host("shared-host")).is_some() && crate::persist::read(&card("shared-host")).is_none());
         save(&host("shared-card"), "gpu-prefill-half");
