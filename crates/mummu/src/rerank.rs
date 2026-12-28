@@ -103,6 +103,8 @@ impl Reranker {
     /// tokenizer has no `yes`/`no` token or disagrees with the declared ids,
     /// or when the template asks a different question.
     pub fn load_from_dir(dir: &Path, device: &Device) -> Result<Self, ImportError> {
+        // First: whether it runs here at all comes before what is beside it.
+        let lm = crate::onboard::onboard_dir(dir, device)?;
         let tok_path = crate::import::required_file(dir, "tokenizer.json")?;
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| ImportError::Parse {
             file: tok_path.clone(),
@@ -170,7 +172,6 @@ impl Reranker {
         let prefix_ids = encode(&prefix())?;
         let suffix_ids = encode(SUFFIX)?;
 
-        let lm = crate::onboard::onboard_dir(dir, device)?;
         let positions = lm.max_positions.unwrap_or(MAX_RERANK_TOKENS);
         let max_tokens = positions.min(MAX_RERANK_TOKENS);
         if prefix_ids.len() + suffix_ids.len() + 16 > max_tokens {
