@@ -1,0 +1,90 @@
+[mac-run] job 1227-092148-spline-moe-1236074; it runs on if this is stopped (--stop, --wait)
+== c 09:21:49
+neighbours: 34s
+turn 0: 921 go, 2.50% gone, 70s
+turn 1: 807 go, 4.69% gone, 104s
+turn 2: 750 go, 6.72% gone, 147s
+turn 3: 686 go, 8.58% gone, 195s
+turn 4: 685 go, 10.44% gone, 245s
+turn 5: 659 go, 12.23% gone, 307s
+turn 6: 640 go, 13.96% gone, 350s
+turn 7: 615 go, 15.63% gone, 387s
+turn 8: 587 go, 17.23% gone, 437s
+turn 9: 610 go, 18.88% gone, 478s
+turn 10: 228 go, 19.50% gone, 521s
+turn 11: 107 go, 19.79% gone, 552s
+turn 12: 38 go, 19.89% gone, 593s
+layer-g20: 7333 gone, 19.89%; 0.1% of the always-on part, 22.7% of the experts; by layer 30 4 10 16 8 2 3 5 6 8 34 11 22 23 35 49 48 44; 106 by no curve; 593s
+neighbours: 36s
+turn 0: 921 go, 2.50% gone, 68s
+turn 1: 807 go, 4.69% gone, 105s
+turn 2: 750 go, 6.72% gone, 149s
+turn 3: 686 go, 8.58% gone, 187s
+turn 4: 685 go, 10.44% gone, 224s
+turn 5: 659 go, 12.23% gone, 292s
+turn 6: 640 go, 13.96% gone, 329s
+turn 7: 615 go, 15.63% gone, 374s
+turn 8: 587 go, 17.23% gone, 415s
+turn 9: 610 go, 18.88% gone, 456s
+turn 10: 607 go, 20.53% gone, 491s
+turn 11: 563 go, 22.05% gone, 556s
+turn 12: 582 go, 23.63% gone, 594s
+turn 13: 583 go, 25.21% gone, 638s
+turn 14: 591 go, 26.82% gone, 676s
+turn 15: 575 go, 28.38% gone, 716s
+turn 16: 550 go, 29.87% gone, 748s
+turn 17: 538 go, 31.33% gone, 784s
+turn 18: 559 go, 32.85% gone, 839s
+turn 19: 489 go, 34.17% gone, 881s
+turn 20: 173 go, 34.64% gone, 907s
+turn 21: 74 go, 34.84% gone, 932s
+turn 22: 28 go, 34.92% gone, 950s
+layer-g35: 12872 gone, 34.92%; 0.3% of the always-on part, 39.9% of the experts; by layer 43 12 24 31 25 10 16 21 21 25 54 26 39 42 55 64 62 58; 190 by no curve; 950s
+737 have no curve and stay; the middle original curve holds 41.2% of its neuron
+c, x = 1%: 11.15% gone, nothing more fits; 469s
+cx1: 4112 gone, 11.15%; 12.5% of the always-on part, 11.0% of the experts; by layer 12 9 12 13 11 10 11 11 11 12 11 11 12 10 10 11 11 12; 0 by no curve; the furthest is 0.996% off; the middle curve holds 44.3% of its neuron
+c, x = 2%: 12.33% gone, nothing more fits; 631s
+cx2: 4546 gone, 12.33%; 14.0% of the always-on part, 12.1% of the experts; by layer 14 11 13 15 12 12 12 12 12 13 12 12 13 11 12 12 13 13; 0 by no curve; the furthest is 2% off; the middle curve holds 43.8% of its neuron
+c, x = 5%: 19.17% gone, nothing more fits; 1235s
+cx5: 7065 gone, 19.17%; 22.5% of the always-on part, 18.7% of the experts; by layer 21 19 21 21 19 18 18 20 19 19 18 18 19 18 20 20 19 19; 0 by no curve; the furthest is 5% off; the middle curve holds 42.2% of its neuron
+c, x = 10%-at-20: 19.89% gone; 1800s
+c-g20: 7333 gone, 19.89%; 23.3% of the always-on part, 19.4% of the experts; by layer 22 20 22 22 20 18 19 21 19 19 19 19 19 19 20 21 19 20; 0 by no curve; reached at x = 10%; the furthest is 9.98% off; the middle curve holds 42.7% of its neuron
+c, x = 10%: 28.50% gone, nothing more fits; 2385s
+cx10: 10508 gone, 28.50%; 33.6% of the always-on part, 27.8% of the experts; by layer 29 28 30 29 29 29 28 29 27 29 27 27 27 28 30 29 29 27; 0 by no curve; the furthest is 10% off; the middle curve holds 42.1% of its neuron
+c, x = 20%: 34.91% gone, nothing more fits; 3114s
+cx20: 12871 gone, 34.91%; 42.7% of the always-on part, 33.8% of the experts; by layer 35 35 36 35 35 35 35 35 34 36 34 34 33 35 36 35 37 34; 0 by no curve; the furthest is 20% off; the middle curve holds 45.3% of its neuron
+c, x = 30%: 34.91% gone, nothing more fits; 3146s
+cx30: 12871 gone, 34.91%; 42.7% of the always-on part, 33.8% of the experts; by layer 35 35 36 35 35 35 35 35 34 36 34 34 33 35 36 35 37 34; 0 by no curve; the furthest is 20% off; the middle curve holds 45.3% of its neuron
+c, x = 40%-at-35: 34.92% gone; 3173s
+c-g35: 12872 gone, 34.92%; 42.7% of the always-on part, 33.8% of the experts; by layer 35 35 36 35 35 35 35 35 34 36 34 34 33 35 36 35 37 34; 0 by no curve; reached at x = 40%; the furthest is 30.9% off; the middle curve holds 45.4% of its neuron
+c, x = 40%-at-45: 45.34% gone; 4115s
+c-99: 16714 gone, 45.34%; 55.6% of the always-on part, 43.9% of the experts; by layer 47 45 47 45 45 44 45 47 44 47 46 46 44 44 47 45 46 45; 0 by no curve; reached at x = 40%; the furthest is 40% off; the middle curve holds 48.1% of its neuron
+c, x = 40%: 53.89% gone, nothing more fits; 4609s
+cx40: 19865 gone, 53.89%; 66.3% of the always-on part, 52.1% of the experts; by layer 52 52 54 53 53 52 55 55 53 56 56 53 54 54 56 53 54 54; 0 by no curve; the furthest is 40% off; the middle curve holds 46.9% of its neuron
+c, x = 50%-at-54: 53.89% gone; 4629s
+c-98: 19867 gone, 53.89%; 66.3% of the always-on part, 52.1% of the experts; by layer 52 52 54 53 53 52 55 55 53 56 56 53 54 54 56 53 54 54; 0 by no curve; reached at x = 50%; the furthest is 46.6% off; the middle curve holds 46.9% of its neuron
+c, x = 50%: 59.14% gone, nothing more fits; 5407s
+cx50: 21802 gone, 59.14%; 71.7% of the always-on part, 57.3% of the experts; by layer 58 56 59 58 59 58 61 61 59 60 62 59 58 59 61 58 60 59; 0 by no curve; the furthest is 50% off; the middle curve holds 46.5% of its neuron
+c, x = 60%: 59.14% gone, nothing more fits; 5423s
+cx60: 21802 gone, 59.14%; 71.7% of the always-on part, 57.3% of the experts; by layer 58 56 59 58 59 58 61 61 59 60 62 59 58 59 61 58 60 59; 0 by no curve; the furthest is 50% off; the middle curve holds 46.5% of its neuron
+c, x = 70%: 59.14% gone, nothing more fits; 5440s
+cx70: 21802 gone, 59.14%; 71.7% of the always-on part, 57.3% of the experts; by layer 58 56 59 58 59 58 61 61 59 60 62 59 58 59 61 58 60 59; 0 by no curve; the furthest is 50% off; the middle curve holds 46.5% of its neuron
+c, x = 80%: 59.14% gone, nothing more fits; 5465s
+cx80: 21802 gone, 59.14%; 71.7% of the always-on part, 57.3% of the experts; by layer 58 56 59 58 59 58 61 61 59 60 62 59 58 59 61 58 60 59; 0 by no curve; the furthest is 50% off; the middle curve holds 46.5% of its neuron
+c, x = 90%: 59.14% gone, nothing more fits; 5482s
+cx90: 21802 gone, 59.14%; 71.7% of the always-on part, 57.3% of the experts; by layer 58 56 59 58 59 58 61 61 59 60 62 59 58 59 61 58 60 59; 0 by no curve; the furthest is 50% off; the middle curve holds 46.5% of its neuron
+c did not reach [21804] of 36864 neurons
+== b 11:18:55
+b, x = 0.01%: 0.08% gone, nothing more fits; 71s
+b, x = 0.0135%: 0.34% gone, nothing more fits; 132s
+b, x = 0.0182%: 0.95% gone, nothing more fits; 212s
+b, x = 0.0246%: 2.41% gone, nothing more fits; 320s
+b, x = 0.0332%: 4.45% gone, nothing more fits; 424s
+b, x = 0.0448%: 7.46% gone, nothing more fits; 564s
+b, x = 0.0605%: 10.74% gone, nothing more fits; 768s
+b, x = 0.0817%: 14.20% gone, nothing more fits; 911s
+b, x = 0.11%: 18.04% gone, nothing more fits; 1075s
+b, x = 0.149%-at-20: 19.89% gone; 1119s
+b-g20: 7333 gone, 19.89%; 0.0% of the always-on part, 22.7% of the experts; by layer 0 0 0 1 3 0 3 1 3 11 7 0 7 39 61 71 78 73; 126 by no curve; reached at x = 0.149%; the furthest is 0.138% off; the middle curve holds 38.3% of its neuron
+b, x = 0.149%: 22.21% gone, nothing more fits; 1294s
+[mac-run 11:42:57] exit 143 after 8468 s

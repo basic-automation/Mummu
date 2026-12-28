@@ -1,0 +1,16 @@
+[mac-run] job 1227-114521-spline-moe-1956237; it runs on if this is stopped (--stop, --wait)
+planted turn of 10%: heights hold 97.8%, with angles 99.98%; found 0.999, 0.102, 0.102
+recorded inputs give the stored patterns back within 0.024
+cx5, held of the neuron on the other text, % (tenth / middle / ninetieth): heights only 17.4 / 42.2 / 75.3; heights and angles 25.2 / 57.5 / 87.5; 95% better with angles; 58s
+cx5, output lost, % (fitted text, other text): plain removal [15.779389441013336, 15.682488679885864]; heights [2.1607624366879463, 2.299164794385433]
+cx5, turned 0.25 of the way, heights fitted again: output lost [2.162977308034897, 2.310502901673317]; held of the neuron 17.3 / 42.3 / 75.3
+cx5, turned 0.5 of the way, heights fitted again: output lost [2.226470969617367, 2.38064918667078]; held of the neuron 17.4 / 42.3 / 75.2
+cx5, turned 1 of the way, heights fitted again: output lost [2.5235693901777267, 2.6825914159417152]; held of the neuron 17.5 / 42.4 / 75.4
+cx5: 22703 neurons turned, the middle one by up to 3.17%, 1779 held back at 30%; kept: 0.25 of the way; 119s
+layer-g20, held of the neuron on the other text, % (tenth / middle / ninetieth): heights only 16.1 / 39.8 / 71.9; heights and angles 24.0 / 52.3 / 81.3; 91% better with angles; 58s
+layer-g20, output lost, % (fitted text, other text): plain removal [1.0431915521621704, 1.0262797586619854]; heights [0.43702214024960995, 0.48044752329587936]
+layer-g20, turned 0.25 of the way, heights fitted again: output lost [0.43625570833683014, 0.4800709430128336]; held of the neuron 16.1 / 40.0 / 72.0
+layer-g20, turned 0.5 of the way, heights fitted again: output lost [0.4364175256341696, 0.4805310629308224]; held of the neuron 16.0 / 39.9 / 71.9
+layer-g20, turned 1 of the way, heights fitted again: output lost [0.43945317156612873, 0.4838579799979925]; held of the neuron 16.0 / 39.9 / 71.8
+layer-g20: 17300 neurons turned, the middle one by up to 3.16%, 910 held back at 30%; kept: 0.25 of the way; 104s
+[mac-run 11:49:50] exit 0 after 268 s
