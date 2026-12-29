@@ -1531,19 +1531,79 @@ const ADDED: (f64, f64) = (0.1, 5e-3);
 /// How far a converted file may be from its converter's numbers, which are
 /// the original's in f32: at one position and on average, by the type of its
 /// experts' `down`, the one matrix that is rounded again (`gate` and `up` are
-/// the original's bits).
-fn stored_limits(path: &std::path::Path) -> (f64, f64) {
+/// the original's bits). A type nobody has measured gets the limit of the
+/// measured type with its number of bits; coarser than 4 bits there is no
+/// measurement to borrow, so the run stops and says so instead of passing
+/// under a limit made for finer weights.
+fn type_limits(dtype: crate::gguf::GgmlType) -> (f64, f64) {
     use crate::gguf::GgmlType;
-    let f = crate::gguf::GgufFile::open(path).unwrap();
-    let down = f.tensors.iter().find(|t| t.name.ends_with("ffn_down_exps.weight")).expect("experts");
     // LFM2.5 350M, 128 tokens, 2026-12-28: f16 0.068 and 0.0035, Q8_0 0.81
     // and 0.053, Q5_0 8.0 and 0.52, Q4_0 18.8 and 1.07.
-    match down.dtype {
+    match dtype {
         GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 => (0.1, 5e-3),
-        GgmlType::Q80 => (1.0, 0.07),
-        GgmlType::Q50 => (10.0, 0.65),
-        _ => (25.0, 1.4),
+        GgmlType::Q80 | GgmlType::Q81 | GgmlType::Q8K => (1.0, 0.07),
+        GgmlType::Q50 | GgmlType::Q51 | GgmlType::Q5K | GgmlType::Q6K => (10.0, 0.65),
+        GgmlType::Q40 | GgmlType::Q41 | GgmlType::Q4K | GgmlType::Iq4Xs | GgmlType::Iq4Nl => (25.0, 1.4),
+        coarse => panic!("no measured accuracy limit for {coarse:?} down matrices; measure one before publishing a file that mixes it in"),
     }
+}
+
+/// The limit for a file whose layers mix types: each `down` matrix (the
+/// experts' and the shared expert's, both rounded again) counts for its share
+/// of the elements, so a file that is half 4-bit and half 16-bit is held
+/// halfway between the two measured limits, and a file of one type is held
+/// to that type's limit exactly. Which layer happens to come first decides
+/// nothing.
+fn mixed_limits(downs: impl Iterator<Item = (crate::gguf::GgmlType, u64)>) -> (f64, f64) {
+    let (mut most, mut mean, mut elements) = (0f64, 0f64, 0u64);
+    for (dtype, n) in downs {
+        let (m, a) = type_limits(dtype);
+        most += m * n as f64;
+        mean += a * n as f64;
+        elements += n;
+    }
+    assert!(elements > 0, "experts");
+    (most / elements as f64, mean / elements as f64)
+}
+
+fn stored_limits(path: &std::path::Path) -> (f64, f64) {
+    let f = crate::gguf::GgufFile::open(path).unwrap();
+    mixed_limits(
+        f.tensors
+            .iter()
+            .filter(|t| t.name.ends_with("ffn_down_exps.weight") || t.name.ends_with("ffn_down_shexp.weight"))
+            .map(|t| (t.dtype, t.element_count())),
+    )
+}
+
+/// A mixed file is held between the measured limits of its types, in
+/// proportion to how much of its `down` weight each type carries — not to
+/// the limit of whichever layer comes first, which is what the test used to
+/// take.
+#[test]
+fn a_mixed_files_limit_is_between_its_types() {
+    use crate::gguf::GgmlType::{F16, Q40, Q50, Q80};
+    // One type throughout: that type's limit, however many layers.
+    assert_eq!(mixed_limits([(Q80, 10), (Q80, 30)].into_iter()), type_limits(Q80));
+    // Half and half by elements: halfway, in either order.
+    let half = mixed_limits([(F16, 100), (Q40, 100)].into_iter());
+    assert_eq!(half, mixed_limits([(Q40, 100), (F16, 100)].into_iter()));
+    assert!((half.0 - 12.55).abs() < 1e-12 && (half.1 - 0.7025).abs() < 1e-12, "{half:?}");
+    // A coarse layer among fine ones moves the limit by its share, not all
+    // the way: one 4-bit layer in sixteen is far from the 4-bit limit, and
+    // far above the 16-bit one it used to pass under when it came second.
+    let mostly_fine = mixed_limits(std::iter::once((Q40, 1)).chain(std::iter::repeat_n((F16, 1), 15)));
+    assert!(mostly_fine.0 > type_limits(F16).0 && mostly_fine.0 < type_limits(Q50).0, "{mostly_fine:?}");
+    assert!(mostly_fine.1 > type_limits(F16).1 && mostly_fine.1 < type_limits(Q50).1, "{mostly_fine:?}");
+}
+
+/// A type coarser than any measured one has no limit to borrow: the
+/// publishing run stops and names it, rather than passing under the 4-bit
+/// limit the old catch-all gave everything.
+#[test]
+#[should_panic(expected = "no measured accuracy limit for Q3_K")]
+fn an_unmeasured_coarse_type_stops_the_run() {
+    type_limits(crate::gguf::GgmlType::Q3K);
 }
 
 /// A converted model against the converter's own numbers: `MUMMU_SPLIT_GGUF`,
