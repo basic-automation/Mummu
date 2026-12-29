@@ -3313,7 +3313,7 @@
       a catalog model installed into a **clean** dir — no hand-populated fixture can satisfy it — now has
       `tokenizer_config.json` on disk AND `validate_checkpoint_dir` returns `Some`, i.e. the gate has
       something to check instead of quietly passing. *(2026-08-20)*
-- [ ] **GPTQ / AWQ** (HF safetensors) — import the calibration-quantized int4/int8 layouts most "quantized on
+- [x] **GPTQ / AWQ** (HF safetensors) — import the calibration-quantized int4/int8 layouts most "quantized on
       the Hub" models ship as (a `.safetensors` payload + a quant config), dequant or keep-quant into Burn.
       *(2026-07-13 research)* Both are quantization *algorithms*, not formats — the artifact is ordinary
       safetensors shards (packed int4 `qweight`/`qzeros`/`scales`, group size 128 is the de-facto
@@ -3321,6 +3321,15 @@
       emerging unified on-disk convention to target (one reader covers GPTQ/AWQ/INT8/FP8 exports) —
       https://github.com/vllm-project/compressed-tensors ·
       https://www.digitalapplied.com/blog/gguf-vs-awq-vs-gptq-vs-mlx-llm-quantization-formats-2026
+      *(2026-12-28, done: `onboard/gptq.rs` reads the quant config (`quantization_config`, or the
+      `quantize_config.json`/`quant_config.json` sidecars) and dequantizes each packed linear into the
+      float weight the loader already takes — GPTQ 4/8-bit (qweight/qzeros/scales, `g_idx` activation
+      order, stored zero-1), AWQ 4-bit GEMM (interleaved nibble order), and compressed-tensors
+      `pack-quantized` (weight_packed/weight_scale/weight_zero_point/weight_shape). Companions may sit
+      in another shard than their qweight. Marlin packing, AWQ GEMV, other quant_methods/formats and
+      orphan companions are refused by name. Dequantized weights are held in memory as f32 (the state-dict
+      path's shape); import re-quantizes from there. Synthetic-fixture unit tests with hand-computed
+      values; not yet run against a real Hub checkpoint.)*
 - [x] **Architecture auto-detection (any checkpoint by path alone)** *(mistral.rs parity)* — mistral.rs
   *(2026-12-28, done: The loader reads the architecture and features from the file itself (#167), and any supported model in the models folder is listed and served, refused ones with a reason (#212).)*
       dispatches any checkpoint off `config.json`'s `architectures[0]` (HF) or `general.architecture`
