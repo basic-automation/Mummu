@@ -40,7 +40,10 @@
 //! verdict between requests with [`Store::judge_idle`], one kept entry at
 //! a time, so its first follow-ups do not pay for the check. The
 //! reference has the kept state's pieces, and its experts at the same places
-//! ([`crate::nn::moe::lent_as`]), because some models magnify rounding:
+//! ([`crate::nn::moe::lent_as`]); what follows the kept state is read in the
+//! piece the driver hands the model ([`prompt_piece`]), so a model wholly
+//! on the card, which runs in wider pieces than the usual chunk, is judged
+//! on the pieces it runs. Some models magnify rounding:
 //! Qwen4-35B moves by a KL of 0.003 to 0.046 with where a prompt is cut and by
 //! 0.05 with where its experts ran, kept state or not. That rejected states
 //! that were right. All hits passing accepts reuse,
@@ -265,7 +268,22 @@ impl Store {
     /// starts with what this machine has learned of them.
     #[must_use]
     pub fn of(id: &str, device: &Device) -> Self {
-        Self::new(device).saved_as(format!("reuse-v1-{id}-{}-{}", crate::backend::runtime_name(device), crate::persist::machine_fingerprint()))
+        let (runtime, machine) = (crate::backend::runtime_name(device), crate::persist::machine_fingerprint());
+        // v2: the judge reads in the driver's piece, so a verdict reached
+        // reading the usual chunk says nothing about the pieces a model
+        // wholly on the card runs, and is not carried over. The tail the
+        // old key learned is no verdict, and is.
+        let key = format!("reuse-v2-{id}-{runtime}-{machine}");
+        let fresh = crate::persist::read(&key).is_none();
+        let store = Self::new(device).saved_as(key);
+        if fresh
+            && let Some(was) = crate::persist::read(&format!("reuse-v1-{id}-{runtime}-{machine}")).and_then(|s| serde_json::from_str::<Saved>(&s).ok())
+            && was.tail > 0
+        {
+            store.tail.store(was.tail, Ordering::Relaxed);
+            store.save();
+        }
+        store
     }
 
     fn saved_as(mut self, key: String) -> Self {
@@ -380,7 +398,13 @@ impl Store {
 
     /// Judge one hit (see the module docs) and fold it into the verdict.
     fn judge<M: CausalLm + ?Sized>(&self, model: &M, prompt: &[u32], r: Resume<M::Cache>, device: &Device) {
-        let chunk = crate::decode::prefill_chunk_len();
+        // What follows the kept state is read in the piece the driver uses
+        // for it: wider than the usual chunk where the model is wholly on
+        // the card, the usual chunk where keeping states caps it there
+        // ([`prompt_piece`]). Judging is never run beside other sequences
+        // or a drafting layer, the two drivers that keep the usual chunk
+        // whatever the model takes.
+        let chunk = piece(model, !r.cache.can_truncate());
         // Read as the kept state was, in the same pieces with the experts at
         // the same places: how those round is no fault of that state.
         let t = Instant::now();
@@ -979,10 +1003,13 @@ impl<C: SpecCache + Send + 'static> Recorder<C> {
 /// they are taken between chunks, and with fewer of them prompts that open
 /// alike would share less.
 pub fn prompt_piece<M: CausalLm + ?Sized>(model: &M, recorder: Option<&Recorder<M::Cache>>) -> usize {
-    if recorder.is_some_and(|r| !r.off && !r.truncatable) {
-        return crate::decode::prefill_chunk_len();
-    }
-    model.prompt_piece()
+    piece(model, recorder.is_some_and(|r| !r.off && !r.truncatable))
+}
+
+/// The piece a driver hands `model`, `capped` at the usual chunk where
+/// states are kept on the way (see [`prompt_piece`]).
+fn piece<M: CausalLm + ?Sized>(model: &M, capped: bool) -> usize {
+    if capped { crate::decode::prefill_chunk_len() } else { model.prompt_piece() }
 }
 
 /// For a driver that is handed the prompt a chunk at a time: when `recorder`
@@ -1200,6 +1227,68 @@ mod tests {
         let (s, usual) = (store(), crate::decode::prefill_chunk_len());
         let of = |trunc| prompt_piece(&Wide, Some(&s.recorder(9000, usual, &Toy { len: 0, trunc })));
         assert_eq!((prompt_piece(&Wide, None), of(true), of(false)), (4096, 4096, usual));
+    }
+
+    /// What follows a kept state is judged in the piece the driver uses:
+    /// the model's wider piece where its state truncates, the usual chunk
+    /// where keeping states caps the driver there.
+    #[test]
+    fn the_judge_reads_in_the_drivers_piece() {
+        struct Wide {
+            seen: Arc<Mutex<Vec<usize>>>,
+            trunc: bool,
+        }
+        impl CausalLm for Wide {
+            type Cache = Toy;
+            fn new_cache(&self) -> Toy {
+                Toy { len: 0, trunc: self.trunc }
+            }
+            fn forward(&self, ids: &[u32], past: usize, c: &mut Toy, d: &Device) -> burn::tensor::Tensor<2> {
+                self.seen.lock().unwrap().push(ids.len());
+                c.len = past + ids.len();
+                burn::tensor::Tensor::from_floats([[1.0f32]], d)
+            }
+            fn is_eos(&self, _: u32) -> bool {
+                false
+            }
+            fn prompt_piece(&self) -> usize {
+                4096
+            }
+        }
+        let (d, prompt) = (crate::backend::cpu_device(), vec![1; 3000]);
+        let split = |chunk: usize| {
+            let (mut left, mut out) = (2000, Vec::new());
+            while left > 0 {
+                out.push(chunk.min(left));
+                left -= chunk.min(left);
+            }
+            out
+        };
+        for (trunc, chunk) in [(true, 4096), (false, crate::decode::prefill_chunk_len())] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let model = Wide { seen: Arc::clone(&seen), trunc };
+            store().judge(&model, &prompt, Resume { at: 1000, cache: Toy { len: 1000, trunc }, pieces: vec![(1000, None)] }, &d);
+            let tail = split(chunk);
+            assert_eq!(*seen.lock().unwrap(), [vec![1000], tail.clone(), tail].concat(), "truncates: {trunc}");
+        }
+    }
+
+    /// A verdict judged reading the usual chunk is not carried to the new
+    /// key; the tail the old key learned is.
+    #[test]
+    fn a_verdict_judged_in_the_usual_chunk_is_not_carried_over() {
+        let d = crate::backend::cpu_device();
+        let (id, runtime, machine) = ("m511-judge-piece", crate::backend::runtime_name(&d), crate::persist::machine_fingerprint());
+        let (old, new) = (format!("reuse-v1-{id}-{runtime}-{machine}"), format!("reuse-v2-{id}-{runtime}-{machine}"));
+        crate::persist::remove(&old);
+        crate::persist::remove(&new);
+        crate::persist::write(&old, r#"{"accepted":true,"tail":4}"#);
+        let s = Store::of(id, &d);
+        assert_eq!((s.verdict(), s.tail.load(Ordering::Relaxed), s.key.as_deref()), (Verdict::Judging { passed: 0 }, 4, Some(new.as_str())));
+        let again = Store::of(id, &d);
+        assert_eq!((again.verdict(), again.tail.load(Ordering::Relaxed)), (Verdict::Judging { passed: 0 }, 4));
+        crate::persist::remove(&old);
+        crate::persist::remove(&new);
     }
 
     fn keep<C: SpecCache + Send + 'static>(s: &Store, tokens: &[u32], points: Vec<(usize, C)>) {
