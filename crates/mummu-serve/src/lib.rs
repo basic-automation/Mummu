@@ -1171,10 +1171,14 @@ fn replayed_calls<'de, D: serde::Deserializer<'de>>(
 /// Before this existed, `format` was parsed by nobody: serde dropped the
 /// unknown field and the request generated ordinary prose. A client asking
 /// for JSON got prose, its parse failed, and nothing anywhere said why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum OutputFormat {
     /// A single JSON object or array, enforced token by token.
     Json,
+    /// A JSON document satisfying this schema, enforced token by token.
+    /// Compiled at request translation, where an unsupported keyword can
+    /// still be refused by name in the surface's own error shape.
+    JsonSchema(std::sync::Arc<mummu::constrain::Schema>),
 }
 
 #[derive(Deserialize, Default)]

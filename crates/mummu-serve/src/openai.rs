@@ -174,14 +174,31 @@ struct FunctionCallIn {
     arguments: String,
 }
 
-/// `OpenAI`'s `response_format`. `json_schema` is recognised and refused by
-/// name for the same reason ollama's schema form is: mummu constrains to
-/// "some JSON value", and quietly downgrading a schema request would return
-/// a document that parses and then fails the client's own validation.
+/// `OpenAI`'s `response_format`. `json_schema` compiles the schema into a
+/// decoding constraint (see `mummu::constrain::schema`); a schema using a
+/// keyword the constraint does not enforce is refused by name rather than
+/// quietly downgraded to plain JSON, which would return a document that
+/// parses and then fails the client's own validation.
 #[derive(Deserialize)]
 struct ResponseFormat {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    json_schema: Option<JsonSchemaFormat>,
+}
+
+#[derive(Deserialize)]
+struct JsonSchemaFormat {
+    #[serde(default)]
+    #[allow(dead_code)]
+    name: Option<String>,
+    schema: serde_json::Value,
+    /// Accepted and not consulted: the constraint enforces the schema as
+    /// written either way, which is what `strict: true` asks for and a
+    /// superset of what `strict: false` promises.
+    #[serde(default)]
+    #[allow(dead_code)]
+    strict: Option<bool>,
 }
 
 impl ResponseFormat {
@@ -189,12 +206,15 @@ impl ResponseFormat {
         match self.kind.as_str() {
             "json_object" => Ok(Some(OutputFormat::Json)),
             "text" => Ok(None),
-            "json_schema" => Err(
-                "response_format \"json_schema\" is not supported — this server can constrain \
-                 output to JSON, but not to a given schema; use {\"type\": \"json_object\"} and \
-                 validate the shape client-side"
-                    .into(),
-            ),
+            "json_schema" => {
+                let spec = self
+                    .json_schema
+                    .as_ref()
+                    .ok_or("response_format \"json_schema\" needs a \"json_schema\" object with a \"schema\"")?;
+                let schema = mummu::constrain::Schema::compile(&spec.schema)
+                    .map_err(|e| format!("response_format \"json_schema\": {e}"))?;
+                Ok(Some(OutputFormat::JsonSchema(schema)))
+            }
             other => Err(format!("unsupported response_format {other:?}")),
         }
     }
