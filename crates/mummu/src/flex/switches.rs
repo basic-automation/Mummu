@@ -10,7 +10,7 @@
 //!
 //! - `host-fused-gdn`: the fused host gated-delta-net middle vs the tensor
 //!   path (only offered when the graph has a delta-net block).
-//! - `host-prefill-int`: whether a native k-quant site's multi-row
+//! - `host-prefill-8bit`: whether a native k-quant site's multi-row
 //!   (prefill) product may run an activation-quantizing arm (the Q8_K
 //!   integer kernel or its panel GEMM) where that arm races faster, or must
 //!   stay on the exact f32-activation arm (dequantized weights). Setting 0
@@ -309,12 +309,12 @@ pub fn fused_gdn_knob(p: &Arc<Profile>) -> Switch {
     (Knob { name: "host-fused-gdn".into(), settings: 2, raced_inside: false }, Box::new(move |s| p.no_gdn.store(s == 1, Ordering::Relaxed)))
 }
 
-/// `host-prefill-int` on `p`: 0 exact f32-activation prefill, 1 the
+/// `host-prefill-8bit` on `p`: 0 exact f32-activation prefill, 1 the
 /// timed race may pick the integer / panel arms.
 #[must_use]
 pub fn int_prefill_knob(p: &Arc<Profile>) -> Switch {
     let p = Arc::clone(p);
-    (Knob { name: "host-prefill-int".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.int_prefill.store(s == 1, Ordering::Relaxed)))
+    (Knob { name: "host-prefill-8bit".into(), settings: 2, raced_inside: true }, Box::new(move |s| p.int_prefill.store(s == 1, Ordering::Relaxed)))
 }
 
 /// `gpu-prefill-half` on `p`: 0 exact f32 prefill, 1 the timed race may

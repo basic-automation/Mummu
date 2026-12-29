@@ -74,7 +74,8 @@ pub enum By {
     Router(Router),
     /// The choice a [`Block::Route`] made for these rows in this run, its
     /// second input: that of row `leader`, the first layer of its block.
-    Block { leader: usize },
+    /// `ones`: its router gives each expert it chose weight one.
+    Block { leader: usize, ones: bool },
 }
 
 /// How a layer chooses its routed experts, the units of its pool row.
@@ -108,6 +109,18 @@ impl Routed {
             By::Router(r) => r.gate.plain().map(|shares| Choice::Router { router: &r.linear, k: pool.top_k(self.top_k), shares }),
             By::Block { .. } => Some(Choice::Made(route.expect("a layer that follows is given the choice of its rows"))),
         }
+    }
+
+    /// Is the choice the same whatever the token, every expert with weight
+    /// one? Then nothing has to choose: the layer is one sum. It is asked at
+    /// every step, for the pool's top-k is a knob.
+    #[must_use]
+    pub fn every(&self, pool: &ExpertPool) -> bool {
+        let ones = match &self.by {
+            By::Router(r) => !r.gate.weighted,
+            By::Block { ones, .. } => *ones,
+        };
+        ones && pool.top_k(self.top_k) == self.n_experts
     }
 
     /// Can `device` run this layer without the host having to choose: the
@@ -791,7 +804,7 @@ impl Graph {
             if let Block::Experts(p) = &n.block {
                 let right = match (&p.routed.by, &n.inputs[..]) {
                     (By::Router(_), [_]) => true,
-                    (By::Block { leader }, &[_, s]) => choices[s].is_some_and(|c| {
+                    (By::Block { leader, .. }, &[_, s]) => choices[s].is_some_and(|c| {
                         c.layer == *leader && Arc::ptr_eq(&c.pool, &p.pool) && (c.n_experts, c.top_k) == (p.routed.n_experts, p.routed.top_k)
                     }),
                     _ => false,

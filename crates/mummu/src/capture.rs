@@ -77,6 +77,12 @@ pub trait StaticDecode: CausalLm {
         self.static_supported(device)
     }
 
+    /// Changes whenever a step recorded before no longer does what one
+    /// recorded now would: its weights moved, or other experts run.
+    fn recording_stamp(&self) -> u64 {
+        0
+    }
+
     /// Whether [`Self::forward_static`] records its own pieces between what
     /// the host does, where the whole step cannot be recorded: worth taking
     /// for one sequence too, as [`StepMode::Static`].
@@ -469,6 +475,8 @@ struct Session<S> {
     /// The model's address when the session was made: a model that moved
     /// leaves its graphs' erased pointer stale, so the session is rebuilt.
     owner: usize,
+    /// [`StaticDecode::recording_stamp`] of its graphs.
+    stamp: u64,
     stream: u64,
     device: Device,
     kv: Arc<Mutex<S>>,
@@ -497,6 +505,10 @@ fn take_session<M: StaticDecode>(model: &M, need: usize, device: &Device) -> Ses
         && s.stream == stream
         && s.device == *device
     {
+        let stamp = model.recording_stamp();
+        if std::mem::replace(&mut s.stamp, stamp) != stamp {
+            drop_graphs(&mut s.graphs, device);
+        }
         if s.max_ctx < need {
             drop_graphs(&mut s.graphs, device);
             s.max_ctx = need;
@@ -507,6 +519,7 @@ fn take_session<M: StaticDecode>(model: &M, need: usize, device: &Device) -> Ses
     let int = crate::backend::int_dtype(device);
     Session {
         owner,
+        stamp: model.recording_stamp(),
         stream,
         device: device.clone(),
         kv: Arc::new(Mutex::new(model.static_state(1, need, device))),
@@ -537,6 +550,15 @@ pub struct DecodeRequest<'a> {
     pub device: &'a Device,
     /// How the decode steps run (see [`step_mode`]).
     pub mode: StepMode,
+}
+
+static REPLAYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Decode steps of one sequence answered by replaying a recording in this
+/// process: a benchmark's proof of what it timed.
+#[must_use]
+pub fn replays() -> u64 {
+    REPLAYS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether [`generate`] takes the static path for `req`, else the ordinary
@@ -763,6 +785,7 @@ for left in (0..TRIES).rev() {
             let logits;
             let argmax = if let Some(early) = &early {
                 let mut run = || {
+                    REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // SAFETY: as above.
                     let _ = unsafe { graph.replay() };
                     early.queue()
@@ -774,6 +797,7 @@ for left in (0..TRIES).rev() {
                 logits = graph.output().clone();
                 Some(this.wait().map_or_else(|e| panic!("{e}"), |id| u32::try_from(id).unwrap_or(u32::MAX)))
             } else {
+                REPLAYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 logits = unsafe { graph.replay() }.clone();
                 greedy.then(|| read_token(tokens))
             };

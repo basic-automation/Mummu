@@ -50,7 +50,35 @@ impl Memory {
 /// pressure needlessly demotes a model that was running fine.
 #[must_use]
 pub fn memory() -> Option<Memory> {
+    #[cfg(test)]
+    if let Some(m) = *PRETENDED.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return Some(m);
+    }
     nvml::memory()
+}
+
+/// What [`memory`] answers instead of the driver.
+#[cfg(test)]
+static PRETENDED: std::sync::RwLock<Option<Memory>> = std::sync::RwLock::new(None);
+
+/// While it lives [`memory`] answers what [`pretend`] was given.
+#[cfg(test)]
+pub(crate) struct Pretended;
+
+#[cfg(test)]
+impl Drop for Pretended {
+    fn drop(&mut self) {
+        *PRETENDED.write().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// A card with `free` bytes left whatever other processes do on it, for a
+/// test that compares two placements made one after the other.
+#[cfg(test)]
+pub(crate) fn pretend(free: u64) -> Pretended {
+    let total = nvml::memory().map_or(free, |m| m.total.max(free));
+    *PRETENDED.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Memory { total, used: total - free, free });
+    Pretended
 }
 
 /// Bytes a new allocation on `device` can draw on: the card's free memory

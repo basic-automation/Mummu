@@ -5,7 +5,7 @@
 
 use std::sync::OnceLock;
 
-use super::{Acts, KQuantWeight, Kind, NATIVE, Ordering, Site, SmallVec, simd};
+use super::{Acts, KQuantWeight, NATIVE, Ordering, Site, SmallVec, simd};
 
 /// One product of [`simd::run`]: the row `a`, and where its results go.
 pub(super) struct Job<'a> {
@@ -51,13 +51,13 @@ impl<'a> Shared<'a> {
 
     pub(super) fn of(&self, w: &KQuantWeight) -> &Acts {
         assert_eq!(w.inp, self.x.len(), "activation shape");
-        self.acts[usize::from(w.kind.is_flat())].get_or_init(|| Acts::quantize(w.kind, self.x, 1, w.inp))
+        self.acts[usize::from(w.kind.is_flat())].get_or_init(|| Acts::of(w.kind, self.x, 1, w.inp))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::blocks;
+    use super::super::{Kind, tests::blocks};
     use super::*;
 
     /// Products of one row in one call have the bits of each on its own,

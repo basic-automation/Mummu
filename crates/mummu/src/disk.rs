@@ -674,6 +674,11 @@ mod tests {
             return;
         }
         let _flex = crate::flex::registry::TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The two are placed one after the other: what is free must not
+        // change between them, and other processes change it.
+        let free = crate::vram::memory().map_or(0, |m| m.free >> 20);
+        assert!(free >= 2048, "{free} MiB are free on the card; the allocator's first pages alone need more here");
+        let _same = crate::vram::pretend(8 << 30);
         let (host, card) = (crate::backend::cpu_device(), crate::backend::gpu_device());
         let run = |g: &Graph| -> Vec<f32> {
             let mut c = g.new_cache();
