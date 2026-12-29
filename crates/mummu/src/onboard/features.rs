@@ -211,10 +211,6 @@ pub enum NormKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Learned {
     pub rows: usize,
-    /// Rows of a table of segment kinds; kind 0 is added to every token.
-    pub types: Option<usize>,
-    /// The sum is normed before the first layer.
-    pub normed: bool,
 }
 
 /// One convolution of the stem that turns input frames into rows.
@@ -319,8 +315,15 @@ pub struct Features {
     pub post: bool,
     /// A token sees the ones before it only.
     pub causal: bool,
-    /// Learned positions; [`Self::rope`] is then not used.
+    /// Learned positions; [`Self::rope`] is then not used. Without them an
+    /// encoder still turns its queries and keys (nomic-bert).
     pub positions: Option<Learned>,
+    /// Rows of a table of segment kinds; kind 0 is added to every token,
+    /// with or without learned positions beside it.
+    pub types: Option<usize>,
+    /// The token rows (and kinds, and positions where there are any) are
+    /// normed before the first layer (`token_embd_norm`).
+    pub emb_normed: bool,
     /// The caller gives the first layer's rows, their positions added, and
     /// each row's rotation beside them (a grid's, not a sequence's).
     pub given: bool,
@@ -822,14 +825,11 @@ impl Features {
             (NormKind::Rms, rms.ok_or_else(|| format!("the header has no '{arch}.attention.layer_norm_rms_epsilon'"))?)
         };
         let causal = m.get("attention.causal").and_then(GgufValue::as_bool).unwrap_or(facts.causal && stem.is_empty());
-        let positions = names.dims("position_embd.weight").filter(|d| d.len() == 2).and_then(|d| usize::try_from(d[1]).ok()).map(|rows| Learned {
-            rows,
-            types: names.dims("token_types.weight").map(|d| d.get(1).and_then(|&n| usize::try_from(n).ok()).unwrap_or(1)),
-            normed: names.index.contains_key("token_embd_norm.weight"),
-        });
-        if !causal && positions.is_none() && !given {
-            return Err("attention both ways over rotary positions is not implemented".into());
-        }
+        let positions = names.dims("position_embd.weight").filter(|d| d.len() == 2).and_then(|d| usize::try_from(d[1]).ok()).map(|rows| Learned { rows });
+        let types = names.dims("token_types.weight").map(|d| d.get(1).and_then(|&n| usize::try_from(n).ok()).unwrap_or(1));
+        // `token_embd_norm` norms the rows going in, unless it is the only
+        // norm a causal model keeps and stands at its end (below).
+        let emb_normed = names.index.contains_key("token_embd_norm.weight") && (positions.is_some() || post || !causal);
         let heads = m.per_layer("attention.head_count", 0).filter(|&h| h > 0).ok_or("the header has no attention.head_count")?;
         let head_dim = m.size("attention.key_length").unwrap_or(hidden / heads);
         if m.size("attention.value_length").is_some_and(|v| v != head_dim) {
@@ -959,7 +959,7 @@ impl Features {
         let streams = names.has(0, "hc_attn_norm.weight").then(|| look.streams()).transpose()?;
         // Without learned positions to norm, some call the final norm the
         // table's.
-        let odd = positions.is_none() && names.index.contains_key("token_embd_norm.weight");
+        let odd = positions.is_none() && !emb_normed && names.index.contains_key("token_embd_norm.weight");
         let out_norm = (!post).then_some(if odd { "token_embd_norm.weight" } else { "output_norm.weight" });
         // Ranked by rows of their own (llama.cpp's pooling type 4): no head.
         let output = if m.get("pooling_type").and_then(uint) == Some(4) {
@@ -991,6 +991,8 @@ impl Features {
             post,
             causal,
             positions,
+            types,
+            emb_normed,
             given,
             rope,
             local,
@@ -1103,12 +1105,12 @@ impl Features {
         let norm = |want: &mut dyn FnMut(String, Kind, &[usize]), name: &str| norm_of(want, name, e);
         if let Some(p) = self.positions {
             want("position_embd.weight".into(), Kind::Vector, &[row, p.rows]);
-            if let Some(n) = p.types {
-                want("token_types.weight".into(), Kind::Vector, &[row, n]);
-            }
-            if p.normed {
-                norm_of(&mut want, "token_embd_norm.weight", row);
-            }
+        }
+        if let Some(n) = self.types {
+            want("token_types.weight".into(), Kind::Vector, &[row, n]);
+        }
+        if self.emb_normed {
+            norm_of(&mut want, "token_embd_norm.weight", row);
         }
         if let Some(r) = self.layer_rows {
             let all = r.width * self.layers.len();

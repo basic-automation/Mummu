@@ -131,6 +131,11 @@ pub fn facts(arch: &str) -> Facts {
         "olmoe" | "qwen2moe" => Facts { renormalize: false, ..d },
         "qwen4exp" => Facts { delta_gate: GdnGate::Sigmoid, ..d },
         "bert" => Facts { causal: false, activation: Some(Activation::Gelu), layer_eps: Some(1e-12), ..d },
+        // A BERT that turns its queries and keys instead of learning
+        // positions, and gates its feed-forward part (silu, the default
+        // gate): post-normed, token-type rows and an embedding norm beside
+        // the table, rotary base 1000 where the header does not say.
+        "nomic-bert" | "nomic_bert" => Facts { causal: false, layer_eps: Some(1e-12), theta: 1_000.0, ..d },
         "albert" => Facts { causal: false, activation: Some(Activation::GeluTanh), layer_eps: Some(1e-12), shares_layers: true, ..d },
         // Torch's default epsilon, which its config does not repeat.
         "whisper" => Facts { activation: Some(Activation::Gelu), layer_eps: Some(1e-5), stem_strides: &[1, 2], ..d },

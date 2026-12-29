@@ -1265,7 +1265,10 @@ impl Graph {
                         }
                     };
                     let [b, tt] = at.dims();
-                    let x = x.add(pos.forward(at));
+                    let x = match pos {
+                        Some(pos) => x.add(pos.forward(at)),
+                        None => x,
+                    };
                     match types {
                         Some(ty) => x.add(ty.forward(Tensor::<2, Int>::zeros([b, tt], device))),
                         None => x,
@@ -1367,11 +1370,30 @@ impl Graph {
                         let (store, kv) = st.kv_layer(*state);
                         attn.forward_static_borrowed(arg(0), *shape, &steps.steps[store], kv)
                     }
-                    (AttnKind::Bidirectional, Exec::Dynamic { pos, .. }) => {
+                    (AttnKind::Bidirectional, Exec::Dynamic { ids, past, pos, .. }) => {
                         let mask = pos.pad.as_ref().map(|p| p.mask.clone().to_device(nd));
-                        attn.forward_bidirectional(arg(0), *shape, mask.as_ref())
+                        match rope {
+                            // Turned both ways (nomic-bert): every row at
+                            // its own position, no cache, padding masked
+                            // as keys and nothing else.
+                            Some(r) => {
+                                let (cos, sin) = pos.get(r, ids.len(), *past, device).clone();
+                                let (cos, sin) = if nd == device { (cos, sin) } else { (cos.to_device(nd), sin.to_device(nd)) };
+                                let lh = had.as_ref().map(|h| h.on(nd));
+                                attn.forward_folded(arg(0), *shape, &PositionTables { cos: &cos, sin: &sin, mask: mask.as_ref(), causal_mask: false, window: None }, &mut None, lh.as_ref())
+                            }
+                            None => attn.forward_bidirectional(arg(0), *shape, mask.as_ref()),
+                        }
                     }
-                    (AttnKind::Bidirectional, _) => attn.forward_bidirectional(arg(0), *shape, None),
+                    (AttnKind::Bidirectional, _) => match rope {
+                        Some(r) => {
+                            let x = arg(0);
+                            let (cos, sin) = r.tables(x.dims()[1], 0, nd);
+                            let lh = had.as_ref().map(|h| h.on(nd));
+                            attn.forward_folded(x, *shape, &PositionTables { cos: &cos, sin: &sin, mask: None, causal_mask: false, window: None }, &mut None, lh.as_ref())
+                        }
+                        None => attn.forward_bidirectional(arg(0), *shape, None),
+                    },
                     (AttnKind::Turned { cos, sin }, Exec::Dynamic { side, .. }) => {
                         let table = |k: &usize| side.get(*k).unwrap_or_else(|| panic!("the graph reads input {k} beside the main one")).clone().to_device(nd).unsqueeze::<4>();
                         let (cos, sin) = (table(cos), table(sin));

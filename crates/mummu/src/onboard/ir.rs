@@ -44,7 +44,9 @@ pub enum AttnKind {
     /// The same over the keys and values the attention that owns the state
     /// made of this call's rows: it has no projection for either.
     Borrowed,
-    /// Full bidirectional, no cache, no `RoPE` (encoders).
+    /// Full bidirectional, no cache (encoders): turned by the node's
+    /// `rope` where it has one (nomic-bert), plain where positions were
+    /// learned into the rows.
     Bidirectional,
     /// The same with every row's q and k rotated by the cosines and sines of
     /// two inputs beside the main one ([`Block::Side`]), `[1, t, head]`.
@@ -235,9 +237,10 @@ pub struct MtpInput {
 pub enum Block {
     /// Token ids → `[1, t, hidden]` (the graph's input).
     Embed(Embedding),
-    /// Learned absolute positions (and token-type 0) added to the input:
-    /// BERT-style encoders.
-    PosEmbed { pos: Embedding, types: Option<Embedding> },
+    /// Learned absolute positions (where the model has them) and
+    /// token-type 0 added to the input: BERT-style encoders, and rotary
+    /// ones that keep the type rows.
+    PosEmbed { pos: Option<Embedding>, types: Option<Embedding> },
     RmsNorm(RmsNorm),
     LayerNorm(LayerNorm),
     /// A projection of every row, its columns the experts.
