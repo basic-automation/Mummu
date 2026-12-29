@@ -489,15 +489,15 @@ impl Problem<'_> {
             .zip(&options)
             .map(|(l, os)| ChainItem {
                 name: format!("part {}", l.part),
-                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0.is_some() }).collect(),
+                options: os.iter().map(|o| Sided { choice: Choice { bytes: o.2, cost_ms: o.3 * 1e3 }, on_card: o.0.is_some() }).collect(), switch_ms: self.cross_s * 1e3,
             })
             // Token ids come from the host and the sampler reads the logits
             // there: both ends of the chain are on it.
             .collect();
-        let end = |name: &str| ChainItem { name: name.into(), options: vec![Sided { choice: Choice { bytes: 0, cost_ms: 0.0 }, on_card: false }] };
+        let end = |name: &str| ChainItem { name: name.into(), options: vec![Sided { choice: Choice { bytes: 0, cost_ms: 0.0 }, on_card: false }], switch_ms: self.cross_s * 1e3 };
         let chain: Vec<ChainItem> = std::iter::once(end("ids")).chain(items).chain(std::iter::once(end("logits"))).collect();
         let g = granule(options.iter().flatten().map(|o| o.2), room, 8192);
-        let plan = place_chain(&chain, self.cross_s * 1e3, room, g);
+        let plan = place_chain(&chain, room, g);
         let mut held: Held = vec![None; self.rows.len()];
         for ((l, mut os), o) in self.links.iter().zip(options).zip(&plan.chosen[1..]) {
             let (at, on, ..) = os.swap_remove(*o);

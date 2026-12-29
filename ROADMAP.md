@@ -4089,7 +4089,7 @@
         priced over a long horizon (item above). After the GPU hog, the 2B was back to 24/24 two
         layers a tick.
 - [ ] **Scheduler stage 3: one problem for every resident model.** `placement::LIVE` holds one
-  *(2026-12-28, still open: The placement still plans one chat model; retrieval models only take what `free_for_new` says is left.)*
+  *(2026-12-28, code leg done, still open: joint's `Problem` now takes every tenant's layers with a demand weight, sharing one card capacity — demand-weighted time and error, crossings only inside a tenant (`place_chain` switch cost is per item, so tenant boundaries are free) — and the pool-slack prerequisite below is fixed in `free_for_new`. What remains is the serve wiring: feeding chat + embedder + reranker layers and their recent demand into the one problem and applying its answer, which needs retrieval models that can split and move (stage 4).)*
       model; joint's `Problem` should take every tenant's layers (chat, embedder, reranker) with a
       weight from recent demand, sharing one card capacity — which needs the pool-slack item below
       fixed first.
@@ -4116,7 +4116,7 @@
   *(2026-12-28, done: The head is a trunk part like any other, and the card is given away whole when another program needs it (#164, `place::limit`).)*
       yield frees every layer but not the 0.7 GiB head.
 - [ ] **The card budget counts pool bytes in use, not bytes held** — found by the retrieval tier
-  *(2026-12-28, still open: The chat placement now keeps room for a page of every size (#163), but `free_for_new`, which decides for retrieval models and joining requests, still counts total minus guard minus bytes in use.)*
+  *(2026-12-28, fix landed, gate open: `free_for_new` now budgets against `reserved` — everything the pool holds, freed pages included — not `in_use`. The measured gate below (retrieval resident + chat load on the same card, no OOM, 27B and small) still wants its run before this ticks.)*
       (2026-10-01). `placement::free_for_new` is `capacity − in_use`: pages our pool has freed but still
       reserves read as free. They are not free to a large new allocation: with two 0.6B retrieval
       models resident (4.4 GiB of weights) the process held 7.7 GiB after `memory_cleanup`, the fit
