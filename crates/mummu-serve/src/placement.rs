@@ -50,7 +50,8 @@ const TICK: Duration = Duration::from_secs(2);
 /// The guard is fed at most this often, so its window is a TIME window.
 const GUARD_PERIOD: Duration = Duration::from_secs(2);
 /// How long a resident vision tower may sit unused before its VRAM goes back
-/// to weights.
+/// to weights: the retrieval models' bound, for the same reason
+/// ([`super::retrieval::IDLE`]).
 const TOWER_IDLE: Duration = Duration::from_secs(600);
 /// Bound on the NVML read (the driver can wedge; see `status`).
 const READ_BUDGET: Duration = Duration::from_millis(500);

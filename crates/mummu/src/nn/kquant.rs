@@ -2720,14 +2720,22 @@ impl Site {
             return super::linear::project(x, self.materialized(mode));
         }
         let [m, _] = x.dims();
-        if m == 1 {
+        if m == 1 && self.gpu.is_some() {
+            // One row on the card is the decode step's own kernel (the
+            // framed launches read the same blocks); the dequantized arm
+            // would compile a matmul to race it and hold the weight as
+            // floats beside it. On the host there is no such cost, so one
+            // row races below like any other bucket instead of always
+            // taking the integer path by hand.
             return self.integer(x);
         }
         // Host prefill: the activation-quantizing arms (integer, panels)
         // only where the model's judge accepted them
         // ([`crate::flex::switches::int_prefill_on`]); otherwise the exact
-        // f32-activation arm, whatever the clock says.
-        if self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
+        // f32-activation arm, whatever the clock says. One row is decode,
+        // where the integer arm is the accepted baseline and the exact arm
+        // is the challenger, so the race decides there either way.
+        if m > 1 && self.gpu.is_none() && !crate::flex::switches::int_prefill_on() {
             return self.dequantized(x);
         }
         let b = route_bucket(m);
@@ -2783,8 +2791,9 @@ impl Site {
                 let ti = t(&|| self.integer(x.clone()));
                 let td = t(&|| self.dequantized(x.clone()));
                 // The panel GEMM: the integer arm's own sums, tiled; raced
-                // like the other two.
-                let tp = self.w.has_gemm()
+                // like the other two. Not at one row: a GEMM tile has
+                // nothing to tile there.
+                let tp = (m > 1 && self.w.has_gemm())
                     .then(|| t(&|| self.panels(x.clone())));
                 if crate::auto::trace_on() { eprintln!(
                     "[mummu] k-quant prefill [{} x {}] m~{}: integer {:.3} ms, dequantized {:.3} ms, panels {}",
@@ -3258,6 +3267,15 @@ pub(crate) mod tests {
         }
     }
 
+    /// One row has its own race bucket: the decode route is measured, not
+    /// borrowed from a prompt bucket or fixed by hand.
+    #[test]
+    fn one_row_races_in_its_own_bucket() {
+        assert_eq!(route_bucket(1), 0);
+        assert_eq!(route_bucket(2), 1);
+        assert_eq!(route_bucket(3), 2);
+    }
+
     /// The quantizer's rounding tricks give the bytes of the library's
     /// roundings: at every tie, beside it, and across the whole range.
     #[test]
@@ -3289,7 +3307,10 @@ pub(crate) mod tests {
         let all = v(Tensor::from_data(TensorData::new(whole.matmul(&v(x.clone()), 1), [1, n * out]), &device));
         for (e, p) in ps.iter().enumerate() {
             let y = v(site(&p.id).unwrap().forward(x.clone()));
-            assert_eq!(y, all[e * out..(e + 1) * out], "member {e}");
+            // One host row races the integer arm against the exact one, so
+            // either arm's bits are the member's answer.
+            let exact = whole.matmul_dequant(&v(x.clone()), 1);
+            assert!(y == all[e * out..(e + 1) * out] || y == exact[e * out..(e + 1) * out], "member {e}");
         }
         let mut guard = SiteGuard::default();
         guard.add(ps[1].id);

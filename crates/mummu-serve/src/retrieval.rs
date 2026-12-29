@@ -78,7 +78,13 @@ use crate::{json_response, millis, models_root, nanos, parse_json};
 // Residency
 // ---------------------------------------------------------------------------
 
-/// A retrieval model unused this long is dropped.
+/// A retrieval model unused this long is dropped. Derived, not measured:
+/// reloading one costs seconds of reading and tuning, so dropping it sooner
+/// trades a certain reload for memory nothing else is asking for (pressure
+/// evicts at once, [`evict_from_accelerator`]); much longer and a model a
+/// person has finished with holds its share through the next model's load.
+/// Ten minutes is a human pause between questions, and the vision tower
+/// keeps the same bound ([`super::placement`] `TOWER_IDLE`).
 pub const IDLE: Duration = Duration::from_secs(600);
 
 /// What a retrieval forward needs beyond its weights: activations, the KV
